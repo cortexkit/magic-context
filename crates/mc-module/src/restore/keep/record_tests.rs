@@ -258,6 +258,121 @@ fn moved_away_chats_are_not_copied_and_backed_up_names_are_closed_before_service
 }
 
 #[test]
+fn a_foreign_backup_refuses_overlapping_local_fonsos_without_touching_either_copy() {
+    let f = Fixture::new();
+    seed(&f);
+    summary(&db(&f.backup), "chat-local", 2);
+    let paths = [&f.backup, &f.undo]
+        .into_iter()
+        .flat_map(|folder| [folder.join("mc.db"), folder.join("sessions.db")])
+        .collect::<Vec<_>>();
+    let bytes = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = bytes(&paths);
+    assert!(f
+        .open(&BTreeSet::new(), |boundary| {
+            assert!(matches!(
+                boundary,
+                Boundary::ContextOpened | Boundary::StoresOpened
+            ));
+        })
+        .err()
+        .unwrap()
+        .contains("fonso_not_made_here"));
+    assert_eq!(
+        Restored::status(&f.backup).unwrap(),
+        RestoredStatus::Refused {
+            code: "fonso_not_made_here".into()
+        }
+    );
+    assert_eq!(bytes(&paths), before);
+}
+
+#[test]
+fn overlapping_backups_allow_each_exception_without_replacing_the_backup() {
+    for exception in ["this_computer", "released", "erased", "lost", "unowned"] {
+        let f = Fixture::new();
+        seed(&f);
+        summary(&db(&f.backup), "chat-local", 2);
+        let mut lost = BTreeSet::new();
+        match exception {
+            "this_computer" => {
+                let mut handoff =
+                    Handoff::new(crate::MODULE_ID, vec![]).with_undo(f.undo.to_str().unwrap());
+                handoff.this_computer = true;
+                Restored::write(&f.backup, &handoff, NOW as u64).unwrap();
+            }
+            "released" => {
+                let previous = crate::agent_data::Journal::load(crate::agent_data::journal::path(
+                    &f.undo.join("mc.db"),
+                ));
+                previous
+                    .change(|contents| {
+                        let entry = contents.session_mut("runner", HARNESS, "chat-local");
+                        entry.released = Some(crate::agent_data::journal::Released {
+                            cut: "cut-1".into(),
+                            holder: "other".into(),
+                            holder_box: None,
+                            archive: None,
+                        });
+                        entry.baseline = Some("recorded-by-the-release".into());
+                    })
+                    .unwrap();
+            }
+            "erased" => {
+                db(&f.undo)
+                    .execute(
+                        "INSERT INTO context_store_meta VALUES (?1, '1')",
+                        [format!("{}chat-local", crate::import::DELETED_CHAT_PREFIX)],
+                    )
+                    .unwrap();
+            }
+            "lost" => {
+                lost.insert("fon_alder".to_owned());
+            }
+            "unowned" => {
+                db(&f.undo)
+                    .execute("DELETE FROM session_agent", [])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let (context, _) = f
+            .open(&lost, |_| ())
+            .unwrap_or_else(|error| panic!("{exception}: {error}"));
+        context.with_connection(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT sequence FROM compartments WHERE session_id='chat-local'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                2
+            )
+        });
+        if exception == "released" {
+            let journal = crate::agent_data::Journal::load(crate::agent_data::journal::path(
+                &f.backup.join("mc.db"),
+            ));
+            let contents = journal.contents().unwrap();
+            assert_eq!(
+                contents
+                    .session("runner", HARNESS, "chat-local")
+                    .unwrap()
+                    .baseline
+                    .as_deref(),
+                Some("recorded-by-the-release")
+            );
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_previous_move_journal_is_treated_as_empty() {
     let f = Fixture::new();
     seed(&f);

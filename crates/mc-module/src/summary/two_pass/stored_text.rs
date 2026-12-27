@@ -119,7 +119,8 @@ const WALKS: [Walk; 2] = [
 /// last one left them. Such a row keeps its texts. A move reserves the facts
 /// before it reads the rows, so asking for the reservation where the row is
 /// written finds a move that began after `?3`, the chats the move journal
-/// names, was read.
+/// names, was read. A restored copy also compares these rows until its
+/// runner opens the chat with Setup.
 fn held_by_a_move() -> String {
     format!(
         "(s.stage = 'turn_one' AND s.state = 'published' AND EXISTS (
@@ -128,9 +129,12 @@ fn held_by_a_move() -> String {
                 AND ((f.state = 'in_flight' AND substr(f.reserved_stage_key, 1, {length}) = '{MOVE_RESERVATION}')
                      OR EXISTS (SELECT 1 FROM json_each(?3) j
                                  WHERE json_extract(j.value, '$[0]') = s.harness
-                                   AND json_extract(j.value, '$[1]') = s.session_id))))",
+                                    AND json_extract(j.value, '$[1]') = s.session_id)
+                     OR EXISTS (SELECT 1 FROM context_store_meta m
+                                 WHERE m.key = '{restored}' || json_quote(s.session_id) || ':' || json_quote(s.harness)))))",
         waiting = waiting("f"),
         length = MOVE_RESERVATION.len(),
+        restored = crate::agent_data::restored_baseline::PREFIX,
     )
 }
 
@@ -147,6 +151,13 @@ fn moved_chats(journal: &Journal) -> Option<String> {
         .map(|entry| json!([entry.harness, entry.session]))
         .collect();
     Some(json!(chats).to_string())
+}
+
+/// After the runner opens a restored chat, let the next walk scrub its rows.
+pub(crate) fn revisit_restored_chats(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM schema_migrations_meta WHERE key = ?1")?
+        .execute([format!("{CURSOR}memory_stage_attempts")])?;
+    Ok(())
 }
 
 /// Clear old rows once the start is over, and look for newly aged ones once a
@@ -176,6 +187,11 @@ pub(crate) fn spawn(path: PathBuf, journal: Arc<Journal>) {
             tokio::time::sleep(wait).await;
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn run_once_for_test(path: &Path, journal: &Journal, now_ms: i64) -> Result<(), String> {
+    run(path, &|| moved_chats(journal), now_ms)
 }
 
 fn run(path: &Path, moved: &dyn Fn() -> Option<String>, now_ms: i64) -> Result<(), String> {
@@ -230,11 +246,10 @@ struct Progress {
 /// stored, and stop at the first later one. Which rows hold a text is found
 /// out before the write lock is taken.
 ///
-/// The walk never comes back to a row. A stage given up after that clears its
-/// own texts, a failed one too once it is this old. Two kinds of first turn
-/// keep theirs until their chat is erased: one a move still compared
-/// ([`held_by_a_move`]), and one that an older build sent with its prompt and
-/// that is published only later. They are few.
+/// A stage given up after the cursor passes clears its own texts, a failed
+/// one too once it is this old. First turns a move still compares keep their
+/// texts. Opening a restored chat resets the stages cursor so the next walk
+/// revisits its texts without looking up stages during the runner's Setup.
 fn batch(
     conn: &mut Connection,
     walk: &Walk,
@@ -251,14 +266,15 @@ fn batch(
     } = walk;
     let held = held();
     let key = format!("{CURSOR}{table}");
-    let stored: i64 = conn
-        .query_row(
+    let read_cursor = |conn: &Connection| {
+        conn.prepare_cached(
             "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",
-            [&key],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
+        )?
+        .query_row([&key], |row| row.get::<_, i64>(0))
+        .optional()
+    };
+    let recorded = read_cursor(conn)?;
+    let stored = recorded.unwrap_or(0);
     let newest: i64 = conn.query_row(
         &format!("SELECT COALESCE(MAX(rowid), 0) FROM {table}"),
         [],
@@ -287,7 +303,10 @@ fn batch(
     }
     let Some(&(mut last, _)) = page.last() else {
         if cursor < stored {
-            store_cursor(conn, &key, cursor)?;
+            conn.execute(
+                "UPDATE schema_migrations_meta SET value = ?2 WHERE key = ?1 AND CAST(value AS INTEGER) = ?3",
+                params![key, cursor, stored],
+            )?;
         }
         return Ok(Progress {
             done: true,
@@ -299,6 +318,11 @@ fn batch(
         ..Progress::default()
     };
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if read_cursor(&tx)? != recorded {
+        // The runner may have opened a restored chat during the read-only scan.
+        // Do not advance it past the rows that now need to be revisited.
+        return Ok(Progress::default());
+    }
     let locked = Instant::now();
     {
         let mut clear = tx.prepare_cached(&format!(

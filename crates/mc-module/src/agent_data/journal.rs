@@ -820,42 +820,46 @@ pub(crate) fn read(path: &Path) -> Result<Contents, String> {
 
 /// A restore leaves the previous move's files in undo. Carry only the
 /// releases: an in-progress move cannot resume against the backup's rows.
-pub(crate) fn carry_releases(
-    previous_db: &Path,
-    restored_db: &Path,
-) -> Result<Vec<(String, String)>, ChangeError> {
+pub(crate) fn read_releases(previous_db: &Path) -> Vec<SessionEntry> {
     let previous = path(previous_db);
-    let releases = match ordinary_journal_path(&previous)
+    match ordinary_journal_path(&previous)
         .map_err(|error| error.to_string())
         .and_then(|()| read(&previous))
     {
         Ok(contents) => contents
             .sessions
             .into_iter()
-            .filter(|entry| entry.released.is_some()),
+            .filter(|entry| entry.released.is_some())
+            .collect(),
         Err(error) => {
             tracing::warn!(journal = %previous.display(), %error, "ck-mc: the previous move journal cannot be read; ignoring its contents");
-            return Ok(Vec::new());
+            Vec::new()
         }
-    };
-    let releases: Vec<_> = releases.collect();
+    }
+}
+
+pub(crate) fn carry_releases(
+    restored_db: &Path,
+    releases: &[SessionEntry],
+    use_restored_baseline: impl Fn(&SessionEntry) -> bool,
+) -> Result<(), ChangeError> {
     if releases.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let restored = path(restored_db);
     ordinary_journal_path(&restored).map_err(ChangeError::Io)?;
     let journal = Journal::load(restored);
     journal.change(|next| {
-        for old in &releases {
+        for old in releases {
             let entry = next.session_mut(&old.runner, &old.harness, &old.session);
             entry.released.clone_from(&old.released);
-            entry.baseline.clone_from(&old.baseline);
+            entry.baseline = if use_restored_baseline(old) {
+                None
+            } else {
+                old.baseline.clone()
+            };
         }
-    })?;
-    Ok(releases
-        .into_iter()
-        .map(|entry| (entry.harness, entry.session))
-        .collect())
+    })
 }
 
 fn ordinary_journal_path(path: &Path) -> io::Result<()> {

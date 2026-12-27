@@ -21,8 +21,9 @@ pub(crate) use routes::HereRoutes;
 pub use stand_in::StandIn;
 #[cfg(feature = "managed-settings")]
 pub use startup::installed_task_kinds;
-pub(crate) use startup::STORE_UNREADABLE;
+pub(crate) use startup::Stopped;
 pub use startup::{open, pending, Pending};
+pub(crate) use startup::{FONSO_NOT_MADE_HERE, STORE_UNREADABLE};
 pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASON};
 
 #[cfg(test)]

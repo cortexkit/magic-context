@@ -352,7 +352,9 @@ async fn app_read_cause_samples_preserve_legacy_app_read_refusals() {
         .filter(|code| {
             !matches!(
                 *code,
-                crate::restore::STORE_UNREADABLE | crate::restore::KEPT_NOT_WRITTEN
+                crate::restore::STORE_UNREADABLE
+                    | crate::restore::KEPT_NOT_WRITTEN
+                    | crate::restore::FONSO_NOT_MADE_HERE
             )
         })
         .collect::<HashSet<_>>();

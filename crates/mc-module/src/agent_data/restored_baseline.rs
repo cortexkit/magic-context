@@ -1,0 +1,68 @@
+//! A backup's rows are replaceable until they change here. Unlike an exported
+//! or installed baseline, this is a property of the rows, not of a move.
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub(crate) const PREFIX: &str = "restored_baseline:";
+const END: &str = "restored_baseline;";
+
+fn key(harness: &str, session: &str) -> String {
+    // JSON quoting frames names that contain the separator. Put the chat id
+    // first so erasing it can use an indexed range without knowing its harnesses.
+    format!(
+        "{PREFIX}{}:{}",
+        serde_json::json!(session),
+        serde_json::json!(harness)
+    )
+}
+
+pub(crate) fn read(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT value FROM context_store_meta WHERE key = ?1")?
+        .query_row([key(harness, session)], |row| row.get(0))
+        .optional()
+}
+
+pub(crate) fn write(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    digest: &str,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT INTO context_store_meta(key, value) VALUES (?1, ?2)")?
+        .execute(params![key(harness, session), digest])?;
+    Ok(())
+}
+
+pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<()> {
+    remove_range(conn, PREFIX, END)?;
+    Ok(())
+}
+
+pub(crate) fn remove(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM context_store_meta WHERE key = ?1")?
+        .execute([key(harness, session)])
+}
+
+pub(crate) fn remove_chat(conn: &Connection, session: &str) -> rusqlite::Result<usize> {
+    let stem = format!("{PREFIX}{}", serde_json::json!(session));
+    remove_range(conn, &format!("{stem}:"), &format!("{stem};"))
+}
+
+pub(crate) fn used(conn: &mut Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    if remove(&tx, harness, session)? != 0 {
+        crate::summary::two_pass::stored_text::revisit_restored_chats(&tx)?;
+    }
+    tx.commit()
+}
+
+fn remove_range(conn: &Connection, start: &str, end: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM context_store_meta WHERE key >= ?1 AND key < ?2",
+        [start, end],
+    )
+}

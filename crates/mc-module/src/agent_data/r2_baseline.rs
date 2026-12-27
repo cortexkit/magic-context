@@ -110,11 +110,9 @@ async fn rekey_collision_that_discards_a_published_stage_is_a_content_change() {
         .await
         .unwrap_err();
     assert_eq!(code(&refusal), "local_advanced");
-    assert!(
-        refusal
-            .message
-            .contains("4 rows in its selection, 2 other rows under keys the install would write"),
-        "{refusal:?}"
+    assert_eq!(
+        refusal.message,
+        "The destination already has summaries or notes that aren't in the chat being moved."
     );
     assert_eq!(a.gate("s1"), Err(SESSION_MOVED));
 }

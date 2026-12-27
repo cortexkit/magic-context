@@ -178,7 +178,7 @@ pub(super) fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
     })
 }
 
-fn context_chats(db: &Connection, into: &mut BTreeSet<Chat>) -> rusqlite::Result<()> {
+pub(super) fn context_chats(db: &Connection, into: &mut BTreeSet<Chat>) -> rusqlite::Result<()> {
     let mut query = db.prepare(
         "SELECT harness, session_id FROM compartments
          UNION SELECT harness, session_id FROM notes WHERE type = 'session' AND session_id IS NOT NULL

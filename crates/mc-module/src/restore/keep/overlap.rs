@@ -1,0 +1,67 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use super::{deleted, plan, sessions, source, Progress, Result, SessionEntry};
+use crate::restore::read_only;
+
+pub(in crate::restore) fn owned_overlap(
+    (context, sessions_path): (&Path, &Path),
+    undo: &Path,
+    scratch: &Path,
+    key: &str,
+    progress: &Progress<'_>,
+    (lost, releases): (&BTreeSet<String>, &[SessionEntry]),
+) -> Result<bool> {
+    let Some(Some(mut backup)) = read_only::read(context, |conn| {
+        // After the first take-over write, replay can see chats that were
+        // copied from undo. The original overlap check has already passed.
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key = ?1)",
+            [key],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let mut backup = BTreeSet::new();
+        plan::context_chats(conn, &mut backup)?;
+        Ok(Some(backup))
+    })?
+    else {
+        return Ok(false);
+    };
+    read_only::read(sessions_path, |store| sessions::collect(store, &mut backup))?
+        .ok_or("the session store is missing")?;
+    if backup.is_empty() {
+        return Ok(false);
+    }
+    let Some(old) = source::old(
+        undo.join(crate::storage_paths::CONTEXT_DB),
+        source::Kind::Context,
+        scratch,
+        progress,
+    )?
+    else {
+        return Ok(false);
+    };
+    let conn = old.connection();
+    let erased = deleted::closed_chats(conn)?;
+    let released = releases
+        .iter()
+        .map(|one| (one.harness.as_str(), one.session.as_str()))
+        .collect::<BTreeSet<_>>();
+    let mut statement = conn.prepare("SELECT harness, session, agent_id FROM session_agent")?;
+    let rows = statement.query_map([], |row| {
+        Ok((plan::chat_row(row)?, row.get::<_, String>(2)?))
+    })?;
+    for row in rows {
+        let (chat, agent) = row?;
+        if backup.contains(&chat)
+            && !lost.contains(&agent)
+            && !erased.contains(&chat.session)
+            && !released.contains(&(chat.harness.as_str(), chat.session.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

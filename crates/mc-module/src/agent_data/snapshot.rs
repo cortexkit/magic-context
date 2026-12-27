@@ -464,6 +464,7 @@ impl Local {
 
 /// The session's fingerprint and its colliding rows for `incoming`, in one
 /// read transaction.
+#[cfg(test)]
 pub(crate) fn local(
     conn: &mut Connection,
     incoming: &Snapshot,

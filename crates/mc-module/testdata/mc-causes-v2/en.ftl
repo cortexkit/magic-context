@@ -49,3 +49,5 @@ function_unknown = This version of { -context-and-memory-manager } can’t do th
 store_unreadable = { -context-and-memory-manager } couldn’t read its part of the backup, so what was here before stays.
 kept_not_written = { -context-and-memory-manager } couldn’t bring back the backup and keep the work you made here. Your previous data is kept.
     .help = Try an older backup.
+fonso_not_made_here = A Fonso on this computer came from the computer in the backup, so the backup can't be brought back here.
+    .help = Bring the backup back on a computer without this Fonso.

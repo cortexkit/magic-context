@@ -626,6 +626,8 @@ fn delete_overwriting(
         removed.rows += rows;
         writer.finish()?;
     }
+    removed.rows += crate::agent_data::restored_baseline::remove_chat(conn, session)
+        .map_err(|error| error.to_string())? as u64;
     if matches!(purpose, Purpose::Erase(_) | Purpose::ProjectRemoval) {
         // Keep the ownership proof and preset marker until the context rows
         // are gone, then clear both in the same commit. Erase leaves no receipt.

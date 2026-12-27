@@ -2,8 +2,8 @@
 //! `abort` before `activate`.
 //!
 //! A session's copy on this machine is the `mc.db` rows the move
-//! selects for it ([`snapshot`]), and its baseline is the digest of the
-//! snapshot body it last exported or installed here. The copy is at the cut
+//! selects for it ([`snapshot`]), and its baseline is a digest of those rows
+//! when last exported, installed, or brought back from a backup. The copy is at the cut
 //! when it holds no rows, or when its rows still encode to that baseline.
 //! Rows outside the session's selection that hold a key the install would
 //! write (another harness's summaries under the same session id, a
@@ -63,7 +63,6 @@ use cortexkit_role_agent_data::refs::{Ref, Refs};
 use cortexkit_role_agent_data::step::Step;
 use cortexkit_role_agent_data::{EmptyReply, Op};
 use cortexkit_role_compaction::read::SessionRef;
-use rusqlite::params;
 use serde_json::{json, Value};
 
 use super::door::{self, CutAnswer, DoorError};
@@ -74,7 +73,7 @@ use super::source::{
     blocking, blocking_store_task, busy_refusal, cut_folder, label, no_store, session_ref,
     unavailable,
 };
-use super::{crash, formats, install, moved, resolve};
+use super::{crash, formats, install, resolve};
 use crate::context_db::SCHEMA_VERSION;
 
 /// The undo image's format name.
@@ -156,21 +155,27 @@ pub(crate) async fn diverged<H: Host>(
             entries.push(DivergedEntry::new(DivergedState::Unknown));
             continue;
         }
-        let baseline = baseline(&contents, &incoming.session);
-        let form = BaselineForm::of_saved(baseline.as_deref());
+        let recorded = baseline(&contents, &incoming.session);
         // Diverged does not carry sourceCutId. A closed copy can be replaced
         // by a different archive; count foreign collisions here and let
         // import enforce the exact replacement mode it was asked for.
         let closed = released(&contents, &incoming.session);
         let snapshot = incoming.snapshot;
+        let session = incoming.session.clone();
         let state = match blocking(&db, move |conn| {
-            snapshot::local(conn, &snapshot, closed, form)
+            let tx = conn.transaction().map_err(|error| error.to_string())?;
+            let baseline = comparison_baseline(&tx, &session, recorded)?;
+            let form = BaselineForm::of_saved(baseline.as_deref());
+            let local = snapshot::local_on(&tx, &snapshot, closed, form)?;
+            let state = verdict(&local, baseline.as_deref());
+            tx.finish().map_err(|error| error.to_string())?;
+            Ok((local, baseline.is_some(), state))
         })
         .await
         {
-            Ok(local) => {
-                log_empty_baseline(&local, baseline.is_some(), cut, &incoming.session);
-                verdict(&local, baseline.as_deref())
+            Ok((local, recorded, state)) => {
+                log_empty_baseline(&local, recorded, cut, &incoming.session);
+                state
             }
             Err(error) => {
                 tracing::warn!(
@@ -199,8 +204,8 @@ fn being_installed(contents: &Contents, session: &SessionRef) -> bool {
 }
 
 /// Whether a copy here is at the cut. Rows another session holds under a
-/// key the install would write are never covered by a baseline; a copy
-/// with rows and no baseline was never moved, so it is this machine's own.
+/// key the install would write are never covered by a baseline. Without a
+/// matching baseline, local rows must be treated as this machine's own.
 pub(crate) fn verdict(local: &Local, baseline: Option<&str>) -> DivergedState {
     if local.colliding > 0 {
         return DivergedState::Advanced;
@@ -226,6 +231,18 @@ fn baseline(contents: &Contents, session: &SessionRef) -> Option<String> {
     contents
         .session(&session.runner, &session.harness, &session.session)
         .and_then(|entry| entry.baseline.clone())
+}
+
+fn comparison_baseline(
+    conn: &rusqlite::Connection,
+    session: &SessionRef,
+    recorded: Option<String>,
+) -> Result<Option<String>, String> {
+    if recorded.is_some() {
+        return Ok(recorded);
+    }
+    super::restored_baseline::read(conn, &session.harness, &session.session)
+        .map_err(|error| error.to_string())
 }
 
 /// `import {refs, cutId, sourceCutId?}`: read each ref's snapshot through
@@ -577,12 +594,12 @@ async fn check_local(
     } = check;
     let comparison_cut = cut;
     let cut = cut.to_owned();
-    let recorded = baseline.is_some();
     let session = SessionRef::new(
         &snapshot.header.runner,
         &snapshot.header.harness,
         &snapshot.header.session,
     );
+    let owner = session.clone();
     let version = snapshot.header.schema_version;
     let outcome = blocking(db, move |conn| {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
@@ -596,6 +613,7 @@ async fn check_local(
         {
             return Ok(Err(NotHere::Sealed));
         }
+        let baseline = comparison_baseline(&tx, &owner, baseline)?;
         let form = BaselineForm::of_saved(baseline.as_deref());
         let local = snapshot::local_on(&tx, &snapshot, mode.discards_lineage(), form)?;
         let state = verdict(&local, baseline.as_deref());
@@ -610,10 +628,10 @@ async fn check_local(
             Ok((plan, expected))
         });
         tx.finish().map_err(|error| error.to_string())?;
-        Ok(Ok((local, state, fit)))
+        Ok(Ok((local, baseline.is_some(), state, fit)))
     })
     .await?;
-    let (local, state, fit) = match outcome {
+    let (local, recorded, state, fit) = match outcome {
         Ok(checked) => checked,
         Err(NotHere::Moving) => return Err(held_by_mover(r)),
         Err(NotHere::Sealed) => {
@@ -625,16 +643,14 @@ async fn check_local(
     };
     log_empty_baseline(&local, recorded, comparison_cut, &session);
     if state != DivergedState::AtCut {
+        tracing::info!(
+            cut = comparison_cut, session = %label(&session), ref_kind = %r.ref_kind, reference = %r.r#ref,
+            local_rows = local.fingerprint.rows, colliding_rows = local.colliding,
+            "ck-mc: agent-data cut: the destination's session rows differ from its comparison baseline"
+        );
         return Err(ErrorBody::new(
             RefusalCode::LocalAdvanced,
-            format!(
-                "{}/{}: session {} gained rows here that the cut does not hold ({} rows in its selection, {} other rows under keys the install would write); they are left untouched",
-                r.ref_kind,
-                r.r#ref,
-                label(&session),
-                local.fingerprint.rows,
-                local.colliding
-            ),
+            "The destination already has summaries or notes that aren't in the chat being moved.",
         ));
     }
     let (plan, expected) = fit
@@ -1092,6 +1108,13 @@ pub(crate) async fn activate<H: Host>(
         release_one(host, &db, cut, one).await?;
     }
     let mut after = vec![After::Remove(cut_folder(&db, cut))];
+    after.push(After::ClearRestoredBaselines(
+        db.clone(),
+        installed
+            .iter()
+            .map(|(session, _)| session.clone())
+            .collect(),
+    ));
     let returned: Vec<_> = installed
         .iter()
         .filter_map(|(session, _)| {
@@ -1518,38 +1541,38 @@ async fn release_one<H: Host>(
     })?;
     crash::point("activate state cleared").await;
     let owner = session.clone();
-    let reservation = moved::reservation(cut);
+    let cut_key = cut.to_owned();
     let plan = install::key(cut, &owner.harness, &owner.session);
     let released = blocking(db, move |conn| {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         #[cfg(feature = "context-db-timing")]
         let (started, changes) = (std::time::Instant::now(), tx.total_changes());
-        let released = tx.execute(
-                &format!(
-                    "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
-                     WHERE state = 'in_flight' AND reserved_stage_key = ?3 AND publication_id IN ({})",
-                    moved::publications()
-                ),
-                params![owner.session, owner.harness, reservation],
-            ).map_err(|error| error.to_string())?;
-        // A local move can begin as soon as the claim goes. Do not
-        // release it while we could still clear the new runner state.
-        if !install::finish_chat(&tx, &plan)? {
+        let Some(released) =
+            install::release_chat(&tx, &owner.harness, &owner.session, &cut_key, &plan)?
+        else {
             return Ok(None);
-        }
-        crate::retire::rows::unname_plan(&tx, &[owner.session], &plan)
-            .map_err(|error| error.to_string())?;
+        };
         tx.commit().map_err(|error| error.to_string())?;
         #[cfg(feature = "context-db-timing")]
-        crate::context_db::timing::transaction("install/release", conn.total_changes() - changes, started.elapsed());
+        crate::context_db::timing::transaction(
+            "install/release",
+            conn.total_changes() - changes,
+            started.elapsed(),
+        );
         Ok(Some(released))
     })
     .await?
-    .ok_or_else(|| ErrorBody::with_participant_failed_detail(
-        ParticipantFailedDetail::new("the completed install's progress record is missing"),
-        format!("Cannot finish installing {}: the completed install's progress record is missing.", label(&session)),
-    ))?;
+    .ok_or_else(|| {
+        ErrorBody::with_participant_failed_detail(
+            ParticipantFailedDetail::new("the completed install's progress record is missing"),
+            format!(
+                "Cannot finish installing {}: the completed install's progress record is missing.",
+                label(&session)
+            ),
+        )
+    })?;
     crash::point("activate facts released").await;
     tracing::info!(
         cut = %cut,

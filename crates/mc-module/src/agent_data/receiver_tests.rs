@@ -67,6 +67,7 @@ struct Shared {
     door: Mutex<Door>,
     ready_participants: Mutex<Vec<String>>,
     transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
+    view_offers: std::sync::atomic::AtomicUsize,
     registry: Mutex<Option<Value>>,
     local_move_list: Mutex<Option<Vec<u8>>>,
 }
@@ -79,6 +80,7 @@ impl Shared {
             door: Mutex::new(self.door.lock().unwrap().clone()),
             ready_participants: Mutex::new(self.ready_participants.lock().unwrap().clone()),
             transcript: Mutex::new(self.transcript.lock().unwrap().clone()),
+            view_offers: Default::default(),
             registry: Mutex::new(self.registry.lock().unwrap().clone()),
             local_move_list: Mutex::new(self.local_move_list.lock().unwrap().clone()),
         }
@@ -119,25 +121,32 @@ impl RunnerClient for Mover {
         if all.is_empty() {
             return Ok(ReadPage::new(vec![], Head::new()));
         }
-        let Select::After {
-            after_ordinal,
-            limit,
-        } = request.select
-        else {
-            return Err(ClientError::new(
-                "expected an ordinal read for search catch-up",
-            ));
-        };
         let mut head = Head::new();
         head.newest = all
             .last()
             .map(|e| Cursor::new(e.ordinal, e.mid.clone(), e.digest.clone()));
-        let rows = all
-            .iter()
-            .filter(|e| e.ordinal > after_ordinal.unwrap_or(0))
-            .take(limit.map_or(usize::MAX, |n| n as usize))
-            .cloned()
-            .collect();
+        let rows = match request.select {
+            Select::After {
+                after_ordinal,
+                limit,
+                ..
+            } => all
+                .iter()
+                .filter(|e| e.ordinal > after_ordinal.unwrap_or(0))
+                .take(limit.map_or(usize::MAX, |n| n as usize))
+                .cloned()
+                .collect(),
+            Select::Mids { mids, .. } => all
+                .iter()
+                .filter(|entry| mids.contains(&entry.mid))
+                .cloned()
+                .collect(),
+            _ => {
+                return Err(ClientError::new(
+                    "read selection not scripted in this fixture",
+                ))
+            }
+        };
         Ok(ReadPage::new(rows, head))
     }
     async fn apply_view(
@@ -145,6 +154,9 @@ impl RunnerClient for Mover {
         _: &SessionRef,
         _: ApplyViewRequest,
     ) -> Result<ApplyViewAnswer, ClientError> {
+        self.0
+            .view_offers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(ApplyViewAnswer::Accepted)
     }
     async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
@@ -1978,6 +1990,9 @@ async fn import_refuses_a_cut_without_the_session_that_an_id_names() {
 
 #[path = "crash_tests.rs"]
 mod crash_tests;
+
+#[path = "takeover_tests.rs"]
+mod takeover_tests;
 
 #[cfg(feature = "context-db-timing")]
 #[path = "install_lock_tests.rs"]

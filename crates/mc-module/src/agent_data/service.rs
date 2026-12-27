@@ -204,6 +204,8 @@ pub(crate) enum After {
     Activated(SessionRef, String),
     /// Remove SQLite holds after the journal that owned them was changed.
     ClearOutgoing(PathBuf, Vec<(SessionRef, String)>),
+    /// Drop backup comparisons after the real move comparison is durable.
+    ClearRestoredBaselines(PathBuf, Vec<SessionRef>),
     LegacyProjectRows,
 }
 
@@ -214,6 +216,32 @@ async fn carry_out<H: Host>(host: &H, after: Vec<After>) {
             After::Resume(session) => host.resume(&session),
             After::ClearOutgoing(db, holds) => {
                 super::source::clear_outgoing(host.journal(), &db, holds).await
+            }
+            After::ClearRestoredBaselines(db, sessions) => {
+                if let Err(error) = super::source::blocking(&db, move |conn| {
+                    let mut present = Vec::new();
+                    for session in sessions {
+                        if super::restored_baseline::read(conn, &session.harness, &session.session)
+                            .map_err(|error| error.to_string())?
+                            .is_some()
+                        {
+                            present.push(session);
+                        }
+                    }
+                    if present.is_empty() {
+                        return Ok(());
+                    }
+                    let tx = conn.transaction().map_err(|error| error.to_string())?;
+                    for session in present {
+                        super::restored_baseline::remove(&tx, &session.harness, &session.session)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    tx.commit().map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    tracing::warn!(error = %error.message, "ck-mc: could not clear backup baselines superseded by an agent-data move");
+                }
             }
             After::Forget(session, cut) => {
                 tracing::info!(

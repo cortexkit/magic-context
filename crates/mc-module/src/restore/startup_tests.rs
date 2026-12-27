@@ -232,6 +232,9 @@ fn restart_after_each_restore_boundary_matches_an_uninterrupted_takeover() {
         Boundary::StoresOpened,
         Boundary::ContextTakenOver,
         Boundary::SessionsTakenOver,
+        Boundary::BackupMovesSettled,
+        Boundary::BaselinesRecorded,
+        Boundary::ReleasesRecorded,
     ] {
         let f = Fixture::new();
         seed(&f);
@@ -252,7 +255,11 @@ fn restart_after_each_restore_boundary_matches_an_uninterrupted_takeover() {
             progress.is_some(),
             matches!(
                 boundary,
-                Boundary::ContextTakenOver | Boundary::SessionsTakenOver
+                Boundary::ContextTakenOver
+                    | Boundary::SessionsTakenOver
+                    | Boundary::BackupMovesSettled
+                    | Boundary::BaselinesRecorded
+                    | Boundary::ReleasesRecorded
             )
         );
         drop(f.start(NOW, |_| ()).unwrap());
@@ -262,6 +269,89 @@ fn restart_after_each_restore_boundary_matches_an_uninterrupted_takeover() {
         );
         assert_eq!(taken_over_rows(&f), expected, "cut at {boundary:?}");
     }
+}
+
+#[test]
+fn a_bad_backup_row_gets_no_baseline_and_an_ordinary_restart_writes_nothing() {
+    let f = Fixture::new();
+    let db = crate::sqlite_checkpoint::open_context(&f.context(), Default::default()).unwrap();
+    db.execute_batch(
+        "INSERT INTO compartments(session_id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,importance,created_at,harness)
+         VALUES ('good',1,1,2,'a','b','a title','a summary','short',60,1,'pi'),
+                ('unreadable',1,1,2,'a','b','a title','a summary',x'fe',60,1,'pi');"
+    ).unwrap();
+    drop(db);
+    f.handoff();
+    let (context, store) = f.start(NOW, |_| ()).unwrap();
+    context.with_connection(|db| {
+        use crate::agent_data::restored_baseline::read;
+        assert!(read(db, "pi", "good")
+            .unwrap()
+            .unwrap()
+            .starts_with("project-neutral-v1:"));
+        assert_eq!(read(db, "pi", "unreadable").unwrap(), None);
+    });
+    drop((context, store));
+    // The usual session-store open writes its user_version pragma even when
+    // no restore is pending. Compare its rows and the take-over metadata.
+    let rows = taken_over_rows(&f);
+    let paths = [f.context(), crate::agent_data::journal::path(&f.context())];
+    let before = paths.each_ref().map(|path| fs::read(path).ok());
+    drop(
+        f.start(NOW + 100, |_| panic!("a finished restore ran again"))
+            .unwrap(),
+    );
+    assert_eq!(paths.each_ref().map(|path| fs::read(path).ok()), before);
+    assert_eq!(taken_over_rows(&f), rows);
+}
+
+#[test]
+#[ignore = "synthetic restore timing; run explicitly"]
+fn measure_takeover_of_1500_restored_chats() {
+    let f = Fixture::new();
+    let mut db = crate::sqlite_checkpoint::open_context(&f.context(), Default::default()).unwrap();
+    let tx = db.transaction().unwrap();
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO compartments(session_id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,importance,created_at,harness)
+             VALUES (?1,?2,?3,?4,?5,?6,'A synthetic summary',?7,'Short summary',60,1,'pi')"
+        ).unwrap();
+        let body = "A synthetic summary used to measure a restored chat. ".repeat(12);
+        for chat in 0..1500 {
+            let name = format!("invented-{chat}");
+            for sequence in 1..=if chat < 20 { 2000 } else { 1 } {
+                insert
+                    .execute(params![
+                        name,
+                        sequence,
+                        sequence * 10,
+                        sequence * 10 + 9,
+                        format!("a{sequence}"),
+                        format!("b{sequence}"),
+                        body
+                    ])
+                    .unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    drop(db);
+    f.handoff();
+    let started = std::time::Instant::now();
+    let (context, _) = f.start(NOW, |_| ()).unwrap();
+    let elapsed = started.elapsed();
+    context.with_connection(|db| {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM context_store_meta WHERE key LIKE 'restored_baseline:%'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1500
+        );
+    });
+    eprintln!("take-over of 1500 chats / 41480 summaries: {elapsed:?}");
 }
 
 #[test]
@@ -278,7 +368,9 @@ fn a_second_start_does_not_skip_the_cron_slot_chosen_by_the_first_start() {
     assert!(cut.is_err());
     let before = taken_over_rows(&f);
     drop(f.start(NOW + 7_200_000, |_| ()).unwrap());
-    assert_eq!(taken_over_rows(&f)[..4], before[..4]);
+    let after = taken_over_rows(&f);
+    assert_eq!(after[..3], before[..3]);
+    assert!(before[3].iter().all(|row| after[3].contains(row)));
 }
 
 fn old_context(f: &Fixture) {

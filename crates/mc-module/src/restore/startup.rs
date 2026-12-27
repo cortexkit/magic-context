@@ -12,6 +12,7 @@ use crate::{context_db, context_store_startup, storage_paths, store};
 use super::{dreams, keep, read_only};
 
 pub(crate) const STORE_UNREADABLE: &str = "store_unreadable";
+pub(crate) const FONSO_NOT_MADE_HERE: &str = "fonso_not_made_here";
 type Stores = (context_db::ContextDb, store::Store);
 
 /// A checked handoff. Reading it does not open either store.
@@ -48,7 +49,10 @@ pub(super) enum Boundary {
     StoresOpened,
     ContextTakenOver,
     SessionsTakenOver,
+    BackupMovesSettled,
     Kept(keep::Boundary),
+    BaselinesRecorded,
+    ReleasesRecorded,
 }
 
 #[cfg(test)]
@@ -176,7 +180,7 @@ pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> 
 }
 
 #[derive(Debug)]
-pub(super) struct Stopped;
+pub(crate) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -238,6 +242,40 @@ fn finish_at(
             return Err("one of the store versions cannot be opened".into());
         }
 
+        let key = match &restored.handoff.restore_run {
+            Some(run) => format!("restore:run:{run}"),
+            None => format!("restore:document:{}", restored.handoff.document_sha256()?),
+        };
+        let scratch = context
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let undo = restored.handoff.undo.as_deref().map(Path::new);
+        let releases = undo.map_or_else(Vec::new, |undo| {
+            crate::agent_data::journal::read_releases(&undo.join(storage_paths::CONTEXT_DB))
+        });
+        let overlaps = || -> keep::Result<bool> {
+            match undo.filter(|_| !restored.handoff.this_computer) {
+                Some(undo) => keep::owned_overlap(
+                    (context, &sessions_path),
+                    undo,
+                    scratch,
+                    &key,
+                    &progress,
+                    (lost, &releases),
+                ),
+                None => Ok(false),
+            }
+        };
+        let current = context_version == i64::from(context_db::SCHEMA_VERSION)
+            && sessions_version == store::SCHEMA_VERSION;
+        let local_fonso = "a chat in the backup belongs to a Fonso on this computer";
+        // A store already at the current version can be checked without even
+        // the routine SQLite writes that go with opening for service.
+        if current && overlaps()? {
+            code = FONSO_NOT_MADE_HERE;
+            return Err(local_fonso.into());
+        }
         let db =
             keep::space::opening(context_store_startup::open_reporting(context, &|version| {
                 // Progress is advisory; the durable commits and the final reply
@@ -252,12 +290,12 @@ fn finish_at(
         }
         reached(Boundary::StoresOpened);
         check_stop()?;
-
+        if !current && overlaps()? {
+            code = FONSO_NOT_MADE_HERE;
+            return Err(local_fonso.into());
+        }
+        check_stop()?;
         let now = now();
-        let key = match &restored.handoff.restore_run {
-            Some(run) => format!("restore:run:{run}"),
-            None => format!("restore:document:{}", restored.handoff.document_sha256()?),
-        };
         if dreams::take_over(&db, &key, now)? {
             progress.worked(1, Some(2), What::RECORDS);
         }
@@ -269,18 +307,22 @@ fn finish_at(
         }
         reached(Boundary::SessionsTakenOver);
         check_stop()?;
+        // A partly installed chat can have no context rows until its next
+        // batch. Finish the backup's moves before deciding which chats came
+        // only from undo.
+        let omitted = keep::settle_backup_moves(&db, &store, &key, &releases, check_stop)?;
+        reached(Boundary::BackupMovesSettled);
+        check_stop()?;
         if restored.handoff.undo.is_some() {
             code = keep::KEPT_NOT_WRITTEN;
         }
         keep::carry(
             &db,
             &store,
+            &releases,
             keep::Carry {
                 progress: &progress,
-                scratch: context
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
+                scratch,
                 key: &key,
                 now,
                 lost,
@@ -294,6 +336,19 @@ fn finish_at(
                 crate::sqlite_checkpoint::flush_restored_session_upgrade(conn)
             })?;
         }
+        let reset = keep::record_baselines(
+            &db,
+            &store,
+            &key,
+            &progress,
+            (&releases, &omitted),
+            check_stop,
+        )?;
+        reached(Boundary::BaselinesRecorded);
+        check_stop()?;
+        crate::agent_data::journal::carry_releases(context, &releases, reset)?;
+        reached(Boundary::ReleasesRecorded);
+        check_stop()?;
         restored.done()?;
         Ok((db, store))
     };

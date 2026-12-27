@@ -20,6 +20,7 @@ macro_rules! without_values {
             PROJECT_WITHOUT_CHATS,
             RESTORED_STORE_UNREADABLE,
             RESTORED_KEPT_NOT_WRITTEN,
+            RESTORED_FONSO_NOT_MADE_HERE,
         ]);
 
         $(pub(crate) fn $code() -> Entry {
@@ -59,6 +60,12 @@ const RESTORED_KEPT_NOT_WRITTEN: Definition = Definition::new(
     crate::restore::KEPT_NOT_WRITTEN,
     "disk",
     "The backup couldn’t be restored without losing work you made on this computer. Your previous data is kept.",
+);
+
+const RESTORED_FONSO_NOT_MADE_HERE: Definition = Definition::new(
+    crate::restore::FONSO_NOT_MADE_HERE,
+    "disk",
+    "A Fonso on this computer came from the computer in the backup, so the backup can't be brought back here.",
 );
 
 pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {

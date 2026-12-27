@@ -38,6 +38,11 @@
       "about": "Stored information for the chat could not be read. Try opening the same view again later."
     },
     {
+      "code": "fonso_not_made_here",
+      "group": "disk",
+      "about": "A Fonso on this computer came from the computer in the backup, so the backup can't be brought back here."
+    },
+    {
       "code": "function_unknown",
       "group": "update",
       "about": "The requested function is not part of this version of the module. Check for an update."

@@ -430,6 +430,10 @@ pub(crate) async fn export<H: Host>(
         items.push(ExportedItem::new(&one.session_ref, one.end));
         baselines.push((one.clone(), baseline));
     }
+    let names = baselines
+        .iter()
+        .map(|(one, _)| SessionRef::new(&one.runner, &one.harness, &one.session))
+        .collect();
     Ok(Done {
         reply: canonical(&ExportReply::new(items)),
         edit: Box::new(move |contents, _| {
@@ -440,7 +444,7 @@ pub(crate) async fn export<H: Host>(
             }
             Ok(())
         }),
-        after: Vec::new(),
+        after: vec![After::ClearRestoredBaselines(db, names)],
     })
 }
 
@@ -1202,8 +1206,8 @@ fn held_elsewhere(
     None
 }
 
-/// Stop naming the session frozen by `cut`, and drop its entry when no
-/// move names it any more.
+/// Lift this cut's freeze, keeping any release or real move baseline. A
+/// backup's baseline stays in SQLite and does not keep a move entry alive.
 fn lift(contents: &mut Contents, session: &SessionRef, cut: &str) {
     contents.sessions.retain_mut(|entry| {
         if entry.runner == session.runner
@@ -1258,7 +1262,7 @@ pub(crate) fn reserve(
 
 /// Make every fact reserved under `key` `retryable` again. One statement,
 /// so it is one transaction, and repeating it changes nothing.
-fn release_reservation(conn: &mut Connection, key: &str) -> Result<usize, String> {
+pub(super) fn release_reservation(conn: &Connection, key: &str) -> Result<usize, String> {
     conn.execute(
         "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
          WHERE state = 'in_flight' AND reserved_stage_key = ?1",

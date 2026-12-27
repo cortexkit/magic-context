@@ -1,10 +1,14 @@
 //! Carry the previous stores' work into a placed backup, before it can serve.
 
+mod baseline;
 mod context;
 mod deleted;
 mod memories;
+mod overlap;
 mod plan;
 mod records;
+pub(super) use baseline::{record_baselines, settle_backup_moves};
+pub(super) use overlap::owned_overlap;
 pub(crate) use records::Notice;
 pub(super) mod run;
 mod sessions;
@@ -23,12 +27,13 @@ use cortexkit_restore::What;
 use rusqlite::Connection;
 
 use super::startup::Stopped;
+use crate::agent_data::journal::SessionEntry;
 use crate::sqlite_checkpoint::durable_commits;
 use crate::{context_db::ContextDb, storage_paths, store::Store};
 
 pub(crate) const KEPT_NOT_WRITTEN: &str = "kept_not_written";
 type Fault = Box<dyn std::error::Error + Send + Sync>;
-type Result<T> = std::result::Result<T, Fault>;
+pub(super) type Result<T> = std::result::Result<T, Fault>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Boundary {
@@ -53,6 +58,7 @@ pub(super) struct Carry<'a, S, R> {
 pub(super) fn carry(
     db: &ContextDb,
     store: &Store,
+    releases: &[SessionEntry],
     work: Carry<'_, impl Fn() -> std::result::Result<(), Stopped>, impl Fn(Boundary)>,
 ) -> Result<()> {
     let restored = work.progress.restored;
@@ -60,13 +66,13 @@ pub(super) fn carry(
         return Ok(());
     };
     let key = format!("{}:kept", work.key);
-    let moved = crate::agent_data::journal::carry_releases(
-        &undo.join(storage_paths::CONTEXT_DB),
-        &work.scratch.join(storage_paths::CONTEXT_DB),
-    )?
-    .into_iter()
-    .map(|(harness, session)| plan::Chat { harness, session })
-    .collect();
+    let moved = releases
+        .iter()
+        .map(|entry| plan::Chat {
+            harness: entry.harness.clone(),
+            session: entry.session.clone(),
+        })
+        .collect();
     let finished = db.with_connection(|conn| plan::read::<bool>(conn, &format!("{key}:done")))?;
     if finished == Some(true) {
         return Ok(());

@@ -322,6 +322,32 @@ pub(super) fn finish_chat(conn: &Connection, key: &str) -> Result<bool, String> 
     Ok(updated == 1)
 }
 
+/// Finish the context half only after the old runner state has been cleared.
+pub(super) fn release_chat(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+    cut: &str,
+    plan: &str,
+) -> Result<Option<usize>, String> {
+    let released = tx
+        .execute(
+            &format!(
+                "UPDATE memory_pending_facts SET state = 'retryable', reserved_stage_key = NULL
+             WHERE state = 'in_flight' AND reserved_stage_key = ?3 AND publication_id IN ({})",
+                moved::publications()
+            ),
+            params![session, harness, moved::reservation(cut)],
+        )
+        .map_err(|error| error.to_string())?;
+    if !finish_chat(tx, plan)? {
+        return Ok(None);
+    }
+    crate::retire::rows::unname_plan(tx, &[session.to_owned()], plan)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(released))
+}
+
 /// Check that this store can hold every row of `incoming`: each carried
 /// column exists, and none of the store's NOT NULL columns is null in the
 /// body. The decoder already checked the rows against the moved list.

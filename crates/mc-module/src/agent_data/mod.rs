@@ -35,6 +35,8 @@ pub mod moved;
 pub(crate) mod outgoing;
 pub mod receiver;
 pub mod resolve;
+pub(crate) mod restore;
+pub(crate) mod restored_baseline;
 pub mod service;
 pub mod snapshot;
 pub mod source;

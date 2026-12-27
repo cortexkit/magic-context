@@ -977,6 +977,17 @@ impl Session {
             %statement_stamp,
             "ck-mc: session: setup"
         );
+        if let Some(db) = &self.db {
+            if let Err(error) = db.with_connection(|conn| {
+                crate::agent_data::restored_baseline::used(
+                    conn,
+                    &self.key.harness,
+                    &self.key.session,
+                )
+            }) {
+                tracing::warn!(session = %self.key.session, %error, "ck-mc: could not clear the backup baseline of a session in use");
+            }
+        }
         // Summaries a resume could not read again are read first; until
         // then the Setup takes nothing (the worker holds it meanwhile).
         if !self.summaries_ready() {
