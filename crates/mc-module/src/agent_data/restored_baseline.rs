@@ -47,9 +47,20 @@ pub(crate) fn remove(conn: &Connection, harness: &str, session: &str) -> rusqlit
         .execute([key(harness, session)])
 }
 
+/// Every deleted chat asks this, and hardly any came back with a backup, so
+/// it looks first: a DELETE without a row is a commit all the same.
 pub(crate) fn remove_chat(conn: &Connection, session: &str) -> rusqlite::Result<usize> {
     let stem = format!("{PREFIX}{}", serde_json::json!(session));
-    remove_range(conn, &format!("{stem}:"), &format!("{stem};"))
+    let (start, end) = (format!("{stem}:"), format!("{stem};"));
+    let there: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key >= ?1 AND key < ?2)",
+        [&start, &end],
+        |row| row.get(0),
+    )?;
+    if !there {
+        return Ok(0);
+    }
+    remove_range(conn, &start, &end)
 }
 
 /// The chat is in use here, so its rows no longer count as the backup's.
