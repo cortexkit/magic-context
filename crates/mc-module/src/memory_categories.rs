@@ -15,6 +15,9 @@ use serde_json::Value;
 
 use crate::memory_profile::{MemoryContext, Profile};
 
+/// How the line that names a session's categories begins (`Categories::guide`).
+pub(crate) const GUIDE_START: &str = "Categories for `ctx_memory`";
+
 /// What a category's memories are about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
@@ -214,18 +217,15 @@ impl Categories {
             .collect();
         let mut parts = Vec::new();
         if !facts.is_empty() {
-            parts.push(format!(
-                "Categories for `ctx_memory`: {}.",
-                facts.join(", ")
-            ));
+            parts.push(format!("{GUIDE_START}: {}.", facts.join(", ")));
         }
         if !about_person.is_empty() {
-            let more = if parts.is_empty() {
-                "Categories for `ctx_memory` with level \"global\""
+            let start = if parts.is_empty() {
+                format!("{GUIDE_START} with level \"global\"")
             } else {
-                "With level \"global\" also"
+                "With level \"global\" also".to_owned()
             };
-            parts.push(format!("{more}: {}.", about_person.join(", ")));
+            parts.push(format!("{start}: {}.", about_person.join(", ")));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     }

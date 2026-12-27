@@ -414,7 +414,7 @@ async fn a_quiet_chat_brought_back_gets_the_text_of_its_pack_first() {
 async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
     let fixture = Fixture::new(Reply::NoPin);
     let module = fixture.start();
-    fixture.setup(&module).await;
+    set_up(&fixture, &module, &[&fixture.route]).await;
     let stale_folder = "/0-deleted-agent-worktree";
     let rows: Vec<Value> = serde_json::from_str(include_str!(
         "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
@@ -425,7 +425,7 @@ async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
     stale.session.session = "stale-worktree".into();
     stale.project.as_mut().unwrap().root = stale_folder.into();
     stale.workdir = Some(stale_folder.into());
-    fixture.setup_route(&module, &stale).await;
+    set_up(&fixture, &module, &[&stale]).await;
     assert_eq!(
         saved(&module, &fixture.route.session).profile.state,
         "resolved"
@@ -461,9 +461,7 @@ async fn an_unanswered_folder_still_follows_and_can_answer_next_round() {
     let first = "/0-unanswered-worktree";
     other.project.as_mut().unwrap().root = first.into();
     other.workdir = Some(first.into());
-    for route in [&fixture.route, &other] {
-        fixture.setup_route(&module, route).await;
-    }
+    set_up(&fixture, &module, &[&fixture.route, &other]).await;
     fixture.folder_reply(first, None);
     fixture.record(blocked_record(&compiled(1)));
     let before = fixture.reads().0;
@@ -697,6 +695,17 @@ async fn a_fact_about_the_person_waits_for_entorhinals_first_answer() {
     tokio::time::advance(Duration::from_secs(60)).await;
     observe().await.unwrap();
     assert_eq!(observed(), 1);
+}
+
+/// Setups for a test with several chats: the paused clock must not jump over
+/// the quiet time of the first one while the next one still reads.
+async fn set_up(fixture: &Fixture, module: &Module<Client>, routes: &[&Route]) {
+    crate::embedding::circuit_tests::with_running_clock("the Setups", async {
+        for route in routes {
+            fixture.setup_route(module, route).await;
+        }
+    })
+    .await;
 }
 
 async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {

@@ -425,6 +425,17 @@ async fn an_expired_budget_never_upgrades_the_hold() {
 /// to what it keeps of the session) is discarded by the move like a parked
 /// one. It is another runner's worker of that name, so the new chat itself
 /// has no saved state the mover would find occupied.
+/// Let a chat's work end. Indexing and saving run on real threads: a paused
+/// clock that jumps while they work would end the chat as a quiet one.
+async fn settled(fixture: &Fixture, chat: &SessionRef) {
+    crate::embedding::circuit_tests::with_running_clock("the chat's work", async {
+        fixture.module.idle(chat).await.unwrap();
+        fixture.module.search_idle(chat).await.unwrap();
+        fixture.module.flush_app_snapshots().await;
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
     let _serial = SERIAL.lock().await;
@@ -434,7 +445,7 @@ async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
     setup.statement_epoch = Some("epoch".into());
     setup.statement_seq = Some(1);
     fixture.module.setup(route(quiet.clone()), setup).unwrap();
-    fixture.module.idle(&quiet).await.unwrap();
+    settled(&fixture, &quiet).await;
     // A worker goes quiet only once the runner reports the view it was
     // offered as applied: the runner says so in a notice.
     *fixture.lists.applied.lock().unwrap() = fixture.lists.offered.lock().unwrap().last().cloned();
@@ -458,14 +469,7 @@ async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
         .as_ref()
         .map(cortexkit_role_compaction::view::View::applied);
     fixture.module.notice(&quiet, notice).unwrap();
-    fixture.module.idle(&quiet).await.unwrap();
-    // Indexing and saving run on real threads, and their results reach the
-    // worker as jobs: let them end before the quiet time starts.
-    crate::embedding::circuit_tests::without_auto_advance("quiet work", async {
-        fixture.module.search_idle(&quiet).await.unwrap();
-        fixture.module.flush_app_snapshots().await;
-    })
-    .await;
+    settled(&fixture, &quiet).await;
     // Past the worker's quiet time with no job.
     tokio::time::sleep(std::time::Duration::from_secs(11 * 60)).await;
     assert!(

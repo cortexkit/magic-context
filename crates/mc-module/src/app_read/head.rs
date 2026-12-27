@@ -512,7 +512,13 @@ fn memory_items(text: &str, counter: Counter) -> Option<Vec<Value>> {
         item["len"] = json!(rendered.len());
         cursor = start + rendered.len();
     }
-    (!items.is_empty()).then_some(items)
+    // A project without memories shows only the line that names the categories.
+    let known_empty = || {
+        text.lines().skip(1).all(|line| {
+            line.starts_with("</") || line.starts_with(crate::memory_categories::GUIDE_START)
+        })
+    };
+    (!items.is_empty() || known_empty()).then_some(items)
 }
 
 #[path = "head_section.rs"]

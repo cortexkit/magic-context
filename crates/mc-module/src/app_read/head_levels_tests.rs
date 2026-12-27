@@ -242,7 +242,13 @@ fn the_line_that_names_the_categories_is_no_memory() {
     let counter = Counter::for_model(None);
     let line = "Categories for `ctx_memory`: NAMING (a naming convention).";
     let only = format!("<project-memory>\n{line}\n</project-memory>");
-    assert_eq!(memory_items(&only, counter), None);
+    assert_eq!(
+        memory_items(&only, counter),
+        Some(Vec::new()),
+        "no memories"
+    );
+    let unknown = "<project-memory>\nSomething else.\n</project-memory>";
+    assert_eq!(memory_items(unknown, counter), None);
     let text =
         format!("<project-memory>\n{line}\n<NAMING>\n#3: snake case\n</NAMING>\n</project-memory>");
     let items = memory_items(&text, counter).unwrap();

@@ -410,7 +410,7 @@
         "managed": true,
         "messages": [
           {
-            "bytes": 35,
+            "bytes": 399,
             "sections": [
               {
                 "bytes": 35,
@@ -418,10 +418,18 @@
                 "items": [],
                 "kind": "history",
                 "tokens": 9
+              },
+              {
+                "bytes": 362,
+                "index": 1,
+                "items": [],
+                "kind": "memory",
+                "level": "project",
+                "tokens": 103
               }
             ],
             "slot": "baseline",
-            "tokens": 9
+            "tokens": 114
           },
           {
             "bytes": 90,
@@ -620,7 +628,7 @@
         "managed": true,
         "messages": [
           {
-            "bytes": 35,
+            "bytes": 399,
             "sections": [
               {
                 "bytes": 35,
@@ -628,10 +636,18 @@
                 "items": [],
                 "kind": "history",
                 "tokens": 9
+              },
+              {
+                "bytes": 362,
+                "index": 1,
+                "items": [],
+                "kind": "memory",
+                "level": "project",
+                "tokens": 103
               }
             ],
             "slot": "baseline",
-            "tokens": 9
+            "tokens": 114
           },
           {
             "bytes": 90,
