@@ -44,10 +44,7 @@ test("blank lines above a copied log call leave generated output byte-identical"
     expect(shifted).not.toBe(source);
     try {
         createRustSourceRoots(root);
-        for (const directory of [
-            "packages/plugin/src/shared",
-            "packages/pi-plugin/src",
-        ])
+        for (const directory of ["packages/plugin/src/shared", "packages/pi-plugin/src"])
             mkdirSync(join(root, directory), { recursive: true });
         writeFileSync(join(root, path), source);
         const original = generateIssueLogTemplates(root);

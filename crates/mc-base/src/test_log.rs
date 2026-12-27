@@ -146,6 +146,10 @@ pub fn capture() -> Capture {
 pub struct ThreadLog(Sink);
 
 impl ThreadLog {
+    #[allow(
+        clippy::new_without_default,
+        reason = "Installs the process-wide test subscriber"
+    )]
     pub fn new() -> Self {
         install();
         Self(Sink::default())
