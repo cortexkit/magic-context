@@ -29,6 +29,26 @@ pub(crate) async fn without_auto_advance<T>(
     result
 }
 
+/// The same for work that also waits for short timers of its own: the clock
+/// runs at most twenty times as fast as real time, so it can't jump to a
+/// distant deadline while real threads still work.
+pub(crate) async fn with_running_clock<T>(
+    what: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    without_auto_advance(what, async {
+        tokio::pin!(work);
+        loop {
+            let tick = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1)));
+            tokio::select! {
+                result = &mut work => return result,
+                _ = tick => tokio::time::advance(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+}
+
 /// A real endpoint that can stall before headers or after sending headers.
 pub(crate) struct Endpoint {
     pub(crate) url: String,

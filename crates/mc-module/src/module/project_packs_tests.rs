@@ -700,12 +700,17 @@ async fn a_fact_about_the_person_waits_for_entorhinals_first_answer() {
 }
 
 async fn refresh(module: &Module<Client>, keys: &[&SessionRef]) {
-    module.observe_workspace_reads();
-    module.registry_changed();
-    module.pack_follow_reads_finished().await;
-    for key in keys {
-        module.idle_foreground(key).await.unwrap();
-    }
+    // The reads run on real threads. While the runtime only waits for them,
+    // the paused clock would jump on and end the chats as quiet ones.
+    crate::embedding::circuit_tests::with_running_clock("the pack refresh", async {
+        module.observe_workspace_reads();
+        module.registry_changed();
+        module.pack_follow_reads_finished().await;
+        for key in keys {
+            module.idle_foreground(key).await.unwrap();
+        }
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1169,17 +1174,18 @@ async fn setup_waits_only_two_seconds_and_never_stores_loading() {
         saved(&module, &fixture.route.session).profile.state,
         "unavailable"
     );
-    let reply = module
-        .inner
-        .app_read
-        .read(
+    // Hold the clock: the load gives up after a while.
+    let reply = crate::embedding::circuit_tests::without_auto_advance(
+        "the app read",
+        module.inner.app_read.read(
             "session_data.read",
             json!({
                 "section":"meta","session":fixture.route.session,
             }),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(reply["row"]["memory_packs"]["project"]["state"], "loading");
     let ctx = tokio::time::Instant::now();
     assert!(fixture.write(&module).await.is_err());

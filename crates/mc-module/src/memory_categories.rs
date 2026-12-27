@@ -193,12 +193,9 @@ impl Categories {
     }
 
     /// The line that tells the agent which categories a write may name. They
-    /// are the profile's, so no tool text can list them. `None` when the
-    /// session may not write memories.
+    /// are the profile's, so no tool text can list them. Shown only to a
+    /// session that may write memories (`Session::guide_at`).
     pub(crate) fn guide(&self) -> Option<String> {
-        if self.refused().is_some() {
-            return None;
-        }
         let one_line = |text: &str| {
             crate::memory::escape_content(&text.split_whitespace().collect::<Vec<_>>().join(" "))
         };

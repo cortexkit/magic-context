@@ -590,7 +590,7 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
         super::run::ask(Some("rr_fixture"), crate::MODULE_ID, move |run, limit| {
             assert_eq!(run, "rr_fixture");
             assert_eq!(limit, std::time::Duration::from_secs(10));
-            std::future::ready(Ok::<_, &'static str>(answer.clone()))
+            std::future::ready(Ok::<_, &'static str>(Ok(answer.clone())))
         })
     };
     let mut no_ids = response("running");
@@ -610,14 +610,14 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
         (ask(no_ids).await, true),
         (
             super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |_, _| {
-                std::future::pending::<Result<serde_json::Value, &'static str>>()
+                std::future::pending::<Result<super::run::Answer, &'static str>>()
             })
             .await,
             true,
         ),
         (
             super::run::ask(Some("rr_unknown"), crate::MODULE_ID, |_, _| {
-                std::future::ready(Err::<serde_json::Value, _>("run_unknown"))
+                std::future::ready(Ok::<_, &'static str>(Err("run_unknown".to_owned())))
             })
             .await,
             true,

@@ -459,6 +459,13 @@ async fn a_quiet_worker_of_the_chats_is_discarded_by_the_move() {
         .map(cortexkit_role_compaction::view::View::applied);
     fixture.module.notice(&quiet, notice).unwrap();
     fixture.module.idle(&quiet).await.unwrap();
+    // Indexing and saving run on real threads, and their results reach the
+    // worker as jobs: let them end before the quiet time starts.
+    crate::embedding::circuit_tests::without_auto_advance("quiet work", async {
+        fixture.module.search_idle(&quiet).await.unwrap();
+        fixture.module.flush_app_snapshots().await;
+    })
+    .await;
     // Past the worker's quiet time with no job.
     tokio::time::sleep(std::time::Duration::from_secs(11 * 60)).await;
     assert!(

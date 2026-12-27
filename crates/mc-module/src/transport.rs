@@ -547,14 +547,20 @@ impl SharedConsumer {
         }
     }
 
-    /// What the service knows about a run of `ck restore`. A service that is
-    /// too old for it answers with an error.
-    pub async fn restore_run(&self, run: String, limit: Duration) -> Result<Value, String> {
+    /// What the service knows about a run of `ck restore`, or its refusal: it
+    /// doesn't know the run, or is too old for restores. The outer error says
+    /// that nobody answered.
+    pub async fn restore_run(
+        &self,
+        run: String,
+        limit: Duration,
+    ) -> Result<crate::restore::Answer, String> {
         let consumer = self.get().await?;
-        consumer
-            .restore_run(&run, limit)
-            .await
-            .map_err(|error| error.to_string())
+        match consumer.restore_run(&run, limit).await {
+            Ok(reply) => Ok(Ok(reply)),
+            Err(error @ subc_client_rs::CallError::Module(_)) => Ok(Err(error.to_string())),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     #[doc(hidden)]

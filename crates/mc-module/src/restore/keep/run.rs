@@ -6,9 +6,13 @@ use cortexkit_restore::run::{Phase, RestoreRunReply};
 use cortexkit_restore::What;
 use serde_json::Value;
 
+/// What the service said about a run: the run, or why it refuses to tell.
+pub type Answer = Result<Value, String>;
+
 /// Ask after module registration with CortexKit, when an outbound connection
-/// can be opened. Without a verified plan, keep all Fonsos.
-pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Value, E>>>(
+/// can be opened. An error of `request` means that nobody answered, and only
+/// then it asks again. Without a verified plan, keep all Fonsos.
+pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Answer, E>>>(
     run: Option<&str>,
     module: &str,
     mut request: impl FnMut(String, Duration) -> F,
@@ -26,7 +30,12 @@ pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Value, E>>>(
         }
         let limit = Duration::from_secs(10).min(deadline - start);
         match timeout(limit, request(run.to_owned(), limit)).await {
-            Ok(Ok(reply)) => return lost_fonsos(reply, run, module),
+            Ok(Ok(Ok(reply))) => return lost_fonsos(reply, run, module),
+            Ok(Ok(Err(refusal))) => {
+                // It doesn't know the run, or is too old for restores.
+                tracing::warn!(%refusal, "ck-mc: the service refused the restore plan; keeping all local Fonsos");
+                return BTreeSet::new();
+            }
             Ok(Err(error)) => last_error = Some(error.to_string()),
             Err(_) => last_error = None,
         }
@@ -42,7 +51,7 @@ pub async fn ask<E: std::fmt::Display, F: Future<Output = Result<Value, E>>>(
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn retries_without_an_answer_for_sixty_seconds_but_does_not_retry_a_stopped_run() {
+async fn retries_without_an_answer_for_sixty_seconds_but_takes_every_answer() {
     use std::{cell::Cell, future};
     use tokio::time::Instant;
 
@@ -50,25 +59,28 @@ async fn retries_without_an_answer_for_sixty_seconds_but_does_not_retry_a_stoppe
     let tries = Cell::new(0);
     let lost = ask(Some("rr_run"), crate::MODULE_ID, |_, _| {
         tries.set(tries.get() + 1);
-        future::pending::<Result<Value, &'static str>>()
+        future::pending::<Result<Answer, &'static str>>()
     })
     .await;
     assert!(lost.is_empty());
     assert_eq!(tries.get(), 6);
     assert!((Duration::from_secs(60)..Duration::from_millis(60_010)).contains(&start.elapsed()));
 
-    let start = Instant::now();
-    let tries = Cell::new(0);
-    let lost = ask(Some("rr_run"), crate::MODULE_ID, |_, _| {
-        tries.set(tries.get() + 1);
-        future::ready(Ok::<_, &'static str>(serde_json::json!({
-            "op": "restore.run", "state": "stopped", "run": "rr_run"
-        })))
-    })
-    .await;
-    assert!(lost.is_empty());
-    assert_eq!(tries.get(), 1);
-    assert!(start.elapsed().is_zero());
+    let stopped = serde_json::json!({
+        "op": "restore.run", "state": "stopped", "run": "rr_run"
+    });
+    for answer in [Ok(stopped), Err("run_unknown".to_owned())] {
+        let start = Instant::now();
+        let tries = Cell::new(0);
+        let lost = ask(Some("rr_run"), crate::MODULE_ID, |_, _| {
+            tries.set(tries.get() + 1);
+            future::ready(Ok::<_, &'static str>(answer.clone()))
+        })
+        .await;
+        assert!(lost.is_empty());
+        assert_eq!(tries.get(), 1);
+        assert!(start.elapsed().is_zero());
+    }
 }
 
 #[cfg(test)]

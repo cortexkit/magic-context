@@ -15,7 +15,7 @@
 ## Better
 
 - **A question that a Fonso asked you stays in its context together with your answer** until it's done with it. The automatic clean-up could remove both.
-- **A spending limit holds back only what it covers.** Summaries and nightly tasks that hit a limit use another model that you allow, or wait until the limit has room. They no longer ask you in the night. Your chat's program has to know this, too: OpenCode, Pi and Claude Code do with Third-Party Harnesses 0.1.1, Model Runner with one of its next versions.
+- **A spending limit holds back only what it covers.** Summaries and nightly tasks that hit a limit use another model that you allow, or wait until the limit has room. They no longer ask you in the night. The program that runs your chat has to know this, too: Third-Party Harnesses and Model Runner each learn it with one of their next versions. Until then a limit still asks you.
 - **Exact reasons instead of one English sentence.** When something in the Context pane, in Memories or in a search isn't there, the module now says why. The apps show it in your language from their next version on.
 - **Search and clean-up are faster in long chats and large projects,** and the module writes much less to the disk.
 - **The nightly review no longer holds up chats.** While it read a large project, answers of other chats could wait for seconds.
