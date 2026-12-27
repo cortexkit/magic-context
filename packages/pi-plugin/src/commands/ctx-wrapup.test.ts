@@ -46,7 +46,10 @@ import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
-import { hasRawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
+import {
+	hasRawMessageProvider,
+	setRawMessageProvider,
+} from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import * as logger from "@magic-context/core/shared/logger";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
@@ -64,6 +67,7 @@ import { resolveHistorianFromConfig } from "../index";
 import { __setPiHarnessKindForTesting } from "../pi-harness-kind";
 import { buildPiHistorianCommandOptions } from "../pi-historian-command-options";
 import { recordPiProvenFloorModel } from "../pi-proven-floor";
+import { readPiSessionMessages } from "../read-session-pi";
 import {
 	parseWrapupArgs,
 	type RegisterCtxWrapupDeps,
@@ -916,13 +920,15 @@ describe("Pi /ctx-wrapup", () => {
 	});
 
 	it.each([
-		[8, 100_000, false],
-		[24, 100, false],
-		[24, 100, true],
-	] as const)("persists tokens and covers the full target with the real Pi historian (%i messages, %i tokens, edit discarded summary: %s)", async (messageCount, historianChunkTokens, editDiscarded) => {
+		[8, 100_000, false, false],
+		[24, 100, false, false],
+		[24, 100, true, false],
+		[24, 100, false, true],
+	] as const)("persists tokens and covers the full target with the real Pi historian (%i messages, %i tokens, edit discarded summary: %s, another turn meanwhile: %s)", async (messageCount, historianChunkTokens, editDiscarded, otherTurn) => {
 		const db = createDb();
+		let endOtherTurn: (() => void) | undefined;
 		try {
-			const sessionId = `pi-wrapup-persisted-tokens-${messageCount}-${editDiscarded}`;
+			const sessionId = `pi-wrapup-persisted-tokens-${messageCount}-${editDiscarded}-${otherTurn}`;
 			const entries = branch(messageCount).map((entry, index) => ({
 				...entry,
 				message: {
@@ -932,9 +938,15 @@ describe("Pi /ctx-wrapup", () => {
 			}));
 			let editedOrdinal: number | undefined;
 			let nextChunkSawEdit = false;
+			const commandCtx = ctx(sessionId, entries);
 			const runner = {
 				harness: "pi",
 				run: mock(async (options: SubagentRunOptions) => {
+					// A turn started meanwhile registers its own reader of the session.
+					if (otherTurn)
+						endOtherTurn ??= setRawMessageProvider(sessionId, {
+							readMessages: () => readPiSessionMessages(commandCtx),
+						});
 					const model = options.model?.split("/") ?? [];
 					recordChildInvocation({
 						db,
@@ -985,12 +997,12 @@ describe("Pi /ctx-wrapup", () => {
 					runPiHistorianForWrapup: undefined,
 					historianChunkTokens,
 				}),
-				ctx(sessionId, entries),
+				commandCtx,
 				sessionId,
 				2,
 			);
 
-			expect(result).toContain("## Magic Wrapup");
+			expect(result).toContain(`Wrapped up ${messageCount - 2} messages into`);
 			expect(result).not.toContain("## Magic Wrapup — Partial");
 			if (editDiscarded) expect(nextChunkSawEdit).toBe(true);
 			expect(getLastCompartmentEndMessage(db, sessionId)).toBe(
@@ -1000,6 +1012,7 @@ describe("Pi /ctx-wrapup", () => {
 				messageCount - 2,
 			);
 			expect(getWrapupInProgressState(db, sessionId)).toBeNull();
+			endOtherTurn?.();
 			expect(hasRawMessageProvider(sessionId)).toBe(false);
 			const compartments = getCompartments(db, sessionId);
 			expect(compartments[0].startMessage).toBe(1);
@@ -1021,6 +1034,51 @@ describe("Pi /ctx-wrapup", () => {
 				cacheReadTokens: 200,
 				cacheWriteTokens: 10,
 			});
+		} finally {
+			endOtherTurn?.();
+			closeQuietly(db);
+		}
+	});
+
+	it("counts only what this wrapup added to earlier summaries", async () => {
+		const db = createDb();
+		try {
+			const sessionId = "pi-wrapup-count-after-summary";
+			appendRange(db, sessionId, 1, 6);
+			const result = await runPiWrapup(
+				pi().api,
+				deps(db),
+				ctx(sessionId, 10),
+				sessionId,
+				2,
+			);
+			expect(getLastCompartmentEndMessage(db, sessionId)).toBe(8);
+			expect(result).toContain("Wrapped up 2 messages into 1 compartments.");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("reports a partial result when the session got shorter meanwhile", async () => {
+		const db = createDb();
+		try {
+			const sessionId = "pi-wrapup-shorter-session";
+			const entries = branch(24);
+			const historian = deps(db).runPiHistorianForWrapup;
+			const result = await runPiWrapup(
+				pi().api,
+				deps(db, {
+					runPiHistorianForWrapup: mock(async (args) => {
+						await historian?.(args);
+						entries.length = 5;
+					}),
+				}),
+				ctx(sessionId, entries),
+				sessionId,
+				2,
+			);
+			expect(result).toContain("## Magic Wrapup — Partial");
+			expect(result).toContain("fewer messages than when wrapup started");
 		} finally {
 			closeQuietly(db);
 		}

@@ -402,8 +402,13 @@ export async function runPiWrapup(
 					messagesToKeep,
 					anchorRawMessageCount: initialPlan.anchorRawMessageCount,
 				});
-				targetEligibleEndOrdinal = plan.targetEligibleEndOrdinal;
 				lastEnd = getLastCompartmentEndMessage(deps.db, sessionId);
+				if (plan.anchorRawMessageCount < initialPlan.anchorRawMessageCount) {
+					// The target is counted from the newest message at the start.
+					failure = `The session has fewer messages than when wrapup started; wrapped up through message ${Math.max(0, lastEnd)}. Run /ctx-wrapup again to continue.`;
+					break;
+				}
+				targetEligibleEndOrdinal = plan.targetEligibleEndOrdinal;
 				if (lastEnd + 1 >= targetEligibleEndOrdinal) break;
 				if (!hasRunnableCompartmentWindow(plan.snapshot)) {
 					sessionLog(
@@ -563,7 +568,8 @@ export async function runPiWrapup(
 				failure = `Wrapped up through message ${finalEnd}, but no runnable wrapup boundary remained before target message ${targetEligibleEndOrdinal}. Run /ctx-wrapup again to continue.`;
 			}
 			const finalCompartmentCount = getCompartments(deps.db, sessionId).length;
-			const messagesWrapped = Math.max(0, finalEnd - startEnd);
+			// Without any compartment the last end is -1, and messages count from 1.
+			const messagesWrapped = Math.max(0, finalEnd - Math.max(0, startEnd));
 			const compartmentsCreated = Math.max(
 				0,
 				finalCompartmentCount - startCompartmentCount,

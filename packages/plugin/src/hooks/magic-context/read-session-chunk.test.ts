@@ -244,7 +244,7 @@ describe("raw message provider lifecycle", () => {
     it.each([
         "old-first",
         "new-first",
-    ])("never overwrites or restores a replaced provider (%s cleanup)", (order) => {
+    ])("reads the newest provider that is still in use (%s cleanup)", (order) => {
         const sessionId = `provider-replaced-${order}`;
         const oldCleanup = setRawMessageProvider(sessionId, provider);
         const newCleanup = setRawMessageProvider(sessionId, {
@@ -258,7 +258,7 @@ describe("raw message provider lifecycle", () => {
                 newCleanup();
             } else {
                 newCleanup();
-                expect(hasRawMessageProvider(sessionId)).toBe(false);
+                expect(getRawSessionMessageCount(sessionId)).toBe(7);
                 oldCleanup();
             }
             expect(hasRawMessageProvider(sessionId)).toBe(false);
@@ -266,6 +266,28 @@ describe("raw message provider lifecycle", () => {
             newCleanup();
             oldCleanup();
         }
+    });
+
+    it("reads a provider registered again before one that replaced it", async () => {
+        const sessionId = "provider-overlap";
+        const wrapupCleanup = setRawMessageProvider(sessionId, provider);
+        const passCleanup = setRawMessageProvider(sessionId, {
+            readMessages: () => [],
+            getMessageCount: () => 11,
+        });
+        try {
+            expect(getRawSessionMessageCount(sessionId)).toBe(11);
+            await withRawMessageProvider(sessionId, provider, async () => {
+                expect(getRawSessionMessageCount(sessionId)).toBe(7);
+            });
+            expect(getRawSessionMessageCount(sessionId)).toBe(7);
+            wrapupCleanup();
+            expect(getRawSessionMessageCount(sessionId)).toBe(11);
+        } finally {
+            passCleanup();
+            wrapupCleanup();
+        }
+        expect(hasRawMessageProvider(sessionId)).toBe(false);
     });
 
     it("does not let an old scope remove a later registration of the same object", () => {

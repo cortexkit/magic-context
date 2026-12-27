@@ -231,7 +231,12 @@ export interface BoundedRawMessageProvider {
     readServedBoundaryId?: (messageId: string) => string | null;
 }
 
-const sessionProviders = new Map<string, { provider: RawMessageProvider; scopes: number }>();
+/** The readers in use per session. The last one is read; the others wait behind it. */
+const sessionProviders = new Map<string, { provider: RawMessageProvider; scopes: number }[]>();
+
+function currentProvider(sessionId: string): RawMessageProvider | undefined {
+    return sessionProviders.get(sessionId)?.at(-1)?.provider;
+}
 
 /**
  * Map a stored compartment boundary id to the message id a request actually
@@ -239,7 +244,7 @@ const sessionProviders = new Map<string, { provider: RawMessageProvider; scopes:
  */
 export function resolveHostServedBoundaryId(sessionId: string, messageId: string): string {
     if (messageId.length === 0) return messageId;
-    return sessionProviders.get(sessionId)?.provider.readServedBoundaryId?.(messageId) ?? messageId;
+    return currentProvider(sessionId)?.readServedBoundaryId?.(messageId) ?? messageId;
 }
 
 /** Whether this session has an explicit non-OpenCode raw-history source. */
@@ -248,13 +253,13 @@ export function hasRawMessageProvider(sessionId: string): boolean {
 }
 
 export function rawMessageWorkerSource(sessionId: string): RawMessageWorkerSource | undefined {
-    return sessionProviders.get(sessionId)?.provider.workerSource;
+    return currentProvider(sessionId)?.workerSource;
 }
 
 export function rawMessageOffThreadRangeReader(
     sessionId: string,
 ): RawMessageProvider["readMessageIdOrdinalsForRangeOffThread"] {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     return provider?.readMessageIdOrdinalsForRangeOffThread?.bind(provider);
 }
 
@@ -263,22 +268,28 @@ export function rawMessageOffThreadRangeReader(
  * unregister function. Pass-through harnesses (OpenCode) never call
  * this; only Pi/future harnesses install themselves before triggering
  * historian.
- * Re-registering the current provider shares its lifetime across scopes.
- * A different provider replaces it; cleanup never restores an older source.
+ * The provider registered last is read. Registering one again shares its
+ * lifetime across scopes and makes it the current one. When the current one's
+ * last scope ends, the one before it is read again, if its owner still uses it:
+ * on Pi, a turn's context pass and a running /ctx-wrapup overlap, and each must
+ * find a reader after the other has finished.
  */
 export function setRawMessageProvider(sessionId: string, provider: RawMessageProvider): () => void {
-    const current = sessionProviders.get(sessionId);
-    const registration = current?.provider === provider ? current : { provider, scopes: 0 };
+    const registrations = sessionProviders.get(sessionId) ?? [];
+    sessionProviders.set(sessionId, registrations);
+    const known = registrations.findIndex((entry) => entry.provider === provider);
+    const [registration] =
+        known === -1 ? [{ provider, scopes: 0 }] : registrations.splice(known, 1);
     registration.scopes += 1;
-    sessionProviders.set(sessionId, registration);
+    registrations.push(registration);
     let active = true;
     return () => {
         if (!active) return;
         active = false;
         registration.scopes -= 1;
-        if (registration.scopes === 0 && sessionProviders.get(sessionId) === registration) {
-            sessionProviders.delete(sessionId);
-        }
+        if (registration.scopes > 0) return;
+        registrations.splice(registrations.indexOf(registration), 1);
+        if (registrations.length === 0) sessionProviders.delete(sessionId);
     };
 }
 
@@ -615,10 +626,7 @@ export function readRawSessionMessages(sessionId: string): RawMessage[] {
 
 /** readRawSessionMessages for callers that need only ids, roles and order. */
 export function readRawSessionMessageOutline(sessionId: string): readonly RawMessageOutline[] {
-    return (
-        sessionProviders.get(sessionId)?.provider.readMessageOutline?.() ??
-        readRawSessionMessages(sessionId)
-    );
+    return currentProvider(sessionId)?.readMessageOutline?.() ?? readRawSessionMessages(sessionId);
 }
 
 export function readRawSessionMessagePage(
@@ -628,7 +636,7 @@ export function readRawSessionMessagePage(
     finalWatermark: number,
     after?: RawMessageOrdinalAnchor,
 ): RawMessage[] {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessagePage) {
         return provider.readMessagePage(afterOrdinal, limit, finalWatermark, after);
     }
@@ -647,7 +655,7 @@ export function readRawSessionMessagePage(
 }
 
 export function getRawSessionMessageOrdinalCount(sessionId: string): number {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         if (provider.getMessageCount) return provider.getMessageCount();
         const messages = provider.readMessages();
@@ -720,7 +728,7 @@ function readRawRangeFromSource(
     fromOrdinal: number,
     toOrdinal: number,
 ): RawMessage[] {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.iterateMessageRange)
         return [...provider.iterateMessageRange(fromOrdinal, toOrdinal)];
     if (provider && !provider.readMessagePage) {
@@ -785,7 +793,7 @@ export function visitRawSessionMessages(
     const from = Math.max(1, Math.floor(fromOrdinal));
     const to = Math.floor(toOrdinal);
     if (to < from) return;
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.iterateMessageRange) {
         for (const message of provider.iterateMessageRange(from, to)) {
             if (!visit(message)) return;
@@ -812,7 +820,7 @@ function* readRawVisitPages(
     to: number,
     options: { summary?: boolean; pageSize?: number },
 ): Generator<RawMessage[]> {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (!provider && !openCodeDbExists()) return;
 
     const pageSize = Math.max(1, Math.floor(options.pageSize ?? RAW_MESSAGE_VISIT_PAGE_SIZE));
@@ -860,7 +868,7 @@ export async function visitRawSessionMessagesAsync(
     const from = Math.max(1, Math.floor(fromOrdinal));
     const to = Math.floor(toOrdinal);
     if (to < from) return;
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.iterateMessageRangeAsync) {
         for await (const message of provider.iterateMessageRangeAsync(from, to)) {
             if (!visit(message)) return;
@@ -966,7 +974,7 @@ function readRawSessionMessagesBefore(
  * need no SQLite preparation.
  */
 export async function prepareRawSessionOrdinals(sessionId: string): Promise<boolean> {
-    if (sessionProviders.get(sessionId)?.provider) return true;
+    if (currentProvider(sessionId)) return true;
     if (!openCodeDbExists()) return true;
     const db = withReadOnlySessionDb((connection) => connection);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1034,7 +1042,7 @@ export function primeTailRawMessageCache(args: {
     // the full read (correct for the no-compartment / #132 case).
     if (lastCompartmentEnd < 1 || !anchorMessageId) return false;
 
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         if (!provider.readMessagePage || !provider.getMessageCount) return false;
         const absoluteMessageCount = provider.getMessageCount();
@@ -1125,7 +1133,7 @@ export function readRawSessionMessageOrdinalPage(
     after: RawMessageOrdinalAnchor | null,
     limit: number,
 ): RawMessageOrdinalEntry[] {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessageOrdinalPage) return provider.readMessageOrdinalPage(after, limit);
     if (provider) {
         const rows = provider
@@ -1155,7 +1163,7 @@ export function readRawSessionMessageOrdinalPage(
 }
 
 export function getRawSessionStoredMessageCount(sessionId: string): number {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.getStoredMessageCount) return provider.getStoredMessageCount();
     if (provider) return provider.readMessages().length;
     if (!openCodeDbExists()) return 0;
@@ -1170,7 +1178,7 @@ export function readRawSessionMessageIdOrdinalsForRange(
     const from = Math.max(1, Math.floor(fromOrdinal));
     const to = Math.floor(toOrdinal);
     if (to < from) return new Map();
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessageIdOrdinalsForRange) {
         return provider.readMessageIdOrdinalsForRange(from, to);
     }
@@ -1202,7 +1210,7 @@ export function readRawSessionMessagePartsById(
     messageId: string,
     onQuery?: () => void,
 ): RawMessageParts | null {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessagePartsById) return provider.readMessagePartsById(messageId);
     if (provider?.readMessageById) return provider.readMessageById(messageId);
     if (provider) {
@@ -1224,7 +1232,7 @@ export function readRawSessionBoundaryEndpoints(
     ids: readonly string[],
     blockIds: readonly string[],
 ): Map<string, RawBoundaryEndpoint | null> | null {
-    if (sessionProviders.get(sessionId)?.provider) return null;
+    if (currentProvider(sessionId)) return null;
     if (!openCodeDbExists()) return new Map(ids.map((id) => [id, null]));
     return withReadOnlySessionDb((db) =>
         readRawSessionBoundaryEndpointsFromDb(db, sessionId, ids, blockIds),
@@ -1232,7 +1240,7 @@ export function readRawSessionBoundaryEndpoints(
 }
 
 export function hasRawSessionMessageById(sessionId: string, messageId: string): boolean {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.hasMessageById) return provider.hasMessageById(messageId);
     if (!provider)
         return (
@@ -1246,7 +1254,7 @@ export function readRawSessionMessageOrdinalById(
     sessionId: string,
     messageId: string,
 ): number | null {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessageOrdinalById) {
         return provider.readMessageOrdinalById(messageId);
     }
@@ -1327,7 +1335,7 @@ export function resolveHistorianChunkStart(
 
 /** Store positions order persisted rows; raw ordinals number only messages selected for compression. */
 function readRawSessionMessageOrderPosition(sessionId: string, messageId: string): number | null {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         return provider.readMessageOrderById
             ? provider.readMessageOrderById(messageId)
@@ -1353,7 +1361,7 @@ export function compareRawSessionMessageOrder(
     leftId: string,
     rightId: string,
 ): number | null {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         if (!provider.readMessageOrderById && !provider.readMessageOrdinalById) return null;
         const left = readRawSessionMessageOrderPosition(sessionId, leftId);
@@ -1389,7 +1397,7 @@ export function compareRawSessionMessageOrder(
 }
 
 export function readRawSessionMessageById(sessionId: string, messageId: string): RawMessage | null {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider?.readMessageById) {
         return provider.readMessageById(messageId);
     }
@@ -1403,7 +1411,7 @@ readRawSessionMessageById.prepare = prepareRawSessionOrdinals;
 readRawSessionMessageById.readBefore = readRawSessionMessagesBefore;
 
 function readRawSessionMessagesFromSource(sessionId: string): RawMessage[] {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) return measureTriggerRead(sessionId, "full", () => provider.readMessages());
     // No provider: fall back to OpenCode's session DB — but only if it exists.
     // A Pi-only install has no opencode.db, and a Pi transform whose provider
@@ -1415,7 +1423,7 @@ function readRawSessionMessagesFromSource(sessionId: string): RawMessage[] {
 }
 
 export function getRawSessionMessageCount(sessionId: string): number {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         if (provider.getMessageCount) return provider.getMessageCount();
         const messages = provider.readMessages();
@@ -1939,7 +1947,7 @@ export function readRawSessionSeedTail(
     boundaryId: string | null,
     onQuery?: () => void,
 ): Map<string, RawMessage> {
-    const provider = sessionProviders.get(sessionId)?.provider;
+    const provider = currentProvider(sessionId);
     if (provider) {
         const boundaryOrdinal =
             boundaryId === null ? 1 : readRawSessionMessageOrdinalById(sessionId, boundaryId);
