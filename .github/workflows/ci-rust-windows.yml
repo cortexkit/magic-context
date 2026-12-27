@@ -104,7 +104,7 @@ jobs:
   rust-windows-lib-archive:
     name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 43
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -114,6 +114,10 @@ jobs:
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      # Writing the debug info of this library takes minutes. A failed
+      # assertion names its line without it, too.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Each matrix leg sets only its own output. Report failures in the tests
     # that need Cargo without skipping the jobs that run archive partitions.
     outputs:
@@ -138,7 +142,7 @@ jobs:
           fallback: none
       - name: Compile lib once and prove inventory equality
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 52
         run: bash scripts/ci/rust-windows-lib-archive.sh "${{ matrix.mode }}"
       - name: Publish lib archive
         uses: actions/upload-artifact@v4
