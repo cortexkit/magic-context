@@ -84,6 +84,26 @@ pub struct Authority {
 }
 
 impl Authority {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn workspace_fixture(
+        project: &str,
+        workspace: &str,
+        category_ids: BTreeMap<String, String>,
+        category_levels: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            agent_id: None,
+            project_id: Some(project.into()),
+            workspace_id: Some(workspace.into()),
+            profile: None,
+            state: "resolved".into(),
+            snapshot_digest: None,
+            category_ids,
+            category_levels,
+            categories: Categories::bundled().clone(),
+        }
+    }
+
     pub fn from_context(context: &MemoryContext) -> Option<Self> {
         let categories = Categories::of_context(context);
         let category_ids = match context.category_ids.clone() {

@@ -1023,17 +1023,12 @@ async fn user_provider_upkeep_refreshes_workspace_vectors_for_each_model_identit
     let db =
         crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let save = |project: &str, workspace: &str, content: &str| {
-        let authority = Authority {
-            agent_id: None,
-            project_id: Some(project.into()),
-            workspace_id: Some(workspace.into()),
-            profile: None,
-            state: "resolved".into(),
-            snapshot_digest: None,
-            category_ids: [("CONSTRAINTS".into(), "swe:constraints".into())].into(),
-            category_levels: [("swe:constraints".into(), vec!["workspace".into()])].into(),
-            categories: crate::memory_categories::Categories::bundled().clone(),
-        };
+        let authority = Authority::workspace_fixture(
+            project,
+            workspace,
+            [("CONSTRAINTS".into(), "swe:constraints".into())].into(),
+            [("swe:constraints".into(), vec!["workspace".into()])].into(),
+        );
         let who = Writer {
             harness: "mock",
             session: "s",
