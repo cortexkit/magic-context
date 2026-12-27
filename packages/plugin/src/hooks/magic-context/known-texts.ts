@@ -60,6 +60,9 @@ export class KnownTexts {
     /** Undefined for a short text, and for a text that the limit does not let in. */
     facts(text: string): KnownTextFacts | undefined {
         if (text.length < KNOWN_TEXT_MIN_UNITS) return undefined;
+        // A refused text counts, too: otherwise the texts of ended chats would never
+        // grow old, and a full store would refuse every text of a new chat.
+        this.clock++;
         const key = sampleKey(text);
         const same = this.texts.get(key) ?? [];
         let entry = same.find((candidate) => candidate.text === text);
@@ -71,7 +74,7 @@ export class KnownTexts {
             this.bytes += bytes;
         }
         entry.text = text;
-        entry.lastUse = ++this.clock;
+        entry.lastUse = this.clock;
         this.order.delete(entry);
         this.order.add(entry);
         return entry.facts;

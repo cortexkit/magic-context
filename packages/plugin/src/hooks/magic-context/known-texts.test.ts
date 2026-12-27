@@ -54,6 +54,16 @@ test("the store stays inside its limit and keeps the same texts for request afte
     expect(texts.bytes).toBe(3 * each);
 });
 
+test("a new chat gets room when the chats that filled the store have ended", () => {
+    const each = 2 * UNITS + 512;
+    const texts = new KnownTexts(3 * each);
+    for (let index = 0; index < 3; index++) texts.facts(base64(`ended ${index}`));
+    const fresh = [base64("fresh 1"), base64("fresh 2")];
+    for (let request = 0; request < 100; request++) for (const text of fresh) texts.facts(text);
+    expect(fresh.map((text) => texts.facts(text) !== undefined)).toEqual([true, true]);
+    expect(texts.bytes).toBe(3 * each);
+});
+
 test("a group of texts with the same sample has a limit", () => {
     const texts = new KnownTexts(100_000_000);
     const start = base64("group").slice(0, -4);
