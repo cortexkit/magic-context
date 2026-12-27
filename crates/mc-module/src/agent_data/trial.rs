@@ -338,7 +338,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut live = Connection::open(&path).unwrap();
+        let mut live = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
         let body = "summary text ".repeat(256);
         let tx = live.transaction().unwrap();
         for i in 1..=5_000 {
@@ -376,7 +376,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut live = Connection::open(&path).unwrap();
+        let mut live = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
         live.execute(INSERT, params![1, "summary"]).unwrap();
         let incoming = snapshot(&mut live);
         let mode = install::Mode::SameLineage;
@@ -512,6 +512,17 @@ mod tests {
                 ][..],
             ),
             ("compartment_score_selections_no_update", &[][..]),
+            // The word index of summaries is in the trial, too, and starts
+            // empty there.
+            (
+                "compartments_fts_delete",
+                &["compartments", "compartments_fts_docsize"][..],
+            ),
+            ("compartments_fts_insert", &["compartments"][..]),
+            (
+                "compartments_fts_update",
+                &["compartments", "compartments_fts_docsize"][..],
+            ),
         ]
         .into_iter()
         .map(|(trigger, tables)| {

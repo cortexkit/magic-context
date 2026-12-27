@@ -890,7 +890,7 @@ fn the_reservation_refuses_in_its_own_transaction_when_a_send_holds_a_fact() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&db).unwrap());
-    let mut conn = Connection::open(&db).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&db, Default::default()).unwrap();
     seed(&conn, "s1", "content");
     let stage = json!([PROJECT, "pub-s9", 1, "turn_two"]).to_string();
     fact(&conn, "pub-s1", 2, "in_flight", Some(&stage));
@@ -975,7 +975,7 @@ fn a_reply_taken_up_before_the_cut_refuses_it_in_its_own_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&db).unwrap());
-    let mut conn = Connection::open(&db).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&db, Default::default()).unwrap();
     seed(&conn, "s1", "content");
     second_turn_stage(&conn, "saved", "replied", "an earlier process");
     second_turn_stage(&conn, "taken", "replied", "an earlier process");

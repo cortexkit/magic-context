@@ -210,7 +210,9 @@ impl Drop for TestShapes {
 /// default, whether a snapshot carries it and how the move treats it, then
 /// the table's unique indexes. A column a snapshot does not carry installs
 /// as its default, so a changed default or a new NOT NULL column changes the
-/// digest like a changed carried column does.
+/// digest like a changed carried column does. The triggers of the summaries'
+/// word index don't count: the index stays on its computer, and they only
+/// fill it from the carried rows.
 #[cfg(test)]
 pub(crate) fn shape_digest(conn: &rusqlite::Connection) -> Result<String, String> {
     Ok(snapshot::sha256_hex(shape_text(conn)?.as_bytes()))
@@ -243,6 +245,7 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
             .prepare(
                 "SELECT type, name, sql FROM sqlite_schema
              WHERE tbl_name = ?1 AND type IN ('table', 'index', 'trigger') AND sql IS NOT NULL
+               AND name NOT GLOB 'compartments_fts_*'
              ORDER BY type, name",
             )
             .and_then(|mut s| {

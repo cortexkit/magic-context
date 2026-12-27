@@ -275,7 +275,8 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
     let answer = search::reply(&scope, prepared);
     assert_eq!(answer, concat!(
         "Found 1 result for \"sharedterm\":\n\n",
-        "[1] [message] score=0.80 compartment_id=1 range=1-4 match=hybrid title=A frozen summary\n",
+        // The best hit by words, so it scores 1.00 and not the meaning's 0.80.
+        "[1] [message] score=1.00 compartment_id=1 range=1-4 match=hybrid title=A frozen summary\n",
         "Snippet: sharedterm advice\n\n",
         "Message history: 1 raw-message match is newer than the last compartment boundary (already in your context)."
     ));

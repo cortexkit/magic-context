@@ -24,7 +24,7 @@ fn session() -> SessionRef {
 fn store(dir: &Path, name: &str) -> Connection {
     let path = dir.join(name);
     drop(ContextDb::create_for_tests(&path).unwrap());
-    let conn = Connection::open(&path).unwrap();
+    let conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     // As `ContextDb::open` leaves them: no cascade ever runs.
     conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
     conn

@@ -5,11 +5,10 @@ use futures_util::FutureExt as _;
 fn module_start_is_refused_until_host_import_returns() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
-    ContextDb::create_for_tests(&context).unwrap();
-    rusqlite::Connection::open(&context).unwrap().execute_batch(
+    ContextDb::create_for_tests(&context).unwrap().with_connection(|conn| conn.execute_batch(
         "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
          VALUES ('host-chat','opencode2',1,1,2,'first','last','Summary','Content',1);"
-    ).unwrap();
+    )).unwrap();
     let request = serde_json::from_value(serde_json::json!({
         "session":{"runner":"runner","harness":"opencode2","session":"host-chat"},
         "preset":"head","model":{"provider":"test","model":"m"},

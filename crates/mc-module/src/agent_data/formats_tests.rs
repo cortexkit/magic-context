@@ -160,6 +160,7 @@ fn describe_formats_write_one_format_per_kind_and_read_from_the_floor() {
                 "mc-agent-data-session/1+context.db/119",
                 "mc-agent-data-session/1+context.db/120",
                 "mc-agent-data-session/1+context.db/121",
+                "mc-agent-data-session/1+context.db/122",
                 format!("mc-agent-data-session/1+context.db/{current}"),
             ],
         })
