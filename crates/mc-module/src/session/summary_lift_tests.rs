@@ -545,9 +545,13 @@ async fn the_next_published_summary_takes_up_facts_from_a_second_turn_placement_
     ));
     *client.entries.lock().unwrap() = session.index.entries().to_vec();
     let runner = PlacementRunner::new().with_entries(session.index.entries().to_vec());
+    // A fact of the last summary is dropped, because the next run may find it
+    // again. So this one belongs to the first of two.
     let xml = format!("<output><compartments>\
-        <compartment start=\"1\" end=\"4\" title=\"Review process\" episode_type=\"conversation\" importance=\"50\">\
+        <compartment start=\"1\" end=\"2\" title=\"Review process\" episode_type=\"conversation\" importance=\"50\">\
         <p1>The project established a release review process.</p1><p2>Release review process.</p2><p3>Release review.</p3><p4>Reviews</p4></compartment>\
+        <compartment start=\"3\" end=\"4\" title=\"Reviewers\" episode_type=\"conversation\" importance=\"50\">\
+        <p1>Two people review a release.</p1><p2>Two reviewers.</p2><p3>Reviewers.</p3><p4>Two</p4></compartment>\
         </compartments><facts><PROJECT_RULES>\n* [at_compartment=1 messages=1] {FACT}\n</PROJECT_RULES></facts>\
         <meta><messages_processed>1-4</messages_processed><unprocessed_from>5</unprocessed_from></meta></output>");
     runner.results.lock().unwrap().extend([

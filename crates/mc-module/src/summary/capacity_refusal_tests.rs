@@ -284,10 +284,11 @@ async fn terminal_continuation_result_reselects_then_uses_the_caller_floor() {
     assert_absolute_floor(&refusal, CAPTURE_CALLER_NEXT_MS);
 }
 
-/// Model Runner gave two of these refusals another code. The summary answers
-/// both codes the same: it waits, and nothing is counted as a failure.
+/// Model Runner 0.4.293 gives two of these refusals another code. Where all
+/// places were taken the summary waits as before. Where routing didn't answer
+/// it failed under the old code and waits under the new one.
 #[tokio::test(start_paused = true)]
-async fn a_renamed_account_refusal_is_the_same_wait() {
+async fn a_renamed_account_refusal_waits() {
     let read = |set: &str, case: &str, method: &str| {
         let path = format!(
             "{}/testdata/broca-account-refusals-v1/{set}/{case}.{method}.json",
@@ -297,7 +298,7 @@ async fn a_renamed_account_refusal_is_the_same_wait() {
     };
     for case in ["silent", "timeout", "busy"] {
         for queued in [false, true] {
-            let mut seen = Vec::new();
+            let mut waits = Vec::new();
             for set in ["old", "new"] {
                 let client = without_alternate_route(if queued {
                     let status: RunStatus = read_reply(&read(set, case, "run.status")).unwrap();
@@ -306,32 +307,41 @@ async fn a_renamed_account_refusal_is_the_same_wait() {
                     )
                 } else {
                     let client = Runner::ended(RunResult::new("r1", states::ACTIVE));
-                    client.send_answers.lock().unwrap().push_back(Err(
-                        crate::transport::send_refusal_from_wire_for_test(&read(
+                    // Refused each time, so a short retry doesn't get through.
+                    client.send_answers.lock().unwrap().extend((0..8).map(|_| {
+                        Err(crate::transport::send_refusal_from_wire_for_test(&read(
                             set,
                             case,
                             "session.send",
-                        )),
-                    ));
+                        )))
+                    }));
                     client
                 });
+                let label = format!("{case} queued={queued} {set}");
                 let error = run(&client, None, &account_wait_send_tests::job())
                     .await
                     .expect_err("the summary did not finish");
-                let refusal = wait(error);
-                println!(
-                    "REPLAY {case} queued={queued} {set}: {} {} ms, selects {}, sends {}, {:?}",
-                    refusal.code,
-                    refusal.until_ms - refusal.at_ms,
-                    client.selects.lock().unwrap(),
-                    client.sends.lock().unwrap(),
-                    client.reports.lock().unwrap(),
-                );
-                assert_eq!(*client.reports.lock().unwrap(), [Outcome::Cancelled]);
-                assert_eq!(*client.sends.lock().unwrap(), 1);
-                seen.push(refusal.until_ms - refusal.at_ms);
+                waits.push(match error {
+                    SummaryError::AccountWait(wait) => {
+                        assert_eq!(
+                            *client.reports.lock().unwrap(),
+                            [Outcome::Cancelled],
+                            "{label}"
+                        );
+                        assert_eq!(*client.sends.lock().unwrap(), 1, "{label}");
+                        Some(wait.until_ms - wait.at_ms)
+                    }
+                    SummaryError::Failed(_) => None,
+                    other => panic!("{label}: {other:?}"),
+                });
             }
-            assert_eq!(seen[0], seen[1], "{case} queued={queued}");
+            println!("REPLAY {case} queued={queued}: {waits:?}");
+            assert!(waits[1].is_some(), "{case} queued={queued}");
+            if case == "busy" {
+                assert_eq!(waits[0], waits[1], "queued={queued}");
+            } else {
+                assert_eq!(waits[0], None, "{case} queued={queued}");
+            }
         }
     }
 }
