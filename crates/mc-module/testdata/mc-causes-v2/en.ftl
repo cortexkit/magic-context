@@ -1,4 +1,4 @@
-# Everything here is only read, so nothing was changed.
+# All of these but the last answer a read, so nothing was changed.
 
 # The app tried to read from the memory store, which couldn't answer. A memory is one thing that was remembered.
 memories_unreadable = The memories can’t be read at the moment.
@@ -44,3 +44,7 @@ chat_being_deleted = This chat is being deleted.
 # The app asked for something that only a newer version can do.
 function_unknown = This version of { -context-and-memory-manager } can’t do that yet.
     .help = Update { -context-and-memory-manager }.
+
+# Not a read: a backup was put back, but the module couldn't open its files. CortexKit then puts the files from before back.
+store_unreadable = { -context-and-memory-manager } couldn’t read its part of the backup, so what was here before stays.
+    .help = Try an older backup.

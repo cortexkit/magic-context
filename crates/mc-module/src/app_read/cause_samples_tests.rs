@@ -347,12 +347,14 @@ async fn app_read_cause_samples_preserve_legacy_app_read_refusals() {
         .iter()
         .filter(|definition| !definition.retired)
         .map(|definition| definition.code.as_str())
+        // The first start after a restore says this to CortexKit, not to an app.
+        .filter(|code| *code != crate::restore::STORE_UNREADABLE)
         .collect::<HashSet<_>>();
     assert_eq!(
         seen, active,
         "every published cause needs an app read that sends it"
     );
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-causes-v1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-causes-v2");
     for name in ["en.ftl", "steps.json"] {
         samples.insert(name.into(), std::fs::read(root.join(name)).unwrap());
     }
