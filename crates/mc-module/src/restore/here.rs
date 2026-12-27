@@ -11,7 +11,7 @@ use cortexkit_role_compaction::wire::{self, Refusal};
 
 use crate::store::read_unsigned;
 
-use super::read_only;
+use super::{keep::source, read_only};
 
 pub fn cli(args: &[OsString]) -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     write_cli(args, io::stdout().lock(), io::stderr().lock(), || {
@@ -53,7 +53,10 @@ pub(super) fn rows(context: Result<&Path, ()>, sessions: Result<&Path, ()>) -> V
     let mut rows = Vec::new();
     match context.and_then(|path| {
         read_only::read(path, |conn| {
-            conn.query_row(
+            let tx = conn.unchecked_transaction()?;
+            source::check_readable(&tx, source::Kind::Context, None)
+                .map_err(rusqlite::Error::ToSqlConversionFailure)?;
+            tx.query_row(
                 "SELECT (SELECT COUNT(*) FROM memories), (SELECT COUNT(*) FROM notes)",
                 [],
                 |row| Ok((read_unsigned(row, 0)?, read_unsigned(row, 1)?)),
@@ -72,7 +75,10 @@ pub(super) fn rows(context: Result<&Path, ()>, sessions: Result<&Path, ()>) -> V
     }
     match sessions.and_then(|path| {
         read_only::read(path, |conn| {
-            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+            let tx = conn.unchecked_transaction()?;
+            source::check_readable(&tx, source::Kind::Sessions, None)
+                .map_err(rusqlite::Error::ToSqlConversionFailure)?;
+            tx.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
                 read_unsigned(row, 0)
             })
         })

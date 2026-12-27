@@ -534,11 +534,14 @@ pub(crate) fn restore_rows(
     rows: &Rows,
     harness: &str,
     session: &str,
-) -> Result<(), String> {
-    for step in insert_steps(conn, rows, harness, session, None, &HashMap::new())? {
-        conn.prepare_cached(&step.sql)
-            .and_then(|mut statement| statement.execute(params_from_iter(step.args)))
-            .map_err(|error| format!("{}: {error}", step.phase))?;
+) -> rusqlite::Result<()> {
+    let aliases = HashMap::new();
+    for (table, rows) in MOVED.iter().zip(&rows.tables) {
+        for row in rows {
+            let step = insert(table, row, harness, session, None, &aliases);
+            conn.prepare_cached(&step.sql)?
+                .execute(params_from_iter(step.args))?;
+        }
     }
     Ok(())
 }

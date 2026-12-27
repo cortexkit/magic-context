@@ -209,9 +209,43 @@ fn answer(
         sources.and_then(|(path, _)| crate::context_db::ContextDb::diagnostics_reader(path).ok());
     let mut reply = Reply::new(now, window);
     store::collect(conn.as_ref(), &mut reply);
+    if let Some(conn) = conn.as_ref() {
+        restore_notice(conn, &mut reply);
+    }
     drop(conn);
     events::collect(sources.map(|(_, events)| events.as_ref()), &mut reply);
     reply.into_bytes()
+}
+
+fn restore_notice(conn: &rusqlite::Connection, reply: &mut Reply) {
+    let Ok(Some(note)) = crate::restore::CarryNotice::read(conn) else {
+        return;
+    };
+    let count = note.chats + note.memories + note.notes;
+    if count == 0 || note.at_ms < reply.generated_at_ms.saturating_sub(reply.window_ms) {
+        return;
+    }
+    let chats = if note.chats == 1 { "chat" } else { "chats" };
+    let memories = if note.memories == 1 {
+        "memory"
+    } else {
+        "memories"
+    };
+    let notes = if note.notes == 1 { "note" } else { "notes" };
+    reply.findings.push(Finding {
+        check: "restore_records_left_in_undo",
+        key: key(&[&note.at_ms.to_string()]),
+        severity: Severity::Warn,
+        count,
+        first_seen_ms: note.at_ms,
+        last_seen_ms: note.at_ms,
+        summary: format!(
+            "The restore could not bring over {} {chats}, {} {memories}, and {} {notes} made on this computer. They are kept in the undo folder for 30 days.",
+            note.chats, note.memories, note.notes
+        ),
+        samples: vec![],
+        hint: "The backup and the rest of the readable local work were brought back.",
+    });
 }
 
 fn now_ms() -> i64 {

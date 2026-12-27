@@ -36,25 +36,39 @@ fn counts(memories: u64, notes: u64, chats: u64) -> [Value; 3] {
     ]
 }
 
+fn context_writer(path: &Path) -> Connection {
+    drop(crate::context_db::ContextDb::create_for_tests(path).unwrap());
+    crate::sqlite_checkpoint::open_context(path, Default::default()).unwrap()
+}
+
+const INSERT_MEMORY: &str = "INSERT INTO memories
+  (level, owner_id, category, origin_category, content, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+  VALUES ('global','self','architecture','architecture',?1,?1,1,1,1,1)";
+
 #[tokio::test]
 async fn here_reads_wal_commits_without_waiting_for_a_live_writer() {
     let folder = tempfile::tempdir().unwrap();
     let context = folder.path().join("mc.db");
     let sessions = folder.path().join("sessions.db");
-    let a = Connection::open(&context).unwrap();
+    let a = context_writer(&context);
+    drop(crate::store::Store::open(&sessions).unwrap());
     let b = Connection::open(&sessions).unwrap();
+    a.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    for text in ["one", "two"] {
+        a.execute(INSERT_MEMORY, [text]).unwrap();
+    }
     a.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-         CREATE TABLE memories (id); CREATE TABLE notes (id);
-         INSERT INTO memories VALUES ('one'), ('two');
-         INSERT INTO notes VALUES ('one');
-         BEGIN IMMEDIATE; INSERT INTO memories VALUES ('not committed');",
+        "INSERT INTO notes (type,status,content,harness,project_path,created_at,updated_at)
+       VALUES ('smart','active','Note','pi','project',1,1);
+       BEGIN IMMEDIATE;",
     )
     .unwrap();
+    a.execute(INSERT_MEMORY, ["not committed"]).unwrap();
     b.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-         CREATE TABLE sessions (id); INSERT INTO sessions VALUES ('one');
-         BEGIN IMMEDIATE; INSERT INTO sessions VALUES ('not committed');",
+         INSERT INTO sessions VALUES ('runner','pi','one','{}');
+         BEGIN IMMEDIATE; INSERT INTO sessions VALUES ('runner','pi','not committed','{}');",
     )
     .unwrap();
     let before = [fs::read(&context).unwrap(), fs::read(&sessions).unwrap()];
@@ -102,13 +116,12 @@ async fn here_reads_wal_commits_without_waiting_for_a_live_writer() {
 fn here_counts_committed_rows_in_a_stopped_stores_wal_without_changing_the_database() {
     let live = tempfile::tempdir().unwrap();
     let live_db = live.path().join("mc.db");
-    let conn = Connection::open(&live_db).unwrap();
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-         CREATE TABLE memories (id); CREATE TABLE notes (id);
-         INSERT INTO memories VALUES (1), (2);",
-    )
-    .unwrap();
+    let conn = context_writer(&live_db);
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    for text in ["one", "two"] {
+        conn.execute(INSERT_MEMORY, [text]).unwrap();
+    }
     let stopped = tempfile::tempdir().unwrap();
     let stopped_db = stopped.path().join("mc.db");
     fs::copy(&live_db, &stopped_db).unwrap();

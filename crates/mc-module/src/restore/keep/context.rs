@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::agent_data::{install, snapshot};
 use crate::moved_numbers;
 
 use super::memories::Numbers;
 use super::plan::{self, Chat, Plan};
+use super::records::{self, NumbersReceipt};
 use super::{sharing, Progress, Result};
 
 pub(super) fn project_notes(
@@ -14,18 +15,18 @@ pub(super) fn project_notes(
     key: &str,
     plan: &Plan,
     progress: &Progress<'_>,
-) -> Result<Numbers> {
+) -> Result<NumbersReceipt> {
     let key = format!("{key}:notes");
     if let Some(notes) = plan::read(conn, &key)? {
         return Ok(notes);
     }
-    let tx = conn.transaction()?;
-    let notes = project_rows(&tx, "notes", &plan.notes,
-        "d.project_path IS s.project_path AND d.content = s.content AND d.created_at = s.created_at AND d.type = 'smart'", progress)?;
+    let mut tx = conn.transaction()?;
+    let mut notes = project_rows(&mut tx, "notes", &plan.notes,
+        "d.project_path IS s.project_path AND d.content = s.content AND d.created_at = s.created_at AND d.type = 'smart'", plan.now, progress)?;
     if !plan.primers.is_empty() {
         tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
-        project_rows(&tx, "primers", &plan.primers,
-            "d.global_id = s.global_id OR (d.project_path IS s.project_path AND d.question IS s.question AND d.answer IS s.answer AND d.created_at = s.created_at)", progress)?;
+        notes.skipped += project_rows(&mut tx, "primers", &plan.primers,
+            "d.global_id = s.global_id OR (d.project_path IS s.project_path AND d.question IS s.question AND d.answer IS s.answer AND d.created_at = s.created_at)", plan.now, progress)?.skipped;
         tx.execute("DELETE FROM replica_applying", [])?;
     }
     plan::write(&tx, &key, &notes)?;
@@ -33,14 +34,15 @@ pub(super) fn project_notes(
     Ok(notes)
 }
 
-fn project_rows(
-    conn: &Connection,
+pub(super) fn project_rows(
+    conn: &mut Transaction<'_>,
     table: &str,
     ids: &[i64],
     equal: &str,
+    now: i64,
     progress: &Progress<'_>,
-) -> Result<Numbers> {
-    let mut numbers = Numbers::new();
+) -> Result<NumbersReceipt> {
+    let mut numbers = NumbersReceipt::default();
     if ids.is_empty() {
         return Ok(numbers);
     }
@@ -50,31 +52,66 @@ fn project_rows(
         .map(|column| column.map(|column| snapshot::quoted(&column)))
         .collect::<rusqlite::Result<Vec<_>>>()?
         .join(", ");
-    let mut existing = conn.prepare_cached(&format!(
+    let existing = format!(
         "SELECT d.id FROM main.{table} d JOIN import_source.{table} s ON ({equal})
          WHERE s.id = ?1 ORDER BY d.id LIMIT 1",
-    ))?;
-    let mut insert = conn.prepare_cached(&format!(
+    );
+    let insert = format!(
         "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM import_source.{table}
          WHERE id = ?1 RETURNING id",
-    ))?;
+    );
     for (index, &old) in ids.iter().enumerate() {
-        let id = match existing.query_row([old], |row| row.get(0)).optional()? {
-            Some(id) => id,
-            None => {
-                let id = insert.query_row([old], |row| row.get(0))?;
-                if table == "primers" {
-                    sharing::primer(conn, id)?;
+        let tx = conn.savepoint()?;
+        let copied = (|| -> Result<Option<i64>> {
+            let id = match tx
+                .prepare_cached(&existing)?
+                .query_row([old], |row| row.get(0))
+                .optional()?
+            {
+                Some(id) => id,
+                None if table == "memory_observations" && sharing::deleted(&tx, table, old)? => {
+                    return Ok(None)
                 }
-                id
+                None => {
+                    records::validate_row(&tx, table, old)?;
+                    let id = tx
+                        .prepare_cached(&insert)?
+                        .query_row([old], |row| row.get(0))?;
+                    if table == "primers" {
+                        sharing::primer(&tx, id)?;
+                    } else if table == "memory_observations" {
+                        sharing::observation(&tx, old, id, now)?;
+                    }
+                    id
+                }
+            };
+            if table != "memory_observations" {
+                origins(&tx, table, old, id)?;
             }
-        };
-        numbers.insert(old, id);
-        origins(conn, table, old, id)?;
+            Ok(Some(id))
+        })();
+        match copied {
+            Ok(id) => {
+                tx.commit()?;
+                if let Some(id) = id {
+                    numbers.map.insert(old, id);
+                }
+            }
+            Err(error) if records::bad_record(error.as_ref()) => {
+                tx.finish()?;
+                records::skipped(table, old, &error);
+                numbers.skipped += 1;
+            }
+            Err(error) => return Err(error),
+        }
         progress.worked(
             index as u64 + 1,
             Some(ids.len() as u64),
-            cortexkit_restore::What::NOTES,
+            if table == "memory_observations" {
+                cortexkit_restore::What::MEMORIES
+            } else {
+                cortexkit_restore::What::NOTES
+            },
         );
     }
     Ok(numbers)
@@ -98,18 +135,25 @@ pub(super) fn chat(
     numbers: &Numbers,
     notes: &Numbers,
     projects: &BTreeSet<String>,
+    backup_publications: &[String],
 ) -> Result<()> {
-    let rows = snapshot::read_for_restore(source, &chat.harness, &chat.session)?;
+    // A harness switch may rename the chat without renaming its publications.
+    // Those publications and their fact rows already belong to the backup.
+    let backup_publications = serde_json::to_string(backup_publications)?;
+    let rows =
+        snapshot::read_for_restore(source, &chat.harness, &chat.session, &backup_publications)?;
     install::restore_rows(conn, &rows, &chat.harness, &chat.session)?;
     let args = [&chat.harness, &chat.session];
     for (table, session) in [
         ("session_agent", "session"),
         ("chat_storage_names", "session_id"),
     ] {
+        let scope = format!("harness = ?1 AND {session} = ?2");
+        records::validate_scope(conn, "import_source", table, &scope, args)?;
         let columns = snapshot::columns_of(conn, table)?;
         conn.prepare_cached(&format!(
             "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM import_source.{table}
-             WHERE harness = ?1 AND {session} = ?2"
+              WHERE {scope}"
         ))?
         .execute(args)?;
     }
@@ -119,8 +163,7 @@ pub(super) fn chat(
     conn.prepare_cached(&format!(
         "INSERT INTO main.mc_import_records ({columns})
          SELECT {columns} FROM import_source.mc_import_records
-            WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'
-            ON CONFLICT(source_harness, source_session) DO NOTHING",
+            WHERE destination_harness = ?1 AND destination_session = ?2 AND state = 'done'",
     ))?
     .execute(args)?;
     let columns = snapshot::columns_of(conn, "mc_import_replies")?;
@@ -130,8 +173,7 @@ pub(super) fn chat(
          WHERE op = 'import.run' AND EXISTS (SELECT 1 FROM main.mc_import_records r
             WHERE p.import_id = r.import_id AND p.key_scope = r.source_harness
               AND p.key_session = r.source_session AND r.state = 'done'
-              AND r.destination_harness = ?1 AND r.destination_session = ?2)
-         ON CONFLICT(op, import_id, key_scope, key_session) DO NOTHING",
+               AND r.destination_harness = ?1 AND r.destination_session = ?2)",
     ))?
     .execute(args)?;
     moved_numbers::restore(

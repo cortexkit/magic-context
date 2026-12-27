@@ -4,10 +4,13 @@ mod context;
 mod deleted;
 mod memories;
 mod plan;
+mod records;
+pub(crate) use records::Notice;
 pub(super) mod run;
 mod sessions;
 mod sharing;
-mod source;
+pub(super) mod source;
+pub(super) mod space;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +23,7 @@ use cortexkit_restore::What;
 use rusqlite::Connection;
 
 use super::startup::Stopped;
+use crate::sqlite_checkpoint::durable_commits;
 use crate::{context_db::ContextDb, storage_paths, store::Store};
 
 pub(crate) const KEPT_NOT_WRITTEN: &str = "kept_not_written";
@@ -56,6 +60,13 @@ pub(super) fn carry(
         return Ok(());
     };
     let key = format!("{}:kept", work.key);
+    let moved = crate::agent_data::journal::carry_releases(
+        &undo.join(storage_paths::CONTEXT_DB),
+        &work.scratch.join(storage_paths::CONTEXT_DB),
+    )?
+    .into_iter()
+    .map(|(harness, session)| plan::Chat { harness, session })
+    .collect();
     let finished = db.with_connection(|conn| plan::read::<bool>(conn, &format!("{key}:done")))?;
     if finished == Some(true) {
         return Ok(());
@@ -66,12 +77,17 @@ pub(super) fn carry(
         work.scratch,
         work.progress,
     )?;
-    let sessions = source::old(
-        undo.join(storage_paths::SESSION_DB),
-        source::Kind::Sessions,
-        work.scratch,
-        work.progress,
-    )?;
+    // Only the context store can tell which Fonso owns a chat.
+    let sessions = if context.is_some() {
+        source::old(
+            undo.join(storage_paths::SESSION_DB),
+            source::Kind::Sessions,
+            work.scratch,
+            work.progress,
+        )?
+    } else {
+        None
+    };
     (work.check_stop)()?;
     db.with_connection(|db| {
         store.with_connection_for_restore(|store| {
@@ -83,9 +99,9 @@ pub(super) fn carry(
             if let Some(sessions) = &sessions {
                 store.execute("ATTACH DATABASE ?1 AS previous", [sessions.uri()?])?;
             }
-            let result = durable(db, |db| {
-                durable(store, |store| {
-                    carry_on(db, store, old_context, old_sessions, &key, work)
+            let result = durable_commits(db, |db| {
+                durable_commits(store, |store| {
+                    carry_on(db, store, (old_context, old_sessions), &key, &moved, work)
                 })
             });
             if context.is_some() {
@@ -99,20 +115,12 @@ pub(super) fn carry(
     })
 }
 
-fn durable<T>(conn: &mut Connection, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-    let synchronous: i32 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-    conn.pragma_update(None, "synchronous", "FULL")?;
-    let result = work(conn);
-    conn.pragma_update(None, "synchronous", synchronous)?;
-    result
-}
-
 fn carry_on(
     db: &mut Connection,
     store: &mut Connection,
-    old_context: Option<&Connection>,
-    old_sessions: Option<&Connection>,
+    (old_context, old_sessions): (Option<&Connection>, Option<&Connection>),
     key: &str,
+    moved: &BTreeSet<plan::Chat>,
     work: Carry<'_, impl Fn() -> std::result::Result<(), Stopped>, impl Fn(Boundary)>,
 ) -> Result<()> {
     let Carry {
@@ -123,7 +131,15 @@ fn carry_on(
         reached,
         ..
     } = work;
-    let plan = plan::load_or_record(db, store, old_context, old_sessions, key, now, lost)?;
+    let plan = plan::load_or_record(
+        db,
+        store,
+        (old_context, old_sessions),
+        key,
+        now,
+        lost,
+        moved,
+    )?;
     progress.worked(1, None, What::RECORDS);
     reached(Boundary::List);
     check_stop()?;
@@ -133,41 +149,81 @@ fn carry_on(
     let notes = context::project_notes(db, key, &plan, progress)?;
     progress.worked(2, None, What::RECORDS);
     reached(Boundary::ProjectNotes);
-    let started: usize = plan::read(db, &format!("{key}:chats"))?.unwrap_or_default();
+    let cursor = format!("{key}:chats");
+    let skipped_key = format!("{key}:skipped_chats");
+    let started: usize = plan::read(db, &cursor)?.unwrap_or_default();
+    let mut skipped: Vec<usize> = plan::read(db, &skipped_key)?.unwrap_or_default();
     let session_tables = old_sessions
         .map(sessions::tables)
         .transpose()?
         .unwrap_or_default();
-    // The cursor commits with each chat's context rows, after the previous
-    // chat finished in both stores. Replay the latest chat's session rows.
-    for (index, chat) in plan
-        .chats
-        .iter()
-        .enumerate()
-        .skip(started.saturating_sub(1))
-    {
+    for (index, chat) in plan.chats.iter().enumerate().skip(started) {
         check_stop()?;
-        if index >= started {
-            let tx = db.transaction()?;
+        let mut context_tx = db.savepoint()?;
+        let session_tx = store.savepoint()?;
+        let copied = (|| -> Result<()> {
             if let Some(old) = old_context {
                 let projects = old_sessions
                     .map(|old| sessions::projects(old, chat))
                     .transpose()?
                     .unwrap_or_default();
-                context::chat(&tx, old, chat, &numbers, &notes, &projects)?;
+                context::chat(
+                    &context_tx,
+                    old,
+                    chat,
+                    &numbers.map,
+                    &notes.map,
+                    &projects,
+                    plan.backup_publications
+                        .get(&chat.session)
+                        .map_or(&[], Vec::as_slice),
+                )?;
             }
-            plan::write(&tx, &format!("{key}:chats"), &(index + 1))?;
-            tx.commit()?;
-            reached(Boundary::ContextChat(index));
+            if old_sessions.is_some() {
+                sessions::chat(&session_tx, &session_tables, chat, plan.now)?;
+            }
+            Ok(())
+        })();
+        let omission = match copied {
+            Ok(()) => {
+                session_tx.commit()?;
+                None
+            }
+            Err(error) if records::bad_record(error.as_ref()) => {
+                session_tx.finish()?;
+                context_tx.rollback()?;
+                skipped.push(index);
+                plan::write(&context_tx, &skipped_key, &skipped)?;
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+        // An interruption here leaves no cursor advance. The sessions half can be
+        // replaced on replay; the context half and its outcome commit together.
+        reached(Boundary::SessionChat(index));
+        plan::write(&context_tx, &cursor, &(index + 1))?;
+        context_tx.commit()?;
+        if let Some(error) = omission {
+            records::skipped(
+                "chat",
+                format_args!("{}/{}", chat.harness, chat.session),
+                &error,
+            );
         }
-        if old_sessions.is_some() {
-            sessions::chat(store, &session_tables, chat, plan.now)?;
-            reached(Boundary::SessionChat(index));
-        }
+        reached(Boundary::ContextChat(index));
         progress.worked(index as u64 + 1, Some(plan.chats.len() as u64), What::CHATS);
     }
     check_stop()?;
-    plan::write(db, &format!("{key}:done"), &true)?;
+    let done = db.transaction()?;
+    Notice {
+        at_ms: plan.now,
+        chats: skipped.len(),
+        memories: numbers.skipped,
+        notes: notes.skipped,
+    }
+    .write(&done)?;
+    plan::write(&done, &format!("{key}:done"), &true)?;
+    done.commit()?;
     reached(Boundary::Done);
     Ok(())
 }
