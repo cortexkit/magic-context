@@ -40,6 +40,26 @@ fn only_a_project_id_becomes_a_value() {
 }
 
 #[test]
+fn an_answer_over_the_frame_says_that_it_is_too_large() {
+    let long = serde_json::Value::from("x".repeat(crate::app_read::REPLY_BUDGET));
+    let refusal = crate::app_read::reply_bytes("context.head", long).unwrap_err();
+    let wire = serde_json::to_value(refusal).unwrap();
+    assert_eq!(wire["code"], "reply_too_large");
+    assert_eq!(wire["detail"]["causes"][0]["code"], "answer_too_large");
+}
+
+/// A detail that isn't an object has no place for causes and stays as it is.
+#[test]
+fn an_older_detail_of_another_shape_is_kept() {
+    let old = serde_json::json!(["as before"]);
+    let refusal = attach(
+        Refusal::new("project_unknown", "No such project.", Some(old.clone())),
+        project_without_chats(None),
+    );
+    assert_eq!(refusal.detail, Some(old));
+}
+
+#[test]
 fn causes_are_only_built_in_their_ledger() {
     fn scan(dir: &Path) {
         for file in std::fs::read_dir(dir).unwrap() {

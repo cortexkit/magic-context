@@ -69,6 +69,10 @@ async fn refused_reads() -> Vec<RefusedRead> {
         .save(&key(), &crate::store::Durable::default())
         .unwrap();
     installed.store = Some(Connection::open(&store.path).unwrap());
+    let mut unread = replica(None);
+    unread.snapshots.clear();
+    unread.known.insert(key());
+    unread.load_failed = true;
     let mut unready = replica(None);
     unready.snapshots.get_mut(&key()).unwrap().ready = false;
     let mut duplicate = replica(None);
@@ -146,6 +150,14 @@ async fn refused_reads() -> Vec<RefusedRead> {
         R::read(
             &mut installed,
             Some("chat_ready_with_next_message"),
+            "session_data.read",
+            request(json!({"section":"meta"})),
+            r#"{"code":"store_unavailable","detail":{"reason":"waits_for_next_message"},"message":"The session is ready with its next message."}"#,
+        ),
+        // The next message doesn't help while the store can't be read.
+        R::read(
+            &mut unread,
+            Some("chats_unreadable"),
             "session_data.read",
             request(json!({"section":"meta"})),
             r#"{"code":"store_unavailable","detail":{"reason":"waits_for_next_message"},"message":"The session is ready with its next message."}"#,
@@ -232,6 +244,14 @@ async fn refused_reads() -> Vec<RefusedRead> {
             None,
             "context.head_section",
             request(json!({"view":999,"slot":"baseline","section":0})),
+            r#"{"code":"head_changed","message":"The session head changed. Read context.head again."}"#,
+        ),
+        // An older version that this chat never confirmed didn't change.
+        R::read(
+            &mut plain,
+            None,
+            "context.head_section",
+            request(json!({"view":3,"slot":"baseline","section":0})),
             r#"{"code":"head_changed","message":"The session head changed. Read context.head again."}"#,
         ),
         R::read(
