@@ -1,5 +1,5 @@
 //! `cause` in the summarizer's row, and the sample set
-//! `mc-app-read-summarizer-cause-v1`.
+//! `mc-app-read-summarizer-cause-v2`.
 
 use super::super::tests::{check_samples, key, replica};
 use super::*;
@@ -326,7 +326,7 @@ async fn samples_of_the_cause() {
                 update,
             );
             let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-            check_samples(&testdata.join("mc-app-read-summarizer-cause-v1"), samples);
+            check_samples(&testdata.join("mc-app-read-summarizer-cause-v2"), samples);
         })
         .await;
 }

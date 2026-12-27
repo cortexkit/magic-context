@@ -67,6 +67,9 @@ to see the `cause`.
 | [`spending-placement-changed.session-data.reply.json`](spending-placement-changed.session-data.reply.json) | The summary stopped because its earlier spending approval no longer covers it; `until_ms` is ten minutes after the stop. |
 | [`changed.watch.update.json`](changed.watch.update.json) | The `context.watch` update after only the `cause` changed. |
 
+`mc-app-read-summarizer-cause-v1` had the four other files, with the same
+content. New here is `spending_placement_changed`.
+
 `SHA256SUMS` pins the files. To record them again:
 
 ```sh
