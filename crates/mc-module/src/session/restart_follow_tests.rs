@@ -691,6 +691,54 @@ async fn six_charged_timer_runs_with_a_restart_among_them_allow_no_seventh() {
     }
 }
 
+/// The restart came before the runner had the words, so no run is there to
+/// follow, and nothing says that the try failed. It is made again at once.
+/// But a summary that ended the program each time would never stop then, so
+/// the third time in a row counts like a failure.
+#[tokio::test(start_paused = true)]
+async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
+    let client = Client::new(Answer::RefuseSend);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let failed = || Err(run::SummaryError::Failed("no answer".into()));
+            let _ = chat.begin_summary(&settings, 1, 5, false, false);
+            chat.wrapup_attempt = true;
+            chat.summary_finished(&client, &settings, failed(), NOW)
+                .await;
+            let mut deadline = chat.wrapup_retry_deadline().unwrap();
+            let mut cut_off = async |chat: &mut Session| {
+                let now = deadline.at_ms;
+                assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+                // What the store keeps is all that the next process has.
+                chat.wrapup_retry =
+                    serde_json::from_value(serde_json::to_value(&chat.wrapup_retry).unwrap())
+                        .unwrap();
+                chat.summarizing = false;
+                chat.wrapup_attempt = false;
+                chat.wrapup_charged_retry = false;
+                chat.reservation = None;
+                chat.run_start = None;
+                chat.restore_wrapup_retry_schedule(now);
+                deadline = chat.wrapup_retry_deadline().unwrap();
+                deadline.at_ms - now
+            };
+            assert_eq!(cut_off(&mut chat).await, 0);
+            assert_eq!(cut_off(&mut chat).await, 0);
+            assert_eq!(cut_off(&mut chat).await, 5 * 60_000, "it was the first try");
+            // A try that ends by itself starts the count anew.
+            let now = deadline.at_ms;
+            assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+            chat.summary_finished(&client, &settings, failed(), now)
+                .await;
+            deadline = chat.wrapup_retry_deadline().unwrap();
+            assert_eq!(deadline.at_ms - now, 15 * 60_000);
+        })
+        .await;
+}
+
 /// The names of every field of the chat's in-memory state ([`Session`]) that
 /// differs between `before` and `after`. The pattern names every field
 /// without `..`, so a field added to [`Session`] does not compile here until
