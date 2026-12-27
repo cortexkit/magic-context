@@ -76,6 +76,11 @@
       "about": "The chat's message search could not read its data. Try searching again later."
     },
     {
+      "code": "store_unreadable",
+      "group": "disk",
+      "about": "The restored stores could not be opened or taken over. The restore did not start using them."
+    },
+    {
       "code": "summary_gone",
       "group": "not_found",
       "about": "The requested summary could not be found among this chat's summaries. Return to the chat."
