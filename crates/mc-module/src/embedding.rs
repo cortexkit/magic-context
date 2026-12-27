@@ -169,8 +169,8 @@ impl Provider {
             Some("synapse" | "local") => Ok(Some(Self::Synapse(synapse::Synapse::new(
                 user["embedding"]["module"]
                     .as_str()
-                    .and_then(crate::search::rerank::module_id)
-                    .unwrap_or(crate::search::rerank::SYNAPSE_MODULE)
+                    .and_then(crate::synapse_catalog::module_id)
+                    .unwrap_or(crate::synapse_catalog::SYNAPSE_MODULE)
                     .to_owned(),
                 text(&merged, "model").unwrap_or_default(),
                 crate::config::integer(&merged["max_input_tokens"]).filter(|n| *n > 0),
