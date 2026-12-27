@@ -145,7 +145,17 @@ export default function(pi) {
 	);
 	const mock = new MockProvider();
 	const { baseURL } = await mock.start();
-	mock.setDefault({ text: "RT_DONE", usage });
+	// The model starts each reply with its number, the one after the newest it
+	// was shown. A reply without it goes back with the number added; the host
+	// then sees another reply than the provider's and sends the whole history
+	// instead of continuing the response.
+	mock.setDefault((body) => {
+		const shown = userTexts(body as Body)
+			.join("\n")
+			.matchAll(/§(\d+)§ /g);
+		const newest = Math.max(0, ...[...shown].map((match) => Number(match[1])));
+		return { text: `§${newest + 1}§ RT_DONE`, usage };
+	});
 	// Codex over WebSockets: forwards the repo mock's events; never rewrites frames.
 	const bridge = Bun.serve({
 		hostname: "127.0.0.1",

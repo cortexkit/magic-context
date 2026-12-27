@@ -223,7 +223,10 @@ export class MockProvider {
     private server: ReturnType<typeof Bun.serve> | null = null;
     private responses: MockResponse[] = [];
     private captured: CapturedRequest[] = [];
-    private defaultResponse: MockResponse | null = null;
+    private defaultResponse:
+        | MockResponse
+        | ((body: Record<string, unknown>) => MockResponse)
+        | null = null;
     private matchers: RequestMatcher[] = [];
     private misses = 0;
     private thinkingScope?: MockServerOptions["thinkingScope"];
@@ -256,8 +259,11 @@ export class MockProvider {
         this.responses = [...responses];
     }
 
-    /** Set a default response to return when the queue is empty. */
-    setDefault(response: MockResponse): void {
+    /**
+     * Set a default response to return when the queue is empty, or a function that
+     * makes it from the request body.
+     */
+    setDefault(response: MockResponse | ((body: Record<string, unknown>) => MockResponse)): void {
         this.defaultResponse = response;
     }
 
@@ -371,7 +377,12 @@ export class MockProvider {
                     break;
                 }
             }
-            const scripted = matcherResponse ?? this.responses.shift() ?? this.defaultResponse;
+            const scripted =
+                matcherResponse ??
+                this.responses.shift() ??
+                (typeof this.defaultResponse === "function"
+                    ? this.defaultResponse(body)
+                    : this.defaultResponse);
             if (!scripted) {
                 return reply(new Response(
                     JSON.stringify({

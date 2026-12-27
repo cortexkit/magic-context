@@ -142,7 +142,7 @@ test("OMP Responses sends signed history after switching models and after a fres
 		);
 		expect(originalReply(warm)).toMatchObject({
 			phase: "commentary",
-			content: [{ text: marker }],
+			content: [{ text: taggedMarker }],
 		});
 		await harness.setModel("mock", B);
 		await prompt("Continue under model B", B);

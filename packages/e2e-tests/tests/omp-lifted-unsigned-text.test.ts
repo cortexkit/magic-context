@@ -184,11 +184,13 @@ for (const scenario of cases)
 					);
 				if (!warm) return;
 				const last = host!.requests().at(-1)!;
-				// The same model gets the label followed by the stored spans and text.
+				// Each visible piece has a number of its own, and the stored item holds
+				// all pieces in one text. No single number stands for the item, so the
+				// same model gets it back as it was.
 				const replayed = (last.body.input as any[])
 					.filter((item) => item.type === "message" && item.role === "assistant")
 					.map((item) => item.content.map((part: any) => part.text).join(""));
-				expect(replayed).toContain(`§2§ ${scenario.text}`);
+				expect(replayed).toContain(scenario.text);
 			};
 			for (let turn = 1; turn <= 5; turn++)
 				await sendAndCount(`1067 unsigned turn ${turn}`, true);
