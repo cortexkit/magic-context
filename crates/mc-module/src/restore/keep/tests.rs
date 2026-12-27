@@ -745,6 +745,7 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
     let f = Fixture::new();
     seed(&f);
     let mut stops = 0;
+    let mut chats = BTreeSet::new();
     let (_context, store) = loop {
         let asked = std::cell::Cell::new(0);
         let pending = crate::restore::pending(&f.backup.join("mc.db"), crate::MODULE_ID)
@@ -762,10 +763,19 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
             Restored::status(&f.backup).unwrap(),
             RestoredStatus::Pending { .. }
         ));
+        chats.insert(
+            Connection::open(f.backup.join("sessions.db"))
+                .unwrap()
+                .query_row("SELECT count(*) FROM sessions", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+        );
         stops += 1;
         assert!(stops < 50, "the restore never ends");
     };
-    assert!(stops > 8, "stopped only {stops} times");
+    // Before the first chat, after the last one, and in between.
+    assert!(chats.len() > 2, "stopped only with {chats:?} chats");
     assert!(store
         .load(&SessionRef::new("runner", HARNESS, "chat-local"))
         .is_some());
