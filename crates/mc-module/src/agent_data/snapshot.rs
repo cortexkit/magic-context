@@ -234,7 +234,7 @@ pub struct Encoded {
 const MAX_EXACT_INTEGER: i64 = 9_007_199_254_740_991;
 
 #[derive(Debug)]
-pub(super) enum ReadError {
+pub(crate) enum ReadError {
     InexactInteger {
         table: &'static str,
         column: &'static str,
@@ -246,6 +246,7 @@ pub(super) enum ReadError {
         session: String,
     },
     Store(String),
+    Sqlite(rusqlite::Error),
 }
 
 /// The refusal code of [`ReadError::SealedHistory`].
@@ -285,6 +286,21 @@ impl From<String> for ReadError {
     }
 }
 
+impl From<rusqlite::Error> for ReadError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for ReadError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -299,6 +315,7 @@ impl std::fmt::Display for ReadError {
                 "chat {harness}/{session} switched harness and its earlier history is still filed under the name it had before; such a chat can't be archived or moved to another computer yet"
             ),
             Self::Store(error) => out.write_str(error),
+            Self::Sqlite(error) => error.fmt(out),
         }
     }
 }
@@ -317,7 +334,7 @@ pub(super) fn check_exportable(
             &session.harness,
             &session.session,
             None,
-            false,
+            None,
             |_, _| {},
         )?;
     }
@@ -417,7 +434,7 @@ pub(crate) fn fingerprint_for(
 ) -> Result<Fingerprint, String> {
     let mut digest = Sha256::new();
     let mut rows = 0;
-    visit_rows(conn, harness, session, None, false, |index, row| {
+    visit_rows(conn, harness, session, None, None, |index, row| {
         rows += 1;
         form.hash_row(&mut digest, MOVED[index].name, &row);
     })
@@ -736,7 +753,7 @@ fn checked_rows(
         rows.dropped
             .insert(UNCOMMITTED_PUBLICATION.to_owned(), uncommitted as u64);
     }
-    let dangling = visit_rows(conn, harness, session, numbers, false, |index, row| {
+    let dangling = visit_rows(conn, harness, session, numbers, None, |index, row| {
         rows.tables[index].push(row)
     })?;
     if dangling > 0 {
@@ -752,19 +769,26 @@ pub(crate) fn read_for_restore(
     conn: &Connection,
     harness: &str,
     session: &str,
-) -> Result<Rows, String> {
+    backup_publications: &str,
+) -> Result<Rows, ReadError> {
     let mut rows = Rows {
         tables: vec![Vec::new(); MOVED.len()],
         dropped: BTreeMap::new(),
     };
-    let dangling = visit_rows(conn, harness, session, None, true, |index, row| {
-        rows.tables[index].push(row);
-    })
-    .map_err(|error| error.to_string())?;
+    let dangling = visit_rows(
+        conn,
+        harness,
+        session,
+        None,
+        Some(backup_publications),
+        |index, row| {
+            rows.tables[index].push(row);
+        },
+    )?;
     if dangling > 0 {
-        return Err(format!(
-            "{dangling} rows of {harness}/{session} refer to missing chat data"
-        ));
+        return Err(
+            format!("{dangling} rows of {harness}/{session} refer to missing chat data").into(),
+        );
     }
     Ok(rows)
 }
@@ -778,7 +802,7 @@ fn visit_rows(
     harness: &str,
     session: &str,
     numbers: Option<&Owners>,
-    restoring: bool,
+    backup_publications: Option<&str>,
     mut carry: impl FnMut(usize, Map<String, Value>),
 ) -> Result<u64, ReadError> {
     let mut dangling = 0;
@@ -805,19 +829,26 @@ fn visit_rows(
             .collect();
         let mut select: Vec<String> = vec![quoted(table.id.unwrap_or("rowid"))];
         select.extend(columns.iter().map(|column| quoted(column.name)));
-        let scope = table_scope_sql(table);
-        let scope =
-            if restoring && matches!(table.scope, Scope::Publication(_) | Scope::PublicationFact) {
+        let mut scope = table_scope_sql(table);
+        let mut args = vec![session, harness];
+        if let Some(backup) = backup_publications {
+            let omit = match table.scope {
+                Scope::Publication(_) => "publication_id NOT IN (SELECT value FROM json_each(?3))",
+                Scope::PublicationFact => "fact_id NOT IN (SELECT id FROM memory_pending_facts WHERE publication_id IN (SELECT value FROM json_each(?3)))",
+                _ => "",
+            };
+            if !omit.is_empty() {
                 // In-flight second turns cannot finish across the old process's
                 // exit. Keep them waiting for a future second turn instead
                 // of tying them to the interrupted send.
-                scope.replace(
+                scope = scope.replace(
                     &moved::waiting("w"),
                     "w.state IN ('retryable', 'in_flight')",
-                )
-            } else {
-                scope
-            };
+                );
+                scope = format!("({scope}) AND {omit}");
+                args.push(backup);
+            }
+        }
         let sql = format!(
             "SELECT {} FROM {} WHERE {} ORDER BY {}",
             select.join(", "),
@@ -825,16 +856,14 @@ fn visit_rows(
             scope,
             table.order_by
         );
-        let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
-        let stored = statement
-            .query_map(params![session, harness], |row| {
-                (0..=columns.len()).map(|index| row.get(index)).collect()
-            })
-            .map_err(|error| error.to_string())?;
+        let mut statement = conn.prepare(&sql)?;
+        let stored = statement.query_map(rusqlite::params_from_iter(args), |row| {
+            (0..=columns.len()).map(|index| row.get(index)).collect()
+        })?;
         let mut rank = 0;
         let mut own = HashMap::new();
         'rows: for values in stored {
-            let values: Vec<SqlValue> = values.map_err(|error| error.to_string())?;
+            let values: Vec<SqlValue> = values?;
             let value_of = |name: &str| {
                 columns
                     .iter()
@@ -897,7 +926,7 @@ fn visit_rows(
                     return Err(format!("{}.{name} is not text", table.name).into());
                 };
                 let logical = if moved::is_waiting(&stored, reservation.as_deref())
-                    || (restoring && stored == "in_flight")
+                    || (backup_publications.is_some() && stored == "in_flight")
                 {
                     "retryable".to_owned()
                 } else {

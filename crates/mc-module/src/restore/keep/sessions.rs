@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use crate::agent_data::snapshot::{columns_of, quoted};
 use crate::store::{saved_state, session_tables};
 
 use super::plan::{chat_row, Chat};
-use super::Result;
+use super::{
+    records::{self, Unusable},
+    Result,
+};
 
 pub(super) fn tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     session_tables(conn)
@@ -37,51 +40,70 @@ pub(super) fn projects(conn: &Connection, chat: &Chat) -> rusqlite::Result<BTree
     .collect()
 }
 
-pub(super) fn chat(conn: &mut Connection, tables: &[String], chat: &Chat, now: i64) -> Result<()> {
-    let tx = conn.transaction()?;
+pub(super) fn chat(conn: &Connection, tables: &[String], chat: &Chat, now: i64) -> Result<()> {
     let args = [&chat.harness, &chat.session];
-    // Text ids are content addresses. Keep a single copy, but do not use a
-    // different text at the same address for the chat's applied view.
-    let damaged: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM previous.state_text_refs r
-             LEFT JOIN previous.state_texts t USING (id)
-             LEFT JOIN main.state_texts d USING (id)
-             WHERE r.harness = ?1 AND r.session = ?2
-                AND (t.id IS NULL OR (d.id IS NOT NULL AND d.text IS NOT t.text)))",
+    // Saving a state also writes the references to its long texts. A text's id
+    // is made from its content, so the backup must not hold another text
+    // under the same id.
+    let (missing, clash): (String, bool) = conn.query_row(
+        "SELECT json_group_array(DISTINCT r.runner) FILTER (WHERE t.id IS NULL),
+                COALESCE(max(d.id IS NOT NULL AND t.id IS NOT NULL AND d.text IS NOT t.text), 0)
+           FROM previous.state_text_refs r LEFT JOIN previous.state_texts t USING (id)
+                                           LEFT JOIN main.state_texts d USING (id)
+          WHERE r.harness = ?1 AND r.session = ?2",
         args,
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if damaged {
-        return Err("a saved view refers to a missing or different state text".into());
+    if clash {
+        return Err(Unusable("a saved view's text conflicts with the backup").into());
     }
-    tx.execute(
+    // Like a normal load of a view with missing text, leave the chat to
+    // rebuild its state instead of installing an unusable view.
+    conn.execute(
         "INSERT INTO main.state_texts (id, text) SELECT id, text FROM previous.state_texts
-         WHERE id IN (SELECT id FROM previous.state_text_refs WHERE harness = ?1 AND session = ?2)
+         WHERE id IN (SELECT id FROM previous.state_text_refs WHERE harness = ?1 AND session = ?2
+                         AND runner NOT IN (SELECT value FROM json_each(?3)))
          ON CONFLICT(id) DO NOTHING",
-        args,
+        params![chat.harness, chat.session, missing],
     )?;
     for table in tables {
         if table == "unreadable_states" {
-            tx.execute_batch(saved_state::SCHEMA)?;
+            conn.execute_batch(saved_state::SCHEMA)?;
         }
-        let columns = columns_of(&tx, table)?;
+        records::validate_scope(
+            conn,
+            "previous",
+            table,
+            "harness = ?1 AND session = ?2",
+            args,
+        )?;
+        let columns = columns_of(conn, table)?;
+        let states_only = matches!(table.as_str(), "sessions" | "state_text_refs");
         let table = quoted(table);
         // The carry-over list excludes all chats from either backup store.
         // A retry can only replace rows it copied itself, including rows
         // from tables without a unique constraint.
-        tx.execute(
+        conn.execute(
             &format!("DELETE FROM main.{table} WHERE harness = ?1 AND session = ?2"),
             args,
         )?;
-        tx.execute(
+        let filter = if states_only {
+            "AND runner NOT IN (SELECT value FROM json_each(?3))"
+        } else {
+            ""
+        };
+        let mut args = args.to_vec();
+        if states_only {
+            args.push(&missing);
+        }
+        conn.execute(
             &format!(
                 "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM previous.{table}
-                 WHERE harness = ?1 AND session = ?2"
+                 WHERE harness = ?1 AND session = ?2 {filter}"
             ),
-            args,
+            rusqlite::params_from_iter(args),
         )?;
     }
-    super::super::wrapups::stop_in(&tx, now, Some((&chat.harness, &chat.session)))?;
-    tx.commit()?;
+    super::super::wrapups::stop_in(conn, now, Some((&chat.harness, &chat.session)))?;
     Ok(())
 }

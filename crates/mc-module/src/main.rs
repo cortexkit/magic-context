@@ -826,8 +826,9 @@ async fn serve(
         // after set_ready: it receives health checks and the readiness ACK.
         let serve = tokio::spawn(serve);
         let service = consumer.clone();
-        let lost = mc_module::restore::ask(pending.run(), &module_id, |run, limit| async move {
-            service.restore_run(run, limit).await
+        let lost = mc_module::restore::ask(pending.run(), &module_id, |run, limit| {
+            let service = service.clone();
+            async move { service.restore_run(run, limit).await }
         })
         .await;
         let stop = stand_in.clone();

@@ -29,6 +29,60 @@ pub(crate) fn open_sessions(path: &Path, flags: OpenFlags) -> rusqlite::Result<C
     open(path, flags, StoreFile::Sessions)
 }
 
+/// A restore can acknowledge a commit before the next checkpoint. Request
+/// a drive-cache flush for the commit itself, then restore the serving policy.
+pub(crate) fn durable_commits<T, E: From<rusqlite::Error>>(
+    conn: &mut Connection,
+    work: impl FnOnce(&mut Connection) -> Result<T, E>,
+) -> Result<T, E> {
+    let synchronous: i32 = conn.pragma_query_one(None, "synchronous")?;
+    let fullfsync: i32 = conn.pragma_query_one(None, "fullfsync")?;
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+    let result = work(conn);
+    let reset_sync = conn.pragma_update(None, "synchronous", synchronous);
+    let reset_flush = conn.pragma_update(None, "fullfsync", fullfsync);
+    let value = result?;
+    reset_sync?;
+    reset_flush?;
+    Ok(value)
+}
+
+/// A session upgrade can commit before restore takes over the connection.
+/// If the backup had no waiting wrap-ups there may be no later write to
+/// sync that WAL, so use the connection's durable checkpoint on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_restored_session_upgrade(conn: &Connection) -> rusqlite::Result<()> {
+    let busy: i32 = conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("the restored session upgrade could not be flushed".into()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn restore_commits_request_full_sync_and_restore_the_serving_policy() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=OFF;")
+        .unwrap();
+    let levels = |conn: &Connection| -> rusqlite::Result<(i32, i32)> {
+        Ok((
+            conn.pragma_query_one(None, "synchronous")?,
+            conn.pragma_query_one(None, "fullfsync")?,
+        ))
+    };
+    let before = levels(&conn).unwrap();
+    durable_commits(&mut conn, |conn| {
+        assert_eq!(levels(conn)?, (2, 1));
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap();
+    assert_eq!(levels(&conn).unwrap(), before);
+}
+
 /// Open a closed database without creating SQLite sidecars. The caller must
 /// account for writers: immutable mode does not take SQLite's read locks.
 pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
@@ -43,6 +97,14 @@ pub(crate) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
 /// The name [`immutable`] opens `path` under, for a statement that attaches
 /// the database to an open connection.
 pub(crate) fn immutable_uri(path: &Path) -> rusqlite::Result<String> {
+    read_uri(path, "immutable=1")
+}
+
+pub(crate) fn wal_reader_uri(path: &Path) -> rusqlite::Result<String> {
+    read_uri(path, "mode=ro")
+}
+
+fn read_uri(path: &Path, query: &str) -> rusqlite::Result<String> {
     let mut uri = String::from("file:");
     #[cfg(unix)]
     let path_bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
@@ -58,7 +120,8 @@ pub(crate) fn immutable_uri(path: &Path) -> rusqlite::Result<String> {
             write!(uri, "%{byte:02X}").expect("writing a String cannot fail");
         }
     }
-    uri.push_str("?immutable=1");
+    uri.push('?');
+    uri.push_str(query);
     Ok(uri)
 }
 

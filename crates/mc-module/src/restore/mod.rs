@@ -11,6 +11,8 @@ mod stand_in;
 mod startup;
 mod wrapups;
 
+pub(crate) use keep::Notice as CarryNotice;
+
 pub use here::cli;
 pub use keep::run::ask;
 pub(crate) use keep::KEPT_NOT_WRITTEN;

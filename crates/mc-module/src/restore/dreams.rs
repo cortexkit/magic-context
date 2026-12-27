@@ -8,13 +8,7 @@ const REASON: &str = "Interrupted when this computer restored a backup.";
 
 pub(super) fn take_over(db: &ContextDb, key: &str, now: i64) -> rusqlite::Result<bool> {
     db.with_connection(|conn| {
-        // The handoff can disappear as soon as both stores commit. Make the
-        // schedule changes and their receipt durable before that can happen.
-        let synchronous: i32 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        let result = take_over_in(conn, key, now);
-        conn.pragma_update(None, "synchronous", synchronous)?;
-        result
+        crate::sqlite_checkpoint::durable_commits(conn, |conn| take_over_in(conn, key, now))
     })
 }
 

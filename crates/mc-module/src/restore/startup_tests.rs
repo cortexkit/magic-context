@@ -70,6 +70,8 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
         ("malformed", codes::FOLDER_UNREADABLE),
         ("mc.db", codes::UPDATE_REQUIRED),
         ("sessions.db", codes::UPDATE_REQUIRED),
+        ("newer context without formats", codes::UPDATE_REQUIRED),
+        ("newer sessions without formats", codes::UPDATE_REQUIRED),
         ("corrupt context", STORE_UNREADABLE),
         ("corrupt sessions", STORE_UNREADABLE),
         ("missing context", STORE_UNREADABLE),
@@ -89,6 +91,22 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
                     .formats
                     .insert(error.into(), u64::from(crate::store::SCHEMA_VERSION) + 1);
             }
+            "newer context without formats" => {
+                Connection::open(f.context())
+                    .unwrap()
+                    .execute(
+                        "UPDATE schema_migrations SET version = ?1 WHERE version = ?2",
+                        [
+                            crate::context_db::SCHEMA_VERSION + 1,
+                            crate::context_db::SCHEMA_VERSION,
+                        ],
+                    )
+                    .unwrap();
+            }
+            "newer sessions without formats" => Connection::open(f.sessions())
+                .unwrap()
+                .pragma_update(None, "user_version", crate::store::SCHEMA_VERSION + 1)
+                .unwrap(),
             "corrupt context" => fs::write(f.context(), b"not SQLite").unwrap(),
             "corrupt sessions" => {
                 old_context(&f);

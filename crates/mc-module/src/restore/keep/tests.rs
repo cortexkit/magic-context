@@ -19,6 +19,9 @@ const NOW: i64 = 1234567;
 const HARNESS: &str = "pi";
 const PROJECT: &str = "pj-restore";
 
+#[path = "record_tests.rs"]
+mod record_tests;
+
 struct Fixture {
     _dir: tempfile::TempDir,
     backup: PathBuf,
@@ -124,6 +127,9 @@ fn seed(f: &Fixture) {
         60,
     );
     memory(&backup, 7, ("project", PROJECT), "Common memory", 70);
+    backup
+        .execute("UPDATE memories SET created_at = 60 WHERE id = 1", [])
+        .unwrap();
     old.execute_batch(
         "UPDATE memories SET overrides_memory_id = 2, overrides_revision = 1, merged_from = '[2,3]' WHERE id = 1;
          INSERT INTO memory_successor_links(source_id, successor_id, decision_key) VALUES (2,1,'restore-test');
@@ -545,6 +551,11 @@ fn name_test_agents(f: &Fixture) {
     let old = db(&f.undo);
     memory(&old, 4, ("agent", "fon_alder"), "Alder's memory", 30);
     memory(&old, 5, ("agent", "fon_elm"), "Elm's memory", 30);
+    old.execute_batch(
+        "INSERT INTO memory_observations (content, session_id, agent_id, created_at)
+           VALUES ('seen by fon_alder', 'chat-local', 'fon_alder', 5), ('seen by fon_elm', 'elm-chat', 'fon_elm', 5);",
+    )
+    .unwrap();
     old.execute(
         "INSERT INTO session_agent VALUES ('runner','pi','elm-chat','fon_elm','head',1)",
         [],
@@ -575,11 +586,11 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
             "plan_sha256": digest, "step": {"module": crate::MODULE_ID, "phase": "start"}
         })
     };
-    let ask = |answer| {
-        super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |run, limit| {
+    let ask = |answer: serde_json::Value| {
+        super::run::ask(Some("rr_fixture"), crate::MODULE_ID, move |run, limit| {
             assert_eq!(run, "rr_fixture");
             assert_eq!(limit, std::time::Duration::from_secs(10));
-            std::future::ready(Ok::<_, &'static str>(answer))
+            std::future::ready(Ok::<_, &'static str>(answer.clone()))
         })
     };
     let mut no_ids = response("running");
@@ -595,6 +606,7 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
         (ask(other_run).await, true),
         (ask(other_step).await, true),
         (ask(response("stopped")).await, true),
+        (ask(response("expired")).await, true),
         (ask(no_ids).await, true),
         (
             super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |_, _| {
@@ -635,6 +647,15 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
             };
             assert_eq!(agent("fon_alder"), alder_kept);
             assert!(agent("fon_elm"));
+            let seen: String = db
+                .query_row(
+                    "SELECT group_concat(content) FROM (SELECT content FROM memory_observations ORDER BY content)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(seen.contains("fon_alder"), alder_kept, "{seen}");
+            assert!(seen.contains("fon_elm"), "{seen}");
         });
     }
 }
@@ -676,9 +697,33 @@ fn undo_bytes_do_not_change_for_an_old_context_and_committed_session_wal() {
         .unwrap();
     let key = SessionRef::new("runner", HARNESS, "wal-chat");
     store.save(&key, &state()).unwrap();
+    store
+        .with_connection_for_restore(|db| {
+            db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+        })
+        .unwrap();
+    drop(store);
     let before = files(&f.undo);
     assert!(before.contains_key("sessions.db-wal"));
-    let (context, restored) = f.finish();
+    let (context, restored) = f
+        .open(&BTreeSet::new(), |boundary| {
+            if boundary != Boundary::Kept(Kept::List) {
+                return;
+            }
+            let file = f.undo.join("sessions.db");
+            let linked = fs::read_dir(&f.backup)
+                .unwrap()
+                .filter_map(|entry| {
+                    let candidate = entry.unwrap().path().join("sessions.db");
+                    candidate.is_file().then_some(candidate)
+                })
+                .any(|candidate| crate::storage_paths::same_store_file(&file, &candidate).unwrap());
+            assert!(linked, "a current WAL store should not copy its main file");
+        })
+        .unwrap();
     assert_eq!(files(&f.undo), before);
     assert!(restored.load(&key).is_some());
     context.with_connection(|conn| {
@@ -691,7 +736,7 @@ fn undo_bytes_do_not_change_for_an_old_context_and_committed_session_wal() {
 }
 
 #[test]
-fn unreadable_undo_store_is_skipped_but_its_other_store_is_kept() {
+fn unreadable_undo_context_blocks_session_carry_without_ownership() {
     let f = Fixture::new();
     seed(&f);
     fs::write(f.undo.join("mc.db"), b"not SQLite").unwrap();
@@ -699,8 +744,81 @@ fn unreadable_undo_store_is_skipped_but_its_other_store_is_kept() {
     let (_, store) = f.finish();
     assert!(store
         .load(&SessionRef::new("runner", HARNESS, "chat-local"))
-        .is_some());
+        .is_none());
     assert_eq!(files(&f.undo), before);
+}
+
+/// Only a store in an older format is copied as a whole. When the disk has no
+/// room for that, `ck` puts the old files back and names the reason.
+#[test]
+fn a_restore_without_room_for_an_older_store_is_refused_before_it_copies() {
+    let f = Fixture::new();
+    seed(&f);
+    Connection::open(f.undo.join("sessions.db"))
+        .unwrap()
+        .pragma_update(None, "user_version", crate::store::SCHEMA_VERSION - 1)
+        .unwrap();
+    let before = files(&f.undo);
+    super::space::FREE.set(Some(1_000));
+    let error = f.open(&BTreeSet::new(), |_| ()).err();
+    super::space::FREE.set(None);
+    let error = error.expect("there is no room for a copy");
+    assert!(error.contains("no_room"), "{error}");
+    let refused = fs::read_to_string(f.backup.join("restored-refused.json")).unwrap();
+    assert_eq!(refused, r#"{"code":"no_room"}"#);
+    assert_eq!(files(&f.undo), before);
+    assert!(fs::read_dir(&f.backup).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        !name.to_string_lossy().starts_with(super::space::PREFIX)
+    }));
+}
+
+/// A computer that broke down leaves damaged files with their logs beside
+/// them. That must not keep the backup from coming back.
+#[test]
+fn damaged_undo_stores_with_a_log_beside_them_do_not_stop_the_restore() {
+    for damaged in ["mc.db", "sessions.db"] {
+        let f = Fixture::new();
+        seed(&f);
+        fs::write(f.undo.join(damaged), vec![b'x'; 8192]).unwrap();
+        fs::write(f.undo.join(format!("{damaged}-wal")), b"half a log").unwrap();
+        let before = files(&f.undo);
+        let (context, store) = f.finish();
+        let kept: i64 = context.with_connection(|db| {
+            db.query_row(
+                "SELECT count(*) FROM compartments WHERE session_id = 'chat-local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(kept, i64::from(damaged == "sessions.db"), "{damaged}");
+        assert!(
+            store
+                .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+                .is_none(),
+            "{damaged}"
+        );
+        assert_eq!(files(&f.undo), before, "{damaged}");
+    }
+}
+
+#[test]
+fn missing_undo_folder_refuses_before_opening_either_store() {
+    let f = Fixture::new();
+    fs::remove_dir_all(&f.undo).unwrap();
+    let before = files(&f.backup);
+    let error = f
+        .open(&BTreeSet::new(), |_| panic!("a store was opened"))
+        .err()
+        .expect("an absent undo folder must refuse");
+    assert!(error.contains(super::KEPT_NOT_WRITTEN), "{error}");
+    let mut after = files(&f.backup);
+    assert_eq!(
+        after.remove("restored-refused.json").unwrap(),
+        br#"{"code":"kept_not_written"}"#,
+    );
+    assert_eq!(after, before);
 }
 
 /// The backup knows that this shared memory was deleted, on whichever
@@ -742,11 +860,12 @@ fn a_memory_that_the_backup_knows_as_deleted_stays_deleted() {
 /// nothing against the backup, so the next start goes on with it.
 #[test]
 fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
-    let f = Fixture::new();
-    seed(&f);
-    let mut stops = 0;
     let mut chats = BTreeSet::new();
-    let (_context, store) = loop {
+    // Enumerate stop checks from the same starting state. A resumed run
+    // skips finished chats, so its check count cannot locate the next cut.
+    for stops in 0..50 {
+        let f = Fixture::new();
+        seed(&f);
         let asked = std::cell::Cell::new(0);
         let pending = crate::restore::pending(&f.backup.join("mc.db"), crate::MODULE_ID)
             .unwrap()
@@ -756,7 +875,10 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
             asked.get() > stops
         });
         match finished {
-            Ok(stores) => break stores,
+            Ok(_) => {
+                assert_eq!(chats, BTreeSet::from([0, 1, 2]));
+                return;
+            }
             Err(error) => assert!(error.contains("the next start can continue"), "{error}"),
         }
         assert!(matches!(
@@ -771,14 +893,14 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
                 })
                 .unwrap(),
         );
-        stops += 1;
-        assert!(stops < 50, "the restore never ends");
-    };
-    // Before the first chat, after the last one, and in between.
-    assert!(chats.len() > 2, "stopped only with {chats:?} chats");
-    assert!(store
-        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
-        .is_some());
+        let (_, store) = f.finish();
+        for chat in ["chat-local", "quick"] {
+            assert!(store
+                .load(&SessionRef::new("runner", HARNESS, chat))
+                .is_some());
+        }
+    }
+    panic!("the restore never ends");
 }
 
 /// Taking the backup itself for the previous stores would copy it into itself.
@@ -835,10 +957,25 @@ fn damage(path: &Path, table: &str) {
 /// memories would stop the copy in the middle, so that store is left out.
 #[test]
 fn only_damage_in_what_is_copied_leaves_an_undo_store_out() {
-    for (table, kept) in [("message_history_fts_data", 1), ("memories", 0)] {
+    for (table, kept) in [
+        ("message_history_fts_data", 1),
+        ("dream_task_runs", 1),
+        ("dream_schedules", 1),
+        ("git_commits", 1),
+        ("tags", 1),
+        ("memories", 0),
+    ] {
         let f = Fixture::new();
         seed(&f);
         damage(&f.undo.join("mc.db"), table);
+        let here =
+            super::super::here::rows(Ok(&f.undo.join("mc.db")), Ok(&f.undo.join("sessions.db")));
+        assert_eq!(
+            here.iter()
+                .any(|row| row.what.as_str() == cortexkit_restore::What::UNREADABLE),
+            kept == 0,
+            "{table}"
+        );
         let (context, store) = f.finish();
         context.with_connection(|db| {
             let summaries: i64 = db
@@ -850,10 +987,43 @@ fn only_damage_in_what_is_copied_leaves_an_undo_store_out() {
                 .unwrap();
             assert_eq!(summaries, kept, "{table}");
         });
-        assert!(store
-            .load(&SessionRef::new("runner", HARNESS, "chat-local"))
-            .is_some());
+        assert_eq!(
+            store
+                .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+                .is_some(),
+            kept != 0,
+            "{table}"
+        );
     }
+}
+
+#[test]
+fn damaged_chats_are_reported_and_only_their_saved_state_stays_out() {
+    let f = Fixture::new();
+    seed(&f);
+    let (context, sessions) = (f.undo.join("mc.db"), f.undo.join("sessions.db"));
+    let unreadable = || {
+        super::super::here::rows(Ok(&context), Ok(&sessions))
+            .iter()
+            .filter(|row| row.what.as_str() == cortexkit_restore::What::UNREADABLE)
+            .count()
+    };
+    assert_eq!(unreadable(), 0);
+    damage(&sessions, "sessions");
+    assert_eq!(unreadable(), 1);
+    let (context, store) = f.finish();
+    assert!(store
+        .load(&SessionRef::new("runner", HARNESS, "chat-local"))
+        .is_none());
+    let summaries: i64 = context.with_connection(|db| {
+        db.query_row(
+            "SELECT count(*) FROM compartments WHERE session_id = 'chat-local'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(summaries, 1);
 }
 
 /// An upgrade adds a column at the end, and a new store has it where its

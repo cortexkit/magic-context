@@ -5,10 +5,12 @@ use crate::app_read::summarizer::{Ending, Wrapup};
 pub(crate) const REASON: &str = "backup_restored";
 
 pub(crate) fn stop(conn: &mut Connection, now: i64) -> rusqlite::Result<usize> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = stop_in(&tx, now, None)?;
-    tx.commit()?;
-    Ok(changed)
+    crate::sqlite_checkpoint::durable_commits(conn, |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = stop_in(&tx, now, None)?;
+        tx.commit()?;
+        Ok(changed)
+    })
 }
 
 pub(super) fn stop_in(

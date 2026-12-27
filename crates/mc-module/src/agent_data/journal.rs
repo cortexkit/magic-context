@@ -378,7 +378,14 @@ impl std::fmt::Display for ChangeError {
     }
 }
 
-impl std::error::Error for ChangeError {}
+impl std::error::Error for ChangeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreadable => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
 
 /// What [`Journal::activated_imports`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -809,6 +816,63 @@ pub(crate) fn read(path: &Path) -> Result<Contents, String> {
         Err(error) => return Err(error.to_string()),
     };
     parse(&bytes)
+}
+
+/// A restore leaves the previous move's files in undo. Carry only the
+/// releases: an in-progress move cannot resume against the backup's rows.
+pub(crate) fn carry_releases(
+    previous_db: &Path,
+    restored_db: &Path,
+) -> Result<Vec<(String, String)>, ChangeError> {
+    let previous = path(previous_db);
+    let releases = match ordinary_journal_path(&previous)
+        .map_err(|error| error.to_string())
+        .and_then(|()| read(&previous))
+    {
+        Ok(contents) => contents
+            .sessions
+            .into_iter()
+            .filter(|entry| entry.released.is_some()),
+        Err(error) => {
+            tracing::warn!(journal = %previous.display(), %error, "ck-mc: the previous move journal cannot be read; ignoring its contents");
+            return Ok(Vec::new());
+        }
+    };
+    let releases: Vec<_> = releases.collect();
+    if releases.is_empty() {
+        return Ok(Vec::new());
+    }
+    let restored = path(restored_db);
+    ordinary_journal_path(&restored).map_err(ChangeError::Io)?;
+    let journal = Journal::load(restored);
+    journal.change(|next| {
+        for old in &releases {
+            let entry = next.session_mut(&old.runner, &old.harness, &old.session);
+            entry.released.clone_from(&old.released);
+            entry.baseline.clone_from(&old.baseline);
+        }
+    })?;
+    Ok(releases
+        .into_iter()
+        .map(|entry| (entry.harness, entry.session))
+        .collect())
+}
+
+fn ordinary_journal_path(path: &Path) -> io::Result<()> {
+    let folder = path.parent().expect("a move journal has a folder");
+    for (name, directory) in [(folder, true), (path, false)] {
+        match std::fs::symlink_metadata(name) {
+            Ok(meta) if (directory && meta.is_dir()) || (!directory && meta.is_file()) => (),
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "the journal path is not a regular file in a directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Contents, String> {

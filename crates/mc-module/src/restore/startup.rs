@@ -129,8 +129,15 @@ pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> 
         _ => (),
     }
     let restored = match Restored::take(folder) {
-        Ok(Some(document)) => document,
-        Ok(None) => return Ok(None),
+        Ok(document) => {
+            if let Err(error) = keep::space::sweep(folder) {
+                tracing::warn!(%error, "ck-mc: could not clear earlier restore scratch directories");
+            }
+            let Some(document) = document else {
+                return Ok(None);
+            };
+            document
+        }
         Err(error) => {
             return Err(refusal(
                 error.code(),
@@ -202,6 +209,9 @@ fn finish_at(
             if !undo.is_absolute() {
                 return Err("the previous stores are not in an absolute undo folder".into());
             }
+            if !fs::metadata(undo).is_ok_and(|metadata| metadata.is_dir()) {
+                return Err("the previous stores' undo folder is missing or unreadable".into());
+            }
             for name in [storage_paths::CONTEXT_DB, storage_paths::SESSION_DB] {
                 let old = undo.join(name);
                 if storage_paths::same_store_file(&old, context)?
@@ -212,31 +222,31 @@ fn finish_at(
             }
             code = STORE_UNREADABLE;
         }
-        let Some(context_version) = read_only::read(context, context_db::live_schema_version)?
-        else {
-            return Err("the context store is missing".into());
-        };
-        let Some(sessions_version) = read_only::read(&sessions_path, |conn| {
+        let context_version = read_only::read(context, context_db::live_schema_version);
+        let sessions_version = read_only::read(&sessions_path, |conn| {
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-        })?
-        else {
-            return Err("the session store is missing".into());
-        };
-        if !(i64::from(context_db::PLUGIN_SCHEMA_VERSION)..=i64::from(context_db::SCHEMA_VERSION))
-            .contains(&context_version)
-            || sessions_version > store::SCHEMA_VERSION
+        });
+        if matches!(context_version, Ok(Some(v)) if v > i64::from(context_db::SCHEMA_VERSION))
+            || matches!(sessions_version, Ok(Some(v)) if v > store::SCHEMA_VERSION)
         {
+            code = codes::UPDATE_REQUIRED;
+            return Err("one of the stores needs a newer version".into());
+        }
+        let context_version = context_version?.ok_or("the context store is missing")?;
+        let sessions_version = sessions_version?.ok_or("the session store is missing")?;
+        if context_version < i64::from(context_db::PLUGIN_SCHEMA_VERSION) {
             return Err("one of the store versions cannot be opened".into());
         }
 
-        let db = context_store_startup::open_reporting(context, &|version| {
-            // Progress is advisory; the durable commits and the final reply
-            // still decide the outcome if this write cannot be made.
-            progress.worked(u64::from(version), None, What::RECORDS);
-        })?;
+        let db =
+            keep::space::opening(context_store_startup::open_reporting(context, &|version| {
+                // Progress is advisory; the durable commits and the final reply
+                // still decide the outcome if this write cannot be made.
+                progress.worked(u64::from(version), None, What::RECORDS);
+            }))?;
         reached(Boundary::ContextOpened);
         check_stop()?;
-        let store = store::Store::open_for_restore(&sessions_path)?;
+        let store = keep::space::opening(store::Store::open_for_restore(&sessions_path))?;
         if sessions_version < store::SCHEMA_VERSION {
             progress.worked(u64::from(store::SCHEMA_VERSION), None, What::CHATS);
         }
@@ -278,12 +288,21 @@ fn finish_at(
                 reached: |boundary| reached(Boundary::Kept(boundary)),
             },
         )?;
+        #[cfg(target_os = "macos")]
+        if sessions_version < store::SCHEMA_VERSION {
+            store.with_connection_for_restore(|conn| {
+                crate::sqlite_checkpoint::flush_restored_session_upgrade(conn)
+            })?;
+        }
         restored.done()?;
         Ok((db, store))
     };
     work().map_err(|error| {
         if error.is::<Stopped>() {
             error.to_string()
+        } else if keep::space::is_full(error.as_ref()) {
+            tracing::warn!(%error, "ck-mc: there is not enough room to bring back the backup");
+            refusal(codes::NO_ROOM, &error, restored.refuse(codes::NO_ROOM))
         } else {
             refusal(code, &error, restored.refuse(code))
         }

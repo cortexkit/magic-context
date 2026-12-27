@@ -216,6 +216,7 @@ fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
         }
         error @ snapshot::ReadError::SealedHistory { .. } => sealed_history(error.to_string()),
         snapshot::ReadError::Store(error) => unavailable(format!("mc.db: {error}")),
+        snapshot::ReadError::Sqlite(error) => unavailable(format!("mc.db: {error}")),
     }
 }
 
