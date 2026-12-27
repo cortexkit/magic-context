@@ -49,8 +49,7 @@ const MEMORY_BOOST: f64 = 1.3;
 const MESSAGE_BOOST: f64 = 1.275;
 const GIT_COMMIT_BOOST: f64 = 1.2;
 const PRIMER_BOOST: f64 = 1.25;
-/// The sources a search reads, by the names a call gives them.
-pub(crate) const SOURCES: [&str; 5] = ["memory", "message", "git_commit", "primer", "note"];
+pub(crate) use crate::tool_timing::SOURCES;
 /// Reciprocal-rank constant for fusing message and summary hits.
 const RRF_K: f64 = 60.0;
 /// How deep a reranked search reads the message lane for its candidates.

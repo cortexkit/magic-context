@@ -29,6 +29,9 @@ pub const SLOW: Duration = Duration::from_millis(500);
 /// give ck-mc's per-step hook 1,500 ms before they go on without it.
 pub(crate) const WARN: Duration = Duration::from_millis(1_500);
 
+/// The sources a search reads, by the names a call gives them.
+pub(crate) const SOURCES: [&str; 5] = ["memory", "message", "git_commit", "primer", "note"];
+
 /// How many stamps a call keeps; later ones are dropped. A search takes
 /// about twenty.
 const CALL_MARKS: usize = 48;
@@ -231,7 +234,7 @@ fn describe(op: &str, input: &Value, results: Option<usize>) -> String {
             let sources = match input.get("sources").and_then(Value::as_array) {
                 Some(list) if !list.is_empty() => list
                     .iter()
-                    .map(|source| known(source.as_str(), &crate::search::SOURCES))
+                    .map(|source| known(source.as_str(), &SOURCES))
                     .collect::<Vec<_>>()
                     .join(","),
                 _ => "all".to_owned(),
