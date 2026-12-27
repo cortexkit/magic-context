@@ -475,6 +475,7 @@ const TEMPLATE_DATA = [
 "auto-search: decision outcome=disabled reason=\x01 lanes=\x01 nearMisses=\x01 threshold=\x01 pool=\x01 rows=\x01 workerStarted=\x01 peek=\x01 elapsedMs=\x01",
 "v2 fork inheritance: seeded from \x01 through the fork boundary; paired rows=\x01 compartments=\x01 tags=\x01 pending_ops=\x01 facts=\x01 notes=\x01\x020s",
 "ck-mc: agent-data cut: aborted before install; the staged snapshot is deleted and the session's rows here are unchanged",
+"ck-mc: dreamer: a tool provider told the runner other tags than Magic Context; sending the plan again with the runner's",
 "ck-mc: session: the agent-data cut is in progress; refusing session_moving until Entorhinal aborts or finishes the move",
 "compaction-marker hygiene: removed \x01 fork-orphaned marker(s); filterCompacted will now stop at this session's own marker",
 "[\x01] primary (\x01/\x01) failed validation/prompt: status=\x01 retry_after_ms=\x01 \x01; \x01 fallback(s) configured, subject to remaining budget\x021m,2m",

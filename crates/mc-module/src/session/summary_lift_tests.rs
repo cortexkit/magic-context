@@ -567,9 +567,9 @@ async fn the_next_published_summary_takes_up_facts_from_a_second_turn_placement_
                 .await
                 .expect("first turn published");
             let job = session.turn_two_job(&settings, continuation).unwrap();
-            let turn_two::Outcome::AccountWait(wait) = turn_two::run(&runner, &db, &job).await
-            else {
-                panic!("the second turn must hold the chat");
+            let wait = match turn_two::run(&runner, &db, &job).await {
+                turn_two::Outcome::AccountWait(wait) => wait,
+                other => panic!("the second turn must hold the chat, not {other:?}"),
             };
             session.account_refused(wait);
             let row = session.summarizer_projection().row(NOW);

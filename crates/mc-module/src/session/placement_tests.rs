@@ -18,6 +18,13 @@ fn head_session(dir: &std::path::Path) -> (Session, Settings) {
     (session, settings)
 }
 
+/// A restart, after which the runner has sent the chat's messages again.
+fn restore_with_messages(session: &mut Session, saved: crate::store::Durable) {
+    let index = session.index.clone();
+    session.restore(saved);
+    session.index = index;
+}
+
 fn start_summary_reserving(session: &mut Session, settings: &Settings) -> run::Request {
     let from = session.summarized_through().map_or(1, |n| n + 1);
     let last = session.index.entries().last().unwrap().ordinal;
@@ -210,8 +217,7 @@ async fn the_ten_minute_hold_survives_restarts_and_never_loops_inside_ten_minute
             .scope(now, async {
                 let restarted = tempfile::tempdir_in(dir.path()).unwrap();
                 let (mut session, settings) = head_session(restarted.path());
-                let saved = store.load(&key).unwrap();
-                session.restore(saved);
+                restore_with_messages(&mut session, store.load(&key).unwrap());
                 assert!(
                     session.account_wait.is_none(),
                     "in-memory account_wait is forgotten"
@@ -252,7 +258,7 @@ async fn the_ten_minute_hold_survives_restarts_and_never_loops_inside_ten_minute
         .scope(NOW + HOLD_MS, async {
             let restarted = tempfile::tempdir_in(dir.path()).unwrap();
             let (mut session, settings) = head_session(restarted.path());
-            session.restore(store.load(&key).unwrap());
+            restore_with_messages(&mut session, store.load(&key).unwrap());
             assert!(session.account_wait_admits_at(50.0, now_ms()).is_some());
             let from = session.summarized_through().map_or(1, |n| n + 1);
             let last = session.index.entries().last().unwrap().ordinal;

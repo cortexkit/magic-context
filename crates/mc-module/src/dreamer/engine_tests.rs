@@ -2624,9 +2624,7 @@ async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_scheduled
         let client = Arc::new(PlacementRunner::new());
         client.results.lock().unwrap().extend([
             Ok(broca_result("placement")),
-            Ok(crate::summary::placement_tests::completed_text_result(
-                r#"{"decisions":[]}"#,
-            )),
+            Ok(crate::summary::placement_tests::completed_text_result("ok")),
         ]);
         engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
         make_due(&db);
