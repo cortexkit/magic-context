@@ -15,6 +15,28 @@ use serde_json::Value;
 
 use crate::memory_profile::{MemoryContext, Profile};
 
+/// The task kind whose categories come from the memory pack.
+pub(crate) const KEEPER_KIND: &str = "keeper";
+
+pub(crate) fn keeper_declaration(profile: &Profile) -> Option<&Value> {
+    profile.body["tasks"].as_array()?.iter().find(|task| {
+        task["kind"].as_str() == Some(KEEPER_KIND) && task["enabled"].as_bool().unwrap_or(true)
+    })
+}
+
+/// The categories that the project's memory pack gives its keeper task; none
+/// when the pack has no such task. Read them once and pass them on: a pass, a
+/// restart recovery and an answer to a proposal each check many memories. The
+/// read gate separately checks which of those categories the project may see.
+pub(crate) fn keeper_categories(profile: &Profile) -> Vec<String> {
+    keeper_declaration(profile)
+        .and_then(|task| task["categories"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|category| category.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// How the line that names a session's categories begins (`Categories::guide`).
 pub(crate) const GUIDE_START: &str = "Categories for `ctx_memory`";
 
@@ -131,7 +153,7 @@ impl Categories {
         Self(Arc::new(View {
             list,
             older,
-            keeper: crate::dreamer::tasks::keeper::gate::categories(profile),
+            keeper: keeper_categories(profile),
             refused,
             pack: Some(profile.name.clone()),
         }))
@@ -200,7 +222,7 @@ impl Categories {
     /// session that may write memories (`Session::guide_at`).
     pub(crate) fn guide(&self) -> Option<String> {
         let one_line = |text: &str| {
-            crate::memory::escape_content(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+            crate::markup::escape_content(&text.split_whitespace().collect::<Vec<_>>().join(" "))
         };
         let facts: Vec<String> = self
             .facts()

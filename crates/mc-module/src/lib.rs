@@ -105,6 +105,7 @@ pub mod keeper_protect;
 pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
+mod markup;
 pub mod memory;
 /// The memory categories a session's profile declares.
 pub mod memory_categories;

@@ -5,17 +5,13 @@
 use std::cmp::Ordering;
 
 use crate::context_db::StoredMemory;
+pub(crate) use crate::markup::escape_content;
 use crate::memory_categories::Categories;
 
 fn escape_attr(text: &str) -> String {
     escape_content(text).replace('"', "&quot;")
 }
 
-pub(crate) fn escape_content(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
 /// The session profile's order of category groups
 /// ([`Categories::group_order`]), then id.
 fn tag_order(categories: &Categories, left: (&str, i64), right: (&str, i64)) -> Ordering {

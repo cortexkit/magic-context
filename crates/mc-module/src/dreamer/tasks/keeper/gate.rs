@@ -8,28 +8,11 @@ use serde_json::Value;
 use super::lines::{Line, Lines};
 use super::mirror::WatchedFile;
 use crate::dreamer::tasks::{directive::PROJECT_RULES, verify::manifest::js_trim};
-use crate::memory_profile::{visibility::Reader, Profile};
+pub(crate) use crate::memory_categories::{
+    keeper_categories as categories, keeper_declaration as declaration,
+};
+use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
-
-pub(crate) fn declaration(profile: &Profile) -> Option<&Value> {
-    profile.body["tasks"].as_array()?.iter().find(|task| {
-        task["kind"].as_str() == Some(super::session::KIND)
-            && task["enabled"].as_bool().unwrap_or(true)
-    })
-}
-
-/// The categories that the project's memory pack gives its keeper task; none
-/// when the pack has no such task. Read them once and pass them on: a pass, a
-/// restart recovery and an answer to a proposal each check many memories. The
-/// read gate separately checks which of those categories the project may see.
-pub(crate) fn categories(profile: &Profile) -> Vec<String> {
-    declaration(profile)
-        .and_then(|task| task["categories"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|category| category.as_str().map(str::to_owned))
-        .collect()
-}
 
 /// The coding pack's, for tests of projects that have that pack.
 #[cfg(test)]
