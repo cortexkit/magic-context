@@ -784,3 +784,23 @@ fn search_chunks_collecting_reference(
     }
     hits
 }
+
+/// A vector of another length or with a cut last number says nothing about
+/// the query, also when its first numbers match.
+#[test]
+fn a_vector_of_another_length_scores_nothing() {
+    let query = [0.6f32, 0.8, 0.0];
+    let bytes =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let same = bytes(&query);
+    assert!(chunk_similarity(&query, 1.0, &same) > 0.999);
+    assert_eq!(chunk_similarity(&query, 1.0, &bytes(&query[..2])), 0.0);
+    assert_eq!(
+        chunk_similarity(&query, 1.0, &bytes(&[0.6, 0.8, 0.0, 0.0])),
+        0.0
+    );
+    assert_eq!(
+        chunk_similarity(&query, 1.0, &[same, vec![0]].concat()),
+        0.0
+    );
+}

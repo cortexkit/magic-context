@@ -785,6 +785,36 @@ async fn upkeep_adds_and_replaces_the_summary_window_without_reembedding_current
     assert_eq!(row_dump(&db, own)[1], first[1]);
 }
 
+/// Before summaries had a slot of their own, a summary whose messages were
+/// gone already had the vector of its text, in the first slot. It moves
+/// without a new request.
+#[tokio::test]
+async fn upkeep_moves_the_vector_of_a_summary_without_messages_to_its_own_slot() {
+    let (_dir, db) = database();
+    let own = compartment(&db, "managed", "Only the summary is left.");
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let text = "History\nOnly the summary is left.";
+    db.with_connection(|conn| conn.execute(
+        "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+         VALUES (?1, 'managed', 'project', 'opencode', 0, 1, 3, ?2, ?3, 2, ?4, 17)",
+        params![own, format!("{:x}", Sha256::digest(text.as_bytes())), provider.chunk_model_id(), encode(&[0.6, 0.8])],
+    ).unwrap());
+    upkeep(&db, Some(provider), &|| {
+        vec![("opencode".into(), "managed".into())]
+    })
+    .await;
+    assert!(inputs.lock().unwrap().is_empty());
+    let rows: Vec<(i64, Vec<u8>)> = db.with_connection(|conn| {
+        conn.prepare("SELECT window_index, vector FROM compartment_chunk_embeddings WHERE compartment_id = ?1")
+            .unwrap()
+            .query_map([own], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    });
+    assert_eq!(rows, [(SUMMARY_WINDOW as i64, encode(&[0.6, 0.8]))]);
+}
+
 /// A chat that switched harness is embedded from the messages stored under
 /// its earlier name, exactly as its twin is.
 #[tokio::test]
