@@ -2884,10 +2884,7 @@ describe("OpenCode 2 hidden child completion", () => {
             await state.executor.attempt(capped, request());
             await close(state.executor, capped, true);
 
-            expect(state.requests.map((draft) => draft.options)).toEqual([
-                {},
-                { maxOutputTokens: 4096, maxTokens: 4096 },
-            ]);
+            expect(state.requests.map((draft) => draft.options)).toEqual([{}, { maxTokens: 4096 }]);
         } finally {
             state.db.close();
         }

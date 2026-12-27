@@ -77,6 +77,8 @@ test("OpenCode 2 ordinary and hidden historian omit caps; a provider default exh
         expect(second.completion).toMatchObject({ text: "successful historian", lengthCapped: false });
         const configured = host.mock.requests().find((request) => JSON.stringify(request.body).includes("EXACT_HISTORIAN_CHUNK_2"));
         expect(configured?.body.max_output_tokens).toBe(4096);
+        // OpenCode 2 copies options it doesn't know into the body, and Anthropic refuses them.
+        expect(configured?.body).not.toHaveProperty("maxOutputTokens");
         expect((await client.session.get({ sessionID: user.id })).model?.id).toBe("mock-model-user");
     } catch (error) {
         if (host) console.error(host.stderr(), host.stdout());

@@ -62,11 +62,7 @@ describe("hidden output limit options", () => {
         candidate.model.limit = { context: 3000 };
         candidate.options = { maxTokens: 2048 };
         expect(hook.apply(candidate)).toBe(true);
-        expect(candidate.options).toEqual({
-            maxTokens: 4096,
-            maxOutputTokens: 4096,
-            temperature: 0.25,
-        });
+        expect(candidate.options).toEqual({ maxTokens: 4096, temperature: 0.25 });
     });
 
     test("does not invent a cap when the host omitted maxTokens", () => {

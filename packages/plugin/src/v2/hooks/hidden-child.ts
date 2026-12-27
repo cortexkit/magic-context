@@ -306,20 +306,22 @@ export function newestUserText(draft: SessionContext): string | undefined {
     return userTexts(draft.messages.at(-1))[0];
 }
 
+function positive(value: unknown): number | undefined {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /**
  * Send authored options only, except for the host's default `maxTokens`.
  * Don't invent a cap when the host omitted it: some backends reject it.
- * An authored cap sets both the public and wire option names and wins unchanged.
+ * `maxTokens` is the one name OpenCode 2 knows. Every other option goes into the
+ * provider's request body as it is, and Anthropic refuses a body with an unknown
+ * member such as `maxOutputTokens`.
  */
 function authoredOptions(attempt: HiddenChildAttempt, hostCap: unknown): Record<string, number> {
-    const cap = attempt.identity.maxOutputTokens;
+    const cap = positive(attempt.identity.maxOutputTokens) ?? positive(hostCap);
     const temperature = attempt.request.body.temperature;
     return {
-        ...(typeof cap === "number" && Number.isFinite(cap) && cap > 0
-            ? { maxOutputTokens: cap, maxTokens: cap }
-            : typeof hostCap === "number" && Number.isFinite(hostCap) && hostCap > 0
-              ? { maxTokens: hostCap }
-              : {}),
+        ...(cap === undefined ? {} : { maxTokens: cap }),
         ...(typeof temperature === "number" && Number.isFinite(temperature) ? { temperature } : {}),
     };
 }
@@ -875,7 +877,10 @@ export class HiddenChildHook {
             }
         }
         const options = authoredOptions(selected, draft.options.maxTokens);
-        const hostCap = options.maxOutputTokens === undefined ? options.maxTokens : undefined;
+        const hostCap =
+            positive(selected.identity.maxOutputTokens) === undefined
+                ? options.maxTokens
+                : undefined;
         const window = hostCap === undefined ? undefined : hiddenContextWindow(draft.model);
         if (selected.budget || window !== undefined) {
             // Count the rewritten request, not the placeholder the host stored as the user prompt.
