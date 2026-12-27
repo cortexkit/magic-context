@@ -30,7 +30,7 @@ use crate::summary::run::PlanRun;
 
 use super::tools::{self, Attempt};
 
-pub(crate) const KIND: &str = "keeper";
+pub(crate) use crate::memory_categories::KEEPER_KIND as KIND;
 pub(crate) const DEADLINE: Duration = Duration::from_secs(30 * 60);
 const DAILY_LIMIT: usize = 240;
 const COHORT_LIMIT: usize = 60;

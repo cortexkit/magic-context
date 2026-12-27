@@ -6,6 +6,7 @@ use super::*;
 use crate::context_db::ContextDb;
 use crate::memory_tool;
 use crate::notes;
+use crate::replica::wire;
 use serde_json::{json, Value};
 
 const HARNESS: &str = "pi";

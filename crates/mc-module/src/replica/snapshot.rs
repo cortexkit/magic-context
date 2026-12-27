@@ -16,31 +16,7 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
-use super::schema::{Table, MEMORIES};
-
-/// Keys writers put in a memory's `metadata_json` that name this computer's
-/// state. They are left out of a snapshot, and an arrival keeps this
-/// computer's own values for them. Every other key travels:
-/// - `archive_reason`, `promoted_at`, `identity_merge_original_hash`, the
-///   verify task's `dreamerVerifiedAt`, `dreamerVerifiedCommit`,
-///   `dreamerCheckedAt` and `dreamerVerifiedSpans` (a confirmation's cited
-///   lines, by project-relative path), the reflect task's `source`, and
-///   `keeper_kept`, so that no computer's memory keeper asks again about a
-///   text that somebody kept.
-pub(crate) const LOCAL_METADATA_KEYS: [&str; 6] = [
-    // The id the row had in the user-memory table migration 106 removed.
-    "user_memory_id",
-    // Ids of observations or primer candidates on this computer.
-    "source_candidate_ids",
-    // The sessions and message ordinals the memory came from.
-    "source_candidate_provenance",
-    // The project path a legacy project's memories were keyed by before the
-    // move to project ids merged them; a path names this computer's folders.
-    "identity_merge_review",
-    // The reflect task's run id and the event ids it rests on.
-    "run",
-    "events",
-];
+use super::schema::{Table, LOCAL_METADATA_KEYS, MEMORIES};
 
 /// Memory columns whose value is another memory's local id.
 pub(crate) const LINK_COLUMNS: [&str; 2] = ["superseded_by_memory_id", "overrides_memory_id"];

@@ -3,9 +3,7 @@
 
 use std::borrow::Cow;
 
-/// The metadata key that keeps the end a memory had before the keeper gave it
-/// a dated one, so that a later condition without a date can put it back.
-pub(crate) const PRIOR_EXPIRY: &str = "until_prior_expires_at";
+pub(crate) use crate::memory_writes::PRIOR_EXPIRY;
 
 /// A memory row's end condition, if it is stored as text. Ignore older or
 /// malformed metadata without dropping the memory from its rendered block.

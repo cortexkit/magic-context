@@ -13,10 +13,10 @@
 //! Each write runs in one `BEGIN IMMEDIATE` transaction and checks, inside it,
 //! that every target still has the revision the preview read.
 
-use super::*;
-use crate::dreamer::tasks::map_memories::{
+use super::mapping::{
     mapping_json, mapping_of_json, mapping_rows, put_mapping, same_mapping, MappingRow,
 };
+use super::*;
 
 /// The writer name history and the journal record for the person.
 pub(crate) const WRITER: &str = "person";

@@ -17,8 +17,6 @@ use crate::memory_writes::{self, Writer};
 
 /// Rows on one page.
 pub(super) const PAGE: usize = 100;
-/// Characters of a memory's text a row shows.
-const PREVIEW_CHARS: usize = 200;
 
 /// The rows a list may show: the level's owner, live, and visible to the
 /// reader. `?1` level, `?2` owner, `?3` now, `?4` the reader, `?5` the
@@ -74,21 +72,7 @@ fn owner(who: &Writer, level: Level) -> Result<(&'static str, String), String> {
     })
 }
 
-/// A memory's text as one row shows it: on one line, cut to its first
-/// [`PREVIEW_CHARS`] characters.
-pub(crate) fn preview(content: &str) -> String {
-    let one_line: String = content
-        .replace("\r\n", " ")
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    if one_line.chars().count() <= PREVIEW_CHARS {
-        return one_line;
-    }
-    let mut cut: String = one_line.chars().take(PREVIEW_CHARS).collect();
-    cut.push('…');
-    cut
-}
+pub(crate) use crate::moved_numbers::preview;
 
 fn line(row: &Row) -> String {
     // The end condition stands after the cut text, so a long memory shows its

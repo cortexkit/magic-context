@@ -23,8 +23,7 @@ pub(crate) const MAX_SPANS: usize = 16;
 /// At most this many lines in one span: a span says which lines state the
 /// claim, not which file holds them.
 pub(crate) const MAX_SPAN_LINES: usize = 150;
-/// The metadata key that holds a confirmation's evidence.
-pub(crate) const STORED_KEY: &str = "dreamerVerifiedSpans";
+pub(crate) use crate::memory_writes::STORED_KEY;
 
 /// One span a reply cites: lines `start` to `end` of `path`, counted from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -21,6 +21,18 @@ use serde_json::{json, Map, Value};
 
 use crate::memory_levels::Owner;
 
+/// The metadata key holding the revision a verify run last decided.
+pub(crate) const CHECKED_REVISION_KEY: &str = "dreamerCheckedRevision";
+/// The metadata key holding the revision a model called no code fact.
+pub(crate) const NOT_CODE_KEY: &str = "dreamerNotCode";
+
+/// The metadata key that holds a confirmation's evidence.
+pub(crate) const STORED_KEY: &str = "dreamerVerifiedSpans";
+
+/// The metadata key that keeps the end a memory had before the keeper gave it
+/// a dated one, so that a later condition without a date can put it back.
+pub(crate) const PRIOR_EXPIRY: &str = "until_prior_expires_at";
+
 #[path = "memory_writes_person.rs"]
 pub(crate) mod person;
 #[path = "memory_restore.rs"]
@@ -619,7 +631,6 @@ pub(super) fn update_text_and_category(
     let (category_id, tag) = category.unzip();
     // Category and hash are one unique key. SQLite checks it on each write,
     // so neither intermediate key may be written to the row.
-    use crate::dreamer::tasks::verify::{spans::STORED_KEY, CHECKED_REVISION_KEY, NOT_CODE_KEY};
     tx.execute(
         &format!("UPDATE memories SET content = ?2, normalized_hash = ?3, updated_at = ?4, shareable = 0,
                 classified_at = NULL, mural_cue = NULL, mural_cue_hash = NULL, mural_cue_at = NULL,
@@ -830,7 +841,6 @@ pub(crate) fn renew_end(
     id: i64,
     expiry: crate::memory_levels::Expiry,
 ) -> rusqlite::Result<()> {
-    use crate::dreamer::tasks::keeper::until::PRIOR_EXPIRY;
     let now = now_ms();
     conn.execute(
         &format!(
@@ -1555,6 +1565,11 @@ mod merge_end_tests;
 #[path = "memory_merge_safety_tests.rs"]
 mod merge_safety_tests;
 
+#[path = "memory_writes_mapping.rs"]
+pub(crate) mod mapping;
 #[cfg(test)]
 #[path = "memory_save_ended_tests.rs"]
 pub(crate) mod save_ended_tests;
+
+#[path = "memory_writes_replica_ids.rs"]
+pub mod replica_ids;

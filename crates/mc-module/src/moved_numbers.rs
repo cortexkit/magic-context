@@ -27,9 +27,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::context_db::NoteScope;
 use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{get_agent_memory, MemoryRow, Writer};
-use crate::replica::wire;
 
-pub(crate) const TABLE: &str = "session_moved_numbers";
+pub(crate) use crate::context_migrations::moved_numbers_122::TABLE;
 
 /// The first store version with [`TABLE`]. A snapshot of an older store
 /// carries no numbers.
@@ -196,7 +195,7 @@ fn joined_store(conn: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 fn future_global_id(store: &str, number: i64) -> String {
-    wire::global_id(store, "memory", number)
+    crate::memory_writes::replica_ids::global_id(store, "memory", number)
 }
 
 /// What a move carries for the chat: its `memories` and `notes` lists, or
@@ -570,7 +569,7 @@ impl Subject {
     fn of(number: i64, content: Option<&String>) -> Self {
         Self {
             number,
-            text: content.map(|content| crate::memory_tool::list::preview(content)),
+            text: content.map(|content| preview(content)),
         }
     }
 
@@ -905,3 +904,21 @@ pub(crate) fn renamed(renamed: &[(i64, i64)], noun: Noun) -> String {
 #[cfg(test)]
 #[path = "moved_numbers_tests.rs"]
 mod tests;
+/// Characters of a memory's text a row shows.
+const PREVIEW_CHARS: usize = 200;
+
+/// A memory's text as one row shows it: on one line, cut to its first
+/// [`PREVIEW_CHARS`] characters.
+pub(crate) fn preview(content: &str) -> String {
+    let one_line: String = content
+        .replace("\r\n", " ")
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if one_line.chars().count() <= PREVIEW_CHARS {
+        return one_line;
+    }
+    let mut cut: String = one_line.chars().take(PREVIEW_CHARS).collect();
+    cut.push('…');
+    cut
+}
