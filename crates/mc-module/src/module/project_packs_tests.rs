@@ -342,6 +342,38 @@ async fn probe_tool_first_after_restart_reads_the_record_before_saving() {
     assert_eq!(count, 0);
 }
 
+/// After a restart the module can bring a chat back by itself, with the packs
+/// it saved. Those stay a saved word: the chat's first tool call reads the
+/// record all the same.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_chat_brought_back_still_reads_the_record_before_saving() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let key = &fixture.route.session;
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    assert!(fixture.write(&module).await.is_ok());
+    module.idle(key).await.unwrap();
+    drop(module);
+
+    fixture.record(blocked_record(&compiled(1)));
+    let restarted = fixture.start();
+    let before = fixture.reads().0;
+    restarted
+        .resume_wrapups(vec![super::lifecycle::WaitingWrapup {
+            session: key.clone(),
+            tries: 0,
+            at_ms: 0,
+        }])
+        .await;
+    assert_eq!(fixture.reads().0, before);
+    assert!(
+        restarted.inner.workers.lock().unwrap().contains_key(key),
+        "the chat is back"
+    );
+    assert!(fixture.write(&restarted).await.is_err());
+    assert_eq!(fixture.reads().0, before + 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn probe_one_stale_folder_does_not_stop_a_project_from_following() {
     let fixture = Fixture::new(Reply::NoPin);

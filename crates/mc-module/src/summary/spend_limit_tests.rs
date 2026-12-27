@@ -463,8 +463,11 @@ async fn model_runners_recorded_refusals_at_the_limit_hold_the_summary() {
             let result = TEST_NOW_MS
                 .scope(NOW, run(&client, None, &account_wait_send_tests::job()))
                 .await;
-            let Err(SummaryError::AccountWait(wait)) = result else {
-                panic!("{set} {case}: no wait: {result:?}");
+            // Only the run that had begun was paid for its step.
+            let wait = match (case, result) {
+                ("started", Err(SummaryError::PaidThenWait { wait, .. })) => wait,
+                ("refused" | "queued", Err(SummaryError::AccountWait(wait))) => wait,
+                (_, result) => panic!("{set} {case}: no wait: {result:?}"),
             };
             assert_eq!(wait.until_ms, until, "{set} {case}");
             assert_eq!(wait.spend_limit().unwrap().ends_ms, ends, "{set} {case}");

@@ -88,13 +88,20 @@ async fn a_send_that_was_not_taken_counts_as_never_run() {
 
 #[tokio::test(start_paused = true)]
 async fn words_that_are_in_the_chat_already_are_neither_a_failure_nor_sent_again() {
-    let client = Client::new(vec![started(&ended(false))], vec![ended(false)]);
-    let error = send(&client, SendKind::TurnTwo).await;
-    let SummaryError::AccountWait(wait) = &error else {
-        panic!("{error:?}");
-    };
-    a_minute(wait);
-    assert_eq!(error.hold(), Some(Hold::SpendCheck));
+    // Neither no receipt nor one for something else proves that the words
+    // stayed out.
+    let mut other: SendReply = recorded!("unstarted.session.send_status");
+    other.reason = Some("session_closed".into());
+    for receipt in [None, Some(other)] {
+        let mut client = Client::new(vec![started(&ended(false))], vec![ended(false)]);
+        client.child_send_status_answer = receipt;
+        let error = send(&client, SendKind::TurnTwo).await;
+        let SummaryError::AccountWait(wait) = &error else {
+            panic!("{error:?}");
+        };
+        a_minute(wait);
+        assert_eq!(error.hold(), Some(Hold::SpendCheck));
+    }
 }
 
 #[tokio::test(start_paused = true)]

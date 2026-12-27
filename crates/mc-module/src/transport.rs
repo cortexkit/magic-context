@@ -663,21 +663,27 @@ impl crate::spend::BudgetRoute for SharedConsumer {
     }
 
     async fn tracker(&self) -> Option<crate::spend::Tracker> {
-        use subc_client_rs::CapabilityProvider;
-
         let provider = self
             .get()
             .await
             .ok()?
             .find_provider(crate::spend::PROVIDES_LIMITS_KNOWN)
             .await;
-        match provider.ok()? {
-            CapabilityProvider::Running(_) | CapabilityProvider::Away(_) => {
-                Some(crate::spend::Tracker::Installed)
-            }
-            CapabilityProvider::NotOffered => Some(crate::spend::Tracker::Missing),
-            _ => None,
+        tracker_of(provider.ok()?)
+    }
+}
+
+/// Whether a tracker that says when no limit applies is installed, also while
+/// it doesn't run. None when the service can't say.
+fn tracker_of(provider: subc_client_rs::CapabilityProvider) -> Option<crate::spend::Tracker> {
+    use subc_client_rs::CapabilityProvider;
+
+    match provider {
+        CapabilityProvider::Running(_) | CapabilityProvider::Away(_) => {
+            Some(crate::spend::Tracker::Installed)
         }
+        CapabilityProvider::NotOffered => Some(crate::spend::Tracker::Missing),
+        _ => None,
     }
 }
 
@@ -2268,6 +2274,39 @@ fn core_attempt(
             CoreRefusal::unavailable(format!("{method} answer is not JSON: {error}"))
         }),
     )
+}
+
+#[cfg(test)]
+mod spending_tracker_tests {
+    use super::*;
+    use crate::spend::Tracker;
+    use subc_client_rs::CapabilityProvider;
+
+    /// Every route to the tracker says that we understand its word about
+    /// limits; without that the tracker leaves the word out.
+    #[test]
+    fn calls_to_the_tracker_name_the_word_they_understand() {
+        let consumer = SharedConsumer::to("unused".into());
+        assert_eq!(consumer.spend.consumer_capabilities(), ["limits-known/v1"]);
+    }
+
+    #[test]
+    fn a_tracker_that_does_not_run_is_still_installed() {
+        for (provider, tracker) in [
+            (
+                CapabilityProvider::Running("astrocyte".into()),
+                Some(Tracker::Installed),
+            ),
+            (
+                CapabilityProvider::Away(Vec::new()),
+                Some(Tracker::Installed),
+            ),
+            (CapabilityProvider::NotOffered, Some(Tracker::Missing)),
+            (CapabilityProvider::Unknown, None),
+        ] {
+            assert_eq!(tracker_of(provider.clone()), tracker, "{provider:?}");
+        }
+    }
 }
 
 #[cfg(test)]

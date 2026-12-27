@@ -689,6 +689,36 @@ async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
         .await;
 }
 
+/// The count of tries holds for runs that a restart cut off, too, and only a
+/// restart cuts a run off.
+#[tokio::test(start_paused = true)]
+async fn neither_the_last_try_nor_a_run_of_this_process_is_made_again_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    with_wrapup(&mut chat);
+    let kept = |tries: u8| {
+        serde_json::from_value(serde_json::json!({
+            "tries": tries, "next": null, "stopped": false,
+            "expires_ms": NOW + 3_600_000, "under_way": true,
+        }))
+        .unwrap()
+    };
+    for (tries, again) in [(5, Some(NOW)), (6, None)] {
+        chat.wrapup_retry = Some(kept(tries));
+        chat.restore_wrapup_retry_schedule(NOW);
+        let next = chat.wrapup_retry_deadline().map(|next| next.at_ms);
+        assert_eq!(next, again, "after {tries} tries");
+    }
+
+    chat.wrapup_retry = Some(kept(0));
+    chat.restore_wrapup_retry_schedule(NOW);
+    let due = chat.wrapup_retry_deadline().unwrap();
+    assert!(chat.fire_wrapup_retry(&settings, due, NOW).is_some());
+    chat.summarizing = false;
+    chat.restore_wrapup_retry_schedule(NOW);
+    assert!(chat.wrapup_retry_deadline().unwrap().at_ms > NOW);
+}
+
 /// The names of every field of the chat's in-memory state ([`Session`]) that
 /// differs between `before` and `after`. The pattern names every field
 /// without `..`, so a field added to [`Session`] does not compile here until

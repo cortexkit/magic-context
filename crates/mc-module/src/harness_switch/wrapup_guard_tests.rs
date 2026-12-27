@@ -268,8 +268,9 @@ async fn startup_follows_the_run_of_a_quiet_chat_before_it_sends_again() {
         root: fixture.dir.path().display().to_string(),
     });
     store.save(&source(), &saved).unwrap();
-    let context =
-        store.keep_memory_context(&source(), crate::memory_profile::desk_tests::context());
+    // Another pack than the one a chat without a saved context counts as.
+    let context = crate::memory_profile::desk_tests::context();
+    assert!(store.write_project_context(&source(), &context));
     let db = crate::context_db::ContextDb::open(&fixture.path("context.db")).unwrap();
     keep_dispatched(
         &db,

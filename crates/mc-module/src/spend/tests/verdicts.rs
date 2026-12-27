@@ -565,6 +565,22 @@ async fn while_the_tracker_is_away_its_last_word_decides() {
     }
 }
 
+/// A refusal in a word that we can't read shows a limit, too.
+#[tokio::test]
+async fn an_unreadable_refusal_ends_the_word_that_no_limit_applies() {
+    let endpoint = Endpoint::hanging().await;
+    let reporter = Reporter::default();
+    let later = r#"{"result":{"decision":"a later word"}}"#;
+    let answers = [Answer::Reply(FREE), Answer::Reply(later), Answer::Down];
+    let _budget = tracker_that(&reporter, Some(crate::spend::Tracker::Installed), answers);
+    let (embedding, _) = configured(&endpoint, &reporter, true).await;
+    for goes_ahead in [true, false, false] {
+        endpoint.respond(200, EMBED, false);
+        let answer = embedding.search_query_outcome("query").await.0;
+        assert_eq!(answer.is_ok(), goes_ahead, "{answer:?}");
+    }
+}
+
 #[tokio::test]
 async fn background_embedding_goes_on_where_no_limit_exists_and_waits_elsewhere() {
     for (last, goes_ahead) in [(FREE, true), (SET, false)] {
