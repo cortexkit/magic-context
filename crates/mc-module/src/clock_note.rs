@@ -39,6 +39,10 @@ use cortexkit_role_llm_runner::delivery_order::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+pub(crate) use crate::wall_clock::now_ms;
+#[cfg(test)]
+pub(crate) use crate::wall_clock::set_test_now;
+
 /// Every clock-note send's `dedupe_key`, so a newer note replaces one the
 /// runner still holds queued, and its `send_id` prefix.
 pub const KIND: &str = "mc.clock_note";
@@ -82,31 +86,6 @@ pub fn delivery(turn_system: bool) -> Vec<Mode> {
     } else {
         vec![Mode::ToolResult]
     }
-}
-
-/// The current time in milliseconds since the Unix epoch. A test can fix it
-/// for its own thread ([`set_test_now`]).
-pub(crate) fn now_ms() -> u64 {
-    #[cfg(test)]
-    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
-        return now;
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Fix [`now_ms`] for the calling thread; `None` reads the system clock again.
-#[cfg(test)]
-pub(crate) fn set_test_now(now: Option<u64>) {
-    TEST_NOW.with(|cell| cell.set(now));
 }
 
 /// The interval `clock_note` sets, in milliseconds: `None` when it is

@@ -497,7 +497,7 @@ impl Budget {
         self.answers
             .lock()
             .expect("budget answers")
-            .holding(question, crate::clock_note::now_ms())
+            .holding(question, crate::wall_clock::now_ms())
     }
 
     async fn without_answer(

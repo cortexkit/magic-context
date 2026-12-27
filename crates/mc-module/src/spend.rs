@@ -304,7 +304,7 @@ impl Context {
             report: Some(Report {
                 producer: "magic-context".into(),
                 producer_ref: new_ref(),
-                occurred_at_ms: crate::clock_note::now_ms(),
+                occurred_at_ms: crate::wall_clock::now_ms(),
                 provider: provider.to_owned(),
                 model: model.map(str::to_owned),
                 auth_selection: account_ref.clone(),

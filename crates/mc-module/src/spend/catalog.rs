@@ -388,7 +388,7 @@ impl Catalog {
         let record = state.withdrawal.get_or_insert_with(|| Withdrawal {
             id: None,
             held_id,
-            seen_at_ms: crate::clock_note::now_ms(),
+            seen_at_ms: crate::wall_clock::now_ms(),
         });
         if id.is_some() && id != record.id {
             record.id = id;
