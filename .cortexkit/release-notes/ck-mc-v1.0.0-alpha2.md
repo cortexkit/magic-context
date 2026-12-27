@@ -10,12 +10,12 @@
 
 - **A Fonso finds old conversations by their summaries, too.** `ctx_search` used to look only at what was said. Now a search for the topic also works when nobody used that word at the time (#992).
 - **What a removed project left can be seen.** Its memories and notes stay on your computer, and the apps can list them.
-- **A deleted chat that came from Magic Context 0.49 can be brought along again.** Chats that went on in OpenCode 1 after its conversion come in whole.
+- **A deleted chat that came from Magic Context 0.49 can be brought along again.** With Third-Party Harnesses 0.1.1, chats that went on in OpenCode 1 after its conversion come in whole.
 
 ## Better
 
 - **A question that a Fonso asked you stays in its context together with your answer** until it's done with it. The automatic clean-up could remove both.
-- **A spending limit holds back only what it covers.** Summaries and nightly tasks that hit a limit use another model that you allow, or wait until the limit has room. They no longer ask you in the night.
+- **A spending limit holds back only what it covers.** Summaries and nightly tasks that hit a limit use another model that you allow, or wait until the limit has room. They no longer ask you in the night. Your chat's program has to know this, too: OpenCode, Pi and Claude Code do with Third-Party Harnesses 0.1.1, Model Runner with one of its next versions (0.4.293).
 - **Exact reasons instead of one English sentence.** When something in the Context pane, in Memories or in a search isn't there, the module now says why. The apps show it in your language from their next version on.
 - **Search and clean-up are faster in long chats and large projects,** and the module writes much less to the disk.
 - **The nightly review no longer holds up chats.** While it read a large project, answers of other chats could wait for seconds.
