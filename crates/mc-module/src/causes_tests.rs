@@ -22,7 +22,7 @@ fn causes_stay_compatible_with_every_released_list() {
 fn only_a_project_id_becomes_a_value() {
     let values = |project| {
         let refusal = attach(
-            Refusal::new("project_unknown", "No such project."),
+            Refusal::new("project_unknown", "No such project.", None),
             project_without_chats(project),
         );
         serde_json::to_value(refusal).unwrap()["detail"]["causes"][0]["values"].clone()
