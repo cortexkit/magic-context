@@ -7144,7 +7144,15 @@ mod flow_tests {
                     HandlerOutcome::Error { code, .. }
                     | HandlerOutcome::ErrorWithDetail { code, .. },
                 ) => {
-                    assert_eq!(code, "caller_forbidden", "{request:?}");
+                    // Without the local test commands, which only Unix has, a
+                    // local program is on the route for the restore's count.
+                    let local = request.identity.harness == "local";
+                    let expected = if cfg!(not(unix)) && local {
+                        "operator_carrier_required"
+                    } else {
+                        "caller_forbidden"
+                    };
+                    assert_eq!(code, expected, "{request:?}");
                 }
                 other => panic!("{request:?}: {other:?}"),
             }
