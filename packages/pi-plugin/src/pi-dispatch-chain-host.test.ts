@@ -26,9 +26,8 @@ import {
 	holdsMedia,
 	stampFolds,
 } from "./__tests__/omp-fold-shapes";
-import { preparePiNativeResponseTags } from "./native-replay-tags-pi";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
-import { createTestDb } from "./test-utils.test";
+import { labelPiNativeResponse } from "./pi-responses-labels";
 
 // A turn that Oh My Pi continues from the stored response sends only what
 // follows it. The host's own code builds each request here and decides that it
@@ -339,26 +338,12 @@ test("Codex sends a whole frame for a newly labelled reply and continues from it
 	expect(guard.send(firstFrame).refusal).toBeUndefined();
 	guard.respond(answer);
 
-	const db = createTestDb();
-	let labelled: FoldMessage;
-	try {
-		const content = (answer.content as { text: string }[]).map((part) => ({
-			...part,
-			text: "§2§ done",
-		}));
-		const result = preparePiNativeResponseTags({
-			db,
-			sessionId: "codex-label-chain",
-			messages: [{ ...answer, content }],
-			tagging: true,
-			mayRebuild: true,
-		});
-		const replacement = result.replacements.get(0);
-		if (!replacement) throw new Error("Expected a native label edit");
-		labelled = replacement;
-	} finally {
-		db.close();
-	}
+	const content = (answer.content as { text: string }[]).map((part) => ({
+		...part,
+		text: "§2§ done",
+	}));
+	const labelled = labelPiNativeResponse({ ...answer, content });
+	if (!labelled) throw new Error("Expected a native label edit");
 	const second = stampFolds([
 		...first,
 		labelled,

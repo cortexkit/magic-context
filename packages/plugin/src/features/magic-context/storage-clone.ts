@@ -440,19 +440,8 @@ function cloneReplayDocument(
     sourceSessionId: string,
     copiedToolCallIds: ReadonlySet<string>,
     filter: CloneSessionStateFilter,
-    maxCopiedTag: number,
 ): ReplayDocument {
     const document = readReplayDocument(db, sourceSessionId);
-    const nativeLabelCutoff = document.piResponsesUnlabelledThroughTag;
-    if (
-        typeof nativeLabelCutoff === "number" &&
-        Number.isSafeInteger(nativeLabelCutoff) &&
-        nativeLabelCutoff >= 0
-    ) {
-        // The fork allocates new numbers just after its last copied tag.
-        document.piResponsesUnlabelledThroughTag = Math.min(nativeLabelCutoff, maxCopiedTag);
-        if (maxCopiedTag === 0) delete document.piResponsesTagStrips;
-    }
     const trailingBlank = new Map<string, ReplayDocument["trailingBlank"][string]>();
     for (const [sourceId, decision] of Object.entries(document.trailingBlank)) {
         if (!filter.includeMessageId(sourceId)) continue;
@@ -861,7 +850,6 @@ export function copySessionStateForClone(
                 sourceSessionId,
                 copiedToolCallIds,
                 replayFilter,
-                maxCopiedTag,
             );
             writeReplayDocument(db, destinationSessionId, replayDocument);
         }

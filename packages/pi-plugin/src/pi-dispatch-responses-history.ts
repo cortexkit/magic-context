@@ -254,43 +254,6 @@ export function piResponsesAssistantTexts(
 	return readAssistantTexts(message, model, host, alternatives);
 }
 
-/** Bind the already edited native items to the prepared blocks before mirroring labels. */
-export function piResponsesNativeBlockLabels(
-	message: Record<string, unknown>,
-): ReadonlyMap<number, string> | undefined {
-	if (
-		typeof message.api !== "string" ||
-		typeof message.model !== "string" ||
-		typeof message.provider !== "string"
-	)
-		return undefined;
-	const model = {
-		api: message.api,
-		id: message.model,
-		provider: message.provider,
-	};
-	for (const reading of storedReadings(message)) {
-		reading.labels = new Map();
-		readAssistantTexts(message, model, "omp", undefined, reading);
-		if (reading.bound) return reading.labels;
-		// A model may have copied a different leading number. It is not a wire
-		// alternative; the prepared copy replaces it with the block's own label.
-		const { stripped, removed } = unlabelNativeItems(reading.items);
-		if (removed.size === 0) continue;
-		const without: StoredReading = {
-			content: reading.content,
-			items: stripped,
-			labels: new Map(),
-		};
-		readAssistantTexts(message, model, "omp", undefined, without);
-		if (
-			without.bound &&
-			[...removed.keys()].every((index) => without.labels?.has(index))
-		)
-			return without.labels;
-	}
-}
-
 function readAssistantTexts(
 	message: Record<string, unknown>,
 	model: PiChatHistoryModel | undefined,
@@ -694,8 +657,8 @@ function readAssistantTexts(
 	// That rests on one precondition: the pass itself decides the native item's
 	// bytes. An edit it applies to a block (a drop placeholder, compression) or a
 	// label decision is written into the paired native item as well (`rewriteNativeAssistantTexts`,
-	// `preparePiNativeResponseTags`), so both alternatives carry the pass's
-	// choice and a request still holding the stored native bytes is refused.
+	// `labelPiNativeResponse`), so both alternatives carry the pass's choice
+	// and the exact comparison detects a request still holding the old bytes.
 	//
 	// A stored item that stands for several text blocks is replayed as one row
 	// but rebuilt as one row per block, which per-row choices cannot express;

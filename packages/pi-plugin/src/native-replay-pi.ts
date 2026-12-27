@@ -1,4 +1,7 @@
-import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
+import {
+	stripPersistedAssistantText,
+	stripWellFormedLeadingTagPrefix,
+} from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 
@@ -495,9 +498,18 @@ export function piNativeDropWireDifference(
 		// placeholder: the drop rewrite still emits one exact part.
 		const stale =
 			expected.stale ?? (missing ? readOriginal?.(expected) : undefined);
+		// A resend of the dropped message may now include its prepared ordinal.
+		// Match only that drop's own ordinal, not matching prose in another reply.
+		const labelled =
+			missing && stale !== undefined
+				? `${expected.placeholder.slice("[dropped ".length, -1)} ${stripWellFormedLeadingTagPrefix(stale)}`
+				: undefined;
 		const present =
 			stale !== undefined &&
-			(texts?.parts.has(stale) || texts?.joined.has(stale));
+			(texts?.parts.has(stale) ||
+				texts?.joined.has(stale) ||
+				(labelled !== undefined &&
+					(texts?.parts.has(labelled) || texts?.joined.has(labelled))));
 		if (!missing && !present) continue;
 		difference ??= {
 			detail: `message=${expected.message} comparison=native_drop`,

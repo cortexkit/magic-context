@@ -569,8 +569,7 @@ test("a continuation renames reused ids as the running Oh My Pi release does", (
 			version,
 		)
 			?.continuation?.delta.filter(
-				(item) =>
-					(item as { type?: string }).type === "function_call_output",
+				(item) => (item as { type?: string }).type === "function_call_output",
 			)
 			.map((item) => (item as { call_id?: string }).call_id);
 	expect(answered("17.1.7")).toEqual(["call_0", "call_0"]);

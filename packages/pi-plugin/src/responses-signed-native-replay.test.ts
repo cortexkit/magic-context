@@ -4,7 +4,12 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import { readReplayEnvelope } from "@magic-context/core/features/magic-context/storage-replay-document";
+import {
+	_resetHarnessForTesting,
+	setHarness,
+} from "@magic-context/core/shared/harness";
 import { createTestTempDir } from "@magic-context/core/shared/test-temp-dir";
+import { Type } from "typebox";
 import { useInProcessHostTimeZone } from "../../e2e-tests/src/host-time-zone";
 import {
 	exerciseOmpLoggerFiles,
@@ -63,6 +68,10 @@ const { buildResponsesInput } = await import(
 const { streamOpenAIResponses } = await import(
 	`${aiRoot}src/providers/openai-responses.ts`
 );
+const agentRoot = require.resolve(`${aliases[1]}/package.json`).slice(0, -12);
+const { initializeExtensions } = await import(
+	`${agentRoot}src/modes/runtime-init.ts`
+);
 // Select the direct Pi dependency by path: sequential tests also load npm
 // aliases for Oh My Pi and must not resolve this encoder through one of them.
 const piResponsesPath = new URL(
@@ -106,6 +115,8 @@ test.each([
 	for (const rawText of ["§42§ Hello", "§2§ Hello", "Hello"]) {
 		const sessionId = `signed-${host}-${rawText}`;
 		const db = createTestDb();
+		_resetHarnessForTesting();
+		setHarness(host);
 		const fake = createFakePi();
 		const original = signedHistory(rawText);
 		if (host === "pi") Reflect.deleteProperty(original, "providerPayload");
@@ -149,11 +160,11 @@ test.each([
 				original.content[0].textSignature,
 			);
 			const wire = input.find((item: any) => item.role === "assistant");
-			expect(wire.content[0].text).toBe(host === "omp" ? "Hello" : "§2§ Hello");
+			expect(wire.content[0].text).toBe("§2§ Hello");
 			expect(JSON.stringify(input)).not.toContain("§42§");
 			if (host === "omp") {
 				const expected = structuredClone(original.providerPayload);
-				expected.items[0].content[0].text = "Hello";
+				expected.items[0].content[0].text = "§2§ Hello";
 				expect(assistant.providerPayload).toEqual(expected);
 			}
 			const bytes = JSON.stringify(input);
@@ -181,6 +192,7 @@ test.each([
 			clearContextHandlerSession(sessionId);
 			await drainPiTagSnapshotSession(sessionId);
 			db.close();
+			_resetHarnessForTesting();
 		}
 	}
 });
@@ -214,6 +226,8 @@ test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock 
 	});
 	sessionManager.appendMessage(original);
 	const db = createTestDb();
+	_resetHarnessForTesting();
+	setHarness("omp");
 	const requests: any[] = [];
 	const dispatches: any[] = [];
 	const refusals: string[] = [];
@@ -227,6 +241,14 @@ test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock 
 		sessionManager,
 		extensions: [
 			(api: any) => {
+				// The real host only receives tagged history when ctx_reduce is callable.
+				api.registerTool({
+					name: "ctx_reduce",
+					label: "Reduce context",
+					description: "Mark tags for dropping",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [], details: {} }),
+				});
 				registerPiContextHandler(api, { db, protectedTags: 20 });
 				api.on("before_provider_request", (event: any) => {
 					dispatches.push(structuredClone(event.payload));
@@ -243,6 +265,11 @@ test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock 
 		promptTemplates: [],
 		toolNames: [],
 	});
+	await initializeExtensions(session, {
+		reportSendError: () => {},
+		reportRuntimeError: () => {},
+	});
+	expect(session.getEnabledToolNames()).toContain("ctx_reduce");
 	session.subscribe((event: any) => {
 		if (event.type === "extension_error") refusals.push(JSON.stringify(event));
 	});
@@ -323,7 +350,7 @@ test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock 
 		const wire = requests[0].input.find(
 			(item: any) => item.role === "assistant",
 		);
-		expect(wire.content[0].text).toBe("Hello");
+		expect(wire.content[0].text).toBe("§2§ Hello");
 		expect(wire.phase).toBe("final_answer");
 		expect(JSON.stringify(requests[0])).not.toContain("§42§");
 		const saved = sessionManager
@@ -356,5 +383,6 @@ test("real Oh My Pi 18.12.6 dispatches renumbered signed history through a mock 
 		clearContextHandlerSession(sessionManager.getSessionId());
 		await drainPiTagSnapshotSession(sessionManager.getSessionId());
 		db.close();
+		_resetHarnessForTesting();
 	}
 });

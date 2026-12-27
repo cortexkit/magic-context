@@ -694,7 +694,9 @@ describe("Codex turns with stored native items on Oh My Pi", () => {
 		expect(textsOf(await step(longer, third), id)).toEqual(whole(f, id));
 		const last = [...longer, third, user("and then")];
 		await step(last, reply("resp_4", "done"));
-		expect(sentKinds).toEqual(["full", "full", "continued"]);
+		// The third reply's new native label also differs from the provider's raw
+		// response, so the host sends the whole history even after the result returns.
+		expect(sentKinds).toEqual(["full", "full", "full"]);
 	});
 
 	test("a delta that continues the emptied history sends and logs the still-missing result", async () => {

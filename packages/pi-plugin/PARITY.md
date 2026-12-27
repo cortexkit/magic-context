@@ -131,14 +131,11 @@ note/sticky anchors, caveman depth, `source_contents`) deterministically each
 pass. The transcript adapter's `commit()` writes part-level mutations back into
 the source array for dirty indices only.
 
-**Oh My Pi Responses replay** adds those same assistant labels to the host's
-stored provider items in the outgoing copy. Without a saved cutoff, the
-highest tag before the newest assistant reply is the cutoff. This leaves
-older native bytes alone until the next permitted rebuild. The main pass
-saves the cutoff and prepared copy in the same transaction, so neither a
-later refusal nor a small host-side request change reverses it. If that save
-fails, the pass can still serve its prepared rows and the next pass decides
-again. Ephemeral side questions such as `/btw` apply the rule without saving.
+**Oh My Pi Responses replay** mirrors the prepared text block's number onto
+its matching native item in the outgoing copy. It replaces any copied leading
+numbers and leaves unlabelled or ambiguously matched items alone. The prepared
+message alone determines the result, regardless of pass or session state. Plain
+Pi still uses the visible blocks.
 
 ---
 

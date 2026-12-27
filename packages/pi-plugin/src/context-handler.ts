@@ -475,11 +475,6 @@ import {
 	probePiToolRemoval,
 	withPiToolRemovalBatch,
 } from "./native-replay-state-pi";
-import {
-	piLabelsResponsesApi,
-	preparePiNativeResponseTags,
-	publishPiNativeResponseTags,
-} from "./native-replay-tags-pi";
 import { hasVisibleNoteReadCallPi } from "./note-visibility-pi";
 import {
 	piMessageTagNumbersByEntryId,
@@ -585,6 +580,10 @@ import {
 	pricePiTokenCounts,
 } from "./pi-raw-fallback";
 import { readPiRequestToolsFingerprint } from "./pi-request-tools";
+import {
+	labelPiNativeResponse,
+	piLabelsResponsesApi,
+} from "./pi-responses-labels";
 import {
 	notePiPublicationIssue,
 	PiServedEnvelopeUnavailable,
@@ -8422,32 +8421,13 @@ export function registerPiContextHandler(
 					result.lkgEntryIdByRef.get(source)
 				);
 			};
-			let labelCutoffChange: ReturnType<
-				typeof preparePiNativeResponseTags
-			>["publication"];
-			if (
-				getHarness() === "omp" &&
-				!options.compactionOff &&
-				piLabelsResponsesApi(ctx.model?.api)
-			) {
-				const latestAssistant = findNewestPiAssistantEntryId(branchEntries);
-				const plan = preparePiNativeResponseTags({
-					db: options.db,
-					sessionId,
-					messages: outputMessages,
-					mayRebuild: !budget.sideTurn && result.prefixBustPermitted,
-					tagging: ctxReduceCallable,
-				});
-				for (const [index, replacement] of plan.replacements) {
-					nativeLabelSource.set(replacement, outputMessages[index]);
+			if (getHarness() === "omp" && piLabelsResponsesApi(ctx.model?.api)) {
+				for (const [index, message] of outputMessages.entries()) {
+					const replacement = labelPiNativeResponse(message);
+					if (!replacement) continue;
+					nativeLabelSource.set(replacement, message);
 					outputMessages[index] = replacement as unknown as PiAgentMessage;
 				}
-				if (plan.rebuilt && !result.bustedThisPass) {
-					result.bustedThisPass = true;
-					publishTransformDecision ??=
-						transformDecisionPublisher(latestAssistant);
-				}
-				if (!budget.sideTurn) labelCutoffChange = plan.publication;
 			}
 			// The reminders and the work totals describe the session's own requests.
 			if (!budget.sideTurn) publishFinalRequestAccounting();
@@ -8532,17 +8512,6 @@ export function registerPiContextHandler(
 								...getPiServedTagNumbers(sessionId, undefined, options.db),
 								...(result.servedTagNumbers ?? []),
 							]);
-							if (
-								labelCutoffChange &&
-								!publishPiNativeResponseTags(
-									options.db,
-									sessionId,
-									labelCutoffChange,
-								)
-							)
-								throw new Error(
-									"Responses assistant label cutoff did not match the saved request",
-								);
 						},
 						assertCurrentPass: budget.assertOutcome,
 						onCommitted: (slot: LkgSlot) => {
@@ -8560,7 +8529,6 @@ export function registerPiContextHandler(
 						// Refresh the replay request on every successful managed pass. If reductions
 						// changed its representation, invalidate the stale request before replacement.
 						cacheBusting: result.bustedThisPass,
-						replaceAtomically: labelCutoffChange !== undefined,
 						releaseRecovery:
 							result.recoveryNormalized || !!recovery.rebuildReason,
 					});

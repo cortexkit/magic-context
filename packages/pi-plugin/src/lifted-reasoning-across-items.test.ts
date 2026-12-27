@@ -1073,10 +1073,7 @@ describe("drops", () => {
 	});
 
 	test("native labels preserve all the text of an inline reasoning span", async () => {
-		const { preparePiNativeResponseTags } = await import(
-			"./native-replay-tags-pi"
-		);
-		const { createTestDb } = await import("./test-utils.test");
+		const { labelPiNativeResponse } = await import("./pi-responses-labels");
 		for (const name of ["closed-in-b-visible", "visible-first", "fence"]) {
 			const message = await build(summaryHost, shapeNamed(name), "live");
 			const reading = read(message);
@@ -1089,26 +1086,20 @@ describe("drops", () => {
 			const labelled = structuredClone(message);
 			for (const block of labelled.content)
 				if (block.type === "text") block.text = `§3§ ${block.text}`;
-			const db = createTestDb();
-			try {
-				const plan = preparePiNativeResponseTags({
-					db,
-					sessionId: `labels-${name}`,
-					messages: [labelled],
-					mayRebuild: true,
-					tagging: true,
-				});
-				const expected = structuredClone(message);
-				itemsOf(expected).forEach((item, index) => {
-					if (visibleItems.has(index))
-						setText(item, `§3§ ${item.content[0].text}`);
-				});
-				const replay = plan.replacements.get(0) ?? labelled;
-				expect(itemsOf(replay)).toEqual(itemsOf(expected));
-				expect(warmRefused(summaryHost, replay)).toBe(false);
-			} finally {
-				db.close();
-			}
+			const expected = structuredClone(message);
+			itemsOf(expected).forEach((item, index) => {
+				if (visibleItems.has(index))
+					setText(item, `§3§ ${item.content[0].text}`);
+			});
+			const replay = labelPiNativeResponse(labelled) ?? labelled;
+			expect(itemsOf(replay)).toEqual(itemsOf(expected));
+			expect(warmRefused(summaryHost, replay)).toBe(false);
+			const wrong = structuredClone(replay);
+			itemsOf(wrong).forEach((item, index) => {
+				if (visibleItems.has(index))
+					setText(item, item.content[0].text.replace(/^§3§ /u, "§4§ "));
+			});
+			expect(warmRefused(summaryHost, wrong)).toBe(true);
 		}
 	});
 });
