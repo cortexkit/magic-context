@@ -3,10 +3,26 @@
     "destination": {
       "context.head": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "context.states": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "notes.page": {
@@ -95,10 +111,26 @@
     "source": {
       "context.head": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "context.states": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "notes.page": {
@@ -126,10 +158,26 @@
     "destination": {
       "context.head": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "context.states": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "notes.page": {
@@ -218,10 +266,26 @@
     "source": {
       "context.head": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "context.states": {
         "code": "session_ambiguous",
+        "detail": {
+          "causes": [
+            {
+              "code": "chat_not_unique",
+              "group": "defect"
+            }
+          ]
+        },
         "message": "More than one conversation matches the session."
       },
       "notes.page": {

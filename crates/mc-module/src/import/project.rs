@@ -210,7 +210,7 @@ fn copy_memories(
     let table = memories::ImportMemoryTable::load(conn)?;
     let now = crate::memory_writes::now_ms();
     let select = format!(
-        "SELECT s.id, source_owner, namespace, source_table, source_key, {MEMORY_IN_USE}
+        "SELECT s.id, source_owner, namespace, source_table, source_key, ({MEMORY_IN_USE}) IS TRUE
            FROM temp.import_memory_sources AS s JOIN import_source.memories AS m USING (id)
           WHERE s.id > ?2 ORDER BY s.id LIMIT ?3"
     );

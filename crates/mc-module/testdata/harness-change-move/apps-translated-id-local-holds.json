@@ -261,10 +261,26 @@
       "destination": {
         "context.head": {
           "code": "session_not_found",
+          "detail": {
+            "causes": [
+              {
+                "code": "chat_unknown",
+                "group": "not_found"
+              }
+            ]
+          },
           "message": "No session matches the reference."
         },
         "context.states": {
           "code": "session_not_found",
+          "detail": {
+            "causes": [
+              {
+                "code": "chat_unknown",
+                "group": "not_found"
+              }
+            ]
+          },
           "message": "No session matches the reference."
         },
         "notes.page": {
@@ -894,10 +910,26 @@
       "destination": {
         "context.head": {
           "code": "session_not_found",
+          "detail": {
+            "causes": [
+              {
+                "code": "chat_unknown",
+                "group": "not_found"
+              }
+            ]
+          },
           "message": "No session matches the reference."
         },
         "context.states": {
           "code": "session_not_found",
+          "detail": {
+            "causes": [
+              {
+                "code": "chat_unknown",
+                "group": "not_found"
+              }
+            ]
+          },
           "message": "No session matches the reference."
         },
         "notes.page": {

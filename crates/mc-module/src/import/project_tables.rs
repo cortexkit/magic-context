@@ -249,7 +249,7 @@ fn copy_table(
         from.push_str(value);
     }
     let select = format!(
-        "SELECT rowid, {key}, {counted} FROM import_source.{name}
+        "SELECT rowid, {key}, ({counted}) IS TRUE FROM import_source.{name}
           WHERE project_path = ?1 AND rowid >= ?2 AND ({source_filter})
           ORDER BY rowid LIMIT ?3",
     );

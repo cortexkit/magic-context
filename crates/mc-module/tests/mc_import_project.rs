@@ -214,12 +214,30 @@ async fn copies_all_children_and_remaps_references_in_an_upgraded_snapshot() {
     )
     .await
     .unwrap();
-    assert_eq!((repeat.memories, repeat.already_present.memories), (0, 2));
+    assert_eq!((repeat.memories, repeat.already_present.memories), (0, 1));
     assert_eq!(f.value::<i64>("SELECT count(*) FROM mc_import_origins WHERE import_id = 'new-child' AND source_table = 'memory_verifications'"), 1);
     assert_eq!(
         f.value::<i64>("SELECT count(*) FROM memory_verifications WHERE memory_id = 82"),
         2
     );
+}
+
+/// The old store lets a status be empty. Such a memory wasn't in use, so it
+/// comes along without being counted, and it doesn't stop the others.
+#[tokio::test]
+async fn a_memory_without_a_status_comes_along_uncounted() {
+    let f = Fixture::new();
+    let old = f.legacy(SCHEMA_105);
+    let (a, key_a) = f.folder("a");
+    legacy_memory(&old, 4, &key_a, "Without a status", "empty");
+    legacy_memory(&old, 5, &key_a, "In use", "used");
+    old.execute("UPDATE memories SET status = NULL WHERE id = 4", [])
+        .unwrap();
+    let done = project(request("one", "pj-a", &[&a]), &f.old, f.module.clone())
+        .await
+        .unwrap();
+    assert_eq!((done.memories, done.already_present.memories), (1, 0));
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 2);
 }
 
 #[tokio::test]
