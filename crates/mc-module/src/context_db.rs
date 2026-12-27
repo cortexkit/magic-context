@@ -10,7 +10,8 @@
 //! are short `BEGIN IMMEDIATE` transactions so other writers aren't held up.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -520,6 +521,44 @@ pub(crate) fn live_schema_version(connection: &Connection) -> rusqlite::Result<i
         params![FORK_VERSION_FLOOR],
         |row| row.get(0),
     )
+}
+
+pub(crate) fn read_version(path: &Path) -> io::Result<i64> {
+    #[cfg(unix)]
+    let path = &{
+        // SQLite's NOFOLLOW rejects directory aliases too, including macOS's
+        // /var. Resolve only the directory so NOFOLLOW still checks the file.
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("store path has no file name"))?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        parent.canonicalize()?.join(name)
+    };
+    let wal = sidecar(path, "-wal");
+    // A plain read-only connection can create an otherwise absent WAL. Read
+    // the main file alone when there is no WAL, but let SQLite read under WAL
+    // locking if a writer has opened one in the meantime.
+    if !wal.try_exists()? {
+        let version =
+            crate::sqlite_checkpoint::immutable(path).and_then(|conn| live_schema_version(&conn));
+        if !wal.try_exists()? {
+            return version.map_err(io::Error::other);
+        }
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
+        .map_err(io::Error::other)?;
+    live_schema_version(&conn).map_err(io::Error::other)
+}
+
+pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 impl ContextDb {

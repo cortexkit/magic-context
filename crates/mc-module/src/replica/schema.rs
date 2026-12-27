@@ -19,6 +19,30 @@
 
 use rusqlite::Transaction;
 
+/// Keys writers put in a memory's `metadata_json` that name this computer's
+/// state. They are left out of a snapshot, and an arrival keeps this
+/// computer's own values for them. Every other key travels:
+/// - `archive_reason`, `promoted_at`, `identity_merge_original_hash`, the
+///   verify task's `dreamerVerifiedAt`, `dreamerVerifiedCommit`,
+///   `dreamerCheckedAt` and `dreamerVerifiedSpans` (a confirmation's cited
+///   lines, by project-relative path), the reflect task's `source`, and
+///   `keeper_kept`, so that no computer's memory keeper asks again about a
+///   text that somebody kept.
+pub(crate) const LOCAL_METADATA_KEYS: [&str; 6] = [
+    // The id the row had in the user-memory table migration 106 removed.
+    "user_memory_id",
+    // Ids of observations or primer candidates on this computer.
+    "source_candidate_ids",
+    // The sessions and message ordinals the memory came from.
+    "source_candidate_provenance",
+    // The project path a legacy project's memories were keyed by before the
+    // move to project ids merged them; a path names this computer's folders.
+    "identity_merge_review",
+    // The reflect task's run id and the event ids it rests on.
+    "run",
+    "events",
+];
+
 /// One replicated table.
 pub(crate) struct Table {
     /// The outbox and wire kind.
@@ -77,7 +101,7 @@ pub(crate) const MEMORIES: Table = Table {
         // Links: carried as the sources' global ids.
         "merged_from",
         // Carried without the keys that name this computer's state
-        // (`super::snapshot::LOCAL_METADATA_KEYS`).
+        // (`LOCAL_METADATA_KEYS`).
         "metadata_json",
         "mural_cue",
         "mural_cue_hash",
@@ -420,7 +444,7 @@ fn any_changed(columns: &[&str]) -> String {
 /// Text that isn't valid JSON is compared as it is, since `json_remove`
 /// would fail the writer's statement on it.
 fn shared_metadata(value: &str) -> String {
-    let paths = super::snapshot::LOCAL_METADATA_KEYS
+    let paths = LOCAL_METADATA_KEYS
         .iter()
         .map(|key| format!("'$.{key}'"))
         .collect::<Vec<_>>()

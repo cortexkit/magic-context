@@ -9,24 +9,14 @@
 //! not to the chat.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
 
-/// Whether a retire has closed a chat in this process since it started:
-/// set when a delete raises the fence or a start keeps it for an unfinished
-/// delete, cleared only by a start with no delete unfinished. A parked
-/// delete takes the fence down but leaves this set, because an index call
-/// that was already running for the parked chat must still find it closed.
-/// While it is clear the message indexer makes no retire statement at all,
-/// so indexing costs nothing extra when nobody is retired.
-static RETIRE_SEEN: AtomicBool = AtomicBool::new(false);
-
-/// Record whether a retire has closed a chat in this process since start.
-pub(crate) fn retire_seen(seen: bool) {
-    RETIRE_SEEN.store(seen, Ordering::SeqCst);
-}
+#[cfg(test)]
+pub(crate) use crate::context_migrations::retire_114::retire_seen;
+use crate::context_migrations::retire_114::RETIRE_SEEN;
 
 /// What the store holds of the retire, in one read of its catalog: whether
 /// the fence stands (its trigger on the search rowid map exists) and whether

@@ -2,6 +2,7 @@ use super::*;
 use crate::context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION, SCHEMA_VERSION};
 use crate::context_migrations::moved_numbers_122::rollback_context_122;
 use crate::context_migrations::upgrade_through;
+use crate::search::messages::row_map::cleanup;
 use crate::storage_name::{set, storage_of, StorageName, TABLES};
 
 /// A store as the build before this migration left it.
@@ -94,12 +95,9 @@ fn migration_121_makes_the_search_row_clean_up_check_everything_again() {
     for state in [
         vec![(CLEANUP_DONE.to_owned(), "1")],
         vec![
-            (cleanup::SCAN.to_owned(), "2"),
-            (
-                cleanup::RETRY.to_owned(),
-                "message_fts_rowid_cleanup_deferred:2",
-            ),
-            (format!("{}2", cleanup::DEFERRED), "2"),
+            (SCAN.to_owned(), "2"),
+            (RETRY.to_owned(), "message_fts_rowid_cleanup_deferred:2"),
+            (format!("{}2", DEFERRED), "2"),
         ],
     ] {
         let dir = tempfile::tempdir().unwrap();

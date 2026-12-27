@@ -217,6 +217,7 @@ mod pre_tool_hook_tests;
 pub mod private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
+mod snapshot_paths;
 #[cfg(test)]
 pub(crate) mod sql_work;
 #[cfg(test)]

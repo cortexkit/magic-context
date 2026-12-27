@@ -4,8 +4,7 @@
 
 use sha2::{Digest, Sha256};
 
-/// A separate slot so revising the summary cannot renumber raw windows.
-pub(crate) const SUMMARY_WINDOW: usize = i32::MAX as usize;
+pub(crate) use crate::context_migrations::summary_search_123::SUMMARY_WINDOW;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

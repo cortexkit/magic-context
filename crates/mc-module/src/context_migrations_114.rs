@@ -15,10 +15,39 @@
 //! fails when a table a retire deletes from is missing from [`FENCED`].
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-use crate::retire::rows::CLOSED_STATES;
+/// The states in which a chat id is closed on this computer: a retire is
+/// deleting it, deleted it, or parked its delete. This is the one place the
+/// list is written: every query that must leave closed chats out builds its
+/// condition with [`closed_sql`] or [`CLOSED_STATES`], and a test fails on any
+/// other query that spells the states itself. A parked chat counts as closed
+/// because part of its data may still be stored, and none of it may reach a
+/// model or a kept memory again.
+pub(crate) const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
+
+/// An SQL condition that holds when the chat id in `column` is closed.
+pub(crate) fn closed_sql(column: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = {column} AND retire_closed.state IN {CLOSED_STATES})"
+    )
+}
+
+/// Whether a retire has closed a chat in this process since it started:
+/// set when a delete raises the fence or a start keeps it for an unfinished
+/// delete, cleared only by a start with no delete unfinished. A parked
+/// delete takes the fence down but leaves this set, because an index call
+/// that was already running for the parked chat must still find it closed.
+/// While it is clear the message indexer makes no retire statement at all,
+/// so indexing costs nothing extra when nobody is retired.
+pub(crate) static RETIRE_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Record whether a retire has closed a chat in this process since start.
+pub(crate) fn retire_seen(seen: bool) {
+    RETIRE_SEEN.store(seen, Ordering::SeqCst);
+}
 
 /// How a fenced table's rows name their chat. The fence is keyed by the
 /// chat id alone, across every runner and harness, as a retire is.
@@ -107,7 +136,7 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     ("transform_decisions", Keyed::Session, ""),
     ("pending_session_cleanup", Keyed::Session, ""),
     (crate::moved_numbers::TABLE, Keyed::Session, ""),
-    (crate::retire::tables::STORAGE_NAMES, Keyed::Session, ""),
+    (crate::storage_name::STORAGE_NAMES, Keyed::Session, ""),
 ];
 
 /// Tables a delete writes through its own triggers: deleting a tag rewrites
@@ -317,7 +346,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     // the fence is complete, closing another chat needs no schema changes or
     // table-metadata reads beyond checking that the triggers are still there.
     if missing.is_empty() {
-        crate::retire::fence::retire_seen(true);
+        retire_seen(true);
         return Ok(());
     }
     let absent = missing.len() == triggers().len();
@@ -332,7 +361,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch(&sql)?;
         }
     }
-    crate::retire::fence::retire_seen(true);
+    retire_seen(true);
     if absent {
         tracing::info!(
             "ck-mc: retire: the fence that keeps writes off chats being deleted is raised; until the next module start a bulk message index runs about ten times slower"
@@ -386,11 +415,11 @@ fn rekey_fence_sql(
          WHEN {changed} AND ({old} OR {new})
          BEGIN SELECT RAISE(ABORT, 'session_retired: a retire closed this chat id; nothing was re-keyed'); END;",
         trigger = rekey_trigger(table),
-        old = crate::retire::rows::closed_sql(&match keyed {
+        old = closed_sql(&match keyed {
             Keyed::Stored => stored_chat!("OLD").to_owned(),
             _ => format!("OLD.{column}"),
         }),
-        new = crate::retire::rows::closed_sql(&match keyed {
+        new = closed_sql(&match keyed {
             Keyed::Stored => stored_chat!("NEW").to_owned(),
             _ => format!("NEW.{column}"),
         }),
@@ -482,7 +511,7 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         // Tests run many stores in one process, side by side: one store's
         // start must not clear the flag another store's closed chats rely on.
         #[cfg(not(test))]
-        crate::retire::fence::retire_seen(false);
+        retire_seen(false);
         // Normally no trigger of the fence exists: one read finds which do,
         // instead of a check and a drop per trigger at every start.
         let standing: Vec<String> = tx

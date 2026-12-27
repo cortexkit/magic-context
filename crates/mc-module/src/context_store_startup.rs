@@ -3,11 +3,13 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 
-use crate::context_db::{live_schema_version, ContextDb, CONTEXT_BUSY_TIMEOUT};
+use crate::context_db::{
+    live_schema_version, read_version, sidecar, ContextDb, CONTEXT_BUSY_TIMEOUT,
+};
 use crate::context_migrations::FIRST_MODULE_VERSION;
 use crate::storage_paths::{store_file_exists, PREVIOUS_CONTEXT_DB};
 
@@ -17,7 +19,7 @@ pub fn open(path: &Path) -> Result<ContextDb, String> {
 }
 
 pub(crate) fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, String> {
-    crate::import::snapshot::remove_leftovers(path)
+    crate::snapshot_paths::remove_leftovers(path)
         .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
     open_with_boundary_reporting(path, |_| Ok(()), progress)
 }
@@ -72,38 +74,6 @@ fn open_with_boundary_reporting(
 
     tracing::info!(path = %path.display(), "ck-mc: creating mc.db");
     ContextDb::create(path)
-}
-
-pub(crate) fn read_version(path: &Path) -> io::Result<i64> {
-    #[cfg(unix)]
-    let path = &{
-        // SQLite's NOFOLLOW rejects directory aliases too, including macOS's
-        // /var. Resolve only the directory so NOFOLLOW still checks the file.
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("store path has no file name"))?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        parent.canonicalize()?.join(name)
-    };
-    let wal = sidecar(path, "-wal");
-    // A plain read-only connection can create an otherwise absent WAL. Read
-    // the main file alone when there is no WAL, but let SQLite read under WAL
-    // locking if a writer has opened one in the meantime.
-    if !wal.try_exists()? {
-        let version =
-            crate::sqlite_checkpoint::immutable(path).and_then(|conn| live_schema_version(&conn));
-        if !wal.try_exists()? {
-            return version.map_err(io::Error::other);
-        }
-    }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(io::Error::other)?;
-    conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
-        .map_err(io::Error::other)?;
-    live_schema_version(&conn).map_err(io::Error::other)
 }
 
 fn adopt(old: &Path, new: &Path, boundary: impl Fn(Boundary) -> io::Result<()>) -> io::Result<()> {
@@ -183,12 +153,6 @@ fn checkpoint(path: &Path) -> io::Result<()> {
             "the previous store has a nonempty WAL after checkpoint",
         )),
     }
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 #[cfg(test)]

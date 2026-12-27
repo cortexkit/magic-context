@@ -113,7 +113,7 @@ const fn deleted(
 
 /// The table that says under which earlier name a chat's rows of the four
 /// message tables are stored ([`crate::storage_name`]).
-pub(crate) const STORAGE_NAMES: &str = "chat_storage_names";
+pub(crate) use crate::storage_name::STORAGE_NAMES;
 
 const H: Scope = Scope::Harness("");
 const S: Scope = Scope::Session;

@@ -21,7 +21,6 @@ pub mod run;
 pub mod scan;
 pub mod service;
 pub mod snapshot;
-pub(crate) mod tables;
 pub mod tags;
 #[cfg(feature = "context-db-timing")]
 #[doc(hidden)]

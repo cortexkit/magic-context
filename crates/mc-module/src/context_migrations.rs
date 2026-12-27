@@ -24,12 +24,16 @@ pub(crate) mod agent_replica_118;
 mod catch_up;
 #[path = "context_migrations_117.rs"]
 pub(crate) mod cjk_117;
+#[path = "import/tables.rs"]
+mod import_tables;
 #[path = "context_migrations_122.rs"]
 pub(crate) mod moved_numbers_122;
 #[path = "context_migrations_119.rs"]
 pub(crate) mod removal_119;
 #[path = "context_migrations_120.rs"]
 pub(crate) mod removal_120;
+#[path = "replica/schema.rs"]
+pub mod replica_schema;
 #[path = "context_migrations_121.rs"]
 pub(crate) mod storage_names_121;
 #[path = "context_migrations_123.rs"]
@@ -153,7 +157,7 @@ const MIGRATIONS: &[Migration] = &[
         version: IMPORT_BOOKKEEPING_VERSION as u32,
         description: "local legacy import bookkeeping",
         rebuilds_referenced_table: false,
-        up: crate::import::tables::create,
+        up: import_tables::create,
     },
     Migration {
         version: KEEPER_VERSION as u32,
@@ -559,7 +563,7 @@ fn open_rollback_store(path: &Path, mode: OpenFlags) -> Result<Connection, Strin
     // writable open, since SQLite can checkpoint a WAL when that handle closes.
     if mode.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
         && path.file_name() == Some(crate::storage_paths::PREVIOUS_CONTEXT_DB.as_ref())
-        && crate::context_store_startup::read_version(&path).map_err(|error| error.to_string())?
+        && crate::context_db::read_version(&path).map_err(|error| error.to_string())?
             < i64::from(FIRST_MODULE_VERSION)
     {
         return Err(
@@ -1091,7 +1095,7 @@ fn drop_write_guards(tx: &Transaction) -> rusqlite::Result<()> {
             |row| row.get(0),
         )?
     };
-    if !crate::import::snapshot::is_copy(tx) {
+    if !crate::snapshot_paths::is_copy(tx) {
         tracing::info!(
             guarded_count = %guarded,
             "ck-mc: mc.db migration 106 removed the old Rust transform mode's write guards"
@@ -1504,7 +1508,7 @@ fn git_commits_per_project_108(tx: &Transaction) -> rusqlite::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    if orphaned > 0 && !crate::import::snapshot::is_copy(tx) {
+    if orphaned > 0 && !crate::snapshot_paths::is_copy(tx) {
         tracing::info!(
             orphaned_count = %orphaned,
             "ck-mc: mc.db migration 108 dropped orphaned commit vectors"
@@ -1725,7 +1729,7 @@ fn attribution_facts_111(tx: &Transaction) -> rusqlite::Result<()> {
 /// `leases_json`, the roles and generations a run's latest batch was sent
 /// under ([`crate::dreamer::store::journal_leases`]).
 fn shared_memories_112(tx: &Transaction) -> rusqlite::Result<()> {
-    crate::replica::schema::install(tx)?;
+    replica_schema::install(tx)?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_message_fts_rowid_map_fts_rowid
              ON message_fts_rowid_map(fts_rowid);

@@ -107,6 +107,8 @@ impl StorageName {
     }
 }
 
+pub(crate) const STORAGE_NAMES: &str = "chat_storage_names";
+
 const MAPPED: &str = "SELECT storage_session_id, storage_harness FROM chat_storage_names
     WHERE session_id = ?1 AND harness = ?2";
 const HOLDS_ANOTHER_CHAT: &str =

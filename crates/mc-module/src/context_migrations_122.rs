@@ -6,9 +6,14 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::{live_schema_version, open_rollback_store, storage_names_121};
-use crate::moved_numbers::TABLE;
 
 pub(crate) const VERSION: i64 = 122;
+pub(crate) const TABLE: &str = "session_moved_numbers";
+
+/// One key for each Engram session ref to discard after an erase, in the
+/// shared metadata table: a project removal or `chat.erase` has no
+/// `retire_chats` row to keep them in.
+pub(crate) const ERASED_DISCARD_PREFIX: &str = "engram_discard:";
 
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(&format!(
@@ -56,7 +61,7 @@ fn check_rollback(conn: &Connection, path: &Path) -> Result<GivenUp, String> {
                 "SELECT (SELECT count(*) FROM {TABLE}),
                         (SELECT count(*) FROM schema_migrations_meta WHERE key LIKE ?1 || '%')"
             ),
-            [crate::retire::rows::ERASED_DISCARD_PREFIX],
+            [ERASED_DISCARD_PREFIX],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|error| error.to_string())?;

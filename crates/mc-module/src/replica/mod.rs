@@ -65,7 +65,7 @@ mod move_status;
 pub mod nats;
 pub mod publish;
 pub(crate) mod removal;
-pub mod schema;
+pub use crate::context_migrations::replica_schema as schema;
 pub mod seal;
 pub(crate) mod sharing;
 pub mod snapshot;

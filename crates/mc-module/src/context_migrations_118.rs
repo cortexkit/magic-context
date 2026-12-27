@@ -2,8 +2,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
+use super::replica_schema::replace_memory_triggers;
 use super::{cjk_117, live_schema_version, open_rollback_store};
-use crate::replica::schema::replace_memory_triggers;
 
 pub(crate) const VERSION: i64 = 118;
 

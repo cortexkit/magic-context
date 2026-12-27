@@ -3,7 +3,14 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use super::{live_schema_version, open_rollback_store, removal_120};
-use crate::search::messages::row_map::{cleanup, CLEANUP_DONE};
+
+/// Rows with no chat id can remain; a held move or import repairs its own rows.
+pub(crate) const CLEANUP_DONE: &str = "message_fts_rowid_cleanup_done";
+
+pub(crate) const SCAN: &str = "message_fts_rowid_cleanup_scan";
+pub(crate) const RETRY: &str = "message_fts_rowid_cleanup_retry";
+pub(crate) const DEFERRED: &str = "message_fts_rowid_cleanup_deferred:";
+pub(crate) const DEFERRED_END: &str = "message_fts_rowid_cleanup_deferred;";
 
 pub(crate) const VERSION: i64 = 121;
 
@@ -25,12 +32,12 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // remembers it. An older build that ran since can have left rows without
     // one, also before the point an unfinished clean-up has reached, and from
     // here on no older build opens the store: check everything once more.
-    for key in [CLEANUP_DONE, cleanup::SCAN, cleanup::RETRY] {
+    for key in [CLEANUP_DONE, SCAN, RETRY] {
         tx.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [key])?;
     }
     tx.execute(
         "DELETE FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2",
-        [cleanup::DEFERRED, cleanup::DEFERRED_END],
+        [DEFERRED, DEFERRED_END],
     )?;
     Ok(())
 }

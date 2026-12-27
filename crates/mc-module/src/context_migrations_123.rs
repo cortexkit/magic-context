@@ -118,7 +118,7 @@ pub fn rollback_context_123(path: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     tx.execute(
         "DELETE FROM compartment_chunk_embeddings WHERE window_index = ?1",
-        [crate::chunk_embedding::SUMMARY_WINDOW as i64],
+        [SUMMARY_WINDOW as i64],
     )
     .map_err(|error| error.to_string())?;
     tx.execute(
@@ -132,3 +132,5 @@ pub fn rollback_context_123(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 #[path = "context_migrations_123_tests.rs"]
 mod tests;
+/// A separate slot so revising the summary cannot renumber raw windows.
+pub(crate) const SUMMARY_WINDOW: usize = i32::MAX as usize;

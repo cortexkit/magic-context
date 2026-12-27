@@ -49,9 +49,10 @@ fn no_query_spells_its_own_list_of_closed_states() {
             if !listing.is_match(line) || line.contains("'left_stored'") {
                 continue;
             }
-            if path == "retire/rows.rs"
-                && (line.contains("pub(crate) const CLOSED_STATES")
-                    || line.contains("pub(crate) const UNFINISHED_DELETE_STATES"))
+            if (path == "context_migrations_114.rs"
+                && line.contains("pub(crate) const CLOSED_STATES"))
+                || (path == "retire/rows.rs"
+                    && line.contains("pub(crate) const UNFINISHED_DELETE_STATES"))
             {
                 continue;
             }

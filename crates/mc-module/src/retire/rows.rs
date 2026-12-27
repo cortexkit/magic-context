@@ -46,25 +46,11 @@ impl ImportScrub {
     }
 }
 
-/// The states in which a chat id is closed on this computer: a retire is
-/// deleting it, deleted it, or parked its delete. This is the one place the
-/// list is written: every query that must leave closed chats out builds its
-/// condition with [`closed_sql`] or [`CLOSED_STATES`], and a test fails on any
-/// other query that spells the states itself. A parked chat counts as closed
-/// because part of its data may still be stored, and none of it may reach a
-/// model or a kept memory again.
-pub(crate) const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
+pub(crate) use crate::context_migrations::retire_114::{closed_sql, CLOSED_STATES};
 
 /// The closed states in which a part of the chat can still be stored: its
 /// deletion runs, or failed and waits to be taken up again.
 pub(crate) const UNFINISHED_DELETE_STATES: &str = "('deleting', 'parked')";
-
-/// An SQL condition that holds when the chat id in `column` is closed.
-pub(crate) fn closed_sql(column: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = {column} AND retire_closed.state IN {CLOSED_STATES})"
-    )
-}
 
 use cortexkit_role_compaction::read::SessionRef;
 
@@ -319,11 +305,7 @@ pub(crate) fn discarded(
     )?;
     Ok(())
 }
-
-/// One key for each Engram session ref to discard after an erase, in the
-/// shared metadata table: a project removal or `chat.erase` has no
-/// `retire_chats` row to keep them in.
-pub(crate) const ERASED_DISCARD_PREFIX: &str = "engram_discard:";
+pub(crate) use crate::context_migrations::moved_numbers_122::ERASED_DISCARD_PREFIX;
 
 /// A stream of an erased chat. The chat had the name of the stream then, or
 /// earlier, before it moved to another harness.
