@@ -652,10 +652,11 @@ async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
             chat.wrapup_attempt = true;
             chat.summary_finished(&client, &settings, failed(), NOW)
                 .await;
-            let mut deadline = chat.wrapup_retry_deadline().unwrap();
-            let mut cut_off = async |chat: &mut Session| {
-                let now = deadline.at_ms;
-                assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+            let first = chat.wrapup_retry_deadline().unwrap();
+            // Start the run that is due, restart, and say when the next is.
+            let cut_off = |chat: &mut Session, due: crate::session::wrapup_retry::Deadline| {
+                let now = due.at_ms;
+                assert!(chat.fire_wrapup_retry(&settings, due, now).is_some());
                 // What the store keeps is all that the next process has.
                 chat.wrapup_retry =
                     serde_json::from_value(serde_json::to_value(&chat.wrapup_retry).unwrap())
@@ -666,22 +667,24 @@ async fn a_try_that_a_restart_cut_off_is_made_again_at_once_but_not_for_ever() {
                 chat.reservation = None;
                 chat.run_start = None;
                 chat.restore_wrapup_retry_schedule(now);
-                deadline = chat.wrapup_retry_deadline().unwrap();
-                deadline.at_ms - now
+                chat.wrapup_retry_deadline().unwrap()
             };
-            assert_eq!(cut_off(&mut chat).await, 0);
-            assert_eq!(cut_off(&mut chat).await, 0);
+            let second = cut_off(&mut chat, first);
+            assert_eq!(second.at_ms, first.at_ms);
+            let third = cut_off(&mut chat, second);
+            assert_eq!(third.at_ms, first.at_ms);
             // Each was a try, for the model may have worked on it.
-            assert_eq!(cut_off(&mut chat).await, 30 * 60_000);
-            let now = deadline.at_ms;
-            assert!(chat.fire_wrapup_retry(&settings, deadline, now).is_some());
+            let fourth = cut_off(&mut chat, third);
+            assert_eq!(fourth.at_ms - first.at_ms, 30 * 60_000);
+            let now = fourth.at_ms;
+            assert!(chat.fire_wrapup_retry(&settings, fourth, now).is_some());
             chat.summary_finished(&client, &settings, failed(), now)
                 .await;
-            deadline = chat.wrapup_retry_deadline().unwrap();
-            assert_eq!(deadline.at_ms - now, 60 * 60_000);
+            let fifth = chat.wrapup_retry_deadline().unwrap();
+            assert_eq!(fifth.at_ms - now, 60 * 60_000);
             // That one ended by itself, so the next one is the first again.
-            assert_eq!(cut_off(&mut chat).await, 0);
-            assert!(chat.wrapup_retry_deadline().is_some());
+            let sixth = cut_off(&mut chat, fifth);
+            assert_eq!(sixth.at_ms, fifth.at_ms);
         })
         .await;
 }
