@@ -40,6 +40,8 @@ MACOS_DIRECTORIES = {f"{parent}/" for name in MACOS_FILES for parent in PurePosi
                      if parent != PurePosixPath(".")}
 MANIFEST = "release-manifest.json"
 MODULE_PAGE = "module-magic-context.md"
+CAUSE_LIST = "causes-magic-context.json"
+CAUSE_LIST_CHECKSUM = f"{CAUSE_LIST}.sha256"
 MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
 # The first core that installs a module's macOS app and recognises the program in
 # it as CortexKit's own. The manifest has one value for all systems.
@@ -159,7 +161,7 @@ def archive_names():
 
 
 def release_asset_names():
-    return archive_names() | {MANIFEST, MODULE_PAGE, MODULE_PAGE_CHECKSUM}
+    return archive_names() | {MANIFEST, MODULE_PAGE, MODULE_PAGE_CHECKSUM, CAUSE_LIST, CAUSE_LIST_CHECKSUM}
 
 
 def require_names(actual, expected):
@@ -198,6 +200,12 @@ def probe_line(program, flag):
     if text.count("\n") != 1 or not text.endswith("\n"):
         raise ValueError(f"{flag} must print exactly one line, got {text!r}")
     return text[:-1]
+
+
+def cause_list(text):
+    if not isinstance(text, str) or not isinstance(json.loads(text), dict):
+        raise ValueError("--causes must print a JSON object")
+    return text.encode("utf-8")
 
 
 def parse_fences(fences):
@@ -285,10 +293,12 @@ def verify_target(directory, target, version, revision):
             raise ValueError(f"{path}: --version reported {reports!r}, expected {expected!r}")
         fences = probe_line(program, "--print-fences")
         parse_fences(fences)
+        causes = subprocess.check_output([str(program), "--causes"], timeout=15).decode("utf-8")
+        cause_list(causes)
     sha = digest(path)
     path.with_suffix(".zip.sha256").write_bytes(sidecar(path, sha))
     (directory / probe_name(target)).write_text(json.dumps({
-        "sha256": sha, "reports": reports, "fences": fences,
+        "sha256": sha, "reports": reports, "fences": fences, "causes": causes,
     }) + "\n", encoding="utf-8")
     print(f"{path.name}: {reports}; {fences}")
 
@@ -297,7 +307,7 @@ def assemble(directory, output, version, revision):
     expected = version_line(version, revision)
     require_names((path.name for path in directory.iterdir()),
                   archive_names() | {probe_name(target) for target in TARGETS})
-    reports = stores = None
+    reports = stores = causes = None
     for target in TARGETS:
         path = directory / filename(target)
         sha = digest(path)
@@ -311,6 +321,10 @@ def assemble(directory, output, version, revision):
         if stores is not None and stores != fences:
             raise ValueError(f"{path}: store fences disagree across targets")
         reports, stores = probe["reports"], fences
+        probed_causes = cause_list(probe.get("causes"))
+        if causes is not None and causes != probed_causes:
+            raise ValueError(f"{path}: published causes disagree across targets")
+        causes = probed_causes
     # The assembly job checks out the same commit that produced the binaries.
     page_source = ROOT / "docs/module/magic-context.md"
     page_bytes = page_source.read_bytes()
@@ -322,9 +336,12 @@ def assemble(directory, output, version, revision):
     page = output / MODULE_PAGE
     page.write_bytes(page_bytes)
     (output / MODULE_PAGE_CHECKSUM).write_bytes(sidecar(page, digest(page)))
+    cause_file = output / CAUSE_LIST
+    cause_file.write_bytes(causes)
+    (output / CAUSE_LIST_CHECKSUM).write_bytes(sidecar(cause_file, digest(cause_file)))
     manifest = {"requires_core": REQUIRES_CORE, "binaries": {BIN: {"reports": reports}}, "stores": stores}
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Assembled {len(TARGETS)} probed ZIPs and the module page with checksums, plus the release manifest")
+    print(f"Assembled {len(TARGETS)} probed ZIPs, the module page and causes with checksums, plus the release manifest")
 
 
 def verify_assets(built, downloaded):

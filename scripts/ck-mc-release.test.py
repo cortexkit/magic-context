@@ -29,6 +29,8 @@ TAG = "ck-mc-v1.0.0-alpha3"
 REPORT = f"ck-mc 1.0.0-alpha3 ({SHA})"
 FENCES = "mc.db=401 sessions.db=23"
 DOC_NAMES = ("module-magic-context.md", "module-magic-context.md.sha256")
+CAUSE_NAMES = ("causes-magic-context.json", "causes-magic-context.json.sha256")
+CAUSES = '{\n  "owner": "magic-context",\n  "codes": [],\n  "about": "Can’t read."\n}\n'
 NAMES = {
     "ck-mc-darwin-arm64.zip", "ck-mc-darwin-arm64.zip.sha256",
     "ck-mc-linux-x64.zip", "ck-mc-linux-x64.zip.sha256",
@@ -37,6 +39,7 @@ NAMES = {
     "ck-mc-windows-arm64.zip", "ck-mc-windows-arm64.zip.sha256",
     "release-manifest.json",
     *DOC_NAMES,
+    *CAUSE_NAMES,
 }
 NORMAL = ("  Image has the following dependencies:\n\n"
           "    KERNEL32.dll\n    msvcrt.dll\n    ucrtbase.dll\n    api-ms-win-crt-runtime-l1-1-0.dll\n")
@@ -96,12 +99,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"tag pushes require the release branch {tag_branch[1]}", result.stderr)
 
-    def test_zip_probe_runs_both_flags_and_refuses_wrong_full_version(self):
+    def test_zip_probe_runs_all_flags_and_refuses_wrong_full_version(self):
         source = self.root / "ck-mc"
         source.write_text(f'''#!/bin/sh
 case "$1" in
   --version) printf '%s\\n' '{REPORT}' ;;
   --print-fences) printf '%s\\n' '{FENCES}' ;;
+  --causes) printf '%s' '{CAUSES}' ;;
   *) exit 99 ;;
 esac
 ''', encoding="utf-8")
@@ -122,6 +126,7 @@ esac
         probe = json.loads((built / "ck-mc-linux-x64.probe.json").read_text(encoding="utf-8"))
         self.assertEqual(probe["reports"], REPORT)
         self.assertEqual(probe["fences"], FENCES)
+        self.assertEqual(probe["causes"], CAUSES)
         self.assertTrue(sidecar.is_file())
 
     def test_pack_and_probe_refuse_an_archive_without_its_notices(self):
@@ -148,7 +153,7 @@ esac
             sha = release.digest(path)
             path.with_suffix(".zip.sha256").write_bytes(f"{sha}  {name}\n".encode("ascii"))
             path.with_suffix(".probe.json").write_text(json.dumps({
-                "sha256": sha, "reports": REPORT, "fences": FENCES,
+                "sha256": sha, "reports": REPORT, "fences": FENCES, "causes": CAUSES,
             }), encoding="utf-8")
         return built
 
@@ -189,6 +194,22 @@ esac
                     release.assemble(built, output, VERSION, SHA)
                 self.assertFalse(output.exists())
 
+    def test_assembly_carries_exact_cause_bytes_and_refuses_missing_or_disagreeing_probes(self):
+        built = self.probe_records()
+        output = self.root / "final"
+        path = built / "ck-mc-windows-arm64.probe.json"
+        probe = json.loads(path.read_text(encoding="utf-8"))
+        for value, error in ((None, "--causes must print"), (CAUSES.strip(), "published causes disagree")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, error):
+                path.write_text(json.dumps(dict(probe, causes=value)), encoding="utf-8")
+                release.assemble(built, output, VERSION, SHA)
+        path.write_text(json.dumps(probe), encoding="utf-8")
+        release.assemble(built, output, VERSION, SHA)
+        asset, checksum = CAUSE_NAMES
+        data = CAUSES.encode("utf-8")
+        self.assertEqual((output / asset).read_bytes(), data)
+        self.assertEqual((output / checksum).read_bytes(), f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode("ascii"))
+
     def test_draft_requires_exact_asset_names_not_just_a_count(self):
         assets = [{"name": name} for name in sorted(NAMES)]
         draft = {"isDraft": True, "isPrerelease": True, "tagName": TAG, "assets": assets}
@@ -197,10 +218,11 @@ esac
                     assets[:-1] + assets[:1], assets[:-1]):
             with self.assertRaisesRegex(ValueError, "wrong asset inventory"):
                 release.verify_draft(dict(draft, assets=bad), TAG)
-        for name in DOC_NAMES:
+        for name in (*DOC_NAMES, *CAUSE_NAMES):
             without = [asset for asset in assets if asset["name"] != name]
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "wrong asset inventory"):
-                release.verify_draft(dict(draft, assets=without + [{"name": f"{name}.other"}]), TAG)
+            for bad in (without, assets + [{"name": f"{name}.other"}]):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "wrong asset inventory"):
+                    release.verify_draft(dict(draft, assets=bad), TAG)
         with self.assertRaisesRegex(ValueError, "draft prerelease"):
             release.verify_draft(dict(draft, isPrerelease=False), TAG)
 
@@ -212,7 +234,7 @@ esac
         downloaded = self.root / "downloaded"
         shutil.copytree(built, downloaded)
         release.verify_assets(built, downloaded)
-        for name in ("ck-mc-linux-x64.zip", *DOC_NAMES):
+        for name in ("ck-mc-linux-x64.zip", *DOC_NAMES, *CAUSE_NAMES):
             path = downloaded / name
             path.write_bytes(b"xyz")
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, rf"downloaded {re.escape(name)} differs"):
@@ -455,18 +477,20 @@ class MacOSReleaseTests(unittest.TestCase):
                             self.assertEqual((app.parent / name).read_bytes(), data)
                     self.assertEqual(stat.S_IMODE(program.stat().st_mode), 0o755)
                     calls.append((command[1], app))
-                    return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n"}[command[1]]
+                    return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n",
+                            "--causes": CAUSES.encode("utf-8")}[command[1]]
 
                 with patch.object(release.subprocess, "run", side_effect=signcheck), patch.object(
                     release.subprocess, "check_output", side_effect=probe
                 ):
                     self.verify()
-                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences"])
+                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences", "--causes"])
                 self.assertEqual(len({app for _, app in calls}), 1)
                 self.assertTrue(self.archive.with_suffix(".zip.sha256").is_file())
                 record = json.loads(self.archive.with_suffix(".probe.json").read_text(encoding="utf-8"))
                 self.assertEqual(record["reports"], REPORT)
                 self.assertEqual(record["fences"], FENCES)
+                self.assertEqual(record["causes"], CAUSES)
 
     def assert_zip_rejected(self, reason):
         with patch.object(release.subprocess, "run") as signature, patch.object(
@@ -567,11 +591,18 @@ class WindowsReleaseTests(unittest.TestCase):
                     events.append((flag, program))
                     return {"--version": REPORT, "--print-fences": FENCES}[flag]
 
+                def causes(command, **_kwargs):
+                    self.assertEqual(command[1:], ["--causes"])
+                    events.append(("--causes", Path(command[0])))
+                    return CAUSES.encode("utf-8")
+
                 with patch.dict("os.environ", env, clear=True), patch.object(
                     release.subprocess, "run", side_effect=scan
-                ), patch.object(release, "probe_line", side_effect=probe):
+                ), patch.object(release, "probe_line", side_effect=probe), patch.object(
+                    release.subprocess, "check_output", side_effect=causes
+                ):
                     self.verify(arch)
-                self.assertEqual([flag for flag, _ in events], ["imports", "--version", "--print-fences"])
+                self.assertEqual([flag for flag, _ in events], ["imports", "--version", "--print-fences", "--causes"])
                 self.assertEqual(len({program for _, program in events}), 1)
                 self.assertTrue((self.assets / f"ck-mc-windows-{arch}.zip.sha256").is_file())
                 self.assertTrue((self.assets / f"ck-mc-windows-{arch}.probe.json").is_file())
