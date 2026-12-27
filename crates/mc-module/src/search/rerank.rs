@@ -36,197 +36,22 @@ use crate::storage_name::StorageId;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 use crate::vault::{Keyed, Sent};
 
-/// The Synapse module a search reranks with when `rerank.module` names none.
-pub const SYNAPSE_MODULE: &str = "synapse";
+pub use crate::config::rerank::{Remote, Reranker};
+#[cfg(test)]
+pub(crate) use crate::synapse_catalog::module_note;
+pub use crate::synapse_catalog::{module_id, SYNAPSE_MODULE};
 /// Order backend diagnostics consistently, independent of lane selection.
 const DIAGNOSTIC_BACKENDS: [&str; 4] = ["metal", "cuda", "vulkan", "ane"];
 /// How many hits of each lane are fused.
 pub const LANE_LIMIT: usize = 25;
 /// The most candidates one rerank scores.
-pub const POOL: usize = 20;
+pub const POOL: usize = crate::config::rerank::POOL;
 /// How long Synapse may take to score a search, including any budget retry.
 pub const SYNAPSE_DEADLINE: Duration = Duration::from_millis(1500);
 pub(crate) const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
 /// One candidate document's size, so twenty send at most 20 KiB.
 const DOCUMENT_BYTES: usize = 1024;
 const RRF_K: f64 = 60.0;
-
-/// Which reranker an explicit search uses (`rerank.*`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Reranker {
-    Off,
-    /// A Synapse module over subc, by its module id: [`SYNAPSE_MODULE`]
-    /// unless the user's `rerank.module` names another.
-    Synapse(String),
-    /// A hosted `/rerank` endpoint; user configuration only.
-    Remote(Remote),
-}
-
-impl Default for Reranker {
-    fn default() -> Self {
-        Self::local_synapse()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct Remote {
-    /// The API base; a `tei+` prefix selects the Hugging Face TEI shape.
-    pub endpoint: Option<String>,
-    pub model: Option<String>,
-    /// The user's text, or a vault credential the user's file names as
-    /// `{vault:<credential id>}`.
-    pub api_key: Option<crate::vault::ApiKey>,
-    /// Clamped to 50..=15000 ms; default 1500.
-    pub timeout_ms: u64,
-    /// The most candidates sent, 1..=20; default 20.
-    pub top_n: usize,
-    pub(crate) spend: crate::spend::Context,
-}
-
-impl std::fmt::Debug for Remote {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Remote")
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
-            .finish_non_exhaustive()
-    }
-}
-
-pub(crate) fn remote_selected(rerank: &Value) -> bool {
-    rerank["provider"].as_str() == Some("remote")
-}
-
-impl Reranker {
-    /// The local Synapse module, the default reranker.
-    pub fn local_synapse() -> Self {
-        Self::Synapse(SYNAPSE_MODULE.to_owned())
-    }
-
-    /// The reranker from the configuration tiers. Only the user picks a
-    /// reranker or where text is sent, the Synapse module included; a
-    /// project may only switch it off.
-    /// A `{vault:}` key here is never read (no vault); the configuration
-    /// loader resolves settings with [`Reranker::from_tiers_in`].
-    pub fn from_tiers(user: &Value, project: &Value) -> Self {
-        Self::from_tiers_in(user, project, &crate::vault::Vault::none())
-    }
-
-    /// [`Reranker::from_tiers`], reading a `{vault:}` key from `vault`.
-    pub(crate) fn from_tiers_in(
-        user: &Value,
-        project: &Value,
-        vault: &crate::vault::Vault,
-    ) -> Self {
-        Self::from_layers_in(user, &[project], vault)
-    }
-
-    pub(crate) fn from_layers_in(
-        user: &Value,
-        overlays: &[&Value],
-        vault: &crate::vault::Vault,
-    ) -> Self {
-        if overlays
-            .iter()
-            .any(|layer| layer.pointer("/rerank/provider").and_then(Value::as_str) == Some("off"))
-        {
-            return Self::Off;
-        }
-        let rerank = &user["rerank"];
-        match rerank["provider"].as_str() {
-            Some("off") => Self::Off,
-            _ if remote_selected(rerank) => Self::Remote(Remote {
-                endpoint: text(rerank, "endpoint"),
-                model: text(rerank, "model"),
-                api_key: rerank["api_key"]
-                    .as_str()
-                    .filter(|key| !key.is_empty())
-                    .map(|key| crate::config::user_secret(key, vault)),
-                timeout_ms: rerank["timeout_ms"]
-                    .as_f64()
-                    .filter(|ms| ms.is_finite() && ms.fract() == 0.0)
-                    .map_or(1500, |ms| ms.clamp(50.0, 15_000.0) as u64),
-                top_n: crate::config::integer(&rerank["top_n"])
-                    .filter(|n| (1..=20).contains(n))
-                    .map_or(POOL, |n| n as usize),
-                spend: Default::default(),
-            }),
-            _ => Self::Synapse(
-                rerank["module"]
-                    .as_str()
-                    .and_then(module_id)
-                    .unwrap_or(SYNAPSE_MODULE)
-                    .to_owned(),
-            ),
-        }
-    }
-
-    /// The pool size this reranker scores.
-    pub fn pool(&self) -> usize {
-        match self {
-            Self::Remote(remote) => remote.top_n,
-            _ => POOL,
-        }
-    }
-}
-
-fn text(value: &Value, key: &str) -> Option<String> {
-    value[key]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-/// `rerank.module` as a module id ck-mc may call, surrounding whitespace
-/// aside: a plain subc module id such as `synapse`, or the id Callosum gives
-/// a module it re-exports from another paired computer,
-/// `fed:<fingerprint>:<module id>`, where the fingerprint is that
-/// computer's 32 lowercase hex characters. Anything else is `None`.
-pub fn module_id(value: &str) -> Option<&str> {
-    let id = value.trim();
-    let valid = match id.strip_prefix("fed:") {
-        Some(federated) => federated
-            .split_once(':')
-            .is_some_and(|(fingerprint, module)| {
-                fingerprint.len() == 32
-                    && fingerprint
-                        .bytes()
-                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                    && plain_module_id(module)
-            }),
-        None => plain_module_id(id),
-    };
-    valid.then_some(id)
-}
-
-/// A module id the daemon registers, without the `:` that separates a
-/// federated id's parts and without whitespace.
-fn plain_module_id(id: &str) -> bool {
-    subc_protocol::manifest::validate_module_id(id).is_ok()
-        && !id.contains(':')
-        && !id.chars().any(char::is_whitespace)
-}
-
-/// The log line for a user file whose `<setting>.module` (`rerank.module`
-/// or `embedding.module`) names no module ck-mc may call, so the default
-/// applies; `None` when it is absent or usable.
-/// A value with `{env:}` or `{file:}` in it is checked only once expanded,
-/// by the setting's reader, and is not named here.
-pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
-    let value = user.get(setting)?.get("module")?;
-    let usable = match value {
-        Value::Null => true,
-        Value::String(text) => {
-            module_id(text).is_some() || text.contains("{env:") || text.contains("{file:")
-        }
-        _ => false,
-    };
-    (!usable).then(|| {
-        format!(
-            "{setting}.module must be a module id such as \"{SYNAPSE_MODULE}\" or fed:<fingerprint>:<module id> with a fingerprint of 32 lowercase hex characters, not {value}; the default of {SYNAPSE_MODULE} applies"
-        )
-    })
-}
 
 /// Same rule as the 0.49 plugin's `isProseQuery`, extended to yes/no
 /// questions: questions, including yes/no questions, are reranked with

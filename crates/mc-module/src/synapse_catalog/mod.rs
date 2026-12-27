@@ -8,6 +8,60 @@ use std::sync::{LazyLock, Mutex};
 use serde_json::Value;
 use tokio::time::Instant;
 
+/// The Synapse module a search reranks with when `rerank.module` names none.
+pub const SYNAPSE_MODULE: &str = "synapse";
+
+/// `rerank.module` as a module id ck-mc may call, surrounding whitespace
+/// aside: a plain subc module id such as `synapse`, or the id Callosum gives
+/// a module it re-exports from another paired computer,
+/// `fed:<fingerprint>:<module id>`, where the fingerprint is that
+/// computer's 32 lowercase hex characters. Anything else is `None`.
+pub fn module_id(value: &str) -> Option<&str> {
+    let id = value.trim();
+    let valid = match id.strip_prefix("fed:") {
+        Some(federated) => federated
+            .split_once(':')
+            .is_some_and(|(fingerprint, module)| {
+                fingerprint.len() == 32
+                    && fingerprint
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    && plain_module_id(module)
+            }),
+        None => plain_module_id(id),
+    };
+    valid.then_some(id)
+}
+
+/// A module id the daemon registers, without the `:` that separates a
+/// federated id's parts and without whitespace.
+fn plain_module_id(id: &str) -> bool {
+    subc_protocol::manifest::validate_module_id(id).is_ok()
+        && !id.contains(':')
+        && !id.chars().any(char::is_whitespace)
+}
+
+/// The log line for a user file whose `<setting>.module` (`rerank.module`
+/// or `embedding.module`) names no module ck-mc may call, so the default
+/// applies; `None` when it is absent or usable.
+/// A value with `{env:}` or `{file:}` in it is checked only once expanded,
+/// by the setting's reader, and is not named here.
+pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
+    let value = user.get(setting)?.get("module")?;
+    let usable = match value {
+        Value::Null => true,
+        Value::String(text) => {
+            module_id(text).is_some() || text.contains("{env:") || text.contains("{file:")
+        }
+        _ => false,
+    };
+    (!usable).then(|| {
+        format!(
+            "{setting}.module must be a module id such as \"{SYNAPSE_MODULE}\" or fed:<fingerprint>:<module id> with a fingerprint of 32 lowercase hex characters, not {value}; the default of {SYNAPSE_MODULE} applies"
+        )
+    })
+}
+
 /// A task default names one lane, not a model family or a backend preference.
 pub(crate) fn default_row<'a>(rows: &'a [Value], task: &str) -> Option<&'a Value> {
     let mut defaults = rows.iter().filter(|row| row["default_for_task"] == task);

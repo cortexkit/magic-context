@@ -57,8 +57,14 @@ pub use review::install_task_kinds;
 mod user_tier;
 
 use crate::embedding;
-use crate::pass::Settings;
 use crate::vault::{ApiKey, Secret, Vault};
+
+pub(crate) mod dreamer_settings;
+pub(crate) mod pass_settings;
+pub(crate) mod rerank;
+
+use self::dreamer_settings::Settings as DreamerSettings;
+use self::pass_settings::{Caveman, Settings};
 pub(crate) use user_tier::UserTier;
 
 /// Every setting ck-mc knows. `rerank_backend` is user-only so a project can
@@ -252,7 +258,10 @@ impl Config {
 
     /// The settings `tool.catalog` answers with (see [`Loader::catalog_config`]).
     /// Fixed settings answer with the files' defaults.
-    pub fn catalog_config(&self, project_root: Option<&str>) -> crate::catalog::CatalogConfig {
+    pub fn catalog_config(
+        &self,
+        project_root: Option<&str>,
+    ) -> crate::catalog_definition::CatalogConfig {
         self.catalog_for_project(project_root, None)
     }
 
@@ -260,7 +269,7 @@ impl Config {
         &self,
         project_root: Option<&str>,
         project_id: Option<&str>,
-    ) -> crate::catalog::CatalogConfig {
+    ) -> crate::catalog_definition::CatalogConfig {
         match self {
             Self::Fixed(_) => catalog_metadata(None, &[]),
             Self::Files(loader) => {
@@ -274,7 +283,7 @@ impl Config {
         &self,
         project_root: Option<&str>,
         project_id: Option<&str>,
-    ) -> crate::catalog::CatalogConfig {
+    ) -> crate::catalog_definition::CatalogConfig {
         match self {
             Self::Fixed(_) => catalog_metadata(None, &[]),
             Self::Files(loader) => {
@@ -289,9 +298,9 @@ impl Config {
 
     /// The dreamer's settings, or `None` when the person switched it off
     /// (`dreamer.disable`). Fixed settings run it on the defaults.
-    pub fn dreamer(&self) -> Option<crate::dreamer::engine::Settings> {
+    pub fn dreamer(&self) -> Option<DreamerSettings> {
         match self {
-            Self::Fixed(_) => Some(crate::dreamer::engine::Settings::default()),
+            Self::Fixed(_) => Some(DreamerSettings::default()),
             Self::Files(loader) => {
                 dreamer_settings(loader.user_tier().as_ref().map(UserTier::value))
             }
@@ -300,9 +309,9 @@ impl Config {
 
     /// Manual memory proposal answers use the project list from the dreamer
     /// settings even when the dreamer's automatic jobs are paused.
-    pub(crate) fn keeper_tool_settings(&self) -> crate::dreamer::engine::Settings {
+    pub(crate) fn keeper_tool_settings(&self) -> DreamerSettings {
         match self {
-            Self::Fixed(_) => crate::dreamer::engine::Settings::default(),
+            Self::Fixed(_) => DreamerSettings::default(),
             Self::Files(loader) => {
                 read_dreamer_settings(loader.user_tier().as_ref().map(UserTier::value))
             }
@@ -318,7 +327,7 @@ impl Config {
         };
         let user = tier.as_ref().map(UserTier::value);
         let maintenance = Maintenance::read(user.and_then(|user| user.get("dreamer")));
-        let settings = crate::dreamer::engine::Settings {
+        let settings = DreamerSettings {
             projects: maintenance.projects,
             excluded_projects: maintenance.excluded,
             ..Default::default()
@@ -355,7 +364,7 @@ impl Config {
 
 pub(crate) struct ToolOptions<'a> {
     pub(crate) fork: bool,
-    pub(crate) dreamer: Option<&'a crate::dreamer::engine::Settings>,
+    pub(crate) dreamer: Option<&'a DreamerSettings>,
 }
 
 /// The dreamer's settings from the user's file, the same keys the 0.49
@@ -365,14 +374,14 @@ pub(crate) struct ToolOptions<'a> {
 /// The keeper also has its own project list and apply threshold. Only the
 /// user's file is read: a project's file can't start background runs, choose
 /// which projects get them or raise the token budget on this computer.
-fn dreamer_settings(user: Option<&Value>) -> Option<crate::dreamer::engine::Settings> {
+fn dreamer_settings(user: Option<&Value>) -> Option<DreamerSettings> {
     dreamer_enabled(user).then(|| read_dreamer_settings(user))
 }
 
-fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settings {
+fn read_dreamer_settings(user: Option<&Value>) -> DreamerSettings {
     let dreamer = user.and_then(|user| user.get("dreamer"));
     let maintenance = Maintenance::read(dreamer);
-    let mut settings = crate::dreamer::engine::Settings {
+    let mut settings = DreamerSettings {
         projects: maintenance.projects,
         excluded_projects: maintenance.excluded,
         keeper_projects: keeper_projects(dreamer),
@@ -395,7 +404,7 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
     {
         if let Some(schedule) = task.get("schedule").and_then(Value::as_str) {
             let schedule = schedule.trim();
-            if schedule.is_empty() || crate::dreamer::cron::Cron::parse(schedule).is_some() {
+            if schedule.is_empty() || crate::cron::Cron::parse(schedule).is_some() {
                 settings.schedules.insert(kind.clone(), schedule.to_owned());
             } else {
                 tracing::info!(
@@ -422,9 +431,9 @@ fn read_dreamer_settings(user: Option<&Value>) -> crate::dreamer::engine::Settin
 /// read by the per-project keys alone; the log says so once per file
 /// ([`setting_notes`]).
 struct Maintenance {
-    /// [`crate::dreamer::engine::Settings::projects`].
+    /// [`DreamerSettings::projects`].
     projects: Option<BTreeSet<String>>,
-    /// [`crate::dreamer::engine::Settings::excluded_projects`].
+    /// [`DreamerSettings::excluded_projects`].
     excluded: BTreeSet<String>,
     branches: HashMap<String, Vec<String>>,
 }
@@ -594,7 +603,7 @@ const KEEPER_PROPOSE_EVERY_CHANGE: u64 = 101;
 /// refused with a warning and the default applies. An `apply` value that is
 /// neither choice is refused with a warning and read as unset.
 fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
-    let default = crate::dreamer::engine::DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE;
+    let default = dreamer_settings::DEFAULT_KEEPER_APPLY_MIN_CONFIDENCE;
     if let Some(apply) = dreamer.and_then(|dreamer| dreamer.pointer("/tasks/keeper/apply")) {
         match apply.as_str() {
             Some("propose") => return KEEPER_PROPOSE_EVERY_CHANGE,
@@ -813,7 +822,7 @@ impl Loader {
             if let Some(embedding) = &mut settings.embedding {
                 embedding.set_spend_context(context.clone());
             }
-            if let crate::search::rerank::Reranker::Remote(remote) = &mut settings.rerank {
+            if let rerank::Reranker::Remote(remote) = &mut settings.rerank {
                 remote.spend = context;
             }
         }
@@ -822,7 +831,10 @@ impl Loader {
 
     /// The settings `tool.catalog` answers with, for a project folder or, on
     /// an unscoped preflight, the user's file alone.
-    pub fn catalog_config(&self, project_root: Option<&Path>) -> crate::catalog::CatalogConfig {
+    pub fn catalog_config(
+        &self,
+        project_root: Option<&Path>,
+    ) -> crate::catalog_definition::CatalogConfig {
         self.catalog_for_project(project_root, None)
     }
 
@@ -830,7 +842,7 @@ impl Loader {
         &self,
         project_root: Option<&Path>,
         project_id: Option<&str>,
-    ) -> crate::catalog::CatalogConfig {
+    ) -> crate::catalog_definition::CatalogConfig {
         let (tiers, _) = self.tiers_with_user(project_root, project_id, || {
             if project_id.is_some() {
                 // After the project wait, don't start a second wait for the
@@ -998,8 +1010,8 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
         }
     }
     if user {
-        notes.extend(crate::search::rerank::module_note(value, "rerank"));
-        notes.extend(crate::search::rerank::module_note(value, "embedding"));
+        notes.extend(crate::synapse_catalog::module_note(value, "rerank"));
+        notes.extend(crate::synapse_catalog::module_note(value, "embedding"));
         notes.extend(nightly_tasks::notes(value));
         notes.extend(superseded_project_keys(value));
     }
@@ -1105,7 +1117,7 @@ fn resolve_layers(
         if count
             >= settings
                 .protected_tokens
-                .unwrap_or_else(|| crate::lanes::default_protected_tokens(usable))
+                .unwrap_or_else(|| pass_settings::default_protected_tokens(usable))
         {
             settings.protected_tokens = Some(count);
         }
@@ -1117,7 +1129,7 @@ fn resolve_layers(
                 if let Some(count) = integer(count) {
                     settings
                         .protected_tools
-                        .insert(crate::lanes::normalize_tool_name(name), count);
+                        .insert(crate::neutral::normalize_tool_name(name), count);
                 }
             }
         }
@@ -1184,7 +1196,7 @@ fn resolve_layers(
         embedding::Provider::from_tiers_in(user, overlays.last().copied().unwrap_or(&empty), vault);
     settings.invalid_remote_embedding = embedding.is_err();
     settings.embedding = embedding.ok().flatten();
-    settings.rerank = crate::search::rerank::Reranker::from_layers_in(user, overlays, vault);
+    settings.rerank = rerank::Reranker::from_layers_in(user, overlays, vault);
     settings.caveman = caveman(user, tiers());
     settings.commit_clusters = commit_clusters(tiers());
     // Only the user sets the language; a project file cannot.
@@ -1242,10 +1254,7 @@ fn commit_clusters<'a>(tiers: impl Iterator<Item = &'a Value>) -> Option<u64> {
 /// plugin's loader falls back to the default for an invalid leaf. The word rules follow the user-level `language`: English
 /// when it is unset, `en`, `en-*` or not a known code (the values that give no
 /// reply-language directive), as `cavemanWordRulesForLanguage` decides.
-fn caveman<'a>(
-    user: &Value,
-    tiers: impl Iterator<Item = &'a Value>,
-) -> Option<crate::pass::Caveman> {
+fn caveman<'a>(user: &Value, tiers: impl Iterator<Item = &'a Value>) -> Option<Caveman> {
     let mut enabled = false;
     let mut min_chars = 500;
     for tier in tiers {
@@ -1274,8 +1283,8 @@ fn caveman<'a>(
         .to_ascii_lowercase();
     let english_word_rules = code == "en"
         || code.starts_with("en-")
-        || crate::catalog::primary_language_directive(Some(&code)).is_empty();
-    Some(crate::pass::Caveman {
+        || crate::catalog_definition::primary_language_directive(Some(&code)).is_empty();
+    Some(Caveman {
         min_chars,
         english_word_rules,
     })
@@ -1290,14 +1299,17 @@ fn catalog_config(
     user: Option<&Value>,
     overlays: &[&Value],
     user_path: &Path,
-) -> crate::catalog::CatalogConfig {
+) -> crate::catalog_definition::CatalogConfig {
     let mut config = catalog_metadata(user, overlays);
     config.guidance_override = user.and_then(|user| guidance_override(user, user_path));
     config
 }
 
-fn catalog_metadata(user: Option<&Value>, overlays: &[&Value]) -> crate::catalog::CatalogConfig {
-    use crate::catalog::{CatalogConfig, Surface};
+fn catalog_metadata(
+    user: Option<&Value>,
+    overlays: &[&Value],
+) -> crate::catalog_definition::CatalogConfig {
+    use crate::catalog_definition::{CatalogConfig, Surface};
 
     let tiers = || user.into_iter().chain(overlays.iter().copied());
     let last_bool = |pointer: &str, default: bool| {
@@ -1334,7 +1346,7 @@ fn catalog_metadata(user: Option<&Value>, overlays: &[&Value]) -> crate::catalog
         .map(|descriptions| {
             descriptions
                 .iter()
-                .filter(|(tool, _)| crate::catalog::definition().tool(tool).is_some())
+                .filter(|(tool, _)| crate::catalog_definition::definition().tool(tool).is_some())
                 .filter_map(|(tool, text)| {
                     let text = text.as_str().filter(|text| !text.trim().is_empty())?;
                     Some((tool.clone(), text.to_owned()))
@@ -1743,7 +1755,7 @@ fn register_vault_keys(user: Option<&UserTier>, vault: &Vault) {
         embedding::remote_selected(&user["embedding"])
             .then(|| id(embedding))
             .flatten(),
-        crate::search::rerank::remote_selected(&user["rerank"])
+        rerank::remote_selected(&user["rerank"])
             .then(|| id(rerank))
             .flatten(),
     ]);

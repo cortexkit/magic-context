@@ -59,6 +59,7 @@ pub mod bus;
 mod bus_subject;
 pub mod calibration;
 pub mod catalog;
+mod catalog_definition;
 #[cfg(test)]
 mod category_names_tests;
 pub mod causes;
@@ -75,6 +76,7 @@ pub(crate) mod context_migrations;
 pub mod context_read;
 pub mod context_store_startup;
 pub mod count;
+mod cron;
 mod diagnostics_findings;
 pub(crate) mod docs_proposals;
 pub mod doctor;

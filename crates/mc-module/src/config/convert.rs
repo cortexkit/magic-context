@@ -429,7 +429,7 @@ impl Converter {
                 Some(map) => {
                     for (tool, description) in map {
                         let entry_at = child(at, tool);
-                        if crate::catalog::definition().tool(tool).is_none() {
+                        if crate::catalog_definition::definition().tool(tool).is_none() {
                             this.drop_value(&entry_at, "not one of Magic Context's tools");
                         } else {
                             this.leaf(&entry_at, description, text);
@@ -836,7 +836,7 @@ impl Converter {
                 "schedule" => this.leaf(at, value, |v| match v.as_str() {
                     Some(schedule)
                         if schedule.trim().is_empty()
-                            || crate::dreamer::cron::Cron::parse(schedule.trim()).is_some() =>
+                            || crate::cron::Cron::parse(schedule.trim()).is_some() =>
                     {
                         Keep
                     }
@@ -926,7 +926,7 @@ fn surface(value: &Value) -> Verdict {
 
 fn module(value: &Value) -> Verdict {
     match value.as_str() {
-        Some(id) if crate::search::rerank::module_id(id).is_some() => Keep,
+        Some(id) if crate::synapse_catalog::module_id(id).is_some() => Keep,
         _ => Drop("not a module id such as \"synapse\" or fed:<fingerprint>:<module id>".into()),
     }
 }

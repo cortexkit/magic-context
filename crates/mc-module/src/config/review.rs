@@ -287,7 +287,7 @@ pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String
     }
     for pointer in ["/embedding/module", "/rerank_backend/module"] {
         if let Some(id) = text(pointer) {
-            if crate::search::rerank::module_id(id).is_none() {
+            if crate::synapse_catalog::module_id(id).is_none() {
                 problems.push((
                     pointer.to_owned(),
                     format!("{id:?} is not a module id such as \"synapse\" or fed:<fingerprint>:<module id> with a fingerprint of 32 lowercase hex characters"),
@@ -304,7 +304,7 @@ pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String
         let pointer = format!("/dreamer/tasks/{kind}/schedule");
         if let Some(schedule) = text(&pointer) {
             let schedule = schedule.trim();
-            if !schedule.is_empty() && crate::dreamer::cron::Cron::parse(schedule).is_none() {
+            if !schedule.is_empty() && crate::cron::Cron::parse(schedule).is_none() {
                 problems.push((
                     pointer,
                     format!("{schedule:?} is not a five-field cron expression"),

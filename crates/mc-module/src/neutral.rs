@@ -94,6 +94,11 @@ pub(crate) fn carried_authored_parts(entry: &Entry) -> impl Iterator<Item = &Par
     carried_parts(entry).filter(|part| host_part(entry, part).is_none())
 }
 
+/// Tool names compare without case and without an `mcp_` prefix.
+pub fn normalize_tool_name(name: &str) -> String {
+    without_tool_prefix(name).to_lowercase()
+}
+
 /// Runners can prefix tool names with `mcp_`; the prefix is case-insensitive.
 pub(crate) fn without_tool_prefix(name: &str) -> &str {
     match name.get(..4) {

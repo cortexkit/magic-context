@@ -9,7 +9,7 @@
 
 pub mod branches;
 pub mod checkout;
-pub mod cron;
+pub(crate) use crate::cron;
 pub mod dropped;
 pub mod engine;
 mod git_path;

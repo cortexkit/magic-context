@@ -19,7 +19,7 @@ use crate::index::Index;
 use crate::injection::{self, Stripped};
 use crate::neutral::{
     has_carried_host_frames, is_finished, is_known, is_unkept_notice,
-    protects_from_automatic_reclaim, protects_from_explicit_drop, without_tool_prefix,
+    protects_from_automatic_reclaim, protects_from_explicit_drop,
 };
 use crate::spoken::is_person_facing;
 use crate::tokens;
@@ -618,10 +618,7 @@ fn protects_tool(tool: &ToolPart, left: &mut BTreeMap<String, u64>) -> bool {
     false
 }
 
-/// Tool names compare without case and without an `mcp_` prefix.
-pub fn normalize_tool_name(name: &str) -> String {
-    without_tool_prefix(name).to_lowercase()
-}
+pub use crate::neutral::normalize_tool_name;
 
 /// Whether an entry starts an actionable user turn: a person's message or
 /// another agent's task instructions. Attribution does not make an instruction
@@ -933,14 +930,7 @@ pub fn reasoning_over_budget(
         .collect()
 }
 
-/// The protected tail's default size for a usable window: 5% of it, at
-/// least 8% capped at 16,000 tokens, and never more than 64,000.
-pub fn default_protected_tokens(usable_window: u64) -> u64 {
-    let usable = usable_window as f64;
-    let lower = (0.08 * usable).round().min(16_000.0);
-    let target = (0.05 * usable).round();
-    target.max(lower).min(64_000.0) as u64
-}
+pub use crate::config::pass_settings::default_protected_tokens;
 
 /// The protected tail, as the lowest protected tag number: walking tool
 /// outputs newest first until they add up to `floor` tokens, and never fewer
