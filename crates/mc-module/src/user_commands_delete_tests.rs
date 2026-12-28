@@ -607,7 +607,7 @@ async fn write_failure_after_yes_records_no_reply_and_repeat_asks_again() {
 
 #[tokio::test]
 async fn the_memory_sink_rejects_a_yes_for_another_run_or_target() {
-    use crate::memory_writes::person::{self, DeleteTarget, PersonError};
+    use crate::memory_writes::person::{self, DeleteTarget, OwnerRef, PersonError};
     use crate::user_commands::delete_approval::approve_memories_for_test;
     let owner = Owner::new();
     let mut conn = owner.conn();
@@ -620,15 +620,23 @@ async fn the_memory_sink_rejects_a_yes_for_another_run_or_target() {
         )
     });
     let subject = person::global();
+    let other = OwnerRef {
+        owner_id: "somebody else".into(),
+        ..subject.clone()
+    };
     let before = snapshot(&conn);
-    for (used, request_id) in [(&rows[..1], "different-run"), (&rows[1..], "approved-run")] {
-        let approval = approve_memories_for_test(&subject, &rows[..1], "approved-run").await;
+    for (approved, used, request_id) in [
+        (&subject, &rows[..1], "different-run"),
+        (&subject, &rows[1..], "approved-run"),
+        (&other, &rows[..1], "approved-run"),
+    ] {
+        let approval = approve_memories_for_test(approved, &rows[..1], "approved-run").await;
         assert!(
             matches!(
                 person::delete(&mut conn, &subject, used, approval, request_id),
                 Err(PersonError::Stale)
             ),
-            "the sink accepted an approval for another run or target"
+            "the sink accepted an approval for another run, target or owner"
         );
         assert_eq!(snapshot(&conn), before);
     }

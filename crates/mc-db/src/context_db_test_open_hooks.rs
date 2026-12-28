@@ -36,3 +36,30 @@ pub(super) fn attach_on_open(connection: Connection, path: &Path) -> Connection 
         None => connection,
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_hook_runs_for_its_own_store_until_its_registration_ends() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    fn count(connection: Connection, _: &Path) -> Connection {
+        OPENED.fetch_add(1, Ordering::Relaxed);
+        connection
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    let (traced, other) = (folder.path().join("mc.db"), folder.path().join("other.db"));
+    for path in [&traced, &other] {
+        drop(super::ContextDb::create_for_tests(path).unwrap());
+    }
+    let registration = Registration::new(&traced, count);
+    drop(super::ContextDb::open(&other).unwrap());
+    assert_eq!(OPENED.load(Ordering::Relaxed), 0);
+    drop(super::ContextDb::open(&traced).unwrap());
+    let opened = OPENED.load(Ordering::Relaxed);
+    assert!(opened > 0);
+    drop(registration);
+    drop(super::ContextDb::open(&traced).unwrap());
+    assert_eq!(OPENED.load(Ordering::Relaxed), opened);
+}

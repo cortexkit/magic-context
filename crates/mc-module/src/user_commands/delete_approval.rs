@@ -199,3 +199,29 @@ pub(crate) async fn approve_memories_for_test<'a>(
     };
     approval
 }
+
+/// The question names the level, so a yes to another one approves nothing.
+#[cfg(test)]
+#[tokio::test]
+async fn a_yes_to_the_question_for_another_level_approves_no_memory() {
+    let subject = crate::memory_writes::person::global();
+    for (command, approved) in [
+        (Command::ProjectMemory, false),
+        (Command::GlobalMemory, true),
+    ] {
+        let answer = ask(
+            Check::Fake(&|_, _| Box::pin(async { Ok(()) })),
+            command,
+            "run",
+            Targets::Memories(&subject, &[]),
+        )
+        .await;
+        match answer {
+            Ok(_) => assert!(approved, "a yes for a project deleted a global memory"),
+            Err(reply) => {
+                assert!(!approved);
+                assert_eq!(reply.outcome, "preview_stale");
+            }
+        }
+    }
+}
