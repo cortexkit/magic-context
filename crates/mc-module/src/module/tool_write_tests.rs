@@ -260,3 +260,81 @@ async fn a_second_transaction_retries_without_repeating_the_first() {
         assert_eq!(steps, [1, 2]);
     });
 }
+
+/// A write that is missing from the tools' own lists of writes would fail at
+/// once, or wait inside SQLite with the shared connection in its hand.
+#[tokio::test(start_paused = true)]
+async fn every_write_of_the_two_tools_waits_outside_the_store() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let db = module.context_store().unwrap();
+    let mut at_once = Vec::new();
+    for (tool, input) in [
+        (
+            "ctx_memory",
+            json!({"action": "write", "category": "PROJECT_RULES", "content": "Run the checks."}),
+        ),
+        (
+            "ctx_memory",
+            json!({"action": "write", "level": "global", "category": "PREFERENCES",
+                   "content": "Likes short answers."}),
+        ),
+        (
+            "ctx_memory",
+            json!({"action": "update", "ids": [1], "category": "PROJECT_RULES",
+                   "content": "Run all the checks."}),
+        ),
+        ("ctx_memory", json!({"action": "archive", "ids": [1]})),
+        ("ctx_memory", json!({"action": "restore", "ids": [1]})),
+        (
+            "ctx_memory",
+            json!({"action": "merge", "ids": [1, 2], "category": "PROJECT_RULES",
+                   "content": "Run every check."}),
+        ),
+        (
+            "ctx_memory",
+            json!({"action": "accept", "ids": [1, 1], "content": ""}),
+        ),
+        ("ctx_memory", json!({"action": "keep", "ids": [1]})),
+        (
+            "ctx_note",
+            json!({"action": "write", "content": "Look again."}),
+        ),
+        (
+            "ctx_note",
+            json!({"action": "update", "note_ids": [1], "content": "Look twice."}),
+        ),
+        ("ctx_note", json!({"action": "dismiss", "note_ids": [1]})),
+    ] {
+        let lock = HeldLock::new(&fixture.dir.path().join("context.db"), "BEGIN IMMEDIATE");
+        without_auto_advance("one write of the two tools", async {
+            let paused = first_pause();
+            let write = module.tool(&fixture.route, tool, input.clone());
+            tokio::pin!(write);
+            tokio::select! {
+                answer = &mut write => {
+                    AT_PAUSE.take();
+                    at_once.push(format!("{input}: {answer:?}"));
+                    return;
+                }
+                pause = paused => pause.unwrap(),
+            }
+            // Everything else on this connection still has SQLite's own wait.
+            let wait: i64 = db.with_connection(|conn| {
+                conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                    .unwrap()
+            });
+            assert_eq!(wait, 250, "{input}");
+            drop(lock);
+            advance(Duration::from_millis(5)).await;
+            let answer = write.await;
+            assert!(
+                !format!("{answer:?}").contains("busy"),
+                "{input}: {answer:?}"
+            );
+        })
+        .await;
+    }
+    assert!(at_once.is_empty(), "{at_once:#?}");
+}
