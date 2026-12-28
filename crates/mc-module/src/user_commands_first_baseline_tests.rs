@@ -97,11 +97,23 @@ async fn flush_shows_the_summaries_of_a_chat_that_never_had_a_view() {
         fact(&said, "Rewrites once") > fact(&said, "Cleanup removes"),
         "the whole prompt is written again"
     );
+}
 
-    // A later summary is named too, although the chat has its head by now.
+/// The preview of a chat that has its head and then gets another summary.
+pub(super) async fn later_summaries() -> wire::Preview {
+    let (mut session, client, settings) = ready();
+    wrapup::schedule(&mut session, &client, &settings, 4).await;
+    wrapup::publish(&mut session, &client, &settings, 1, 21).await;
+    let shown = preview(&mut session, &client, &settings, "flush").await;
+    flush(&mut session, &client, &settings, &shown).await;
     wrapup::publish(&mut session, &client, &settings, 21, 23).await;
     assert!(session.baseline.is_some() && session.summaries_await_view());
-    let shown = preview(&mut session, &client, &settings, "flush").await;
+    preview(&mut session, &client, &settings, "flush").await
+}
+
+#[tokio::test]
+async fn flush_names_a_later_summary_in_a_chat_that_has_its_head() {
+    let shown = later_summaries().await;
     assert!(
         shown
             .effect

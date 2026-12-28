@@ -15,3 +15,7 @@ MC_UPDATE_USER_COMMAND_SAMPLES=1 cargo test -p mc-module --lib --locked owner_co
 ```
 
 Set `MC_USER_COMMAND_SAMPLES_V11_DIR` to write the generated JSON files and `SHA256SUMS` to another folder for review before copying them here.
+
+`flush-preview-new-summaries.json` is new in this set: summaries wait in a chat that already has its head, and the effect says that they replace the summarized messages.
+
+One more effect can come without a sample: "Brings what this chat is shown up to date in one rebuild". It is the text for a rebuild with no drop, no waiting summary and no changed memory, for example when only the names of the memory categories changed.

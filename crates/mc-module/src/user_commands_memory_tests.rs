@@ -266,6 +266,11 @@ pub(super) async fn flush_memory_samples() -> BTreeMap<String, String> {
         samples.insert(name, serde_json::to_value(shown).unwrap());
     }
 
+    samples.insert(
+        "flush-preview-new-summaries.json",
+        serde_json::to_value(first_baseline::later_summaries().await).unwrap(),
+    );
+
     // Its preview, made from the saved state of a chat that isn't in memory,
     // could still say `available`.
     let (mut session, client, settings) = wrapup::ready();

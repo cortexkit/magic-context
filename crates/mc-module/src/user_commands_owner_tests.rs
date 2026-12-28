@@ -2497,6 +2497,7 @@ async fn owner_commands_record_v11_samples() {
             .filter(|name| !name.starts_with("status-preview")),
     );
     names.extend(recorded_samples(&testdata.join("mc-user-commands-flush-memory-v1")).into_keys());
+    names.insert("flush-preview-new-summaries.json".into());
     assert_eq!(
         samples
             .keys()
