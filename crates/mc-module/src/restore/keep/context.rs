@@ -72,7 +72,9 @@ pub(super) fn project_rows(
                 .optional()?
             {
                 Some(id) => id,
-                None if table == "memory_observations" && sharing::deleted(&tx, table, old)? => {
+                None if matches!(table, "memory_observations" | "primers")
+                    && sharing::deleted(&tx, table, old)? =>
+                {
                     return Ok(None)
                 }
                 None => {
@@ -81,7 +83,7 @@ pub(super) fn project_rows(
                         .prepare_cached(&insert)?
                         .query_row([old], |row| row.get(0))?;
                     if table == "primers" {
-                        sharing::primer(&tx, id)?;
+                        sharing::primer(&tx, old, id, now)?;
                     } else if table == "memory_observations" {
                         sharing::observation(&tx, old, id, now)?;
                     }

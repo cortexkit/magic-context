@@ -74,14 +74,6 @@ pub(super) fn deleted(conn: &Connection, table: &str, old: i64) -> rusqlite::Res
     .query_row([old], |row| row.get(0))
 }
 
-pub(super) fn primer(conn: &Connection, here: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO main.replica_ids (kind, global_id, local_id, revision, seq, level, owner, subject)
-         SELECT 'primer', p.global_id, p.id, r.revision, r.seq, r.level, r.owner, r.subject
-         FROM main.primers p LEFT JOIN import_source.replica_ids r USING (global_id)
-         WHERE p.id = ?1 AND p.global_id IS NOT NULL
-         ON CONFLICT(global_id) DO UPDATE SET local_id = excluded.local_id",
-        [here],
-    )?;
-    Ok(())
+pub(super) fn primer(conn: &Connection, old: i64, here: i64, now: i64) -> rusqlite::Result<()> {
+    carry(conn, "primers", "primer", old, here, now, "'ck-mc'")
 }

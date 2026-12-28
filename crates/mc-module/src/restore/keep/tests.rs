@@ -278,6 +278,84 @@ fn check_observation_claims(older_plan: bool) {
     });
 }
 
+#[test]
+fn restore_queues_new_primers_but_not_overlap_or_removals() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    old.execute_batch(
+        "INSERT INTO primers(id,project_path,question,answer,created_at,updated_at,global_id) VALUES
+             (1,'pj-restore','Which?','Local answer',1,1,NULL),
+             (2,'pj-restore','Which?','Backup answer',2,2,NULL),
+             (3,'pj-restore','Which?','Removed answer',3,3,NULL),
+             (4,'pj-restore','Which?','Deleted answer',4,4,'store.p4');
+         INSERT INTO project_removal_groups(removal_id,computer,group_id,scope,state,next_item,work_json)
+             VALUES ('r','old','primers_local','this_computer','deleting',0,
+               '[{\"kind\":\"primers\",\"id\":3,\"revision\":\"checked\"}]');",
+    ).unwrap();
+    db(&f.backup).execute_batch(
+        "INSERT INTO primers(project_path,question,answer,created_at,updated_at)
+             VALUES ('pj-restore','Which?','Backup answer',2,2);
+         INSERT INTO replica_ids(kind,global_id,deleted_at) VALUES ('primer','store.p4',5);
+         UPDATE replica_state SET joined_at=1, box_id='joined';",
+    ).unwrap();
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert_eq!(table(db, "primers").len(), 2);
+        db.execute_batch(
+            "INSERT INTO primers(project_path,question,answer,created_at,updated_at)
+            VALUES ('pj-restore','When?','Fresh answer',6,6);",
+        )
+        .unwrap();
+        let queued: Vec<String> = db
+            .prepare(
+                "SELECT answer FROM primers p JOIN replica_outbox r
+            ON r.kind='primer' AND r.local_id=p.id WHERE r.state='pending' ORDER BY p.id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // Seeding the backup queued its answer. Restore must not queue it again.
+        assert_eq!(queued, ["Backup answer", "Local answer", "Fresh answer"]);
+    });
+}
+
+#[test]
+fn carried_shared_primer_keeps_its_pending_send_under_the_new_id() {
+    let f = Fixture::new();
+    db(&f.undo).execute_batch(
+        "INSERT INTO replica_applying(applying) VALUES (1);
+         INSERT INTO primers(id,project_path,question,answer,created_at,updated_at,global_id,revision) VALUES
+             (1,'pj-restore','Which?','Edited answer',1,2,'store.primer',2),
+             (2,'pj-restore','When?','Unjoined local answer',1,2,NULL,1);
+         DELETE FROM replica_applying;
+         INSERT INTO replica_ids(kind,global_id,local_id,revision,seq,owner,subject)
+             VALUES ('primer','store.primer',1,1,7,'pj-restore','dreamer.pj-restore');
+         INSERT INTO replica_outbox(kind,local_id,revision,base_revision,change,created_at,state,global_id,actor,epoch,sender,frozen) VALUES
+             ('primer',1,1,0,'create',1,'published','store.primer','dreamer',3,'store','{}'),
+             ('primer',1,2,1,'update',2,'sending','store.primer','dreamer',3,'store','{\"answer\":\"Edited answer\"}'),
+             ('primer',1,3,2,'delete',3,'pending','store.primer','dreamer',3,'store','{}');",
+    ).unwrap();
+    db(&f.backup)
+        .execute_batch(
+            "INSERT INTO primers(id,project_path,question,answer,created_at,updated_at)
+         VALUES (10,'pj-restore','Which?','Unrelated backup answer',8,8);",
+        )
+        .unwrap();
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let rows: Vec<String> = db.prepare(
+            "SELECT json_array(p.id,r.local_id,r.revision,r.seq,o.local_id,o.change,o.state,o.base_revision,o.epoch,o.sender,json(o.frozen))
+             FROM primers p JOIN replica_ids r USING(global_id)
+             JOIN replica_outbox o ON o.kind='primer' AND o.local_id=p.id
+             WHERE p.global_id='store.primer'",
+        ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, [r#"[11,11,1,7,11,"update","sending",1,3,"store",{"answer":"Edited answer"}]"#]);
+        assert!(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM replica_outbox WHERE kind='primer' AND local_id=12)", [], |r| r.get::<_, bool>(0)).unwrap());
+    });
+}
+
 fn kept_tables(f: &Fixture) -> BTreeMap<String, Vec<Vec<Value>>> {
     let context = db(&f.backup);
     let sessions = Connection::open(f.backup.join("sessions.db")).unwrap();
