@@ -1,0 +1,26 @@
+{
+  "applied_view": {
+    "checksum": "b0103adae9c25859c38317f40c477e6e1af2be0fb441484877a60332fdc6dc0d",
+    "version": 1
+  },
+  "causes": [
+    "model_change",
+    "tier_change"
+  ],
+  "conditions": {
+    "context_window": 200000,
+    "last_prompt_tokens": 100,
+    "last_prompt_view": 1,
+    "model": {
+      "model": "another",
+      "provider": "stub",
+      "service_tier": "fast"
+    },
+    "output_reserve": 2048,
+    "rules": {
+      "history_edit_cost": "suffix",
+      "signed_parts": "none"
+    }
+  },
+  "deadline_ms": 2000
+}

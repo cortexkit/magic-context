@@ -512,6 +512,43 @@ fn ride_an_effort_change_folds_and_lands_queued_drops() {
     assert_ride_folds_and_lands_queued_drops(RideCause::ModelChange, "ride-model-folds");
 }
 
+/// A person who switches the chat's service priority, there or back, makes
+/// the provider read everything anew, like a changed model. So the same waiting
+/// work lands. The rides are Model Runner's recorded ones.
+#[test]
+fn ride_a_priority_change_folds_and_lands_queued_drops() {
+    use RideCause::{ModelChange, TierChange};
+    macro_rules! recorded {
+        ($path:literal) => {
+            include_str!(concat!("../testdata/broca-priority-v1/", $path, ".json"))
+        };
+    }
+    let recorded: [(&str, &[RideCause], Option<&str>); 6] = [
+        (recorded!("public/r2"), &[TierChange], Some("fast")),
+        (recorded!("public/r4"), &[TierChange], Some("standard")),
+        (
+            recorded!("public/r6"),
+            &[ModelChange, TierChange],
+            Some("fast"),
+        ),
+        (recorded!("proposed/r2"), &[TierChange], Some("fast")),
+        // The provider's default has no name of its own.
+        (recorded!("proposed/r4"), &[TierChange], None),
+        (
+            recorded!("proposed/r6"),
+            &[ModelChange, TierChange],
+            Some("fast"),
+        ),
+    ];
+    for (ride, causes, tier) in recorded {
+        let ride: RideRequest = serde_json::from_str(ride).unwrap();
+        assert_eq!(ride.causes, causes);
+        assert!(ride.cache_lost());
+        assert_eq!(ride.conditions.model.service_tier.as_deref(), tier);
+    }
+    assert_ride_folds_and_lands_queued_drops(RideCause::TierChange, "ride-tier-folds");
+}
+
 /// What one ride leaves behind, for comparing two rides.
 #[derive(Debug, PartialEq)]
 struct After {
