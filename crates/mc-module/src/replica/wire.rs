@@ -105,6 +105,9 @@ pub struct Body {
     /// The row's replicated fields; absent on a delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Map<String, Value>>,
+    /// What an archived memory returns to when it is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_before_archive: Option<String>,
 }
 
 /// The body's text is memory content: never printed.
@@ -124,6 +127,16 @@ impl Body {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_jcs::to_vec(self).expect("a body serializes")
     }
+}
+
+/// A pending message stores its extension fields alongside the frozen row
+/// so a retry never reads them from a newer revision of the memory.
+pub(super) fn take_archive_status(snapshot: &mut Option<Map<String, Value>>) -> Option<String> {
+    snapshot
+        .as_mut()?
+        .remove(mc_db::replica_writer::snapshot::STATUS_BEFORE_ARCHIVE)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// What the hub stores for one message: the ids that rebuild the seal's

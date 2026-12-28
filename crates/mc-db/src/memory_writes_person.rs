@@ -309,7 +309,7 @@ impl Status {
 
 /// The status a restored memory takes: the one it had before it was last
 /// archived, when its history says it was permanent; active otherwise.
-pub(crate) fn restored_status(conn: &Connection, id: i64) -> rusqlite::Result<&'static str> {
+pub fn restored_status(conn: &Connection, id: i64) -> rusqlite::Result<&'static str> {
     let rows: Vec<(Option<String>, Option<String>)> = conn
         .prepare(
             "SELECT before_json, after_json FROM memory_history
@@ -317,19 +317,28 @@ pub(crate) fn restored_status(conn: &Connection, id: i64) -> rusqlite::Result<&'
         )?
         .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let status = |json: &Option<String>| -> Option<String> {
-        let value: Value = serde_json::from_str(json.as_deref()?).ok()?;
-        value["snapshot"]["status"].as_str().map(str::to_owned)
-    };
     for (before, after) in &rows {
-        if status(after).as_deref() == Some("archived")
-            && status(before).as_deref() != Some("archived")
+        let parse = |text: &Option<String>| -> Option<Value> {
+            serde_json::from_str(text.as_deref()?).ok()
+        };
+        let Some(after) = parse(after) else { continue };
+        if after["snapshot"]["status"] != "archived" {
+            continue;
+        }
+        // A shared archive can arrive before this store has ever seen the
+        // memory live. Use the sender's previous status when it supplied one.
+        match after["statusBeforeArchive"].as_str() {
+            Some("permanent") => return Ok("permanent"),
+            Some("active") => return Ok("active"),
+            _ => {}
+        }
+        match parse(before)
+            .as_ref()
+            .and_then(|b| b["snapshot"]["status"].as_str())
         {
-            return Ok(if status(before).as_deref() == Some("permanent") {
-                "permanent"
-            } else {
-                "active"
-            });
+            Some("archived") => continue,
+            Some("permanent") => return Ok("permanent"),
+            _ => return Ok("active"),
         }
     }
     Ok("active")

@@ -1846,9 +1846,10 @@ fn reconcile(
                 .as_deref()
                 .and_then(|frozen| serde_json::from_str::<Option<Map<String, Value>>>(frozen).ok())
                 .flatten();
-            let Some(snapshot) = snapshot else {
+            if snapshot.is_none() {
                 return Ok(Vec::new());
-            };
+            }
+            let mut snapshot = snapshot;
             let undone_body = Body {
                 kind: table.kind.to_owned(),
                 global_id: global,
@@ -1861,7 +1862,8 @@ fn reconcile(
                     actor: target.actor.clone(),
                     dreamer_epoch: target.epoch,
                 },
-                snapshot: Some(snapshot),
+                status_before_archive: wire::take_archive_status(&mut snapshot),
+                snapshot,
             };
             let changes = apply_snapshot(tx, table, local, &undone_body, 0, UNDONE)?;
             tx.execute(
@@ -2141,6 +2143,10 @@ fn insert(
         if let Some(fact) = fact_of(tx, local)? {
             settle_fact(tx, &fact)?;
         }
+        if status_before_archive(body).is_some() {
+            let after = crate::memory_writes::history_snapshot(tx, local)?;
+            superseded(tx, local, body, None, after, String::new(), FROM_ANOTHER)?;
+        }
     }
     Ok(local)
 }
@@ -2265,6 +2271,17 @@ fn update(
                     "DELETE FROM memory_embeddings WHERE memory_id = ?1",
                     [local],
                 )?;
+            }
+            let archive_changed = match status_before_archive(body) {
+                Some(prior) => {
+                    before
+                        .as_ref()
+                        .is_none_or(|before| before["status"] != "archived")
+                        || crate::memory_writes::person::restored_status(tx, local)? != prior
+                }
+                None => false,
+            };
+            if text_changed || archive_changed {
                 let after = crate::memory_writes::history_snapshot(tx, local)?;
                 superseded(
                     tx,
@@ -2293,8 +2310,14 @@ fn update(
     Ok(())
 }
 
-/// Record the text an arrival replaced as a superseded revision of the
-/// memory's history, with `why` as its reason.
+fn status_before_archive(body: &Body) -> Option<&str> {
+    let status = body.snapshot.as_ref()?.get("status")?.as_str()?;
+    body.status_before_archive
+        .as_deref()
+        .filter(|prior| status == "archived" && matches!(*prior, "active" | "permanent"))
+}
+
+/// Keep the revision an arrival changed and any prior status it supplied.
 fn superseded(
     tx: &Connection,
     local: i64,
@@ -2313,6 +2336,12 @@ fn superseded(
         .and_then(|after| after["content"].as_str())
         .unwrap_or_default()
         .to_owned();
+    let mut after = json!({"version": 1, "snapshot": after});
+    if let Some(prior) =
+        status_before_archive(body).filter(|_| after["snapshot"]["status"] == "archived")
+    {
+        after["statusBeforeArchive"] = json!(prior);
+    }
     tx.execute(
         "INSERT OR IGNORE INTO memory_history(memory_id, revision, previous_text, after_text,
              before_json, after_json, applied_at, reason, evidence_json, source_ids_json, decision_key)
@@ -2323,7 +2352,7 @@ fn superseded(
             previous,
             after_text,
             crate::memory_writes::history_json(&json!({"version": 1, "snapshot": before})),
-            crate::memory_writes::history_json(&json!({"version": 1, "snapshot": after})),
+            crate::memory_writes::history_json(&after),
             now_ms(),
             crate::memory_writes::history_json(&json!({
                 "globalId": body.global_id,

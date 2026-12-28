@@ -8,6 +8,43 @@ use super::test_support::{memory, Computer};
 use super::wire;
 
 #[tokio::test]
+async fn shared_archive_restores_a_permanent_memory_to_permanent() {
+    use crate::memory_writes::person::*;
+
+    for shared_live_first in [true, false] {
+        let hub = InMemoryHub::new();
+        let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+        let owner = OwnerRef {
+            level: "project".into(),
+            owner_id: "pj-a".into(),
+        };
+        let set = |c: &Computer, status| {
+            let target = Target {
+                id: 1,
+                revision: c.value("SELECT revision FROM memories WHERE id=1"),
+            };
+            c.db.with_connection(|db| set_status(db, &owner, &[target], status))
+                .unwrap();
+        };
+        memory(&a, "pj-a", "Keep this rule");
+        a.execute("UPDATE memories SET status='permanent'");
+        if shared_live_first {
+            a.sync().await;
+            b.sync().await;
+            assert_eq!(b.texts("SELECT status FROM memories"), ["permanent"]);
+        }
+        set(&a, Status::Archive);
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
+        set(&b, Status::Restore);
+        b.sync().await;
+        a.sync().await;
+        assert_eq!(a.texts("SELECT status FROM memories"), ["permanent"]);
+    }
+}
+
+#[tokio::test]
 async fn a_restored_joined_store_sends_its_pending_changes_as_the_new_computer() {
     use cortexkit_restore::folder::{Handoff, Restored};
     let hub = InMemoryHub::new();

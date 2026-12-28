@@ -481,7 +481,7 @@ fn claim(
             }
             None => None,
         };
-        let fixed = match fixed {
+        let mut fixed = match fixed {
             Some(fixed) => fixed,
             None => {
                 let Some(current) = current(&tx, &row.kind, row.local_id)? else {
@@ -589,6 +589,7 @@ fn claim(
                     actor: row.actor,
                     dreamer_epoch: row.epoch,
                 },
+                status_before_archive: wire::take_archive_status(&mut fixed.snapshot),
                 snapshot: fixed.snapshot,
             },
         });

@@ -158,6 +158,9 @@ pub fn assign(conn: &Connection, kind: &str, id: i64, global: &str) -> rusqlite:
     Ok(())
 }
 
+/// Field kept with the frozen snapshot until the publisher builds its body.
+pub const STATUS_BEFORE_ARCHIVE: &str = "status_before_archive";
+
 /// The snapshot of local row `id` of `kind`, as it is now. `None` when the
 /// row is gone.
 pub fn read(
@@ -166,7 +169,14 @@ pub fn read(
     store_id: &str,
     id: i64,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
-    read_with_links(conn, kind, id, |local| link_target(conn, store_id, local))
+    let mut snapshot = read_with_links(conn, kind, id, |local| link_target(conn, store_id, local))?;
+    if let Some(fields) = snapshot.as_mut().filter(|fields| {
+        kind == MEMORIES.kind && fields.get("status").and_then(Value::as_str) == Some("archived")
+    }) {
+        let status = crate::memory_writes::person::restored_status(conn, id)?;
+        fields.insert(STATUS_BEFORE_ARCHIVE.into(), json!(status));
+    }
+    Ok(snapshot)
 }
 
 /// A review cannot assign an id or queue a link target. A row with any
