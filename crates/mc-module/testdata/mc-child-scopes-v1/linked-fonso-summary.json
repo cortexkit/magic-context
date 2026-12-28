@@ -1,0 +1,74 @@
+{
+  "answers": {
+    "ended": {
+      "code": "scope_parent_ended",
+      "message": "the parent link for this scope's billing has ended"
+    },
+    "linked": {
+      "attributes": {
+        "on_behalf_of_agent": "agent-example"
+      },
+      "billed_to_parent": true,
+      "kind": "ephemeral",
+      "owner": {
+        "kind": "reserved",
+        "module_id": "mc-payer-scope-owner"
+      },
+      "owner_authorized": false,
+      "parent": {
+        "owner": {
+          "kind": "reserved",
+          "module_id": "mc-live-runner"
+        },
+        "ref": "fonso-chat",
+        "scope_epoch": 1
+      },
+      "parent_state": "linked",
+      "project_id": "pj-example",
+      "ref": "mc-child-chat-linked-fonso-summary",
+      "scope_epoch": 1,
+      "workdir": "/work/examples"
+    },
+    "pending": {
+      "code": "scope_parent_pending",
+      "message": "the parent link for this scope's billing is pending"
+    },
+    "refused_repoint": {
+      "code": "scope_billing_identity_changed",
+      "message": "billing mode and identity are fixed for this scope ref; use a new ref",
+      "outcome": "refused",
+      "parent_state": "ended",
+      "ref": "mc-child-chat-linked-fonso-summary",
+      "scope_epoch": 1
+    }
+  },
+  "record": {
+    "billed_to_parent": true,
+    "carriers": [
+      {
+        "principal": {
+          "kind": "reserved",
+          "module_id": "thalamus-harness"
+        }
+      },
+      {
+        "principal": {
+          "kind": "reserved",
+          "module_id": "broca"
+        }
+      }
+    ],
+    "kind": "ephemeral",
+    "parent": {
+      "owner": {
+        "kind": "reserved",
+        "module_id": "mc-live-runner"
+      },
+      "ref": "fonso-chat",
+      "scope_epoch": 1
+    },
+    "ref": "mc-child-chat-linked-fonso-summary",
+    "scope_epoch": 1,
+    "workdir": "/work/examples"
+  }
+}

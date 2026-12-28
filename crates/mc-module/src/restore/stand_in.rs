@@ -236,7 +236,7 @@ mod tests {
             crate::transport::SubcRunnerClient::new(dir.path().join("connection.json"), scopes);
         stand_in.install(Handler::new(crate::module::Module::new(
             client,
-            crate::config::Settings::default(),
+            crate::pass::Settings::default(),
             None,
             None,
         )));

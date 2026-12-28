@@ -1,21 +1,55 @@
 {
-  "carriers": [
-    {
-      "principal": {
+  "answers": {
+    "linked": {
+      "billed_to_parent": true,
+      "kind": "ephemeral",
+      "owner": {
         "kind": "reserved",
-        "module_id": "thalamus-harness"
-      }
-    },
-    {
-      "principal": {
-        "kind": "reserved",
-        "module_id": "broca"
-      }
+        "module_id": "mc-payer-scope-owner"
+      },
+      "owner_authorized": false,
+      "parent": {
+        "owner": {
+          "kind": "reserved",
+          "module_id": "mc-live-runner"
+        },
+        "ref": "quick-chat",
+        "scope_epoch": 1
+      },
+      "parent_state": "linked",
+      "project_id": "pj-example",
+      "ref": "mc-child-chat-quick-summary",
+      "scope_epoch": 1,
+      "workdir": "/work/examples"
     }
-  ],
-  "kind": "ephemeral",
-  "project_id": "pj-examples",
-  "ref": "mc-child-project-id-quick-summary",
-  "scope_epoch": 1,
-  "workdir": "/work/examples"
+  },
+  "record": {
+    "billed_to_parent": true,
+    "carriers": [
+      {
+        "principal": {
+          "kind": "reserved",
+          "module_id": "thalamus-harness"
+        }
+      },
+      {
+        "principal": {
+          "kind": "reserved",
+          "module_id": "broca"
+        }
+      }
+    ],
+    "kind": "ephemeral",
+    "parent": {
+      "owner": {
+        "kind": "reserved",
+        "module_id": "mc-live-runner"
+      },
+      "ref": "quick-chat",
+      "scope_epoch": 1
+    },
+    "ref": "mc-child-chat-quick-summary",
+    "scope_epoch": 1,
+    "workdir": "/work/examples"
+  }
 }
