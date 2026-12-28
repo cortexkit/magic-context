@@ -9,11 +9,12 @@
 //! other wake sources. A smart note a standalone session already holds is
 //! still shown, dismissed and updated.
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 use serde_json::{Map, Value};
 
-use crate::context_db::{self, ContextDb, NoteScope, StoredNote};
+use crate::context_db::{self, ContextDb, NoteScope, StoredNote, WriteBegin};
 use crate::moved_numbers;
+use crate::tool_write;
 
 const GLANCE_TITLE_MAX: usize = 80;
 /// A note untouched for this long is marked stale in the glance.
@@ -232,11 +233,11 @@ fn write_reply(id: i64, active: &[StoredNote], now_ms: i64) -> String {
     }
 }
 
-fn save_note(
-    insert: impl FnOnce() -> Result<i64, String>,
+fn save_note<E>(
+    insert: impl FnOnce() -> Result<i64, E>,
     read_active: impl FnOnce() -> Result<Vec<StoredNote>, String>,
     now_ms: i64,
-) -> Result<String, String> {
+) -> Result<String, E> {
     let id = insert()?;
     // The note is committed; failing to read the receipt's counts must not
     // tell the caller to retry the write.
@@ -307,16 +308,15 @@ pub(crate) fn writes(input: &Value) -> bool {
 /// nothing: the call is refused with both texts.
 fn change<T>(
     db: &ContextDb,
+    begin: WriteBegin,
     scope: &NoteScope,
     ids: &[i64],
     change: impl FnOnce(&Connection, &[i64]) -> rusqlite::Result<T>,
-) -> Result<(T, String), String> {
+) -> Result<(T, String), tool_write::Error> {
     let store = |error: rusqlite::Error| error.to_string();
     let (harness, session) = (&scope.harness, &scope.session);
     db.with_connection(|conn| {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(store)?;
+        let tx = begin.immediate(conn)?;
         let Some(old) = moved_numbers::load(&tx, harness, session).map_err(store)? else {
             let done = change(&tx, ids).map_err(store)?;
             tx.commit().map_err(store)?;
@@ -327,7 +327,7 @@ fn change<T>(
             Err(refusal) => {
                 moved_numbers::shown(&tx, harness, session, &[], &refusal.shown).map_err(store)?;
                 tx.commit().map_err(store)?;
-                return Err(refusal.text);
+                return Err(refusal.text.into());
             }
         };
         moved_numbers::shown(&tx, harness, session, &[], &resolved.ids).map_err(store)?;
@@ -386,6 +386,21 @@ pub fn run(
     anchor: Option<u64>,
     now_ms: i64,
 ) -> Result<String, String> {
+    run_with_begin(db, scope, input, anchor, now_ms, WriteBegin::Wait)
+        .map(|(text, _)| text)
+        .map_err(tool_write::Error::text)
+}
+
+/// Each writing arm makes one transaction for the requested note change.
+/// Its receipt and moved-number accounting do not report a refused BEGIN.
+pub(crate) fn run_with_begin(
+    db: &ContextDb,
+    scope: &NoteScope,
+    input: &Value,
+    anchor: Option<u64>,
+    now_ms: i64,
+    begin: WriteBegin,
+) -> Result<(String, bool), tool_write::Error> {
     let empty = Map::new();
     let args = input.as_object().unwrap_or(&empty);
     let action = action(input);
@@ -408,33 +423,41 @@ pub fn run(
             let content = text(args, "content")
                 .ok_or("Error: 'content' is required when action is 'write'.")?;
             let reply = save_note(
-                || {
-                    let id = db.add_session_note(scope, content, anchor, now_ms)?;
+                || -> Result<_, tool_write::Error> {
+                    let id = db.with_connection(|conn| {
+                        let tx = begin.immediate(conn)?;
+                        let id =
+                            context_db::add_session_note_on(&tx, scope, content, anchor, now_ms)?;
+                        tx.commit()?;
+                        Ok::<_, tool_write::Error>(id)
+                    })?;
                     shown(&[id]);
                     Ok(id)
                 },
                 || db.session_notes(scope, &["active"]),
                 now_ms,
             )?;
-            Ok(if text(args, "surface_condition").is_some() {
+            let text = if text(args, "surface_condition").is_some() {
                 format!("{reply}\n{SMART_NOTE_REPLY}")
             } else {
                 reply
-            })
+            };
+            Ok((text, true))
         }
         "dismiss" => {
             let ids = targeted.expect("checked");
-            let (outcomes, renamed) = change(db, scope, &ids, |tx, ids| {
+            let (outcomes, renamed) = change(db, begin, scope, &ids, |tx, ids| {
                 context_db::dismiss_notes_on(tx, ids, scope, now_ms)
             })?;
             if let [(id, done)] = outcomes[..] {
-                return Ok(if done {
+                let text = if done {
                     format!("Note #{id} dismissed.{renamed}")
                 } else {
                     format!(
                         "Error: Note #{id} not found in your session/project or already dismissed.{renamed}"
                     )
-                });
+                };
+                return Ok((text, done));
             }
             let dismissed = outcomes.iter().filter(|(_, done)| *done).count();
             let lines: Vec<String> = outcomes
@@ -446,10 +469,13 @@ pub fn run(
                     )
                 })
                 .collect();
-            Ok(format!(
-                "Dismissed {dismissed} of {} notes.\n{}{renamed}",
-                outcomes.len(),
-                lines.join("\n")
+            Ok((
+                format!(
+                    "Dismissed {dismissed} of {} notes.\n{}{renamed}",
+                    outcomes.len(),
+                    lines.join("\n")
+                ),
+                dismissed > 0,
             ))
         }
         "update" => {
@@ -460,7 +486,7 @@ pub fn run(
                 return Err(NOTHING_TO_UPDATE.into());
             }
             // `None` when a note without a condition was given one.
-            let ((id, updated), renamed) = change(db, scope, &ids, |tx, ids| {
+            let ((id, updated), renamed) = change(db, begin, scope, &ids, |tx, ids| {
                 let id = ids[0];
                 if condition
                     && context_db::note_in_scope_on(tx, id, scope)?
@@ -479,15 +505,15 @@ pub fn run(
                 ))
             })?;
             match (updated, content) {
-                (None, _) => Ok("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.".into()),
+                (None, _) => Ok(("Error: Only a note created with a condition can have one. Write a new note with surface_condition, and dismiss this one.".into(), false)),
                 (_, None) => Err(NOTHING_TO_UPDATE.into()),
-                (Some(true), Some(content)) => Ok(crate::tool_output::read_preview(
+                (Some(true), Some(content)) => Ok((crate::tool_output::read_preview(
                     format!("Updated note #{id}:{renamed}\nContent: {content}"),
                     "",
-                )),
+                ), true)),
                 (Some(false), Some(_)) => Err(format!(
                     "Error: Note #{id} not found in your session/project or has no compatible fields to update.{renamed}"
-                )),
+                ).into()),
             }
         }
         "read" => {
@@ -536,9 +562,9 @@ pub fn run(
                     page
                 }
             };
-            Ok(body)
+            Ok((body, false))
         }
-        other => Err(format!("Error: unknown action '{other}'.")),
+        other => Err(format!("Error: unknown action '{other}'.").into()),
     }
 }
 

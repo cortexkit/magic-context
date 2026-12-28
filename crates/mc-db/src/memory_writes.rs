@@ -885,8 +885,20 @@ pub fn save_at_as(
     content: &str,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> rusqlite::Result<Receipt> {
-    let key = decision_key();
     let tx = immediate(conn)?;
+    save_in_as(tx, who, level, category, content, reader)
+}
+
+/// Save and commit in the transaction the caller has already started.
+pub fn save_in_as(
+    tx: Transaction<'_>,
+    who: &Writer,
+    level: SaveLevel,
+    category: &str,
+    content: &str,
+    reader: Option<&crate::memory_profile::visibility::Reader>,
+) -> rusqlite::Result<Receipt> {
+    let key = decision_key();
     let workspace = (level == SaveLevel::Workspace)
         .then(|| who.workspace())
         .flatten();

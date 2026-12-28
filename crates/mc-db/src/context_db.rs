@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 pub use summary_rows::{detached_summary, ParsedEvent, ValidatedCompartment};
 
@@ -319,6 +321,29 @@ const NOTE_COLUMNS: &str =
     content, created_at, updated_at, anchor_ordinal, surface_condition, ready_reason, check_status";
 
 /// [`ContextDb::note_in_scope`] on a connection the caller already has.
+pub fn add_session_note_on(
+    conn: &Connection,
+    scope: &NoteScope,
+    content: &str,
+    anchor: Option<u64>,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO notes (type, status, content, session_id, harness, project_path,
+                            created_at, updated_at, anchor_ordinal)
+         VALUES ('session', 'active', ?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+        params![
+            content,
+            scope.session,
+            scope.harness,
+            scope.project,
+            now_ms,
+            anchor.map(|ordinal| ordinal as i64)
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 pub fn note_in_scope_on(
     conn: &Connection,
     id: i64,
@@ -397,6 +422,54 @@ fn placeholders(count: usize) -> String {
 
 /// How long a mc.db statement waits for another process's write lock.
 pub const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How a direct agent write enters its transaction. The tool can wait outside
+/// SQLite; callers without that retry loop use the connection's usual timeout.
+#[derive(Clone, Copy)]
+pub enum WriteBegin {
+    Wait,
+    Try,
+}
+
+/// Only a busy BEGIN proves that there was no transaction to replay.
+#[derive(Debug)]
+pub enum WriteBeginError {
+    Busy(rusqlite::Error),
+    Other(rusqlite::Error),
+}
+
+impl WriteBegin {
+    pub fn immediate(self, conn: &mut Connection) -> Result<Transaction<'_>, WriteBeginError> {
+        struct RestoreTimeout<'a>(&'a Connection);
+
+        impl Drop for RestoreTimeout<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .busy_timeout(CONTEXT_BUSY_TIMEOUT)
+                    .expect("restore the context connection's busy timeout");
+            }
+        }
+
+        let begun = match self {
+            Self::Wait => conn.transaction_with_behavior(TransactionBehavior::Immediate),
+            Self::Try => {
+                let restore = RestoreTimeout(conn);
+                conn.busy_timeout(Duration::ZERO)
+                    .map_err(WriteBeginError::Other)?;
+                // The caller still lends the connection exclusively. The
+                // shared borrow lets the guard restore its timeout even when
+                // BEGIN returned a live transaction.
+                let begun = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+                drop(restore);
+                begun
+            }
+        };
+        begun.map_err(|error| match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy) => WriteBeginError::Busy(error),
+            _ => WriteBeginError::Other(error),
+        })
+    }
+}
 
 /// The same wait for the background writer. It has a thread of its own, so
 /// nobody waits with it, and a chat whose batch fails is indexed only when its
@@ -1258,6 +1331,11 @@ impl ContextDb {
         apply(&mut connection)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn connection_available_for_tests(&self) -> bool {
+        self.connection.try_lock().is_ok()
+    }
+
     pub fn stretch_rewrites_allowed(&self) -> bool {
         self.stretch_rewrite_admission.get() == Some(&true)
     }
@@ -1434,23 +1512,8 @@ impl ContextDb {
         anchor: Option<u64>,
         now_ms: i64,
     ) -> Result<i64, String> {
-        let connection = self.lock();
-        connection
-            .execute(
-                "INSERT INTO notes (type, status, content, session_id, harness, project_path,
-                                    created_at, updated_at, anchor_ordinal)
-                 VALUES ('session', 'active', ?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-                params![
-                    content,
-                    scope.session,
-                    scope.harness,
-                    scope.project,
-                    now_ms,
-                    anchor.map(|ordinal| ordinal as i64)
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(connection.last_insert_rowid())
+        self.with_connection(|conn| add_session_note_on(conn, scope, content, anchor, now_ms))
+            .map_err(|error| error.to_string())
     }
 
     /// The session's own notes with one of `statuses`.

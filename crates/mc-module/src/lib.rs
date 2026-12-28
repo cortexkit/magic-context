@@ -198,6 +198,7 @@ pub(crate) use mc_base::tls;
 pub use mc_base::tokens;
 pub(crate) use mc_base::tool_output;
 pub use mc_base::tool_timing;
+mod tool_write;
 pub mod transport;
 pub use mc_search::upkeep;
 mod user_commands;
