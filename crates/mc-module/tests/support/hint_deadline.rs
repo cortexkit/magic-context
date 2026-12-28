@@ -146,6 +146,10 @@ struct Fixture {
     settings: Settings,
     rows: Arc<HeldRows>,
     _endpoint: Endpoint,
+    /// The place that `ctx_search` would use to read message words ahead. A
+    /// search that reads on two connections at once could take a second one,
+    /// which counts no rows.
+    words_ahead: Option<crate::context_db::SpareSearchReader>,
 }
 
 impl Drop for Fixture {
@@ -199,6 +203,8 @@ impl Fixture {
             }
         });
         let rows = Arc::new(HeldRows::default());
+        // Taken while the pool is empty, so it holds a place and no connection.
+        let words_ahead = (on == On::Pool).then(|| db.try_spare_search_reader().unwrap());
         // The pool holds this one connection, so every later search uses it.
         db.with_search_reader(|conn, _| {
             assert_eq!(conn.is_readonly("main").unwrap(), on == On::Pool);
@@ -227,6 +233,7 @@ impl Fixture {
             settings,
             rows,
             _endpoint: endpoint,
+            words_ahead,
         }
     }
 
@@ -271,9 +278,9 @@ impl Fixture {
         (answer, read)
     }
 
-    /// The fixture and its session hold the store too.
+    /// The fixture, its session and the place it keeps hold the store too.
     fn reader_is_back(&self) {
-        wait_for_readers(&self.db, 2);
+        wait_for_readers(&self.db, 2 + usize::from(self.words_ahead.is_some()));
     }
 }
 
