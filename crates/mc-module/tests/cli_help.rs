@@ -198,9 +198,13 @@ fn packs_list_prints_the_exact_inventory_in_both_formats() {
 }
 
 #[test]
-fn doctor_usage_errors_name_the_argument_and_keep_the_shared_help_hint() {
-    let usage = format!("{} doctor --help", executable_name());
+fn doctor_usage_errors_name_the_argument_and_point_to_the_command_help() {
     let assert_error = |id: Command, args: &[&str], error: &str| {
+        let usage = format!(
+            "{}{} --help",
+            executable_name(),
+            &id.path()["ck-mc".len()..]
+        );
         let output = invoke(id, args);
         assert_eq!(
             output.status.code(),
@@ -217,29 +221,34 @@ fn doctor_usage_errors_name_the_argument_and_keep_the_shared_help_hint() {
         );
     };
     for (id, _) in levels().filter(|(_, s)| s.kind == Kind::Delegate) {
-        let (option, error) = if id == Command::DoctorFix {
-            // A plain hyphenated word can be a valid finding ID, even with a leading --.
-            (
-                "--unknown-census!",
-                "\"--unknown-census!\" is not a valid finding id",
-            )
-        } else {
-            ("--unknown-census", "unknown argument \"--unknown-census\"")
-        };
-        // The shared parser recognizes help only in the bare forms, not when
-        // another argument would fail validation.
-        for args in [vec![option], vec![option, "--help"], vec![option, "-h"]] {
-            assert_error(id, &args, error);
-        }
+        assert_error(
+            id,
+            &["--unknown-census"],
+            "unknown argument \"--unknown-census\"",
+        );
     }
     assert_error(
         Command::DoctorFix,
-        &["--unknown-census"],
-        "fix needs --digest",
+        &["--unknown-census!"],
+        "unknown argument \"--unknown-census!\"",
     );
     assert_error(
         Command::DoctorFix,
-        &["--unknown-census", "--help"],
-        "unknown argument \"--help\"",
+        &["files.not_private"],
+        "fix needs --digest",
     );
+}
+
+#[test]
+fn doctor_help_takes_precedence_over_an_unknown_option() {
+    for (id, _) in levels().filter(|(_, s)| s.kind == Kind::Delegate) {
+        let help_only = invoke(id, &["--help"]);
+        for help in ["--help", "-h"] {
+            let args = ["--unknown-census", help];
+            let output = invoke(id, &args);
+            assert_eq!(output.status.code(), Some(0), "{} {args:?}", id.path());
+            assert!(output.stderr.is_empty(), "{} {args:?}", id.path());
+            assert_eq!(output.stdout, help_only.stdout, "{} {args:?}", id.path());
+        }
+    }
 }
