@@ -59,7 +59,12 @@ impl Step {
 }
 
 pub fn log_ahead(store: &str, current: u32, found: i64) {
-    tracing::info!("{store} was migrated by a newer version ({current} to {found}); this version can go on with it.");
+    tracing::info!(
+        store,
+        supported_version = current,
+        found_version = found,
+        "Store was migrated by a newer version; this version can go on with it."
+    );
 }
 
 /// Write the mark inside the same transaction as the step and schema version.

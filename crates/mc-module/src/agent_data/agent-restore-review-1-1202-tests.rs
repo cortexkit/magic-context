@@ -1541,8 +1541,7 @@ async fn the_previous_journal_reader_decodes_a_marked_baseline_but_compares_it_a
     );
 }
 
-/// A runner alone is not enough: a live store of this version must also
-/// be present before describe advertises formats.
+/// A runner alone is not enough: describe needs a live store this build can use.
 #[tokio::test]
 async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     let (a, b) = machines(&["s1"]);
@@ -1580,15 +1579,18 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
             formats::format(120),
             formats::format(121),
             formats::format(122),
+            formats::format(123),
             current
         ])
     );
 
-    // Advance `b`'s live `context.db` schema_migrations to 999 while `b` is running:
+    // Simulate finding an incompatible newer store while the module is running.
     b.conn()
-        .execute(
-            "INSERT INTO schema_migrations(version, description, applied_at) VALUES (999, 'future', 0)",
-            [],
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO schema_migrations(version, description, applied_at) VALUES (999, 'future', 0);
+             UPDATE cortexkit_schema_needed SET version = 999 WHERE namespace = 'context';
+             COMMIT;",
         )
         .unwrap();
     let bad = b.call("agent_data.describe", json!({})).await.unwrap();

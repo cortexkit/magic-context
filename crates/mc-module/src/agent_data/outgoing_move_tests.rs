@@ -454,7 +454,7 @@ async fn legacy_resume_holds_the_exact_source_and_checks_foreign_owners_before_r
     } else {
         assert_eq!(
             pins,
-            include_str!("../../testdata/harness-change-move/legacy-resume.sha256")
+            include_str!("../../testdata/harness-change-move-124/legacy-resume.sha256")
         );
     }
 }

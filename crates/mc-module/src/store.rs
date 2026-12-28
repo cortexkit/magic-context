@@ -2427,7 +2427,7 @@ mod tests {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let answers: u32 = connection
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name = 'owner_command_answers'",

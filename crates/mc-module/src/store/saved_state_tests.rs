@@ -105,11 +105,10 @@ fn only_a_chat_without_a_row_has_no_state() {
     assert_eq!(f.copies(), 0);
 }
 
-/// The build before this one deletes no chat of a retired agent from a store
-/// with a table it does not know. Going back to it must stay possible, so a
-/// store no damaged row was found in has exactly the tables that build makes.
+/// Reading healthy saved state must not create the damaged-state journal.
+/// The compatibility mark is part of every store at schema 9.
 #[test]
-fn a_store_without_a_damaged_row_has_the_tables_of_the_build_before() {
+fn a_store_without_a_damaged_row_has_only_the_current_schema_tables() {
     let f = Fixture::new();
     f.restored();
     drop(Store::open(&f.dir.path().join("sessions.db")).unwrap());
@@ -131,6 +130,7 @@ fn a_store_without_a_damaged_row_has_the_tables_of_the_build_before() {
             "app_read_headers",
             "app_read_message_index",
             "app_read_messages",
+            "cortexkit_schema_needed",
             "head_murals",
             "memory_contexts",
             "owner_command_answers",

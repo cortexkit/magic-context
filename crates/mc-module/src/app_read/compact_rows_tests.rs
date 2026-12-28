@@ -185,7 +185,7 @@ fn opening_a_version_seven_store_compacts_its_rows_and_drops_its_summaries() {
     assert_eq!(
         conn.pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0))
             .unwrap(),
-        8
+        crate::store::SCHEMA_VERSION
     );
     assert!(!tables(&conn).contains(&"app_read_summaries".to_owned()));
     assert!(!tables(&conn).contains(&"app_read_messages_compact".to_owned()));

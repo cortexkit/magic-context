@@ -241,7 +241,7 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
     let changes = [
         include_str!("../../testdata/harness-change-move/cross-schema-122.txt"),
         include_str!("../../testdata/harness-change-move/cross-schema-123.txt"),
-        include_str!("../../testdata/harness-change-move/cross-schema-124.txt"),
+        include_str!("../../testdata/harness-change-move-124/cross-schema-124.txt"),
     ];
     for line in changes.into_iter().flat_map(str::lines) {
         match expected.iter_mut().find(|old| key(old) == key(line)) {

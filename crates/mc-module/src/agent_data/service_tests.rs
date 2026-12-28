@@ -636,6 +636,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
     let read_120 = "mc-agent-data-session/1+context.db/120";
     let read_121 = "mc-agent-data-session/1+context.db/121";
     let read_122 = "mc-agent-data-session/1+context.db/122";
+    let read_123 = "mc-agent-data-session/1+context.db/123";
     assert_eq!(
         String::from_utf8(
             service
@@ -645,7 +646,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         )
         .unwrap(),
         format!(
-            r#"{{"archive":true,"external":false,"formats":{{"reads":["{read_113}","{read_114}","{read_115}","{read_116}","{read_117}","{read_118}","{read_119}","{read_120}","{read_121}","{read_122}","{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
+            r#"{{"archive":true,"external":false,"formats":{{"reads":["{read_113}","{read_114}","{read_115}","{read_116}","{read_117}","{read_118}","{read_119}","{read_120}","{read_121}","{read_122}","{read_123}","{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
         ),
     );
     // Computed on every call: the catalog is read again, and what it lists
