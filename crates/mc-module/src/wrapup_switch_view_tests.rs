@@ -97,10 +97,12 @@ fn not_finished(saved: crate::store::Durable) {
 /// The runner applies its newest view, and the chat grows to `total`
 /// messages, as a turn's notice reports.
 async fn grow(f: &Fixture, module: &Module, total: u64) {
-    grow_with(f, module, total, |_| {}).await;
+    grow_with(f, module, 1, total, |_| {}).await;
 }
 
-async fn grow_with(f: &Fixture, module: &Module, total: u64, edit: impl Fn(&mut Entry)) {
+/// The same for the chat's notice number `seq`; `edit` changes each new
+/// message.
+async fn grow_with(f: &Fixture, module: &Module, seq: u64, total: u64, edit: impl Fn(&mut Entry)) {
     let applied = offered(f).last().cloned();
     let entries: Vec<Entry> = {
         let mut held = f.trace.runner.entries.lock().unwrap();
@@ -118,7 +120,7 @@ async fn grow_with(f: &Fixture, module: &Module, total: u64, edit: impl Fn(&mut 
         answer.view = Some(view);
         answer
     });
-    let mut notice = NoticeRequest::new(1, conditions_of(&f.setup));
+    let mut notice = NoticeRequest::new(seq, conditions_of(&f.setup));
     notice.newest = entries.last().map(cursor);
     notice.applied_view = applied.as_ref().map(View::applied);
     module.notice(f.key(), notice).unwrap();
@@ -473,7 +475,7 @@ async fn a_wrapup_ends_at_the_newest_summary_when_nothing_after_it_can_be_summar
         switch(&f, &module).await;
         f.idle(&module).await;
         let (sends, views) = (f.sends().len(), offered(&f).len());
-        grow_with(&f, &module, 26, says_sent).await;
+        grow_with(&f, &module, 1, 26, says_sent).await;
 
         let ran = at_handover(&f, not_finished);
         if by_person {
@@ -502,7 +504,7 @@ async fn a_wrapup_ends_at_the_newest_summary_when_nothing_after_it_can_be_summar
         }
 
         // The next real message is summarized with the ones left out before.
-        grow(&f, &module, 27).await;
+        grow_with(&f, &module, 2, 27, |_| {}).await;
         assert_eq!(switch(&f, &module).await, scheduled(3, true));
         f.idle(&module).await;
         assert_eq!(f.sends().len(), sends + 1);
