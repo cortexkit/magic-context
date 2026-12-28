@@ -66,10 +66,8 @@ mod retire;
 mod routing_changes;
 mod saved_state;
 mod sharing;
-#[path = "summary/stretch/write/worker.rs"]
 mod stretch_worker;
 #[cfg(test)]
-#[path = "summary/stretch/write/worker_tests.rs"]
 mod stretch_worker_tests;
 mod summary_route_retry;
 #[path = "module/switch_view.rs"]

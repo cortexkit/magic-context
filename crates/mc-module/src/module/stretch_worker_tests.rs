@@ -715,7 +715,7 @@ async fn a_required_day_shorten_that_is_held_does_not_try_another_model() {
     let withdrawn =
         crate::summary::run::catalog_withdrawn_tests::vectors()["runs"][1]["result"].to_string();
     let unchecked =
-        include_str!("../../../../testdata/broca-spend-check-v1/unstarted.run.result.json");
+        include_str!("../../testdata/broca-spend-check-v1/unstarted.run.result.json");
     for (name, ended) in [("withdrawn", withdrawn.as_str()), ("unchecked", unchecked)] {
         let f = Fixture::new(None);
         *f.runner.0.required_shorten.lock().unwrap() = Some(serde_json::from_str(ended).unwrap());
