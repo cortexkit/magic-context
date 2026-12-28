@@ -899,15 +899,6 @@ pub(super) async fn run<C: RunnerClient + Router>(
         &send_id,
         (!record.run_id.is_empty()).then_some(record.run_id.as_str()),
     );
-    let Ok(reading) = Reading::start() else {
-        if follow.resting {
-            relist(db, chat_of(session), stage.to_owned());
-        }
-        return Err(stopped_before_read(session, stage));
-    };
-    if let Some((reading, run_id)) = reading.as_ref().zip(ids.run.as_deref()) {
-        reading.named(run_id);
-    }
     let save_payer = |mut exit| async move {
         match &mut exit {
             super::payer::Exit::Unreachable { by_person, .. } => *by_person = follow.person,
@@ -927,7 +918,13 @@ pub(super) async fn run<C: RunnerClient + Router>(
         Err(SummaryError::Payer(exit))
     };
     let mut recovered = None;
+    let mut reading = None;
     if follow.resting {
+        let Ok(started) = Reading::start() else {
+            relist(db, chat_of(session), stage.to_owned());
+            return Err(stopped_before_read(session, stage));
+        };
+        reading = started;
         tracing::info!(target: "mc_module::summary::follow", session = %session.session,
             run_id = %record.run_id, "ck-mc: historian: waking a summary waiting for its payer");
         let answer = tokio::select! {
@@ -936,7 +933,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 relist(db, chat_of(session), stage.to_owned());
                 return Err(stopped_before_read(session, stage));
             }
-            result = super::payer::wake(client, &child, ids.clone(), None) => result,
+            result = async {
+                if let Some((reading, run_id)) = reading.as_ref().zip(ids.run.as_deref()) {
+                    reading.named(run_id);
+                }
+                super::payer::wake(client, &child, ids.clone(), None).await
+            } => result,
         };
         match answer {
             result @ super::payer::Read::Finished(_) => recovered = Some(result),
@@ -1008,6 +1010,15 @@ pub(super) async fn run<C: RunnerClient + Router>(
     // the follow as it ends an ordinary run: a stop before the run is read
     // is a stop before its send, and a stop while it is read is handled by
     // the same wait.
+    if !follow.resting {
+        let Ok(started) = Reading::start() else {
+            return Err(stopped_before_read(session, stage));
+        };
+        reading = started;
+        if let Some(reading) = &reading {
+            reading.named(&run_id);
+        }
+    }
     if let Some(telemetry) = telemetry {
         telemetry.followed();
     }
