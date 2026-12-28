@@ -12,7 +12,12 @@ The row `summarizer` then has the member `cause`. Apps read the row with
 ```json
 "cause": {
   "code": "no_model",
-  "message": "The pay-per-use key for \"example-provider\" could take this job, ..."
+  "message": "The pay-per-use key for \"example-provider\" could take this job, ...",
+  "causes": [
+    {"code": "summary_without_model", "group": "other"},
+    {"code": "paid_use_not_allowed", "group": "permission", "module": "striatum",
+     "values": {"provider": {"id": "example-provider"}}}
+  ]
 }
 ```
 
@@ -24,6 +29,13 @@ The row `summarizer` then has the member `cause`. Apps read the row with
   it is always "The earlier spending approval no longer covers this summary.
   The next one asks for the current cost." (or the same sentence about "this
   task" on a nightly task's run record).
+- **`causes`** says the same as codes, in the form of the `cortexkit-causes`
+  contract, so that an app can show it in the person's language. An app that
+  reads it shows it instead of `message`. The first entry is Magic Context's
+  own. With `no_model`, AI Model Routing's reasons follow it when Routing sent
+  any: each has the `module` whose list explains the code. There are 1 to 8
+  entries. Versions before this one send no `causes`, and a pause that was
+  saved by one has the first entry alone.
 
 **When it is there:**
 
@@ -62,13 +74,14 @@ to see the `cause`.
 | File | What it shows |
 | --- | --- |
 | [`paused.session-data.reply.json`](paused.session-data.reply.json) | "Summarize history" had no model; `until_ms` is its next try. |
+| [`paused-without-reason.session-data.reply.json`](paused-without-reason.session-data.reply.json) | The same, but Routing gave its reason only as a sentence. |
 | [`waiting.session-data.reply.json`](waiting.session-data.reply.json) | Routing had no model and named the time to ask again. |
 | [`cleared.session-data.reply.json`](cleared.session-data.reply.json) | A later run got a model and its summaries are stored. |
 | [`spending-placement-changed.session-data.reply.json`](spending-placement-changed.session-data.reply.json) | The summary stopped because its earlier spending approval no longer covers it; `until_ms` is ten minutes after the stop. |
 | [`changed.watch.update.json`](changed.watch.update.json) | The `context.watch` update after only the `cause` changed. |
 
-`mc-app-read-summarizer-cause-v1` had the four other files, with the same
-content. New here is `spending_placement_changed`.
+New against `mc-app-read-summarizer-cause-v2` are the member `causes` and the
+file `paused-without-reason`. Everything else is the same.
 
 `SHA256SUMS` pins the files. To record them again:
 

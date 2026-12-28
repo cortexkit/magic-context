@@ -42,7 +42,10 @@ without_values! {
     memories_unreadable, "disk", "The requested memories or their information could not be read. Try opening the same view again later.";
     memory_gone, "not_found", "The requested memory is no longer available to the app. Return to the memory list.";
     search_unreadable, "disk", "The chat's message search could not read its data. Try searching again later.";
+    summary_approval_changed, "wait", "The earlier spending check of a chat's summary no longer fits its account or price. After a short pause a new summary is started, with a new check.";
     summary_gone, "not_found", "The requested summary could not be found among this chat's summaries. Return to the chat.";
+    summary_totals_missing, "connection", "A chat's summary waits because what the person's other computers spent isn't added up yet. It goes on by itself.";
+    summary_without_model, "other", "No AI model may write a chat's summary, or none can. The next entry, if there is one, is the reason that AI Model Routing gave.";
 }
 
 const PROJECT_WITHOUT_CHATS: Definition = Definition::new(
@@ -83,6 +86,41 @@ pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {
         cause = cause.with_value("project", Value::thing(id));
     }
     Entry(cause)
+}
+
+/// The `causes` of a row that waits or is paused: our own entry, then those of
+/// the part that refused, as [`passed_on`] keeps them.
+pub(crate) fn of_row(Entry(own): Entry, origin: &[serde_json::Value]) -> serde_json::Value {
+    let own = std::iter::once(own.to_json_value());
+    own.chain(origin.iter().cloned()).collect()
+}
+
+/// The causes in `detail` as they may be stored and passed on: each complete,
+/// with the id of the module that gave it, and all of them within what an
+/// answer can hold.
+pub(crate) fn passed_on(detail: &serde_json::Value, module: &str) -> Vec<serde_json::Value> {
+    const MAX_ENTRIES: usize = 7;
+    const MAX_BYTES: usize = 4 * 1024;
+    let mut room = MAX_BYTES;
+    Causes::from_detail(detail)
+        .map(Causes::into_vec)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|cause| match cause.module {
+            None => cause.with_module(module),
+            Some(_) => cause,
+        })
+        .filter(|cause| cause.check().is_ok())
+        .take(MAX_ENTRIES)
+        .map(|cause| cause.to_json_value())
+        .take_while(|entry| match room.checked_sub(entry.to_string().len()) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .collect()
 }
 
 pub fn published_list() -> CauseList {

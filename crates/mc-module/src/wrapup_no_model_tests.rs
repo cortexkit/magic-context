@@ -11,7 +11,11 @@ async fn asleep(f: &Fixture, now: i64) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn a_wrapup_without_a_model_says_so_until_a_retry_gets_one() {
-    let cause = json!({"code": "no_model", "message": "fixture wait"});
+    let cause = json!({
+        "code": "no_model",
+        "message": "fixture wait",
+        "causes": [{"code": "summary_without_model", "group": "other"}],
+    });
     let f = Fixture::new(Mode::NoModel).await;
     let module = f.start().await;
     f.command(&module).await;

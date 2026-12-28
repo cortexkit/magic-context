@@ -1,5 +1,5 @@
 //! `cause` in the summarizer's row, and the sample set
-//! `mc-app-read-summarizer-cause-v2`.
+//! `mc-app-read-summarizer-cause-v3`.
 
 use super::super::tests::{check_samples, key, replica};
 use super::*;
@@ -9,14 +9,43 @@ use futures_util::FutureExt;
 const NOW: i64 = 1_800_000_000_000;
 const SENTENCE: &str = "The pay-per-use key for \"example-provider\" could take this job, but it is used only when a model is named; this can be allowed in the AI Model Routing settings.";
 
+/// The same reason as a code, as routing sends it.
+fn reason() -> Value {
+    json!({
+        "code": "paid_use_not_allowed",
+        "group": "permission",
+        "values": {"provider": {"id": "example-provider"}},
+    })
+}
+
+/// What an app reads for a refusal with that sentence and that reason.
+fn named() -> Value {
+    let mut routing = reason();
+    routing["module"] = json!("striatum");
+    json!({
+        "code": "no_model",
+        "message": SENTENCE,
+        "causes": [{"code": "summary_without_model", "group": "other"}, routing],
+    })
+}
+
 fn no_model(message: &str, waits: bool) -> Option<NoModel> {
     let mut refusal = NoModel::of_refusal(&crate::routing::RouteError {
         code: "no_route".into(),
         message: message.into(),
-        detail: Some(json!({"reason": "no_available_model"})),
+        detail: Some(json!({"reason": "no_available_model", "causes": [reason()]})),
     });
     refusal.as_mut().unwrap().waits = waits;
     refusal
+}
+
+/// What an older routing answers: a sentence at most, and no codes.
+fn without_reason(message: &str) -> Option<NoModel> {
+    NoModel::of_refusal(&crate::routing::RouteError {
+        code: "no_route".into(),
+        message: message.into(),
+        detail: Some(json!({"reason": "no_available_model"})),
+    })
 }
 
 /// A wrap-up whose run just had no model; its first retry is a minute away.
@@ -72,7 +101,8 @@ fn placement() -> Projection {
 fn placement_hold_is_a_pause_with_its_own_cause_until_its_ten_minutes_end() {
     let expected = Some(json!({
         "code": "spending_placement_changed",
-        "message": "The earlier spending approval no longer covers this summary. The next one asks for the current cost."
+        "message": "The earlier spending approval no longer covers this summary. The next one asks for the current cost.",
+        "causes": [{"code": "summary_approval_changed", "group": "wait"}],
     }));
     let hold = placement();
     let row = hold.row(NOW)["summarizer"].clone();
@@ -153,9 +183,8 @@ async fn a_placement_hold_notifies_watch_when_it_appears_changes_or_ends() {
 
 #[test]
 fn only_a_pause_or_routings_own_wait_has_the_cause() {
-    let named = Some(json!({"code": "no_model", "message": SENTENCE}));
-    assert_eq!(cause(&paused()), named);
-    assert_eq!(cause(&waiting()), named);
+    assert_eq!(cause(&paused()), Some(named()));
+    assert_eq!(cause(&waiting()), Some(named()));
     for party in [Party::Account, Party::Person] {
         let other = Projection {
             wait: Some((party, NOW + 1_000)),
@@ -176,8 +205,14 @@ fn only_a_pause_or_routings_own_wait_has_the_cause() {
     assert_eq!(cause(&idle), None);
 
     let mut silent = paused();
-    silent.saved.no_model = no_model("", false);
-    assert_eq!(cause(&silent), Some(json!({"code": "no_model"})));
+    silent.saved.no_model = without_reason("");
+    assert_eq!(
+        cause(&silent),
+        Some(json!({
+            "code": "no_model",
+            "causes": [{"code": "summary_without_model", "group": "other"}],
+        }))
+    );
 }
 
 #[test]
@@ -206,10 +241,11 @@ fn a_saved_cause_is_read_back_and_a_checkpoint_without_one_still_loads() {
     let conn = Connection::open(&path).unwrap();
     let cold = load(&conn, &key()).unwrap();
     assert_eq!(cold.row(NOW)["summarizer"]["state"], "paused");
-    assert_eq!(
-        cause(&cold),
-        Some(json!({"code": "no_model", "message": SENTENCE}))
-    );
+    assert_eq!(cause(&cold), Some(named()));
+
+    // A checkpoint from before the codes has the sentence alone.
+    let sentence: NoModel = serde_json::from_value(json!({"message": SENTENCE})).unwrap();
+    assert_eq!(Some(sentence), without_reason(SENTENCE));
 
     let old = Before {
         unsummarized_messages: Some(36),
@@ -294,6 +330,11 @@ async fn samples_of_the_cause() {
             let params = json!({"session": key(), "section": "summarizer"});
             for (name, projection) in [
                 ("paused", paused()),
+                ("paused-without-reason", {
+                    let mut older = paused();
+                    older.saved.no_model = without_reason(SENTENCE);
+                    older
+                }),
                 ("waiting", waiting()),
                 ("cleared", cleared),
                 ("spending-placement-changed", placement()),
@@ -326,7 +367,7 @@ async fn samples_of_the_cause() {
                 update,
             );
             let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-            check_samples(&testdata.join("mc-app-read-summarizer-cause-v2"), samples);
+            check_samples(&testdata.join("mc-app-read-summarizer-cause-v3"), samples);
         })
         .await;
 }

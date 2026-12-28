@@ -1,4 +1,5 @@
 use super::*;
+use crate::causes;
 use crate::session::wrapup_retry::Retry;
 use crate::summary::account_wait::{Party, SpendHold};
 use crate::summary::no_model::NoModel;
@@ -202,6 +203,7 @@ impl Projection {
                 "cause": {
                     "code": crate::summary::placement::CODE,
                     "message": crate::summary::placement::SUMMARY_MESSAGE,
+                    "causes": causes::of_row(causes::summary_approval_changed(), &[]),
                 },
             })
         } else if let Some((party, until)) = self.wait(now) {
@@ -215,7 +217,10 @@ impl Projection {
             };
             // The limit may not be reached at all, so an app must not say so.
             if self.spend_limit.is_some_and(|hold| hold.totals_unsynced) {
-                row["cause"] = json!({"code": "totals_unsynced"});
+                row["cause"] = json!({
+                    "code": "totals_unsynced",
+                    "causes": causes::of_row(causes::summary_totals_missing(), &[]),
+                });
             }
             // An account or a person is the whole reason of its wait.
             if let Some(no_model) = self

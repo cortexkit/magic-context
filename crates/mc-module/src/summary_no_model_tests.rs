@@ -48,13 +48,23 @@ async fn a_paused_chat_names_routings_newest_refusal() {
     assert_eq!(paused["state"], "paused");
     assert_eq!(
         paused["cause"],
-        json!({"code": "no_model", "message": SENTENCE})
+        json!({
+            "code": "no_model",
+            "message": SENTENCE,
+            "causes": [{"code": "summary_without_model", "group": "other"}],
+        })
     );
 
     refused(&mut session, 0, no_route("Add a key.", untimed())).await;
     assert_eq!(row(&mut session)["cause"]["message"], "Add a key.");
     refused(&mut session, 0, no_route("", untimed())).await;
-    assert_eq!(row(&mut session)["cause"], json!({"code": "no_model"}));
+    assert_eq!(
+        row(&mut session)["cause"],
+        json!({
+            "code": "no_model",
+            "causes": [{"code": "summary_without_model", "group": "other"}],
+        })
+    );
 }
 
 #[tokio::test]
@@ -149,7 +159,11 @@ async fn a_wait_has_the_cause_only_when_routing_had_no_model_for_it() {
     assert_eq!(waiting["until_ms"], reset);
     assert_eq!(
         waiting["cause"],
-        json!({"code": "no_model", "message": SENTENCE})
+        json!({
+            "code": "no_model",
+            "message": SENTENCE,
+            "causes": [{"code": "summary_without_model", "group": "other"}],
+        })
     );
 
     for (reason, on) in [

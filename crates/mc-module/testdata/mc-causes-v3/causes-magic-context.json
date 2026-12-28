@@ -91,9 +91,24 @@
       "about": "The restored stores could not be opened or taken over. The restore did not start using them."
     },
     {
+      "code": "summary_approval_changed",
+      "group": "wait",
+      "about": "The earlier spending check of a chat's summary no longer fits its account or price. After a short pause a new summary is started, with a new check."
+    },
+    {
       "code": "summary_gone",
       "group": "not_found",
       "about": "The requested summary could not be found among this chat's summaries. Return to the chat."
+    },
+    {
+      "code": "summary_totals_missing",
+      "group": "connection",
+      "about": "A chat's summary waits because what the person's other computers spent isn't added up yet. It goes on by itself."
+    },
+    {
+      "code": "summary_without_model",
+      "group": "other",
+      "about": "No AI model may write a chat's summary, or none can. The next entry, if there is one, is the reason that AI Model Routing gave."
     }
   ]
 }

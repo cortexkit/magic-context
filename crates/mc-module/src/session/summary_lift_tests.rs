@@ -582,7 +582,11 @@ async fn the_next_published_summary_takes_up_facts_from_a_second_turn_placement_
             let row = session.summarizer_projection().row(NOW);
             assert_eq!(
                 row["summarizer"]["cause"],
-                json!({"code": CODE, "message": SUMMARY_MESSAGE})
+                json!({
+                    "code": CODE,
+                    "message": SUMMARY_MESSAGE,
+                    "causes": [{"code": "summary_approval_changed", "group": "wait"}],
+                })
             );
             assert_eq!(runner.sends.lock().unwrap().len(), 2);
         })

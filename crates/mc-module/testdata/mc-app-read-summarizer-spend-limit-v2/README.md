@@ -11,7 +11,9 @@ spending limit the person set. It adds a value to the member `on` of the row
 - **What an app may say:** without a `cause`, that the spending limit is
   reached. With `"cause": {"code": "totals_unsynced"}` only "couldn't check the
   spending limit", never "limit reached": what the person's other computers
-  spent could not be read, so the limit may have room.
+  spent could not be read, so the limit may have room. That cause also has
+  `causes`, the same as a code of the `cortexkit-causes` contract:
+  `[{"code": "summary_totals_missing", "group": "connection"}]`.
 - **`until_ms`** is when the limit starts anew. With the cause
   `totals_unsynced` it is the next try, five minutes after the last one. When
   the runner names no time for the limit, it is the next hourly try.

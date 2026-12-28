@@ -7,11 +7,15 @@
 use cortexkit_role_routing::errors::{NoRouteReason, RefusalCode};
 use serde_json::{json, Value};
 
+use crate::causes;
 use crate::routing::RouteError;
 
 /// The longest message an app is given, in characters, the "…" of a cut one
 /// included.
 const MAX_MESSAGE_CHARS: usize = 300;
+
+/// The id of AI Model Routing, under which apps look up its causes.
+const ROUTING: &str = "striatum";
 
 /// Routing found no model for a summary. The summarizer's saved status keeps
 /// it until a later run ends otherwise.
@@ -25,6 +29,9 @@ pub struct NoModel {
     /// for an account or a full runner, which this refusal doesn't explain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) waits: bool,
+    /// Routing's reasons as codes, which an app says in the person's language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    causes: Vec<Value>,
 }
 
 impl NoModel {
@@ -64,6 +71,7 @@ impl NoModel {
         lasts.then(|| Self {
             message: one_line(&error.message),
             waits: false,
+            causes: causes::passed_on(detail, ROUTING),
         })
     }
 
@@ -73,6 +81,7 @@ impl NoModel {
         if let Some(message) = &self.message {
             cause["message"] = json!(message);
         }
+        cause["causes"] = causes::of_row(causes::summary_without_model(), &self.causes);
         cause
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use std::path::Path;
 
 #[test]
@@ -83,4 +84,75 @@ fn causes_are_only_built_in_their_ledger() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     scan(&root.join("src"));
     scan(&root.join("tests"));
+}
+
+fn entry_of(code: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut entry = json!({"code": code, "group": "settings"});
+    entry
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    entry
+}
+
+/// Another module's causes are stored and shown under our name, so only what
+/// an app can read goes on, with the module whose words it needs.
+#[test]
+fn causes_of_another_module_go_on_with_its_id_and_only_when_complete() {
+    let detail = json!({"reason": "x", "causes": [
+        entry_of("model_choice_disabled", json!({})),
+        "no cause",
+        entry_of("broken", json!({"values": {"field": "two\nlines"}})),
+        {"code": "without_a_group"},
+        entry_of("relayed", json!({"module": "marketplace"})),
+    ]});
+    assert_eq!(
+        passed_on(&detail, "striatum"),
+        [
+            entry_of("model_choice_disabled", json!({"module": "striatum"})),
+            entry_of("relayed", json!({"module": "marketplace"})),
+        ]
+    );
+    for none in [json!(null), json!("text"), json!({}), json!({"causes": []})] {
+        assert!(passed_on(&none, "striatum").is_empty(), "{none}");
+    }
+}
+
+#[test]
+fn passed_on_causes_leave_room_for_our_own_and_for_the_answer() {
+    let eight: Vec<_> = (0..8)
+        .map(|n| entry_of(&format!("c{n}"), json!({})))
+        .collect();
+    let kept = passed_on(&json!({"causes": eight}), "striatum");
+    let row = json!({"causes": of_row(summary_without_model(), &kept)});
+    let causes = Causes::from_object(&row).unwrap();
+    causes.check().unwrap();
+    assert_eq!(row["causes"].as_array().unwrap().len(), 8);
+    assert_eq!(causes.first().code, "summary_without_model");
+    assert_eq!(row["causes"][7]["code"], "c6");
+
+    // Sixteen values of 400 characters are allowed, but not in a chat's row.
+    let values: serde_json::Map<_, _> = (0..16)
+        .map(|n| (format!("v{n}"), json!("x".repeat(400))))
+        .collect();
+    let large = entry_of("large", json!({"values": values}));
+    let kept = passed_on(
+        &json!({"causes": [entry_of("small", json!({})), large, entry_of("last", json!({}))]}),
+        "striatum",
+    );
+    assert_eq!(kept, [entry_of("small", json!({"module": "striatum"}))]);
+}
+
+/// The entries that stand in a row, not in a refusal, are in the list, too.
+#[test]
+fn the_causes_of_a_row_are_published() {
+    for own in [
+        summary_without_model(),
+        summary_approval_changed(),
+        summary_totals_missing(),
+    ] {
+        let row = json!({"causes": of_row(own, &[])});
+        let causes = Causes::from_object(&row).unwrap();
+        published_list().allows(causes.first()).unwrap();
+    }
 }

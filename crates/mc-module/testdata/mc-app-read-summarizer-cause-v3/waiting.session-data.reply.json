@@ -18,6 +18,22 @@
       "row": {
         "summarizer": {
           "cause": {
+            "causes": [
+              {
+                "code": "summary_without_model",
+                "group": "other"
+              },
+              {
+                "code": "paid_use_not_allowed",
+                "group": "permission",
+                "module": "striatum",
+                "values": {
+                  "provider": {
+                    "id": "example-provider"
+                  }
+                }
+              }
+            ],
             "code": "no_model",
             "message": "The pay-per-use key for \"example-provider\" could take this job, but it is used only when a model is named; this can be allowed in the AI Model Routing settings."
           },
@@ -31,7 +47,7 @@
       "schema": 1,
       "section": "summarizer",
       "state": "ready",
-      "version": "mca1:df1148497ff45083d16d144d5952f73878056fa243ce40875fd4dc25b67e503f"
+      "version": "mca1:fe5cf224b91c093154938472c5f157df63e7f5ae2f614dbe66508c3cff45c511"
     }
   }
 }

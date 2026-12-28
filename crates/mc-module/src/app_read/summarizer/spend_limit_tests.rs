@@ -1,5 +1,5 @@
 //! A spending limit in the summarizer's row, and the sample set
-//! `mc-app-read-summarizer-spend-limit-v1`.
+//! `mc-app-read-summarizer-spend-limit-v2`.
 
 use super::super::tests::{check_samples, key, replica};
 use super::*;
@@ -51,7 +51,10 @@ fn the_row_names_the_limit_until_it_ends() {
             "unsummarized_messages": 36, "unsummarized_tokens": 41_200,
         });
         if let Some(code) = cause {
-            expected["cause"] = json!({"code": code});
+            expected["cause"] = json!({
+                "code": code,
+                "causes": [{"code": "summary_totals_missing", "group": "connection"}],
+            });
         }
         assert_eq!(projection.row(NOW)["summarizer"], expected, "{name}");
         assert_eq!(projection.row(until)["summarizer"]["state"], "idle");
@@ -99,7 +102,7 @@ async fn samples_of_the_spending_limit() {
                 .collect();
             let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
             check_samples(
-                &testdata.join("mc-app-read-summarizer-spend-limit-v1"),
+                &testdata.join("mc-app-read-summarizer-spend-limit-v2"),
                 samples,
             );
         })

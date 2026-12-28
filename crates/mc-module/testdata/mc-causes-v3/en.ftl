@@ -41,6 +41,16 @@ head_changed_meanwhile = This chat’s context changed in the meantime.
 answer_too_large = This is too large to be shown.
 # It has begun, and the chat isn't shown any more.
 chat_being_deleted = This chat is being deleted.
+# These three stand beside a chat's status and say why its older part isn't being summarized at the moment. Nothing is lost, and the chat goes on.
+# The next entry, if there is one, is the exact reason in the words of { -ai-model-routing },
+# with what to do about it. So this one has no advice of its own.
+summary_without_model = No AI model can summarize this chat at the moment.
+# The summary was allowed at an earlier price or for another key or account. After ten minutes the next one starts with a new check.
+summary_approval_changed = The spending check for this chat’s summary doesn’t cover the current account or price.
+    .help = The next summary is checked again.
+# Which spending limit isn't known, and it may not be reached at all, so the text must not say that it is.
+summary_totals_missing = This chat’s summaries wait because the spending on your other computers couldn’t be checked.
+    .help = It’s tried again every few minutes.
 # The app asked for something that only a newer version can do.
 function_unknown = This version of { -context-and-memory-manager } can’t do that yet.
     .help = Update { -context-and-memory-manager }.

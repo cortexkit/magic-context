@@ -1,5 +1,5 @@
 {
-  "name": "totals-unsynced.session-data.reply",
+  "name": "spending-placement-changed.session-data.reply",
   "request": {
     "method": "session_data.read",
     "params": {
@@ -18,19 +18,25 @@
       "row": {
         "summarizer": {
           "cause": {
-            "code": "totals_unsynced"
+            "causes": [
+              {
+                "code": "summary_approval_changed",
+                "group": "wait"
+              }
+            ],
+            "code": "spending_placement_changed",
+            "message": "The earlier spending approval no longer covers this summary. The next one asks for the current cost."
           },
-          "on": "spend_limit",
-          "state": "waiting",
+          "state": "paused",
           "unsummarized_messages": 36,
           "unsummarized_tokens": 41200,
-          "until_ms": 1800000300000
+          "until_ms": 1800000600000
         }
       },
       "schema": 1,
       "section": "summarizer",
       "state": "ready",
-      "version": "mca1:a09f6433603a89ab31af46275dd7d2bff06d3d8977f8db597d8810d3a45ead6e"
+      "version": "mca1:f13383aff31851c7f642f59d3ffdfecc227d661b520edf533dec0ada86ba14f6"
     }
   }
 }

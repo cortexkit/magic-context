@@ -73,7 +73,11 @@ fn assert_row_is_placement_pause(session: &Session, at_ms: i64, until_ms: i64) {
     assert_eq!(row["until_ms"], until_ms, "{row}");
     assert_eq!(
         row["cause"],
-        json!({"code": CODE, "message": SUMMARY_MESSAGE}),
+        json!({
+            "code": CODE,
+            "message": SUMMARY_MESSAGE,
+            "causes": [{"code": "summary_approval_changed", "group": "wait"}],
+        }),
         "{row}"
     );
     assert!(row.get("on").is_none(), "no `on` member on this row: {row}");
