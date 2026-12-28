@@ -32,23 +32,24 @@ cortexkit-persona = "=0.3.1"
 # subc-core is the daemon itself. No workspace member depends on it, so Cargo
 # never locks it; the line is here on purpose, as the one place that pins the
 # daemon revision the integration tests build (scripts/cargo-lock-pins.py reads
-# it, and preflight fails without it). This revision matches subc-daemon 0.78.1.
+# it, and preflight fails without it). This revision matches subc-daemon 0.78.1;
+# the in-process tests below use the published daemon independently.
 # A build machine that accepts only git sources found in Cargo.lock refuses
 # the manifest because of this line: remove it in that run's working tree,
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.40.22"
-subc-control = "=0.52.29"
+subc-protocol = "=0.40.23"
+subc-control = "=0.52.31"
 subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.39"
+subc-client-rs = "=0.52.40"
 subc-config = "=0.2.19"
 subc-jsonc = "=0.1.8"
-subc-os = "=0.1.97"
+subc-os = "=0.1.99"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
 # It shares the SDK's config, control, protocol and transport crates.
-subc-daemon = { version = "=0.78.1", features = ["test-support"] }
+subc-daemon = { version = "=0.79.0", features = ["test-support"] }
 subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "2eb3cdbe70a4182ff5daee2358c02c8d808f43e8" }
 
 
@@ -58,11 +59,11 @@ cortexkit-role-compaction = "=0.5.8"
 # same library, so both sides render a view the same way.
 cortexkit-compaction-view = "=0.7.1"
 # session.send and run.result, which the compaction contract reuses.
-cortexkit-role-llm-runner = "=0.10.94"
-cortexkit-role-tool-provider = "=0.15.45"
-cortexkit-role-step-transform-provider = "=0.5.1"
-cortexkit-role-budget = "=0.1.23"
-cortexkit-role-routing = "=0.10.18"
+cortexkit-role-llm-runner = "=0.10.102"
+cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-step-transform-provider = "=0.6.4"
+cortexkit-role-budget = "=0.1.26"
+cortexkit-role-routing = "=0.10.24"
 
 # Internal crates.
 mc-base = { path = "crates/mc-base" }

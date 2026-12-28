@@ -69,12 +69,18 @@ fn tracker_of(provider: subc_client_rs::CapabilityProvider) -> Option<CatalogAns
         CapabilityProvider::Running(_) | CapabilityProvider::Away(_) => {
             Some(CatalogAnswer::LimitsKnown)
         }
+        // The budget contract says a stopped tracker keeps its declaration,
+        // while a failed or stopped module that never declared never kept a limit.
         CapabilityProvider::NotOffered => Some(CatalogAnswer::CompleteWithoutProvider),
         // It never lists a stopped tracker, so waiting would never end.
         CapabilityProvider::OlderService => Some(CatalogAnswer::Legacy),
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "transport_spend_catalog_tests.rs"]
+mod catalog_tests;
 
 #[cfg(test)]
 mod tests {

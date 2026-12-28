@@ -53,7 +53,7 @@ cortexkit-log = { workspace = true }
 cortexkit-doctor = "=0.7.7"
 cortexkit-paths = { workspace = true }
 cortexkit-persona = { workspace = true }
-cortexkit-restore = "0.1.7"
+cortexkit-restore = "0.1.8"
 tracing = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
@@ -141,7 +141,7 @@ mc-search = { workspace = true, features = ["test-support"] }
 mc-summary = { workspace = true, features = ["test-support"] }
 mc-view = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-role-tool-provider-conformance = "=0.15.50"
+cortexkit-role-tool-provider-conformance = "=0.15.51"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
