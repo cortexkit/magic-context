@@ -257,7 +257,7 @@ fn ordinary_message_lane_and_fused_history_keep_their_fixture_output() {
         memory_reader: Default::default(),
         cutoff: 4,
         visible_messages: None,
-        visible_summaries: None,
+        visible_summaries: Vec::new(),
         seen: &BTreeMap::new(),
         memory_enabled: false,
         git_commits_enabled: false,

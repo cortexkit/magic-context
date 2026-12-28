@@ -15,6 +15,7 @@ pub(crate) mod background;
 pub(crate) mod lab;
 pub mod messages;
 pub mod rerank;
+pub(crate) mod retired_text;
 pub mod sources;
 pub(crate) mod stop;
 mod summary_words;
@@ -74,8 +75,9 @@ pub struct Scope<'a> {
     /// Without summaries, visibility follows the applied part edits rather
     /// than a single history boundary.
     pub visible_messages: Option<BTreeSet<i64>>,
-    /// Attribution for the applied history head, not an unconfirmed view.
-    pub visible_summaries: Option<&'a crate::summary::head::SummaryItems>,
+    /// The summaries that the applied view shows in full, by sequence; not
+    /// those of an unconfirmed view.
+    pub visible_summaries: Vec<i64>,
     /// The memory text the model's view shows in full, by memory id. A
     /// memory whose current text it shows is left out of the results.
     pub seen: &'a BTreeMap<i64, String>,
@@ -114,7 +116,8 @@ pub struct OwnedScope {
     memory_reader: MemoryReader,
     pub cutoff: i64,
     pub visible_messages: Option<BTreeSet<i64>>,
-    pub visible_summaries: Option<crate::summary::head::SummaryItems>,
+    /// The summaries that the applied view shows in full, by sequence.
+    pub visible_summaries: Vec<i64>,
     pub seen: BTreeMap<i64, String>,
     pub memory_enabled: bool,
     pub git_commits_enabled: bool,
@@ -133,7 +136,7 @@ impl OwnedScope {
             memory_reader: scope.memory_reader.clone(),
             cutoff: scope.cutoff,
             visible_messages: scope.visible_messages.clone(),
-            visible_summaries: scope.visible_summaries.cloned(),
+            visible_summaries: scope.visible_summaries.clone(),
             seen: scope.seen.clone(),
             memory_enabled: scope.memory_enabled,
             git_commits_enabled: scope.git_commits_enabled,
@@ -152,7 +155,7 @@ impl OwnedScope {
             memory_reader: self.memory_reader.clone(),
             cutoff: self.cutoff,
             visible_messages: self.visible_messages.clone(),
-            visible_summaries: self.visible_summaries.as_ref(),
+            visible_summaries: self.visible_summaries.clone(),
             seen: &self.seen,
             memory_enabled: self.memory_enabled,
             git_commits_enabled: self.git_commits_enabled,
@@ -1682,7 +1685,7 @@ mod tests {
                 memory_reader: Default::default(),
                 cutoff: 0,
                 visible_messages: None,
-                visible_summaries: None,
+                visible_summaries: Vec::new(),
                 seen: &seen,
                 memory_enabled,
                 git_commits_enabled: false,

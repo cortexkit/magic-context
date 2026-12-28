@@ -263,7 +263,7 @@ fn a_list_includes_memories_the_prompt_already_shows() {
         memory_reader: Default::default(),
         cutoff: i64::MAX,
         visible_messages: None,
-        visible_summaries: None,
+        visible_summaries: Vec::new(),
         seen: &baseline.seen,
         memory_enabled: true,
         git_commits_enabled: false,

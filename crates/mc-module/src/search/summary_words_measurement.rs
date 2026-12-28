@@ -81,7 +81,7 @@ fn compare_summary_search_and_time_the_backfill() {
         let mut scope = Scope {
             harness: "mock", session: "large", project: Some("project"),
             workspace: None, agent: None, memory_reader: Default::default(),
-            cutoff: 140_000, visible_messages: None, visible_summaries: None, seen: &seen,
+            cutoff: 140_000, visible_messages: None, visible_summaries: Vec::new(), seen: &seen,
             memory_enabled: false, git_commits_enabled: false, git_repository: None, semantic: None,
         };
         let mut worst = 0.0_f64;

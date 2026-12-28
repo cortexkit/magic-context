@@ -590,7 +590,11 @@ impl Session {
                 Some(pending) => pending.before.baseline.as_ref(),
                 None => self.baseline.as_ref(),
             }
-            .map(|head| &head.summary_items),
+            .into_iter()
+            .flat_map(|head| head.summary_items.iter())
+            .filter(|item| item.tier == 1)
+            .filter_map(|item| item.compartment_id.parse().ok())
+            .collect(),
             seen: self
                 .baseline
                 .as_ref()

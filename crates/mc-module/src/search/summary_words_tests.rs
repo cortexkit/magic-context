@@ -5,10 +5,7 @@ use serde_json::json;
 
 use super::super::{prepare, rerank, Hit};
 use super::*;
-use crate::{
-    context_db::ContextDb,
-    summary::head::{SummaryItem, SummaryItems},
-};
+use crate::context_db::ContextDb;
 
 fn scope(seen: &BTreeMap<i64, String>) -> Scope<'_> {
     Scope {
@@ -20,7 +17,7 @@ fn scope(seen: &BTreeMap<i64, String>) -> Scope<'_> {
         memory_reader: Default::default(),
         cutoff: 30,
         visible_messages: None,
-        visible_summaries: None,
+        visible_summaries: Vec::new(),
         seen,
         memory_enabled: false,
         git_commits_enabled: false,
@@ -85,12 +82,7 @@ fn word_only_summary_absorbs_message_hits_and_reranks_its_own_text() {
     assert!(matches!(message_only.pool.as_slice(), [Hit::Message(_)]));
     assert!(message_only.candidates()[0].contains("Raw hawthorn transcript excerpt."));
 
-    let shown = SummaryItems::new(vec![SummaryItem {
-        compartment_id: "7".into(),
-        tier: 1,
-        tokens: 10,
-    }]);
-    scope.visible_summaries = Some(&shown);
+    scope.visible_summaries = vec![7];
     let raw_still_found = prepare(
         &conn,
         &mut coverage,
@@ -140,19 +132,7 @@ fn summary_words_use_current_chat_scope_cutoff_dates_and_rendered_tier() {
         ),
         [42]
     );
-    let items = SummaryItems::new(vec![
-        SummaryItem {
-            compartment_id: "7".into(),
-            tier: 1,
-            tokens: 10,
-        },
-        SummaryItem {
-            compartment_id: "8".into(),
-            tier: 5,
-            tokens: 4,
-        },
-    ]);
-    scope.visible_summaries = Some(&items);
+    scope.visible_summaries = vec![7];
     assert_eq!(ids(&scope, None), [42]);
     let reply = prepare(
         &conn,

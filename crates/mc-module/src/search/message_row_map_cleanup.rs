@@ -385,7 +385,7 @@ fn repair(
         .execute(params![session, ordinal, rowid])?;
         fences.added.record(session, ordinal, mid, rowid);
     } else if state == MoveState::Retired {
-        crate::retire::delete::delete_retired_text(conn, rowid, &StorageId::stored(session))?;
+        super::retired_text::delete_retired_text(conn, rowid, &StorageId::stored(session))?;
     } else {
         conn.prepare_cached("DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2")?
             .execute(params![rowid, session])?;

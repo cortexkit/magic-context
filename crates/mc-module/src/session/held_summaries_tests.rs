@@ -304,12 +304,7 @@ fn a_search_goes_by_the_head_that_is_applied() {
     let (mut session, settings) = head(&dir);
     let seen = |session: &Session| {
         let empty = std::collections::BTreeMap::new();
-        let scope = session.search_scope(&settings, &empty);
-        let items = scope.visible_summaries.expect("a head");
-        items
-            .iter()
-            .map(|item| item.compartment_id.clone())
-            .collect::<Vec<_>>()
+        session.search_scope(&settings, &empty).visible_summaries
     };
     build(&mut session, &settings).expect("the first render");
     let first = seen(&session);
@@ -325,6 +320,39 @@ fn a_search_goes_by_the_head_that_is_applied() {
         &[],
     );
     assert_eq!(seen(&session).len(), 4);
+
+    // Keep summary 1 in full but show only the title of summary 2. Both
+    // stored summaries contain the query; only summary 2 should come back.
+    let head = Arc::make_mut(session.baseline.as_mut().unwrap());
+    let mut items = head.summary_items.to_vec();
+    items
+        .iter_mut()
+        .find(|item| item.compartment_id == "2")
+        .unwrap()
+        .tier = 5;
+    head.summary_items = crate::summary::head::SummaryItems::new(items);
+    let empty = std::collections::BTreeMap::new();
+    let scope = session.search_scope(&settings, &empty);
+    let search = session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            crate::search::prepare(
+                conn,
+                &mut Default::default(),
+                &scope,
+                &serde_json::json!({"query": "diagnostics", "sources": ["message"]}),
+                Some(10),
+            )
+        })
+        .unwrap();
+    assert_eq!(search.results(), 1);
+    assert!(
+        search.candidates()[0].contains("Work 2"),
+        "{:?}",
+        search.candidates()
+    );
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }

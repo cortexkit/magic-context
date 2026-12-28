@@ -49,14 +49,8 @@ pub(super) fn search(
             Some(name) => crate::storage_name::rows_through(conn, name)?,
             None => i64::MAX,
         };
-        let visible: Vec<i64> = scope
-            .visible_summaries
-            .into_iter()
-            .flat_map(|items| items.iter())
-            .filter(|item| item.tier == 1)
-            .filter_map(|item| item.compartment_id.parse().ok())
-            .collect();
-        let visible = serde_json::to_string(&visible).expect("summary sequences serialize");
+        let visible =
+            serde_json::to_string(&scope.visible_summaries).expect("summary sequences serialize");
         let mut stmt = conn.prepare_cached(statement())?;
         let mut read = |terms: String| -> rusqlite::Result<Vec<ChunkHit>> {
             if terms.is_empty() {
