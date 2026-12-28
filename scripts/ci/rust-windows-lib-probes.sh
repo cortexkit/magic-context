@@ -20,32 +20,30 @@ extract_executable() {
 }
 record extract-archive extract_executable
 if (( status != 0 )); then finish_windows_home "$status"; fi
-binary_path() {
+# The package whose library has a test, and that library's program.
+suite_of() {
     "$python" - "$logs/probe-inventory.json" "$1" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as inventory:
     suites = json.load(inventory)["rust-suites"]
-if set(suites) != {"mc-base", "mc-db", "mc-ports", "mc-search", "mc-module"}:
-    sys.exit("Expected mc-base, mc-db, mc-ports, mc-search and mc-module library test executables")
-print(suites[sys.argv[2]]["binary-path"])
+found = [(name, suite["binary-path"]) for name, suite in suites.items() if sys.argv[2] in suite["testcases"]]
+if len(found) != 1:
+    sys.exit(f"Expected one library with the test {sys.argv[2]}, found {len(found)} among {sorted(suites)}")
+print("|".join(found[0]))
 PY
 }
-module_exe=$(binary_path mc-module)
-db_exe=$(binary_path mc-db)
-module_exe=${module_exe//$'\r'/}
-db_exe=${db_exe//$'\r'/}
 runner="$PWD/scripts/ci/rust-windows-home.sh"
 
 run_probe() (
-    local limit=$1
+    local limit=$1 suite
     shift
-    local package=mc-module test_exe=$module_exe
-    case "$1" in context_db::*) package=mc-db; test_exe=$db_exe ;; esac
+    suite=$(suite_of "$1") || return
+    suite=${suite//$'\r'/}
     export MC_WINDOWS_TEST_CRATES="$workspace/crates"
-    cd "crates/$package" || return
-    bounded "$limit" bash "$runner" run-test "$test_exe" "$@"
+    cd "crates/${suite%%|*}" || return
+    bounded "$limit" bash "$runner" run-test "${suite#*|}" "$@"
 )
 
 probe() {

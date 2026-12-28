@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -392,8 +393,7 @@ while (( $# > 0 )); do
     shift
 done
 if [[ $subcommand == list ]]; then
-    printf '{"rust-suites":{"mc-base":{},"mc-ports":{},"mc-search":{},"mc-module":{"binary-path":"%s"},"mc-db":{"binary-path":"%s"}}}\\n' \
-        "$(command -v mc_module-0a1b2c3d4e5f6071.exe)" "$(command -v mc_db-0a1b2c3d4e5f6071.exe)"
+    cat "$GITHUB_WORKSPACE/probe-suites.json"
 fi
 if [[ $subcommand == run ]]; then
     test -z "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-}"
@@ -408,6 +408,15 @@ if [[ $subcommand == run ]]; then
     mc_module-0a1b2c3d4e5f6071.exe
 fi
 ''')
+    # The probes take each test's library from the inventory, so the fixture
+    # spreads the names that the script lists over two of them.
+    script = (checkout / "scripts/ci/rust-windows-lib-probes.sh").read_text(encoding="utf-8")
+    suites = {package: {"binary-path": "none", "testcases": {}} for package in ("mc-base", "mc-ports", "mc-search")}
+    for package, chosen in (("mc-module", False), ("mc-db", True)):
+        program = Path(env["PATH"].split(os.pathsep)[0]) / (package.replace("-", "_") + "-0a1b2c3d4e5f6071.exe")
+        names = [name for name in re.findall(r"^probe \S+ \S+ (\S+)", script, re.M) if name.startswith("context_db::") == chosen]
+        suites[package] = {"binary-path": str(program), "testcases": {name: {} for name in names}}
+    (checkout / "probe-suites.json").write_text(json.dumps({"rust-suites": suites}))
     (archive / "archive.tar.zst").write_bytes(b"mock archive")
     for file, manifest in (("archive.tar.zst", "archive.sha256"), ("cargo-nextest.exe", "cargo-nextest.sha256")):
         (archive / manifest).write_bytes(subprocess.check_output(["sha256sum", file], cwd=archive))
@@ -438,6 +447,23 @@ class FreshCheckoutTests(unittest.TestCase):
                         self.assertEqual((result.returncode, result.stdout), (0, "ran\n") if own else (2, ""), result.stderr)
                         if not own:
                             self.assertIn(f"Expected the test working directory {crates / package}", result.stderr)
+
+    def test_a_probe_whose_test_is_in_no_library_fails_by_name(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout, env, stub = windows_fixture(root, Path(scratch))
+            downloaded_archive_fixture(checkout, env, stub)
+            inventory = checkout / "probe-suites.json"
+            suites = json.loads(inventory.read_text())
+            tests = suites["rust-suites"]["mc-module"]["testcases"]
+            missing = next(name for name in tests if name.startswith("child_scopes::"))
+            del tests[missing]
+            inventory.write_text(json.dumps(suites))
+            result = subprocess.run(["bash", "scripts/ci/rust-windows-lib-probes.sh"], cwd=checkout,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            log = (checkout / "target/windows-rust-logs/probe-child-workdir.log").read_text()
+            self.assertIn(f"Expected one library with the test {missing}, found 0", log)
 
     def test_both_consumers_use_the_archive_without_the_image_compiler(self):
         root = Path(__file__).resolve().parents[2]
