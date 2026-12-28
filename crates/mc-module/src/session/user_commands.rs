@@ -59,7 +59,8 @@ fn flush_effect(summarized: bool, lands: Option<&str>) -> String {
         )
     } else {
         lands.map_or_else(
-            || "Lands queued drops and cleanup in one rebuild".into(),
+            // A newer document or profile, for example.
+            || "Brings what this chat is shown up to date in one rebuild".into(),
             |what| format!("Lands {what} in one rebuild"),
         )
     }
@@ -72,7 +73,7 @@ mod effect_tests {
     #[test]
     fn flush_effect_names_only_what_lands() {
         for (drops, cleanup, normal, summary) in [
-            (false, false, "Lands queued drops and cleanup in one rebuild", "Replaces the summarized messages with their summaries in one rebuild"),
+            (false, false, "Brings what this chat is shown up to date in one rebuild", "Replaces the summarized messages with their summaries in one rebuild"),
             (true, false, "Lands queued drops in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops in one rebuild"),
             (false, true, "Lands cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands cleanup in one rebuild"),
             (true, true, "Lands queued drops and cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"),
@@ -354,30 +355,25 @@ impl Session {
                 self.flush_memory_changes(view, planned)
             });
             let lands = landing(!queued.is_empty(), removed > queued_tokens);
-            preview.effect = Some(
-                if self.features.summarizer
-                    && self.baseline.is_none()
-                    && self.summaries_await_view()
-                {
-                    flush_effect(true, lands)
-                } else if self.baseline.is_none()
-                    && built
-                        .as_ref()
-                        .is_some_and(|(_, planned)| planned.next_baseline.is_some())
-                {
-                    format!(
-                        "Shows this chat its project's memories and documents{} in one rebuild",
-                        lands.map_or_else(String::new, |what| format!(", and lands {what}"))
-                    )
-                } else if memory_changes > 0 {
-                    format!(
-                        "Shows the changed memories{} in one rebuild",
-                        lands.map_or_else(String::new, |what| format!(" and lands {what}"))
-                    )
-                } else {
-                    flush_effect(false, lands)
-                },
-            );
+            preview.effect = Some(if self.features.summarizer && self.summaries_await_view() {
+                flush_effect(true, lands)
+            } else if self.baseline.is_none()
+                && built
+                    .as_ref()
+                    .is_some_and(|(_, planned)| planned.next_baseline.is_some())
+            {
+                format!(
+                    "Shows this chat its project's memories and documents{} in one rebuild",
+                    lands.map_or_else(String::new, |what| format!(", and lands {what}"))
+                )
+            } else if memory_changes > 0 {
+                format!(
+                    "Shows the changed memories{} in one rebuild",
+                    lands.map_or_else(String::new, |what| format!(" and lands {what}"))
+                )
+            } else {
+                flush_effect(false, lands)
+            });
             let mut facts = Vec::new();
             // A list of commands shows only the first fact beside the effect.
             if memory_changes > 0 {

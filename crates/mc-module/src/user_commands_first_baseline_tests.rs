@@ -97,6 +97,19 @@ async fn flush_shows_the_summaries_of_a_chat_that_never_had_a_view() {
         fact(&said, "Rewrites once") > fact(&said, "Cleanup removes"),
         "the whole prompt is written again"
     );
+
+    // A later summary is named too, although the chat has its head by now.
+    wrapup::publish(&mut session, &client, &settings, 21, 23).await;
+    assert!(session.baseline.is_some() && session.summaries_await_view());
+    let shown = preview(&mut session, &client, &settings, "flush").await;
+    assert!(
+        shown
+            .effect
+            .as_deref()
+            .unwrap()
+            .starts_with("Replaces the summarized messages with their summaries"),
+        "{shown:?}"
+    );
 }
 
 #[tokio::test]
