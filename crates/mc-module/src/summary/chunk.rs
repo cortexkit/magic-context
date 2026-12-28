@@ -1061,7 +1061,7 @@ fn render_user<'a>(
         })
         .collect();
     if let Some(last) = raw_texts.pop() {
-        raw_texts.push(crate::pre_user::without_stored_hint(last));
+        raw_texts.push(mc_base::hint_text::without_stored_hint(last));
     }
     let whole_text = raw_texts.join("\n");
     if is_relayed_wake(&whole_text) {

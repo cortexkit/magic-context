@@ -1,7 +1,7 @@
 use rusqlite::{named_params, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
-use crate::store::bind_unsigned;
+use mc_base::storage_values::bind_unsigned;
 
 use super::super::HistoryStretch;
 use super::child::{Text, WriteOutcome};

@@ -852,7 +852,7 @@ fn changes(baseline: &Baseline, inputs: &Inputs, hidden: &BTreeSet<i64>) -> Vec<
 }
 
 fn memory_delta_text(row: &Row) -> std::borrow::Cow<'_, str> {
-    crate::dreamer::tasks::keeper::until::append(row.content.as_str(), row.until.as_deref())
+    mc_db::memory_until::append(row.content.as_str(), row.until.as_deref())
 }
 
 /// One short line for a change whose full line does not fit: the shown

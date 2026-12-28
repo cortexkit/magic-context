@@ -664,7 +664,7 @@ async fn ordinary_publication_closes_one_stretch_and_writer_does_not_publish() {
             .query_row(
                 "SELECT count(*) FROM historian_runs WHERE run_kind = 'stretch'",
                 [],
-                |row| crate::store::read_unsigned::<u64>(row, 0)
+                |row| mc_base::storage_values::read_unsigned::<u64>(row, 0)
             )
             .unwrap()),
         1

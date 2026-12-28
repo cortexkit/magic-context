@@ -35,12 +35,12 @@ const RUNS: &str = "SELECT h.id,h.session_id,h.harness,h.chunk_start_ordinal,h.c
     AND h.chunk_start_ordinal IS NOT NULL AND h.chunk_end_ordinal IS NOT NULL";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Case, Recorded)> {
-    let end: u64 = crate::store::read_unsigned(row, 4)?;
+    let end: u64 = mc_base::storage_values::read_unsigned(row, 4)?;
     Ok((
         Case {
             session: row.get(1)?,
             harness: row.get(2)?,
-            from: crate::store::read_unsigned(row, 3)?,
+            from: mc_base::storage_values::read_unsigned(row, 3)?,
             until: end.saturating_add(1),
         },
         Recorded {
@@ -87,8 +87,8 @@ pub(super) fn recorded(conn: &Connection, case: &Case) -> rusqlite::Result<Optio
         params![
             case.session,
             case.harness,
-            crate::store::bind_unsigned(case.from)?,
-            crate::store::bind_unsigned(case.until - 1)?
+            mc_base::storage_values::bind_unsigned(case.from)?,
+            mc_base::storage_values::bind_unsigned(case.until - 1)?
         ],
         row,
     )
@@ -106,7 +106,7 @@ pub(super) fn published(
     });
     conn.prepare("SELECT title,content FROM compartments WHERE session_id=?1 AND harness=?2
         AND start_message>=?3 AND end_message<?4 AND id BETWEEN ?5 AND ?6 ORDER BY sequence")?
-        .query_map(params![case.session, case.harness, crate::store::bind_unsigned(case.from)?, crate::store::bind_unsigned(case.until)?, bounds.0, bounds.1], |row| {
+        .query_map(params![case.session, case.harness, mc_base::storage_values::bind_unsigned(case.from)?, mc_base::storage_values::bind_unsigned(case.until)?, bounds.0, bounds.1], |row| {
             Ok(serde_json::json!({"title":row.get::<_, String>(0)?,"text":row.get::<_, String>(1)?}))
         })?.collect()
 }

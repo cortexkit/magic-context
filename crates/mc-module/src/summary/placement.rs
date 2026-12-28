@@ -127,5 +127,5 @@ pub(crate) fn task_error_text() -> String {
 /// earlier. Without a schedule (a run asked for by hand) the caller's
 /// fallback stands and settling leaves the task not due by itself.
 pub(crate) fn next_schedule_wait_ms(schedule: &str, fallback_ms: i64) -> i64 {
-    crate::dreamer::cron::next_due(schedule, now_ms()).unwrap_or(fallback_ms)
+    mc_base::cron::next_due(schedule, now_ms()).unwrap_or(fallback_ms)
 }

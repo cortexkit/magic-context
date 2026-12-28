@@ -721,7 +721,7 @@ fn select_facts(
                AND NOT {closed}
              ORDER BY p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
-            closed = crate::retire::rows::closed_sql("p.source_session_id"),
+            closed = mc_db::closed_chats::closed_sql("p.source_session_id"),
             request =
                 "CASE WHEN json_valid(source.request_json) THEN source.request_json ELSE '{}' END"
         ))?
@@ -760,11 +760,11 @@ pub(crate) fn fact_blocks(
         let mut joined_text: String = row.get(5)?;
         if matches!(role.as_str(), "U" | "user") {
             for part in &mut parts {
-                if let std::borrow::Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(part) {
+                if let std::borrow::Cow::Owned(cleaned) = mc_base::hint_text::without_normalized_hint(part) {
                     *part = cleaned;
                 }
             }
-            joined_text = crate::pre_user::without_normalized_hint(&joined_text).into_owned();
+            joined_text = mc_base::hint_text::without_normalized_hint(&joined_text).into_owned();
         }
         Ok((
             row.get::<_, String>(0)?,
@@ -2812,7 +2812,7 @@ pub(crate) fn release_on_project_pack(
     })?;
     drop(reads);
     if !released.is_empty() {
-        db.changed(crate::app_read::Change::project_memories(project));
+        db.changed(mc_db::context_db::Change::project_memories(project));
     }
     for (session, facts) in released {
         log_release(&session, facts, RELEASED_ON_PACK_CHANGE);
@@ -2879,7 +2879,7 @@ pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()
     })?;
     for facts in released {
-        db.changed(crate::app_read::Change::project_memories(&facts.project));
+        db.changed(mc_db::context_db::Change::project_memories(&facts.project));
         log_release(&facts.session, facts.facts, facts.reason);
     }
     Ok(())
@@ -3009,7 +3009,7 @@ fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierRe
 /// The harness-switch rehearsal freezes this clock, so that its predicted and
 /// its real start decide alike.
 fn unclaimed_before() -> i64 {
-    crate::app_read::now_ms() as i64 - UNREACHABLE_MAX_AGE_MS
+    mc_base::wall_clock::app_read_ms() as i64 - UNREACHABLE_MAX_AGE_MS
 }
 
 /// An open stage an earlier module process built.

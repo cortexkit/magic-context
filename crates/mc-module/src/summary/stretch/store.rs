@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use crate::context_db::{
     compartment_row, ContextDb, StoredCompartment, COMPARTMENT_COLUMNS, CONTEXT_BUSY_TIMEOUT,
 };
-use crate::store::{bind_unsigned, read_optional_unsigned, read_unsigned};
+use mc_base::storage_values::{bind_unsigned, read_optional_unsigned, read_unsigned};
 
 use super::input::{fingerprint, input_piece, join_piece, writer_input};
 

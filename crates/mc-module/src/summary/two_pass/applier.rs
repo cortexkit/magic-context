@@ -160,7 +160,7 @@ fn record_in_scope(
     // A test-only seam freezes this clock, so that the harness-switch
     // rehearsal's predicted and committed release receipts have the same
     // timestamp; in production it is the wall clock.
-    let now = crate::app_read::now_ms() as i64;
+    let now = mc_base::wall_clock::app_read_ms() as i64;
     tx.execute(
         "INSERT INTO memory_decision_receipts(decision_key, project_path, fact_id, receipt_json, resolved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -357,8 +357,8 @@ fn fact_ordinals(tx: &Transaction, fact: i64) -> rusqlite::Result<Vec<(u64, u64)
     )?
     .query_map(params![fact], |row| {
         Ok((
-            crate::store::read_unsigned(row, 0)?,
-            crate::store::read_unsigned(row, 1)?,
+            mc_base::storage_values::read_unsigned(row, 0)?,
+            mc_base::storage_values::read_unsigned(row, 1)?,
         ))
     })?
     .collect()

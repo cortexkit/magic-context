@@ -238,7 +238,7 @@ fn date(
             .query_map([harness, session], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    crate::store::read_unsigned::<u64>(row, 1)?,
+                    mc_base::storage_values::read_unsigned::<u64>(row, 1)?,
                 ))
             })
             .map_err(|error| error.to_string())?;

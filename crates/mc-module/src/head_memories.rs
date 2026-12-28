@@ -17,11 +17,11 @@ use rusqlite::Connection;
 
 use crate::context_db::StoredMemory;
 use crate::count::{Counter, KeptCounts};
-use crate::dreamer::tasks::keeper::until;
 use crate::memory;
 use crate::memory_categories::Categories;
 use crate::memory_profile::Profile;
 use crate::memory_render::{select, Budget, Candidate, Decay, Level, Selection};
+use mc_db::memory_until as until;
 
 const DAY_MS: i64 = 86_400_000;
 /// A drifting memory loses half its weight in this long since it was last
