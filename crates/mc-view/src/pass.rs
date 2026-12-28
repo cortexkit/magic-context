@@ -86,7 +86,7 @@ pub fn signed_thinking_hold(
     signed_thinking_hold_in_view(entries, conditions, settings, signed_floor, || None)
 }
 
-pub(crate) fn signed_thinking_hold_in_view(
+pub fn signed_thinking_hold_in_view(
     entries: &[Entry],
     conditions: &Conditions,
     settings: &Settings,
@@ -121,7 +121,7 @@ pub fn heavy_signed_turn(
     heavy_signed_turn_in_view(entries, conditions, signed_floor, None)
 }
 
-pub(crate) fn heavy_signed_turn_in_view(
+pub fn heavy_signed_turn_in_view(
     entries: &[Entry],
     conditions: &Conditions,
     signed_floor: Option<u64>,

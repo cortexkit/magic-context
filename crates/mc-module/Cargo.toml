@@ -12,7 +12,7 @@ description = "Magic Context as a compaction provider for llm-runners (ck-mc)."
 # Opt-in measurement for the ignored large-store lock-budget test.
 context-db-timing = ["rusqlite/hooks", "mc-base/context-db-timing", "mc-db/context-db-timing", "mc-search/context-db-timing"]
 # Opt-in CPU attribution; ordinary builds compile the spans away.
-notice-cost-timing = ["mc-base/notice-cost-timing", "mc-search/notice-cost-timing"]
+notice-cost-timing = ["mc-base/notice-cost-timing", "mc-search/notice-cost-timing", "mc-view/notice-cost-timing"]
 # Serve agent-data moves by default. Off, a release build never serves
 # them, whatever MAGIC_CONTEXT_AGENT_DATA says; moves the journal already
 # records are enforced either way (see `agent_data::switch`).
@@ -41,6 +41,7 @@ mc-base = { workspace = true }
 mc-db = { workspace = true }
 mc-ports = { workspace = true }
 mc-search = { workspace = true }
+mc-view = { workspace = true }
 # The heap profiler behind `heap-profile`.
 dhat = { version = "0.3.3", optional = true }
 chrono = { workspace = true }
@@ -73,11 +74,6 @@ tempfile = { workspace = true }
 sha2 = { workspace = true }
 md5 = { workspace = true }
 base64 = "0.22"
-# The memory mural's PNG encoding (zlib), pure Rust.
-miniz_oxide = "0.8"
-# The memory mural draws a cue character its font lacks as the character's
-# compatibility decomposition (an accented letter as its base letter).
-unicode-normalization = "0.1.24"
 serde_jcs = { workspace = true }
 # Model tool calls and the edit to a person's message come through these
 # published contracts, each on a route of its own.
@@ -133,11 +129,13 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 
 [dev-dependencies]
 cortexkit-causes = "=0.1.3"
+miniz_oxide = "0.8"
 tracing-subscriber = { workspace = true }
 mc-base = { workspace = true, features = ["test-support"] }
 mc-db = { workspace = true, features = ["test-support"] }
 mc-ports = { workspace = true, features = ["test-support"] }
 mc-search = { workspace = true, features = ["test-support"] }
+mc-view = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-tool-provider-conformance = "=0.15.50"
 rusqlite = { workspace = true, features = ["trace"] }

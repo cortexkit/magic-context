@@ -103,26 +103,24 @@ pub(crate) use mc_base::git_command;
 /// memory to another harness on this computer.
 pub mod harness_switch;
 /// The memories a history head may show, and the one selection that picks them.
-pub mod head_memories;
+pub use mc_view::head_memories;
 mod health;
 #[cfg(test)]
 #[path = "../../../packages/dashboard/src-tauri/src/historian_telemetry.rs"]
 mod historian_telemetry_reader;
 pub mod import;
-pub mod index;
-pub mod injection;
 /// What a panic in work on a task of its own leaves behind.
 pub(crate) use mc_base::job_panic;
 pub use mc_base::js_text;
 pub use mc_db::keeper_protect;
-pub mod lanes;
+pub use mc_view::lanes;
+pub use mc_view::{index, injection};
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
 pub(crate) use mc_base::log_findings;
-pub(crate) use mc_base::markup;
-pub mod memory;
 /// The memory categories a session's profile declares.
 pub use mc_db::memory_categories;
+pub use mc_view::memory;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) use mc_db::memory_dates;
@@ -131,15 +129,15 @@ pub(crate) use mc_ports::memory_context;
 /// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]
 mod memory_desk_tests;
-/// The 0.49 head's memory selection, which tests compare against.
-#[cfg(test)]
-pub(crate) mod memory_legacy;
 pub use mc_db::memory_levels;
 pub use mc_db::memory_line;
+/// The 0.49 head's memory selection, which tests compare against.
+#[cfg(test)]
+pub(crate) use mc_view::memory_legacy;
 mod memory_pack_service;
 pub use mc_db::memory_profile;
 /// The selection a head's memory blocks show.
-pub(crate) mod memory_render;
+pub(crate) use mc_view::memory_render;
 #[cfg(test)]
 mod memory_render_sim_tests;
 pub mod memory_tool;
@@ -150,20 +148,18 @@ pub mod module;
 mod move_batches;
 pub mod move_in;
 pub mod move_renumber;
-pub(crate) use mc_db::moved_numbers;
-pub mod mural;
 pub use mc_base::neutral;
+pub(crate) use mc_db::moved_numbers;
+pub use mc_view::mural;
 pub mod notes;
 pub use mc_base::notice_cost_timing;
-pub mod nudges;
-pub mod pass;
+pub use mc_view::{nudges, pass};
 pub mod pre_user;
 pub use mc_db::preset;
 pub(crate) use mc_ports::prefrontal;
-pub mod project_docs;
-pub mod prompt_notes;
 pub use mc_ports::reads;
-pub mod reduce;
+pub use mc_view::reduce;
+pub use mc_view::{project_docs, prompt_notes};
 #[cfg(test)]
 mod rehearsal_test_support;
 pub mod rekey;
@@ -206,14 +202,14 @@ pub use mc_base::tool_timing;
 pub mod transport;
 pub use mc_search::upkeep;
 mod user_commands;
-pub use mc_ports::vault;
-pub mod view_builder;
 pub(crate) use mc_base::wall_clock;
 #[cfg(windows)]
 pub(crate) use mc_base::windows_file;
 pub(crate) use mc_base::write_lock_timing;
 pub use mc_db::workspace;
+pub use mc_ports::vault;
 pub(crate) use mc_ports::workspace_members;
+pub use mc_view::view_builder;
 
 pub use mc_base::MODULE_ID;
 

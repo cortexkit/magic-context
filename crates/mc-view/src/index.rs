@@ -177,24 +177,24 @@ fn refresh_counts(held: &mut Entry, new: &Entry) -> bool {
     changed
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many parts were read on this thread to find tag numbers.
-    pub(crate) static PARTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static PARTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The parts that carry the tag numbers a call named, by number.
 #[derive(Default)]
-pub(crate) struct Tagged<'a>(std::collections::HashMap<u64, (&'a Entry, &'a Part)>);
+pub struct Tagged<'a>(std::collections::HashMap<u64, (&'a Entry, &'a Part)>);
 
 impl<'a> Tagged<'a> {
-    pub(crate) fn get(&self, tag: u64) -> Option<(&'a Entry, &'a Part)> {
+    pub fn get(&self, tag: u64) -> Option<(&'a Entry, &'a Part)> {
         self.0.get(&tag).copied()
     }
 
     /// Look in `entries` for those of `tags` not found yet. The first part
     /// that carries a number is the one it names.
-    pub(crate) fn find_in(&mut self, entries: &'a [Entry], tags: &[u64]) {
+    pub fn find_in(&mut self, entries: &'a [Entry], tags: &[u64]) {
         let mut wanted: std::collections::HashSet<u64> = tags
             .iter()
             .copied()
@@ -205,7 +205,7 @@ impl<'a> Tagged<'a> {
                 if wanted.is_empty() {
                     return;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 PARTS_READ.set(PARTS_READ.get() + 1);
                 if let Some(tag) = part.tag.filter(|tag| wanted.remove(tag)) {
                     self.0.insert(tag, (entry, part));
@@ -318,12 +318,12 @@ impl Index {
     /// The trigger cache has its own change cursor. Readers of application
     /// data consume a separate cursor, so neither can hide an invalidation
     /// from the other.
-    pub(crate) fn summary_changes(&mut self) -> (u64, Option<u64>) {
+    pub fn summary_changes(&mut self) -> (u64, Option<u64>) {
         (self.app_identity, self.summary_changed.take())
     }
 
     /// The token family the held counts were made in.
-    pub(crate) fn token_family(&self) -> Option<&str> {
+    pub fn token_family(&self) -> Option<&str> {
         self.family.as_deref()
     }
 
@@ -345,7 +345,7 @@ impl Index {
 
     /// Share the held window with asynchronous readers without copying its
     /// entries. Later mutations copy only if a reader still holds a snapshot.
-    pub(crate) fn snapshot(&self) -> Arc<Vec<Entry>> {
+    pub fn snapshot(&self) -> Arc<Vec<Entry>> {
         self.entries.clone()
     }
 
@@ -657,7 +657,7 @@ impl Index {
         self.entries.iter().find_map(|entry| {
             crate::neutral::carried_parts(entry)
                 .find(|part| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     PARTS_READ.set(PARTS_READ.get() + 1);
                     part.tag == Some(tag)
                 })
@@ -667,7 +667,7 @@ impl Index {
 
     /// [`Index::find_tag`] for each of `tags` in one walk over the entries:
     /// a call can name a thousand of them.
-    pub(crate) fn find_tags(&self, tags: &[u64]) -> Tagged<'_> {
+    pub fn find_tags(&self, tags: &[u64]) -> Tagged<'_> {
         let mut tagged = Tagged::default();
         tagged.find_in(&self.entries, tags);
         tagged
@@ -692,7 +692,7 @@ impl Index {
             .collect()
     }
 
-    pub(crate) fn app_changes(&mut self) -> (u64, Vec<u64>, Option<u64>, Option<u64>) {
+    pub fn app_changes(&mut self) -> (u64, Vec<u64>, Option<u64>, Option<u64>) {
         (
             self.app_identity,
             std::mem::take(&mut self.app_changed).into_iter().collect(),
@@ -701,7 +701,7 @@ impl Index {
         )
     }
 
-    pub(crate) fn at(&self, ordinal: u64) -> Option<&Entry> {
+    pub fn at(&self, ordinal: u64) -> Option<&Entry> {
         ordinal
             .checked_sub(self.base)
             .and_then(|at| self.entries.get(at as usize))
@@ -1101,7 +1101,7 @@ mod tests {
     /// marked `numbers_unknown` with its tag gone and a new digest.
     fn transition() -> (Entry, Entry) {
         let raw: serde_json::Value = serde_json::from_str(include_str!(
-            "../testdata/compaction-0.4.5-numbers-unknown/numbers-unknown-transition.json"
+            "../../mc-module/testdata/compaction-0.4.5-numbers-unknown/numbers-unknown-transition.json"
         ))
         .unwrap();
         (

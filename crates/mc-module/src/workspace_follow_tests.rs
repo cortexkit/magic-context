@@ -60,7 +60,7 @@ fn docs_are_not_reread_for_a_flush_but_update_on_the_next_fold() {
 
     let reads = std::rc::Rc::new(std::cell::Cell::new(0));
     let observed = reads.clone();
-    crate::project_docs::tests::with_hook(
+    crate::project_docs::test_support::with_hook(
         move |_| observed.set(observed.get() + 1),
         || {
             session.render_flushed_head_for_test(&settings);

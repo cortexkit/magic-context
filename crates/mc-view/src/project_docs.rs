@@ -23,7 +23,7 @@ const PROJECT_DOC_FILES: [&str; 2] = ["ARCHITECTURE.md", "STRUCTURE.md"];
 const PROJECT_DOCS_DELIMITER: &str = "\n\n---\n\n";
 /// The most bytes one project document may hold; a larger one is left out
 /// whole. The curate tasks hold the workspace guidance to the same limit.
-pub(crate) const MAX_PROJECT_DOC_BYTES: u64 = 256 * 1024;
+pub const MAX_PROJECT_DOC_BYTES: u64 = 256 * 1024;
 
 /// The size the docs-upkeep task (`maintain-docs`) keeps the two documents
 /// within together, in the module's own tokens: every head carries both, so
@@ -95,8 +95,8 @@ fn open_checked_doc(path: &Path) -> Option<fs::File> {
     if !meta.is_file() || meta.len() > MAX_PROJECT_DOC_BYTES {
         return None;
     }
-    #[cfg(test)]
-    tests::BETWEEN_STAT_AND_OPEN.with(|hook| {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::BETWEEN_STAT_AND_OPEN.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
             hook(path);
         }
@@ -124,8 +124,8 @@ fn open_checked_doc(path: &Path) -> Option<fs::File> {
     if !before.is_regular() || before.len > MAX_PROJECT_DOC_BYTES {
         return None;
     }
-    #[cfg(test)]
-    tests::BETWEEN_STAT_AND_OPEN.with(|hook| {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::BETWEEN_STAT_AND_OPEN.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
             hook(path);
         }
@@ -160,9 +160,9 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 
 /// The modification time and size of each project document, `None` for one
 /// that isn't there: enough to tell whether they changed without reading them.
-pub(crate) type DocsState = [Option<(Option<std::time::SystemTime>, u64)>; 2];
+pub type DocsState = [Option<(Option<std::time::SystemTime>, u64)>; 2];
 
-pub(crate) fn docs_state(project_directory: &str) -> DocsState {
+pub fn docs_state(project_directory: &str) -> DocsState {
     PROJECT_DOC_FILES.map(|name| {
         let meta = fs::symlink_metadata(Path::new(project_directory).join(name)).ok()?;
         Some((meta.modified().ok(), meta.len()))
@@ -211,8 +211,27 @@ pub fn read_project_docs_canonical(project_directory: &str) -> ProjectDocs {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::{cell::RefCell, path::Path};
+
+    type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        /// Runs between the non-following check and the read open, where a racing writer can act.
+        pub(super) static BETWEEN_STAT_AND_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub fn with_hook<T>(hook: impl Fn(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+        BETWEEN_STAT_AND_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let result = body();
+        BETWEEN_STAT_AND_OPEN.with(|slot| *slot.borrow_mut() = None);
+        result
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     /// A scratch folder removed when dropped.
     struct TempDir(std::path::PathBuf);
 
@@ -237,24 +256,9 @@ pub(crate) mod tests {
         TempDir(dir)
     }
 
-    use super::*;
+    use super::{test_support::with_hook, *};
     use serde::Deserialize;
-    use std::cell::RefCell;
     use std::io::Write;
-
-    type Hook = Box<dyn Fn(&Path)>;
-
-    thread_local! {
-        /// Runs between the non-following check and the read open, where a racing writer can act.
-        pub(super) static BETWEEN_STAT_AND_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn with_hook<T>(hook: impl Fn(&Path) + 'static, body: impl FnOnce() -> T) -> T {
-        BETWEEN_STAT_AND_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-        let result = body();
-        BETWEEN_STAT_AND_OPEN.with(|slot| *slot.borrow_mut() = None);
-        result
-    }
 
     /// A doc swapped for a symlink after it was checked must not be followed into the
     /// prompt.
@@ -438,7 +442,7 @@ pub(crate) mod tests {
 
     #[test]
     fn project_docs_golden_matches_reference() {
-        let raw = include_str!("../testdata/project-docs-golden.json");
+        let raw = include_str!("../../mc-module/testdata/project-docs-golden.json");
         let golden: DocsGolden = serde_json::from_str(raw).expect("parse project-docs-golden.json");
         assert!(!golden.cases.is_empty());
         for (n, case) in golden.cases.iter().enumerate() {

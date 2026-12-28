@@ -1,0 +1,39 @@
+[package]
+name = "mc-view"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+notice-cost-timing = ["mc-base/notice-cost-timing"]
+test-support = []
+
+[dependencies]
+base64 = "0.22"
+cortexkit-compaction-view = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+mc-base = { workspace = true }
+mc-db = { workspace = true }
+mc-ports = { workspace = true }
+# The memory mural's PNG encoding (zlib), pure Rust.
+miniz_oxide = "0.8"
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_jcs = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+# The memory mural draws a cue character its font lacks as the character's
+# compatibility decomposition (an accented letter as its base letter).
+unicode-normalization = "0.1.24"
+
+[dev-dependencies]
+filetime = { workspace = true }
+mc-db = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

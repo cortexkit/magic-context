@@ -662,8 +662,10 @@ mod tests {
     /// The plugin's renderer and this one lay out and draw the same murals.
     #[test]
     fn layouts_and_pixels_match_the_plugins() {
-        let vectors: Vec<Vector> =
-            serde_json::from_str(include_str!("../../testdata/mural-vectors.json")).unwrap();
+        let vectors: Vec<Vector> = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/mural-vectors.json"
+        ))
+        .unwrap();
         assert!(!vectors.is_empty());
         for vector in vectors {
             let entries: Vec<Entry> = vector

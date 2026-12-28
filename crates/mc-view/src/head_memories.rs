@@ -27,13 +27,13 @@ const DAY_MS: i64 = 86_400_000;
 /// A drifting memory loses half its weight in this long since it was last
 /// met again. The simulation could not tell 90 days from 180; the gentler
 /// one drops less until verification confirms old memories again.
-pub(crate) const HALF_LIFE_MS: i64 = 180 * DAY_MS;
+pub const HALF_LIFE_MS: i64 = 180 * DAY_MS;
 /// A row the head may show: live, and not past its end. `?1` is the time the
 /// head is rendered at.
-pub(crate) const LIVE: &str =
+pub const LIVE: &str =
     "status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?1)";
 /// The columns [`Row::read`] reads, in order.
-pub(crate) const ROW_COLUMNS: &str = concat!(
+pub const ROW_COLUMNS: &str = concat!(
     "id, level, owner_id, category, origin_category, content,
     importance, status, authority, safety_critical, decay_class, last_seen_at, verified_at,
     expires_at, overrides_memory_id, source_project_id, superseded_by_memory_id,
@@ -78,7 +78,7 @@ pub struct Row {
 }
 
 impl Row {
-    pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    pub fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             level: row.get(1)?,
@@ -205,7 +205,7 @@ pub fn read_rows(
 }
 
 /// Same owners and liveness as the app's read, narrowed to the agent's pack.
-pub(crate) fn read_agent_rows(
+pub fn read_agent_rows(
     conn: &Connection,
     project: Option<&str>,
     workspace: Option<&str>,
@@ -216,7 +216,7 @@ pub(crate) fn read_agent_rows(
 }
 
 /// A workspace head has one additional owner, established at Setup.
-pub(crate) fn read_session_rows(
+pub fn read_session_rows(
     conn: &Connection,
     project: Option<&str>,
     workspace: Option<&str>,
@@ -239,7 +239,7 @@ pub(crate) fn read_session_rows(
 
 /// Whether [`read_session_rows`] would read any row. `reader` is its
 /// reader's [`sql_arg`](crate::memory_profile::visibility::Reader::sql_arg).
-pub(crate) fn any_session_row(
+pub fn any_session_row(
     conn: &Connection,
     project: Option<&str>,
     workspace: Option<&str>,
@@ -260,7 +260,7 @@ pub(crate) fn any_session_row(
 
 /// Scoped rows excluded before selection. Read alongside `read_rows` so a
 /// concurrent edit cannot count the same row as both visible and hidden.
-pub(crate) fn count_not_live(
+pub fn count_not_live(
     conn: &Connection,
     project: &str,
     workspace: Option<&str>,
@@ -276,12 +276,12 @@ pub(crate) fn count_not_live(
 /// A shown row that is now private is not a deletion. Do not generate any
 /// update for it, or name a private successor of a visible row.
 #[derive(Default)]
-pub(crate) struct DeltaRows {
+pub struct DeltaRows {
     pub gone: Vec<Row>,
     pub hidden: std::collections::BTreeSet<i64>,
 }
 
-pub(crate) fn rows_for_delta(
+pub fn rows_for_delta(
     conn: &Connection,
     ids: &[i64],
     reader: &crate::memory_profile::visibility::Reader,
@@ -326,7 +326,7 @@ pub fn classes_for(
     let profile = match crate::memory_profile::prompt_profile(context) {
         Ok(profile) => profile,
         Err(refusal) => {
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::head_memories",
                 ?refusal,
                 "ck-mc: the head ranks memories without decay classes"
             );
@@ -344,7 +344,7 @@ pub fn classes_for(
 }
 
 /// Each category id's decay class in `profile`.
-pub(crate) fn decay_classes(profile: &Profile) -> HashMap<String, String> {
+pub fn decay_classes(profile: &Profile) -> HashMap<String, String> {
     profile.body["categories"]
         .as_array()
         .into_iter()
@@ -371,7 +371,7 @@ pub(crate) fn decay(row: &Row, classes: &HashMap<String, String>) -> Decay {
 
 /// A shared budget for all memory levels: the configured memory budget plus
 /// the fixed user-profile budget.
-pub(crate) fn budget(memory_budget: u64, profile_budget: u64) -> Budget {
+pub fn budget(memory_budget: u64, profile_budget: u64) -> Budget {
     let total = memory_budget + profile_budget;
     Budget {
         total_tokens: total,
@@ -388,7 +388,7 @@ pub(crate) fn budget(memory_budget: u64, profile_budget: u64) -> Budget {
 }
 
 /// The block a level's memories are shown in.
-pub(crate) fn wrapper(level: Level) -> &'static str {
+pub fn wrapper(level: Level) -> &'static str {
     match level {
         Level::Global => "user-profile",
         Level::Workspace => "workspace-memory",
@@ -452,7 +452,7 @@ fn priced(row: &Row, level: Level, frame: &Frame, counter: Counter) -> Candidate
 
 /// The candidates `rows` give the rendering function. A row at a level the
 /// head has no block for is left out.
-pub(crate) fn candidates(
+pub fn candidates(
     rows: &[Row],
     classes: &HashMap<String, String>,
     counter: Counter,
@@ -462,7 +462,7 @@ pub(crate) fn candidates(
 
 /// A fit caller can leave while the tokenizer is still counting. Price the
 /// same rows as a fold, but check for a remaining caller between batches.
-pub(crate) fn candidates_while(
+pub fn candidates_while(
     rows: &[Row],
     classes: &HashMap<String, String>,
     counter: Counter,
@@ -489,7 +489,7 @@ pub(crate) fn candidates_while(
 }
 
 /// The memories a head shows, chosen from `rows` at `now`.
-pub(crate) fn choose(
+pub fn choose(
     rows: &[Row],
     classes: &HashMap<String, String>,
     counter: Counter,
@@ -551,3 +551,6 @@ pub fn render(
 #[cfg(test)]
 #[path = "head_memories_tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

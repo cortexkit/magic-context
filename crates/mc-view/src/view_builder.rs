@@ -28,7 +28,7 @@ use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};
 /// ([`ValidationCache::shared`]): the history head is usually among them,
 /// and it is the largest text a session holds.
 #[derive(Clone, Default)]
-pub(crate) struct ValidationCache {
+pub struct ValidationCache {
     inserts: Vec<Arc<Edit>>,
     hash_prefix: Vec<(Arc<Edit>, sha2::Sha256)>,
     hash_anchor: Option<String>,
@@ -36,7 +36,7 @@ pub(crate) struct ValidationCache {
 }
 
 impl ValidationCache {
-    pub(crate) fn prime(&mut self, entries: &[Entry], view: &View) {
+    pub fn prime(&mut self, entries: &[Entry], view: &View) {
         self.inserts = view
             .edits
             .iter()
@@ -131,7 +131,7 @@ impl ValidationCache {
         view
     }
 
-    pub(crate) fn encoded_size(&mut self, view: &View) -> usize {
+    pub fn encoded_size(&mut self, view: &View) -> usize {
         let mut header =
             serde_json::json!({"version":view.version,"checksum":view.checksum,"edits":[]});
         if let Some(anchor) = &view.built_through {
@@ -341,7 +341,7 @@ pub fn next_view(
     )
 }
 
-pub(crate) struct ViewPolicy<'a> {
+pub struct ViewPolicy<'a> {
     /// A runner serving its no-view fallback needs a fresh version even when
     /// the repaired edits are identical to the accepted view.
     pub force: bool,
@@ -360,7 +360,7 @@ pub(crate) struct ViewPolicy<'a> {
     pub cut_anchor: Option<&'a crate::index::CutAnchor>,
 }
 
-pub(crate) fn next_view_cached(
+pub fn next_view_cached(
     previous: Option<&View>,
     entries: &[Entry],
     new_ops: Vec<EditOp>,
@@ -380,7 +380,7 @@ pub(crate) fn next_view_cached(
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct RideDrops<'a> {
+pub struct RideDrops<'a> {
     pub parts: &'a [crate::lanes::PartKey],
     pub prefix_changes: bool,
 }
@@ -397,7 +397,7 @@ fn part_edit_target(op: &EditOp) -> Option<(&str, &str)> {
 }
 
 /// The parts that edits new in view `version` drop.
-pub(crate) fn dropped_at(edits: &[Edit], version: u64) -> HashSet<(&str, &str)> {
+pub fn dropped_at(edits: &[Edit], version: u64) -> HashSet<(&str, &str)> {
     edits
         .iter()
         .filter(|edit| edit.since == version && matches!(edit.op, EditOp::Drop { .. }))
@@ -406,13 +406,13 @@ pub(crate) fn dropped_at(edits: &[Edit], version: u64) -> HashSet<(&str, &str)> 
 }
 
 /// The parts a list of edits drops or replaces, whole messages included.
-pub(crate) struct EditedParts<'a> {
+pub struct EditedParts<'a> {
     parts: HashSet<(&'a str, &'a str)>,
     messages: HashSet<&'a str>,
 }
 
 impl<'a> EditedParts<'a> {
-    pub(crate) fn of(ops: impl Iterator<Item = &'a EditOp>) -> Self {
+    pub fn of(ops: impl Iterator<Item = &'a EditOp>) -> Self {
         let (mut parts, mut messages) = (HashSet::new(), HashSet::new());
         for op in ops {
             #[cfg(test)]
@@ -425,7 +425,7 @@ impl<'a> EditedParts<'a> {
         Self { parts, messages }
     }
 
-    pub(crate) fn contains(&self, mid: &str, part: &str) -> bool {
+    pub fn contains(&self, mid: &str, part: &str) -> bool {
         self.messages.contains(mid) || self.parts.contains(&(mid, part))
     }
 }
@@ -493,13 +493,13 @@ fn same_edit(a: &EditOp, b: &EditOp) -> bool {
 /// Stored identities the host never renders. Cut and insert anchors still
 /// use their transcript positions; only drops and replacements are barred.
 #[derive(Default)]
-pub(crate) struct OmittedTargets<'a> {
+pub struct OmittedTargets<'a> {
     parts: HashSet<(&'a str, &'a str)>,
     entries: HashSet<&'a str>,
 }
 
 impl<'a> OmittedTargets<'a> {
-    pub(crate) fn of(entries: &'a [Entry]) -> Self {
+    pub fn of(entries: &'a [Entry]) -> Self {
         let mut targets = Self::default();
         for entry in entries {
             let mut carried = false;
@@ -519,7 +519,7 @@ impl<'a> OmittedTargets<'a> {
         targets
     }
 
-    pub(crate) fn forbids(&self, op: &EditOp) -> bool {
+    pub fn forbids(&self, op: &EditOp) -> bool {
         match op {
             EditOp::Drop { mid, part: None } => self.entries.contains(mid.as_str()),
             _ => part_edit_target(op).is_some_and(|target| self.parts.contains(&target)),
@@ -527,7 +527,7 @@ impl<'a> OmittedTargets<'a> {
     }
 }
 
-pub(crate) fn next_view_with_riders(
+pub fn next_view_with_riders(
     previous: Option<&View>,
     entries: &[Entry],
     new_ops: Vec<EditOp>,

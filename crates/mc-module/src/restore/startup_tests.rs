@@ -9,7 +9,8 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::startup::{open_at, Boundary, STORE_UNREADABLE};
+use super::startup::{open_at, Boundary};
+use crate::causes::STORE_UNREADABLE;
 use crate::context_db::ContextDb;
 use crate::store::{Durable, Store};
 

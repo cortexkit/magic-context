@@ -349,16 +349,16 @@ fn wide_images(
 }
 
 #[derive(Default)]
-pub(crate) struct Plan {
-    pub(crate) ops: Vec<EditOp>,
-    pub(crate) parts: Vec<PartKey>,
+pub struct Plan {
+    pub ops: Vec<EditOp>,
+    pub parts: Vec<PartKey>,
     bounds: Vec<Bound>,
     removed: Vec<(usize, u64, usize)>,
     on_ride: bool,
 }
 
 impl Plan {
-    pub(crate) fn log(&self, session: &str, ride: bool, kept: impl Fn(&PartKey) -> bool) {
+    pub fn log(&self, session: &str, ride: bool, kept: impl Fn(&PartKey) -> bool) {
         let (items, bytes, without_size) = self
             .parts
             .iter()
@@ -382,7 +382,7 @@ impl Plan {
             .iter()
             .map(|limit| (limit.limit, limit.counted, limit.target))
             .collect();
-        tracing::info!(
+        tracing::info!(target: "mc_module::lanes::media",
             session, limits_counted_target = ?limits, items_removed = items,
             bytes_removed = bytes, unsized_removed = without_size,
             ride, media_over_limit = self.on_ride,
@@ -394,7 +394,7 @@ impl Plan {
 /// Why the media still in the request stay there, as `reason=items` for a log
 /// line: a runner that asked for fewer of them and got no view would otherwise
 /// ask again on every step without a trace of the cause.
-pub(crate) fn why_kept<'edit>(
+pub fn why_kept<'edit>(
     context: &Context<'_>,
     images: &Images<'_>,
     served: impl IntoIterator<Item = &'edit EditOp>,
@@ -484,7 +484,7 @@ pub(crate) fn why_kept<'edit>(
     line
 }
 
-pub(crate) fn has_limits(media: Option<&MediaLimits>) -> bool {
+pub fn has_limits(media: Option<&MediaLimits>) -> bool {
     media.is_some_and(|media| {
         media.count.is_some()
             || media.request_bytes.is_some()
@@ -496,14 +496,14 @@ pub(crate) fn has_limits(media: Option<&MediaLimits>) -> bool {
 }
 
 /// Whether an entry carries a tool result with images or other files.
-pub(crate) fn in_tool_result(entry: &Entry) -> bool {
+pub fn in_tool_result(entry: &Entry) -> bool {
     carried_parts(entry)
         .any(|part| matches!(&part.body, PartBody::Tool(tool) if !tool.attachments().is_empty()))
 }
 
 /// Whether the media that `served` leaves in the request have reached the
 /// point from which a rebuild removes a batch of them.
-pub(crate) fn nears_limit<'edit>(
+pub fn nears_limit<'edit>(
     index: &super::Index,
     limits: &MediaLimits,
     served: impl IntoIterator<Item = &'edit EditOp>,
@@ -539,11 +539,11 @@ pub(crate) fn nears_limit<'edit>(
     .is_empty()
 }
 
-pub(crate) fn can_plan(limits: Option<&MediaLimits>, ride: Option<&[MediaOver]>) -> bool {
+pub fn can_plan(limits: Option<&MediaLimits>, ride: Option<&[MediaOver]>) -> bool {
     has_limits(limits) || ride.is_some_and(|reports| reports.iter().any(|r| r.value.is_some()))
 }
 
-pub(crate) fn plan<'entry, 'edit>(
+pub fn plan<'entry, 'edit>(
     context: &Context<'entry>,
     images: &Images<'_>,
     limits: Option<&MediaLimits>,

@@ -903,7 +903,7 @@ fn missing_undo_folder_refuses_before_opening_either_store() {
         .open(&BTreeSet::new(), |_| panic!("a store was opened"))
         .err()
         .expect("an absent undo folder must refuse");
-    assert!(error.contains(super::KEPT_NOT_WRITTEN), "{error}");
+    assert!(error.contains(crate::causes::KEPT_NOT_WRITTEN), "{error}");
     let mut after = files(&f.backup);
     assert_eq!(
         after.remove("restored-refused.json").unwrap(),

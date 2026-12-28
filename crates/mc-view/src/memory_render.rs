@@ -139,26 +139,23 @@ pub fn select(candidates: &[Candidate], budget: &Budget, now_ms: i64) -> Selecti
 }
 
 /// Candidate positions in rank order, independent of the limit used to fill the pool.
-pub(crate) struct Ranked {
+pub struct Ranked {
     order: Vec<usize>,
-    pub(crate) hidden: Vec<i64>,
+    pub hidden: Vec<i64>,
 }
 
 impl Ranked {
-    pub(crate) fn rows<'a>(
-        &'a self,
-        candidates: &'a [Candidate],
-    ) -> impl Iterator<Item = &'a Candidate> {
+    pub fn rows<'a>(&'a self, candidates: &'a [Candidate]) -> impl Iterator<Item = &'a Candidate> {
         self.order.iter().map(|&index| &candidates[index])
     }
 
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn heap_bytes(&self) -> usize {
         self.order.capacity() * size_of::<usize>() + self.hidden.capacity() * size_of::<i64>()
     }
 }
 
-pub(crate) fn rank_candidates(candidates: &[Candidate], half_life_ms: i64, now_ms: i64) -> Ranked {
+pub fn rank_candidates(candidates: &[Candidate], half_life_ms: i64, now_ms: i64) -> Ranked {
     let shown = visible(candidates, now_ms);
     let visible_ids: HashSet<i64> = shown.iter().map(|&index| candidates[index].id).collect();
     let mut hidden: Vec<i64> = candidates
@@ -197,16 +194,13 @@ pub(crate) fn rank_candidates(candidates: &[Candidate], half_life_ms: i64, now_m
     }
 }
 
-pub(crate) struct Filled {
-    pub(crate) selection: Selection,
+pub struct Filled {
+    pub selection: Selection,
     /// Tokens charged to each level, including its category and block wrappers.
-    pub(crate) charged: [u64; 4],
+    pub charged: [u64; 4],
 }
 
-pub(crate) fn fill_ranked<'a>(
-    rows: impl Iterator<Item = &'a Candidate>,
-    budget: &Budget,
-) -> Filled {
+pub fn fill_ranked<'a>(rows: impl Iterator<Item = &'a Candidate>, budget: &Budget) -> Filled {
     let order: Vec<&Candidate> = rows.collect();
     let mut fill = Fill::new(budget.total_tokens);
     // 1. Critical rules first, inside their own slice, minus what the user
@@ -402,7 +396,7 @@ impl Fill {
 
 /// Count how full each level's minimum ran, for the simulation that sets
 /// the shares: the tokens each level's selected rows use.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn level_tokens(
     candidates: &[Candidate],
     selection: &Selection,

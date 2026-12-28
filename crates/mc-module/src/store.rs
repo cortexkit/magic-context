@@ -2667,7 +2667,7 @@ mod save_tests;
 /// The timed message `near` asks for among the times a session saved for the
 /// messages its transcript index let go (`app_read_message_index` in
 /// `sessions.db`), as its number and time, in one indexed query.
-fn saved_time_near(
+pub(crate) fn saved_time_near(
     conn: &Connection,
     (runner, harness, session): (&str, &str, &str),
     near: mc_db::summary_dates::Near,

@@ -24,7 +24,7 @@ use crate::neutral::{
 use crate::spoken::is_person_facing;
 use crate::tokens;
 
-pub(crate) mod media;
+pub mod media;
 
 /// A part, by message id and part id.
 pub type PartKey = (String, String);
@@ -623,7 +623,7 @@ pub use crate::neutral::normalize_tool_name;
 /// Whether an entry starts an actionable user turn: a person's message or
 /// another agent's task instructions. Attribution does not make an instruction
 /// a notice.
-pub(crate) fn starts_user_turn(entry: &Entry) -> bool {
+pub fn starts_user_turn(entry: &Entry) -> bool {
     entry.role == Role::User
         && entry.notice.is_none()
         && !has_carried_host_frames(entry)
@@ -807,7 +807,7 @@ pub(crate) fn reasoning_cost(entry: &Entry, reasoning: &[&Part]) -> u64 {
 }
 
 /// Keep app attribution and clearing on the same replay-cost precedence.
-pub(crate) fn reasoning_measure(entry: &Entry, reasoning: &[&Part]) -> (u64, &'static str) {
+pub fn reasoning_measure(entry: &Entry, reasoning: &[&Part]) -> (u64, &'static str) {
     if let Some(counted) = entry.reasoning_tokens {
         (counted.count, "runner")
     } else if let Some(reported) = generated_cost(entry) {
@@ -1352,7 +1352,7 @@ pub fn image_results(index: &Index, edited: &Edited) -> Vec<PartKey> {
     attachment_results(index, edited, false)
 }
 
-pub(crate) fn attachment_results(index: &Index, edited: &Edited, documents: bool) -> Vec<PartKey> {
+pub fn attachment_results(index: &Index, edited: &Edited, documents: bool) -> Vec<PartKey> {
     index
         .entries()
         .iter()
@@ -1617,7 +1617,7 @@ pub struct Emergency {
 
 /// A locally sized request with its fixed cost measured separately.
 #[derive(Clone, Copy)]
-pub(crate) struct SizedRequest {
+pub struct SizedRequest {
     pub prompt_tokens: u64,
     pub fixed_tokens: u64,
 }
@@ -1640,7 +1640,7 @@ pub fn emergency_drop(
     })
 }
 
-pub(crate) fn emergency_drop_excluding(
+pub fn emergency_drop_excluding(
     context: &Context,
     cutoff: Option<u64>,
     emergency: &Emergency,
@@ -1756,7 +1756,7 @@ pub(crate) fn emergency_drop_excluding(
 /// the reading itself, as its reported usage: that names it even when a later
 /// step ended without a reading. Where no reply carries it, the newest one
 /// with content is taken, as in the plugin (`tagsSinceReading`).
-pub(crate) fn first_after_reading(index: &Index, prompt_tokens: u64) -> Option<u64> {
+pub fn first_after_reading(index: &Index, prompt_tokens: u64) -> Option<u64> {
     let replies = || {
         index
             .entries()
@@ -1822,7 +1822,7 @@ fn emergency_reported_cost(context: &Context, emergency: &Emergency) -> (f64, f6
 }
 
 /// The last indexed `ctx_keep` call, which bounds the reach of its edit.
-pub(crate) fn keep_call(index: &Index) -> Option<&Entry> {
+pub fn keep_call(index: &Index) -> Option<&Entry> {
     index.entries().iter().rev().find(|entry| {
         crate::neutral::carried_parts(entry).any(|part| {
             matches!(&part.body,
@@ -1844,7 +1844,7 @@ pub fn keep_drops(
     keep_drops_with_notice_marks(context, kept, cutoff, true)
 }
 
-pub(crate) fn keep_drops_with_notice_marks(
+pub fn keep_drops_with_notice_marks(
     context: &Context,
     kept: &BTreeSet<PartKey>,
     cutoff: Option<u64>,
@@ -1885,14 +1885,15 @@ pub(crate) fn keep_drops_with_notice_marks(
     drops
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::neutral::part;
 
-    fn entry(ordinal: u64, role: Role, parts: Vec<Part>) -> Entry {
-        Entry::new(ordinal, format!("m{ordinal}"), role, 0, parts)
-    }
+    use super::test_support::{context, entry, index, read};
 
     #[test]
     #[ignore = "manual transcript scaling measurement"]
@@ -1938,45 +1939,6 @@ mod tests {
         }
     }
 
-    fn read(tag: u64, output_bytes: u64) -> Part {
-        part(
-            format!("p{tag}"),
-            Some(tag),
-            Seal::None,
-            PartBody::Tool(
-                ToolPart::new(
-                    format!("c{tag}"),
-                    "read",
-                    json!({"path": "b.rs"}),
-                    ToolStatus::Completed,
-                )
-                .with_output_bytes(output_bytes),
-            ),
-        )
-    }
-
-    /// Two identical reads in one message (tags 2 and 3), then reads of
-    /// 4,000 bytes (1,000 tokens) at tags 4, 5 and 6.
-    fn index() -> Index {
-        let text = |tag: u64| {
-            part(
-                format!("p{tag}"),
-                Some(tag),
-                Seal::None,
-                PartBody::Text { text: "Go.".into() },
-            )
-        };
-        let mut index = Index::default();
-        index.extend([
-            entry(1, Role::User, vec![text(1)]),
-            entry(2, Role::Assistant, vec![read(2, 40), read(3, 40)]),
-            entry(3, Role::Assistant, vec![read(4, 4_000)]),
-            entry(4, Role::Assistant, vec![read(5, 4_000)]),
-            entry(5, Role::Assistant, vec![read(6, 4_000)]),
-        ]);
-        index
-    }
-
     #[test]
     fn the_protected_tail_covers_the_floor_and_at_least_three_calls_and_the_heuristics_respect_it()
     {
@@ -1999,20 +1961,6 @@ mod tests {
         let duplicate = vec![(("m2".to_owned(), "p2".to_owned()), Shape::Whole)];
         assert_eq!(duplicate_lookups(&context, Some(4)), duplicate);
         assert_eq!(duplicate_lookups(&context, Some(2)), []);
-    }
-
-    fn context<'a>(
-        index: &'a Index,
-        edited: &'a Edited,
-        protected_tools: &'a BTreeMap<String, u64>,
-    ) -> Context<'a> {
-        Context {
-            index,
-            edited,
-            protected_tools,
-            keep_first_message: false,
-            signed_floor: None,
-        }
     }
 
     fn key(mid: &str, part: &str) -> PartKey {
@@ -2175,49 +2123,6 @@ mod tests {
         };
         assert_eq!(answered_images(&ctx, &images).1, [key("m2", "p")]);
         assert_eq!(image_results(&index, &edited), [key("m2", "p")]);
-    }
-
-    #[test]
-    fn ordinary_tool_view_and_chunk_stay_byte_identical() {
-        use crate::view_builder::{next_view_cached, ViewPolicy};
-        use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-
-        let index = index();
-        let (edited, tools) = (Edited::default(), BTreeMap::new());
-        let ctx = context(&index, &edited, &tools);
-        let (ops, _) = drop_ops(&ctx, &duplicate_lookups(&ctx, Some(4)));
-        let view = next_view_cached(
-            None,
-            index.entries(),
-            ops,
-            ViewPolicy {
-                rules: &ProviderRules::new(SignedParts::None, EditCost::Suffix),
-                version: 1,
-                built_through: Some("m5".into()),
-                new_signed: None,
-                signed_floor: None,
-                force: false,
-                cut_anchor: None,
-            },
-            |_| false,
-            &mut Default::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let chunk = crate::summary::chunk::build(
-            index.entries(),
-            10_000,
-            crate::count::Counter::for_model(None),
-        )
-        .unwrap();
-        assert_eq!(chunk.input, "Messages 1-5:\n\n[1] U: Go.\n[2-5] A: TC: read(b.rs) / TC: read(b.rs) / TC: read(b.rs) / TC: read(b.rs) / TC: read(b.rs)");
-        assert_eq!(
-            serde_json::to_string(&view).unwrap(),
-            concat!(
-                r#"{"version":1,"checksum":"af803744f200c99ff3abfff9788ff365947458aee8501be20fb2d3889bcf3e59","#,
-                r#""edits":[{"since":1,"op":"drop","mid":"m2","part":"p2"}],"built_through":"m5"}"#,
-            )
-        );
     }
 
     fn notice_text(tag: u64, bytes: usize) -> Entry {

@@ -562,7 +562,7 @@ pub struct State {
 
 /// The cadence an ordinary reminder advances when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Cadence {
+pub struct Cadence {
     last_level: Option<Level>,
     last_u: u64,
     last_fire_turn: Option<u64>,
@@ -591,7 +591,7 @@ fn refire_tokens(t: u64) -> u64 {
 }
 
 impl State {
-    pub(crate) fn cadence(&self) -> Cadence {
+    pub fn cadence(&self) -> Cadence {
         Cadence {
             last_level: self.last_level,
             last_u: self.last_u,
@@ -599,7 +599,7 @@ impl State {
         }
     }
 
-    pub(crate) fn restore_cadence(&mut self, cadence: Cadence) {
+    pub fn restore_cadence(&mut self, cadence: Cadence) {
         self.last_level = cadence.last_level;
         self.last_u = cadence.last_u;
         self.last_fire_turn = cadence.last_fire_turn;
@@ -715,7 +715,7 @@ fn shared_reminder_slots(measurement: &Measurement) -> (Map<String, Value>, usiz
 }
 
 /// The reminder of `kind` (one of [`BODIES`]) for this measurement.
-pub(crate) fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
+pub fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
     let (mut slots, hints) = shared_reminder_slots(measurement);
     slots.insert(
         "count".into(),
@@ -737,7 +737,7 @@ pub(crate) fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
 }
 
 /// The same reminder for a runner still holding a v2 plan.
-pub(crate) fn reminder_v2(kind: &str, measurement: &Measurement) -> TemplateUse {
+pub fn reminder_v2(kind: &str, measurement: &Measurement) -> TemplateUse {
     let (mut slots, hints) = shared_reminder_slots(measurement);
     slots.insert(
         "count".into(),
@@ -759,7 +759,7 @@ pub(crate) fn reminder_v2(kind: &str, measurement: &Measurement) -> TemplateUse 
 }
 
 /// The same reminder as an older runner plan renders it.
-pub(crate) fn reminder_v1(kind: &str, measurement: &Measurement) -> TemplateUse {
+pub fn reminder_v1(kind: &str, measurement: &Measurement) -> TemplateUse {
     let (mut slots, hints) = shared_reminder_slots(measurement);
     let variant = match measurement.outputs {
         0 => "zero",
@@ -1177,7 +1177,7 @@ mod tests {
             .map(|t| format!("{} {}", t.id, template_digest(t)))
             .collect();
         actual.sort_unstable();
-        let pinned = include_str!("../testdata/reduce-reminder-v1-pins.txt");
+        let pinned = include_str!("../../mc-module/testdata/reduce-reminder-v1-pins.txt");
         assert_eq!(pinned.lines().count(), 75);
         assert_eq!(
             actual.len(),

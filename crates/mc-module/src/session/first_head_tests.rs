@@ -242,7 +242,7 @@ fn a_chat_with_nothing_to_show_reads_its_documents_once() {
     std::fs::write(&doc, [0xff, 0xfe]).unwrap();
     let reads = std::rc::Rc::new(std::cell::Cell::new(0));
     let observed = reads.clone();
-    crate::project_docs::tests::with_hook(
+    crate::project_docs::test_support::with_hook(
         move |_| observed.set(observed.get() + 1),
         || {
             for _ in 0..3 {

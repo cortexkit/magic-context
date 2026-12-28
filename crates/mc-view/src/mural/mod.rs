@@ -169,7 +169,7 @@ pub fn read_cues(conn: &Connection, ids: &[i64]) -> rusqlite::Result<HashMap<i64
 
 /// Prepare the current cues in mural order, if there are enough. A fold
 /// only needs the entries it left out. A fit read keeps them for any limit.
-pub(crate) fn covered_entries(
+pub fn covered_entries(
     memories: &[StoredMemory],
     cues: &HashMap<i64, Cue>,
     left_out: Option<&HashSet<i64>>,
@@ -186,7 +186,7 @@ pub(crate) fn covered_entries(
 }
 
 /// The layout can omit entries whose cues the font cannot draw.
-pub(crate) fn plan_entries(entries: &[Entry]) -> Option<render::Plan> {
+pub fn plan_entries(entries: &[Entry]) -> Option<render::Plan> {
     if entries.is_empty() {
         return None;
     }

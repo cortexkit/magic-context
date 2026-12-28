@@ -2204,6 +2204,7 @@ dependencies = [
  "mc-ports",
  "mc-search",
  "mc-tokenizer",
+ "mc-view",
  "md5",
  "miniz_oxide 0.8.9",
  "nix",
@@ -2229,7 +2230,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "unicode-normalization",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
@@ -2315,6 +2315,31 @@ name = "md5"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
+
+[[package]]
+name = "mc-view"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cortexkit-compaction-view",
+ "cortexkit-role-compaction",
+ "cortexkit-role-llm-runner 0.10.94",
+ "filetime",
+ "mc-base",
+ "mc-db",
+ "mc-ports",
+ "miniz_oxide 0.8.9",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "memchr"

@@ -289,7 +289,7 @@ fn date(
     let times = crate::summary::dates::StoredTimes {
         saved: |near| {
             let (saved, runner) = (saved?, runner.as_deref()?);
-            crate::summary::dates::saved_time_near(saved, (runner, harness, session), near)
+            crate::store::saved_time_near(saved, (runner, harness, session), near)
         },
         searched: |near| crate::summary::dates::search_time_near(conn, &name, near),
     };

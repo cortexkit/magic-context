@@ -9,7 +9,7 @@ use cortexkit_role_compaction::read::{Entry, Role};
 
 use crate::lanes::{self, PartKey};
 
-pub(crate) enum Stamp {
+pub enum Stamp {
     Queue(PartKey),
     AcknowledgeOnly,
     Skip(&'static str),
@@ -20,7 +20,7 @@ pub(crate) enum Stamp {
 /// Classify a resolved tag for `ctx_reduce` and for reminders about what it
 /// could queue. A part can count toward the tool's acknowledgement without
 /// changing the queue: it was already queued, processed, or kept in place.
-pub(crate) fn classify_stamp(
+pub fn classify_stamp(
     entry: &Entry,
     part: &Part,
     cut: Option<u64>,

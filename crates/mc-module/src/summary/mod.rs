@@ -40,6 +40,10 @@ pub mod two_pass;
 pub mod validate;
 
 #[cfg(test)]
+mod head_memories_joined_tests;
+#[cfg(test)]
+mod lanes_joined_tests;
+#[cfg(test)]
 mod line_replay_tests;
 #[cfg(test)]
 mod line_tests;
