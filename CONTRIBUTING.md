@@ -21,8 +21,8 @@ The gate is **enforced by draft conversion**: an unapproved PR is converted to a
 draft when it is opened or marked ready for review. It posts one comment and
 updates that comment on later runs. When a maintainer labels the linked issue
 `design-approved`, the gate marks waiting drafts ready for review.
-This repository is private today: no required branch-protection check is
-configured; the required-check half must wait until the repository is public.
+No branch-protection rule requires the check, so a maintainer looks at it before
+merging.
 
 Maintainer and automation branches in this repository are exempt from the gate;
 fork branches never are. Adding or removing a label re-runs the gate.
