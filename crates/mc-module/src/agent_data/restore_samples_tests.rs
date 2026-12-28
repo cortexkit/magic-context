@@ -1,4 +1,4 @@
-//! The archive and restore samples of `mc-agent-data-archive-v1.2`, recorded
+//! The archive and restore samples of `mc-agent-data-archive-v1.3`, recorded
 //! from the real handlers so the files cannot drift from what ck-mc sends.
 
 use super::restore::{
@@ -8,7 +8,7 @@ use super::*;
 
 use crate::agent_data::sample_files as files;
 
-pub(super) const FOLDER: &str = "testdata/mc-agent-data-archive-v1.2";
+pub(super) const FOLDER: &str = "testdata/mc-agent-data-archive-v1.3";
 pub(super) const PREFIXES: &[&str] = &["service-", "archive-", "restore-"];
 
 const SESSION: &str = "sample-head";

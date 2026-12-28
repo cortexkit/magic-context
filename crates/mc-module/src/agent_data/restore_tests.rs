@@ -993,16 +993,14 @@ async fn the_previous_build_reads_every_journal_a_restore_writes() {
     }
 }
 
-/// Every sample recorded before 0.4.2 (`mc-agent-data-samples-v4`, the wire
-/// samples included) decodes with this build's contract types and encodes
-/// back to the same members: without `sourceCutId` and `formats` the wire is
-/// unchanged.
+/// Every plain-move sample decodes and re-encodes with the same members,
+/// including the wire samples without `sourceCutId` and `formats`.
 #[test]
-fn the_samples_before_0_4_2_read_back_unchanged() {
+fn the_plain_move_samples_read_back_unchanged() {
     use crate::agent_data::sample_files as files;
 
     let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/mc-agent-data-samples-v4");
+        .join("testdata/mc-agent-data-samples-v5");
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

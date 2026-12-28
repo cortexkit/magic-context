@@ -38,7 +38,7 @@ async fn agent_data_samples_v1_service() {
     let (_directory, host) = Stand::with_store();
     let service = Service::new(true);
     // The v3 files record the 0.4.0 wire. This build's describe differs from
-    // that reply only by `formats`, which mc-agent-data-archive-v1.2 records.
+    // that reply only by `formats`, which the archive set records.
     let body = samples.request(
         "service-describe-runner",
         contract::ops::DESCRIBE,
@@ -178,7 +178,7 @@ async fn agent_data_samples_v1_service() {
     samples.finish("service-");
 }
 
-/// `describe` with `formats`, for `mc-agent-data-archive-v1.2`: the main
+/// `describe` with `formats`, for `mc-agent-data-archive-v1.3`: the main
 /// sample with both runner owners ready, which declares every ref kind the
 /// archive and restore samples name, and the Broca-only reply beside it.
 #[tokio::test]
@@ -214,7 +214,7 @@ async fn agent_data_archive_samples_v1_describe() {
         assert_eq!(reply["ref_kinds"], kinds, "{name}");
     }
     samples.finish_in(
-        "testdata/mc-agent-data-archive-v1.2",
+        "testdata/mc-agent-data-archive-v1.3",
         &["service-"],
         &["service-", "archive-", "restore-"],
     );
@@ -241,7 +241,7 @@ fn agent_data_archive_samples_v1_request_ref_kinds_are_declared() {
         }
     }
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/mc-agent-data-archive-v1.2");
+        .join("testdata/mc-agent-data-archive-v1.3");
     let read = |name: &str| -> Value {
         serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
     };

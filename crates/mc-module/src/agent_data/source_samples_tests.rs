@@ -4,13 +4,29 @@ use super::*;
 
 use crate::agent_data::sample_files as files;
 
-#[tokio::test]
-async fn agent_data_samples_v1_source() {
-    let mut samples = files::Samples::default();
+async fn sample_source() -> Fixture {
     let fixture = Fixture::new();
     seed(&fixture.conn(), "sample-head", "content");
     fixture.bind("sample-head");
     fixture.settle("sample-head").await;
+    fixture
+}
+
+pub(in super::super) async fn sample_snapshot_at_123(cut: &str) -> snapshot::Encoded {
+    let fixture = sample_source().await;
+    fixture.prepare(cut, &["sample-head"]).await.unwrap();
+    let session = key("sample-head");
+    let file = source::snapshot_file(&fixture.db, cut, &source::session_ref(&session));
+    let current = snapshot::decode(&std::fs::read(file).unwrap()).unwrap();
+    // Migration 124 did not change carried rows. The published digest checks
+    // that encoding those rows with the 123 header recreates the old payload.
+    snapshot::encode(&session, 123, &current.rows)
+}
+
+#[tokio::test]
+async fn agent_data_samples_v1_source() {
+    let mut samples = files::Samples::default();
+    let fixture = sample_source().await;
     let params = cut_params(CUT, &["sample-head"]);
     samples.request("source-prepare", "agent_data.prepare", params.clone());
     let prepared = fixture.prepare(CUT, &["sample-head"]).await.unwrap();

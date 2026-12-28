@@ -1,0 +1,52 @@
+{
+  "archive": true,
+  "external": false,
+  "formats": {
+    "reads": [
+      "mc-agent-data-session/1+context.db/113",
+      "mc-agent-data-session/1+context.db/114",
+      "mc-agent-data-session/1+context.db/115",
+      "mc-agent-data-session/1+context.db/116",
+      "mc-agent-data-session/1+context.db/117",
+      "mc-agent-data-session/1+context.db/118",
+      "mc-agent-data-session/1+context.db/119",
+      "mc-agent-data-session/1+context.db/120",
+      "mc-agent-data-session/1+context.db/121",
+      "mc-agent-data-session/1+context.db/122",
+      "mc-agent-data-session/1+context.db/123",
+      "mc-agent-data-session/1+context.db/124"
+    ],
+    "writes": {
+      "antigravity-session": "mc-agent-data-session/1+context.db/124",
+      "broca-session": "mc-agent-data-session/1+context.db/124",
+      "claude-code-session": "mc-agent-data-session/1+context.db/124",
+      "opencode2-session": "mc-agent-data-session/1+context.db/124",
+      "pi-session": "mc-agent-data-session/1+context.db/124"
+    }
+  },
+  "ref_kinds": [
+    "broca-session",
+    "opencode2-session",
+    "pi-session",
+    "claude-code-session",
+    "antigravity-session"
+  ],
+  "stores": [
+    {
+      "name": "session-history",
+      "sync_class": "agent"
+    },
+    {
+      "name": "session-state",
+      "sync_class": "machine_local"
+    },
+    {
+      "name": "project-memory",
+      "sync_class": "shared_merged"
+    },
+    {
+      "name": "indexes",
+      "sync_class": "machine_local"
+    }
+  ]
+}

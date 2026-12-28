@@ -74,7 +74,7 @@ impl Samples {
 
     pub fn finish(self, prefix: &str) {
         self.finish_in(
-            "testdata/mc-agent-data-samples-v4",
+            "testdata/mc-agent-data-samples-v5",
             &[prefix],
             &["wire-", "service-", "receiver-", "source-"],
         );

@@ -1,0 +1,13 @@
+{
+  "method": "agent_data.release",
+  "params": {
+    "archive": "112233445566778899aabbccddeeff00",
+    "cutId": "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15",
+    "refs": [
+      {
+        "ref": "sample-head",
+        "ref_kind": "pi-session"
+      }
+    ]
+  }
+}

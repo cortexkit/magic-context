@@ -1,0 +1,103 @@
+use super::restore::seal_snapshot;
+use super::*;
+
+const SESSION: &str = "sample-head";
+
+fn snapshot_at_123(cut: &str, seed: impl FnOnce(&Connection)) -> snapshot::Encoded {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(ContextDb::create_for_tests(&path).unwrap());
+    crate::context_db::rollback_context_124(&path).unwrap();
+    let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
+    seed(&conn);
+    let session = key(SESSION);
+    source::reserve(&mut conn, &session, &format!("agent-data:{cut}"))
+        .unwrap()
+        .unwrap();
+    let old = snapshot::read(&mut conn, &session).unwrap();
+    assert_eq!(old.header.schema_version, 123);
+    old
+}
+
+#[tokio::test]
+async fn imports_and_installs_the_published_v4_move_from_schema_123() {
+    let reply: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-samples-v4/source-prepare-reply.json"
+    ))
+    .unwrap();
+    let request: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-samples-v4/source-prepare-request.json"
+    ))
+    .unwrap();
+    let params = &request["params"];
+    let cut = params["cutId"].as_str().unwrap();
+    let old = super::super::agent_data_source_tests::samples::sample_snapshot_at_123(cut).await;
+    let item = &reply["items"][0];
+    assert_eq!(item["digest"], sha256(&old.bytes));
+    assert_eq!(item["endOffset"], old.bytes.len());
+    assert_eq!(item["format"], "mc-agent-data-session/1+context.db/123");
+    let (_, receiver) = machines(&[SESSION]);
+    seal_snapshot(&receiver.shared, cut, SESSION, &old.bytes);
+    let imported = receiver
+        .call("agent_data.import", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(imported["items"][0]["digest"], item["digest"]);
+    receiver
+        .call("agent_data.activate", params.clone())
+        .await
+        .unwrap();
+    let (summaries, text): (i64, String) = receiver.conn().query_row(
+        "SELECT count(*), min(content) FROM compartments WHERE session_id = ?1 AND harness = ?2",
+        [SESSION, HARNESS], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((summaries, text.as_str()), (2, "content"));
+    assert_eq!(receiver.status(cut).await, "activated");
+}
+
+#[tokio::test]
+async fn restores_the_published_v1_2_archive_from_schema_123() {
+    let request: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-archive-v1.2/restore-import-request.json"
+    ))
+    .unwrap();
+    let reply: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-archive-v1.2/restore-import-reply.json"
+    ))
+    .unwrap();
+    let activate: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-archive-v1.2/restore-activate-request.json"
+    ))
+    .unwrap();
+    let params = &request["params"];
+    let cut = params["cutId"].as_str().unwrap();
+    let archive_cut = params["sourceCutId"].as_str().unwrap();
+    let old = snapshot_at_123(archive_cut, |conn| seed(conn, SESSION, PROJECT));
+    assert_eq!(reply["items"][0]["digest"], sha256(&old.bytes));
+    let (_, receiver) = machines(&[SESSION]);
+    seal_snapshot(&receiver.shared, cut, SESSION, &old.bytes);
+    assert_eq!(
+        receiver
+            .call("agent_data.import", params.clone())
+            .await
+            .unwrap(),
+        reply
+    );
+    assert_eq!(
+        receiver
+            .call("agent_data.activate", activate["params"].clone())
+            .await
+            .unwrap(),
+        json!({})
+    );
+    let note: String = receiver
+        .conn()
+        .query_row(
+            "SELECT content FROM notes WHERE session_id = ?1 AND harness = ?2",
+            [SESSION, HARNESS],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(note, "a note");
+    assert_eq!(receiver.status(cut).await, "activated");
+}

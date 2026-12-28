@@ -293,7 +293,7 @@ struct Fixture {
 }
 
 #[path = "source_samples_tests.rs"]
-mod samples;
+pub(super) mod samples;
 
 #[path = "source_retire_tests.rs"]
 mod retire;
