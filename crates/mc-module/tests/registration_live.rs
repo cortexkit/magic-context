@@ -337,10 +337,12 @@ impl Registered {
     }
 
     async fn sync_scopes(&self, generation: u64, scopes: Vec<subc_protocol::scope::ScopeRecord>) {
-        let body = serde_json::to_vec(&subc_control::ModuleControlRequestFromModule::ScopeSync {
-            generation,
-            scopes,
-        })
+        let body = serde_json::to_vec(
+            &subc_protocol::session::ModuleControlRequestFromModule::ScopeSync {
+                generation,
+                scopes,
+            },
+        )
         .unwrap();
         let frame = Frame::build(
             FrameType::Request,
