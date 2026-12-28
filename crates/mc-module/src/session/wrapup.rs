@@ -448,6 +448,37 @@ impl Session {
         }
     }
 
+    /// Nothing between the newest summary and the wrap-up's end has a line to
+    /// summarize, as a run up to `until` found. Asking again can't change
+    /// that, so the wrap-up ends at that summary, and those messages stay as
+    /// they are. `false` when the wrap-up reaches past `until`, or the chat
+    /// has no summary to end at.
+    pub(super) fn end_wrapup_at_summaries(&mut self, until: u64, now: i64) -> bool {
+        let Some(newest) = self.summaries.last() else {
+            return false;
+        };
+        let (through, last_mid) = (newest.end_message as u64, newest.end_message_id.clone());
+        let Some(target) = self
+            .wrapup_target
+            .as_mut()
+            .filter(|target| target.until == until)
+        else {
+            return false;
+        };
+        target.until = through + 1;
+        target.last_mid = last_mid;
+        if let Some(retry) = &mut self.wrapup_retry {
+            retry.published(now);
+        }
+        tracing::info!(
+            session = %self.key.session,
+            through_ordinal = through,
+            "ck-mc: a wrap-up ends at the newest summary; the messages after it hold nothing to summarize"
+        );
+        self.advance_wrapup(false, now);
+        true
+    }
+
     pub(super) fn advance_wrapup(&mut self, published: bool, now: i64) {
         // Consume attribution only after storage succeeds, including when a
         // child was reattached rather than started by this process.

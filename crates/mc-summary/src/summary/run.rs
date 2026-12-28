@@ -311,7 +311,7 @@ pub async fn run_tracked<C: RunnerClient + Router>(
                 telemetry.reply(&summary.validated);
                 summary.telemetry = Some(telemetry);
             }
-            Ok(None) => telemetry.ended_early(None),
+            Ok(None) | Err(SummaryError::NothingToShow { .. }) => telemetry.ended_early(None),
             Err(error) => telemetry.ended_early(Some(error)),
         }
     }
@@ -385,6 +385,9 @@ async fn run_inner<C: RunnerClient + Router>(
         })?;
     if entries.is_empty() {
         return Ok(None);
+    }
+    if super::chunk::prints_nothing(&entries) {
+        return Err(SummaryError::NothingToShow { until: job.until });
     }
     let prompts = SummaryPrompts::for_context(job.memory_context.as_ref())?;
     // The references the prompt shows are chosen on the summaries' index
@@ -812,6 +815,10 @@ pub enum SummaryError {
     },
     /// An ended run with the runner's structured failure and reason.
     RunFailed(RunFailure),
+    /// The messages before `until` were read, but none has a line that a
+    /// summarizer sees, such as an answer that only says "sent". No model was
+    /// asked, and asking again changes nothing until there are new messages.
+    NothingToShow { until: u64 },
 }
 
 impl std::fmt::Display for SummaryError {
@@ -850,6 +857,9 @@ impl std::fmt::Display for SummaryError {
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
             Self::PackChanged => f.write_str("pack changed"),
             Self::SessionStopped(_) => f.write_str("the session stopped the summary"),
+            Self::NothingToShow { .. } => {
+                f.write_str("the messages hold nothing for a summarizer to read")
+            }
         }
     }
 }
@@ -1055,6 +1065,8 @@ impl From<SummaryError> for Failure {
             | SummaryError::NoModel { error, .. }
             | SummaryError::RetryableSend { error, .. } => Self::Failed(error),
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
+            // Known before any send, so no send ends with it.
+            SummaryError::NothingToShow { .. } => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::StoppedBeforeSend | SummaryError::PackChanged => {
                 Self::Stopped(Box::new(error))

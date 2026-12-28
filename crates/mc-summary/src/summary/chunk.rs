@@ -922,6 +922,14 @@ pub(super) fn render_entry(entry: &Entry) -> Option<(char, Vec<String>, Vec<Stri
     }
 }
 
+/// Whether a chunk of these messages would have no line at all.
+pub(super) fn prints_nothing(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .filter(|entry| !crate::neutral::is_absent_from_request(entry))
+        .all(|entry| render_entry(entry).is_none())
+}
+
 /// Keep ordinary parts on their normal reading path in the gaps between
 /// verified frames. Tool results and ordinary system text have no line.
 fn render_frames(entry: &Entry) -> Option<Vec<FrameLine>> {

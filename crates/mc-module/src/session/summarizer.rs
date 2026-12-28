@@ -1067,6 +1067,15 @@ impl Session {
             }
             self.followed_run_started(start);
         }
+        // For the chat's own summaries this is a run without a result. Only a
+        // wrap-up has to know more, because it would ask again.
+        let nothing_until = match result {
+            Err(run::SummaryError::NothingToShow { until }) => {
+                result = Ok(None);
+                Some(until)
+            }
+            _ => None,
+        };
         let session_stopped = result.as_ref().is_err_and(run::SummaryError::is_stopped);
         if session_stopped && self.wrapup_attempt {
             self.stop_wrapup_retry();
@@ -1126,7 +1135,9 @@ impl Session {
                 }
                 self.restore_floor_lift(lift);
                 self.record_no_progress(settings);
-                self.wrapup_without_publication(now_ms, Cause::Empty);
+                if !nothing_until.is_some_and(|until| self.end_wrapup_at_summaries(until, now_ms)) {
+                    self.wrapup_without_publication(now_ms, Cause::Empty);
+                }
                 return None;
             }
             // A wait or a proven never-run send says nothing against the
