@@ -142,6 +142,33 @@ async fn a_chat_with_nothing_to_show_gets_its_head_with_the_first_thing_to_show(
     }
 }
 
+/// A project's first memory needs a category, too. So a chat that may save one
+/// gets the names of the categories after its first reply, and a later notice
+/// sends no second head.
+#[tokio::test]
+async fn a_new_projects_chat_is_told_the_categories_after_its_first_reply() {
+    let dir = scratch_dir("first-head-categories");
+    let (mut session, client, settings) = replied(dir.path());
+    let reply = client.entries.lock().unwrap().pop().unwrap();
+    session.index = Index::default();
+    session.set_memory_context(super::pack_follow_head_tests::coding_context());
+    assert_eq!(next(&mut session, &client, &settings, 1).await, 0);
+    client.entries.lock().unwrap().push(reply);
+    assert_eq!(next(&mut session, &client, &settings, 2).await, 1);
+    let view = session.latest.clone().unwrap();
+    let shown = m0(&view).unwrap();
+    let guide = session.memory_categories().guide().unwrap();
+    assert!(
+        shown.contains(&format!("<project-memory>\n{guide}\n</project-memory>")),
+        "{shown}"
+    );
+    let newest = client.entries.lock().unwrap().last().map(cursor);
+    let mut shown = notice(&session, 3, newest);
+    shown.applied_view = Some(view.applied());
+    session.notice(&client, &settings, shown).await;
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+}
+
 /// A failed read of the memories doesn't say that there are none: the next
 /// notice asks again, although nothing changed in between.
 #[tokio::test]

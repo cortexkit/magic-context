@@ -9,7 +9,7 @@ use cortexkit_role_compaction::view::View;
 
 const FOLD_CLOCK: i64 = 1_700_000_000_000;
 
-fn coding_context() -> crate::memory_profile::MemoryContext {
+pub(super) fn coding_context() -> crate::memory_profile::MemoryContext {
     let mut answer = crate::memory_profile::desk_tests::project_reply("@cortexkit/domain-software");
     crate::memory_profile::resolve(
         &ContextAnswer::Answer(serde_json::from_value(answer["result"].take()).unwrap()),

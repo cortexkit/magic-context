@@ -70,12 +70,11 @@ impl Session {
     /// invalidate. The signed-thinking hold doesn't apply, because the first
     /// turn alone can outgrow [`FIRST_HEAD_TOKENS`].
     ///
-    /// In a project with nothing to show yet, the first thing to show can be a
-    /// memory the chat itself just saved. The head then goes out in the middle
-    /// of the turn, and up to [`FIRST_HEAD_TOKENS`] are written to the cache
-    /// again for a memory the model already knows. That is accepted: it
-    /// happens at most once in a chat, never for a person with a profile line,
-    /// and telling such a memory apart would need a rule of its own.
+    /// A chat that may write memories always has something to show: the names
+    /// of its categories. In any other chat of a project without memories and
+    /// docs, the first thing to show can come in the middle of a turn, and up
+    /// to [`FIRST_HEAD_TOKENS`] are then written to the cache again. That is
+    /// accepted: it happens at most once in a chat.
     fn first_head_due(&mut self, settings: &Settings) -> bool {
         if !self.features.summarizer
             || !self.awaits_first_view()
@@ -119,6 +118,11 @@ impl Session {
     /// documents again only after they changed.
     fn has_head_to_show(&mut self, settings: &Settings) -> bool {
         if !self.summaries.is_empty() {
+            return true;
+        }
+        // The first memory of a new project would otherwise be saved under a
+        // guessed category.
+        if self.guide_at(settings).is_some() && self.memory_categories().guide().is_some() {
             return true;
         }
         // Sources that can't be read now are asked for at the next notice.
