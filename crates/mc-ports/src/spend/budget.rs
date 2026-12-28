@@ -75,6 +75,10 @@ impl Limit {
     }
 }
 
+/// What `budget/v1` calls both an embedding and a rerank of a memory search
+/// ("No card"), although a rerank sounds more like its `search`.
+const ASKED_AS: Kind = Kind::Embedding;
+
 pub enum Retrieval<'a> {
     Embedding {
         inputs: &'a [String],
@@ -87,13 +91,6 @@ pub enum Retrieval<'a> {
 }
 
 impl Retrieval<'_> {
-    fn kind(&self) -> Kind {
-        match self {
-            Self::Embedding { .. } => Kind::Embedding,
-            Self::Rerank { .. } => Kind::Search,
-        }
-    }
-
     fn background(&self) -> bool {
         matches!(
             self,
@@ -380,7 +377,7 @@ impl Budget {
         let request_id = report.producer_ref.clone();
         let body = match estimate {
             Some(estimate) => {
-                let mut request = wire::VerdictRequest::new(&request_id, work.kind(), estimate)
+                let mut request = wire::VerdictRequest::new(&request_id, ASKED_AS, estimate)
                     .with_card(CardPolicy::Never)
                     .with_credential_id(&report.account_ref);
                 request.project_id.clone_from(project);
@@ -391,7 +388,7 @@ impl Budget {
             // tracker takes the request without one and still applies limits
             // that are already reached.
             None => {
-                let mut request = wire::UnpricedVerdictRequest::new(&request_id, work.kind())
+                let mut request = wire::UnpricedVerdictRequest::new(&request_id, ASKED_AS)
                     .with_card(CardPolicy::Never)
                     .with_credential_id(&report.account_ref);
                 request.project_id.clone_from(project);

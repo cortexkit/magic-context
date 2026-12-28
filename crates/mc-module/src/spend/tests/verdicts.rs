@@ -23,14 +23,15 @@ async fn allow_makes_both_calls_and_ingests_their_matching_request_ids() {
         [0.5]
     );
     let mut ids = Vec::new();
-    for kind in ["embedding", "search"] {
+    // The embedding first, then the rerank.
+    for _ in 0..2 {
         let request = budget.try_recv().expect("missing pre-call verdict");
         let params = &request["params"];
         assert_eq!(params["project_id"], PROJECT);
         assert_eq!(params["credential_id"], ACCOUNT);
         assert!(params.get("agent_id").is_none());
         assert_eq!(params["card"], "never");
-        assert_eq!(params["kind"], kind);
+        assert_eq!(params["kind"], "embedding");
         assert!(params.get("est_cost_nanos").is_none());
         let report = received(&mut spend).await;
         assert_eq!(report["params"]["budget_request_id"], params["request_id"]);

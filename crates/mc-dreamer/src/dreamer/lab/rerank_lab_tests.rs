@@ -39,7 +39,7 @@ pub async fn budget_refused_lab_searches_return_words_without_a_paid_rerank(
         1,
         "{output}"
     );
-    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
+    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
     assert_eq!(
         endpoint
             .connections

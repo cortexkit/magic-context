@@ -262,7 +262,7 @@ async fn voyage_rerank_verdict_uses_cached_rate_instead_of_fixed_estimate() {
     let mut budget = tracker(&reporter, [Answer::Reply(ALLOW)]);
     voyage_rerank(&reporter).await;
     let params = &budget.try_recv().unwrap()["params"];
-    assert_eq!(params["kind"], "search");
+    assert_eq!(params["kind"], "embedding");
     assert_eq!(params["est_cost_nanos"], 150);
     route.assert_finished();
 }

@@ -32,7 +32,7 @@
       "agent_id": "agent_example",
       "card": "never",
       "credential_id": "apikey:voyage",
-      "kind": "search",
+      "kind": "embedding",
       "project_id": "pj-examples",
       "request_id": "example-request"
     }

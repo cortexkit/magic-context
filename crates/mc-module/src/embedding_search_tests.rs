@@ -106,7 +106,7 @@ async fn budget_refused_rerank_discards_an_already_embedded_search() {
         .unwrap();
     assert_budget_word_answer(&output, PROJECT_NOTICE);
     assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
-    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "search");
+    assert_eq!(verdicts.try_recv().unwrap()["params"]["kind"], "embedding");
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
 }
 
