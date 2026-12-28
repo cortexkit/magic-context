@@ -151,9 +151,8 @@ fn every_published_request_and_reply_decodes_with_the_contracts_types() {
 }
 
 /// Every published refusal body decodes with its typed detail, its driver
-/// action and whether it is retried; the per-op table of the codes an op
-/// may refuse with, with both published amendments, is the one this
-/// participant checks its refusals against before they leave it.
+/// action and whether it is retried. The exact per-op allowance is the base
+/// table plus the digest, participant-failure and carried-stream additions.
 #[test]
 fn every_published_refusal_decodes_and_each_op_may_use_exactly_the_published_codes() {
     let refusals = vector_file("refusals.json");
@@ -186,7 +185,35 @@ fn every_published_refusal_decodes_and_each_op_may_use_exactly_the_published_cod
     for case in rows(&vector_file("participant-failed.json"), "refusals") {
         known.insert(case["body"]["code"].as_str().unwrap().to_owned());
     }
-    assert_eq!(known.len(), RefusalCode::KNOWN.len());
+    let carried = vector_file("carried-streams.json");
+    for case in rows(&carried, "refusals") {
+        let body: ErrorBody = serde_json::from_value(case["body"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&body).unwrap(), case["body"]);
+        assert!(body.code.is_known(), "{}", case["name"]);
+        assert!(!body.code.retryable(), "{}", case["name"]);
+        assert_eq!(
+            body.typed_detail().unwrap().is_some(),
+            body.detail.is_some(),
+            "{}",
+            case["name"]
+        );
+        let op = Op::from_method(&format!("agent_data.{}", case["op"].as_str().unwrap())).unwrap();
+        assert!(may_refuse(op, &body.code), "{}", case["name"]);
+        assert_eq!(
+            driver_action_for(op, &body.code),
+            driver(case["driver"].as_str().unwrap()),
+            "{}",
+            case["name"]
+        );
+        known.insert(body.code.as_str().to_owned());
+    }
+    assert_eq!(
+        known,
+        RefusalCode::KNOWN
+            .iter()
+            .map(|code| code.as_str().to_owned())
+            .collect()
+    );
     for case in rows(&refusals, "tolerated") {
         assert_eq!(
             round::<ErrorBody>(&case["body"]).unwrap(),
@@ -218,10 +245,14 @@ fn every_published_refusal_decodes_and_each_op_may_use_exactly_the_published_cod
     }
 
     let table = vector_file("op-refusals.json");
-    let additions: Vec<Value> = ["digest-mismatch.json", "participant-failed.json"]
-        .into_iter()
-        .flat_map(|file| rows(&vector_file(file), "op_additions").clone())
-        .collect();
+    let additions: Vec<Value> = [
+        "digest-mismatch.json",
+        "participant-failed.json",
+        "carried-streams.json",
+    ]
+    .into_iter()
+    .flat_map(|file| rows(&vector_file(file), "op_additions").clone())
+    .collect();
     assert_eq!(rows(&table, "ops").len(), contract::REQUIRED_OPS.len());
     for row in rows(&table, "ops") {
         let op = Op::from_method(&format!("agent_data.{}", row["op"].as_str().unwrap())).unwrap();
