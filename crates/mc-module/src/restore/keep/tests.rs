@@ -201,6 +201,29 @@ fn table(conn: &Connection, name: &str) -> Vec<Vec<Value>> {
     rows
 }
 
+#[test]
+fn distinct_memories_created_together_are_both_carried() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    let scope = ("project", PROJECT);
+    memory(&old, 1, scope, "Always keep A", 2);
+    memory(&old, 2, scope, "Never drop B", 2);
+    drop(old);
+    memory(&db(&f.backup), 1, ("project", "other"), "Backup row", 4);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let rows: Vec<String> = db
+            .prepare("SELECT content FROM memories ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(super::Notice::read(db).unwrap().unwrap().memories, 0);
+        assert_eq!(rows, ["Backup row", "Always keep A", "Never drop B"]);
+    });
+}
+
 fn kept_tables(f: &Fixture) -> BTreeMap<String, Vec<Vec<Value>>> {
     let context = db(&f.backup);
     let sessions = Connection::open(f.backup.join("sessions.db")).unwrap();

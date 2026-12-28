@@ -29,10 +29,13 @@ pub(super) fn restore(
     }
     if !plan.memories.is_empty() {
         let writer = ImportMemoryTable::load(&tx)?;
+        // A newly allocated id can be another source memory's id. Only ids
+        // already in the backup can identify a memory by its creation time.
+        let backup_max = tx.query_row("SELECT max(id) FROM memories", [], |row| row.get(0))?;
         for (index, &old) in plan.memories.iter().enumerate() {
             let row = tx.savepoint()?;
             let result = (|| -> Result<Option<(i64, bool)>> {
-                if let Some(local) = existing(&row, old)? {
+                if let Some(local) = existing(&row, old, backup_max)? {
                     super::context::origins(&row, "memories", old, local)?;
                     return Ok(Some((local, false)));
                 }
@@ -88,17 +91,17 @@ pub(super) fn restore(
     Ok(numbers)
 }
 
-fn existing(conn: &Connection, old: i64) -> rusqlite::Result<Option<i64>> {
+fn existing(conn: &Connection, old: i64, backup_max: Option<i64>) -> rusqlite::Result<Option<i64>> {
     let same = conn
         .prepare_cached(
             "SELECT m.id FROM main.memories m JOIN import_source.memories s
               ON m.global_id = s.global_id OR (m.global_id IS NULL AND s.global_id IS NULL
-                 AND m.id = s.id AND (m.level, m.owner_id) = (s.level, s.owner_id)
+                 AND m.id = s.id AND m.id <= ?2 AND (m.level, m.owner_id) = (s.level, s.owner_id)
                  AND (m.level = 'project' OR m.source_project_id IS s.source_project_id)
                  AND m.created_at = s.created_at)
              WHERE s.id = ?1",
         )?
-        .query_row([old], |row| row.get(0))
+        .query_row(params![old, backup_max], |row| row.get(0))
         .optional()?;
     if same.is_some() {
         return Ok(same);
