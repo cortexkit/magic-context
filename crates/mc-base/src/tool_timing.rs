@@ -8,8 +8,8 @@
 //! [`SLOW`] or longer from its arrival writes its stamps out, as one line
 //! after its answer has left ([`ToolTiming::log`]). The line lists each step
 //! with the milliseconds since the stamp before it, so the steps add up to
-//! the call's time, and the jobs the session's worker ran while the call
-//! waited in its queue.
+//! the call's time. Steps marked `ahead` ran beside other work and are not
+//! part of that sum. The line also names jobs run while the call was queued.
 //!
 //! The line never carries the query or any other text of the call: only
 //! the query's length, the sources asked for, the memory action and the
@@ -49,6 +49,7 @@ struct Mark {
     step: &'static str,
     detail: &'static str,
     at: Instant,
+    overlap: Option<Duration>,
 }
 
 /// Stamps taken where a call's [`ToolTiming`] can't go: a store read that
@@ -73,10 +74,35 @@ impl Stamps {
                 step,
                 detail,
                 at: Instant::now(),
+                overlap: None,
             });
             self.len += 1;
         }
     }
+
+    /// Keep a parallel read's durations without moving this read's clock.
+    pub fn append_ahead(&mut self, start: Instant, stamps: &Self) {
+        for mark in ahead_marks(start, stamps) {
+            if let Some(slot) = self.marks.get_mut(self.len) {
+                *slot = Some(mark);
+                self.len += 1;
+            }
+        }
+    }
+}
+
+fn ahead_marks(start: Instant, stamps: &Stamps) -> impl Iterator<Item = Mark> + '_ {
+    let mut previous = start;
+    stamps
+        .marks
+        .iter()
+        .take(stamps.len)
+        .flatten()
+        .map(move |mark| {
+            let overlap = Some(mark.at.saturating_duration_since(previous));
+            previous = mark.at;
+            Mark { overlap, ..*mark }
+        })
 }
 
 /// The stamps of one `ctx_*` tool call, from the moment the transport
@@ -112,6 +138,7 @@ impl ToolTiming {
             step,
             detail,
             at: Instant::now(),
+            overlap: None,
         });
     }
 
@@ -121,6 +148,7 @@ impl ToolTiming {
             step,
             detail: "",
             at,
+            overlap: None,
         });
     }
 
@@ -130,6 +158,14 @@ impl ToolTiming {
     pub fn append(&mut self, stamps: &Stamps) {
         for mark in stamps.marks.iter().take(stamps.len).flatten() {
             self.push(*mark);
+        }
+    }
+
+    /// Add durations from work that ran beside the call rather than after
+    /// its last stamp.
+    pub fn append_ahead(&mut self, start: Instant, stamps: &Stamps) {
+        for mark in ahead_marks(start, stamps) {
+            self.push(mark);
         }
     }
 
@@ -161,18 +197,33 @@ impl ToolTiming {
     /// `rest`, the time from the last stamp to `elapsed`.
     fn steps(&self, elapsed: Duration) -> String {
         let mut line = String::new();
-        let mut previous = self.arrived;
+        let mut previous_ms = 0;
         for mark in self.marks() {
-            let spent = mark.at.saturating_duration_since(previous).as_millis();
+            let spent = match mark.overlap {
+                Some(duration) => duration.as_millis(),
+                None => {
+                    // Round the endpoints, not each interval, so sub-ms
+                    // fragments still add up to the logged elapsed time.
+                    let at = mark.at.saturating_duration_since(self.arrived).min(elapsed);
+                    let at_ms = at.as_millis().max(previous_ms);
+                    let spent = at_ms - previous_ms;
+                    previous_ms = at_ms;
+                    spent
+                }
+            };
             let _ = write!(line, "{}={spent}", mark.step);
-            if !mark.detail.is_empty() {
+            if mark.overlap.is_some() {
+                let _ = write!(line, "(ahead");
+                if !mark.detail.is_empty() {
+                    let _ = write!(line, ",{}", mark.detail);
+                }
+                line.push(')');
+            } else if !mark.detail.is_empty() {
                 let _ = write!(line, "({})", mark.detail);
             }
             line.push(' ');
-            previous = mark.at;
         }
-        let rest = elapsed.saturating_sub(previous.saturating_duration_since(self.arrived));
-        let _ = write!(line, "rest={}", rest.as_millis());
+        let _ = write!(line, "rest={}", elapsed.as_millis() - previous_ms);
         line
     }
 
@@ -328,6 +379,7 @@ mod tests {
             step: "embed",
             detail: "timeout",
             at: arrived + Duration::from_millis(900),
+            overlap: None,
         });
         stamps.len = 1;
         timing.append(&stamps);
@@ -335,6 +387,36 @@ mod tests {
             timing.steps(Duration::from_millis(1_000)),
             "route=2 queue=698 embed=200(timeout) rest=100"
         );
+    }
+
+    #[test]
+    fn parallel_steps_show_their_durations_without_counting_toward_elapsed() {
+        let arrived = Instant::now();
+        let at = |us| arrived + Duration::from_micros(us);
+        let mut timing = ToolTiming::new(arrived);
+        timing.mark_at("scope", at(500));
+        timing.mark_at("embed", at(251_500));
+        let stamp = |step, detail, us| {
+            Some(Mark {
+                step,
+                detail,
+                at: at(us),
+                overlap: None,
+            })
+        };
+        let mut words = Stamps::default();
+        words.marks[0] = stamp("message_reach", "mapped", 25_100);
+        words.marks[1] = stamp("message_fts", "probes:2", 300_100);
+        words.len = 2;
+        let mut main = Stamps::default();
+        main.marks[0] = stamp("note", "", 261_500);
+        main.marks[1] = stamp("words_wait", "", 301_000);
+        main.len = 2;
+        main.append_ahead(at(1_100), &words);
+        timing.append(&main);
+        timing.mark_at("finish", at(301_600));
+        assert_eq!(timing.steps(Duration::from_micros(302_100)),
+            "scope=0 embed=251 note=10 words_wait=40 message_reach=24(ahead,mapped) message_fts=275(ahead,probes:2) finish=0 rest=1");
     }
 
     #[test]

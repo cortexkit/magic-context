@@ -468,7 +468,7 @@ pub struct ContextDb {
     replica_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
     pub join_history: join_history::Observation,
     /// Read-only connections for searches, opened when first needed.
-    readers: readers::Readers,
+    readers: Arc<readers::Readers>,
     pub message_index: Arc<crate::context_db::message_index::IndexGeneration>,
     pub diagnostics: Arc<crate::log_findings::events::Events>,
     /// The ids of the summary rows already logged as damaged: a session reads
@@ -482,6 +482,31 @@ pub struct ContextDb {
 
 #[path = "context_db_readers.rs"]
 mod readers;
+
+/// A spare search-reader place reserved before sending work to a blocking
+/// thread. Dropping it without reading gives the place back.
+pub struct SpareSearchReader {
+    db: Arc<ContextDb>,
+    lease: readers::Lease,
+}
+
+impl SpareSearchReader {
+    /// Open the connection if needed and run `read` inside its snapshot.
+    /// Failure to start the snapshot never falls back to the shared writer.
+    pub fn read<T>(
+        mut self,
+        read: impl FnOnce(&Connection, &mut crate::context_db::message_index::Coverage) -> T,
+    ) -> Option<T> {
+        self.lease.open_spare(&self.db.path)?;
+        let lease = self
+            .db
+            .begin_search_snapshot(self.lease, readers::Wanted::Live)?;
+        Some(
+            self.db
+                .read_snapshot(lease, |conn, coverage| read(conn, coverage)),
+        )
+    }
+}
 
 #[path = "context_db_damaged_summaries.rs"]
 pub mod damaged_summaries;
@@ -747,7 +772,7 @@ impl ContextDb {
             attribution_wake: std::sync::OnceLock::new(),
             replica_wake: std::sync::OnceLock::new(),
             join_history: Default::default(),
-            readers: readers::Readers::default(),
+            readers: Arc::default(),
             message_index: Arc::default(),
             diagnostics: Arc::default(),
             damaged_logged: Mutex::default(),
@@ -1257,6 +1282,16 @@ impl ContextDb {
             .expect("only a search that can be stopped goes unanswered")
     }
 
+    /// Reserve a spare live reader for optional work without waiting or
+    /// taking the last live place or a place reserved for the memory keeper.
+    pub fn try_spare_search_reader(self: &Arc<Self>) -> Option<SpareSearchReader> {
+        let lease = self.readers.try_spare()?;
+        Some(SpareSearchReader {
+            db: Arc::clone(self),
+            lease,
+        })
+    }
+
     /// [`Self::with_search_reader`] for a search that `stop` can end. Its SQL
     /// is interrupted as soon as `stop` says so, and the connection is free
     /// again; while it still waits for a connection, it gives up its place.
@@ -1326,8 +1361,16 @@ impl ContextDb {
         self.readers.keeper_session_stopped();
     }
 
-    fn search_snapshot(&self, wanted: readers::Wanted<'_>) -> Option<readers::Lease<'_>> {
-        let mut lease = self.readers.lease(&self.path, wanted)?;
+    fn search_snapshot(&self, wanted: readers::Wanted<'_>) -> Option<readers::Lease> {
+        let lease = self.readers.lease(&self.path, wanted)?;
+        self.begin_search_snapshot(lease, wanted)
+    }
+
+    fn begin_search_snapshot(
+        &self,
+        mut lease: readers::Lease,
+        wanted: readers::Wanted<'_>,
+    ) -> Option<readers::Lease> {
         let (conn, coverage) = lease.parts();
         let (generation, began) = self
             .message_index
@@ -1345,7 +1388,7 @@ impl ContextDb {
 
     fn read_snapshot<T>(
         &self,
-        mut lease: readers::Lease<'_>,
+        mut lease: readers::Lease,
         read: impl FnOnce(&mut Connection, &mut crate::context_db::message_index::Coverage) -> T,
     ) -> T {
         let (conn, coverage) = lease.parts();
