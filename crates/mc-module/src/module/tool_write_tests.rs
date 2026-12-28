@@ -97,7 +97,7 @@ async fn note_write_reports_the_busy_store_at_its_deadline() {
             .await,
         Err(ModuleError::Tool("The context store is busy right now; nothing was saved. You can try the same call again shortly.".into()))
     );
-    assert!(start.elapsed() >= budget);
+    assert!(start.elapsed() >= budget); // timing-ok: a slow machine only makes this wait longer
     assert_eq!(
         db.with_connection(|conn| conn
             .query_row("SELECT count(*) FROM notes", [], |row| row.get::<_, i64>(0))
