@@ -19,11 +19,13 @@ use rusqlite::{Connection, Transaction};
 use serde_json::Value;
 
 use crate::app_read::Change;
+use crate::context_db::WriteBegin;
 use crate::dreamer::tasks::keeper::{page, proposals, until};
 use crate::memory_categories::Categories;
 use crate::memory_dates;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
 use crate::moved_numbers::{self, Resolved};
+use crate::tool_write;
 
 const GET_MAX_IDS: usize = 20;
 
@@ -238,6 +240,7 @@ fn format_list(
 pub(crate) struct Reply {
     pub text: String,
     pub changed: Vec<Change>,
+    pub saved: bool,
 }
 
 impl Reply {
@@ -245,6 +248,7 @@ impl Reply {
         Self {
             text,
             changed: Vec::new(),
+            saved: false,
         }
     }
 }
@@ -255,12 +259,13 @@ impl Reply {
 /// the call is refused with both texts.
 fn named<'a>(
     conn: &'a mut Connection,
+    begin: WriteBegin,
     who: &Writer,
     reader: &crate::memory_profile::visibility::Reader,
     ids: Vec<i64>,
-) -> Result<(Transaction<'a>, Resolved), String> {
+) -> Result<(Transaction<'a>, Resolved), tool_write::Error> {
     let store = |error: rusqlite::Error| error.to_string();
-    let tx = memory_writes::immediate(conn).map_err(store)?;
+    let tx = begin.immediate(conn)?;
     let Some(old) = moved_numbers::load(&tx, who.harness, who.session).map_err(store)? else {
         return Ok((tx, Resolved::as_named(ids)));
     };
@@ -274,7 +279,7 @@ fn named<'a>(
         Ok(resolved) => Ok((tx, resolved)),
         Err(refusal) => {
             tx.commit().map_err(store)?;
-            Err(refusal.text)
+            Err(refusal.text.into())
         }
     }
 }
@@ -320,6 +325,13 @@ pub(crate) fn call(
 
 pub(crate) fn action(input: &Value) -> &str {
     input.get("action").and_then(Value::as_str).unwrap_or("")
+}
+
+pub(crate) fn writes(input: &Value) -> bool {
+    matches!(
+        action(input),
+        "write" | "update" | "archive" | "merge" | "restore" | "accept" | "keep"
+    )
 }
 
 /// Whether the call lists the project's open keeper proposals, not memories.
@@ -380,7 +392,21 @@ pub(crate) fn call_with_keeper(
         store.with(|conn| show(conn, who, &shown));
         return Ok(Reply::read(text));
     }
-    store.with(|conn| call_on(conn, who, input, ordinal, reader, keeper))
+    store
+        .with(|conn| call_on(conn, WriteBegin::Wait, who, input, ordinal, reader, keeper))
+        .map_err(tool_write::Error::text)
+}
+
+pub(crate) fn try_write(
+    conn: &mut Connection,
+    who: &Writer,
+    input: &Value,
+    ordinal: Option<u64>,
+    reader: &crate::memory_profile::visibility::Reader,
+    keeper: Option<&proposals::Policy<'_>>,
+) -> Result<Reply, tool_write::Error> {
+    debug_assert!(writes(input));
+    call_on(conn, WriteBegin::Try, who, input, ordinal, reader, keeper)
 }
 
 /// The answer shows these memories, each with its number and its text.
@@ -388,15 +414,17 @@ fn show(conn: &Connection, who: &Writer, memories: &[i64]) {
     moved_numbers::shown_in_answer(conn, who.harness, who.session, memories, &[]);
 }
 
-/// Every call that has the store from its start to its end.
+/// Each writing arm starts at most one transaction for the requested change.
+/// A busy BEGIN can't come from receipt reads or moved-number accounting.
 fn call_on(
     conn: &mut Connection,
+    begin: WriteBegin,
     who: &Writer,
     input: &Value,
     ordinal: Option<u64>,
     reader: &crate::memory_profile::visibility::Reader,
     keeper: Option<&proposals::Policy<'_>>,
-) -> Result<Reply, String> {
+) -> Result<Reply, tool_write::Error> {
     let store = |error: rusqlite::Error| error.to_string();
     let action = action(input);
     match action {
@@ -408,15 +436,12 @@ fn call_on(
             let level = level(input, who)?;
             let categories = who.categories();
             if let Some(reason) = categories.refused() {
-                return Err(no_profile(reason, "memory was not saved"));
+                return Err(no_profile(reason, "memory was not saved").into());
             }
             if !known_category(categories, category, level) {
-                return Err(unknown_category(
-                    categories,
-                    category,
-                    level,
-                    "memory was not saved",
-                ));
+                return Err(
+                    unknown_category(categories, category, level, "memory was not saved").into(),
+                );
             }
             match level {
                 Level::Project | Level::Agent => {
@@ -430,8 +455,8 @@ fn call_on(
                         ),
                         None => (SaveLevel::Project, Change::project_memories(who.project)),
                     };
-                    let receipt = memory_writes::save_at_as(
-                        conn,
+                    let receipt = memory_writes::save_in_as(
+                        begin.immediate(conn)?,
                         who,
                         save_level,
                         category,
@@ -442,9 +467,10 @@ fn call_on(
                     Ok(Reply {
                         text: saved(conn, who, &receipt, category, level),
                         changed: vec![changed],
+                        saved: receipt.applied,
                     })
                 }
-                Level::Workspace => write_workspace(conn, who, category, content, reader),
+                Level::Workspace => write_workspace(conn, begin, who, category, content, reader),
                 Level::Global => {
                     if who
                         .authority
@@ -455,7 +481,9 @@ fn call_on(
                                 .into(),
                         );
                     }
-                    memory_writes::observe(conn, who, category, content, ordinal).map_err(store)?;
+                    let tx = begin.immediate(conn)?;
+                    memory_writes::observe(&tx, who, category, content, ordinal)?;
+                    tx.commit()?;
                     // The apps' global page counts the review's pending
                     // observations, so its reload hint covers this one.
                     Ok(Reply {
@@ -463,6 +491,7 @@ fn call_on(
                             "Not saved as a memory: {GLOBAL_NOTE}. The fact was passed to that review."
                         ),
                         changed: vec![Change::global_memories()],
+                        saved: true,
                     })
                 }
             }
@@ -475,7 +504,7 @@ fn call_on(
                 return Err(format!(
                     "Error: 'ids' must contain at most {GET_MAX_IDS} memory IDs when action is 'get' (got {}).",
                     requested.len()
-                ));
+                ).into());
             }
             // Read the text and any open keeper proposals from the same snapshot.
             let tx = conn.transaction().map_err(store)?;
@@ -537,8 +566,8 @@ fn call_on(
             }
             Ok(Reply::read(crate::tool_output::read_preview(answer, "")))
         }
-        "list" => list::list(conn, who, input, reader).map(Reply::read),
-        "update" | "archive" | "merge" => mutate(conn, who, action, input, reader),
+        "list" => Ok(Reply::read(list::list(conn, who, input, reader)?)),
+        "update" | "archive" | "merge" => mutate(conn, begin, who, action, input, reader),
         "restore" => {
             let requested = keeper_ids(input).unwrap_or_default();
             let (id, revision) = match requested.as_slice() {
@@ -546,17 +575,18 @@ fn call_on(
                 [id, revision] => (*id, Some(*revision)),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer archived revision when action is 'restore'.".into()),
             };
-            let (tx, resolved) = named(conn, who, reader, vec![id])?;
+            let (tx, resolved) = named(conn, begin, who, reader, vec![id])?;
             let id = resolved.ids[0];
             let restored = memory_writes::restore::restore(tx, who.project, id, revision, reader);
-            say_renamed(
+            Ok(say_renamed(
                 &resolved.renamed,
                 restored.map(|()| Reply {
                     text: format!("Restored memory [ID: {id}]."),
                     changed: vec![Change::project_memories(who.project)],
+                    saved: true,
                 }),
                 |reply| &mut reply.text,
-            )
+            )?)
         }
         "accept" | "keep" => {
             let (keeper, access) = keeper_access(who, reader, keeper, "nothing was changed")?;
@@ -573,7 +603,7 @@ fn call_on(
                 ("accept", _) => return Err("Error: 'ids' must contain a positive integer memory ID followed by its positive integer proposal number when action is 'accept'.".into()),
                 _ => return Err("Error: 'ids' must contain a positive integer memory ID and optionally its positive integer proposal number when action is 'keep'.".into()),
             };
-            let (tx, resolved) = named(conn, who, reader, vec![memory])?;
+            let (tx, resolved) = named(conn, begin, who, reader, vec![memory])?;
             let memory = resolved.ids[0];
             let reply = match proposal {
                 Some(proposal) if action == "accept" => {
@@ -581,18 +611,17 @@ fn call_on(
                 }
                 _ => proposals::keep(tx, who.project, memory, proposal, keeper, access),
             };
-            say_renamed(
+            Ok(say_renamed(
                 &resolved.renamed,
                 reply.map(|text| Reply {
                     text,
                     changed: vec![Change::project_memories(who.project)],
+                    saved: true,
                 }),
                 |reply| &mut reply.text,
-            )
+            )?)
         }
-        other => Err(format!(
-            "Error: Action '{other}' is not allowed in this context."
-        )),
+        other => Err(format!("Error: Action '{other}' is not allowed in this context.").into()),
     }
 }
 
@@ -654,11 +683,12 @@ fn not_allowed_at_workspace(category: &str) -> String {
 /// the session's project as its source.
 fn write_workspace(
     conn: &mut Connection,
+    begin: WriteBegin,
     who: &Writer,
     category: &str,
     content: &str,
     reader: &crate::memory_profile::visibility::Reader,
-) -> Result<Reply, String> {
+) -> Result<Reply, tool_write::Error> {
     let Some(workspace) = who.workspace() else {
         return Err(
             "Error: This session's project is in no workspace; memory was not saved.".into(),
@@ -685,24 +715,24 @@ fn write_workspace(
         }
     }
     if !workspace_allows(who, category) {
-        return Err(not_allowed_at_workspace(category));
+        return Err(not_allowed_at_workspace(category).into());
     }
     let changed = Change::Memories {
         level: "workspace".into(),
         owner: workspace.to_owned(),
     };
-    let receipt = memory_writes::save_at_as(
-        conn,
+    let receipt = memory_writes::save_in_as(
+        begin.immediate(conn)?,
         who,
         SaveLevel::Workspace,
         category,
         content,
         Some(reader),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     Ok(Reply {
         text: saved(conn, who, &receipt, category, Level::Workspace),
         changed: vec![changed],
+        saved: receipt.applied,
     })
 }
 
@@ -762,11 +792,12 @@ fn missing_target(operation: Operation, id: i64) -> String {
 
 fn mutate(
     conn: &mut Connection,
+    begin: WriteBegin,
     who: &Writer,
     action: &str,
     input: &Value,
     reader: &crate::memory_profile::visibility::Reader,
-) -> Result<Reply, String> {
+) -> Result<Reply, tool_write::Error> {
     let content = text(input, "content");
     let reason = text(input, "reason");
     let profile = who.categories();
@@ -779,7 +810,7 @@ fn mutate(
     let category = named_category.filter(|category| profile.fact(category).is_some());
     if action != "archive" {
         if let Some(reason) = profile.refused() {
-            return Err(no_profile(reason, "nothing was changed"));
+            return Err(no_profile(reason, "nothing was changed").into());
         }
     }
     let requested = ids(input);
@@ -824,7 +855,7 @@ fn mutate(
             renamed,
             moved,
         },
-    ) = named(conn, who, reader, ids)?;
+    ) = named(conn, begin, who, reader, ids)?;
     if operation == Operation::Merge && ids.len() < 2 {
         return Err(NOT_DISTINCT.into());
     }
@@ -852,7 +883,7 @@ fn mutate(
             Ok(reply)
         }
     };
-    say_renamed(&renamed, outcome, |reply| &mut reply.text)
+    Ok(say_renamed(&renamed, outcome, |reply| &mut reply.text)?)
 }
 
 /// Apply `call`, and return the answer with the id of the memory a merge
@@ -962,6 +993,7 @@ fn mutate_named(
                 }
             },
             changed,
+            saved: true,
             },
             receipt.memory_id,
         )),

@@ -74,6 +74,8 @@ mod stretch_worker_tests;
 mod summary_route_retry;
 #[path = "module/switch_view.rs"]
 mod switch_view;
+#[cfg(test)]
+mod tool_write_tests;
 mod tools;
 mod upkeep;
 mod user_commands;

@@ -191,18 +191,46 @@ impl Session {
                 let reader = crate::memory_profile::visibility::Reader::for_session(
                     self.memory_context.as_ref(),
                 );
-                let answer = crate::memory_tool::call_with_keeper(
-                    Shared {
-                        db: db.as_ref(),
-                        timing: &mut *timing,
-                        waited: false,
-                    },
-                    &who,
-                    input,
-                    ordinal,
-                    &reader,
-                    policy.as_ref(),
-                );
+                let answer = if crate::memory_tool::writes(input) {
+                    let mut wait = crate::tool_write::Wait::default();
+                    let mut first = true;
+                    let answer = wait
+                        .transaction(|| {
+                            db.with_connection(|conn| {
+                                if std::mem::take(&mut first) {
+                                    timing.mark("write_wait");
+                                }
+                                crate::memory_tool::try_write(
+                                    conn,
+                                    &who,
+                                    input,
+                                    ordinal,
+                                    &reader,
+                                    policy.as_ref(),
+                                )
+                            })
+                        })
+                        .await;
+                    wait.log(
+                        name,
+                        &self.key,
+                        answer.as_ref().is_ok_and(|reply| reply.saved),
+                    );
+                    answer
+                } else {
+                    crate::memory_tool::call_with_keeper(
+                        Shared {
+                            db: db.as_ref(),
+                            timing: &mut *timing,
+                            waited: false,
+                        },
+                        &who,
+                        input,
+                        ordinal,
+                        &reader,
+                        policy.as_ref(),
+                    )
+                };
                 timing.mark("memory");
                 // A call may change the project's memories, the workspace's,
                 // or the person's pending observations; each owner's app
@@ -360,7 +388,29 @@ impl Session {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis() as i64);
-                let answer = crate::notes::run(db, &scope, input, anchor, now);
+                let answer = if crate::notes::writes(input) {
+                    let mut wait = crate::tool_write::Wait::default();
+                    let answer = wait
+                        .transaction(|| {
+                            crate::notes::run_with_begin(
+                                db,
+                                &scope,
+                                input,
+                                anchor,
+                                now,
+                                crate::context_db::WriteBegin::Try,
+                            )
+                        })
+                        .await;
+                    wait.log(
+                        name,
+                        &self.key,
+                        answer.as_ref().is_ok_and(|(_, saved)| *saved),
+                    );
+                    answer.map(|(text, _)| text)
+                } else {
+                    crate::notes::run(db, &scope, input, anchor, now)
+                };
                 if let (Ok(_), Some(project)) = (&answer, scope.project) {
                     if crate::notes::writes(input) {
                         db.changed(crate::app_read::Change::Notes {
