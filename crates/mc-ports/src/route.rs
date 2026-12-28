@@ -19,6 +19,8 @@ pub struct ChatScope {
     pub agent_id: Option<String>,
     pub project_id: Option<String>,
     pub owner_authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl ChatScope {
@@ -30,6 +32,7 @@ impl ChatScope {
             agent_id: Self::paying_agent(stamp).map(str::to_owned),
             project_id: stamp.project_id.clone(),
             owner_authorized: stamp.owner_authorized,
+            session_id: None,
         }
     }
 

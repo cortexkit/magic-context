@@ -109,6 +109,18 @@ pub struct RunnerCapabilities {
 }
 
 impl RunnerCapabilities {
+    pub async fn billing_owner(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> Option<bool> {
+        let (features, failed_at) = self.discovery(runner, connection_epoch, describe).await;
+        failed_at
+            .is_none()
+            .then(|| features.capabilities.contains("billing_owner"))
+    }
+
     /// A new Setup may follow a runner restart or upgrade even when the
     /// consumer connection stayed open, so its previous declarations expire,
     /// those of all its harnesses.

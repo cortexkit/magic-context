@@ -967,7 +967,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             refusal_unjudged, refusal_summary_due,
             following_restart, saved_turn_two_asked, stretch_check_pending, pending_publication, account_wait,
             routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,
-            agent_id, setup_scope, chat_scope, next_baseline, next_flush, caveman, next_caveman, next_covered,
+            agent_id, setup_scope, chat_scope, chat_unscoped, next_baseline, next_flush, caveman, next_caveman, next_covered,
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
             lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
             pruned_turns, tools_only, no_progress, floor_lifted_for, floor_pending_for, floor_lift_short, drain,

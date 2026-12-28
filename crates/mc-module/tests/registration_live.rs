@@ -174,6 +174,7 @@ type Outgoing = (Frame, Option<oneshot::Sender<()>>);
 /// Withhold the first reply without blocking the runner's frame reader.
 /// The test can observe that the reply has not been sent before releasing it.
 struct HeldCall {
+    request: Vec<u8>,
     reply: Option<Frame>,
     replies: mpsc::UnboundedSender<Outgoing>,
 }
@@ -200,6 +201,8 @@ impl HeldCall {
 struct Registered {
     binds: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     first_call: tokio::sync::Mutex<oneshot::Receiver<HeldCall>>,
+    scope_requests: mpsc::UnboundedSender<Outgoing>,
+    scope_replies: tokio::sync::Mutex<mpsc::UnboundedReceiver<Frame>>,
 }
 
 impl Registered {
@@ -236,7 +239,9 @@ impl Registered {
         let (mut reader, mut writer_half) = tokio::io::split(stream);
         let (replies, mut outgoing) = mpsc::unbounded_channel::<Outgoing>();
         let (bound, binds) = mpsc::unbounded_channel();
+        let (scope_replied, scope_replies) = mpsc::unbounded_channel();
         let (first_call_arrived, first_call) = oneshot::channel();
+        let scope_requests = replies.clone();
         tokio::spawn(async move {
             while let Some((frame, sent)) = outgoing.recv().await {
                 if write_frame(&mut writer_half, &frame).await.is_err() {
@@ -251,6 +256,12 @@ impl Registered {
             let mut first_call_arrived = Some(first_call_arrived);
             while let Ok(Some(frame)) = read_frame(&mut reader).await {
                 let header = frame.header;
+                if header.channel == 0
+                    && matches!(header.ty, FrameType::Response | FrameType::Error)
+                {
+                    let _ = scope_replied.send(frame);
+                    continue;
+                }
                 let reply = match (header.ty, header.channel) {
                     (FrameType::Ping, 0) => Some((FrameType::Pong, Vec::new())),
                     (FrameType::Request, 0) => {
@@ -305,6 +316,7 @@ impl Registered {
                     .take_if(|_| header.ty == FrameType::Request && header.channel != 0)
                 {
                     let held = HeldCall {
+                        request: frame.body,
                         reply: Some(reply),
                         replies: replies.clone(),
                     };
@@ -319,7 +331,46 @@ impl Registered {
         Self {
             binds: tokio::sync::Mutex::new(binds),
             first_call: tokio::sync::Mutex::new(first_call),
+            scope_requests,
+            scope_replies: tokio::sync::Mutex::new(scope_replies),
         }
+    }
+
+    async fn sync_scopes(&self, generation: u64, scopes: Vec<subc_protocol::scope::ScopeRecord>) {
+        let body = serde_json::to_vec(&subc_control::ModuleControlRequestFromModule::ScopeSync {
+            generation,
+            scopes,
+        })
+        .unwrap();
+        let frame = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            0,
+            0,
+            100 + generation,
+            body,
+        )
+        .unwrap();
+        self.scope_requests.send((frame, None)).unwrap();
+        let mut replies = self.scope_replies.lock().await;
+        let reply = timeout(HANG_GUARD, replies.recv()).await.unwrap().unwrap();
+        assert_eq!(reply.header.corr, 100 + generation);
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let decoded: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(decoded["generation"], generation);
+        assert!(
+            decoded["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|result| result["outcome"] != "refused"),
+            "{decoded}"
+        );
     }
 }
 
@@ -415,7 +466,10 @@ impl Fixture {
             json!({"program": staged(env!("CARGO_BIN_EXE_mc-test-nonce-holder")),
                 "env": holder_env, "reserved": true}),
         );
-        if let Some(owner) = scope_owner {
+        for owner in scope_owner
+            .into_iter()
+            .flat_map(|owner| [owner, payer_scope_wire::PENDING_OWNER])
+        {
             let mut env = module_env.clone();
             env.insert("NONCE_OUT".into(), directory.join(format!("{owner}-nonce")));
             modules.insert(
@@ -442,11 +496,11 @@ impl Fixture {
                 "env": launcher_env, "reserved": true})
         };
         modules.insert(PROVIDER.into(), provider);
-        fs::write(
-            &daemon_path,
-            serde_json::to_vec(&json!({"version": 1, "modules": modules})).unwrap(),
-        )
-        .unwrap();
+        let mut settings = json!({"version": 1, "modules": modules});
+        if scope_owner.is_some() {
+            settings["scope_authority_owners"] = json!([RUNNER]);
+        }
+        fs::write(&daemon_path, serde_json::to_vec(&settings).unwrap()).unwrap();
         let daemon_config = subc_daemon::bootstrap::BootstrapConfig::new(&connection_path, 0)
             .with_privacy_trampoline(staged(env!("CARGO_BIN_EXE_mc-test-privacy-trampoline")))
             .with_daemon_config_path(&daemon_path)
@@ -475,7 +529,12 @@ impl Fixture {
         .await
         .expect("the daemon publishes its connection file");
         let runner_nonce = read_nonce(directory.path(), RUNNER).await;
-        let runner = Registered::register(&connection, &runner_nonce, runner_manifest()).await;
+        let manifest = if scope_owner.is_some() {
+            payer_scope_wire::billing_manifest()
+        } else {
+            runner_manifest()
+        };
+        let runner = Registered::register(&connection, &runner_nonce, manifest).await;
         let fixture = Self {
             directory,
             daemon,

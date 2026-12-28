@@ -22,6 +22,7 @@ pub enum Payer {
     Unnamed,
     Project(String),
     Chat(crate::route::ChatScope),
+    UnknownChat(String),
 }
 
 impl Payer {
@@ -35,12 +36,19 @@ impl Payer {
 
     pub fn summary(chat: Option<&crate::route::ChatScope>) -> Self {
         match chat {
-            Some(chat) if chat.attested() && chat.agent_id.is_none() => {
+            Some(chat) => Self::Chat(chat.clone()),
+            None => Self::Unnamed,
+        }
+    }
+
+    /// Attribution an ordinary scope can carry when a service link is unavailable.
+    pub fn without_link(&self) -> Self {
+        match self {
+            Self::Chat(chat) if chat.owner_authorized && chat.agent_id.is_none() => {
                 Self::project(chat.project_id.as_deref())
             }
-            // Until a side-chat scope can inherit the parent chat's payer,
-            // a Fonso's summary must not look like a project-only expense.
-            _ => Self::Unnamed,
+            Self::Chat(_) | Self::UnknownChat(_) => Self::Unnamed,
+            ordinary => ordinary.clone(),
         }
     }
 }
@@ -171,6 +179,13 @@ pub enum ChildRetract {
 pub trait RunnerClient: Send + Sync + 'static {
     /// Setup can signal a runner restart without a consumer reconnect.
     fn runner_setup(&self, _runner: &str) {}
+    fn note_chat_scope(
+        &self,
+        _session: &SessionRef,
+        _scope: &crate::route::ChatScope,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// The waits on ck-mc's child runs and the reader that wakes them
     /// ([`crate::run_ends`]). Without one, a wait reads its run every
     /// [`crate::run_ends::FAST_POLL`].

@@ -47,6 +47,7 @@ impl Session {
             agent_id: route.agent_id.clone(),
             setup_scope: None,
             chat_scope: None,
+            chat_unscoped: None,
             key: route.session.clone(),
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
@@ -618,6 +619,25 @@ impl Session {
         self.durable()
     }
 
+    /// What Setup established about the payer of a new side chat.
+    pub(crate) fn summary_payer(&self) -> crate::client::Payer {
+        use crate::client::Payer;
+        let mut payer = Payer::summary(self.chat_scope.as_ref());
+        match &mut payer {
+            Payer::Chat(chat) => chat.session_id = Some(self.key.session.clone()),
+            Payer::Unnamed if self.chat_scope.is_none() && self.chat_unscoped != Some(true) => {
+                return Payer::UnknownChat(self.key.session.clone());
+            }
+            _ => {}
+        }
+        payer
+    }
+
+    pub(super) fn remember_chat_scope(&mut self, route: &Route) {
+        self.chat_scope = route.chat_scope.as_deref().cloned();
+        self.chat_unscoped = self.chat_scope.is_none().then_some(true);
+    }
+
     /// What must survive a restart.
     pub fn durable(&self) -> crate::store::Durable {
         let _timing = crate::notice_cost_timing::span("session.durable");
@@ -632,6 +652,7 @@ impl Session {
             preset: (!self.tools_only).then(|| self.preset.as_str().to_owned()),
             setup_scope: self.setup_scope.clone(),
             chat_scope: self.chat_scope.clone(),
+            chat_unscoped: self.chat_unscoped,
             pending_keep: self.pending_keep.clone(),
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
@@ -678,6 +699,7 @@ impl Session {
         if self.setup_scope.is_none() {
             self.setup_scope = durable.setup_scope;
             self.chat_scope = durable.chat_scope;
+            self.chat_unscoped = durable.chat_unscoped;
         }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
@@ -1038,7 +1060,13 @@ impl Session {
             }
         }
         // Summaries a resume could not read again are read first; until
-        // then the Setup takes nothing (the worker holds it meanwhile).
+        // then the worker holds Setup's transcript work. The scope is a
+        // separate fact from this call's bind and can let a waiting summary
+        // retrieve its result.
+        self.remember_chat_scope(route);
+        if let Some(scope) = &self.chat_scope {
+            client.note_chat_scope(&self.key, scope).await;
+        }
         if !self.summaries_ready() {
             return;
         }
@@ -1079,16 +1107,11 @@ impl Session {
         self.undeliverable_reminders.clear();
         self.index
             .note_sealed_through(request.sealed_through.as_ref().map(|at| at.ordinal));
-        self.notice_keep = false;
-        self.notice_keep = client.notice_keep(&self.key).await;
         self.project = route.project.clone();
         self.workdir = folder_of(route);
         self.agent_id = route.agent_id.clone();
-        self.chat_scope = route
-            .chat_scope
-            .as_deref()
-            .filter(|scope| scope.attested())
-            .cloned();
+        self.notice_keep = false;
+        self.notice_keep = client.notice_keep(&self.key).await;
         self.setup_scope = Some(crate::store::SetupScope {
             workdir: self.workdir.clone(),
             project: self.project.clone(),

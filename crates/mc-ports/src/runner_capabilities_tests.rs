@@ -1,4 +1,31 @@
 use super::*;
+
+#[tokio::test]
+async fn billing_owner_must_be_declared_again_on_a_new_runner_connection() {
+    let cache = RunnerCapabilities::default();
+    assert_eq!(
+        cache
+            .billing_owner("runner", 1, async {
+                Ok(serde_json::json!({"capabilities":["billing_owner"]}))
+            })
+            .await,
+        Some(true)
+    );
+    assert_eq!(
+        cache
+            .billing_owner("runner", 2, async {
+                Ok(serde_json::json!({"capabilities":[]}))
+            })
+            .await,
+        Some(false)
+    );
+    assert_eq!(
+        cache
+            .billing_owner("runner", 3, async { Err(ClientError::new("no reply")) })
+            .await,
+        None
+    );
+}
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

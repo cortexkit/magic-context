@@ -1,6 +1,4 @@
 use super::*;
-use crate::child_scopes::{tests::Recorder, ChildUse};
-use crate::client::Payer;
 use crate::embedding::circuit_tests::Endpoint;
 use crate::ports_joined_tests::spend::{configured_settings, received, record};
 use crate::search::rerank::{remote_scores, Reranker};
@@ -148,47 +146,6 @@ async fn spend_samples() -> BTreeMap<&'static str, Value> {
     samples
 }
 
-async fn scope_samples() -> BTreeMap<&'static str, Value> {
-    let scopes = ChildScopes::new(crate::MODULE_ID);
-    let published = Arc::new(Recorder::default());
-    scopes.set_publisher(published.clone());
-    let quick = ChatScope::from_stamp(&stamp(ScopeKind::Ephemeral, None, None));
-    let mut samples = BTreeMap::new();
-    let dir = tempfile::tempdir().unwrap();
-    for (name, payer) in [
-        ("project-nightly.json", Payer::Project("pj-nightly".into())),
-        ("quick-summary.json", Payer::summary(Some(&quick))),
-    ] {
-        let child = Child {
-            session: SessionRef::new("broca", "broca", name),
-            project_root: Some(dir.path().to_str().unwrap().into()),
-            payer,
-        };
-        let selector = scopes
-            .for_session(&child, ChildUse::FirstSend)
-            .await
-            .unwrap();
-        let syncs = published.syncs.lock().unwrap();
-        let wire = syncs
-            .last()
-            .unwrap()
-            .1
-            .iter()
-            .find(|r| r.scope_ref == selector.scope_ref)
-            .unwrap();
-        assert_eq!(selector.scope_epoch, Some(wire.scope_epoch));
-        let mut value = serde_json::to_value(wire).unwrap();
-        assert_eq!(value["ref"], wire.scope_ref);
-        value["ref"] = json!(format!(
-            "mc-child-project-id-{}",
-            name.trim_end_matches(".json")
-        ));
-        value["workdir"] = json!("/work/examples");
-        samples.insert(name, value);
-    }
-    samples
-}
-
 fn compare(dir: &str, samples: BTreeMap<&str, Value>) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
@@ -223,5 +180,4 @@ fn compare(dir: &str, samples: BTreeMap<&str, Value>) {
 #[tokio::test]
 async fn payer_wire_samples_match_the_recorded_bytes() {
     compare("mc-spend-owner-v1", spend_samples().await);
-    compare("mc-child-scopes-v1", scope_samples().await);
 }

@@ -404,6 +404,7 @@ fn build_manifest(
         // treats a call from a flow as a call from the agent that owns it.
         subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_owned(),
         subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_owned(),
+        subc_protocol::scope::SCOPE_BILLED_TO_PARENT_CAPABILITY.to_owned(),
     ];
     if agent_data {
         claims.push(cortexkit_role_agent_data::PROVIDES.to_owned());
@@ -1121,6 +1122,10 @@ impl RunnerClient for SubcRunnerClient {
         self.runner_capabilities.forget(runner);
     }
 
+    async fn note_chat_scope(&self, session: &SessionRef, scope: &ChatScope) {
+        self.child_scopes.note_chat_scope(session, scope).await;
+    }
+
     fn run_ends(&self) -> Option<&crate::run_ends::RunEnds> {
         Some(&self.run_ends)
     }
@@ -1458,6 +1463,21 @@ impl RunnerClient for SubcRunnerClient {
         child: &Child,
         request: SendStatusRequest,
     ) -> Option<Result<SendStatusReply, ClientError>> {
+        if self.child_is_linked(child).await {
+            // A linked chat may be readable only on an already-open route.
+            // Do not hide its scope refusal behind a separate describe probe.
+            let reply = self
+                .child_call(
+                    child,
+                    cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+                    &request,
+                )
+                .await;
+            if let Ok(receipt) = &reply {
+                self.note_child_receipt(child, receipt).await;
+            }
+            return Some(reply);
+        }
         let epoch = match self.consumer().await {
             Ok(consumer) => consumer.current_epoch(),
             Err(_) => 0,
@@ -1489,7 +1509,44 @@ impl RunnerClient for SubcRunnerClient {
         child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
-        self.child_call(child, ops::RUN_RESULT, &request).await
+        let result = self.child_call(child, ops::RUN_RESULT, &request).await?;
+        self.note_finished_child(child, &result).await;
+        Ok(result)
+    }
+
+    async fn child_result_unscoped(
+        &self,
+        child: &Child,
+        request: RunResultRequest,
+    ) -> Result<RunResult, ClientError> {
+        let result = self
+            .child_observe_unscoped(child, ops::RUN_RESULT, &request)
+            .await?;
+        self.note_finished_child(child, &result).await;
+        Ok(result)
+    }
+
+    async fn child_send_status_unscoped(
+        &self,
+        child: &Child,
+        request: SendStatusRequest,
+    ) -> Result<SendStatusReply, ClientError> {
+        let receipt = self
+            .child_observe_unscoped(
+                child,
+                cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+                &request,
+            )
+            .await?;
+        self.note_child_receipt(child, &receipt).await;
+        Ok(receipt)
+    }
+
+    async fn child_is_linked(&self, child: &Child) -> bool {
+        self.child_scopes
+            .is_linked(&child.session)
+            .await
+            .unwrap_or(false)
     }
 
     async fn child_tool_calls_available(&self, child: &Child) -> bool {
@@ -2935,6 +2992,22 @@ impl RouteRole {
 }
 
 impl Handler {
+    pub(crate) async fn pause_scope_publication(&self) {
+        self.module
+            .runner_client()
+            .child_scopes
+            .pause_publication()
+            .await;
+    }
+
+    pub(crate) async fn resume_scope_publication(&self) {
+        self.module
+            .runner_client()
+            .child_scopes
+            .resume_publication()
+            .await;
+    }
+
     async fn pack_preview_dispatch(
         &self,
         channel: u16,
@@ -4602,6 +4675,18 @@ impl ModuleHandler for Handler {
         self.program_routes.lock().expect("program routes").clear();
         self.restore_here_routes.clear();
         Ok(())
+    }
+
+    async fn on_upgrading(&self, _notice: subc_client_rs::UpgradeNotice) {
+        self.pause_scope_publication().await;
+    }
+
+    async fn on_reconnected(
+        &self,
+        _handle: &subc_client_rs::ModuleHandle,
+        _scope_sync: Option<Result<subc_client_rs::ScopeSyncReply, subc_client_rs::ScopeCallError>>,
+    ) {
+        self.resume_scope_publication().await;
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {

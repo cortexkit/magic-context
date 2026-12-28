@@ -348,6 +348,7 @@ pub struct Session {
     /// Kept separately so a tool call's route never becomes the saved Setup scope.
     setup_scope: Option<crate::store::SetupScope>,
     chat_scope: Option<crate::route::ChatScope>,
+    chat_unscoped: Option<bool>,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,

@@ -117,7 +117,7 @@ async fn startup_and_later_syncs_sweep_only_idle_side_chats_without_open_work() 
         }
         state.save_chats(None).unwrap();
     };
-    age(&mut *scopes.state.lock().await);
+    age(&mut *scopes.serial.state.lock().await);
     drop(scopes);
     db.with_connection(|conn| {
         conn.execute_batch("INSERT INTO memory_stage_attempts
@@ -129,7 +129,7 @@ async fn startup_and_later_syncs_sweep_only_idle_side_chats_without_open_work() 
     }).unwrap();
 
     let (scopes, _) = self::open(&db);
-    let state = scopes.state.lock().await;
+    let state = scopes.serial.state.lock().await;
     assert_eq!(state.chats.len(), 2);
     assert_eq!(state.chats[0].session, open.session);
     assert_eq!(state.chats[0].scope_ref, open_scope.scope_ref);
@@ -146,8 +146,8 @@ async fn startup_and_later_syncs_sweep_only_idle_side_chats_without_open_work() 
         .for_child(dir.path().to_str().unwrap())
         .await
         .unwrap();
-    assert!(scopes.state.lock().await.chats.is_empty());
-    assert!(self::open(&db).0.state.lock().await.chats.is_empty());
+    assert!(scopes.serial.state.lock().await.chats.is_empty());
+    assert!(self::open(&db).0.serial.state.lock().await.chats.is_empty());
 }
 
 struct SelectivePublisher {
@@ -276,13 +276,19 @@ async fn a_side_chats_calls_rarely_write_its_last_use_and_go_on_when_that_fails(
 
     // A use a moment ago is close enough.
     let now = crate::wall_clock::now_ms();
-    set_last_use(&mut *scopes.state.lock().await, now - LAST_USE_MS / 2);
+    set_last_use(
+        &mut *scopes.serial.state.lock().await,
+        now - LAST_USE_MS / 2,
+    );
     let before = stored();
     scopes.for_session(&named, ChildUse::Resume).await.unwrap();
     assert_eq!(stored(), before);
 
     // An older one is written, long before the side chat counts as idle.
-    set_last_use(&mut *scopes.state.lock().await, now - 2 * LAST_USE_MS);
+    set_last_use(
+        &mut *scopes.serial.state.lock().await,
+        now - 2 * LAST_USE_MS,
+    );
     scopes.for_session(&named, ChildUse::Resume).await.unwrap();
     assert_ne!(stored(), before);
 
@@ -290,7 +296,7 @@ async fn a_side_chats_calls_rarely_write_its_last_use_and_go_on_when_that_fails(
     db.with_connection(|conn| conn.execute_batch("DROP TABLE schema_migrations_meta"))
         .unwrap();
     {
-        let state = &mut *scopes.state.lock().await;
+        let state = &mut *scopes.serial.state.lock().await;
         set_last_use(state, now - 2 * LAST_USE_MS);
         state.sweep_after = 0;
     }
@@ -298,7 +304,7 @@ async fn a_side_chats_calls_rarely_write_its_last_use_and_go_on_when_that_fails(
         scopes.for_session(&named, ChildUse::Resume).await.unwrap(),
         first
     );
-    scopes.state.lock().await.chats[0].last_used_ms = 0;
+    scopes.serial.state.lock().await.chats[0].last_used_ms = 0;
     scopes.forget_sync().await;
     assert_eq!(
         scopes.for_session(&named, ChildUse::Resume).await.unwrap(),

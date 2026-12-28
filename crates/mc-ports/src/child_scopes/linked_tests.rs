@@ -1,0 +1,274 @@
+use super::*;
+
+use crate::child_scopes::ChildScopes;
+use crate::route::ChatScope;
+use std::sync::atomic::AtomicBool;
+use subc_client_rs::async_trait;
+use subc_protocol::scope::ScopeAttributes;
+
+#[tokio::test]
+async fn upgrade_drains_old_publications_before_admitting_a_new_one() {
+    let gate = Arc::new(PublicationGate::default());
+    let active = gate.begin().unwrap();
+    let pausing = gate.clone();
+    let pause = tokio::spawn(async move { pausing.pause().await });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while gate.state.load(Ordering::Acquire) & PAUSED == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !pause.is_finished(),
+        "the previous connection still has a publication"
+    );
+    assert!(gate.begin().is_err());
+    drop(active);
+    pause.await.unwrap();
+    assert!(
+        gate.begin().is_err(),
+        "the replacement must advertise before a sync can start"
+    );
+    gate.resume();
+    assert!(gate.begin().is_ok());
+}
+
+#[derive(Default)]
+struct Daemon {
+    billing: AtomicBool,
+    parent: Mutex<Option<ScopeStamp>>,
+    described: Notify,
+    sent: Mutex<Vec<ScopeRecord>>,
+    refuse: AtomicBool,
+}
+
+#[async_trait]
+impl ScopePublisher for Daemon {
+    fn supports_billing(&self) -> bool {
+        self.billing.load(Ordering::Acquire)
+    }
+
+    async fn describe(&self, _: &ScopeParent) -> Result<Option<ScopeStamp>, ScopeError> {
+        let parent = self.parent.lock().unwrap().clone();
+        self.described.notify_one();
+        Ok(parent)
+    }
+
+    async fn sync(
+        &self,
+        _: u64,
+        records: Vec<ScopeRecord>,
+    ) -> Result<Vec<Result<(), ScopeError>>, ScopeError> {
+        let answer = records
+            .iter()
+            .map(|record| {
+                if record.billed_to_parent && self.refuse.load(Ordering::Acquire) {
+                    Err(ScopeError {
+                        code: NOT_PERMITTED.into(),
+                        message: "not a listed child owner".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+            .collect();
+        *self.sent.lock().unwrap() = records;
+        Ok(answer)
+    }
+}
+
+fn parent(agent: Option<&str>, authorized: bool) -> ScopeStamp {
+    ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "coordination".into(),
+        },
+        "head",
+        1,
+        ScopeKind::Ephemeral,
+    )
+    .with_project_id(Some("project-a".into()))
+    .with_owner_authorized(authorized)
+    .with_attributes(ScopeAttributes::default().with_agent_id(agent.map(str::to_owned)))
+}
+
+fn child(folder: &Path, parent: &ScopeStamp, name: &str) -> Child {
+    let mut chat = ChatScope::from_stamp(parent);
+    chat.session_id = Some("head-session".into());
+    Child {
+        session: SessionRef::new("broca", "test", name),
+        project_root: folder.to_str().map(str::to_owned),
+        payer: Payer::Chat(chat),
+    }
+}
+
+#[tokio::test]
+async fn a_first_send_waits_until_its_parent_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::default());
+    daemon.billing.store(true, Ordering::Release);
+    let scopes = Arc::new(ChildScopes::new("mc-test"));
+    scopes.set_publisher(daemon.clone());
+    let live = parent(Some("agent-a"), true);
+    let pending_child = child(dir.path(), &live, "first-summary");
+    let sending = tokio::spawn(async move {
+        scopes
+            .for_session_with_billing(&pending_child, ChildUse::FirstSend, true)
+            .await
+    });
+    let guard = Duration::from_secs(30);
+    tokio::time::timeout(guard, daemon.described.notified())
+        .await
+        .unwrap();
+    assert!(
+        daemon.sent.lock().unwrap().is_empty(),
+        "the pending parent sends no ordinary or linked record"
+    );
+    *daemon.parent.lock().unwrap() = Some(live);
+    let scope = tokio::time::timeout(guard, sending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let sent = daemon.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].billed_to_parent);
+    assert_eq!(sent[0].scope_ref, scope.scope_ref);
+    assert_eq!(sent[0].project_id, None, "the service derives the project");
+    assert_eq!(
+        sent[0].attributes.agent_id, None,
+        "ck-mc must not name a payer"
+    );
+}
+
+#[tokio::test]
+async fn a_downgrade_keeps_linked_bindings_but_excludes_them_from_the_full_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let daemon = Arc::new(Daemon::default());
+    daemon.billing.store(true, Ordering::Release);
+    let live = parent(Some("agent-a"), true);
+    *daemon.parent.lock().unwrap() = Some(live.clone());
+    let summary = child(dir.path(), &live, "existing-summary");
+    let scopes = ChildScopes::open("mc-test", &path).unwrap();
+    scopes.set_publisher(daemon.clone());
+    let linked = scopes
+        .for_session_with_billing(&summary, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    daemon.billing.store(false, Ordering::Release);
+    scopes.forget_sync().await;
+    scopes
+        .for_child(dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(daemon
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|record| !record.billed_to_parent));
+    assert_eq!(
+        scopes
+            .for_session(&summary, ChildUse::Resume)
+            .await
+            .unwrap_err()
+            .code,
+        PENDING
+    );
+    drop(scopes);
+
+    let fresh = ChildScopes::open("mc-test", &path).unwrap();
+    fresh.set_publisher(daemon.clone());
+    assert_eq!(
+        fresh
+            .for_session(&summary, ChildUse::Resume)
+            .await
+            .unwrap_err()
+            .code,
+        PENDING
+    );
+    daemon.billing.store(true, Ordering::Release);
+    fresh.forget_sync().await;
+    assert_eq!(
+        fresh.for_session(&summary, ChildUse::Resume).await.unwrap(),
+        linked
+    );
+    assert_eq!(
+        fresh
+            .for_session_with_billing(&summary, ChildUse::ContinueSend, false)
+            .await
+            .unwrap_err()
+            .code,
+        PENDING
+    );
+}
+
+#[tokio::test]
+async fn an_idle_link_is_not_kept_in_the_set_without_work_to_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let daemon = Arc::new(Daemon::default());
+    daemon.billing.store(true, Ordering::Release);
+    let live = parent(Some("agent-a"), true);
+    *daemon.parent.lock().unwrap() = Some(live.clone());
+    let summary = child(dir.path(), &live, "idle-summary");
+    let scopes = ChildScopes::open("mc-test", &path).unwrap();
+    scopes.set_publisher(daemon.clone());
+    let selected = scopes
+        .for_session_with_billing(&summary, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    {
+        let mut state = scopes.serial.state.lock().await;
+        state.chats[0].last_used_ms = 0;
+    }
+    scopes
+        .for_child(dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(daemon
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|record| record.scope_ref != selected.scope_ref));
+    let restored = ChildScopes::open("mc-test", &path).unwrap();
+    assert!(!restored.is_linked(&summary.session).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_parent_refusal_only_uses_an_ordinary_scope_for_a_chat_with_no_known_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::default());
+    daemon.billing.store(true, Ordering::Release);
+    daemon.refuse.store(true, Ordering::Release);
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+    for (name, agent, authorized, expected_project) in [
+        ("known", Some("agent-a"), true, None),
+        ("approved", None, true, Some("project-a")),
+        ("unapproved", None, false, None),
+    ] {
+        let live = parent(agent, authorized);
+        *daemon.parent.lock().unwrap() = Some(live.clone());
+        let summary = child(dir.path(), &live, name);
+        let selected = scopes
+            .for_session_with_billing(&summary, ChildUse::FirstSend, true)
+            .await;
+        if agent.is_some() {
+            assert_eq!(selected.unwrap_err().code, NOT_PERMITTED);
+        } else {
+            let selected = selected.unwrap();
+            let sent = daemon.sent.lock().unwrap();
+            let record = sent
+                .iter()
+                .find(|record| record.scope_ref == selected.scope_ref)
+                .unwrap();
+            assert!(!record.billed_to_parent);
+            assert_eq!(record.project_id.as_deref(), expected_project);
+        }
+    }
+}

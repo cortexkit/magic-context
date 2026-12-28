@@ -95,6 +95,10 @@ pub struct Durable {
     pub setup_scope: Option<SetupScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_scope: Option<crate::route::ChatScope>,
+    /// Some Setup calls carry no stamp. Remember that separately from a row
+    /// written before Setup began saving that fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_unscoped: Option<bool>,
     #[serde(default)]
     pub pending_keep: Option<BTreeSet<(String, String)>>,
     #[serde(default)]

@@ -46,6 +46,12 @@ impl StandIn {
         self.inner.stopping.load(Ordering::Acquire)
     }
 
+    async fn pause_scope_publication(&self) {
+        if let Some(handler) = self.inner.handler.get() {
+            handler.pause_scope_publication().await;
+        }
+    }
+
     #[cfg(feature = "managed-settings")]
     async fn settings_handler(&self) -> &Handler {
         // Settings can arrive as soon as the connection is polled. Wait for
@@ -103,6 +109,20 @@ impl ModuleHandler for StandIn {
         match self.inner.handler.get() {
             Some(handler) => handler.check_resume(handle).await,
             None => Ok(()),
+        }
+    }
+
+    async fn on_upgrading(&self, _: subc_client_rs::UpgradeNotice) {
+        self.pause_scope_publication().await;
+    }
+
+    async fn on_reconnected(
+        &self,
+        _: &ModuleHandle,
+        _: Option<Result<subc_client_rs::ScopeSyncReply, subc_client_rs::ScopeCallError>>,
+    ) {
+        if let Some(handler) = self.inner.handler.get() {
+            handler.resume_scope_publication().await;
         }
     }
 
@@ -176,6 +196,76 @@ impl ModuleHandler for StandIn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Publication {
+        Paused,
+        Resumed,
+    }
+
+    struct Publisher(tokio::sync::mpsc::UnboundedSender<Publication>);
+
+    #[async_trait]
+    impl crate::child_scopes::ScopePublisher for Publisher {
+        async fn pause(&self) {
+            self.0.send(Publication::Paused).unwrap();
+        }
+
+        fn resume(&self) {
+            self.0.send(Publication::Resumed).unwrap();
+        }
+
+        async fn sync(
+            &self,
+            _: u64,
+            _: Vec<subc_protocol::scope::ScopeRecord>,
+        ) -> Result<Vec<Result<(), crate::child_scopes::ScopeError>>, crate::child_scopes::ScopeError>
+        {
+            panic!("the upgrade hooks don't publish scopes");
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_registration_forwards_upgrade_publication_boundaries() {
+        let stand_in = StandIn::default();
+        let dir = tempfile::tempdir().unwrap();
+        let scopes = Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID));
+        let (emit, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        scopes.set_publisher(Arc::new(Publisher(emit)));
+        let client =
+            crate::transport::SubcRunnerClient::new(dir.path().join("connection.json"), scopes);
+        stand_in.install(Handler::new(crate::module::Module::new(
+            client,
+            crate::config::Settings::default(),
+            None,
+            None,
+        )));
+
+        // The SDK owns the construction of the wire notice. The stand-in
+        // only forwards the boundary, not the notice's deadline.
+        stand_in.pause_scope_publication().await;
+        assert_eq!(
+            observed.try_recv().ok(),
+            Some(Publication::Paused),
+            "upgrading must fence the existing publisher"
+        );
+        let handle = std::cell::OnceCell::new();
+        let mut wire = subc_client_rs::test_support::ModuleHarness::start(
+            |received| {
+                assert!(handle.set(received).is_ok());
+                stand_in.clone()
+            },
+            [],
+        )
+        .await;
+        stand_in.on_reconnected(handle.get().unwrap(), None).await;
+        assert_eq!(
+            observed.try_recv().ok(),
+            Some(Publication::Resumed),
+            "reconnecting must open the publication fence"
+        );
+        wire.shutdown().await;
+    }
 
     #[tokio::test]
     async fn pending_backup_answers_health_and_refuses_a_bind() {

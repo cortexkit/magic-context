@@ -12,7 +12,62 @@ use crate::child_scopes::ChildUse;
 /// runner hosts.
 const RUNNER_HOST_FAMILY: &str = "runner";
 
+fn scope_refusal(method: &str, error: crate::child_scopes::ScopeError) -> ClientError {
+    ClientError::refused(
+        error.code,
+        format!("{method}: child scope: {}", error.message),
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_unscoped_observer_cannot_dispatch_a_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = SubcRunnerClient::new(
+        dir.path().join("no-daemon"),
+        Arc::new(ChildScopes::new("magic-context")),
+    );
+    let child = Child {
+        session: SessionRef::new("broca", "test", "side-chat"),
+        project_root: None,
+        payer: crate::client::Payer::Unnamed,
+    };
+    let error = client
+        .child_observe_unscoped::<_, Value>(&child, "session.send", &json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("unsupported"));
+    assert!(error.message.contains("only a result or receipt"));
+}
+
 impl SubcRunnerClient {
+    pub(super) async fn note_child_receipt(&self, child: &Child, receipt: &SendStatusReply) {
+        if receipt.state == cortexkit_role_llm_runner::send::states::NOT_DELIVERED {
+            self.child_scopes
+                .finish_link(
+                    &child.session,
+                    receipt.reason.as_deref() == Some("billing_owner_changed"),
+                )
+                .await;
+        }
+    }
+
+    pub(super) async fn note_finished_child(&self, child: &Child, result: &RunResult) {
+        use cortexkit_role_llm_runner::run::states;
+        if matches!(
+            result.state.as_str(),
+            states::COMPLETED | states::ERROR | states::CANCELLED
+        ) {
+            let payer_changed = result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.provider_code == "billing_owner_changed");
+            self.child_scopes
+                .finish_link(&child.session, payer_changed)
+                .await;
+        }
+    }
+
     /// Call the llm-runner using the side chat's scope. If the daemon has
     /// restarted since the last sync, publish the scope and retry once.
     pub(super) async fn child_call<P: Serialize, A: DeserializeOwned>(
@@ -45,9 +100,13 @@ impl SubcRunnerClient {
         loop {
             let scope = self
                 .child_scopes
-                .for_session(child, purpose)
+                .for_session_with_billing(
+                    child,
+                    purpose,
+                    self.new_billing_link(child, purpose).await?,
+                )
                 .await
-                .map_err(|error| ClientError::new(format!("{method}: child scope: {error}")))?;
+                .map_err(|error| scope_refusal(method, error))?;
             #[cfg(test)]
             if let Some(reply) = self.child_call_replies.get(method) {
                 check_dispatch(check.as_ref())?;
@@ -66,9 +125,31 @@ impl SubcRunnerClient {
                 )
                 .await
             {
-                Err(error) if !synced_again && error.message.contains("scope_not_synced") => {
+                Err(error)
+                    if !synced_again
+                        && !error.outcome_unknown
+                        && error.code.as_deref() == Some("scope_not_synced") =>
+                {
                     self.child_scopes.forget_sync().await;
                     synced_again = true;
+                }
+                Err(error)
+                    if !error.outcome_unknown
+                        && error.code.as_deref() == Some("billing_owner_changed") =>
+                {
+                    self.child_scopes.finish_link(&child.session, true).await;
+                    return Err(error);
+                }
+                Err(error)
+                    if matches!(
+                        error.code.as_deref(),
+                        Some("scope_parent_pending" | "scope_parent_ended")
+                    ) =>
+                {
+                    // The next scoped observation must ask what became of its
+                    // parent, not keep using the last successful description.
+                    self.child_scopes.forget_sync().await;
+                    return Err(error);
                 }
                 Err(error) => return Err(error),
                 Ok(reply) => {
@@ -77,6 +158,84 @@ impl SubcRunnerClient {
                 }
             }
         }
+    }
+
+    async fn new_billing_link(
+        &self,
+        child: &Child,
+        purpose: ChildUse,
+    ) -> Result<bool, ClientError> {
+        use crate::client::Payer;
+        if !matches!(purpose, ChildUse::FirstSend | ChildUse::ContinueSend)
+            || !self.child_scopes.service_links()
+        {
+            return Ok(false);
+        }
+        if !matches!(child.payer, Payer::Chat(_) | Payer::UnknownChat(_))
+            && !self
+                .child_scopes
+                .is_linked(&child.session)
+                .await
+                .map_err(|error| scope_refusal("session.send", error))?
+        {
+            return Ok(false);
+        }
+        let epoch = self
+            .consumer()
+            .await
+            .map(|consumer| consumer.current_epoch())
+            .unwrap_or_default();
+        let declared = self
+            .child_capabilities()
+            .billing_owner(
+                &declarer(&child.session),
+                epoch,
+                self.call(
+                    &child.session,
+                    LLM_RUNNER_ROLE,
+                    cortexkit_role_llm_runner::ops::ROLE_DESCRIBE,
+                    &json!({}),
+                ),
+            )
+            .await;
+        if declared.is_none() {
+            self.child_scopes.note_payer_wait(child).await;
+        }
+        declared.ok_or_else(|| {
+            ClientError::refused(
+                "scope_parent_pending",
+                "the side chat's runner has not described its billing capabilities",
+            )
+        })
+    }
+
+    /// The daemon attests ck-mc's module name. The runner uses that name to
+    /// check that ck-mc opened the side chat, even if its scope has ended.
+    /// Only a result or a receipt may be read this way; nothing can be sent.
+    pub(super) async fn child_observe_unscoped<P: Serialize, A: DeserializeOwned>(
+        &self,
+        child: &Child,
+        method: &str,
+        params: &P,
+    ) -> Result<A, ClientError> {
+        if !matches!(
+            method,
+            cortexkit_role_llm_runner::ops::RUN_RESULT
+                | cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS
+        ) {
+            return Err(ClientError::refused(
+                "unsupported",
+                "only a result or receipt can be read without the side chat scope",
+            ));
+        }
+        if !self.child_is_linked(child).await {
+            return Err(ClientError::refused(
+                "unsupported",
+                "an unscoped observation is only for a stored linked side chat",
+            ));
+        }
+        self.call(&child.session, LLM_RUNNER_ROLE, method, params)
+            .await
     }
 
     pub(super) async fn dispatch_child(
@@ -90,16 +249,25 @@ impl SubcRunnerClient {
         let purpose = if request.send_id == child.session.session || !child.payer.is_unnamed() {
             ChildUse::FirstSend
         } else {
-            ChildUse::Resume
+            ChildUse::ContinueSend
         };
-        Box::pin(self.child_call_unboxed(
+        let reply: SendReply = Box::pin(self.child_call_unboxed(
             child,
             cortexkit_role_llm_runner::ops::SESSION_SEND,
             &request,
             check,
             purpose,
         ))
-        .await
+        .await?;
+        if reply.state == cortexkit_role_llm_runner::send::states::NOT_DELIVERED {
+            self.child_scopes
+                .finish_link(
+                    &child.session,
+                    reply.reason.as_deref() == Some("billing_owner_changed"),
+                )
+                .await;
+        }
+        Ok(reply)
     }
 
     pub(super) async fn describe_provider(

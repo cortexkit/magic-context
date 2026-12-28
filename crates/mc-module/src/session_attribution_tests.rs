@@ -70,3 +70,60 @@ fn the_routes_agent_reaches_both_summary_turns() {
         None
     );
 }
+
+#[test]
+fn saved_setup_distinguishes_legacy_unscoped_and_every_named_scope() {
+    use crate::client::Payer;
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+
+    let mut before = session(None);
+    let original = serde_json::to_value(before.durable()).unwrap();
+    assert!(original.get("chat_scope").is_none());
+    assert!(original.get("chat_unscoped").is_none());
+    assert!(matches!(before.summary_payer(), Payer::UnknownChat(id) if id == "head"));
+
+    let mut route = Route {
+        session: before.key.clone(),
+        project: None,
+        workdir: None,
+        paying_agent: None,
+        chat_scope: None,
+        agent_id: None,
+    };
+    before.remember_chat_scope(&route);
+    let persisted = serde_json::to_value(before.durable()).unwrap();
+    assert_eq!(persisted["chat_unscoped"], true);
+    let mut restarted = session(None);
+    restarted.restore(serde_json::from_value(persisted).unwrap());
+    assert_eq!(restarted.summary_payer(), Payer::Unnamed);
+
+    for (agent, approved, fallback) in [
+        (Some("agent-test"), true, Payer::Unnamed),
+        (None, true, Payer::Project("pj-example".into())),
+        (None, false, Payer::Unnamed),
+    ] {
+        let stamp = ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "coordination".into(),
+            },
+            "chat",
+            1,
+            ScopeKind::Ephemeral,
+        )
+        .with_project_id(Some("pj-example".into()))
+        .with_owner_authorized(approved)
+        .with_attributes(ScopeAttributes::default().with_agent_id(agent.map(str::to_owned)));
+        route.chat_scope = Some(Arc::new(crate::route::ChatScope::from_stamp(&stamp)));
+        before.remember_chat_scope(&route);
+        let mut restarted = session(None);
+        restarted.restore(before.durable());
+        let payer = restarted.summary_payer();
+        let Payer::Chat(chat) = &payer else {
+            panic!("a stamped chat has a parent")
+        };
+        assert_eq!(chat.session_id.as_deref(), Some("head"));
+        assert_eq!(chat.agent_id.as_deref(), agent);
+        assert_eq!(chat.owner_authorized, approved);
+        assert_eq!(payer.without_link(), fallback);
+    }
+}

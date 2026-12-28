@@ -9,13 +9,14 @@ use subc_protocol::scope::{ScopeKind, ScopeRecord};
 
 use super::{Kind, Record, SavedScope, ScopeError, ScopeKey};
 
-use crate::metadata_keys::child_scopes::BINDINGS_PREFIX;
 pub(crate) use crate::metadata_keys::child_scopes::KEY_PREFIX;
+use crate::metadata_keys::child_scopes::{BINDINGS_PREFIX, LINKS_PREFIX};
 
 pub(super) struct OrdinaryStore {
     path: PathBuf,
     key: String,
     bindings: String,
+    links: String,
 }
 
 impl OrdinaryStore {
@@ -24,6 +25,7 @@ impl OrdinaryStore {
             path: path.to_owned(),
             key: format!("{KEY_PREFIX}{module_id}"),
             bindings: format!("{BINDINGS_PREFIX}{module_id}"),
+            links: format!("{LINKS_PREFIX}{module_id}"),
         }
     }
 
@@ -63,6 +65,7 @@ impl OrdinaryStore {
                 .filter(|folder| Path::new(folder).is_absolute())
                 .ok_or_else(|| store_error("an ordinary record has no absolute workdir"))?;
             if wire.kind != ScopeKind::Ephemeral
+                || wire.billed_to_parent
                 || wire.scope_epoch == 0
                 || wire.scope_ref.is_empty()
                 || !refs.insert(wire.scope_ref.clone())
@@ -101,6 +104,7 @@ impl OrdinaryStore {
             };
             let key = (folder.clone(), Kind::Project(project.clone()));
             if wire.kind != ScopeKind::Ephemeral
+                || wire.billed_to_parent
                 || wire.scope_epoch == 0
                 || wire.scope_ref.is_empty()
                 || !refs.insert(wire.scope_ref.clone())
@@ -129,7 +133,7 @@ impl OrdinaryStore {
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT child_session_id FROM memory_stage_attempts
-             WHERE state IN ('reserved', 'sending', 'dispatched', 'replied')
+              WHERE state IN ('reserved', 'sending', 'dispatched', 'replied', 'resting')
                AND child_session_id IS NOT NULL
              UNION
              SELECT CASE WHEN json_valid(request_json) THEN
@@ -160,7 +164,65 @@ impl OrdinaryStore {
         projects: impl Iterator<Item = &'a ScopeRecord>,
         chats: &[SavedScope],
     ) -> Result<(), ScopeError> {
-        self.write(&self.bindings, &(projects.collect::<Vec<_>>(), chats))
+        let ordinary: Vec<_> = chats.iter().filter(|chat| chat.link.is_none()).collect();
+        self.write(&self.bindings, &(projects.collect::<Vec<_>>(), ordinary))
+    }
+
+    // Keep linked records out of the rows read by builds that cannot publish
+    // them. Each linked binding and its record are saved in the same write.
+    pub(super) fn save_links<'a>(
+        &self,
+        links: impl Iterator<Item = (&'a ScopeRecord, &'a SavedScope)>,
+    ) -> Result<(), ScopeError> {
+        self.write(&self.links, &links.collect::<Vec<_>>())
+    }
+
+    pub(super) fn load_links(
+        &self,
+        records: &mut BTreeMap<ScopeKey, Record>,
+        chats: &mut Vec<SavedScope>,
+    ) -> Result<(), ScopeError> {
+        let Some(saved) = self.read(&self.links)? else {
+            return Ok(());
+        };
+        let linked: Vec<(ScopeRecord, SavedScope)> =
+            serde_json::from_str(&saved).map_err(store_error)?;
+        for (wire, chat) in linked {
+            let folder = wire
+                .workdir
+                .clone()
+                .filter(|folder| Path::new(folder).is_absolute());
+            let Some(folder) = folder else {
+                return Err(store_error("a linked record has no absolute workdir"));
+            };
+            if wire.kind != ScopeKind::Ephemeral
+                || !wire.billed_to_parent
+                || wire.parent.is_none()
+                || wire.project_id.is_some()
+                || wire.scope_epoch != 1
+                || wire.scope_ref.is_empty()
+                || wire.scope_ref != chat.scope_ref
+                || chat.link.is_none()
+                || records
+                    .values()
+                    .any(|record| record.wire.scope_ref == wire.scope_ref)
+            {
+                return Err(store_error("invalid or duplicate linked side chat"));
+            }
+            if chats
+                .iter()
+                .any(|other| other.session == chat.session && other.link.is_some())
+            {
+                return Err(store_error("duplicate linked side chat"));
+            }
+            // Older ck-mc can save an ordinary binding while the linked row
+            // is invisible to it. Prefer the original link on a later upgrade.
+            chats.retain(|other| other.session != chat.session);
+            let key = (folder, Kind::Linked(wire.scope_ref.clone()));
+            records.insert(key, Record { wire, worker: None });
+            chats.push(chat);
+        }
+        Ok(())
     }
 
     fn write(&self, key: &str, value: &impl serde::Serialize) -> Result<(), ScopeError> {

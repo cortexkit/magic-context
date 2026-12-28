@@ -15,6 +15,8 @@
 //! the scope it was created with, and a sync that omits that scope ends it.
 
 mod durable;
+mod linked;
+mod serial;
 #[cfg(test)]
 use durable::KEY_PREFIX as STORE_KEY_PREFIX;
 
@@ -27,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{async_trait, ModuleHandle, ScopeCallError};
 use subc_protocol::scope::{
-    ScopeCarrier, ScopeKind, ScopeRecord, ScopeRecordOutcome, ScopeSelector,
+    ParentState, ScopeCarrier, ScopeKind, ScopeParent, ScopeRecord, ScopeRecordOutcome,
+    ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_BILLED_TO_PARENT_CAPABILITY,
 };
 use subc_protocol::Principal;
 
@@ -61,7 +64,7 @@ impl Drop for WorkerScopeGuard {
 /// Identity and lifetime of one Worker scope. An ended scope cannot be reopened.
 pub struct WorkerScope {
     key: ScopeKey,
-    attempted: AtomicBool,
+    attempted: Arc<AtomicBool>,
     ended: Mutex<Option<ScopeError>>,
     pub capabilities: Arc<crate::runner_capabilities::RunnerCapabilities>,
 }
@@ -83,7 +86,7 @@ impl WorkerScope {
         Self::check_project_id(project)?;
         Ok(Arc::new(Self {
             key: (root.into(), Kind::Worker(project.into(), run.into())),
-            attempted: AtomicBool::new(false),
+            attempted: Arc::default(),
             ended: Mutex::new(None),
             capabilities: Arc::default(),
         }))
@@ -140,6 +143,18 @@ impl std::fmt::Display for ScopeError {
 /// or a stand-in in tests.
 #[async_trait]
 pub trait ScopePublisher: Send + Sync {
+    fn supports_billing(&self) -> bool {
+        false
+    }
+
+    async fn describe(&self, _selector: &ScopeParent) -> Result<Option<ScopeStamp>, ScopeError> {
+        Ok(None)
+    }
+
+    async fn pause(&self) {}
+
+    fn resume(&self) {}
+
     /// An acknowledgment per submitted record, in submission order. A
     /// transport or envelope failure applies to the whole call instead.
     async fn sync(
@@ -149,35 +164,60 @@ pub trait ScopePublisher: Send + Sync {
     ) -> Result<Vec<Result<(), ScopeError>>, ScopeError>;
 }
 
-struct ModulePublisher(ModuleHandle);
+struct ModulePublisher(ModuleHandle, linked::PublicationGate);
 
 #[async_trait]
 impl ScopePublisher for ModulePublisher {
+    fn supports_billing(&self) -> bool {
+        self.0.daemon_supports(SCOPE_BILLED_TO_PARENT_CAPABILITY)
+    }
+
+    async fn describe(&self, selector: &ScopeParent) -> Result<Option<ScopeStamp>, ScopeError> {
+        self.0
+            .scope_describe(selector.owner.clone(), selector.scope_ref.clone())
+            .await
+            .map_err(scope_call_error)
+            .and_then(|reply| {
+                if reply.status == ScopeStatus::Ended {
+                    Err(linked::ended())
+                } else {
+                    Ok(reply.scope)
+                }
+            })
+    }
+
+    async fn pause(&self) {
+        self.1.pause().await;
+    }
+
+    fn resume(&self) {
+        self.1.resume();
+    }
+
     async fn sync(
         &self,
         generation: u64,
         scopes: Vec<ScopeRecord>,
     ) -> Result<Vec<Result<(), ScopeError>>, ScopeError> {
-        let expected: Vec<(String, u64)> = scopes
+        let _publication = self.1.begin()?;
+        if scopes.iter().any(|scope| scope.billed_to_parent) && !self.supports_billing() {
+            return Err(linked::pending());
+        }
+        let expected: Vec<(String, u64, bool)> = scopes
             .iter()
-            .map(|scope| (scope.scope_ref.clone(), scope.scope_epoch))
+            .map(|scope| {
+                (
+                    scope.scope_ref.clone(),
+                    scope.scope_epoch,
+                    scope.billed_to_parent,
+                )
+            })
             .collect();
         let reply = self
             .0
             .scope_sync(generation, scopes)
             .await
-            .map_err(|error| match error {
-                // The module's scope refusal carries only the code and message.
-                ScopeCallError::Refused {
-                    code,
-                    message,
-                    detail: _,
-                } => ScopeError { code, message },
-                other => ScopeError {
-                    code: "child_scope_sync_failed".into(),
-                    message: other.to_string(),
-                },
-            })?;
+            .map_err(scope_call_error)?;
         if reply.generation != generation || reply.results.len() != expected.len() {
             return Err(ScopeError {
                 code: "child_scope_sync_protocol".into(),
@@ -185,7 +225,7 @@ impl ScopePublisher for ModulePublisher {
             });
         }
         let mut outcomes = Vec::with_capacity(expected.len());
-        for (result, (scope_ref, epoch)) in reply.results.into_iter().zip(expected) {
+        for (result, (scope_ref, epoch, billed)) in reply.results.into_iter().zip(expected) {
             if result.scope_ref != scope_ref || result.scope_epoch != epoch {
                 return Err(ScopeError {
                     code: "child_scope_sync_protocol".into(),
@@ -193,17 +233,36 @@ impl ScopePublisher for ModulePublisher {
                 });
             }
             outcomes.push(if result.outcome == ScopeRecordOutcome::Refused {
-                Err(ScopeError {
+                let error = ScopeError {
                     code: result.code.unwrap_or_else(|| "child_scope_refused".into()),
                     message: result
                         .message
                         .unwrap_or_else(|| "the daemon refused the child scope".into()),
+                };
+                Err(if billed {
+                    linked::as_link_wait(error)
+                } else {
+                    error
                 })
+            } else if billed && result.parent_state == Some(ParentState::Ended) {
+                Err(linked::ended())
+            } else if billed && result.parent_state != Some(ParentState::Linked) {
+                Err(linked::pending())
             } else {
                 Ok(())
             });
         }
         Ok(outcomes)
+    }
+}
+
+fn scope_call_error(error: ScopeCallError) -> ScopeError {
+    match error {
+        ScopeCallError::Refused { code, message, .. } => ScopeError { code, message },
+        other => ScopeError {
+            code: "child_scope_sync_failed".into(),
+            message: other.to_string(),
+        },
     }
 }
 
@@ -217,6 +276,11 @@ struct State {
     chats: Vec<SavedScope>,
     sweep_after: u64,
     durable: Option<durable::OrdinaryStore>,
+    payer_logs: std::collections::BTreeSet<(String, &'static str)>,
+    link_counter: u64,
+    waiting_parents: BTreeMap<String, linked::WaitingParent>,
+    scope_in_use: Option<SessionRef>,
+    checked_links: std::collections::BTreeSet<String>,
 }
 
 type ScopeKey = (String, Kind);
@@ -226,6 +290,7 @@ enum Kind {
     Folder,
     Project(String),
     Worker(String, String),
+    Linked(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,6 +298,8 @@ struct SavedScope {
     session: SessionRef,
     scope_ref: String,
     last_used_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<linked::Binding>,
 }
 
 /// A preflight has not created a chat. Only an initial send may pick a new
@@ -241,6 +308,7 @@ struct SavedScope {
 pub enum ChildUse {
     Preflight,
     FirstSend,
+    ContinueSend,
     Resume,
 }
 
@@ -285,6 +353,7 @@ impl State {
     /// Forget side chats that nobody asked about for an hour. Only a tidy-up:
     /// when the store can't be read or written now, they stay until the next.
     fn sweep(&mut self, now: u64) {
+        self.waiting_parents.retain(|_, waiting| waiting.alive());
         self.sweep_after = now.saturating_add(SWEEP_INTERVAL_MS);
         if let Err(error) = self.forget_idle(now) {
             tracing::warn!(target: "mc_module::child_scopes", %error,
@@ -293,8 +362,11 @@ impl State {
     }
 
     fn forget_idle(&mut self, now: u64) -> Result<(), ScopeError> {
-        let expired =
-            |chat: &SavedScope| now.saturating_sub(chat.last_used_ms) >= SIDE_CHAT_IDLE_MS;
+        let in_use = self.scope_in_use.as_ref();
+        let expired = |chat: &SavedScope| {
+            in_use != Some(&chat.session)
+                && now.saturating_sub(chat.last_used_ms) >= SIDE_CHAT_IDLE_MS
+        };
         if self.chats.iter().any(expired) {
             let open = self
                 .durable
@@ -306,9 +378,23 @@ impl State {
             self.chats
                 .retain(|chat| !expired(chat) || open.contains(chat.session.session.as_str()));
             if self.chats.len() != previous.len() {
-                if let Err(error) = self.save_chats(None) {
+                if let Err(error) = self.save_chats(None).and_then(|()| self.save_links(None)) {
                     self.chats = previous;
                     return Err(error);
+                }
+                let before = self.records.len();
+                self.records.retain(|key, record| {
+                    !matches!(key.1, Kind::Linked(_))
+                        || self
+                            .chats
+                            .iter()
+                            .any(|chat| chat.scope_ref == record.wire.scope_ref)
+                });
+                if self.records.len() != before {
+                    self.synced = false;
+                    self.checked_links.retain(|scope_ref| {
+                        self.chats.iter().any(|chat| &chat.scope_ref == scope_ref)
+                    });
                 }
             }
         }
@@ -327,7 +413,12 @@ impl State {
                 return Ok(());
             }
             self.chats[index].last_used_ms = now;
-            if let Err(error) = self.save_chats(None) {
+            let saved = if self.chats[index].link.is_some() {
+                self.save_links(None)
+            } else {
+                self.save_chats(None)
+            };
+            if let Err(error) = saved {
                 // The binding itself is stored, so the call can go on. The
                 // side chat's next call writes its last use again.
                 self.chats[index].last_used_ms = previous;
@@ -339,6 +430,7 @@ impl State {
                 session: session.clone(),
                 scope_ref: scope_ref.into(),
                 last_used_ms: now,
+                link: None,
             });
             if let Err(error) = self.save_chats(None) {
                 self.chats.pop();
@@ -353,7 +445,7 @@ impl State {
         publisher: &dyn ScopePublisher,
         pending: Option<(&ScopeKey, &Record)>,
     ) -> Result<(), ScopeError> {
-        self.sweep(crate::wall_clock::now_ms());
+        serial::disk(self, |state| state.sweep(crate::wall_clock::now_ms())).await;
         self.synced = false;
         for retry in 0..=MAX_EPOCH_RAISES {
             let live = |record: &Record| {
@@ -364,7 +456,13 @@ impl State {
             };
             self.records.retain(|_, record| live(record));
             let pending = pending.filter(|(_, record)| live(record));
-            let mut records: Vec<_> = self.records.iter().chain(pending).collect();
+            let supported = publisher.supports_billing();
+            let mut records: Vec<_> = self
+                .records
+                .iter()
+                .chain(pending)
+                .filter(|(_, record)| supported || !record.wire.billed_to_parent)
+                .collect();
             if pending.is_some() {
                 records.sort_by_key(|(key, _)| *key);
             }
@@ -401,6 +499,7 @@ impl State {
                     continue;
                 }
                 if retry < MAX_EPOCH_RAISES
+                    && !matches!(key.1, Kind::Linked(_))
                     && error.code == subc_protocol::error_codes::SCOPE_EPOCH_ENDED
                 {
                     let mut wire = self.records[&key].wire.clone();
@@ -408,7 +507,12 @@ impl State {
                         wire.scope_epoch = epoch;
                         // A downgrade's full sync can end a newer build's
                         // record. The same ref and payer live at the next epoch.
-                        match self.insert_ordinary(key.clone(), Record { wire, worker: None }) {
+                        let record_key = key.clone();
+                        match serial::disk(self, move |state| {
+                            state.insert_ordinary(record_key, Record { wire, worker: None })
+                        })
+                        .await
+                        {
                             Ok(()) => {
                                 raised = true;
                                 continue;
@@ -485,9 +589,8 @@ pub struct ChildScopes {
     /// the first sync of a new process ends the previous process's Workers.
     incarnation: String,
     publisher: Mutex<Option<Arc<dyn ScopePublisher>>>,
-    // Serializes outbound scope work only. Incoming binds and tool answers do
-    // not take this lock; a daemon sync can call back into the module.
-    state: tokio::sync::Mutex<State>,
+    serial: serial::Serial,
+    watch: Mutex<Option<Arc<linked::Watch>>>,
 }
 
 impl ChildScopes {
@@ -502,7 +605,8 @@ impl ChildScopes {
             module_id: module_id.into(),
             incarnation,
             publisher: Mutex::new(None),
-            state: tokio::sync::Mutex::new(State::default()),
+            serial: serial::Serial::default(),
+            watch: Mutex::new(None),
         }
     }
 
@@ -510,9 +614,12 @@ impl ChildScopes {
     pub fn open(module_id: impl Into<String>, context_path: &Path) -> Result<Self, ScopeError> {
         let mut scopes = Self::new(module_id);
         let store = durable::OrdinaryStore::new(context_path, &scopes.module_id);
-        let state = scopes.state.get_mut();
+        let state = Arc::get_mut(&mut scopes.serial.state)
+            .expect("new scope state")
+            .get_mut();
         state.records = store.load_folders()?;
         state.chats = store.load_bindings(&mut state.records)?;
+        store.load_links(&mut state.records, &mut state.chats)?;
         state.durable = Some(store);
         state.sweep(crate::wall_clock::now_ms());
         Ok(scopes)
@@ -525,7 +632,42 @@ impl ChildScopes {
 
     /// Publish through the daemon from now on.
     pub fn install(&self, handle: ModuleHandle) {
-        self.set_publisher(Arc::new(ModulePublisher(handle)));
+        let publisher = Arc::new(ModulePublisher(handle.clone(), Default::default()));
+        self.set_publisher(publisher.clone());
+        let watch = linked::Watch::start(handle, self.serial.clone(), publisher.clone());
+        *self.watch.lock().expect("child scope watch") = Some(watch.clone());
+        self.restore_publication(publisher, watch, false);
+    }
+
+    fn restore_publication(
+        &self,
+        publisher: Arc<dyn ScopePublisher>,
+        watch: Arc<linked::Watch>,
+        reconnected: bool,
+    ) {
+        let serial = self.serial.clone();
+        // The serve future must be polled before control replies can arrive.
+        // Start restoration without making registration wait for those replies.
+        tokio::spawn(async move {
+            let _ = serial
+                .run(move |mut state| async move {
+                    if !state.synced
+                        && !state.records.is_empty()
+                        && (reconnected
+                            || publisher.supports_billing()
+                                && state.chats.iter().any(|chat| chat.link.is_some()))
+                    {
+                        let _ = state
+                            .publish_preserving_ordinary(publisher.as_ref(), None, false)
+                            .await;
+                    }
+                    if publisher.supports_billing() {
+                        state.watch_open_links(&watch).await;
+                    }
+                    (state, ())
+                })
+                .await;
+        });
     }
 
     pub fn set_publisher(&self, publisher: Arc<dyn ScopePublisher>) {
@@ -535,7 +677,14 @@ impl ChildScopes {
     /// The next use syncs again, for example after the daemon answered
     /// `scope_not_synced`: it restarted and forgot ck-mc's scopes.
     pub async fn forget_sync(&self) {
-        self.state.lock().await.synced = false;
+        let _ = self
+            .serial
+            .run(|mut state| async move {
+                state.synced = false;
+                state.checked_links.clear();
+                (state, ())
+            })
+            .await;
     }
 
     /// The scope for `project_root`, published first when it is new. A lab
@@ -550,11 +699,190 @@ impl ChildScopes {
         child: &Child,
         purpose: ChildUse,
     ) -> Result<ScopeSelector, ScopeError> {
+        self.for_session_with_billing(child, purpose, false).await
+    }
+
+    pub fn service_links(&self) -> bool {
+        self.publisher()
+            .is_ok_and(|publisher| publisher.supports_billing())
+    }
+
+    pub async fn is_linked(&self, session: &SessionRef) -> Result<bool, ScopeError> {
+        let session = session.clone();
+        self.serial
+            .run(move |state| async move {
+                let linked = state
+                    .chats
+                    .iter()
+                    .any(|saved| saved.session == session && saved.link.is_some());
+                (state, linked)
+            })
+            .await
+    }
+
+    pub async fn pause_publication(&self) {
+        if let Ok(publisher) = self.publisher() {
+            publisher.pause().await;
+        }
+    }
+
+    pub async fn resume_publication(&self) {
+        self.forget_sync().await;
+        if let Ok(publisher) = self.publisher() {
+            publisher.resume();
+        }
+        if let Some(watch) = self.link_watch() {
+            watch.reconnect();
+            if let Ok(publisher) = self.publisher() {
+                self.restore_publication(publisher, watch, true);
+            }
+        }
+    }
+
+    fn link_watch(&self) -> Option<Arc<linked::Watch>> {
+        self.watch.lock().expect("child scope watch").clone()
+    }
+
+    pub async fn note_chat_scope(&self, session: &SessionRef, chat: &crate::route::ChatScope) {
+        let Ok(publisher) = self.publisher() else {
+            return;
+        };
+        if !publisher.supports_billing() {
+            return;
+        }
+        let session = session.session.clone();
+        let parent = linked::parent_of(chat);
+        let watch = self.link_watch();
+        let _ = self
+            .serial
+            .run(move |mut state| async move {
+                if let Some(waiting) = state.waiting_parents.get_mut(&session) {
+                    waiting.repoint(parent.clone());
+                }
+                let _ = state
+                    .refresh_links(publisher.as_ref(), None, Some(&session), &parent)
+                    .await;
+                if let Some(watch) = watch {
+                    watch.reconcile(&state);
+                }
+                (state, ())
+            })
+            .await;
+    }
+
+    pub async fn note_payer_wait(&self, child: &Child) {
+        let child = child.clone();
+        let _ = self
+            .serial
+            .run(move |mut state| async move {
+                state.use_wait(&child, "waiting_for_runner");
+                (state, ())
+            })
+            .await;
+    }
+
+    /// Activate a linked record for a send only after its exact parent epoch
+    /// has been described and is on the shared watch.
+    pub async fn for_session_with_billing(
+        &self,
+        child: &Child,
+        purpose: ChildUse,
+        new_links: bool,
+    ) -> Result<ScopeSelector, ScopeError> {
+        use tokio::time::{sleep_until, timeout_at, Duration, Instant};
+
+        if LAB_WORKER_SCOPE.try_with(|_| ()).is_err() {
+            if let Ok(publisher) = self.publisher() {
+                let retry = purpose == ChildUse::FirstSend
+                    && new_links
+                    && matches!(child.payer, Payer::Chat(_));
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut delays = [1, 2, 5].into_iter().chain(std::iter::repeat(10));
+                loop {
+                    let (child, publisher) = (child.clone(), publisher.clone());
+                    let module = self.module_id.clone();
+                    let incarnation = self.incarnation.clone();
+                    let prepare = async {
+                        let linked = self
+                            .serial
+                            .run(move |mut state| async move {
+                                state.scope_in_use = Some(child.session.clone());
+                                let answer = state
+                                    .select_link(
+                                        &child,
+                                        purpose,
+                                        new_links,
+                                        publisher.as_ref(),
+                                        (&module, &incarnation),
+                                    )
+                                    .await;
+                                state.scope_in_use = None;
+                                (state, answer)
+                            })
+                            .await??;
+                        if let (Some(link), Some(watch)) = (linked.as_ref(), self.link_watch()) {
+                            if purpose != ChildUse::Preflight {
+                                watch.active(link)?;
+                            }
+                            if matches!(purpose, ChildUse::FirstSend | ChildUse::ContinueSend) {
+                                watch.opened(&link.parent).await?;
+                            }
+                        }
+                        Ok::<_, ScopeError>(linked)
+                    };
+                    let answer = if matches!(purpose, ChildUse::FirstSend | ChildUse::ContinueSend)
+                    {
+                        timeout_at(deadline, prepare)
+                            .await
+                            .unwrap_or_else(|_| Err(linked::pending()))
+                    } else {
+                        prepare.await
+                    };
+                    match answer {
+                        Ok(Some(link)) => return Ok(link.scope),
+                        Ok(None) => break,
+                        Err(error)
+                            if retry
+                                && matches!(
+                                    error.code.as_str(),
+                                    linked::PENDING | linked::ENDED
+                                ) =>
+                        {
+                            let next = Instant::now()
+                                + Duration::from_secs(delays.next().expect("retry schedule"));
+                            sleep_until(deadline.min(next)).await;
+                            if Instant::now() >= deadline {
+                                return Err(linked::pending());
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        let child = Child {
+            payer: child.payer.without_link(),
+            ..child.clone()
+        };
         self.select(
             child.project_root.as_deref().unwrap_or(""),
-            Some((child, purpose)),
+            Some((&child, purpose)),
         )
         .await
+    }
+
+    pub async fn finish_link(&self, session: &SessionRef, payer_changed: bool) {
+        let Some(watch) = self.link_watch() else {
+            return;
+        };
+        let session = session.clone();
+        let _ = self
+            .serial
+            .run(move |mut state| async move {
+                state.finish_link(&session, &watch, payer_changed).await;
+                (state, ())
+            })
+            .await;
     }
 
     async fn select(
@@ -563,7 +891,77 @@ impl ChildScopes {
         child: Option<(&Child, ChildUse)>,
     ) -> Result<ScopeSelector, ScopeError> {
         let worker = LAB_WORKER_SCOPE.try_with(Arc::clone).ok();
-        let mut state = self.state.lock().await;
+        let project_root = project_root.to_owned();
+        let child = child.map(|(child, purpose)| (child.clone(), purpose));
+        let publisher = self.publisher();
+        let module_id = self.module_id.clone();
+        let incarnation = self.incarnation.clone();
+        self.serial
+            .run(move |mut state| async move {
+                let result = state
+                    .select(
+                        &project_root,
+                        child.as_ref().map(|(child, purpose)| (child, *purpose)),
+                        worker,
+                        publisher,
+                        (&module_id, &incarnation),
+                    )
+                    .await;
+                (state, result)
+            })
+            .await?
+    }
+
+    pub async fn end_worker_scope(&self, worker: &WorkerScope) -> Result<(), ScopeError> {
+        worker.mark_ended();
+        let attempted = worker.attempted.clone();
+        let key = worker.key.clone();
+        let publisher = self.publisher();
+        self.serial
+            .run(move |mut state| async move {
+                let removed = state.records.remove(&key).is_some();
+                if removed {
+                    state.synced = false;
+                }
+                let result = if state.synced || !(attempted.load(Ordering::Acquire) || removed) {
+                    Ok(())
+                } else {
+                    match publisher {
+                        Ok(publisher) => {
+                            state
+                                .publish_preserving_ordinary(publisher.as_ref(), None, false)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
+                (state, result)
+            })
+            .await?
+    }
+
+    fn publisher(&self) -> Result<Arc<dyn ScopePublisher>, ScopeError> {
+        self.publisher
+            .lock()
+            .expect("child scope publisher")
+            .clone()
+            .ok_or_else(|| ScopeError {
+                code: "child_scope_owner_unavailable".into(),
+                message: "ck-mc is not serving yet".into(),
+            })
+    }
+}
+
+impl State {
+    async fn select(
+        &mut self,
+        project_root: &str,
+        child: Option<(&Child, ChildUse)>,
+        worker: Option<Arc<WorkerScope>>,
+        publisher: Result<Arc<dyn ScopePublisher>, ScopeError>,
+        (module_id, incarnation): (&str, &str),
+    ) -> Result<ScopeSelector, ScopeError> {
+        let state = self;
         let now = crate::wall_clock::now_ms();
         let saved = child.and_then(|(child, _)| {
             state
@@ -571,6 +969,7 @@ impl ChildScopes {
                 .iter()
                 .find(|chat| chat.session == child.session)
         });
+        let had_binding = saved.is_some();
         let saved_key = saved.and_then(|saved| {
             state
                 .records
@@ -594,7 +993,9 @@ impl ChildScopes {
                             ..
                         },
                         purpose,
-                    )) if purpose != ChildUse::Resume => Kind::Project(id.clone()),
+                    )) if matches!(purpose, ChildUse::Preflight | ChildUse::FirstSend) => {
+                        Kind::Project(id.clone())
+                    }
                     _ => Kind::Folder,
                 };
                 (project_root.into(), kind)
@@ -611,6 +1012,11 @@ impl ChildScopes {
             worker.check_live()?;
         }
         let existing = state.records.get(&key);
+        if matches!(key.1, Kind::Linked(_)) {
+            // A concurrent first send may have bound this session after it
+            // was checked for an ordinary scope. Never skip link admission.
+            return Err(linked::pending());
+        }
         let had_record = existing.is_some();
         let (scope_ref, epoch) = existing.map_or_else(
             || {
@@ -618,7 +1024,7 @@ impl ChildScopes {
                 let scope_ref = match &key.1 {
                     Kind::Worker(project, run) => format!(
                         "mc-child-lab-worker-{}-{}",
-                        self.incarnation,
+                        incarnation,
                         hex(&Sha256::digest(format!(
                             "{folder_digest}\0{project}\0{run}"
                         )))
@@ -628,13 +1034,14 @@ impl ChildScopes {
                     // stored record was lost. Later processes reuse the stored
                     // reference and payer.
                     Kind::Folder => {
-                        format!("mc-child-project-{}-{folder_digest}", self.incarnation)
+                        format!("mc-child-project-{incarnation}-{folder_digest}")
                     }
                     Kind::Project(project) => format!(
                         "mc-child-project-id-{}-{}",
-                        self.incarnation,
+                        incarnation,
                         hex(&Sha256::digest(format!("{folder_digest}\0{project}")))
                     ),
+                    Kind::Linked(_) => unreachable!("linked records are allocated separately"),
                 };
                 (scope_ref, 1)
             },
@@ -642,7 +1049,7 @@ impl ChildScopes {
         );
         let selector = ScopeSelector::new(
             Principal::Reserved {
-                module_id: self.module_id.clone(),
+                module_id: module_id.to_owned(),
             },
             &scope_ref,
             Some(epoch),
@@ -652,23 +1059,28 @@ impl ChildScopes {
         if state.synced && had_record && !state.refused.contains_key(&key) {
             if worker.is_none() {
                 if let Some((child, purpose)) = child {
-                    if saved.is_some() || purpose == ChildUse::FirstSend {
-                        state.remember(&child.session, &scope_ref, now)?;
+                    if had_binding || purpose == ChildUse::FirstSend {
+                        let session = child.session.clone();
+                        let scope_ref = scope_ref.clone();
+                        serial::disk(state, move |state| {
+                            state.remember(&session, &scope_ref, now)
+                        })
+                        .await?;
                     }
                 }
             }
             if now >= state.sweep_after {
-                state.sweep(now);
+                serial::disk(state, move |state| state.sweep(now)).await;
             }
             return Ok(selector);
         }
-        let publisher = self.publisher()?;
+        let publisher = publisher?;
         let project_id = match &key.1 {
             Kind::Project(project) | Kind::Worker(project, _) => Some(project.clone()),
-            Kind::Folder => None,
+            Kind::Folder | Kind::Linked(_) => None,
         };
         let remember = worker.is_none()
-            && (saved.is_some() || child.is_some_and(|(_, p)| p == ChildUse::FirstSend));
+            && (had_binding || child.is_some_and(|(_, p)| p == ChildUse::FirstSend));
         let new_record = || {
             let kind = if worker.is_some() {
                 ScopeKind::Worker
@@ -717,10 +1129,16 @@ impl ChildScopes {
             // later sync for another project never ends this one.
             if !had_record {
                 let record = new_record();
-                state.insert_ordinary(key.clone(), record)?;
+                let key = key.clone();
+                serial::disk(state, move |state| state.insert_ordinary(key, record)).await?;
             }
             if let Some((child, _)) = child.filter(|_| remember) {
-                state.remember(&child.session, &scope_ref, now)?;
+                let session = child.session.clone();
+                let scope_ref = scope_ref.clone();
+                serial::disk(state, move |state| {
+                    state.remember(&session, &scope_ref, now)
+                })
+                .await?;
             }
             state
                 .publish_preserving_ordinary(publisher.as_ref(), None, false)
@@ -737,32 +1155,6 @@ impl ChildScopes {
             scope_ref,
             Some(state.records[&key].wire.scope_epoch),
         ))
-    }
-
-    pub async fn end_worker_scope(&self, worker: &WorkerScope) -> Result<(), ScopeError> {
-        let mut state = self.state.lock().await;
-        worker.mark_ended();
-        if state.records.remove(&worker.key).is_some() {
-            state.synced = false;
-        }
-        if state.synced || !worker.attempted.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let publisher = self.publisher()?;
-        state
-            .publish_preserving_ordinary(publisher.as_ref(), None, false)
-            .await
-    }
-
-    fn publisher(&self) -> Result<Arc<dyn ScopePublisher>, ScopeError> {
-        self.publisher
-            .lock()
-            .expect("child scope publisher")
-            .clone()
-            .ok_or_else(|| ScopeError {
-                code: "child_scope_owner_unavailable".into(),
-                message: "ck-mc is not serving yet".into(),
-            })
     }
 }
 
