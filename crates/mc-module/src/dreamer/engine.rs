@@ -1322,7 +1322,7 @@ impl Engine {
                 .map(|declaration| {
                     let kind = declaration["kind"].as_str().unwrap_or_default();
                     let task = declaration["id"].as_str().unwrap_or(kind);
-                    (task.to_owned(), schedule(&settings, kind))
+                    (task.to_owned(), schedule(settings, kind))
                 })
                 .collect();
             if !self
@@ -1658,7 +1658,7 @@ impl Engine {
             let kind = declaration["kind"].as_str().unwrap_or_default();
             let task = declaration["id"].as_str().unwrap_or(kind);
             if let Err(error) = db.with_connection(|conn| {
-                store::ensure_schedule(conn, &owner, task, &schedule(&settings, kind), ended)?;
+                store::ensure_schedule(conn, &owner, task, &schedule(settings, kind), ended)?;
                 store::due_at(conn, &owner, task, ended + CURATE_AFTER_LIFT)
             }) {
                 tracing::warn!(

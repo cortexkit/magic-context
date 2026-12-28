@@ -4,13 +4,36 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::vault::{Credential, ReadError, Secret, Source};
 use cortexkit_role_budget::CatalogAnswer;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use super::{budget, Reporter};
 
 pub use budget::TooOld;
+
+pub const EMBED: &str = r#"{"data":[{"embedding":[1,0]}],"usage":{"total_tokens":12}}"#;
+pub const RERANK: &str =
+    r#"{"data":[{"index":0,"relevance_score":0.5}],"usage":{"total_tokens":23}}"#;
+pub const NO_USAGE: &str = r#"{"data":[{"embedding":[1,0]}]}"#;
+pub struct TestVault(pub Notify, pub &'static str);
+
+#[async_trait::async_trait]
+impl Source for TestVault {
+    async fn read(&self, id: &str) -> Result<Credential, ReadError> {
+        assert_eq!(id, self.1);
+        self.0.notify_one();
+        Ok(Credential {
+            secret: Secret::new("fixture-secret".into()),
+            version: "fixture-version".into(),
+        })
+    }
+
+    async fn report_auth_failure(&self, _: &str, _: &str, _: u16) -> Result<(), ReadError> {
+        Ok(())
+    }
+}
 
 pub fn decode_verdict(
     bytes: &[u8],

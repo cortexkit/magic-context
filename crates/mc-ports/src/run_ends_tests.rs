@@ -441,7 +441,7 @@ fn the_durable_matches_the_naming_table() {
 /// sends them, copied byte for byte with their checksums.
 #[cfg(test)]
 const BROCA_STORE_SAMPLES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    env!("MC_MODULE_MANIFEST_DIR"),
     "/testdata/broca-run-events-store-1116"
 );
 /// The session all five samples name: runner `broca`, harness

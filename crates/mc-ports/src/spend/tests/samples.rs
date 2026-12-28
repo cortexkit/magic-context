@@ -4,6 +4,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::spend::test_support::{TestVault, EMBED, NO_USAGE, RERANK};
 
 const VOYAGE: &str = "https://api.voyageai.com/v1";
 const VOYAGE_ACCOUNT: &str = "apikey:sample-voyage";
