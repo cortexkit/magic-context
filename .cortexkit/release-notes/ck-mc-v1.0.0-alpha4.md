@@ -1,0 +1,13 @@
+## Before you update
+
+- Nothing to prepare. The stores keep their format, so you can go back to 1.0.0-alpha3 at any time.
+
+## Better
+
+- **Searching old messages, memories and notes answers sooner.** The module reads the word matches while the search by meaning still waits for its model. On our busiest computer, searches that took longer than half a second needed 1.7 seconds on average. By our calculation about a quarter of that goes away.
+- **"Flush context" says what it does with corrected memories.** When you correct a memory, a running chat gets the new text with its next rebuild, or at once with Flush. Its preview now says how many memories changed. Before, it said "Queued drops: 0", as if nothing would happen.
+- **"Flush context" also works in a chat that hasn't seen its project's memories and documents yet.** That happens in a small chat whose project got its first memory or document later.
+- **A Fonso in a new project knows the memory categories before it saves the first memory.** Until now the line that names them came only with that first memory.
+- **Alfonso can say in your language why a chat's summaries wait or pause.** Until now the reason was always an English sentence. The apps show it with their next versions.
+- **`ck doctor --full` finds damage inside Magic Context's store files.** Until now only a file that couldn't be opened at all was noticed. The check needs Magic Context to be stopped; the page of the module says how.
+- **When you bring back a backup, Magic Context takes it only from the computer that you confirmed.** If the files turn out to come from another one, it opens nothing and says so. The released versions of CortexKit can't bring back a whole computer yet; this prepares for it.
