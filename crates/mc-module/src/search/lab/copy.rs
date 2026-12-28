@@ -97,19 +97,14 @@ impl HistoryCopy {
     ) -> Result<T, String> {
         let people = self.people.as_mut().ok_or("the history copy isn't ready")?;
         let words = &self.words;
-        crate::dreamer::lab::frozen::search_until(
-            &mut people.index,
-            stop.deadline,
-            stop.message,
-            |people| {
-                work(Prepared {
-                    people,
-                    words,
-                    #[cfg(test)]
-                    direct: false,
-                })
-            },
-        )
+        super::search_until(&mut people.index, stop.deadline, stop.message, |people| {
+            work(Prepared {
+                people,
+                words,
+                #[cfg(test)]
+                direct: false,
+            })
+        })
     }
 
     /// The bytes the copy holds: the person's messages, the summaries' words.

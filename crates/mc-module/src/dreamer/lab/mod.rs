@@ -49,16 +49,7 @@ use super::tasks::keeper::bench;
 use super::{plan, run};
 use spec::{Route, Spec, Tool};
 
-/// Only the lab can authorize searching the operator's frozen store without
-/// excluding rows that a memory pack keeps private from other packs.
-#[derive(Clone, Copy)]
-pub(crate) struct FrozenMemoryRead<'a>(&'a rusqlite::Connection);
-
-impl<'a> FrozenMemoryRead<'a> {
-    pub(crate) fn connection(self) -> &'a rusqlite::Connection {
-        self.0
-    }
-}
+pub(crate) use crate::search::lab::FrozenMemoryRead;
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const AFT_PROVIDER: &str = "aft";
@@ -924,7 +915,7 @@ impl Lab {
         let limited_by = embedded.limited_by;
         self.read_frozen(deadline, TIMEOUT, move |lab, conn| {
             crate::search::lab::memory_search(
-                FrozenMemoryRead(conn),
+                FrozenMemoryRead::from_frozen_memory_copy(conn),
                 &lab.spec.project,
                 &input,
                 semantic(&embedded),

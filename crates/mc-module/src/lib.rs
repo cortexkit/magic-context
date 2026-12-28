@@ -210,8 +210,7 @@ pub use mc_db::workspace;
 pub(crate) mod workspace_members;
 pub(crate) use mc_base::write_lock_timing;
 
-/// Magic Context's module id, as runners and core name it.
-pub const MODULE_ID: &str = "magic-context";
+pub use mc_base::MODULE_ID;
 
 /// The display name `ck setup`, `ck doctor`, `ck health` and the apps show
 /// for this module. Declared on the manifest ([`transport::manifest_for`]);

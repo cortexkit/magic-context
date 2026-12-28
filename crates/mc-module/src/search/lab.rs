@@ -38,6 +38,35 @@ pub(crate) const DEFAULT_HISTORY_EXCERPT_CHARS: usize = 400;
 pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
 pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
+/// Only the lab can authorize searching the operator's frozen store without
+/// excluding rows that a memory pack keeps private from other packs.
+#[derive(Clone, Copy)]
+pub(crate) struct FrozenMemoryRead<'a>(&'a Connection);
+
+impl<'a> FrozenMemoryRead<'a> {
+    /// The lab must have opened the connection on a frozen copy of the store.
+    pub(crate) fn from_frozen_memory_copy(conn: &'a Connection) -> Self {
+        Self(conn)
+    }
+
+    pub(super) fn connection(self) -> &'a Connection {
+        self.0
+    }
+}
+
+pub(crate) fn search_until<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    timed_out: &str,
+    work: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    // Some of the memory and history searches skip a failing database read.
+    // A deadline is a tool error even if the interrupted search returned no hits.
+    crate::context_db::interrupt_when(conn, move || Instant::now() >= deadline, work)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| Err(timed_out.into()))
+}
+
 pub(crate) struct HistorySearchTiming {
     deadline: Instant,
     pub(crate) fts: Duration,
@@ -79,7 +108,7 @@ impl HistorySearchTiming {
 }
 
 pub(crate) fn memory_search(
-    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
+    frozen: FrozenMemoryRead<'_>,
     project: &str,
     input: &Value,
     semantic: Option<sources::Semantic<'_>>,
@@ -178,7 +207,7 @@ fn visibility(reader: Option<&super::MemoryReader>, alias: &str, parameter: u8) 
 /// The live relevance-ranked lane shared with the lab's memory_search tool.
 /// The tool additionally formats records and fills spare slots with archived hits.
 pub(crate) fn ranked_memory_ids(
-    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
+    frozen: FrozenMemoryRead<'_>,
     project: &str,
     query: &str,
     limit: usize,

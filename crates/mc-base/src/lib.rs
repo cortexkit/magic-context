@@ -45,3 +45,6 @@ pub mod wall_clock;
 #[cfg(windows)]
 pub mod windows_file;
 pub mod write_lock_timing;
+
+/// Magic Context's module id, as runners and core name it.
+pub const MODULE_ID: &str = "magic-context";

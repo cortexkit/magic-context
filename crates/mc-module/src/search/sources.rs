@@ -506,7 +506,7 @@ pub(super) fn search_memories_with_suppression(
 /// The lab's operator chose the frozen copy. It uses the same ranking as
 /// an agent without changing which of the operator's rows the lab can read.
 pub(super) fn search_frozen_memories(
-    frozen: crate::dreamer::lab::FrozenMemoryRead<'_>,
+    frozen: super::lab::FrozenMemoryRead<'_>,
     project: &str,
     query: &str,
     limit: usize,

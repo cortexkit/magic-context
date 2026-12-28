@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
+pub(crate) use crate::search::lab::search_until;
 use crate::search::lab::{HistoryScope, Origin, Timeline};
 
 use super::spec::Finding;
@@ -606,19 +607,6 @@ pub(crate) fn search_with_limit<T>(
     work: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<T, String> {
     search_until(conn, Instant::now() + limit, timed_out, work)
-}
-
-pub(crate) fn search_until<T>(
-    conn: &mut Connection,
-    deadline: Instant,
-    timed_out: &str,
-    work: impl FnOnce(&Connection) -> Result<T, String>,
-) -> Result<T, String> {
-    // Some of the memory and history searches skip a failing database read.
-    // A deadline is a tool error even if the interrupted search returned no hits.
-    crate::context_db::interrupt_when(conn, move || Instant::now() >= deadline, work)
-        .map_err(|error| error.to_string())?
-        .unwrap_or_else(|| Err(timed_out.into()))
 }
 
 #[cfg(test)]
