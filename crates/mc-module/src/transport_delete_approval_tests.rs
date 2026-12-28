@@ -74,6 +74,9 @@ impl WireFixture {
 
     async fn start_holding(hold: &'static [u64]) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        // With a group-writable umask the writer of the connection file would
+        // refuse this folder.
+        crate::private_permissions::tighten_tree(dir.path());
         let path = dir.path().join("connection.json");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let info = ConnectionInfo {

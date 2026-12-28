@@ -396,6 +396,9 @@ async fn read_nonce(directory: &Path, id: &str) -> String {
 impl Fixture {
     async fn start(registration_channel: bool) -> Self {
         let directory = ScratchDir::new("mc-registration-live");
+        // With a group-writable umask the writer of the connection file would
+        // refuse this folder.
+        mc_module::private_permissions::tighten_tree(directory.path());
         let module_env = fenced_module_env(directory.path());
         let data = fenced_subc_env_dir(directory.path(), "XDG_DATA_HOME");
         let run = data.join("cortexkit/run");

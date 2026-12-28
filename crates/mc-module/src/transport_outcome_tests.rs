@@ -186,6 +186,9 @@ async fn check_route_open_outcomes(phase: &std::cell::Cell<&str>) {
 
     const RETRY_DEADLINE: Duration = Duration::from_secs(2);
     let scratch = tempfile::tempdir().unwrap();
+    // With a group-writable umask the writer of the connection file would
+    // refuse this folder.
+    crate::private_permissions::tighten_tree(scratch.path());
     let path = scratch.path().join("connection.json");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let info = ConnectionInfo {

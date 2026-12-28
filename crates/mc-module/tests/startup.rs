@@ -253,6 +253,9 @@ async fn manifest_probe_matches_the_registration_hello() {
             pid: std::process::id(),
             daemon_ver: "0.0.0".into(),
         };
+        // With a group-writable umask the writer of the connection file would
+        // refuse this folder.
+        mc_module::private_permissions::tighten_tree(root.path());
         let path = root.path().join("connection.json");
         connection_file::write_atomic(&path, &connection).unwrap();
         let mut serve = command(root.path());
