@@ -4,7 +4,7 @@
 //!
 //! A summary's first turn, each memory fact check of its second turn, and
 //! each dreamer task run make their model calls in child sessions of ck-mc's
-//! own ([`crate::summary::run`], [`crate::dreamer::run`]). Right before the
+//! own. Right before the
 //! send that creates such a child, [`Attribution::record`] stores one fact
 //! about it in `mc.db`'s `attribution_facts` table (migration 111): the
 //! child as ck-mc bound it, the workload and task it serves, the head session
@@ -20,13 +20,16 @@
 //! Astrocyte reads the facts two ways: the `attribution.read` page on ck-mc's
 //! management surface ([`read`]), and the `attribution_fact` v1 bus event,
 //! whose payload is the fact's stored body. The table is the event's outbox:
-//! `published_at_ms` stays null until the bus acknowledged the event
-//! ([`crate::bus::AttributionEvents`]).
+//! `published_at_ms` stays null until the bus acknowledges the event.
 //!
 //! Recording never stops a run: a fact that can't be stored is logged as a
 //! warning, and the child is sent its prompt anyway.
 
-pub(crate) mod read;
+pub mod read;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+#[cfg(test)]
+mod tests;
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
@@ -36,8 +39,8 @@ use sha2::{Digest, Sha256};
 use crate::context_db::ContextDb;
 
 /// The event, and its version.
-pub(crate) const EVENT_NAME: &str = "attribution_fact";
-pub(crate) const EVENT_VERSION: u32 = 1;
+pub const EVENT_NAME: &str = "attribution_fact";
+pub const EVENT_VERSION: u32 = 1;
 /// A fact's body must stay below this many bytes: the event carries the body
 /// as its payload, and Astrocyte's contract keeps that payload under 4 KiB.
 pub(crate) const MAX_BODY_BYTES: usize = 4096;
@@ -54,7 +57,7 @@ const MAX_WORKLOAD_BYTES: usize = 64;
 /// The `attribution_fact` event as the module's manifest declares it. Its
 /// notice carries no filter headers: the bus's own message id and content
 /// digest headers, and the fact as its payload.
-pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
+pub fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION).with_summary(Some(
         "Magic Context starts a chat of its own for a Fonso, a task or a project".into(),
     ))
@@ -62,7 +65,7 @@ pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
 
 /// The kind of work a child session does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Workload {
+pub enum Workload {
     /// A summary of a head session's history, or a fact check of its second
     /// turn.
     Summary,
@@ -82,7 +85,7 @@ impl Workload {
 /// What a child session is for: everything its fact says except the child
 /// itself and the times.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Purpose {
+pub struct Purpose {
     pub workload: Workload,
     /// `magic-context.summary`, or `magic-context.dream.<task kind>`: the
     /// routing consumer the child's model was selected under.
@@ -99,7 +102,7 @@ pub(crate) struct Purpose {
 impl Purpose {
     /// A summary child, or a fact-check child of its second turn, serving
     /// the head session `head`, which works for `agent` in `project`.
-    pub(crate) fn summary(head: &SessionRef, agent: Option<&str>, project: Option<&str>) -> Self {
+    pub fn summary(head: &SessionRef, agent: Option<&str>, project: Option<&str>) -> Self {
         Self {
             workload: Workload::Summary,
             task: crate::routing::SUMMARY_CONSUMER.to_owned(),
@@ -111,7 +114,7 @@ impl Purpose {
 
     /// A child of a dreamer task of kind `kind`, run for `project` when the
     /// task's owner is a project.
-    pub(crate) fn dream(kind: &str, project: Option<&str>) -> Self {
+    pub fn dream(kind: &str, project: Option<&str>) -> Self {
         Self {
             workload: Workload::Dreamer,
             task: crate::routing::dream_consumer(kind),
@@ -126,7 +129,7 @@ impl Purpose {
 /// records the child's fact through it, right before the send goes out
 /// ([`crate::summary::run::Model::attribution`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Attribution<'a> {
+pub struct Attribution<'a> {
     pub db: &'a ContextDb,
     pub purpose: &'a Purpose,
 }
@@ -136,7 +139,7 @@ impl Attribution<'_> {
     /// fact is already stored, and wake the event publisher after the commit
     /// that stored a new one. A fact that can't be stored is logged as a
     /// warning and the run goes on without it.
-    pub(crate) fn record(&self, child: &SessionRef) {
+    pub fn record(&self, child: &SessionRef) {
         let stored = fact(child, self.purpose, crate::memory_writes::now_ms()).and_then(|fact| {
             self.db
                 .with_connection(|conn| insert(conn, &fact))
@@ -146,6 +149,7 @@ impl Attribution<'_> {
             Ok(true) => self.db.attribution_recorded(),
             Ok(false) => {}
             Err(error) => tracing::warn!(
+                target: "mc_module::attribution",
                 session = %child.session,
                 %error,
                 "ck-mc: attribution: a child runs without an attribution fact"
@@ -171,7 +175,7 @@ pub(crate) struct Fact {
 /// by what set the fact's values (the creation of that child), never by the
 /// values themselves, so recording the same child again, on a retried send
 /// or by a backfill, finds the fact already stored.
-pub(crate) fn fact_id(child: &SessionRef) -> String {
+pub fn fact_id(child: &SessionRef) -> String {
     let mut hash = Sha256::new();
     for (index, part) in [
         FACT_ID_DOMAIN,
@@ -269,14 +273,14 @@ pub(crate) fn insert(conn: &Connection, fact: &Fact) -> rusqlite::Result<bool> {
 
 /// A stored fact: its place in the order the read serves, its id and body.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stored {
+pub struct Stored {
     pub seq: i64,
     pub fact_id: String,
     pub body: String,
 }
 
 /// The oldest `limit` facts whose event the bus hasn't acknowledged yet.
-pub(crate) fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Stored>> {
+pub fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Stored>> {
     conn.prepare_cached(
         "SELECT seq, fact_id, body FROM attribution_facts
           WHERE published_at_ms IS NULL ORDER BY seq LIMIT ?1",
@@ -292,7 +296,7 @@ pub(crate) fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<V
 }
 
 /// Record that the bus acknowledged the event of the fact at `seq`.
-pub(crate) fn mark_published(conn: &Connection, seq: i64, at_ms: i64) -> rusqlite::Result<()> {
+pub fn mark_published(conn: &Connection, seq: i64, at_ms: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE attribution_facts SET published_at_ms = ?2
           WHERE seq = ?1 AND published_at_ms IS NULL",
@@ -300,9 +304,3 @@ pub(crate) fn mark_published(conn: &Connection, seq: i64, at_ms: i64) -> rusqlit
     )
     .map(|_| ())
 }
-
-#[cfg(test)]
-pub(crate) mod tests;
-
-#[cfg(test)]
-mod samples_tests;

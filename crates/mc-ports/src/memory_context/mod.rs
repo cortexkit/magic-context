@@ -3,9 +3,9 @@
 //! Ported from the memory-levels card (`crates/mc-module/src/memory_context/`
 //! at `75adf757`).
 
-pub(crate) mod project_registry;
+pub mod project_registry;
 mod workspace_head;
-pub(crate) use workspace_head::FleetPlacement;
+pub use workspace_head::FleetPlacement;
 
 use std::time::Duration;
 
@@ -17,13 +17,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::RunnerClient;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::memory_profile::resolve;
 use crate::memory_profile::MemoryContext;
 
-pub(crate) use crate::memory_profile::{
-    ContextAnswer, ProjectContext, SessionContext, WorkspaceHead,
-};
+pub use crate::memory_profile::{ContextAnswer, ProjectContext, SessionContext, WorkspaceHead};
 
 /// How long one Entorhinal read may take, wait for the connection included.
 pub const DEADLINE: Duration = Duration::from_millis(500);
@@ -33,8 +31,8 @@ pub const DEADLINE: Duration = Duration::from_millis(500);
 /// A read that does not answer leaves a provisional choice: the bundled
 /// profile if the project didn't answer, or the project's default if the
 /// agent's pins couldn't be read.
-#[cfg(test)]
-pub(crate) async fn read<C: RunnerClient>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn read<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     folder: &str,
@@ -62,7 +60,7 @@ pub(crate) async fn read<C: RunnerClient>(
     context
 }
 
-pub(crate) async fn read_project<C: RunnerClient>(
+pub async fn read_project<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     folder: &str,
@@ -79,7 +77,7 @@ pub(crate) async fn read_project<C: RunnerClient>(
     .await
 }
 
-pub(crate) async fn read_agent<C: RunnerClient>(
+pub async fn read_agent<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     agent_id: Option<&str>,
@@ -99,7 +97,7 @@ pub(crate) async fn read_agent<C: RunnerClient>(
     .await
 }
 
-pub(crate) fn apply_agent(
+pub fn apply_agent(
     context: &mut MemoryContext,
     asked: bool,
     answer: ContextAnswer<SessionContext>,
@@ -172,7 +170,7 @@ async fn read_one<C: RunnerClient, T, P: Serialize>(
 // The shared wire types accept future fields and missing nullable keys. A
 // memory context needs a complete, closed snapshot, so a reply is accepted
 // only when decoding and re-serializing it gives back its raw JSON.
-pub(crate) trait ContextReply: DeserializeOwned + Serialize {
+pub trait ContextReply: DeserializeOwned + Serialize {
     fn valid_for_context(&self) -> bool {
         true
     }
@@ -194,7 +192,7 @@ impl ContextReply for SessionContext {
     }
 }
 
-fn decode_reply<T: ContextReply>(bytes: &[u8]) -> ContextAnswer<T> {
+pub fn decode_reply<T: ContextReply>(bytes: &[u8]) -> ContextAnswer<T> {
     let (Ok(raw), Ok(outcome)) = (
         serde_json::from_slice::<Value>(bytes),
         serde_json::from_slice::<Outcome<T>>(bytes),
@@ -244,7 +242,7 @@ mod entorhinal_sample_tests {
     #[test]
     fn entorhinal_flow_pin_context_replies_are_answers() {
         let samples: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../testdata/entorhinal-context-samples/context.json"
+            "../../../mc-module/testdata/entorhinal-context-samples/context.json"
         ))
         .unwrap();
         let cases: Vec<&str> = samples
@@ -271,11 +269,5 @@ mod entorhinal_sample_tests {
 #[cfg(test)]
 mod install_set_reader_tests;
 
-#[cfg(test)]
-mod pack_reader_tests;
-
-#[cfg(test)]
-pub(crate) mod project_pack_tests;
-
-#[cfg(test)]
-mod projects_place_reader_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod project_pack_tests;

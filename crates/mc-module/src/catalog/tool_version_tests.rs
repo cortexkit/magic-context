@@ -70,7 +70,7 @@ fn every_tool_variant_is_versioned_and_model_visible_changes_require_a_bump() {
                     let answer = catalog_answer(&request, &config).unwrap();
                     for tool in answer["tools"].as_array().unwrap() {
                         let name = tool["name"].as_str().unwrap();
-                        let version = definition().tool(name).unwrap().version();
+                        let version = tool_version(definition().tool(name).unwrap());
                         assert_eq!(tool["version"], json!(version), "{name}: {request}");
                         variants.entry(name.into()).or_default().push(json!({
                             "preset": preset,
@@ -100,7 +100,7 @@ fn every_tool_variant_is_versioned_and_model_visible_changes_require_a_bump() {
     assert_eq!(served.len(), RECORDED.len(), "record one row for each tool");
     let mut updates = Vec::new();
     for (name, old_version, old_digest) in RECORDED {
-        let version = definition().tool(name).unwrap().version();
+        let version = tool_version(definition().tool(name).unwrap());
         let digest = sha256_hex_bytes(&jcs_bytes(&json!(variants.remove(*name).unwrap())).unwrap());
         assert!(
             version >= *old_version,

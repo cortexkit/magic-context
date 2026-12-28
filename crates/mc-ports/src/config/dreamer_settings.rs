@@ -2,6 +2,25 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+impl Settings {
+    /// Whether the dreamer runs for `project`.
+    pub fn runs_for(&self, project: &str) -> bool {
+        match &self.projects {
+            Some(projects) => projects.contains(project),
+            None => !self.excluded_projects.contains(project),
+        }
+    }
+
+    /// The keeper's list can narrow the dreamer's project list, not widen it.
+    pub fn keeper_runs_for(&self, project: &str) -> bool {
+        self.runs_for(project)
+            && self
+                .keeper_projects
+                .as_ref()
+                .is_none_or(|projects| projects.iter().any(|id| id == project))
+    }
+}
+
 /// What the engine reads from the person's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {

@@ -1,0 +1,62 @@
+[package]
+name = "mc-ports"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+managed-settings = ["dep:subc-config", "dep:subc-jsonc"]
+test-support = ["dep:futures-util", "dep:subc-daemon", "dep:subc-jsonc", "dep:tempfile", "mc-base/test-support", "tokio/test-util"]
+
+[dependencies]
+async-trait = { workspace = true }
+cortexkit-agent-identity = { workspace = true }
+cortexkit-bus-naming = "=0.5.34"
+cortexkit-bus-trait = "=0.3.2"
+cortexkit-paths = { workspace = true }
+cortexkit-project-identity = { workspace = true }
+cortexkit-role-budget = "=0.1.23"
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+cortexkit-role-routing = "=0.10.18"
+cortexkit-role-tool-provider = { workspace = true }
+fusiform-protocol = { version = "=0.110.0", default-features = false }
+futures-util = { workspace = true, optional = true }
+mc-base = { workspace = true }
+mc-db = { workspace = true }
+md5 = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_jcs = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-client-rs = { workspace = true }
+subc-config = { workspace = true, optional = true }
+subc-daemon = { workspace = true, optional = true }
+subc-jsonc = { version = "=0.1.8", optional = true }
+subc-protocol = { workspace = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zeroize = "1"
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+mc-base = { workspace = true, features = ["test-support"] }
+mc-db = { workspace = true, features = ["test-support"] }
+subc-client-rs = { workspace = true, features = ["test-support"] }
+subc-config = { workspace = true }
+subc-control = { workspace = true }
+subc-daemon = { workspace = true }
+subc-jsonc = "=0.1.8"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "user"] }

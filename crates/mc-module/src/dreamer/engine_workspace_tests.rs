@@ -13,7 +13,7 @@ use crate::dreamer::tasks::curate::Curate;
 use crate::dreamer::tasks::curate_workspace::tests::{insert, personal, rule, Row};
 use crate::dreamer::tasks::curate_workspace::CurateWorkspace;
 use crate::dreamer::tasks::lift_workspace::LiftWorkspace;
-use crate::workspace_members::tests::answer;
+use crate::ports_joined_tests::workspace_members::answer;
 
 /// The bundled profile, with the lift switched on.
 fn profile() -> Arc<Profile> {

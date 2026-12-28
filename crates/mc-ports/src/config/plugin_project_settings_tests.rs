@@ -24,7 +24,7 @@ const OTHER_SHAPE: &str = "other shape";
 const USER_ONLY: &str = "user only";
 
 fn folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/plugin-project-settings")
+    Path::new(env!("MC_MODULE_MANIFEST_DIR")).join("testdata/plugin-project-settings")
 }
 
 fn read(name: &str) -> Value {

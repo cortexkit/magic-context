@@ -8,7 +8,7 @@ const PROJECT_NOTICE: &str =
 
 #[tokio::test]
 async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_limit() {
-    use crate::spend::tests::verdicts::{
+    use crate::ports_joined_tests::spend::verdicts::{
         tracker_that, Answer, REFUSE, REFUSE_CREDENTIAL, REFUSE_OVERALL,
     };
     for (answer, notice) in [
@@ -30,7 +30,7 @@ async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_
         let reporter = crate::spend::Reporter::default();
         let installed = Some(cortexkit_role_budget::CatalogAnswer::LimitsKnown);
         let mut verdicts = tracker_that(&reporter, installed, [answer]);
-        let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+        let (embedding, rerank) = crate::ports_joined_tests::spend::configured(&endpoint, &reporter, true).await;
         let (mut session, client, _, _, mut settings) = fixture();
         let _dir = budget_search_store(&mut session, &embedding);
         settings.embedding = Some(embedding);
@@ -53,11 +53,12 @@ async fn a_spending_limit_returns_only_full_text_with_one_notice_that_names_the_
 
 #[tokio::test(start_paused = true)]
 async fn a_tracker_that_never_answers_costs_a_search_300_ms_and_not_its_meaning() {
-    use crate::spend::tests::verdicts::{tracker, Answer};
+    use crate::ports_joined_tests::spend::verdicts::{tracker, Answer};
     let endpoint = Endpoint::hanging().await;
     let reporter = crate::spend::Reporter::default();
     let mut verdicts = tracker(&reporter, [Answer::Hang]);
-    let (embedding, _) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+    let (embedding, _) =
+        crate::ports_joined_tests::spend::configured(&endpoint, &reporter, true).await;
     let (mut session, client, _, _, mut settings) = fixture();
     let _dir = budget_search_store(&mut session, &embedding);
     settings.embedding = Some(embedding);
@@ -86,11 +87,12 @@ async fn a_tracker_that_never_answers_costs_a_search_300_ms_and_not_its_meaning(
 
 #[tokio::test]
 async fn budget_refused_rerank_discards_an_already_embedded_search() {
-    use crate::spend::tests::verdicts::{tracker, Answer, ALLOW, REFUSE};
+    use crate::ports_joined_tests::spend::verdicts::{tracker, Answer, ALLOW, REFUSE};
     let endpoint = Endpoint::hanging().await;
     let reporter = crate::spend::Reporter::default();
     let mut verdicts = tracker(&reporter, [Answer::Reply(ALLOW), Answer::Reply(REFUSE)]);
-    let (embedding, rerank) = crate::spend::tests::configured(&endpoint, &reporter, true).await;
+    let (embedding, rerank) =
+        crate::ports_joined_tests::spend::configured(&endpoint, &reporter, true).await;
     let (mut session, client, _, _, mut settings) = fixture();
     let _dir = budget_search_store(&mut session, &embedding);
     settings.embedding = Some(embedding);

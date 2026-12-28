@@ -21,7 +21,9 @@ use cortexkit_role_tool_provider::{
 use serde_json::{json, Value};
 use sha2::Digest;
 
-use super::{self as tool_catalog, CatalogConfig, CatalogError, Surface, TextFlags};
+use super::{
+    self as tool_catalog, surface_for_model, CatalogConfig, CatalogError, Surface, TextFlags,
+};
 
 #[test]
 fn late_results_catalog_claim_requires_both_described_ops() {
@@ -1408,7 +1410,7 @@ fn platform_routes_inherit_family_prompt_surfaces_but_prefer_paid_overrides() {
         config.surface_default = Surface::Full;
         config.surface_models = [(wildcard.to_owned(), Surface::Light)].into();
         assert_eq!(
-            config.surface_for_model(Some(platform)),
+            surface_for_model(&config, Some(platform)),
             Surface::Light,
             "{platform}"
         );
@@ -1417,7 +1419,7 @@ fn platform_routes_inherit_family_prompt_surfaces_but_prefer_paid_overrides() {
             .surface_models
             .insert(family.to_owned(), Surface::Full);
         assert_eq!(
-            config.surface_for_model(Some(platform)),
+            surface_for_model(&config, Some(platform)),
             Surface::Full,
             "{platform}"
         );
@@ -1425,12 +1427,12 @@ fn platform_routes_inherit_family_prompt_surfaces_but_prefer_paid_overrides() {
             .surface_models
             .insert(platform.to_owned(), Surface::Light);
         assert_eq!(
-            config.surface_for_model(Some(platform)),
+            surface_for_model(&config, Some(platform)),
             Surface::Light,
             "{platform}"
         );
         assert_eq!(
-            config.surface_for_model(Some(family)),
+            surface_for_model(&config, Some(family)),
             Surface::Full,
             "{family}"
         );

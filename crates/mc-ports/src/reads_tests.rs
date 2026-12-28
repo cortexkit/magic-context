@@ -1,3 +1,4 @@
+use super::test_support::assert_one_failure;
 use super::*;
 use crate::client::ClientError;
 use cortexkit_role_compaction::part::{Part, PartBody};
@@ -169,21 +170,6 @@ async fn by_tags_error_on_second_of_three_requests_fails_the_read() {
     }
 }
 
-/// The log names one failed read, and no text of the runner's error.
-pub(crate) fn assert_one_failure(log: &str, purpose: &str, code: &str, class: &str) {
-    let lines: Vec<_> = log
-        .lines()
-        .filter(|line| line.contains("a transcript read failed"))
-        .collect();
-    assert_eq!(lines.len(), 1, "{log}");
-    let line = lines[0];
-    assert!(line.contains("WARN") && line.contains("session="), "{line}");
-    for (field, value) in [("purpose", purpose), ("code", code), ("class", class)] {
-        assert!(line.contains(&format!("{field}=\"{value}\"")), "{line}");
-    }
-    assert!(!line.contains("unavailable"), "{line}");
-}
-
 struct Pages(Mutex<Vec<Option<Result<ReadPage, ClientError>>>>);
 
 impl EntryReader for Pages {
@@ -293,18 +279,22 @@ fn thalamus_compaction_undo_v1_decode() {
     let files: [(&str, &[u8]); 3] = [
         (
             "a-undo-notice.json",
-            include_bytes!("../testdata/compaction-undo-v1/a-undo-notice.json"),
+            include_bytes!("../../mc-module/testdata/compaction-undo-v1/a-undo-notice.json"),
         ),
         (
             "b-stale-window-notice.json",
-            include_bytes!("../testdata/compaction-undo-v1/b-stale-window-notice.json"),
+            include_bytes!(
+                "../../mc-module/testdata/compaction-undo-v1/b-stale-window-notice.json"
+            ),
         ),
         (
             "c-apply-view-edit-before-cut.json",
-            include_bytes!("../testdata/compaction-undo-v1/c-apply-view-edit-before-cut.json"),
+            include_bytes!(
+                "../../mc-module/testdata/compaction-undo-v1/c-apply-view-edit-before-cut.json"
+            ),
         ),
     ];
-    let sums = include_str!("../testdata/compaction-undo-v1/SHA256SUMS");
+    let sums = include_str!("../../mc-module/testdata/compaction-undo-v1/SHA256SUMS");
     for (name, bytes) in files {
         let line = format!("{:x}  {name}", Sha256::digest(bytes));
         assert!(sums.lines().any(|sum| sum == line), "{name}");

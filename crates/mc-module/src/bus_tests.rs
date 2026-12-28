@@ -1466,7 +1466,7 @@ async fn publishers_warn_for_an_outage_but_not_for_normal_shutdown() {
     let parent = SessionRef::new("broca", "pi", "ses_head");
     let child = SessionRef::new("broca", "pi", "ses_head:mc-summary:shutdown");
     let purpose = attribution::Purpose::summary(&parent, Some("agent_alfonso"), Some("pj-a"));
-    attribution::tests::put(&fixture.db, &child, &purpose, 1);
+    attribution::test_support::put(&fixture.db, &child, &purpose, 1);
     crate::memory_changed::tests::agent_save(&fixture.db, "pj-a", "A pending memory wake.");
     let owners = std::collections::BTreeSet::from([Owner::of("project", "pj-a").unwrap()]);
     for stopping in [false, true] {
@@ -1497,6 +1497,6 @@ async fn publishers_warn_for_an_outage_but_not_for_normal_shutdown() {
             );
         }
         assert!(fixture.proposal(proposal).published_at.is_none());
-        assert!(attribution::tests::rows(&fixture.db)[0].2.is_none());
+        assert!(attribution::test_support::rows(&fixture.db)[0].2.is_none());
     }
 }

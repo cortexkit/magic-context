@@ -228,30 +228,12 @@ pub fn task_words(kind: &str) -> Option<(&'static str, &'static str)> {
         .map(|(_, title, description)| (*title, *description))
 }
 
-impl Settings {
-    /// Whether the dreamer runs for `project`.
-    pub fn runs_for(&self, project: &str) -> bool {
-        match &self.projects {
-            Some(projects) => projects.contains(project),
-            None => !self.excluded_projects.contains(project),
-        }
-    }
-
-    /// The keeper's list can narrow the dreamer's project list, not widen it.
-    pub fn keeper_runs_for(&self, project: &str) -> bool {
-        self.runs_for(project)
-            && self
-                .keeper_projects
-                .as_ref()
-                .is_none_or(|projects| projects.iter().any(|id| id == project))
-    }
-
-    fn schedule(&self, kind: &str) -> String {
-        self.schedules
-            .get(kind)
-            .cloned()
-            .unwrap_or_else(|| default_schedule(kind).to_owned())
-    }
+fn schedule(settings: &Settings, kind: &str) -> String {
+    settings
+        .schedules
+        .get(kind)
+        .cloned()
+        .unwrap_or_else(|| default_schedule(kind).to_owned())
 }
 
 /// A project seen in this process, its runner folder for tasks that read
@@ -1052,7 +1034,7 @@ impl Engine {
                 {
                     String::new()
                 } else {
-                    settings.schedule(kind)
+                    schedule(settings, kind)
                 };
                 store::ensure_schedule(conn, owner, task, &schedule, now)?;
             }
@@ -1340,7 +1322,7 @@ impl Engine {
                 .map(|declaration| {
                     let kind = declaration["kind"].as_str().unwrap_or_default();
                     let task = declaration["id"].as_str().unwrap_or(kind);
-                    (task.to_owned(), settings.schedule(kind))
+                    (task.to_owned(), schedule(&settings, kind))
                 })
                 .collect();
             if !self
@@ -1676,7 +1658,7 @@ impl Engine {
             let kind = declaration["kind"].as_str().unwrap_or_default();
             let task = declaration["id"].as_str().unwrap_or(kind);
             if let Err(error) = db.with_connection(|conn| {
-                store::ensure_schedule(conn, &owner, task, &settings.schedule(kind), ended)?;
+                store::ensure_schedule(conn, &owner, task, &schedule(&settings, kind), ended)?;
                 store::due_at(conn, &owner, task, ended + CURATE_AFTER_LIFT)
             }) {
                 tracing::warn!(
@@ -1858,7 +1840,7 @@ impl Engine {
                     && seen.root == root
                     && seen.profile.digest == profile.digest
                     && seen.settings.runs_for(carrier)
-                    && seen.settings.schedule(&kind) == due.schedule
+                    && schedule(&seen.settings, &kind) == due.schedule
             }) && (kind != keeper::KIND || self.keeper_listed(carrier, settings));
             let admitted = if current {
                 self.begin_route_retry(db, &mut due, &retry, &kind, profile)

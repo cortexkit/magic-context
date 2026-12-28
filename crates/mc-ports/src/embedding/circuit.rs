@@ -54,7 +54,7 @@ impl Circuit {
         if self.failures.len() >= FAILURE_THRESHOLD {
             self.open_until = Some(now + OPEN_DURATION);
             self.failures.clear();
-            tracing::info!("ck-mc: embedding circuit open for 5 minutes after endpoint failures");
+            tracing::info!(target: "mc_module::embedding::circuit", "ck-mc: embedding circuit open for 5 minutes after endpoint failures");
         }
     }
 }

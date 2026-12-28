@@ -52,7 +52,7 @@ pub mod agent_data;
 pub mod app_read;
 /// What each child session ck-mc starts is for, for Astrocyte's spend
 /// attribution.
-pub(crate) mod attribution;
+pub(crate) use mc_ports::attribution;
 #[cfg(test)]
 mod base_joined_tests;
 #[cfg(test)]
@@ -64,20 +64,20 @@ pub(crate) use mc_base::bus_subject;
 pub(crate) use mc_base::byte_text;
 pub use mc_base::calibration;
 pub mod catalog;
-mod catalog_definition;
+pub(crate) use mc_ports::catalog_definition;
 #[cfg(test)]
 mod category_names_tests;
 pub mod causes;
 pub use mc_base::caveman;
-pub mod child_scopes;
 pub(crate) use mc_base::cjk;
-pub(crate) use mc_db::chunk_embedding;
-pub mod client;
-pub mod clock_note;
-pub mod config;
 pub use mc_base::content_language;
+pub(crate) use mc_db::chunk_embedding;
 pub use mc_db::context_db;
 pub(crate) use mc_db::context_migrations;
+pub use mc_ports::child_scopes;
+pub use mc_ports::client;
+pub use mc_ports::clock_note;
+pub use mc_ports::config;
 pub mod context_read;
 pub use mc_base::count;
 pub(crate) use mc_base::cron;
@@ -88,7 +88,7 @@ pub mod doctor;
 pub(crate) mod dreamer;
 #[cfg(test)]
 mod embedded_text_tests;
-pub mod embedding;
+pub use mc_ports::embedding;
 /// Following Entorhinal's change markers over the bus.
 pub(crate) mod entorhinal_changes;
 pub mod expand;
@@ -119,8 +119,8 @@ pub mod memory;
 pub use mc_db::memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
-pub(crate) mod memory_context;
 pub(crate) use mc_db::memory_dates;
+pub(crate) use mc_ports::memory_context;
 /// A simulation of the head's memory selection over a store copy, run only
 /// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]
@@ -152,11 +152,11 @@ pub use mc_base::notice_cost_timing;
 pub mod nudges;
 pub mod pass;
 pub mod pre_user;
-pub(crate) mod prefrontal;
 pub use mc_db::preset;
+pub(crate) use mc_ports::prefrontal;
 pub mod project_docs;
 pub mod prompt_notes;
-pub mod reads;
+pub use mc_ports::reads;
 pub mod reduce;
 #[cfg(test)]
 mod rehearsal_test_support;
@@ -165,22 +165,22 @@ pub mod replica;
 pub mod restore;
 /// Deleting a retired agent's chat data.
 pub(crate) mod retire;
+pub(crate) use mc_ports::role_leases;
+pub use mc_ports::route;
+pub use mc_ports::routing;
+pub use mc_ports::run_ends;
+pub use mc_ports::runner_capabilities;
 pub use retire::fence::settle_retire_fence;
-mod role_leases;
-pub mod route;
-pub mod routing;
-pub mod run_ends;
-pub mod runner_capabilities;
 pub mod search;
 #[cfg(any(test, feature = "context-db-timing"))]
 pub use mc_base::search_write_timing;
 /// One module process serves a store pair at a time.
 pub use mc_base::serving_lock;
 pub mod session;
-#[doc(hidden)]
-pub mod spend;
 pub(crate) use mc_base::spoken;
 pub(crate) use mc_base::sqlite_checkpoint;
+#[doc(hidden)]
+pub use mc_ports::spend;
 /// What a module process does, in order, before it serves.
 pub mod start;
 mod stop_session;
@@ -201,14 +201,14 @@ pub use mc_base::tool_timing;
 pub mod transport;
 pub mod upkeep;
 mod user_commands;
-pub mod vault;
+pub use mc_ports::vault;
 pub mod view_builder;
 pub(crate) use mc_base::wall_clock;
 #[cfg(windows)]
 pub(crate) use mc_base::windows_file;
-pub use mc_db::workspace;
-pub(crate) mod workspace_members;
 pub(crate) use mc_base::write_lock_timing;
+pub use mc_db::workspace;
+pub(crate) use mc_ports::workspace_members;
 
 pub use mc_base::MODULE_ID;
 
@@ -220,6 +220,8 @@ pub const MODULE_DISPLAY_NAME: &str = "Context and Memory Manager";
 pub use mc_base::engram_catalog;
 #[cfg(test)]
 mod log_manifest_tests;
+#[cfg(test)]
+mod ports_joined_tests;
 #[cfg(test)]
 mod pre_tool_hook_tests;
 pub use mc_base::private_permissions;

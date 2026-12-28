@@ -68,7 +68,7 @@ impl SessionRetention {
 /// Who a declaration speaks for: a runner can host several harnesses, and
 /// they differ in what they can do. OpenCode takes a system note that later
 /// requests drop again; Antigravity takes no system note at all.
-pub(crate) fn declarer(chat: &SessionRef) -> String {
+pub fn declarer(chat: &SessionRef) -> String {
     format!("{}/{}", chat.runner, chat.harness)
 }
 
@@ -342,12 +342,12 @@ impl RunnerCapabilities {
                                 .map(|days| u32::try_from(days).unwrap_or(u32::MAX)),
                         };
                         if !declared.capabilities.contains("cache_policy") {
-                            tracing::info!(runner, "summarizer cache omitted: runner does not declare cache_policy");
+                            tracing::info!(target: "mc_module::runner_capabilities", runner, "summarizer cache omitted: runner does not declare cache_policy");
                         }
                         (declared, None)
                     }
                     Err(error) => {
-                        tracing::warn!(runner, reason = %error.message, "summarizer cache omitted: runner discovery failed");
+                        tracing::warn!(target: "mc_module::runner_capabilities", runner, reason = %error.message, "summarizer cache omitted: runner discovery failed");
                         (Features::default(), Some(Instant::now()))
                     }
                 }

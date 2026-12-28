@@ -332,7 +332,7 @@ async fn recovery_tools_keep_the_no_hint_error_text() {
             Err(expected.to_owned())
         );
         if name == "ctx_expand" {
-            crate::reads::tests::assert_one_failure(
+            crate::reads::test_support::assert_one_failure(
                 &log.text(),
                 "expand",
                 "transient",

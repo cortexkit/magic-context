@@ -841,7 +841,7 @@ fn lift(
     let engine = engine(db, task, leases, clock);
     engine.see_workspace(PROJECT, Some(workspace));
     let mut client = Client::new(&["p/a"], &vec![Ends::Reply("ok"); batches]);
-    client.entorhinal = Some(crate::workspace_members::tests::answer(
+    client.entorhinal = Some(crate::ports_joined_tests::workspace_members::answer(
         &[(workspace, "CortexKit")],
         &[
             (PROJECT, "lease", Some(workspace), "local"),

@@ -22,7 +22,13 @@ use subc_client_rs::config::{
     FieldChange, Layer, LayerValue, RecordedValue, Schema, ValidationContext,
 };
 
-pub(crate) use super::settings_catalog as catalog_value;
+#[cfg(not(feature = "test-support"))]
+use super::settings_catalog as catalog_value;
+
+#[cfg(feature = "test-support")]
+pub fn catalog_value() -> &'static Value {
+    super::settings_catalog()
+}
 
 /// The task kinds the installed memory packs declare, set once at startup
 /// from ck-mc's record of the last install it acknowledged
@@ -44,7 +50,7 @@ static SCHEMA_VALUE: OnceLock<Value> = OnceLock::new();
 /// The schema ck-mc declares: [`settings_schema`] for the task kinds named
 /// at startup, or for the bundled packs' kinds when none were (a test, or a
 /// command that runs without the daemon).
-pub(crate) fn schema_value() -> &'static Value {
+pub fn schema_value() -> &'static Value {
     SCHEMA_VALUE.get_or_init(|| {
         let kinds = INSTALLED_TASK_KINDS
             .get()
@@ -60,7 +66,7 @@ pub(crate) fn schema_value() -> &'static Value {
 /// stays closed: the startup conversion removes the settings of any other
 /// task from the user file ([`super::convert::convert_0_49`]), so the file
 /// always fits this schema.
-pub(crate) fn settings_schema(kinds: &BTreeSet<String>) -> Value {
+pub fn settings_schema(kinds: &BTreeSet<String>) -> Value {
     let mut schema = catalog_value().clone();
     if let Some(tasks) = schema
         .pointer_mut("/properties/dreamer/properties/tasks/properties")
@@ -74,13 +80,13 @@ pub(crate) fn settings_schema(kinds: &BTreeSet<String>) -> Value {
 /// The task kinds the declared schema names under `dreamer.tasks`: the
 /// installed packs' kinds that ck-mc has settings for. The startup
 /// conversion keeps the settings of these tasks and removes any other's.
-pub(crate) fn declared_task_kinds() -> BTreeSet<String> {
+pub fn declared_task_kinds() -> BTreeSet<String> {
     task_kinds(schema_value())
 }
 
 /// Whether the schema declared at this start names other nightly tasks than
 /// it would for memory packs with the task kinds `installed`.
-pub(crate) fn names_other_tasks(installed: &BTreeSet<String>) -> bool {
+pub fn names_other_tasks(installed: &BTreeSet<String>) -> bool {
     task_kinds(&settings_schema(installed)) != declared_task_kinds()
 }
 
@@ -94,7 +100,7 @@ fn task_kinds(schema: &Value) -> BTreeSet<String> {
 
 /// The schema as the daemon's rules read it. The file is compiled in, so a
 /// schema the rules refuse is a build defect the tests catch.
-pub(crate) fn schema() -> &'static Schema {
+pub fn schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         Schema::new(schema_value().clone())
@@ -104,13 +110,13 @@ pub(crate) fn schema() -> &'static Schema {
 
 /// One setting the schema declares: a value, a map, a union or a
 /// credential, by its pointer, and whether it can hold a credential.
-pub(crate) struct Field {
+pub struct Field {
     pub pointer: String,
     pub secret: bool,
 }
 
 /// Every field, in schema order.
-pub(crate) fn fields() -> &'static [Field] {
+pub fn fields() -> &'static [Field] {
     static FIELDS: OnceLock<Vec<Field>> = OnceLock::new();
     FIELDS.get_or_init(|| {
         let mut fields = Vec::new();
@@ -271,7 +277,7 @@ fn why(code: &str) -> &'static str {
 
 /// What the schema can't state, each as the field's pointer and why it is
 /// refused.
-pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String)> {
+pub fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String)> {
     let mut problems = Vec::new();
     let text = |pointer: &str| effective.pointer(pointer).and_then(Value::as_str);
     if let Some(configured) =

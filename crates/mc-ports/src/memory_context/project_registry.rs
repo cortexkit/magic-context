@@ -34,13 +34,13 @@ struct Enumeration {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RegisteredRoots {
+pub struct RegisteredRoots {
     generation: u64,
     projects: BTreeMap<String, Vec<String>>,
 }
 
 impl RegisteredRoots {
-    pub(crate) fn for_project(&self, project: &str) -> &[String] {
+    pub fn for_project(&self, project: &str) -> &[String] {
         self.projects.get(project).map_or(&[], Vec::as_slice)
     }
 }
@@ -48,7 +48,7 @@ impl RegisteredRoots {
 /// A fresh read each round is also safe across registry restarts, where
 /// generation numbers can repeat. Never retain the last successful answer
 /// as checkout authority when a new read does not answer.
-pub(crate) async fn read<C: RunnerClient>(client: &C) -> Result<RegisteredRoots, String> {
+pub async fn read<C: RunnerClient>(client: &C) -> Result<RegisteredRoots, String> {
     let identity = SessionRef::new("magic-context", "magic-context", "dreamer-project-registry");
     match read_one(
         client,

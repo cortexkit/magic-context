@@ -680,7 +680,7 @@ fn assert_lab_attribution(fixture: &Fixture, client: &Client) {
     let child = &sends[0].0.session;
     assert!(child.session.starts_with("mc-dream:lab-"));
     let live = ContextDb::open(&fixture.live).unwrap();
-    let facts = crate::attribution::tests::rows(&live);
+    let facts = crate::attribution::test_support::rows(&live);
     assert_eq!(facts.len(), 1, "the lab must attribute its child once");
     let fact: Value = serde_json::from_str(&facts[0].1).unwrap();
     assert_eq!(
@@ -1582,6 +1582,25 @@ async fn memory_search_does_not_use_history_session_selection() {
 
 #[tokio::test]
 async fn frozen_memory_search_keeps_the_operators_unchecked_pack_rows() {
+    let constructor = concat!("::from_frozen_", "memory_copy(");
+    let callers: Vec<_> = crate::embedded_text_tests::shipped_rust_sources()
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let count = crate::embedded_text_tests::production_source(
+                &crate::embedded_text_tests::source_text(&path),
+            )
+            .matches(constructor)
+            .count();
+            (count > 0).then_some((name, count))
+        })
+        .collect();
+    assert_eq!(
+        callers,
+        [
+            ("dreamer/lab/mod.rs".to_owned(), 1),
+            ("dreamer/lab/second_look.rs".to_owned(), 1)
+        ]
+    );
     let fixture = Fixture::new();
     fixture
         .open_frozen()

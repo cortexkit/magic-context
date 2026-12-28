@@ -34,10 +34,10 @@ tokio::task_local! {
     /// its catalog preflight and cancellation. Reader discovery runs first
     /// under the ordinary scope.
     /// A separately spawned task does not inherit this task-local value.
-    pub(crate) static LAB_WORKER_SCOPE: Arc<WorkerScope>;
+    pub static LAB_WORKER_SCOPE: Arc<WorkerScope>;
 }
 
-pub(crate) struct WorkerScopeGuard(pub(crate) Arc<WorkerScope>);
+pub struct WorkerScopeGuard(pub Arc<WorkerScope>);
 
 impl Drop for WorkerScopeGuard {
     fn drop(&mut self) {
@@ -51,11 +51,11 @@ pub struct WorkerScope {
     key: ScopeKey,
     attempted: AtomicBool,
     ended: Mutex<Option<ScopeError>>,
-    pub(crate) capabilities: Arc<crate::runner_capabilities::RunnerCapabilities>,
+    pub capabilities: Arc<crate::runner_capabilities::RunnerCapabilities>,
 }
 
 impl WorkerScope {
-    pub(crate) fn check_project_id(project: &str) -> Result<(), ScopeError> {
+    pub fn check_project_id(project: &str) -> Result<(), ScopeError> {
         if !(1..=128).contains(&project.len()) || !project.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(ScopeError {
                 code: "invalid_worker_project_id".into(),
@@ -67,7 +67,7 @@ impl WorkerScope {
         Ok(())
     }
 
-    pub(crate) fn new(root: &str, project: &str, run: &str) -> Result<Arc<Self>, ScopeError> {
+    pub fn new(root: &str, project: &str, run: &str) -> Result<Arc<Self>, ScopeError> {
         Self::check_project_id(project)?;
         Ok(Arc::new(Self {
             key: (root.into(), Some((project.into(), run.into()))),
@@ -77,8 +77,8 @@ impl WorkerScope {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn project(&self) -> &str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn project(&self) -> &str {
         &self.key.1.as_ref().expect("Worker scope identity").0
     }
 
@@ -96,7 +96,7 @@ impl WorkerScope {
         });
     }
 
-    pub(crate) fn check_live(&self) -> Result<(), ScopeError> {
+    pub fn check_live(&self) -> Result<(), ScopeError> {
         match self.ended.lock().expect("Worker scope lifetime").as_ref() {
             Some(error) => Err(error.clone()),
             None => Ok(()),
@@ -278,7 +278,7 @@ impl State {
             return Err(error);
         }
         let fallback = self.publish(publisher, None).await;
-        tracing::warn!(scopes = ?dropped, %error, retry_error = ?fallback.as_ref().err(),
+        tracing::warn!(target: "mc_module::child_scopes", scopes = ?dropped, %error, retry_error = ?fallback.as_ref().err(),
             "ck-mc: dropped lab Worker scopes after scope.sync failed");
         if !worker_call && fallback.is_ok() {
             Ok(())
@@ -458,7 +458,7 @@ impl ChildScopes {
         Ok(selector)
     }
 
-    pub(crate) async fn end_worker_scope(&self, worker: &WorkerScope) -> Result<(), ScopeError> {
+    pub async fn end_worker_scope(&self, worker: &WorkerScope) -> Result<(), ScopeError> {
         let mut state = self.state.lock().await;
         worker.mark_ended();
         if state.records.remove(&worker.key).is_some() {
@@ -489,8 +489,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
     use std::collections::VecDeque;
     use subc_protocol::scope::ScopeStamp;
@@ -506,24 +506,28 @@ pub(crate) mod tests {
             path
         }};
     }
+    #[cfg(test)]
     const WORK_A: &str = fixture_workdir!("/work/a");
+    #[cfg(test)]
     const WORK_B: &str = fixture_workdir!("/work/b");
+    #[cfg(test)]
     const WORK_LAB: &str = fixture_workdir!("/work/lab");
+    #[cfg(test)]
     const WORK_LAST: &str = fixture_workdir!("/work/last");
-    pub(crate) const WORK_NEW: &str = fixture_workdir!("/work/new");
-    pub(crate) const WORK_OLD: &str = fixture_workdir!("/work/old");
-    pub(crate) const WORK_ORDINARY: &str = fixture_workdir!("/work/ordinary");
+    pub const WORK_NEW: &str = fixture_workdir!("/work/new");
+    pub const WORK_OLD: &str = fixture_workdir!("/work/old");
+    pub const WORK_ORDINARY: &str = fixture_workdir!("/work/ordinary");
 
     #[derive(Default)]
-    pub(crate) struct Recorder {
-        pub(crate) syncs: Mutex<Vec<(u64, Vec<ScopeRecord>)>>,
-        pub(crate) stall_workers: AtomicBool,
-        pub(crate) reject_workers: AtomicBool,
+    pub struct Recorder {
+        pub syncs: Mutex<Vec<(u64, Vec<ScopeRecord>)>>,
+        pub stall_workers: AtomicBool,
+        pub reject_workers: AtomicBool,
         errors: Mutex<VecDeque<ScopeError>>,
     }
 
     impl Recorder {
-        pub(crate) async fn mint_stamp(&self, scopes: &ChildScopes, workdir: &str) -> ScopeStamp {
+        pub async fn mint_stamp(&self, scopes: &ChildScopes, workdir: &str) -> ScopeStamp {
             let selector = scopes.for_child(workdir).await.unwrap();
             let published = self.syncs.lock().unwrap();
             let record = published
@@ -575,6 +579,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(test)]
     fn setup() -> (ChildScopes, Arc<Recorder>) {
         let scopes = ChildScopes::new("magic-context");
         let recorder = Arc::new(Recorder::default());
@@ -582,6 +587,7 @@ pub(crate) mod tests {
         (scopes, recorder)
     }
 
+    #[cfg(test)]
     async fn for_worker(
         scopes: &ChildScopes,
         worker: &Arc<WorkerScope>,
@@ -860,6 +866,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(test)]
     fn ordinary_folders(records: &[ScopeRecord]) -> Vec<&str> {
         records
             .iter()

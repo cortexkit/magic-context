@@ -7,8 +7,8 @@
 //! and vectors from two lanes live in different spaces. With no model set,
 //! ck-mc pins the lane marked `default_for_task: "embed"` in `models.list`.
 //! For a configured model, it chooses the first enabled lane in the order
-//! above. The gate is `serving_admission`, not `certified`, for the reason
-//! the reranker gives ([`crate::search::rerank::pin`]).
+//! above. The gate is `serving_admission`, not `certified`: a lane does not
+//! certify itself until its first request.
 //!
 //! The lane is part of the vectors' identity: `synapse:v1:` and the SHA-256
 //! of the stable JSON of `{fingerprint, model}`, the formula 0.49 used, with
@@ -47,6 +47,8 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::SearchFailure;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 use crate::client::RunnerClient;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 
@@ -290,12 +292,14 @@ impl Link {
                     let identity = lane.identity();
                     match choice.last.replace(identity.clone()) {
                         Some(last) if last != identity => tracing::info!(
+                            target: "mc_module::embedding::synapse",
                             lane_id = %lane.id,
                             %module,
                             "ck-mc: embeddings switched to a Synapse lane; vectors from the previous lane are set aside and upkeep embeds again in the background"
                         ),
                         Some(_) => {}
                         None => tracing::info!(
+                            target: "mc_module::embedding::synapse",
                             lane_id = %lane.id,
                             %module,
                             "ck-mc: embeddings use a Synapse lane"
@@ -411,6 +415,7 @@ impl Link {
                     choice.record(module, cause);
                 }
                 None => tracing::info!(
+                    target: "mc_module::embedding::synapse",
                     lane_id = %lane.id,
                     %module,
                     %code,
@@ -426,6 +431,7 @@ impl Link {
         self.with_choice(module, model, |choice| {
             if choice.cause.take().is_some() {
                 tracing::info!(
+                    target: "mc_module::embedding::synapse",
                     lane_id = %lane.id,
                     %module,
                     "ck-mc: semantic search is on again: a Synapse lane is serving"
@@ -445,6 +451,7 @@ impl Link {
             .insert(key)
         {
             tracing::warn!(
+                target: "mc_module::embedding::synapse",
                 %method,
                 %code,
                 "ck-mc: a Synapse method for embeddings failed; that request falls back to words only"
@@ -501,6 +508,7 @@ impl Link {
                     }
                     Ok(_) => {
                         tracing::warn!(
+                            target: "mc_module::embedding::synapse",
                             %method,
                             lane_id = %lane.id,
                             "ck-mc: a Synapse reply had a different fingerprint than the lane's; the vectors are refused"
@@ -588,6 +596,7 @@ impl Link {
                     // page is past the job's end. That ends this job only:
                     // nothing is wrong with the lane.
                     tracing::info!(
+                        target: "mc_module::embedding::synapse",
                         job_id = %job,
                         page,
                         "ck-mc: a Synapse embedding job has no more results to read (invalid_request); its items without a vector are embedded on a later run"
@@ -599,6 +608,7 @@ impl Link {
                     // Out of time. The job keeps running in Synapse, and an
                     // identical batch later finds it by its request key.
                     tracing::info!(
+                        target: "mc_module::embedding::synapse",
                         job_id = %job,
                         %state,
                         pages_read = page,
@@ -732,25 +742,30 @@ impl Cause {
     fn log(&self, module: &str) {
         match self {
             Self::NoModule => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 "ck-mc: semantic search is off: the Synapse module does not answer, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
             Self::NoBackend(reasons) => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 backends = reasons.as_deref().map(catalog_diagnostics::log_backends),
                 "ck-mc: semantic search is off: the Synapse module has no supported GPU on this machine, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
             Self::NotInstalled(model) => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 %model,
                 "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download <model>`"
             ),
             Self::ConfiguredNotInstalled(model) => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 %model,
                 "ck-mc: the configured embedding model is not installed on the Synapse module, so search uses words only"
             ),
             Self::NoDefault => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 "ck-mc: the Synapse module lists no default embedding model, so search uses words only"
             ),
@@ -758,6 +773,7 @@ impl Cause {
             // meets it first.
             Self::Unmarked => {}
             Self::NoLane(model, state) => tracing::info!(
+                target: "mc_module::embedding::synapse",
                 %module,
                 %model,
                 self_check = state.as_deref(),
@@ -1127,7 +1143,7 @@ impl Synapse {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_timeouts(mut self, fetch: Duration, query: Duration) -> Self {
         self.fetch_timeout = fetch;
         self.query_timeout = query;
@@ -1169,12 +1185,12 @@ impl Synapse {
 
     /// Learn the lane before the first id is read, so a run that reads ids
     /// before it embeds uses one lane throughout. `false` when no lane serves.
-    pub(crate) async fn prepare(&self) -> bool {
+    pub async fn prepare(&self) -> bool {
         self.bound_lane().await.is_ok()
     }
 
     /// The id this provider's vectors are stored under.
-    pub(crate) fn model_id(&self) -> String {
+    pub fn model_id(&self) -> String {
         self.bound_now()
             .map_or_else(|| PENDING.to_owned(), Lane::identity)
     }
@@ -1187,7 +1203,7 @@ impl Synapse {
     /// The size history is chunked to: `embedding.max_input_tokens` or the
     /// default, at most what fits the lane. Chunks are sized at about four
     /// bytes a token and must stay within [`Lane::input_bytes`].
-    pub(crate) fn chunk_max_input_tokens(&self) -> u64 {
+    pub fn chunk_max_input_tokens(&self) -> u64 {
         let limit = self
             .bound_now()
             .map_or(DEFAULT_MAX_TOKENS, |lane| lane.max_tokens);
@@ -1197,22 +1213,18 @@ impl Synapse {
             .min(fits)
     }
 
-    pub(crate) fn fetch_timeout(&self) -> Duration {
+    pub fn fetch_timeout(&self) -> Duration {
         self.fetch_timeout
     }
 
-    pub(crate) fn query_timeout(&self) -> Duration {
+    pub fn query_timeout(&self) -> Duration {
         self.query_timeout
     }
 
     /// Embed a search query, with [`QUERY_INSTRUCTION`] in front, within
     /// `timeout`, and a word on how it ended (as
     /// [`super::Provider::embed_search_query_traced`]).
-    pub(crate) async fn query(
-        &self,
-        query: &str,
-        timeout: Duration,
-    ) -> (Option<Vec<f32>>, &'static str) {
+    pub async fn query(&self, query: &str, timeout: Duration) -> (Option<Vec<f32>>, &'static str) {
         let (vector, timing) = self.query_outcome(query, timeout).await;
         (vector.ok(), timing)
     }
@@ -1354,7 +1366,3 @@ impl Synapse {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "synapse_tests.rs"]
-pub(crate) mod tests;

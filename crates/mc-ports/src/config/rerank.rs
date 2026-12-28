@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::synapse_catalog::{module_id, SYNAPSE_MODULE};
 
 /// The most candidates one rerank scores.
-pub(crate) const POOL: usize = 20;
+pub const POOL: usize = 20;
 
 /// Which reranker an explicit search uses (`rerank.*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct Remote {
     pub timeout_ms: u64,
     /// The most candidates sent, 1..=20; default 20.
     pub top_n: usize,
-    pub(crate) spend: crate::spend::Context,
+    pub spend: crate::spend::Context,
 }
 
 impl std::fmt::Debug for Remote {

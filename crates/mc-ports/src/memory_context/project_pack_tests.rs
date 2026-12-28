@@ -1,25 +1,30 @@
 use std::path::Path;
 
+#[cfg(test)]
 use cortexkit_agent_identity::ProjectPack;
+#[cfg(test)]
 use serde_json::json;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use super::*;
+#[cfg(test)]
 use crate::memory_profile::snapshot_digest;
 
+#[cfg(test)]
 fn exchanges(file: &str) -> Vec<Value> {
     read_exchanges("entorhinal-memory-context-v1.1/recordings", file)
 }
 
 fn read_exchanges(set: &str, file: &str) -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata")
         .join(set)
         .join(file);
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-pub(crate) fn project_pack_reply(case: &str) -> Value {
+pub fn project_pack_reply(case: &str) -> Value {
     project_pack_reply_from("entorhinal-memory-context-v1.1/recordings", case)
 }
 
@@ -32,10 +37,12 @@ fn project_pack_reply_from(set: &str, case: &str) -> Value {
     exchange["reply"].clone()
 }
 
+#[cfg(test)]
 fn decode(reply: &Value) -> ContextAnswer<ProjectContext> {
     decode_reply(&serde_json::to_vec(reply).unwrap())
 }
 
+#[cfg(test)]
 fn accepted(reply: &Value) -> ProjectContext {
     let ContextAnswer::Answer(project) = decode(reply) else {
         panic!("context.project did not answer: {reply}");

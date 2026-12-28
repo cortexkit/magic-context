@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
 
-use super::{
-    decode_reply, project_registry, ContextAnswer, FleetPlacement, ProjectContext, SessionRef,
+use crate::memory_context::{
+    decode_reply, project_registry, ContextAnswer, FleetPlacement, ProjectContext,
 };
 use crate::summary::run::session_class_tests::Client;
+use cortexkit_role_compaction::read::SessionRef;
 
 macro_rules! recording {
     ($file:literal) => {

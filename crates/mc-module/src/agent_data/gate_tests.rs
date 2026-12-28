@@ -144,7 +144,7 @@ fn local_move_setup_unmoved_and_incoming_use_one_keyed_lookup() {
         Some(fence(&at, &other_runner)),
     ] {
         let mut reads = Vec::new();
-        let moves = SetupMoves::lookup(&at, |key| {
+        let moves = SetupMoves::lookup_for_test(&at, |key| {
             reads.push(key.to_owned());
             Ok(record.clone())
         })
@@ -271,7 +271,7 @@ fn local_move_reads_use_the_metadata_index() {
             started.elapsed()
         );
         assert_eq!(
-            moves.0.len(),
+            moves.into_records().len(),
             match label {
                 "unmoved" => 0,
                 "incoming" => 1,

@@ -262,7 +262,7 @@ fn project_view(id: &str, layers: &[(ConfigLayer, &str)]) -> ConfigView {
     view
 }
 
-fn project_config(loader: &Loader, id: &str) -> crate::pass::Settings {
+fn project_config(loader: &Loader, id: &str) -> crate::config::pass_settings::Settings {
     loader.resolve_for_project(None, Some(id), OPUS, 200_000)
 }
 
@@ -330,7 +330,7 @@ fn workspace_then_project_applies_the_same_rules_at_each_tier() {
     assert_eq!(config.history_budget_percentage, 0.3);
     assert!(matches!(
         config.rerank,
-        crate::search::rerank::Reranker::Off
+        crate::config::rerank::Reranker::Off
     ));
 }
 
@@ -362,7 +362,7 @@ fn an_old_project_file_still_switches_reranking_off() {
         .unwrap();
     assert!(matches!(
         project_config(&loader, "pj-a").rerank,
-        crate::search::rerank::Reranker::Off
+        crate::config::rerank::Reranker::Off
     ));
 }
 
@@ -821,7 +821,8 @@ fn a_linked_user_file_is_rewritten_where_it_points() {
 }
 
 /// Settings a person made for the 0.49 plugin, which reads the same file.
-const PLUGIN_FILE: &str = include_str!("../../testdata/plugin-user-settings/magic-context.jsonc");
+const PLUGIN_FILE: &str =
+    include_str!("../../../mc-module/testdata/plugin-user-settings/magic-context.jsonc");
 
 #[test]
 fn a_plugin_users_file_stays_byte_for_byte_and_nothing_is_declared() {

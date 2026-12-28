@@ -23,7 +23,9 @@ pub struct Addition {
 /// held up for it.
 pub const AUTO_SEARCH_TIMEOUT_MS: u64 = 1_000;
 
-pub(crate) use mc_base::hint_text::{without_normalized_hint, without_stored_hint, HINT_FOOTER};
+pub(crate) use mc_base::hint_text::{without_normalized_hint, without_stored_hint};
+#[allow(unused_imports)]
+pub(crate) use mc_base::hint_text::HINT_FOOTER;
 
 /// Whether the message already carries a memory hint, which a second one
 /// would only repeat.

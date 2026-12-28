@@ -2,8 +2,8 @@
 
 use serde_json::{json, Value};
 
-use super::*;
 use crate::summary::run::session_class_tests::Client;
+use crate::workspace_members::*;
 
 /// An `enumerate` answer listing `workspaces` (id, name) and `projects`
 /// (id, name, workspace id, reference kind).

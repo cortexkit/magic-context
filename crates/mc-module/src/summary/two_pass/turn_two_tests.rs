@@ -301,7 +301,7 @@ async fn a_check_child_is_attributed_to_its_head_and_turn_two_adds_no_fact() {
         .send(&client, &db, &carrier.child, "turn-two", "prompt", "system")
         .await
         .unwrap();
-    assert!(crate::attribution::tests::rows(&db).is_empty());
+    assert!(crate::attribution::test_support::rows(&db).is_empty());
     carrier
         .send(
             &client,
@@ -313,7 +313,7 @@ async fn a_check_child_is_attributed_to_its_head_and_turn_two_adds_no_fact() {
         )
         .await
         .unwrap();
-    let rows = crate::attribution::tests::rows(&db);
+    let rows = crate::attribution::test_support::rows(&db);
     assert_eq!(rows.len(), 1);
     let fact: Value = serde_json::from_str(&rows[0].1).unwrap();
     assert_eq!(

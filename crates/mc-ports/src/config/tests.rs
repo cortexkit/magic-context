@@ -1,3 +1,4 @@
+use super::test_support::{rewrite_config, temp_config};
 use super::*;
 use serde_json::json;
 
@@ -188,7 +189,10 @@ fn project_cannot_set_user_only_catalog_fields() {
     let loader = Loader::with_user_path(root.join("user.jsonc"));
     let catalog = loader.catalog_config(Some(&root));
     assert_eq!(catalog.language.as_deref(), Some("fr"));
-    assert_eq!(catalog.surface_default, crate::catalog::Surface::Light);
+    assert_eq!(
+        catalog.surface_default,
+        crate::catalog_definition::Surface::Light
+    );
     assert_eq!(
         catalog.guidance_override.as_deref(),
         Some("trusted guidance")
@@ -439,7 +443,7 @@ fn protected_tool_keys_use_runtime_normalization() {
         100_000,
     );
     assert_eq!(
-        settings.protected_tools[&crate::lanes::normalize_tool_name("mcp_github")],
+        settings.protected_tools[&crate::neutral::normalize_tool_name("mcp_github")],
         2
     );
 }
@@ -469,27 +473,6 @@ fn integral_json_numbers_are_accepted() {
     );
     assert_eq!(settings.protected_tokens, None);
     assert_eq!(settings.keep_reasoning_tokens, 10000);
-}
-
-fn temp_config(label: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "ck-mc-config-{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
-}
-
-fn rewrite_config(path: &Path, text: &str, tick: u64) {
-    fs::write(path, text).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + tick))
-        .unwrap();
 }
 
 #[test]
@@ -935,7 +918,7 @@ fn a_vault_reference_is_the_whole_value_of_a_user_secret() {
 
 #[test]
 fn caveman_is_off_by_default_and_its_word_rules_follow_the_language() {
-    use crate::pass::Caveman;
+    use crate::config::pass_settings::Caveman;
     let resolve =
         |user: Value, project: Value| resolve_for_test(user, project, OPUS, 1_000).caveman;
     assert_eq!(resolve(json!({}), json!({})), None);
@@ -1365,7 +1348,7 @@ fn unknown_nightly_task_values_do_not_resolve_tokens() {
 
 #[test]
 fn a_malformed_rerank_module_is_named_in_the_log_once_and_the_default_applies() {
-    use crate::search::rerank::Reranker;
+    use crate::config::rerank::Reranker;
     let root = temp_config("rerank-module-log");
     fs::create_dir_all(root.join(".cortexkit")).unwrap();
     let user = root.join("user.jsonc");
@@ -1408,7 +1391,7 @@ fn a_malformed_rerank_module_is_named_in_the_log_once_and_the_default_applies() 
 
 #[test]
 fn only_the_user_file_names_the_rerank_module() {
-    use crate::search::rerank::Reranker;
+    use crate::config::rerank::Reranker;
     let remote = "fed:0123456789abcdef0123456789abcdef:synapse";
     let rerank =
         |user: Value, project: Value| resolve_for_test(user, project, OPUS, 100_000).rerank;
@@ -1469,48 +1452,5 @@ fn a_config_with_temporal_awareness_loads_and_logs_the_key_obsolete_once() {
         ),
         "{lines:?}"
     );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn a_config_with_compaction_enabled_loads_logs_it_retired_once_and_keeps_ctx_reduce() {
-    let root = temp_config("compaction-retired");
-    let user = root.join("user.jsonc");
-    let loader = Loader::with_user_path(user.clone());
-    let mut lines = Vec::new();
-    for (tick, value) in [(1, "false"), (2, "true"), (3, "false")] {
-        rewrite_config(
-            &user,
-            &format!(
-                r#"{{"execute_threshold_percentage": 80, "compaction": {{"enabled": {value}}}}}"#
-            ),
-            tick,
-        );
-        let settings = loader.read_with_warning(&user, &mut |line| lines.push(line));
-        assert_eq!(settings.unwrap()["execute_threshold_percentage"], 80);
-        assert_eq!(
-            loader
-                .resolve(None, OPUS, 100_000)
-                .execute_threshold_percentage,
-            80.0
-        );
-    }
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].ends_with(
-            "compaction.enabled is retired and ignored: Magic Context always manages the context window"
-        ),
-        "{lines:?}"
-    );
-    // The catalog no longer reads the key: `ctx_reduce` follows the preset.
-    let off = super::catalog_config(Some(&json!({"compaction": {"enabled": false}})), &[], &user);
-    assert_eq!(off, super::catalog_config(None, &[], &user));
-    let served = crate::catalog::served_tools(
-        crate::catalog::Preset::Head,
-        true,
-        &serde_json::Map::new(),
-        &off,
-    );
-    assert!(served.iter().any(|tool| tool.name == "ctx_reduce"));
     fs::remove_dir_all(root).unwrap();
 }

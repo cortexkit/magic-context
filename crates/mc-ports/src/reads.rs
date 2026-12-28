@@ -8,7 +8,9 @@ use crate::client::{ClientError, RunnerClient};
 
 #[path = "reads/retry.rs"]
 mod retry;
-pub(crate) use retry::{ReadWait, ReadWaitHandle};
+pub use retry::{ReadWait, ReadWaitHandle};
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 /// A transcript reader, optionally using the session worker's read wait.
 pub trait EntryReader: Sync {
@@ -85,6 +87,7 @@ pub fn check_page(
 ) -> Result<(), ClientError> {
     if page.entries.is_empty() && page.next_after.is_some() {
         tracing::warn!(
+            target: "mc_module::reads",
             session = %session.session,
             ?after,
             next_after = ?page.next_after,
@@ -137,6 +140,7 @@ pub async fn named_detail<C: EntryReader, N: Clone>(
             }
             if retry {
                 tracing::warn!(
+                    target: "mc_module::reads",
                     session = %session.session,
                     "ck-mc: session: runner fault: named read left names unanswered after their retry"
                 );
@@ -243,6 +247,7 @@ pub async fn full_range<C: EntryReader>(
             .map_err(|error| {
                 if !client.failure_logged() {
                     tracing::warn!(
+                        target: "mc_module::reads",
                         session = %session.session,
                         purpose = purpose.name(),
                         from,

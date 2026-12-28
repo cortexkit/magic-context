@@ -1196,7 +1196,7 @@ async fn every_dreamer_child_is_attributed_to_its_task_and_project() {
         &[Ends::Reply("nonsense"), Ends::Reply("ok")],
     );
     run(&client, &job, &Task { fits: true }).await.unwrap();
-    let facts: Vec<serde_json::Value> = crate::attribution::tests::rows(&db)
+    let facts: Vec<serde_json::Value> = crate::attribution::test_support::rows(&db)
         .into_iter()
         .map(|(_, body, _)| serde_json::from_str(&body).unwrap())
         .collect();

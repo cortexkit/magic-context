@@ -13,7 +13,7 @@ fn decode<T: DeserializeOwned>(value: &Value, name: &str) -> T {
 #[test]
 fn pinned_project_config_samples_decode() {
     let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/config-settings-v1");
+        std::path::Path::new(env!("MC_MODULE_MANIFEST_DIR")).join("testdata/config-settings-v1");
     let manifest = std::fs::read_to_string(folder.join("SHA256SUMS")).unwrap();
     assert_eq!(manifest.lines().count(), 26);
     for line in manifest.lines() {

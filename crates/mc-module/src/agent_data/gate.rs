@@ -35,7 +35,10 @@ fn end_of_fence_range() -> String {
 }
 
 use mc_db::local_moves::destination;
-pub(crate) use mc_db::local_moves::{LocalMoveHold, SetupMoves, SESSION_MOVED, SESSION_MOVING};
+#[allow(unused_imports)]
+pub(crate) use mc_db::local_moves::LocalMoveHold;
+pub(crate) use mc_db::local_moves::SetupMoves;
+pub use mc_db::local_moves::{SESSION_MOVED, SESSION_MOVING};
 
 /// Why a session is not served.
 #[derive(Clone, Debug, PartialEq, Eq)]

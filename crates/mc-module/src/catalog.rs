@@ -194,46 +194,15 @@ pub(crate) fn compacts_session(arguments: &Value) -> Result<bool, CatalogError> 
     }
 }
 
-impl CatalogConfig {
-    fn resolved_json(&self) -> Value {
-        let models: Map<String, Value> = self
-            .surface_models
-            .iter()
-            .map(|(key, surface)| (key.clone(), json!(surface.as_str())))
-            .collect();
-        let mut resolved = json!({
-            // Context management can no longer be switched off, so this is
-            // always true. The member stays so the preflight digest keeps
-            // the bytes it had for the default configuration.
-            "compaction_enabled": true,
-            "memory_enabled": self.memory_enabled,
-            "dreamer_runnable": self.dreamer_runnable,
-            "caveman_text_compression": self.caveman_text_compression,
-            "language": self.language,
-            "prompt_surface": {"default": self.surface_default.as_str(), "models": models},
-            "guidance_override_sha256": self.guidance_override.as_deref().map(sha256_hex),
-            "tool_descriptions": self.tool_descriptions,
-            "disabled_tools": self.disabled_tools,
-        });
-        if !self.smart_notes_enabled {
-            resolved["smart_notes_enabled"] = json!(false);
-        }
-        if !self.user_commands {
-            resolved["user_commands"] = json!(false);
-        }
-        resolved
-    }
-
-    /// The surface from Magic Context's own config: the request's `model`
-    /// param (frozen with the session's plan) looked up in
-    /// `prompt_surface.models`, then `prompt_surface.default`.
-    fn surface_for_model(&self, model: Option<&str>) -> Surface {
-        model
-            .into_iter()
-            .flat_map(model_key_candidates)
-            .find_map(|candidate| self.surface_models.get(&candidate).copied())
-            .unwrap_or(self.surface_default)
-    }
+/// The surface from Magic Context's own config: the request's `model`
+/// param (frozen with the session's plan) looked up in
+/// `prompt_surface.models`, then `prompt_surface.default`.
+fn surface_for_model(config: &CatalogConfig, model: Option<&str>) -> Surface {
+    model
+        .into_iter()
+        .flat_map(model_key_candidates)
+        .find_map(|candidate| config.surface_models.get(&candidate).copied())
+        .unwrap_or(config.surface_default)
 }
 
 /// Why a catalog request gets no answer.
@@ -753,7 +722,7 @@ fn tool_surface(params: &Map<String, Value>, config: &CatalogConfig) -> Surface 
     match params.get("tool_descs").and_then(Value::as_str) {
         Some("concise") => Surface::Light,
         Some("full") => Surface::Full,
-        _ => config.surface_for_model(params.get("model").and_then(Value::as_str)),
+        _ => surface_for_model(config, params.get("model").and_then(Value::as_str)),
     }
 }
 
@@ -762,7 +731,7 @@ fn text_surface(params: &Map<String, Value>, config: &CatalogConfig) -> Surface 
         .get("surface")
         .and_then(Value::as_str)
         .and_then(Surface::parse)
-        .unwrap_or_else(|| config.surface_for_model(params.get("model").and_then(Value::as_str)))
+        .unwrap_or_else(|| surface_for_model(config, params.get("model").and_then(Value::as_str)))
 }
 
 /// The tool's argument schema at `surface`: its structure with each property's
@@ -868,13 +837,11 @@ const TOOL_VERSIONS: &[(&str, ToolVersion)] = &[
     ("ctx_keep", ToolVersion::new(1, 0, 0)),
 ];
 
-impl ToolDefinition {
-    pub(crate) fn version(&self) -> ToolVersion {
-        TOOL_VERSIONS
-            .iter()
-            .find_map(|(name, version)| (*name == self.name).then_some(*version))
-            .unwrap_or_else(|| panic!("{} has no tool version", self.name))
-    }
+pub(crate) fn tool_version(tool: &ToolDefinition) -> ToolVersion {
+    TOOL_VERSIONS
+        .iter()
+        .find_map(|(name, version)| (*name == tool.name).then_some(*version))
+        .unwrap_or_else(|| panic!("{} has no tool version", tool.name))
 }
 
 pub(crate) fn current_major_pin(
@@ -886,7 +853,7 @@ pub(crate) fn current_major_pin(
     let schema = schema_variant(tool, config.surface_default, config.smart_notes_enabled)?;
     let digest = catalog::schema_digest(&schema)
         .map_err(|error| CatalogError::Internal(error.to_string()))?;
-    ToolMajorPin::new(&tool.name, digest, tool.version().major)
+    ToolMajorPin::new(&tool.name, digest, tool_version(tool).major)
         .encode()
         .map_err(|error| CatalogError::Internal(error.to_string()))
 }
@@ -942,7 +909,7 @@ fn current_digests(tool: &ToolDefinition) -> Vec<String> {
 pub fn pin_report() -> Vec<String> {
     let mut lines = Vec::new();
     for tool in &definition().tools {
-        let major = tool.version().major;
+        let major = tool_version(tool).major;
         lines.push(format!("{} major {major} current", tool.name));
         if major != LEGACY_TOOL_VERSION.major {
             continue;
@@ -1284,7 +1251,7 @@ fn catalog_tool(
         "name": tool.name,
         "schema_digest": schema_digest,
         "semantics": tool.semantics,
-        "version": tool.version(),
+        "version": tool_version(tool),
         "result_ops": tool.result_ops,
         "capabilities": tool.capabilities,
         "description": description,

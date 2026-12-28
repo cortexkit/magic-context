@@ -1,11 +1,11 @@
 //! Delivering run-end events to ck-mc's child-run waits and session workers.
 //!
 //! A summary or dreamer run happens in a child session on a runner, and
-//! ck-mc follows it by reading the run's result until the run ends
-//! ([`crate::summary::run`]). Both runners publish an event when a run ends:
+//! ck-mc follows it by reading the run's result until the run ends.
+//! Both runners publish an event when a run ends:
 //! Broca `event.broca.run.ended.v1`, Thalamus
 //! `event.thalamus-harness.turn_ended.v1`. ck-mc reads both from its durable
-//! [`DURABLE`] ([`crate::bus`]). An event names the session in its
+//! [`DURABLE`]. An event names the session in its
 //! `session_ref` header: the llm-runner `session_ref`, a hash of the runner,
 //! harness and session id ([`cortexkit_role_llm_runner::session_ref`]). The
 //! event carries no body on the bus, and ck-mc needs none. A wait registers
@@ -36,6 +36,10 @@ use tokio::sync::Notify;
 
 use crate::bus_subject::SubjectDrops;
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "run_ends_tests.rs"]
+pub mod tests;
+
 /// The durable on the account's EVENT stream that carries the run-end
 /// events of every runner ck-mc runs children on.
 pub const DURABLE: &str = "m_magic-context_runs";
@@ -60,13 +64,13 @@ pub const RETRY: Duration = Duration::from_secs(60);
 const REMEMBERED: usize = 4096;
 
 /// The account's EVENT scope and the events that wake waits within it.
-pub(crate) struct RunEndSubjects {
+pub struct RunEndSubjects {
     event_scope: String,
     run_end: [String; SUBJECTS.len()],
 }
 
 impl RunEndSubjects {
-    pub(crate) fn new(account: &AccountNames) -> Self {
+    pub fn new(account: &AccountNames) -> Self {
         let account_id = account.account();
         Self {
             event_scope: account.event_binding(),
@@ -137,7 +141,7 @@ impl Handled {
 
 /// What handling one event did.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Woke {
+pub enum Woke {
     /// It woke this many waits.
     Waits(usize),
     /// No wait is registered for its session.
@@ -177,7 +181,7 @@ impl RunEnds {
     /// the runner knows it, until the returned watch is dropped. A wait
     /// registers before it sends, so an event that arrives while it reads is
     /// kept for its next pause.
-    pub(crate) fn watch(&self, child: &SessionRef) -> Watch<'_> {
+    pub fn watch(&self, child: &SessionRef) -> Watch<'_> {
         let notify = Arc::new(Notify::new());
         Watch {
             registration: self.register(child, Wake::Poll(notify.clone())),
@@ -188,7 +192,7 @@ impl RunEnds {
     /// Enqueue an end event directly between the jobs sent before and after
     /// it. Called under the wait registry lock, so the callback must only
     /// enqueue, not take any locks or wait for the worker.
-    pub(crate) fn on_end(
+    pub fn on_end(
         &self,
         session: &SessionRef,
         enqueue: impl Fn() + Send + Sync + 'static,
@@ -213,7 +217,7 @@ impl RunEnds {
     /// Wake every wait registered for `session_ref`. An event handled before
     /// under the same `event_id` wakes nobody: the durable redelivers events,
     /// and one end of a run is one read.
-    pub(crate) fn wake(&self, event_id: Option<&str>, session_ref: &str) -> Woke {
+    pub fn wake(&self, event_id: Option<&str>, session_ref: &str) -> Woke {
         if let Some(id) = event_id {
             if !lock(&self.handled).insert(id) {
                 return Woke::Again;
@@ -234,11 +238,12 @@ impl RunEnds {
     }
 
     /// The reader read from the durable: waits relax to the backstop poll.
-    pub(crate) fn reading(&self) {
+    pub fn reading(&self) {
         let mut reader = lock(&self.reader);
         if *reader != Reader::Reading {
             *reader = Reader::Reading;
             tracing::info!(
+                target: "mc_module::run_ends",
                 durable = %DURABLE,
                 "ck-mc: run ends: reading the durable stream; summary and dreamer runs are read every 15 s as a backstop"
             );
@@ -247,7 +252,7 @@ impl RunEnds {
 
     /// The reader stopped, or could not start, for `reason`: waits read
     /// every [`FAST_POLL`] again.
-    pub(crate) fn stopped(&self, reason: &str) {
+    pub fn stopped(&self, reason: &str) {
         let mut reader = lock(&self.reader);
         let was = *reader;
         if was == Reader::Stopped {
@@ -256,6 +261,7 @@ impl RunEnds {
         *reader = Reader::Stopped;
         drop(reader);
         tracing::info!(
+            target: "mc_module::run_ends",
             durable = %DURABLE,
             %reason,
             "ck-mc: run ends: not reading the durable stream; summary and dreamer runs are read every 500 ms"
@@ -276,12 +282,12 @@ impl RunEnds {
 }
 
 /// One wait's registration for its child's run-end events, until dropped.
-pub(crate) struct Watch<'a> {
+pub struct Watch<'a> {
     registration: Registration<'a>,
     notify: Arc<Notify>,
 }
 
-pub(crate) struct Registration<'a> {
+pub struct Registration<'a> {
     ends: &'a RunEnds,
     session_ref: String,
     id: u64,
@@ -313,7 +319,7 @@ impl Drop for Registration<'_> {
 
 /// Sleep until the next read of a child run is due: through `watch` when
 /// the wait has one, otherwise every [`FAST_POLL`], at most until `deadline`.
-pub(crate) async fn pause(watch: Option<&Watch<'_>>, deadline: tokio::time::Instant) {
+pub async fn pause(watch: Option<&Watch<'_>>, deadline: tokio::time::Instant) {
     match watch {
         Some(watch) => watch.pause(deadline).await,
         None => {
@@ -335,7 +341,7 @@ pub(crate) fn session_ref_of(headers: &Headers) -> Option<&str> {
 
 /// One event read from the durable and not yet acknowledged.
 #[derive(Clone, Debug)]
-pub(crate) struct Delivery {
+pub struct Delivery {
     /// The bus's id for the event, which a redelivery repeats; `None` when the
     /// backend can name none.
     pub id: Option<String>,
@@ -348,7 +354,7 @@ pub(crate) struct Delivery {
 /// acknowledges each before it reads the next.
 #[async_trait]
 #[allow(clippy::double_must_use)]
-pub(crate) trait Cursor: Send {
+pub trait Cursor: Send {
     /// The bound account's event scope and run-end subjects.
     fn subjects(&self) -> &RunEndSubjects;
     /// The next event, or `None` when none came within one pull.
@@ -360,13 +366,13 @@ pub(crate) trait Cursor: Send {
 /// Where the reader binds the durable: the bus, or a test's events.
 #[async_trait]
 #[allow(clippy::double_must_use)]
-pub(crate) trait Durable: Send + Sync {
+pub trait Durable: Send + Sync {
     async fn bind(&self) -> Result<Box<dyn Cursor>, String>;
 }
 
 /// Read the durable for as long as the process runs: bind it, wake the waits
 /// its events name, and bind it again [`RETRY`] after it stopped.
-pub(crate) async fn read(ends: Arc<RunEnds>, durable: Arc<dyn Durable>) {
+pub async fn read(ends: Arc<RunEnds>, durable: Arc<dyn Durable>) {
     loop {
         let reason = read_bound(&ends, durable.as_ref()).await;
         ends.stopped(&reason);
@@ -375,7 +381,7 @@ pub(crate) async fn read(ends: Arc<RunEnds>, durable: Arc<dyn Durable>) {
 }
 
 /// Bind the durable once and read it until something fails; why it stopped.
-pub(crate) async fn read_bound(ends: &RunEnds, durable: &dyn Durable) -> String {
+pub async fn read_bound(ends: &RunEnds, durable: &dyn Durable) -> String {
     let mut cursor = match durable.bind().await {
         Ok(cursor) => cursor,
         Err(reason) => return reason,
@@ -427,6 +433,7 @@ fn handle(ends: &RunEnds, subjects: &RunEndSubjects, delivery: &Delivery) -> Out
     let Some(session_ref) = session_ref_of(&delivery.headers) else {
         if !ends.unnamed_logged.swap(true, Ordering::Relaxed) {
             tracing::warn!(
+                target: "mc_module::run_ends",
                 subject = %delivery.subject,
                 "ck-mc: run ends: an event has no session_ref header; acknowledged without waking anyone, and later ones are not logged"
             );
@@ -443,6 +450,7 @@ fn handle(ends: &RunEnds, subjects: &RunEndSubjects, delivery: &Delivery) -> Out
             .rsplit_once(".event.")
             .map_or(delivery.subject.as_str(), |(_, event)| event);
         tracing::info!(
+            target: "mc_module::run_ends",
             %event,
             %session_ref,
             wait_count = %waits,
@@ -451,7 +459,3 @@ fn handle(ends: &RunEnds, subjects: &RunEndSubjects, delivery: &Delivery) -> Out
     }
     Outcome::Ended(woke)
 }
-
-#[cfg(test)]
-#[path = "run_ends_tests.rs"]
-pub(crate) mod tests;

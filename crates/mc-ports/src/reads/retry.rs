@@ -46,7 +46,7 @@ struct Slot {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ReadWait(Arc<Mutex<State>>);
+pub struct ReadWait(Arc<Mutex<State>>);
 
 /// Prints the waits themselves, so a test that compares a chat's whole state
 /// before and after an operation also sees a retry wait that changed.
@@ -61,32 +61,32 @@ impl std::fmt::Debug for ReadWait {
 
 /// Background reads use the same wait without keeping it alive after eviction.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadWaitHandle(Weak<Mutex<State>>);
+pub struct ReadWaitHandle(Weak<Mutex<State>>);
 
 impl ReadWait {
-    pub(crate) fn begin_setup(&self) {
+    pub fn begin_setup(&self) {
         for slot in &mut self.0.lock().unwrap().slots {
             slot.setup_probe = true;
         }
     }
 
-    pub(crate) fn end_setup(&self) {
+    pub fn end_setup(&self) {
         for slot in &mut self.0.lock().unwrap().slots {
             slot.setup_probe = false;
         }
     }
 
-    pub(crate) fn handle(&self) -> ReadWaitHandle {
+    pub fn handle(&self) -> ReadWaitHandle {
         ReadWaitHandle(Arc::downgrade(&self.0))
     }
 
-    pub(crate) fn reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
+    pub fn reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
         Reader::new(client, self.handle(), true)
     }
 
     /// A reader for transcript reads that ask only for entries after the cut
     /// message, which wait apart from every other transcript read.
-    pub(crate) fn inside_reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
+    pub fn inside_reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
         let mut reader = self.reader(client);
         reader.inside = true;
         reader
@@ -94,12 +94,12 @@ impl ReadWait {
 }
 
 impl ReadWaitHandle {
-    pub(crate) fn reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
+    pub fn reader<'a, C>(&self, client: &'a C) -> Reader<'a, C> {
         Reader::new(client, self.clone(), false)
     }
 }
 
-pub(crate) struct Reader<'a, C> {
+pub struct Reader<'a, C> {
     client: &'a C,
     wait: ReadWaitHandle,
     foreground: bool,
@@ -120,16 +120,16 @@ impl<'a, C> Reader<'a, C> {
         }
     }
 
-    pub(crate) fn wait_logged(&self) -> bool {
+    pub fn wait_logged(&self) -> bool {
         self.disposition.load(Ordering::Relaxed) != 0
     }
 
-    pub(crate) fn skipped(&self) -> bool {
+    pub fn skipped(&self) -> bool {
         self.disposition.load(Ordering::Relaxed) == SKIPPED
     }
 
     /// Time left on the last read's retry instruction, if there was one.
-    pub(crate) fn retry_remaining(&self) -> Option<Duration> {
+    pub fn retry_remaining(&self) -> Option<Duration> {
         self.retry_deadline
             .lock()
             .unwrap()
@@ -194,6 +194,7 @@ impl<'a, C> Reader<'a, C> {
                             slot.wait.as_ref().map(|wait| wait.0);
                         self.disposition.store(LOGGED, Ordering::Relaxed);
                         tracing::warn!(
+                            target: "mc_module::reads::retry",
                             session = %session.session,
                             operation = operation.name(),
                             cause = %log_cause(cause),
@@ -262,7 +263,7 @@ impl<C: RunnerClient> EntryReader for Reader<'_, C> {
 }
 
 impl<C: RunnerClient> Reader<'_, C> {
-    pub(crate) async fn applied_view(
+    pub async fn applied_view(
         &self,
         session: &SessionRef,
     ) -> Result<AppliedViewAnswer, ClientError> {

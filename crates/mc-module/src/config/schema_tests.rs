@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
 use subc_config::{settings_coverage, SettingsCoverage};
 
-use super::review::{catalog_value, schema, schema_value};
+use crate::config::review::{catalog_value, schema, schema_value};
 
 fn context() -> ValidationContext {
     ValidationContext::new("magic-context", None)
@@ -124,7 +124,7 @@ fn module_page_documents_settings_schema() {
 fn walk<'a>(node: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
     out.push((path.clone(), node));
     for (key, child) in node["properties"].as_object().into_iter().flatten() {
-        walk(child, super::edit::child(&path, key), out);
+        walk(child, crate::config::edit::child(&path, key), out);
     }
     for child in node["patternProperties"]
         .as_object()
@@ -185,7 +185,7 @@ fn is_settings_group(node: &Value) -> bool {
 fn named_settings(schema: &Value) -> BTreeMap<String, &Value> {
     fn add_children<'a>(node: &'a Value, path: &str, nodes: &mut BTreeMap<String, &'a Value>) {
         for (key, child) in node["properties"].as_object().into_iter().flatten() {
-            let pointer = super::edit::child(path, key);
+            let pointer = crate::config::edit::child(path, key);
             if is_settings_group(child) {
                 add_children(child, &pointer, nodes);
             }
@@ -206,7 +206,7 @@ fn declared_schema() -> Value {
     #[cfg(feature = "managed-settings")]
     {
         let temp = tempfile::tempdir().unwrap();
-        super::Loader::with_user_path(temp.path().join("magic-context.jsonc"))
+        crate::config::Loader::with_user_path(temp.path().join("magic-context.jsonc"))
             .managed(temp.path())
             .config_declaration()
             .unwrap()
@@ -491,7 +491,7 @@ fn check_shown_when(schema: &Value) -> Result<(), String> {
         match node {
             Value::Object(members) => {
                 for (key, value) in members {
-                    check(value, &super::edit::child(schema_path, key), named)?;
+                    check(value, &crate::config::edit::child(schema_path, key), named)?;
                 }
             }
             Value::Array(values) => {
@@ -866,7 +866,7 @@ fn every_union_variant_can_be_chosen_over_the_defaults() {
 #[test]
 fn project_and_workspace_can_disable_rerank_but_cannot_redirect_a_user_key() {
     use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
-    let schema = super::review::schema();
+    let schema = crate::config::review::schema();
     let context = ValidationContext::new(crate::MODULE_ID, Some("pj-example".into()));
     let user = LayerValue::new(
         Layer::User,
@@ -906,7 +906,7 @@ fn project_and_workspace_can_disable_rerank_but_cannot_redirect_a_user_key() {
 
 /// The schema's fields by pointer, map entries as `*`.
 fn schema_fields() -> BTreeSet<String> {
-    super::review::fields()
+    crate::config::review::fields()
         .iter()
         .flat_map(|field| {
             let node = schema_value()
@@ -997,11 +997,15 @@ fn reader_keys() -> BTreeSet<String> {
             .iter()
             .map(|key| format!("/embedding/{key}")),
     );
-    keys.extend(super::SECRET_SETTINGS.iter().map(|key| (*key).to_owned()));
+    keys.extend(
+        crate::config::test_support::SECRET_SETTINGS
+            .iter()
+            .map(|key| (*key).to_owned()),
+    );
     // The declared schema names only the installed packs' tasks. The startup
     // conversion removes any other task's settings from the user file, so
     // its reader never finds one.
-    let named = super::review::declared_task_kinds();
+    let named = crate::config::review::declared_task_kinds();
     keys.extend(
         crate::dreamer::tasks()
             .iter()
@@ -1063,7 +1067,9 @@ fn the_dreamer_tasks_are_the_tasks_ck_mc_runs_with_their_default_schedules() {
         .iter()
         .map(|task| task.kind())
         .collect();
-    let listed: BTreeSet<&str> = super::nightly_tasks::TASK_KINDS.into_iter().collect();
+    let listed: BTreeSet<&str> = crate::config::test_support::TASK_KINDS
+        .into_iter()
+        .collect();
     assert_eq!(registered, listed);
     // The asset has every kind; the declared schema names only the installed
     // packs' kinds, with these nodes (`task_schema_tests`).
@@ -1122,7 +1128,7 @@ fn tool_descriptions_take_exactly_the_catalogs_tools() {
 
 #[test]
 fn model_maps_take_the_model_keys_todays_lookup_matches() {
-    let pattern = regex::Regex::new(super::convert::MODEL_KEY_PATTERN).unwrap();
+    let pattern = regex::Regex::new(crate::config::convert::MODEL_KEY_PATTERN).unwrap();
     for key in [
         "default",
         "anthropic/claude-opus-5-5",
@@ -1142,7 +1148,7 @@ fn model_maps_take_the_model_keys_todays_lookup_matches() {
         "google-vertex-anthropic/claude-3-5-sonnet@20240620",
         "ollama/qwen2.5:7b",
     ] {
-        for key in super::model_key_lookup_order(model) {
+        for key in crate::config::test_support::model_key_lookup_order(model) {
             assert!(pattern.is_match(&key), "{model}: {key}");
         }
     }
@@ -1165,7 +1171,7 @@ fn model_maps_take_the_model_keys_todays_lookup_matches() {
                 .keys()
                 .next()
                 .unwrap(),
-            super::convert::MODEL_KEY_PATTERN,
+            crate::config::convert::MODEL_KEY_PATTERN,
             "{pointer}"
         );
     }
@@ -1214,15 +1220,15 @@ fn model_key_kind_keeps_provider_wildcards_in_settings() {
 
 #[test]
 fn the_schema_defaults_are_the_readers_defaults() {
-    use super::UserTier;
+    use crate::config::UserTier;
     let defaults = schema().defaults();
     let from_code =
-        super::resolve_for_test(json!({}), json!({}), "anthropic/claude-opus-5-5", 200_000);
+        crate::config::resolve_for_test(json!({}), json!({}), "anthropic/claude-opus-5-5", 200_000);
     // Read as values the person set, every default resolves to what the
     // code does with nothing set; only the threshold's source says the
     // person set it.
     let tier = UserTier::from_managed(defaults.clone());
-    let from_schema = super::resolve_for_test(
+    let from_schema = crate::config::resolve_for_test(
         tier.value().clone(),
         json!({}),
         "anthropic/claude-opus-5-5",
@@ -1231,13 +1237,23 @@ fn the_schema_defaults_are_the_readers_defaults() {
     assert_eq!(from_schema.execute_threshold_source, "user_percentage");
     let mut relabelled = from_schema.clone();
     relabelled.execute_threshold_source = from_code.execute_threshold_source;
-    super::equivalence_tests::assert_same(&relabelled, &from_code, "schema defaults");
+    crate::ports_joined_tests::config_equivalence::assert_same(
+        &relabelled,
+        &from_code,
+        "schema defaults",
+    );
     let path = std::path::Path::new("/settings/magic-context.jsonc");
     assert_eq!(
-        format!("{:?}", super::catalog_config(Some(tier.value()), &[], path)),
-        format!("{:?}", super::catalog_config(None, &[], path))
+        format!(
+            "{:?}",
+            crate::config::catalog_config_for_test(Some(tier.value()), &[], path)
+        ),
+        format!(
+            "{:?}",
+            crate::config::catalog_config_for_test(None, &[], path)
+        )
     );
-    let dreamer = super::dreamer_settings(Some(tier.value())).unwrap();
+    let dreamer = crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap();
     let default = crate::dreamer::engine::Settings::default();
     assert_eq!(dreamer.budget_tokens, default.budget_tokens);
     assert_eq!(dreamer.projects, default.projects);
@@ -1251,7 +1267,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
         .pointer("/properties/dreamer/properties/tasks/properties")
         .and_then(Value::as_object)
         .unwrap();
-    for kind in super::nightly_tasks::TASK_KINDS {
+    for kind in crate::config::test_support::TASK_KINDS {
         assert_eq!(
             dreamer.schedules.get(kind).map(String::as_str),
             named
@@ -1275,10 +1291,10 @@ fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
         "curate":{"schedule":"0 4 * * 0"},
         "maintain-docs":{"schedule":""}
     }}});
-    assert!(super::convert::convert_0_49(&user).0.is_empty());
+    assert!(crate::config::convert::convert_0_49(&user).0.is_empty());
     let checked = review(user).unwrap();
-    let tier = super::UserTier::from_view(&checked.effective, &checked.sources);
-    let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+    let tier = crate::config::UserTier::from_view(&checked.effective, &checked.sources);
+    let settings = crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap();
     assert_eq!(
         settings.keeper_projects,
         Some(vec!["one".into(), "two".into()])
@@ -1288,10 +1304,10 @@ fn keeper_projects_survive_conversion_without_changing_other_task_settings() {
     assert_eq!(settings.schedules["maintain-docs"], "");
     let invalid = json!({"dreamer":{"tasks":{"keeper":{"projects":{"kind":"listed", "projects":["one", 2]}}}}});
     assert!(review(invalid.clone()).is_err());
-    let (edits, _) = super::convert::convert_0_49(&invalid);
+    let (edits, _) = crate::config::convert::convert_0_49(&invalid);
     assert_eq!(
         edits,
-        [super::edit::Edit::set(
+        [crate::config::edit::Edit::set(
             "/dreamer/tasks/keeper/projects",
             json!({"kind":"listed", "projects":[]})
         )]
@@ -1315,24 +1331,24 @@ fn absent_and_empty_keeper_projects_stay_distinct_through_managed_settings() {
             Some(json!([])),
         ),
     ] {
-        assert!(super::convert::convert_0_49(&user).0.is_empty());
+        assert!(crate::config::convert::convert_0_49(&user).0.is_empty());
         let file_tier =
-            super::UserTier::from_file(user.clone(), std::path::Path::new("user.jsonc"));
+            crate::config::UserTier::from_file(user.clone(), std::path::Path::new("user.jsonc"));
         assert_eq!(file_tier.value().pointer(path), expected.as_ref());
         let selection = user.pointer(path).cloned();
         let view = review(user).unwrap();
         assert_eq!(view.effective.pointer(path), selection.as_ref());
-        let tier = super::UserTier::from_view(&view.effective, &view.sources);
+        let tier = crate::config::UserTier::from_view(&view.effective, &view.sources);
         assert_eq!(tier.value().pointer(path), expected.as_ref());
-        let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+        let settings = crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap();
         assert_eq!(settings.keeper_runs_for("a-project"), expected.is_none());
     }
 }
 
 /// The keeper threshold a user file gives.
 fn keeper_threshold(user: Value) -> u64 {
-    let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
-    super::dreamer_settings(Some(tier.value()))
+    let tier = crate::config::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+    crate::config::test_support::dreamer_settings(Some(tier.value()))
         .unwrap()
         .apply_min_confidence
 }
@@ -1341,7 +1357,10 @@ fn keeper_threshold(user: Value) -> u64 {
 fn keeper_apply_choices_map_to_thresholds() {
     for (choice, expected) in [("propose", 101), ("when_sure", 90)] {
         let user = json!({"dreamer":{"tasks":{"keeper":{"apply":choice}}}});
-        assert!(super::convert::convert_0_49(&user).0.is_empty(), "{choice}");
+        assert!(
+            crate::config::convert::convert_0_49(&user).0.is_empty(),
+            "{choice}"
+        );
         review(user.clone()).unwrap_or_else(|refusal| panic!("{choice}: {refusal}"));
         assert_eq!(keeper_threshold(user), expected, "{choice}");
     }
@@ -1391,7 +1410,7 @@ fn older_apply_min_confidence_values_keep_their_meaning() {
         // The schema no longer declares the number; the converter turns it
         // into the choice that never applies more than the number did.
         assert!(review(user.clone()).is_err(), "{value}");
-        let (converted_file, _) = super::convert_tests::convert(&user);
+        let (converted_file, _) = crate::config::convert_tests::convert(&user);
         assert_eq!(
             converted_file,
             json!({"dreamer":{"tasks":{"keeper":{"apply":converted}}}}),
@@ -1411,7 +1430,7 @@ fn keeper_apply_wins_over_the_older_number() {
         let user =
             json!({"dreamer":{"tasks":{"keeper":{"apply":choice, "apply_min_confidence":old}}}});
         assert_eq!(keeper_threshold(user.clone()), expected, "{choice} {old}");
-        let (converted, _) = super::convert_tests::convert(&user);
+        let (converted, _) = crate::config::convert_tests::convert(&user);
         assert_eq!(
             converted,
             json!({"dreamer":{"tasks":{"keeper":{"apply":choice}}}}),
@@ -1444,11 +1463,11 @@ fn out_of_range_apply_min_confidence_keeps_90_and_warns() {
     ] {
         let user = json!({"dreamer":{"tasks":{"keeper":{"apply_min_confidence":invalid}}}});
         assert!(review(user.clone()).is_err(), "{invalid}");
-        let (edits, _) = super::convert::convert_0_49(&user);
+        let (edits, _) = crate::config::convert::convert_0_49(&user);
         assert!(!edits.is_empty(), "{invalid}: the converter keeps it");
         let (settings, logs) = crate::test_log::logged(|| {
-            let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
-            super::dreamer_settings(Some(tier.value())).unwrap()
+            let tier = crate::config::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+            crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap()
         });
         assert_eq!(settings.apply_min_confidence, 90, "{invalid}");
         assert!(logs.lines().any(|line| {
@@ -1470,8 +1489,8 @@ fn unreadable_keeper_projects_disable_the_keeper_and_warn() {
     ] {
         let user = json!({"dreamer":{"tasks":{"keeper":{"projects":unreadable}}}});
         let (settings, logs) = crate::test_log::logged(|| {
-            let tier = super::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
-            super::dreamer_settings(Some(tier.value())).unwrap()
+            let tier = crate::config::UserTier::from_file(user, std::path::Path::new("user.jsonc"));
+            crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap()
         });
         assert!(!settings.keeper_runs_for("one"));
         assert!(!settings.keeper_runs_for("another"));
@@ -1510,7 +1529,7 @@ fn ranges_are_the_ranges_the_readers_accept() {
             } else {
                 json!(value)
             };
-            let keys = super::edit::keys(&path).unwrap();
+            let keys = crate::config::edit::keys(&path).unwrap();
             let path: Vec<_> = keys.iter().map(String::as_str).collect();
             subc_jsonc::set_member(&mut file, &path, &number).unwrap();
             serde_json::from_str::<Value>(&file).unwrap()
@@ -1524,14 +1543,14 @@ fn ranges_are_the_ranges_the_readers_accept() {
             let file = at(value);
             review(file.clone()).unwrap_or_else(|refusal| panic!("{path} = {value}: {refusal}"));
             assert!(
-                super::convert::convert_0_49(&file).0.is_empty(),
+                crate::config::convert::convert_0_49(&file).0.is_empty(),
                 "{path} = {value}"
             );
         }
         for value in outside {
             let file = at(value);
             assert!(review(file.clone()).is_err(), "{path} = {value}");
-            let (edits, _) = super::convert::convert_0_49(&file);
+            let (edits, _) = crate::config::convert::convert_0_49(&file);
             assert!(
                 !edits.is_empty(),
                 "{path} = {value}: the converter keeps it"
@@ -1555,7 +1574,7 @@ fn whole_number_settings_refuse_fractions() {
     ] {
         let at = |value: f64| {
             let mut file = "{}".to_owned();
-            let keys = super::edit::keys(path).unwrap();
+            let keys = crate::config::edit::keys(path).unwrap();
             let keys: Vec<_> = keys.iter().map(String::as_str).collect();
             subc_jsonc::set_member(&mut file, &keys, &json!(value)).unwrap();
             serde_json::from_str::<Value>(&file).unwrap()
@@ -1573,11 +1592,13 @@ fn whole_number_settings_refuse_fractions() {
         review(at(whole)).unwrap_or_else(|refusal| panic!("{path} = {whole}: {refusal}"));
         assert!(review(at(fraction)).is_err(), "{path} = {fraction}");
         assert!(
-            !super::convert::convert_0_49(&at(fraction)).0.is_empty(),
+            !crate::config::convert::convert_0_49(&at(fraction))
+                .0
+                .is_empty(),
             "{path} = {fraction}: the converter keeps it"
         );
     }
-    let budget = super::resolve_for_test(
+    let budget = crate::config::resolve_for_test(
         json!({"memory": {"injection_budget_tokens": 4000.5}}),
         json!({}),
         "anthropic/claude-opus-5-5",
@@ -1639,7 +1660,7 @@ fn summary_language_offers_every_code_the_summarizer_names() {
         );
         review(json!({"language": code})).unwrap_or_else(|refusal| panic!("{code}: {refusal}"));
         assert!(
-            super::convert::convert_0_49(&json!({"language": code}))
+            crate::config::convert::convert_0_49(&json!({"language": code}))
                 .0
                 .is_empty(),
             "{code}"
@@ -1652,10 +1673,13 @@ fn summary_language_offers_every_code_the_summarizer_names() {
     // The converter rewrites a spelling the reader reads the same way and
     // turns other text into English.
     for (written, converted) in [("TR", "tr"), (" de ", "de"), ("en-US", ""), ("klingon", "")] {
-        let (edits, _) = super::convert::convert_0_49(&json!({"language": written}));
+        let (edits, _) = crate::config::convert::convert_0_49(&json!({"language": written}));
         assert_eq!(
             edits,
-            [super::edit::Edit::set("/language", json!(converted))],
+            [crate::config::edit::Edit::set(
+                "/language",
+                json!(converted)
+            )],
             "{written}"
         );
     }
@@ -1698,7 +1722,7 @@ fn the_per_project_maintenance_settings_are_pinned() {
             "unevaluatedProperties": false,
             "additionalProperties": false,
             "patternProperties": {
-                (super::convert::PROJECT_KEY_PATTERN): {
+                (crate::config::convert::PROJECT_KEY_PATTERN): {
                     "type": "object",
                     "unevaluatedProperties": false,
                     "additionalProperties": false,
@@ -1748,7 +1772,10 @@ fn the_per_project_maintenance_settings_are_pinned() {
             "x-ck-layers": user()
         })
     );
-    assert_eq!(super::convert::PROJECT_KEY_PATTERN, "^pj-[0-9a-f]{16}$");
+    assert_eq!(
+        crate::config::convert::PROJECT_KEY_PATTERN,
+        "^pj-[0-9a-f]{16}$"
+    );
 
     let project = "pj-16a17c32f5e0199b";
     for default in ["all", "listed"] {
@@ -1757,7 +1784,10 @@ fn the_per_project_maintenance_settings_are_pinned() {
                 "maintenance_default": default,
                 "project_settings": {(project): {"maintenance": maintenance, "branches": ["release/1.x"]}}
             }});
-            assert_eq!(super::convert::convert_0_49(&settings), (vec![], vec![]));
+            assert_eq!(
+                crate::config::convert::convert_0_49(&settings),
+                (vec![], vec![])
+            );
             let view =
                 review(settings.clone()).unwrap_or_else(|refusal| panic!("{settings}: {refusal}"));
             assert_eq!(view.effective["dreamer"]["maintenance_default"], default);

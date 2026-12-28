@@ -15,6 +15,7 @@ use rusqlite::Connection;
 
 #[cfg(test)]
 pub(crate) use crate::context_migrations::retire_114::retire_seen;
+#[allow(unused_imports)]
 pub(crate) use mc_db::closed_chats::{chat_closed_while_fenced, message_text_fenced};
 
 /// What each nightly run saw of the retire when it started, by run id. A

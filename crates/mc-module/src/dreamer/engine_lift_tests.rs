@@ -11,7 +11,7 @@ use super::*;
 use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
 use crate::dreamer::tasks::lift_workspace::tests::{insert, row, PROJECT};
 use crate::dreamer::tasks::lift_workspace::LiftWorkspace;
-use crate::workspace_members::tests::answer;
+use crate::ports_joined_tests::workspace_members::answer;
 
 /// A reply that moves memory 1 and keeps memory 2.
 const MOVE_ONE: &str = "<place>\n<memory id=\"1\" level=\"workspace\" reason=\"Holds for every project.\"/>\n<memory id=\"2\" level=\"project\"/>\n</place>";

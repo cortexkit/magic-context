@@ -209,7 +209,7 @@ impl Vault {
 
     /// Replace the eligible set without disturbing a key still named, even
     /// if it moved from one provider to the other.
-    pub(crate) fn replace_keys(&self, ids: [Option<&str>; 2]) {
+    pub fn replace_keys(&self, ids: [Option<&str>; 2]) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.keys.retain(|id, key| {
             let keep = ids.contains(&Some(id.as_str()));
@@ -232,7 +232,7 @@ impl Vault {
 
     /// A snapshot resolved before an apply can ask for its old key after
     /// the apply. Only user settings can make an id eligible again.
-    pub(crate) fn key(&self, credential_id: &str) -> Arc<HeldKey> {
+    pub fn key(&self, credential_id: &str) -> Arc<HeldKey> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -242,8 +242,8 @@ impl Vault {
             .unwrap_or_else(|| Arc::new(HeldKey::new(credential_id, None, true)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn eligible_ids(&self) -> std::collections::BTreeSet<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn eligible_ids(&self) -> std::collections::BTreeSet<String> {
         self.inner.lock().unwrap().keys.keys().cloned().collect()
     }
 }
@@ -352,7 +352,7 @@ impl HeldKey {
 
     /// The key to send now, or `None` while ck-mc holds none it may send:
     /// not read yet, refused by the vault, or a version the provider refused.
-    pub(crate) fn current(&self) -> Option<KeyInUse> {
+    pub fn current(&self) -> Option<KeyInUse> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let held = state.held.as_ref()?;
         if state.refused_version.as_deref() == Some(held.version.as_str()) {
@@ -366,7 +366,7 @@ impl HeldKey {
 
     /// Read the credential from the vault now and keep what the vault says.
     /// While `settling`, a refusal is not logged.
-    pub(crate) async fn read(&self, settling: bool) -> Option<Result<(), ReadError>> {
+    pub async fn read(&self, settling: bool) -> Option<Result<(), ReadError>> {
         let _one_read = self.reading.lock().await;
         self.read_now(settling).await
     }
@@ -412,6 +412,7 @@ impl HeldKey {
                     .is_none_or(|held| held.version != credential.version);
                 if state.problem.take().is_some() || new_version {
                     tracing::info!(
+                        target: "mc_module::vault",
                         credential_id = %self.id,
                         version = %credential.version,
                         "ck-mc: read an API key from the vault"
@@ -455,6 +456,7 @@ impl HeldKey {
             state.refused_version = Some(version.to_owned());
         }
         tracing::warn!(
+            target: "mc_module::vault",
             credential_id = %self.id,
             %version,
             "ck-mc: the provider refused the API key again after a fresh read; ck-mc reports it to the vault, which marks it for renewal, and sends that version no more"
@@ -465,6 +467,7 @@ impl HeldKey {
                 .await
             {
                 tracing::warn!(
+                    target: "mc_module::vault",
                     credential_id = %self.id,
                     %error,
                     "ck-mc: the vault did not take the report on the API key"
@@ -478,16 +481,19 @@ impl HeldKey {
 fn log_problem(id: &str, error: &ReadError, holding: bool) {
     match (error.kind, holding) {
         (ReadErrorKind::Unavailable, true) => tracing::warn!(
+            target: "mc_module::vault",
             credential_id = %id,
             %error,
             "ck-mc: the vault could not be read for the API key; the key read before keeps serving while ck-mc tries again"
         ),
         (ReadErrorKind::Unavailable, false) => tracing::warn!(
+            target: "mc_module::vault",
             credential_id = %id,
             %error,
             "ck-mc: the vault could not be read for the API key; requests that need the key fail as timed-out requests do until ck-mc reads it, and it keeps trying"
         ),
         (ReadErrorKind::Refused, _) => tracing::warn!(
+            target: "mc_module::vault",
             credential_id = %id,
             %error,
             "ck-mc: the vault refused to serve the API key; check the credential id and that magic-context holds a read grant for it. Requests that need the key fail until then"
@@ -498,22 +504,22 @@ fn log_problem(id: &str, error: &ReadError, holding: bool) {
 /// The key one request sends, and the vault record version it came from
 /// (none for a key written in the configuration file).
 #[derive(Clone)]
-pub(crate) struct KeyInUse {
+pub struct KeyInUse {
     secret: Secret,
     version: Option<String>,
 }
 
 impl KeyInUse {
     /// The vault record version this key came from.
-    #[cfg(test)]
-    pub(crate) fn version(&self) -> Option<&str> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
     /// The `authorization` header value carrying the key as a bearer token,
     /// marked sensitive so the HTTP client never prints it. `None` when the
     /// key cannot be a header value.
-    pub(crate) fn authorization(&self) -> Option<reqwest::header::HeaderValue> {
+    pub fn authorization(&self) -> Option<reqwest::header::HeaderValue> {
         let bearer = Zeroizing::new(format!("Bearer {}", self.secret.as_str()));
         let mut value = reqwest::header::HeaderValue::from_str(&bearer).ok()?;
         value.set_sensitive(true);
@@ -544,7 +550,7 @@ impl ApiKey {
 
     /// The key to send now; `None` while a vault key has no value ck-mc may
     /// send.
-    pub(crate) fn current(&self) -> Option<KeyInUse> {
+    pub fn current(&self) -> Option<KeyInUse> {
         match self {
             Self::Text(text) => Some(KeyInUse {
                 secret: text.clone(),
@@ -578,14 +584,14 @@ impl std::fmt::Debug for ApiKey {
 
 /// How one send of a request carrying a key ended, as its caller reads the
 /// answer.
-pub(crate) enum Sent<T> {
+pub enum Sent<T> {
     Answered(T),
     /// HTTP 401.
     Unauthorized,
 }
 
 /// How a request carrying a key ended.
-pub(crate) enum Keyed<T> {
+pub enum Keyed<T> {
     Answered(T),
     /// A vault key with no value ck-mc may send; nothing was sent.
     NoKey,
@@ -597,7 +603,7 @@ pub(crate) enum Keyed<T> {
 /// answers 401 to a vault key, read the key again at once and send the
 /// request once more; when it refuses the fresh key too, report that version
 /// to the vault.
-pub(crate) async fn send_with_key<T, F, Fut>(key: Option<&ApiKey>, mut send: F) -> Keyed<T>
+pub async fn send_with_key<T, F, Fut>(key: Option<&ApiKey>, mut send: F) -> Keyed<T>
 where
     F: FnMut(Option<KeyInUse>) -> Fut,
     Fut: Future<Output = Sent<T>>,

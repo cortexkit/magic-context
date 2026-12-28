@@ -2,12 +2,18 @@
 //! way the module reaches the real one: through a runner client's Synapse
 //! calls ([`RunnerClient::synapse_embedding_call`]).
 
-use std::collections::VecDeque;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
 
-use super::*;
-use crate::client::{Child, ClientError};
-use crate::embedding::Provider;
+use crate::client::{Child, ClientError, RunnerClient};
+use crate::embedding::synapse::test_support::*;
+use crate::embedding::synapse::*;
+use crate::embedding::{Provider, SearchFailure};
 use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
@@ -302,16 +308,6 @@ fn page_reply(
     reply
 }
 
-/// A catalog row for lane `id`, with a fingerprint of 64 `fingerprint`s.
-fn lane(id: &str, admitted: bool, fingerprint: char) -> Value {
-    json!({
-        "model_id": id,
-        "serving_admission": if admitted { "enabled" } else { "disabled" },
-        "fingerprints": [fingerprint.to_string().repeat(64)],
-        "max_tokens": 8192,
-    })
-}
-
 /// Lanes `-ane`, `-metal`, `-cuda` and `-vulkan` of `model`, admitted as
 /// `admitted` says, with fingerprints `a` to `d` and one task default.
 pub(crate) fn lanes(model: &str, admitted: [bool; 4]) -> Vec<Value> {
@@ -476,33 +472,6 @@ async fn an_explicit_model_uses_its_first_admitted_lane_in_order() {
         // Remove the pinned lane; the next run of the test takes the next one.
         rows.retain(|row| row["model_id"] != lane_id.as_str());
     }
-}
-
-#[test]
-fn an_unset_embedding_model_uses_the_mark_and_not_backend_order() {
-    let mut rows = vec![
-        lane("qwen3-embedding-0.6b-ane", true, 'a'),
-        lane("gte-modernbert-base-metal", true, 'b'),
-    ];
-    rows[1]["default_for_task"] = json!("embed");
-    let picked = choose(&rows, Some(2), "").unwrap();
-    assert_eq!(picked.id, "gte-modernbert-base-metal");
-    assert_eq!(picked.fingerprint, "b".repeat(64));
-    assert_eq!(
-        choose(&rows, Some(2), "uninstalled"),
-        Err(Missing::Configured)
-    );
-    rows[1]["serving_admission"] = json!("disabled");
-    assert_eq!(
-        choose(&rows, Some(2), ""),
-        Err(Missing::Unadmitted("gte-modernbert-base"))
-    );
-    rows[1].as_object_mut().unwrap().remove("default_for_task");
-    assert_eq!(choose(&rows, Some(2), ""), Err(Missing::Default));
-    assert_eq!(
-        choose(&rows, Some(2), "uninstalled"),
-        Err(Missing::Configured)
-    );
 }
 
 fn mac_reply(name: &str) -> Value {

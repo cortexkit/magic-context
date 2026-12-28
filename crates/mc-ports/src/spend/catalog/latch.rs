@@ -105,7 +105,7 @@ impl Catalog {
                 return;
             }
             if backoff == RETRY_FIRST {
-                tracing::warn!("ck-mc: cannot read the saved Model Catalog withdrawal; using the fixed Voyage estimate");
+                tracing::warn!(target: "mc_module::spend::catalog::latch", "ck-mc: cannot read the saved Model Catalog withdrawal; using the fixed Voyage estimate");
             }
             tokio::time::sleep(backoff).await;
             backoff = (2 * backoff).min(RETRY_MAX);
@@ -139,7 +139,7 @@ impl Catalog {
                     }
                 } else {
                     if backoff == RETRY_FIRST {
-                        tracing::warn!("ck-mc: cannot save the Model Catalog withdrawal state; Voyage prices remain disabled");
+                        tracing::warn!(target: "mc_module::spend::catalog::latch", "ck-mc: cannot save the Model Catalog withdrawal state; Voyage prices remain disabled");
                     }
                     tokio::time::sleep(backoff).await;
                     backoff = (2 * backoff).min(RETRY_MAX);

@@ -5,7 +5,7 @@ use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
 use serde_json::{json, Value};
 
-use super::{resolve_for_test, UserTier};
+use crate::config::{resolve_for_test, UserTier};
 use crate::pass::Settings;
 use crate::search::rerank::Reranker;
 
@@ -94,7 +94,7 @@ fn embedding_model_changes_the_local_model_and_must_stay_visible() {
     assert_eq!(a["model"], "model-one");
     assert_eq!(b["model"], "model-two");
     assert!(
-        super::review::schema_value()["properties"]["embedding"]["properties"]["model"]
+        crate::config::review::schema_value()["properties"]["embedding"]["properties"]["model"]
             .get("x-ck-shown-when")
             .is_none(),
         "/embedding/model must stay visible: a configured model changes the Local AI Engine route's lane selection"
@@ -133,7 +133,8 @@ fn rerank_top_n() {
 
 fn assert_remote_mark(group: &str, field: &str, provider: &str) {
     assert_eq!(
-        super::review::schema_value()["properties"][group]["properties"][field]["x-ck-shown-when"],
+        crate::config::review::schema_value()["properties"][group]["properties"][field]
+            ["x-ck-shown-when"],
         json!({"setting": format!("/{group}/provider"), "equals": provider}),
         "/{group}/{field} must be shown only for {provider}"
     );
@@ -371,7 +372,7 @@ async fn auto_search_min_prompt_chars() {
 
 fn assert_hidden_hint_absent(group: &str, field: &str) {
     assert!(
-        super::review::schema_value()["properties"][group]["properties"][field]
+        crate::config::review::schema_value()["properties"][group]["properties"][field]
             .get("x-ck-shown-when")
             .is_none(),
         "/{group}/{field} still has side effects and must stay visible"
@@ -386,10 +387,10 @@ fn assert_unused_module_still_changes_startup_conversion(group: &str, provider: 
         json!("synapse"),
         json!("invalid module id"),
     );
-    let (edits, notices) = super::convert::convert_0_49(&valid);
+    let (edits, notices) = crate::config::convert::convert_0_49(&valid);
     assert!(edits.is_empty() && notices.is_empty());
-    let (edits, notices) = super::convert::convert_0_49(&invalid);
-    let converted = super::edit::apply(&invalid.to_string(), &edits).unwrap();
+    let (edits, notices) = crate::config::convert::convert_0_49(&invalid);
+    let converted = crate::config::edit::apply(&invalid.to_string(), &edits).unwrap();
     let converted: Value = serde_json::from_str(&converted).unwrap();
     assert!(converted.pointer(&pointer).is_none());
     assert_eq!(converted[group]["provider"], provider);
@@ -472,7 +473,10 @@ async fn assert_only_remote_prefetches(group: &str, remote: &str) {
         for (user, id) in [(a, "first"), (b, "second")] {
             let (reads, mut observed) = tokio::sync::mpsc::unbounded_channel();
             let vault = crate::vault::Vault::new(Arc::new(VaultReads(reads)));
-            super::register_vault_keys(Some(&UserTier::from_managed(user)), &vault);
+            crate::config::test_support::register_vault_keys(
+                Some(&UserTier::from_managed(user)),
+                &vault,
+            );
             vault.start();
             if provider == remote {
                 assert_eq!(
@@ -550,7 +554,7 @@ fn eligible_keys_follow_user_provider_and_cover_every_built_provider() {
                         .flatten()
                         .map(str::to_owned)
                         .collect();
-                        super::register_vault_keys(Some(&user), &vault);
+                        crate::config::test_support::register_vault_keys(Some(&user), &vault);
                         let eligible = vault.eligible_ids();
                         assert_eq!(
                             eligible, expected,
@@ -563,7 +567,7 @@ fn eligible_keys_follow_user_provider_and_cover_every_built_provider() {
                             json!({"embedding": {"model": "project-model", "api_key": ""}, "rerank": {"enabled": false}}),
                         ] {
                             let project = UserTier::from_managed(project);
-                            let built = super::resolve_layers(
+                            let built = crate::config::test_support::resolve_layers(
                                 Some(user.value()),
                                 &[project.value()],
                                 "test/test",

@@ -3,7 +3,7 @@ use serde_json::{json, value::RawValue};
 
 use super::{decode_reply, ContextAnswer, ContextReply, ProjectContext, SessionContext};
 
-const SERVED: &str = include_str!("../../testdata/entorhinal-context-v1/served.json");
+const SERVED: &str = include_str!("../../../mc-module/testdata/entorhinal-context-v1/served.json");
 
 #[derive(Deserialize)]
 struct Exchange<'a> {
@@ -47,7 +47,7 @@ macro_rules! recording {
         (
             $file,
             include_str!(concat!(
-                "../../testdata/entorhinal-context-",
+                "../../../mc-module/testdata/entorhinal-context-",
                 $set,
                 "/",
                 $file

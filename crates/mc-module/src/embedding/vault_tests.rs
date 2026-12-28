@@ -2,11 +2,14 @@
 //! (and rerank) requests, with a stand-in vault answering scoped reads and a
 //! local endpoint that accepts only the keys a test names.
 
-use super::circuit_tests::without_auto_advance;
-use super::*;
 use crate::config::Loader;
-use crate::vault::{Credential, ReadError, Secret, Source, Timing, Vault};
+use crate::embedding::{circuit_tests::without_auto_advance, *};
+use crate::vault::{ApiKey, Credential, Keyed, ReadError, Secret, Source, Timing, Vault};
+use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const KEY_ID: &str = "apikey:voyage";

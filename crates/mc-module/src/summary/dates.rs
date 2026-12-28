@@ -3,8 +3,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub(crate) use mc_db::summary_dates::{
-    search_time_near, search_times, summary_times, utc_day, Near, StoredTimes, TimedMessages,
+    search_time_near, search_times, summary_times, utc_day, Near, StoredTimes,
 };
+#[allow(unused_imports)]
+pub(crate) use mc_db::summary_dates::TimedMessages;
 
 /// The timed message `near` asks for among the times a session saved for the
 /// messages its transcript index let go (`app_read_message_index` in

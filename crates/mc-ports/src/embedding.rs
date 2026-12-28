@@ -44,14 +44,12 @@ mod circuit;
 use circuit::{Attempt, Circuit};
 pub mod synapse;
 
-#[cfg(test)]
-pub(crate) mod circuit_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod circuit_tests;
 #[cfg(test)]
 mod client_tests;
 #[cfg(test)]
 mod dimensions_tests;
-#[cfg(test)]
-mod vault_tests;
 /// History chunks are sized for this many input tokens when the user names
 /// no limit; it is part of the chunk vectors' identity.
 const DEFAULT_CHUNK_MAX_INPUT_TOKENS: u64 = 512;
@@ -63,7 +61,7 @@ const QWEN_STYLE_QUERY_INSTRUCTION: &str =
 
 /// The `embedding` keys read from the user's file, besides `module` and
 /// `api_key`, which are read on their own.
-pub(crate) const USER_KEYS: [&str; 10] = [
+pub const USER_KEYS: [&str; 10] = [
     "provider",
     "endpoint",
     "model",
@@ -99,7 +97,7 @@ pub(crate) struct InvalidRemoteConfiguration;
 
 /// A missing query vector, without provider data or error text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SearchFailure {
+pub enum SearchFailure {
     Unavailable,
     TimedOut,
     Failed,
@@ -124,13 +122,13 @@ pub(crate) fn remote_selected(embedding: &Value) -> bool {
 }
 
 impl Provider {
-    pub(crate) fn set_spend_context(&mut self, context: crate::spend::Context) {
+    pub fn set_spend_context(&mut self, context: crate::spend::Context) {
         if let Self::Http(http) = self {
             http.spend = context;
         }
     }
 
-    pub(crate) fn set_spend_project(&mut self, project_id: Option<&str>) {
+    pub fn set_spend_project(&mut self, project_id: Option<&str>) {
         if let Self::Http(http) = self {
             http.spend.owner.project_id = project_id.map(str::to_owned);
         }
@@ -183,7 +181,7 @@ impl Provider {
     }
 
     /// This provider calling Synapse through `link`; an endpoint is unchanged.
-    pub(crate) fn with_synapse_link(self, link: &Arc<synapse::Link>) -> Self {
+    pub fn with_synapse_link(self, link: &Arc<synapse::Link>) -> Self {
         match self {
             Self::Synapse(provider) => Self::Synapse(provider.with_link(Arc::clone(link))),
             http => http,
@@ -191,7 +189,7 @@ impl Provider {
     }
 
     /// A copy that learns its Synapse lane afresh (see [`synapse`]).
-    pub(crate) fn unbound(&self) -> Self {
+    pub fn unbound(&self) -> Self {
         match self {
             Self::Synapse(provider) => Self::Synapse(provider.unbound()),
             http => http.clone(),
@@ -206,8 +204,8 @@ impl Provider {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn api_key_for_test(&self) -> Option<&ApiKey> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn api_key_for_test(&self) -> Option<&ApiKey> {
         match self {
             Self::Http(http) => http.api_key.as_ref(),
             Self::Synapse(_) => None,
@@ -216,16 +214,16 @@ impl Provider {
 
     /// An endpoint's query wording: the input type and the text put before
     /// the query.
-    #[cfg(test)]
-    pub(crate) fn query_wording_for_test(&self) -> Option<(Option<String>, String)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn query_wording_for_test(&self) -> Option<(Option<String>, String)> {
         match self {
             Self::Http(http) => Some((http.query_input_type.clone(), http.query_prefix())),
             Self::Synapse(_) => None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(endpoint: &str, model: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(endpoint: &str, model: &str) -> Self {
         Self::Http(Box::new(Http::for_test(endpoint, model)))
     }
 
@@ -259,7 +257,7 @@ impl Provider {
     }
 
     /// The size history is chunked to, as named in the chunk recipe.
-    pub(crate) fn chunk_max_input_tokens(&self) -> u64 {
+    pub fn chunk_max_input_tokens(&self) -> u64 {
         match self {
             Self::Http(http) => http.chunk_max_input_tokens(),
             Self::Synapse(provider) => provider.chunk_max_input_tokens(),
@@ -287,11 +285,7 @@ impl Provider {
     }
 
     /// A query whose caller has a shorter budget than the provider's default.
-    pub(crate) async fn embed_query_with_budget(
-        &self,
-        query: &str,
-        budget: Duration,
-    ) -> Option<Vec<f32>> {
+    pub async fn embed_query_with_budget(&self, query: &str, budget: Duration) -> Option<Vec<f32>> {
         match self {
             Self::Http(http) => {
                 http.query_with_timeout(query, budget.min(http.fetch_timeout))
@@ -325,7 +319,7 @@ impl Provider {
         (vector.ok(), timing)
     }
 
-    pub(crate) async fn search_query_outcome(
+    pub async fn search_query_outcome(
         &self,
         query: &str,
     ) -> (Result<Vec<f32>, SearchFailure>, &'static str) {
@@ -347,8 +341,8 @@ impl Provider {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_timeouts_for_test(self, fetch: Duration, query: Duration) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_timeouts_for_test(self, fetch: Duration, query: Duration) -> Self {
         match self {
             Self::Http(http) => Self::Http(Box::new(http.with_timeouts_for_test(fetch, query))),
             Self::Synapse(provider) => Self::Synapse(provider.with_timeouts(fetch, query)),
@@ -366,7 +360,7 @@ impl Provider {
     /// [`Self::embed_documents`], with why the whole request failed. A Synapse
     /// module never refuses a request for its texts: each is cut to a length
     /// its lane always takes.
-    pub(crate) async fn try_embed_documents(
+    pub async fn try_embed_documents(
         &self,
         texts: &[String],
     ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
@@ -416,7 +410,7 @@ impl Http {
         let endpoint = text(merged, "endpoint")?.trim_end_matches('/').to_owned();
         let model = text(merged, "model")?;
         if validate_endpoint(&endpoint).is_err() {
-            tracing::info!("ck-mc: the embedding endpoint is not allowed; search uses words only");
+            tracing::info!(target: "mc_module::embedding", "ck-mc: the embedding endpoint is not allowed; search uses words only");
             return None;
         }
         // The last tier that sets the key as text decides it, an empty text
@@ -452,7 +446,7 @@ impl Http {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test(endpoint: &str, model: &str) -> Self {
         Self {
             circuit: Circuit::for_endpoint(endpoint),
@@ -553,7 +547,7 @@ impl Http {
         self.query_with_timeout(query, self.query_timeout).await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_timeouts_for_test(mut self, fetch: Duration, query: Duration) -> Self {
         self.fetch_timeout = fetch;
         self.query_timeout = query;
@@ -699,6 +693,7 @@ impl Http {
             Ok(Err(RequestFailure::Refused(status))) => {
                 if refusal_line_due(self.model_id(), Instant::now()) {
                     tracing::warn!(
+                        target: "mc_module::embedding",
                         operation = %what,
                         status,
                         model = %self.model,
@@ -715,14 +710,14 @@ impl Http {
                     RequestFailure::Unavailable(status) => status,
                     _ => Some(401),
                 };
-                tracing::warn!(operation = %what, status, "ck-mc: embedding failed or timed out");
+                tracing::warn!(target: "mc_module::embedding", operation = %what, status, "ck-mc: embedding failed or timed out");
                 attempt.failure();
                 (None, outcome("failed", "failed,probe"))
             }
             // The client's own limit is the same as the one around it, and
             // either may fire first.
             Ok(Err(RequestFailure::TimedOut)) | Err(_) => {
-                tracing::warn!(operation = %what, "ck-mc: embedding failed or timed out");
+                tracing::warn!(target: "mc_module::embedding", operation = %what, "ck-mc: embedding failed or timed out");
                 attempt.failure();
                 (None, outcome("timeout", "timeout,probe"))
             }
@@ -859,7 +854,7 @@ fn refusal_line_due(model_id: String, now: Instant) -> bool {
 /// then reuse its open connections instead of paying a new TCP and TLS
 /// handshake each time. `None` when a client cannot be built; the next
 /// request tries again.
-pub(crate) fn client_for(endpoint: &str) -> Option<reqwest::Client> {
+pub fn client_for(endpoint: &str) -> Option<reqwest::Client> {
     static CLIENTS: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
     let mut clients = CLIENTS
         .get_or_init(Mutex::default)
@@ -902,6 +897,7 @@ fn parse_vectors(body: &Value, requested: &str, count: usize) -> Option<Vec<Opti
     if let Some(served) = body["model"].as_str().filter(|served| !served.is_empty()) {
         if !models_match(served, requested) {
             tracing::warn!(
+                target: "mc_module::embedding",
                 "ck-mc: the embedding endpoint answered for another model; result refused"
             );
             return None;

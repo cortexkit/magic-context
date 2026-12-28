@@ -41,7 +41,9 @@ impl Handler {
                     ));
                 }
                 if let Some(tool) = crate::catalog::definition().tool(&pin.tool) {
-                    if tool.version().major != crate::catalog::LEGACY_TOOL_VERSION.major {
+                    if crate::catalog::tool_version(tool).major
+                        != crate::catalog::LEGACY_TOOL_VERSION.major
+                    {
                         return Err(self.tool_major_refusal(route, tool, expected()));
                     }
                 }
@@ -49,7 +51,7 @@ impl Handler {
             Some(VersionedSchemaPin::Tp2(pin)) => {
                 versioned_tool = crate::catalog::definition().tool(&pin.tool);
                 if let Some(tool) = versioned_tool {
-                    if pin.major != tool.version().major {
+                    if pin.major != crate::catalog::tool_version(tool).major {
                         return Err(self.tool_major_refusal(route, tool, expected()));
                     }
                 }

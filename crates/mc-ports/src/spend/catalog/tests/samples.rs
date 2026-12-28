@@ -10,9 +10,9 @@ use super::*;
 fn catalog_trust_samples_match_their_checksums_and_reader_decisions() {
     use CatalogUse::{Current, Refresh, Withdrawn};
 
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fusiform-catalog-trust-v1");
+    let dir = Path::new(env!("MC_MODULE_MANIFEST_DIR")).join("testdata/fusiform-catalog-trust-v1");
     let mut samples: BTreeMap<_, _> =
-        include_str!("../../../../testdata/fusiform-catalog-trust-v1/SHA256SUMS")
+        include_str!("../../../../../mc-module/testdata/fusiform-catalog-trust-v1/SHA256SUMS")
             .lines()
             .map(|line| {
                 let (hash, file) = line.split_once("  ").unwrap();

@@ -11,8 +11,8 @@
 //!
 //! - **Readers first.** A note goes only to a session whose runner declares
 //!   `template_datetime`. Any other runner gets none, and no fallback text.
-//!   The template also sits in the plan sender ck-mc publishes
-//!   ([`crate::nudges::plan_sender`]); core leaves it out of the plans of
+//!   The template also sits in the plan sender ck-mc publishes;
+//!   core leaves it out of the plans of
 //!   runners that don't declare the group, because such a runner refuses a
 //!   plan holding a datetime slot.
 //! - **Delivery.** `[turn_system, tool_result]`: a turn-scoped system message
@@ -39,9 +39,13 @@ use cortexkit_role_llm_runner::delivery_order::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-pub(crate) use crate::wall_clock::now_ms;
 #[cfg(test)]
-pub(crate) use crate::wall_clock::set_test_now;
+#[path = "clock_note_tests.rs"]
+mod tests;
+
+pub use crate::wall_clock::now_ms;
+#[cfg(any(test, feature = "test-support"))]
+pub use mc_base::wall_clock::set_test_now;
 
 /// Every clock-note send's `dedupe_key`, so a newer note replaces one the
 /// runner still holds queued, and its `send_id` prefix.
@@ -163,7 +167,3 @@ pub fn plan_lacks_template(error: &crate::client::ClientError) -> bool {
             .and_then(Value::as_str)
             == Some("template")
 }
-
-#[cfg(test)]
-#[path = "clock_note_tests.rs"]
-mod tests;

@@ -2,8 +2,10 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn identity_vectors() -> Vec<Value> {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../testdata/embedding-identities.json")).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/embedding-identities.json"
+    ))
+    .unwrap();
     fixture["vectors"].as_array().unwrap().clone()
 }
 

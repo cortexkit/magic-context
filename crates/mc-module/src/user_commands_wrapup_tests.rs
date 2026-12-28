@@ -503,7 +503,7 @@ async fn fresh_publication_holds_when_it_cannot_read_the_runner() {
     session
         .summary_finished(&client, &settings, Ok(Some(result)), 100)
         .await;
-    crate::reads::tests::assert_one_failure(
+    crate::reads::test_support::assert_one_failure(
         &log.text(),
         "publication_check",
         "unknown_session",

@@ -1,15 +1,18 @@
 use std::path::Path;
 
 use cortexkit_role_routing::account::AccountForAnswer;
+#[cfg(test)]
 use cortexkit_role_routing::account_continue::ContinueAnswer;
 use cortexkit_role_routing::limits::ResolvedLimits;
+#[cfg(test)]
 use cortexkit_role_routing::select::SelectAnswer;
 use serde::de::DeserializeOwned;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use super::read_answer;
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/route-limits-v1");
+const ROOT: &str = concat!(env!("MC_MODULE_MANIFEST_DIR"), "/testdata/route-limits-v1");
 
 fn bytes(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(ROOT).join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -26,7 +29,7 @@ fn admission(sample: &str) -> ResolvedLimits {
         .expect("resolved admission limits")
 }
 
-pub(crate) fn chatgpt_limits() -> ResolvedLimits {
+pub fn chatgpt_limits() -> ResolvedLimits {
     admission("chatgpt-placeholder")
 }
 

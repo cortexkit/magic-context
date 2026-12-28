@@ -1,6 +1,6 @@
 //! The calls ck-mc makes to a session's runner. The real module makes them
 //! through the subc daemon, the CortexKit module bus that routes calls
-//! between module processes ([`crate::transport`]); tests make them in
+//! between module processes through the transport; tests make them in
 //! process.
 
 use std::future::Future;
@@ -49,7 +49,7 @@ pub struct ClientError {
 /// A checked input's authority, revalidated where the transport dispatches it.
 pub type DispatchCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
-pub(crate) const INPUT_NOT_ADMITTED: &str = "local_input_not_admitted";
+pub const INPUT_NOT_ADMITTED: &str = "local_input_not_admitted";
 
 impl ClientError {
     pub fn new(message: impl Into<String>) -> Self {
@@ -81,7 +81,7 @@ impl ClientError {
         }
     }
 
-    pub(crate) fn is_invalid_request_field(&self, field: &str) -> bool {
+    pub fn is_invalid_request_field(&self, field: &str) -> bool {
         self.code.as_deref() == Some("invalid_request")
             && self
                 .detail
@@ -282,7 +282,7 @@ pub trait RunnerClient: Send + Sync + 'static {
     /// for that chat. `request` is `{list_id, offset, limit}`; the answer is
     /// the page itself, the reply body bare (W1.1 of
     /// `cortexkit-role-compaction`),
-    /// which the list reader checks ([`crate::harness_switch::list`]). A
+    /// which the harness-switch list reader checks. A
     /// client that can't reach a runner serves no list.
     fn harness_move_list_page(
         &self,
@@ -433,8 +433,8 @@ pub trait RunnerClient: Send + Sync + 'static {
     }
     /// One call to a Synapse module's management surface on the session's
     /// behalf, for `ctx_search`'s rerank (`models.list`, `rerank.score`),
-    /// within [`crate::search::rerank::SYNAPSE_DEADLINE`]. `module` is the
-    /// module id the settings name ([`crate::search::rerank::Reranker`]),
+    /// within the search reranker's Synapse deadline. `module` is the
+    /// module id the reranker settings name,
     /// and no other module is called in its place. The answer is the
     /// reply's JSON; an error is a fixed reason for the log, such as the
     /// module's refusal code. Without Synapse every search keeps its
@@ -508,7 +508,7 @@ pub trait RunnerClient: Send + Sync + 'static {
         async { None }
     }
     /// Where the dreamer opens its role lease watches
-    /// ([`crate::dreamer::lease`]): on this module's own route to
+    /// for the dreamer's lease: on this module's own route to
     /// Entorhinal's management surface. Without Entorhinal no watch opens,
     /// so no dreamer run starts, which is the default here.
     fn role_leases(&self) -> std::sync::Arc<dyn crate::role_leases::RoleLeases> {
@@ -516,7 +516,7 @@ pub trait RunnerClient: Send + Sync + 'static {
     }
     /// The ids of the modules that would answer a route for `capability`
     /// now: in the daemon's catalog with the claim, ready, and verified by
-    /// their launch nonce ([`crate::agent_data::service::ready_participants`]),
+    /// their launch nonce when agent-data checks the ready participants,
     /// for a move's `describe`. An error is a reason for the log. Without a
     /// daemon the catalog cannot be read, which is the default here.
     fn ready_participants(

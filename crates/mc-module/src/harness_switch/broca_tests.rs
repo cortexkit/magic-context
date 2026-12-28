@@ -53,35 +53,46 @@ fn list_ref() -> ListRef {
     serde_json::from_value(list).unwrap()
 }
 
+#[derive(Clone, Default)]
+struct Replay(Arc<ReplayState>);
+
+impl std::ops::Deref for Replay {
+    type Target = ReplayState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Default)]
-struct Replay {
+struct ReplayState {
     replies: Mutex<VecDeque<Result<Vec<u8>, ClientError>>>,
     calls: Mutex<Vec<(SessionRef, Value)>>,
 }
 
 impl Replay {
-    fn pages(reads: usize) -> Arc<Self> {
-        Arc::new(Self {
+    fn pages(reads: usize) -> Self {
+        Self(Arc::new(ReplayState {
             replies: Mutex::new(
                 (0..reads)
                     .flat_map(|_| PAGE_REPLIES.map(|body| Ok(body.to_vec())))
                     .collect(),
             ),
-            ..Self::default()
-        })
+            ..ReplayState::default()
+        }))
     }
 
-    fn refusal(body: &[u8]) -> Arc<Self> {
-        Arc::new(Self {
+    fn refusal(body: &[u8]) -> Self {
+        Self(Arc::new(ReplayState {
             replies: Mutex::new(VecDeque::from([Err(
                 crate::transport::runner_refusal_from_wire_for_test(list::LIST_PAGE, body),
             )])),
-            ..Self::default()
-        })
+            ..ReplayState::default()
+        }))
     }
 }
 
-impl RunnerClient for Arc<Replay> {
+impl RunnerClient for Replay {
     async fn harness_move_list_page(
         &self,
         chat: &SessionRef,
@@ -122,7 +133,7 @@ impl RunnerClient for Arc<Replay> {
     }
 }
 
-impl Router for Arc<Replay> {
+impl Router for Replay {
     async fn select(
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
@@ -360,7 +371,7 @@ impl Fixture {
         )
     }
 
-    fn service(&self, replay: Arc<Replay>) -> Module<Arc<Replay>> {
+    fn service(&self, replay: Replay) -> Module<Replay> {
         Module::with_journal(
             replay,
             crate::pass::Settings::default(),
@@ -372,7 +383,7 @@ impl Fixture {
     }
 }
 
-async fn replay_outcome(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
+async fn replay_outcome(module: &Module<Replay>, method: &str) -> Result<Value, Refusal> {
     outcome_module(
         module,
         method,
@@ -530,7 +541,7 @@ async fn a_summary_only_of_the_dropped_row_blocks_the_check_without_writes() {
     let request = request();
     let fixture = Fixture::new(&[(1, 1), (2, 3), (4, 4)], 30);
     let replay = Replay::pages(1);
-    let module = fixture.service(Arc::clone(&replay));
+    let module = fixture.service(replay.clone());
     let before = fixture.dump();
     let obstacle = "summary_covers_no_runner_entry";
     let detail = "summary_covers_no_runner_entry: summary 3 of synthetic-old-session covers only rows the runner left out (4..4)";
@@ -554,7 +565,7 @@ async fn service_checks_and_moves_the_recorded_pages_like_the_direct_mover() {
     let direct = Fixture::new(MOVABLE, 30).run(&request).unwrap();
     let fixture = Fixture::new(MOVABLE, 30);
     let replay = Replay::pages(2);
-    let module = fixture.service(Arc::clone(&replay));
+    let module = fixture.service(replay.clone());
     let before = fixture.dump();
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(

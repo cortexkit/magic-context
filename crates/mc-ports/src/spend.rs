@@ -13,24 +13,27 @@ use tokio::sync::Notify;
 
 use crate::vault::ApiKey;
 
-pub(crate) const MODULE: &str = "astrocyte";
+pub const MODULE: &str = "astrocyte";
 const INGEST: &str = "spend.event.ingest";
 const CAPACITY: usize = 10_000;
-pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
 mod away;
 mod budget;
 mod catalog;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
-pub(crate) mod tests;
-pub(crate) use budget::{too_old, Blocked, Limit, Retrieval, Route as BudgetRoute, RouteFailure};
-pub(crate) use catalog::{
+#[path = "spend/tests.rs"]
+mod tests;
+pub use budget::{too_old, Blocked, Limit, Retrieval, Route as BudgetRoute, RouteFailure};
+pub use catalog::{
     ReadFailure as CatalogReadFailure, Route as CatalogRoute, MODULE as CATALOG_MODULE,
 };
 
-pub(crate) fn with_notice(mut answer: String, limited_by: Option<Limit>) -> String {
+pub fn with_notice(mut answer: String, limited_by: Option<Limit>) -> String {
     if let Some(limit) = limited_by {
         answer.push('\n');
         answer.push_str(limit.notice());
@@ -68,18 +71,18 @@ struct State {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait Route: Send + 'static {
+pub trait Route: Send + 'static {
     async fn push(&self, body: Vec<u8>) -> Delivery;
 }
 
-pub(crate) enum Delivery {
+pub enum Delivery {
     Delivered,
     Dropped(&'static str),
     Retry,
 }
 
 impl Delivery {
-    pub(crate) fn reply(bytes: &[u8]) -> Self {
+    pub fn reply(bytes: &[u8]) -> Self {
         let Ok(reply) = serde_json::from_slice::<Value>(bytes) else {
             return Self::Retry;
         };
@@ -111,7 +114,7 @@ impl Reporter {
         }))
     }
 
-    pub(crate) fn bind_budget(&self, route: impl BudgetRoute) {
+    pub fn bind_budget(&self, route: impl BudgetRoute) {
         assert!(
             self.0.budget.set(budget::Budget::new(route)).is_ok(),
             "budget route already bound"
@@ -119,13 +122,13 @@ impl Reporter {
     }
 
     /// Keep over a restart whether spending limits exist.
-    pub(crate) async fn keep_limits(self, db: std::path::PathBuf) {
+    pub async fn keep_limits(self, db: std::path::PathBuf) {
         if let Some(budget) = self.0.budget.get() {
             budget.away.keep(db).await;
         }
     }
 
-    pub(crate) async fn refresh_catalog(self, route: impl CatalogRoute, db: std::path::PathBuf) {
+    pub async fn refresh_catalog(self, route: impl CatalogRoute, db: std::path::PathBuf) {
         self.0.catalog.run_db(route, db).await;
     }
 
@@ -140,7 +143,7 @@ impl Reporter {
         self.0.ready.notify_one();
     }
 
-    pub(crate) async fn drain(self, route: impl Route) {
+    pub async fn drain(self, route: impl Route) {
         let mut retry = RETRY_FIRST;
         let mut delivered = None;
         let mut reported_drops = 0;
@@ -152,6 +155,7 @@ impl Reporter {
             let Some(report) = next else {
                 if let Some(delivered) = delivered.take() {
                     tracing::info!(
+                        target: "mc_module::spend",
                         delivered,
                         dropped = dropped - reported_drops,
                         "ck-mc: Spending Tracker is reachable; queued spend reports drained"
@@ -174,6 +178,7 @@ impl Reporter {
                 }
                 Delivery::Dropped(disposition) => {
                     tracing::warn!(
+                        target: "mc_module::spend",
                         producer_ref = %report.producer_ref, disposition,
                         "ck-mc: Spending Tracker rejected a spend report; dropping it"
                     );
@@ -193,6 +198,7 @@ impl Reporter {
                     if delivered.is_none() {
                         delivered = Some(0u64);
                         tracing::warn!(
+                            target: "mc_module::spend",
                             "ck-mc: Spending Tracker is not accepting spend reports; retrying in the background"
                         );
                     }
@@ -206,14 +212,14 @@ impl Reporter {
 
 /// Attribution is captured when the request is sent, not when it is reported.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Context {
+pub struct Context {
     pub(crate) reporter: Option<Reporter>,
     pub(crate) owner: Owner,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
-pub(crate) struct Owner {
+pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_id: Option<String>,
 }
@@ -323,7 +329,7 @@ impl Context {
     }
 
     /// One actual HTTP send, including each send after a vault key refresh.
-    pub(crate) async fn send(
+    pub async fn send(
         &self,
         endpoint: &str,
         model: Option<&str>,
@@ -361,7 +367,7 @@ impl Context {
 }
 
 #[derive(Debug)]
-pub(crate) enum SendError {
+pub enum SendError {
     Budget(Blocked),
     Http(reqwest::Error),
 }
@@ -397,17 +403,17 @@ impl Drop for Receipt {
     }
 }
 
-pub(crate) struct Reply {
+pub struct Reply {
     response: reqwest::Response,
     receipt: Option<Receipt>,
 }
 
 impl Reply {
-    pub(crate) fn status(&self) -> u16 {
+    pub fn status(&self) -> u16 {
         self.response.status().as_u16()
     }
 
-    pub(crate) async fn json(self) -> Result<Option<Value>, reqwest::Error> {
+    pub async fn json(self) -> Result<Option<Value>, reqwest::Error> {
         let Self {
             response,
             mut receipt,
@@ -425,7 +431,7 @@ impl Reply {
         Ok(body)
     }
 
-    pub(crate) fn discard(self) {
+    pub fn discard(self) {
         if self.receipt.is_some() {
             // Return the status immediately (e.g. 429 backpressure or a 401
             // key refresh), but still look for usage before the HTTP deadline.

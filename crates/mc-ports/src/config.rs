@@ -42,16 +42,16 @@ use cortexkit_paths::{EnvSource, SystemEnv};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 pub mod convert;
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 pub mod edit;
 mod jsonc;
 #[cfg(feature = "managed-settings")]
 pub mod managed;
 mod nightly_tasks;
-#[cfg(any(test, feature = "managed-settings"))]
-pub(crate) mod review;
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
+pub mod review;
 #[cfg(feature = "managed-settings")]
 pub use review::install_task_kinds;
 mod user_tier;
@@ -59,19 +59,22 @@ mod user_tier;
 use crate::embedding;
 use crate::vault::{ApiKey, Secret, Vault};
 
-pub(crate) mod dreamer_settings;
-pub(crate) mod pass_settings;
-pub(crate) mod rerank;
+pub mod dreamer_settings;
+pub mod pass_settings;
+pub mod rerank;
 
 use self::dreamer_settings::Settings as DreamerSettings;
 use self::pass_settings::{Caveman, Settings};
-pub(crate) use user_tier::UserTier;
+#[cfg(not(feature = "test-support"))]
+use user_tier::UserTier;
+#[cfg(feature = "test-support")]
+pub use user_tier::UserTier;
 
 /// Every setting ck-mc knows. `rerank_backend` is user-only so a project can
 /// turn reranking off without changing where the backend sends text or a key.
 pub(crate) const MAX_MEMORY_BUDGET_TOKENS: u64 = 1_000_000;
 
-pub(crate) const SETTINGS_SCHEMA_JSON: &str = include_str!("../assets/settings-schema.json");
+pub const SETTINGS_SCHEMA_JSON: &str = include_str!("../../mc-module/assets/settings-schema.json");
 
 /// The full settings catalog, including every nightly task a memory pack can
 /// declare. Routing needs the titles even without managed settings.
@@ -103,7 +106,7 @@ pub enum Config {
 /// The current source of the user settings, as reported to the daemon.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum SettingsSource {
+pub enum SettingsSource {
     Unmanaged,
     #[cfg(feature = "managed-settings")]
     Waiting,
@@ -124,7 +127,7 @@ pub(crate) enum SettingsSource {
 }
 
 impl SettingsSource {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Unmanaged => "unmanaged",
             #[cfg(feature = "managed-settings")]
@@ -159,7 +162,7 @@ impl Config {
         self.resolve_for_project(project_root, None, model_key, usable)
     }
 
-    pub(crate) fn resolve_for_project(
+    pub fn resolve_for_project(
         &self,
         project_root: Option<&str>,
         project_id: Option<&str>,
@@ -205,7 +208,7 @@ impl Config {
     }
 
     /// Fit must not hold its input worker while the daemon prepares any tier.
-    pub(crate) fn resolve_for_fit(
+    pub fn resolve_for_fit(
         &self,
         root: Option<&str>,
         id: &str,
@@ -220,7 +223,7 @@ impl Config {
     }
 
     /// Resolve the settings an app can report without waiting for a view.
-    pub(crate) fn resolve_for_project_now(
+    pub fn resolve_for_project_now(
         &self,
         project_root: &str,
         project_id: &str,
@@ -265,7 +268,7 @@ impl Config {
         self.catalog_for_project(project_root, None)
     }
 
-    pub(crate) fn catalog_for_project(
+    pub fn catalog_for_project(
         &self,
         project_root: Option<&str>,
         project_id: Option<&str>,
@@ -279,7 +282,7 @@ impl Config {
     }
 
     /// A tool call checks availability, not the wording of the catalog.
-    pub(crate) fn catalog_for_tool_call(
+    pub fn catalog_for_tool_call(
         &self,
         project_root: Option<&str>,
         project_id: Option<&str>,
@@ -309,7 +312,7 @@ impl Config {
 
     /// Manual memory proposal answers use the project list from the dreamer
     /// settings even when the dreamer's automatic jobs are paused.
-    pub(crate) fn keeper_tool_settings(&self) -> DreamerSettings {
+    pub fn keeper_tool_settings(&self) -> DreamerSettings {
         match self {
             Self::Fixed(_) => DreamerSettings::default(),
             Self::Files(loader) => {
@@ -320,7 +323,7 @@ impl Config {
 
     /// Read the machine switch and project list without waiting for the user tier.
     /// Turning the dreamer off does not change which projects the list covers.
-    pub(crate) fn dreamer_status(&self, project: &str) -> Option<(bool, bool)> {
+    pub fn dreamer_status(&self, project: &str) -> Option<(bool, bool)> {
         let tier = match self.loader() {
             Some(loader) => loader.user_tier_if_ready()?,
             None => None,
@@ -336,7 +339,7 @@ impl Config {
     }
 
     /// The startup setting, before the first scheduled dreamer round reads it again.
-    pub(crate) fn initial_dreamer_enabled(&self) -> bool {
+    pub fn initial_dreamer_enabled(&self) -> bool {
         match self {
             Self::Fixed(_) => true,
             Self::Files(loader) => loader.initial_dreamer_enabled,
@@ -344,7 +347,7 @@ impl Config {
     }
 
     /// Read the settings source without resolving settings or waiting for them.
-    pub(crate) fn settings_source(&self) -> SettingsSource {
+    pub fn settings_source(&self) -> SettingsSource {
         #[cfg(feature = "managed-settings")]
         if let Some(loader) = self.loader() {
             return loader.settings_source();
@@ -362,9 +365,9 @@ impl Config {
     }
 }
 
-pub(crate) struct ToolOptions<'a> {
-    pub(crate) fork: bool,
-    pub(crate) dreamer: Option<&'a DreamerSettings>,
+pub struct ToolOptions<'a> {
+    pub fork: bool,
+    pub dreamer: Option<&'a DreamerSettings>,
 }
 
 /// The dreamer's settings from the user's file, the same keys the 0.49
@@ -408,6 +411,7 @@ fn read_dreamer_settings(user: Option<&Value>) -> DreamerSettings {
                 settings.schedules.insert(kind.clone(), schedule.to_owned());
             } else {
                 tracing::info!(
+                    target: "mc_module::config",
                     task = %kind,
                     ?schedule,
                     "ck-mc: the dreamer task's schedule is not a runnable five-field cron schedule; the default applies"
@@ -454,6 +458,7 @@ impl Maintenance {
                         let listed = branch_names(names);
                         if listed.is_none() {
                             tracing::warn!(
+                                target: "mc_module::config",
                                 %project,
                                 "ck-mc: dreamer.branches entry is not a list of branch names; the project has one live branch"
                             );
@@ -476,6 +481,7 @@ impl Maintenance {
                 Some("listed") => true,
                 _ => {
                     tracing::warn!(
+                        target: "mc_module::config",
                         "ck-mc: dreamer.maintenance_default is neither \"all\" nor \"listed\"; only projects switched on get maintenance"
                     );
                     true
@@ -485,6 +491,7 @@ impl Maintenance {
         let entries = dreamer.get("project_settings");
         if entries.is_some_and(|entries| !entries.is_object()) {
             tracing::warn!(
+                target: "mc_module::config",
                 "ck-mc: dreamer.project_settings is not a map of project ids; no project's own setting applies"
             );
         }
@@ -503,6 +510,7 @@ impl Maintenance {
                 }
                 _ => {
                     tracing::warn!(
+                        target: "mc_module::config",
                         %project,
                         "ck-mc: dreamer.project_settings entry's maintenance is not \"follow\", \"on\" or \"off\"; maintenance is off for the project"
                     );
@@ -517,6 +525,7 @@ impl Maintenance {
                     branches.insert(id, listed);
                 }
                 None => tracing::warn!(
+                    target: "mc_module::config",
                     %project,
                     "ck-mc: dreamer.project_settings entry's branches is not a list of branch names; the project has one live branch"
                 ),
@@ -569,6 +578,7 @@ fn dreamer_projects(dreamer: Option<&Value>) -> Option<BTreeSet<String>> {
     // An unreadable list must not widen where the dreamer runs.
     if listed.is_none() {
         tracing::warn!(
+            target: "mc_module::config",
             "ck-mc: dreamer.projects is not a list of project ids; the dreamer runs for no project"
         );
     }
@@ -586,6 +596,7 @@ fn keeper_projects(dreamer: Option<&Value>) -> Option<Vec<String>> {
     // An unreadable list must not widen where the keeper runs.
     if listed.is_none() {
         tracing::warn!(
+            target: "mc_module::config",
             "ck-mc: dreamer.tasks.keeper.projects is not a list of project ids; the keeper runs for no project"
         );
     }
@@ -609,6 +620,7 @@ fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
             Some("propose") => return KEEPER_PROPOSE_EVERY_CHANGE,
             Some("when_sure") => return default,
             _ => tracing::warn!(
+                target: "mc_module::config",
                 "ck-mc: dreamer.tasks.keeper.apply is neither \"propose\" nor \"when_sure\"; it is ignored"
             ),
         }
@@ -622,6 +634,7 @@ fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
         Some(confidence) => confidence,
         None => {
             tracing::warn!(
+                target: "mc_module::config",
                 "ck-mc: dreamer.tasks.keeper.apply_min_confidence is not a whole number from 0 to 101; the default of 90 applies"
             );
             default
@@ -679,6 +692,7 @@ impl Loader {
                 }
                 if !path.exists() {
                     tracing::info!(
+                        target: "mc_module::config",
                         path = %path.display(),
                         "ck-mc: MAGIC_CONTEXT_CONFIG_PATH file not found; continuing without user config (no XDG or legacy fallback)"
                     );
@@ -906,6 +920,15 @@ impl Loader {
         self.with_cached_file(path, warn, |value| value)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn read_with_warning_for_test(
+        &self,
+        path: &Path,
+        warn: &mut dyn FnMut(String),
+    ) -> Option<Value> {
+        self.read_with_warning(path, warn)
+    }
+
     // Install eligibility before another reader can apply a newer file tier.
     fn with_cached_file<T>(
         &self,
@@ -974,7 +997,7 @@ impl Loader {
 }
 
 fn config_warning(warning: String) {
-    tracing::info!(%warning, "ck-mc: configuration warning");
+    tracing::info!(target: "mc_module::config", %warning, "ck-mc: configuration warning");
 }
 
 /// Settings kept apart until the session's model and window are known.
@@ -1044,7 +1067,7 @@ fn superseded_project_keys(value: &Value) -> Option<String> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn resolve_tiers(
     user: Option<&Value>,
     project: Option<&Value>,
@@ -1305,6 +1328,15 @@ fn catalog_config(
     config
 }
 
+#[cfg(feature = "test-support")]
+pub fn catalog_config_for_test(
+    user: Option<&Value>,
+    overlays: &[&Value],
+    user_path: &Path,
+) -> crate::catalog_definition::CatalogConfig {
+    catalog_config(user, overlays, user_path)
+}
+
 fn catalog_metadata(
     user: Option<&Value>,
     overlays: &[&Value],
@@ -1398,6 +1430,7 @@ fn guidance_override(user: &Value, user_path: &Path) -> Option<String> {
         Ok(content) => Some(content),
         Err(why) => {
             tracing::info!(
+                target: "mc_module::config",
                 path = %path.display(),
                 reason = %why,
                 "ck-mc: prompt_surface.guidance_override_path could not be used; using built-in guidance"
@@ -1794,6 +1827,7 @@ pub(crate) fn project_secret(text: &str) -> ApiKey {
             .insert(id.to_owned())
         {
             tracing::warn!(
+                target: "mc_module::config",
                 credential_id = %id,
                 "ck-mc: a project's magic-context.jsonc names a vault credential; only the user's file may, so ck-mc does not read it and sends the setting as written"
             );
@@ -1883,13 +1917,8 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 /// Values for tests: the user and project tiers as JSON.
-#[cfg(test)]
-pub(crate) fn resolve_for_test(
-    user: Value,
-    project: Value,
-    model_key: &str,
-    usable: u64,
-) -> Settings {
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_for_test(user: Value, project: Value, model_key: &str, usable: u64) -> Settings {
     resolve_tiers(
         Some(&user),
         Some(&project),
@@ -1899,21 +1928,15 @@ pub(crate) fn resolve_for_test(
     )
 }
 
-#[cfg(test)]
-mod convert_tests;
-#[cfg(test)]
-mod equivalence_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod convert_tests;
 #[cfg(test)]
 mod plugin_project_settings_tests;
 #[cfg(test)]
 mod project_vectors_tests;
 #[cfg(test)]
 mod review_tests;
-#[cfg(test)]
-mod schema_tests;
-#[cfg(test)]
-mod shown_when_tests;
-#[cfg(test)]
-mod task_schema_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

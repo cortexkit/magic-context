@@ -1,20 +1,31 @@
 //! Decoding run-end events, matching them to waits, acknowledging each one,
 //! and the poll interval the reader's state sets.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 
+use async_trait::async_trait;
+use cortexkit_bus_naming::AccountNames;
+use cortexkit_bus_trait::Headers;
+use cortexkit_role_compaction::read::SessionRef;
+#[cfg(test)]
 use cortexkit_role_llm_runner::SessionIdentity;
+#[cfg(test)]
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
-use super::*;
+use crate::run_ends::*;
 
 /// A real THALAMUS `event.thalamus-harness.turn_ended.v1` body, from one of
 /// ck-mc's summary children. The bus carries only its digest; it is here
 /// for that digest and to show what the headers stand for.
+#[cfg(test)]
 const THALAMUS_TURN_ENDED_BODY: &str = r#"{"session_ref":"eb8bf929f6705f1c7fa2a5851f23b690","scope":{"owner":"reserved:magic-context","ref":"mc-child-project-…","epoch":1},"harness":"opencode2","seq":49152,"at_ms":1794787713711,"turn_id":"65e146a9823e8db4fc73bd8fc2666840","quality":"strong","source":"protocol_event","outcome":"completed","ended_at_ms":1794787713711}"#;
 
 /// That event as the reader gets it: THALAMUS's headers on an empty payload.
+#[cfg(test)]
 fn thalamus_turn_ended() -> Delivery {
     let session_ref = "eb8bf929f6705f1c7fa2a5851f23b690";
     Delivery {
@@ -36,7 +47,7 @@ fn thalamus_turn_ended() -> Delivery {
 }
 
 /// What one pull of a [`Feed`] gives the reader.
-pub(crate) enum Pull {
+pub enum Pull {
     /// A pull that found no event.
     Empty,
     Event(Delivery),
@@ -46,18 +57,18 @@ pub(crate) enum Pull {
 
 /// A durable whose pulls the test sends, and that records each
 /// acknowledgement. It binds once; every later bind finds no durable.
-pub(crate) struct Feed {
+pub struct Feed {
     account: &'static str,
     pulls: Mutex<Option<mpsc::UnboundedReceiver<Pull>>>,
     /// The id of each acknowledged event, in order.
-    pub(crate) acked: Arc<Mutex<Vec<Option<String>>>>,
+    pub acked: Arc<Mutex<Vec<Option<String>>>>,
     /// Notified after each acknowledgement.
-    pub(crate) ack: Arc<Notify>,
-    pub(crate) binds: AtomicUsize,
+    pub ack: Arc<Notify>,
+    pub binds: AtomicUsize,
 }
 
 impl Feed {
-    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedSender<Pull>) {
+    pub fn new() -> (Arc<Self>, mpsc::UnboundedSender<Pull>) {
         Self::for_account("box_test")
     }
 
@@ -74,13 +85,14 @@ impl Feed {
     }
 
     /// A durable that was never provisioned: every bind fails.
+    #[cfg(test)]
     fn missing() -> Arc<Self> {
         let (feed, _) = Self::new();
         lock(&feed.pulls).take();
         feed
     }
 
-    pub(crate) fn acked(&self) -> Vec<Option<String>> {
+    pub fn acked(&self) -> Vec<Option<String>> {
         lock(&self.acked).clone()
     }
 }
@@ -144,25 +156,24 @@ fn test_subjects(account: &str) -> RunEndSubjects {
 
 /// The run-end event of `session`'s run, as Broca publishes it, under the
 /// bus id `id`.
-pub(crate) fn ended(id: &str, session: &SessionRef) -> Pull {
+pub fn ended(id: &str, session: &SessionRef) -> Pull {
     Pull::Event(Delivery {
         id: Some(id.into()),
         subject: "ck.box_test.event.broca.run.ended.v1".into(),
         headers: Headers::from([
             ("Nats-Msg-Id".to_owned(), id.to_owned()),
             ("kind".to_owned(), "run.ended".to_owned()),
-            (
-                SESSION_REF_HEADER.to_owned(),
-                crate::agent_data::source::session_ref(session),
-            ),
+            (SESSION_REF_HEADER.to_owned(), session_ref(session)),
         ]),
     })
 }
 
+#[cfg(test)]
 fn broca_child() -> SessionRef {
     SessionRef::new("broca", "broca", "mc-dream:run-1:0:0")
 }
 
+#[cfg(test)]
 #[test]
 fn both_runners_events_name_their_session_in_a_header() {
     assert_eq!(
@@ -184,6 +195,7 @@ fn both_runners_events_name_their_session_in_a_header() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn headers_without_a_session_ref_decode_to_none() {
     for headers in [
@@ -199,6 +211,7 @@ fn headers_without_a_session_ref_decode_to_none() {
     assert_eq!(session_ref_of(&headers), Some("abc"));
 }
 
+#[cfg(test)]
 #[test]
 fn a_wait_is_found_by_the_runners_session_ref_of_its_child() {
     let ends = RunEnds::new();
@@ -220,11 +233,12 @@ fn a_wait_is_found_by_the_runners_session_ref_of_its_child() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn an_event_wakes_only_the_waits_on_its_session_and_only_once() {
     let ends = RunEnds::new();
     let child = broca_child();
-    let session_ref = crate::agent_data::source::session_ref(&child);
+    let session_ref = session_ref(&child);
     let watch = ends.watch(&child);
     let second = ends.watch(&child);
     assert_eq!(ends.wake(Some("a"), &session_ref), Woke::Waits(2));
@@ -245,6 +259,7 @@ fn an_event_wakes_only_the_waits_on_its_session_and_only_once() {
     assert_eq!(ends.wake(None, &session_ref), Woke::Waits(1));
 }
 
+#[cfg(test)]
 #[test]
 fn handled_ids_are_remembered_up_to_a_bound() {
     let ends = RunEnds::new();
@@ -256,6 +271,7 @@ fn handled_ids_are_remembered_up_to_a_bound() {
     assert_eq!(ends.wake(Some(&REMEMBERED.to_string()), "ref"), Woke::Again);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn every_event_is_acknowledged_once_handled_and_an_unnamed_one_stops_nothing() {
     let mut log = crate::test_log::capture();
@@ -301,6 +317,7 @@ async fn every_event_is_acknowledged_once_handled_and_an_unnamed_one_stops_nothi
     assert_eq!(tokio::time::Instant::now(), start);
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn foreign_run_end_subjects_are_acknowledged_without_waking_either_runner() {
     let ends = Arc::new(RunEnds::new());
@@ -315,10 +332,9 @@ async fn foreign_run_end_subjects_are_acknowledged_without_waking_either_runner(
         unreachable!();
     };
     let mut thalamus_event = thalamus_turn_ended();
-    thalamus_event.headers.insert(
-        SESSION_REF_HEADER.into(),
-        crate::agent_data::source::session_ref(&thalamus),
-    );
+    thalamus_event
+        .headers
+        .insert(SESSION_REF_HEADER.into(), session_ref(&thalamus));
     for (child, event) in [(broca, broca_event), (thalamus, thalamus_event)] {
         let (enqueue, mut jobs) = mpsc::unbounded_channel();
         let _watch = ends.on_end(&child, move || enqueue.send(()).unwrap());
@@ -344,6 +360,7 @@ async fn foreign_run_end_subjects_are_acknowledged_without_waking_either_runner(
     assert_eq!(ends.subject_drops.count(), 2);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn waits_poll_fast_until_the_reader_has_read_and_again_once_it_stops() {
     let mut log = crate::test_log::capture();
@@ -378,6 +395,7 @@ async fn waits_poll_fast_until_the_reader_has_read_and_again_once_it_stops() {
     );
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_missing_durable_is_logged_once_and_leaves_the_fast_poll() {
     let mut log = crate::test_log::capture();
@@ -404,6 +422,7 @@ async fn a_missing_durable_is_logged_once_and_leaves_the_fast_poll() {
 }
 
 /// The naming crate provisions the durable with the two subjects that wake waits.
+#[cfg(test)]
 #[test]
 fn the_durable_matches_the_naming_table() {
     let entry = cortexkit_bus_naming::EVENT_CONSUMERS
@@ -420,16 +439,19 @@ fn the_durable_matches_the_naming_table() {
 
 /// Broca's run events from sessions in its new storage, as its publisher
 /// sends them, copied byte for byte with their checksums.
+#[cfg(test)]
 const BROCA_STORE_SAMPLES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/broca-run-events-store-1116"
 );
 /// The session all five samples name: runner `broca`, harness
 /// `store-actor`, session `s1`.
+#[cfg(test)]
 const BROCA_STORE_SESSION_REF: &str = "32db1a5342168526c10b5dedf01c1760";
 
 /// One sample publication: its subject, `Nats-Msg-Id`, headers, and the
 /// body Broca serves on request, which the bus never carries.
+#[cfg(test)]
 #[derive(Deserialize)]
 struct Publication {
     subject: String,
@@ -438,6 +460,7 @@ struct Publication {
     body: String,
 }
 
+#[cfg(test)]
 fn broca_publication(name: &str) -> Publication {
     let text = std::fs::read(format!("{BROCA_STORE_SAMPLES}/{name}")).unwrap();
     serde_json::from_slice(&text).unwrap()
@@ -445,6 +468,7 @@ fn broca_publication(name: &str) -> Publication {
 
 /// The sample `name` as the reader gets it from the durable: its id,
 /// subject and headers, without a payload.
+#[cfg(test)]
 fn broca_sample(name: &str) -> Delivery {
     let publication = broca_publication(name);
     Delivery {
@@ -454,6 +478,7 @@ fn broca_sample(name: &str) -> Delivery {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn the_broca_samples_are_the_bytes_broca_published() {
     use sha2::{Digest, Sha256};
@@ -472,14 +497,12 @@ fn the_broca_samples_are_the_bytes_broca_published() {
     assert_eq!(checked, 6);
 }
 
+#[cfg(test)]
 #[test]
 fn broca_new_storage_run_ended_sample_wakes_the_wait_on_its_session() {
     let ends = RunEnds::new();
     let child = SessionRef::new("broca", "store-actor", "s1");
-    assert_eq!(
-        crate::agent_data::source::session_ref(&child),
-        BROCA_STORE_SESSION_REF
-    );
+    assert_eq!(session_ref(&child), BROCA_STORE_SESSION_REF);
     let _watch = ends.watch(&child);
     let ended = broca_sample("03-run.ended.json");
     assert_eq!(
@@ -498,6 +521,7 @@ fn broca_new_storage_run_ended_sample_wakes_the_wait_on_its_session() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn the_session_comes_from_the_header_never_the_body() {
     let ends = RunEnds::new();
@@ -514,6 +538,7 @@ fn the_session_comes_from_the_header_never_the_body() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn broca_samples_of_its_other_run_events_wake_nothing() {
     let ends = RunEnds::new();
@@ -540,6 +565,7 @@ fn broca_samples_of_its_other_run_events_wake_nothing() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn configured_run_started_is_acknowledged_without_warning_or_drop() {
     let mut log = crate::test_log::capture();
@@ -566,6 +592,7 @@ async fn configured_run_started_is_acknowledged_without_warning_or_drop() {
     assert_eq!(log.count("dropped a bus delivery"), 0);
 }
 
+#[cfg(test)]
 #[test]
 fn the_account_event_scope_limits_deliveries_even_with_a_broad_durable_filter() {
     let subjects = test_subjects("box_sample");
@@ -579,6 +606,7 @@ fn the_account_event_scope_limits_deliveries_even_with_a_broad_durable_filter() 
     assert_eq!(ends.subject_drops.count(), 2);
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn the_reader_acknowledges_every_broca_sample_and_wakes_the_wait_once() {
     let ends = Arc::new(RunEnds::new());

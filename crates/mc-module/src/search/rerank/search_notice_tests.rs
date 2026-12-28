@@ -1,5 +1,6 @@
 use super::*;
-use crate::embedding::synapse::{tests as embeddings, Link, Refusal};
+use crate::embedding::synapse::{Link, Refusal};
+use crate::ports_joined_tests::synapse as embeddings;
 use embeddings::DEFAULT_MODEL;
 
 const NO_MEANING: &str = "Matched by words only: meaning search is not available on this computer.";

@@ -60,26 +60,37 @@ fn list_ref() -> ListRef {
 // The replies as the runner sent them, at the wire, go through the real
 // client's decoder in the fake runner client below.
 
+#[derive(Clone, Default)]
+struct Replay(Arc<ReplayState>);
+
+impl std::ops::Deref for Replay {
+    type Target = ReplayState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Default)]
-struct Replay {
+struct ReplayState {
     replies: Mutex<VecDeque<Result<Vec<u8>, ClientError>>>,
     calls: Mutex<Vec<Value>>,
 }
 
 impl Replay {
-    fn new(replies: impl IntoIterator<Item = Result<Vec<u8>, ClientError>>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(replies: impl IntoIterator<Item = Result<Vec<u8>, ClientError>>) -> Self {
+        Self(Arc::new(ReplayState {
             replies: Mutex::new(replies.into_iter().collect()),
-            ..Self::default()
-        })
+            ..ReplayState::default()
+        }))
     }
 
-    fn payloads(reads: usize) -> Arc<Self> {
+    fn payloads(reads: usize) -> Self {
         Self::new((0..reads).flat_map(|_| [Ok(FIRST.to_vec()), Ok(LAST.to_vec())]))
     }
 }
 
-impl RunnerClient for Arc<Replay> {
+impl RunnerClient for Replay {
     async fn harness_move_list_page(
         &self,
         chat: &SessionRef,
@@ -121,7 +132,7 @@ impl RunnerClient for Arc<Replay> {
     }
 }
 
-impl Router for Arc<Replay> {
+impl Router for Replay {
     async fn select(
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
@@ -133,7 +144,7 @@ impl Router for Arc<Replay> {
     }
 }
 
-async fn read_list(replay: &Arc<Replay>) -> Result<Vec<u8>, Refusal> {
+async fn read_list(replay: &Replay) -> Result<Vec<u8>, Refusal> {
     list::read(replay, &source().session_ref(), &list_ref()).await
 }
 
@@ -392,7 +403,7 @@ fn run_direct(path: &Path, request: &MoveRequest) -> Moved {
     .unwrap()
 }
 
-fn service(path: &Path, replay: Arc<Replay>) -> Module<Arc<Replay>> {
+fn service(path: &Path, replay: Replay) -> Module<Replay> {
     Module::with_journal(
         replay,
         crate::pass::Settings::default(),
@@ -403,7 +414,7 @@ fn service(path: &Path, replay: Arc<Replay>) -> Module<Arc<Replay>> {
     )
 }
 
-async fn replay_outcome(module: &Module<Arc<Replay>>, method: &str) -> Result<Value, Refusal> {
+async fn replay_outcome(module: &Module<Replay>, method: &str) -> Result<Value, Refusal> {
     outcome_module(
         module,
         method,
@@ -488,7 +499,7 @@ async fn recorded_pages_reach_the_real_mover_through_the_service() {
     let dir = fixture(&request);
     let path = dir.path();
     let pages = Replay::payloads(2);
-    let module = service(path, Arc::clone(&pages));
+    let module = service(path, pages.clone());
     let before = snapshot(path);
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(

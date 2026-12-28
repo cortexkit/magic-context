@@ -31,7 +31,7 @@ pub const SUMMARY_CONSUMER: &str = "magic-context.summary";
 pub const SUMMARY_CONTEXT_WINDOW: u64 = 64_000;
 
 /// The runner's plan needs a number, so this is one no session reaches.
-pub(crate) const UNCAPPED_STEPS: u64 = 100_000;
+pub const UNCAPPED_STEPS: u64 = 100_000;
 
 /// The routing consumers ck-mc owns, for its manifest's
 /// `role_declarations["routing/v1"]` slot: summaries run tool-free on the
@@ -225,7 +225,7 @@ pub const DREAM_DEMANDS: &[DreamDemand] = &[
 // check does, so it asks routing for the same kind of model. Its step limit
 // and any model override come from the run's spec file; `max_steps` here is
 // only the declared default and is never used for a lab run.
-pub(crate) static LAB_DEMAND: DreamDemand = DreamDemand {
+pub static LAB_DEMAND: DreamDemand = DreamDemand {
     kind: "lab",
     iq: 60,
     context_window: 200_000,
@@ -277,10 +277,7 @@ impl std::fmt::Display for RouteError {
     }
 }
 
-pub(crate) fn read_answer<T: DeserializeOwned>(
-    method: &str,
-    reply: &[u8],
-) -> Result<T, RouteError> {
+pub fn read_answer<T: DeserializeOwned>(method: &str, reply: &[u8]) -> Result<T, RouteError> {
     let bad_answer = |error: serde_json::Error| RouteError {
         code: "routing_unavailable".into(),
         message: format!("{method} answer: {error}"),
@@ -326,12 +323,12 @@ type Declaration = (u64, Arc<OnceCell<bool>>);
 /// answer: that select omits the field and the next select asks again, so a
 /// provider that was still starting doesn't lose the field until it reconnects.
 #[derive(Default)]
-pub(crate) struct Capabilities {
+pub struct Capabilities {
     providers: Mutex<HashMap<String, Declaration>>,
 }
 
 impl Capabilities {
-    pub(crate) async fn select_request(
+    pub async fn select_request(
         &self,
         provider: &str,
         connection_epoch: u64,
@@ -361,7 +358,7 @@ impl Capabilities {
             .await
             .copied()
             .unwrap_or_else(|error| {
-                tracing::warn!(provider, reason = %error, "routing harness omitted: provider discovery failed");
+                tracing::warn!(target: "mc_module::routing", provider, reason = %error, "routing harness omitted: provider discovery failed");
                 false
             });
         if !select_harness {
@@ -450,6 +447,6 @@ pub async fn report_runs<C: Router>(
 #[path = "routing_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "route_limits_samples_tests.rs"]
-pub(crate) mod route_limits_samples;
+pub mod route_limits_samples;

@@ -8,19 +8,19 @@ use crate::client::RunnerClient;
 use super::WorkspaceHead;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FleetPlacement {
+pub struct FleetPlacement {
     warned: bool,
     warned_reserved_project: bool,
 }
 
 impl FleetPlacement {
-    pub(crate) fn reject_project(&mut self, session: &SessionRef, project: &str) {
+    pub fn reject_project(&mut self, session: &SessionRef, project: &str) {
         if !std::mem::replace(&mut self.warned_reserved_project, true) {
-            tracing::warn!(session = %session.session, %project, "ck-mc: session: project id uses the reserved agent memory namespace; project memory is unavailable");
+            tracing::warn!(target: "mc_module::memory_context::workspace_head", session = %session.session, %project, "ck-mc: session: project id uses the reserved agent memory namespace; project memory is unavailable");
         }
     }
 
-    pub(crate) async fn at_setup(
+    pub async fn at_setup(
         &mut self,
         client: &impl RunnerClient,
         session: &SessionRef,
@@ -30,7 +30,7 @@ impl FleetPlacement {
             Ok(head) => head,
             Err(reason) => {
                 if !std::mem::replace(&mut self.warned, true) {
-                    tracing::warn!(session = %session.session, %agent, %reason, "ck-mc: session: Entorhinal fleet placement could not be read; workspace-head memory is unavailable until Setup retries");
+                    tracing::warn!(target: "mc_module::memory_context::workspace_head", session = %session.session, %agent, %reason, "ck-mc: session: Entorhinal fleet placement could not be read; workspace-head memory is unavailable until Setup retries");
                 }
                 None
             }

@@ -1,6 +1,7 @@
 use super::*;
-use crate::embedding::synapse::{tests::Fake, Link};
+use crate::embedding::synapse::Link;
 use crate::embedding::Provider;
+use crate::ports_joined_tests::synapse::Fake;
 
 const BOTH: &str =
     include_str!("../../../testdata/synapse-models-list-default-v1/both-tasks-marked.json");

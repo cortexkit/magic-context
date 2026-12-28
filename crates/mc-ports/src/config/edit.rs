@@ -76,7 +76,7 @@ pub fn child(parent: &str, key: &str) -> String {
 }
 
 /// Return converted text only if the entire plan succeeds.
-pub(super) fn apply(text: &str, edits: &[Edit]) -> Result<String, String> {
+pub fn apply(text: &str, edits: &[Edit]) -> Result<String, String> {
     // The shared JSONC tokenizer does not accept a leading UTF-8 byte order mark.
     let bom = '\u{feff}';
     let mut document = text.strip_prefix(bom).unwrap_or(text).to_owned();

@@ -1,12 +1,16 @@
-use super::*;
 use crate::config::{Config, Loader};
 use crate::embedding::{circuit_tests::Endpoint, Provider};
 use crate::search::rerank::{remote_scores, Reranker};
+use crate::spend::*;
 use crate::vault::{Credential, ReadError, Secret, Source, Vault};
-use serde_json::json;
-use tokio::sync::mpsc;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
 
-mod samples;
+#[path = "tests/verdicts.rs"]
 pub(crate) mod verdicts;
 
 const EMBED: &str = r#"{"data":[{"embedding":[1,0]}],"usage":{"total_tokens":12}}"#;
@@ -207,7 +211,8 @@ async fn a_provider_rejection_with_usage_is_reported() {
 
 #[tokio::test]
 async fn synapse_keyless_and_presend_refusals_do_not_report() {
-    use crate::embedding::synapse::{tests::Fake, Link};
+    use crate::embedding::synapse::Link;
+    use crate::ports_joined_tests::synapse::Fake;
 
     let endpoint = Endpoint::hanging().await;
     let reporter = Reporter::default();
@@ -226,10 +231,7 @@ async fn synapse_keyless_and_presend_refusals_do_not_report() {
     );
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
 
-    let ctx = Context {
-        reporter: Some(reporter.clone()),
-        owner: Owner::default(),
-    };
+    let ctx = test_support::context(Some(reporter.clone()), None);
     let mut keyless = Provider::for_test(&endpoint.url, "no-key");
     keyless.set_spend_context(ctx.clone());
     endpoint.respond(200, EMBED, false);
@@ -251,48 +253,11 @@ async fn synapse_keyless_and_presend_refusals_do_not_report() {
     synapse.set_spend_context(ctx);
     assert!(synapse.embed_search_query("local query").await.is_some());
     assert_eq!(local.params("embed.query").len(), 1);
-    assert!(reporter.0.state.lock().unwrap().pending.is_empty());
+    assert!(test_support::queue_is_empty(&reporter));
     assert!(
         budget.try_recv().is_err(),
         "free calls must not request a verdict"
     );
-}
-
-#[test]
-fn voyage_is_labeled_by_the_exact_api_host_and_only_vault_ids_are_used_for_accounts() {
-    let account = Vault::none().key(ACCOUNT);
-    let mut ctx = Context {
-        reporter: Some(Reporter::default()),
-        owner: Owner::default(),
-    };
-    let vault = ApiKey::Vault(account);
-    let endpoint = "https://api.voyageai.com/v1";
-    let bill = ctx
-        .attempt(endpoint, Some("voyage-4"), Some(&vault))
-        .unwrap();
-    let bill = bill.report.as_ref().unwrap();
-    assert_eq!(bill.provider, "voyage");
-    assert_eq!(bill.account_ref, ACCOUNT);
-    assert!(serde_json::to_value(bill).unwrap().get("owner").is_none());
-    let other = ctx
-        .attempt(
-            "https://api.voyageai.com.example.net/v1",
-            Some("voyage-4"),
-            Some(&vault),
-        )
-        .unwrap();
-    assert_eq!(
-        other.report.as_ref().unwrap().provider,
-        "api.voyageai.com.example.net"
-    );
-    let literal = ApiKey::Text(Secret::new("not-an-account-id".into()));
-    assert!(ctx
-        .attempt(endpoint, Some("voyage-4"), Some(&literal))
-        .is_none());
-    ctx.reporter = None;
-    assert!(ctx
-        .attempt(endpoint, Some("voyage-4"), Some(&vault))
-        .is_none());
 }
 
 #[tokio::test]
@@ -309,99 +274,4 @@ async fn retrieval_does_not_wait_for_a_hanging_spend_route() {
     .expect("embedding must return even while spend delivery is hanging");
     assert!(report.is_some(), "the spend route must actually be hung");
     assert_eq!(vector, Some(vec![1.0, 0.0]));
-}
-
-fn queued(reporter: &Reporter) -> String {
-    let ctx = Context {
-        reporter: Some(reporter.clone()),
-        owner: Owner::default(),
-    };
-    let key = ApiKey::Vault(Vault::none().key(ACCOUNT));
-    let mut receipt = ctx
-        .attempt("https://api.voyageai.com/v1", Some("voyage-4"), Some(&key))
-        .unwrap();
-    let id = receipt.report.as_ref().unwrap().producer_ref.clone();
-    receipt.finish(Some(12));
-    id
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_retry_preserves_the_original_producer_ref_and_payload() {
-    let reporter = Reporter::default();
-    let mut rx = route(
-        &reporter,
-        [
-            Delivery::Retry,
-            Delivery::reply(br#"{"result":{"disposition":"exact_redelivery"}}"#),
-        ],
-        false,
-    );
-    queued(&reporter);
-    let first = received(&mut rx).await;
-    let second = received(&mut rx).await;
-    assert_eq!(
-        first["params"]["producer_ref"], second["params"]["producer_ref"],
-        "retry changed producer_ref"
-    );
-    assert_eq!(first, second, "retry changed the report body");
-    tokio::time::advance(RETRY_MAX).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "exact redelivery must stop retrying"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn overflow_drops_the_oldest_and_an_outage_logs_once_until_drained() {
-    let reporter = Reporter::bounded(2);
-    let capture = crate::test_log::capture();
-    let mut rx = route(&reporter, [Delivery::Retry, Delivery::Retry], false);
-    let oldest = queued(&reporter);
-    assert_eq!(received(&mut rx).await["params"]["producer_ref"], oldest);
-    let middle = queued(&reporter);
-    let newest = queued(&reporter);
-    assert!(rx.try_recv().is_err(), "blocked pushes must back off");
-    tokio::time::advance(RETRY_FIRST).await;
-    assert_eq!(received(&mut rx).await["params"]["producer_ref"], middle);
-    assert_eq!(
-        capture.count("Spending Tracker is not accepting spend reports"),
-        1
-    );
-    assert_eq!(capture.count("queued spend reports drained"), 0);
-    tokio::time::advance(RETRY_FIRST * 2).await;
-    assert_eq!(received(&mut rx).await["params"]["producer_ref"], middle);
-    assert_eq!(received(&mut rx).await["params"]["producer_ref"], newest);
-    assert_eq!(capture.count("queued spend reports drained"), 1);
-    assert!(capture.text().contains("delivered=2 dropped=1"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn terminal_refusals_are_logged_with_their_refs_and_dropped() {
-    let reporter = Reporter::default();
-    let capture = crate::test_log::capture();
-    let mut rx = route(
-        &reporter,
-        [
-            Delivery::reply(br#"{"result":{"disposition":"quarantined_redelivery"}}"#),
-            Delivery::reply(br#"{"error":{"code":"malformed"}}"#),
-        ],
-        false,
-    );
-    let first = queued(&reporter);
-    let second = queued(&reporter);
-    let third = queued(&reporter);
-    for expected in [&first, &second, &third] {
-        assert_eq!(received(&mut rx).await["params"]["producer_ref"], *expected);
-    }
-    let log = capture.text();
-    assert_eq!(capture.count("rejected a spend report"), 2);
-    assert!(log.contains(&format!(
-        "producer_ref={first} disposition=\"quarantined_redelivery\""
-    )));
-    assert!(log.contains(&format!("producer_ref={second} disposition=\"malformed\"")));
-    assert_eq!(
-        capture.count("Spending Tracker is not accepting spend reports"),
-        0
-    );
-    assert_eq!(reporter.0.state.lock().unwrap().dropped, 2);
 }

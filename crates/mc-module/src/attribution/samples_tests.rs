@@ -16,8 +16,11 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 use subc_protocol::Principal;
 
-use super::tests::{put, store};
-use super::*;
+use crate::attribution::test_support::{put, rows, store};
+use crate::attribution::*;
+use crate::context_db::ContextDb;
+use cortexkit_role_compaction::read::SessionRef;
+use serde_json::{json, Value};
 
 /// When the summary child was created; the dreamer child a minute later.
 const CREATED_AT: i64 = 1_767_225_600_000;
@@ -110,7 +113,7 @@ fn samples_v1() {
     let subject = crate::bus::fact_subject(&account).unwrap();
     let placeholder = subject.replacen(&format!("ck.{ACCOUNT}."), "ck.{acct}.", 1);
     assert_ne!(placeholder, subject, "the account shows as a placeholder");
-    let stored = super::tests::rows(&db);
+    let stored = rows(&db);
     let body = &stored[0].1;
     let headers = crate::bus::fact_headers(&fact_id(&summary_child), body);
     assert_eq!(

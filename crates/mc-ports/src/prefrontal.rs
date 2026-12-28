@@ -8,11 +8,11 @@ use serde_json::Value;
 use crate::client::CoreRefusal;
 
 /// Prefrontal's module id.
-pub(crate) const MODULE_ID: &str = "prefrontal";
+pub const MODULE_ID: &str = "prefrontal";
 
 /// How a call to prefrontal's management surface ended.
 #[derive(Debug)]
-pub(crate) enum Attempt {
+pub enum Attempt {
     /// The daemon refused to open a route to prefrontal because it is not installed.
     NotInstalled,
     /// Prefrontal's answer or refusal, or a failure to get either.
@@ -20,7 +20,7 @@ pub(crate) enum Attempt {
 }
 
 /// Call prefrontal's management surface under its module id.
-pub(crate) async fn call<F, Fut>(attempt: F) -> Result<Value, CoreRefusal>
+pub async fn call<F, Fut>(attempt: F) -> Result<Value, CoreRefusal>
 where
     F: FnOnce(&'static str) -> Fut,
     Fut: Future<Output = Attempt>,

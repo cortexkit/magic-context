@@ -102,19 +102,14 @@ async fn send(sample: &Sample, ordinal: usize, ctx: &Context, local: &Endpoint) 
 
 #[tokio::test]
 async fn spend_report_samples_match_live_wire_bytes() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-spend-report-samples-v1");
+    let dir = Path::new(env!("MC_MODULE_MANIFEST_DIR")).join("testdata/mc-spend-report-samples-v1");
     let update = std::env::var("MC_UPDATE_SPEND_REPORT_SAMPLES").as_deref() == Ok("1");
     let mut checksums = String::new();
     let endpoint = Endpoint::hanging().await;
     let reporter = Reporter::default();
     let mut reports = record(&reporter);
     for (ordinal, sample) in SAMPLES.iter().enumerate() {
-        let context = Context {
-            reporter: Some(reporter.clone()),
-            owner: Owner {
-                project_id: Some("pj-spend-sample".into()),
-            },
-        };
+        let context = test_support::context(Some(reporter.clone()), Some("pj-spend-sample".into()));
         send(sample, ordinal, &context, &endpoint).await;
         let bytes = received_bytes(&mut reports).await;
         let file = sample.file;

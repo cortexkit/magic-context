@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
-pub(crate) const DEFINITION_JSON: &str = include_str!("../assets/tool_catalog_v1.json");
-pub(crate) const TOOLS_ONLY_FULL: &str = include_str!("../assets/catalog_tools_only.txt");
-pub(crate) const TOOLS_ONLY_LIGHT: &str = include_str!("../assets/catalog_tools_only_light.txt");
+pub const DEFINITION_JSON: &str = include_str!("../../mc-module/assets/tool_catalog_v1.json");
+pub const TOOLS_ONLY_FULL: &str = include_str!("../../mc-module/assets/catalog_tools_only.txt");
+pub const TOOLS_ONLY_LIGHT: &str =
+    include_str!("../../mc-module/assets/catalog_tools_only_light.txt");
 
 /// The `format` the shared definition must declare. A file declaring anything
 /// else was written for a different layout, and loading it fails.
@@ -16,14 +18,14 @@ const DEFINITION_FORMAT: &str = "magic-context/tool-catalog-definition/1";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CapabilityGuideDefinition {
+pub struct CapabilityGuideDefinition {
     pub title: String,
     pub summary: String,
 }
 
 /// One tool as the shared definition declares it.
 #[derive(Debug, Deserialize)]
-pub(crate) struct ToolDefinition {
+pub struct ToolDefinition {
     pub name: String,
     pub capabilities: Vec<String>,
     /// Display metadata only: the definition deliberately has no agent guide.
@@ -44,27 +46,27 @@ pub(crate) struct ToolDefinition {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Definition {
+pub struct Definition {
     format: String,
     /// In catalog order.
     pub tools: Vec<ToolDefinition>,
     /// Allowed tools by preset, before config and request filtering.
-    pub(crate) preset_tools: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    pub preset_tools: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     /// Transitional input spellings, shared with the TypeScript generator.
-    pub(crate) preset_aliases: BTreeMap<String, String>,
+    pub preset_aliases: BTreeMap<String, String>,
     /// Descriptions by surface and tool, with separate non-compacting overrides.
-    pub(crate) descriptions: Value,
+    pub descriptions: Value,
     /// `{full: {tool: {param: text}}, light: ...}`.
-    pub(crate) parameter_descriptions: Value,
+    pub parameter_descriptions: Value,
     /// Guidance templates and the fragments they include, by name.
-    pub(crate) texts: BTreeMap<String, String>,
+    pub texts: BTreeMap<String, String>,
     /// English-plus-endonym names captured from the TypeScript ICU runtime.
     pub language_names: BTreeMap<String, String>,
 }
 
 /// The shared definition, parsed once. The files are compiled in, so a
 /// malformed one is a build defect the tests catch before it ships.
-pub(crate) fn definition() -> &'static Definition {
+pub fn definition() -> &'static Definition {
     static DEFINITION: OnceLock<Definition> = OnceLock::new();
     DEFINITION.get_or_init(|| {
         let mut definition: Definition =
@@ -86,23 +88,18 @@ pub(crate) fn definition() -> &'static Definition {
 }
 
 impl Definition {
-    pub(crate) fn tool(&self, name: &str) -> Option<&ToolDefinition> {
+    pub fn tool(&self, name: &str) -> Option<&ToolDefinition> {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
-    pub(crate) fn description(&self, surface: Surface, tool: &str) -> Option<&str> {
+    pub fn description(&self, surface: Surface, tool: &str) -> Option<&str> {
         self.descriptions
             .get(surface.as_str())
             .and_then(|table| table.get(tool))
             .and_then(Value::as_str)
     }
 
-    pub(crate) fn parameter_description(
-        &self,
-        surface: Surface,
-        tool: &str,
-        param: &str,
-    ) -> Option<&str> {
+    pub fn parameter_description(&self, surface: Surface, tool: &str, param: &str) -> Option<&str> {
         self.parameter_descriptions
             .get(surface.as_str())
             .and_then(|table| table.get(tool))
@@ -119,7 +116,7 @@ pub enum Surface {
 }
 
 impl Surface {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "full" => Some(Self::Full),
             "light" => Some(Self::Light),
@@ -127,7 +124,7 @@ impl Surface {
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Light => "light",
@@ -164,10 +161,47 @@ pub struct CatalogConfig {
 /// Reply-language guidance, or an empty string for an unknown code. The name
 /// table comes from the TypeScript ICU capture in the shared definition, not
 /// this process's ICU version.
-pub(crate) fn primary_language_directive(language: Option<&str>) -> String {
+pub fn primary_language_directive(language: Option<&str>) -> String {
     let code = language.unwrap_or_default().trim().to_ascii_lowercase();
     let Some(name) = definition().language_names.get(&code) else {
         return String::new();
     };
     format!("Use {name} for your natural-language replies to the user unless the user explicitly asks for another language. Keep code, identifiers, file paths, commands, logs, and quoted text verbatim.")
+}
+impl CatalogConfig {
+    pub fn resolved_json(&self) -> Value {
+        let models: Map<String, Value> = self
+            .surface_models
+            .iter()
+            .map(|(key, surface)| (key.clone(), json!(surface.as_str())))
+            .collect();
+        let mut resolved = json!({
+            // Context management can no longer be switched off, so this is
+            // always true. The member stays so the preflight digest keeps
+            // the bytes it had for the default configuration.
+            "compaction_enabled": true,
+            "memory_enabled": self.memory_enabled,
+            "dreamer_runnable": self.dreamer_runnable,
+            "caveman_text_compression": self.caveman_text_compression,
+            "language": self.language,
+            "prompt_surface": {"default": self.surface_default.as_str(), "models": models},
+            "guidance_override_sha256": self.guidance_override.as_deref().map(sha256_hex),
+            "tool_descriptions": self.tool_descriptions,
+            "disabled_tools": self.disabled_tools,
+        });
+        if !self.smart_notes_enabled {
+            resolved["smart_notes_enabled"] = json!(false);
+        }
+        if !self.user_commands {
+            resolved["user_commands"] = json!(false);
+        }
+        resolved
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

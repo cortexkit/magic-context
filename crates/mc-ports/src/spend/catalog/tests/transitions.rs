@@ -11,7 +11,7 @@ const STOP: &str = "00000000000000000000000000000002";
 const NEW: &str = "00000000000000000000000000000003";
 
 pub(super) fn temp_store() -> (tempfile::TempDir, latch::McDb) {
-    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+    let scratch = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR")).join("../../target/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
     let db = dir.path().join("mc.db");

@@ -35,10 +35,10 @@ use super::edit::{child, Edit};
 /// The pattern a per-model key matches: `default`, a model name, or
 /// `provider/model`, where the model part may hold further slashes, `@` and
 /// `:` (OpenRouter, Vertex and local model names do).
-pub(crate) const MODEL_KEY_PATTERN: &str = r"^(default|[^\s/]+(/\S+)?)$";
+pub const MODEL_KEY_PATTERN: &str = r"^(default|[^\s/]+(/\S+)?)$";
 
 /// The pattern a `dreamer.project_settings` key matches: a project id.
-pub(crate) const PROJECT_KEY_PATTERN: &str = "^pj-[0-9a-f]{16}$";
+pub const PROJECT_KEY_PATTERN: &str = "^pj-[0-9a-f]{16}$";
 
 /// Keys the 0.49 plugin read from the same file, by pointer, that ck-mc has
 /// no use for. The list only shapes the note; every key outside the schema is
@@ -174,10 +174,7 @@ pub fn convert_0_49(value: &Value) -> (Vec<Edit>, Vec<String>) {
 
 /// [`convert_0_49`] for a computer whose declared schema names the nightly
 /// task kinds `installed`.
-pub(crate) fn convert_with_tasks(
-    value: &Value,
-    installed: &BTreeSet<String>,
-) -> (Vec<Edit>, Vec<String>) {
+pub fn convert_with_tasks(value: &Value, installed: &BTreeSet<String>) -> (Vec<Edit>, Vec<String>) {
     let mut converter = Converter {
         installed: installed.clone(),
         ..Converter::default()

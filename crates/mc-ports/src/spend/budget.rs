@@ -18,7 +18,7 @@ const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Why a paid call isn't made, as far as a search's note names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Limit {
+pub enum Limit {
     Project,
     /// The person's limit for all projects together.
     Overall,
@@ -30,7 +30,7 @@ pub(crate) enum Limit {
 }
 
 impl Limit {
-    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Overall, Self::Other, Self::Unchecked];
+    pub const ALL: [Self; 4] = [Self::Project, Self::Overall, Self::Other, Self::Unchecked];
 
     fn of(limit: &SpendLimit) -> Self {
         match limit.scope {
@@ -41,7 +41,7 @@ impl Limit {
     }
 
     /// How a skipped call names the limit in logs and between search steps.
-    pub(crate) const fn reason(self) -> &'static str {
+    pub const fn reason(self) -> &'static str {
         match self {
             Self::Project => "project_spending_limit",
             Self::Overall => "overall_spending_limit",
@@ -51,13 +51,13 @@ impl Limit {
     }
 
     /// The limit behind a skipped call's reason; `None` for every other reason.
-    pub(crate) fn from_reason(reason: &str) -> Option<Self> {
+    pub fn from_reason(reason: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|limit| limit.reason() == reason)
     }
 
     /// The line under a search that a limit kept to words. A tracker also
     /// refuses when it can't check a limit, so no line says that it's reached.
-    pub(crate) const fn notice(self) -> &'static str {
+    pub const fn notice(self) -> &'static str {
         match self {
             Self::Project => {
                 "Matched by words only: meaning search was skipped because of the project's spending limit."
@@ -75,7 +75,7 @@ impl Limit {
     }
 }
 
-pub(crate) enum Retrieval<'a> {
+pub enum Retrieval<'a> {
     Embedding {
         inputs: &'a [String],
         background: bool,
@@ -118,7 +118,7 @@ impl Retrieval<'_> {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait Route: Send + Sync + 'static {
+pub trait Route: Send + Sync + 'static {
     async fn call(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, RouteFailure>;
 
     /// Whether a tracker that says if limits exist is installed; `None` when
@@ -126,7 +126,7 @@ pub(crate) trait Route: Send + Sync + 'static {
     async fn tracker(&self) -> Option<CatalogAnswer>;
 }
 
-pub(crate) enum RouteFailure {
+pub enum RouteFailure {
     NotInstalled,
     TooOld(TooOld),
     Unavailable,
@@ -134,14 +134,14 @@ pub(crate) enum RouteFailure {
 
 /// What a Spending Tracker older than this module can't read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TooOld {
+pub enum TooOld {
     /// `card: "never"`.
     Card,
     /// A request without `est_cost_nanos`.
     NoEstimate,
 }
 
-pub(crate) fn too_old(code: &str, detail: Option<&Value>) -> Option<TooOld> {
+pub fn too_old(code: &str, detail: Option<&Value>) -> Option<TooOld> {
     if code != wire::MALFORMED {
         return None;
     }
@@ -166,6 +166,7 @@ fn log_verdict(request_id: &str, verdict: &Verdict) {
         _ => ("unknown", None),
     };
     tracing::debug!(
+        target: "mc_module::spend::budget",
         request_id,
         decision,
         hold_id,
@@ -298,14 +299,14 @@ enum NoAnswer {
 
 /// Why a paid call isn't made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Blocked {
+pub enum Blocked {
     Refused(Limit),
     /// The tracker gave no usable answer.
     Unavailable,
 }
 
 impl Blocked {
-    pub(crate) const fn reason(self) -> &'static str {
+    pub const fn reason(self) -> &'static str {
         match self {
             Self::Refused(limit) => limit.reason(),
             Self::Unavailable => Limit::Unchecked.reason(),
@@ -450,6 +451,7 @@ impl Budget {
                         Blocked::Unavailable => "unavailable",
                     };
                     tracing::info!(
+                        target: "mc_module::spend::budget",
                         project = project.as_deref(),
                         state,
                         "ck-mc: Spending Tracker deferred background embedding"
@@ -546,20 +548,20 @@ impl Budget {
             NoAnswer::NotInstalled => {}
             NoAnswer::TooOld(TooOld::Card) => {
                 if !self.card_logged.swap(true, Ordering::Relaxed) {
-                    tracing::warn!("ck-mc: Spending Tracker rejected card=never; paid searches go ahead unchecked unless its last answer refused them, and background embedding waits for a compatible tracker");
+                    tracing::warn!(target: "mc_module::spend::budget", "ck-mc: Spending Tracker rejected card=never; paid searches go ahead unchecked unless its last answer refused them, and background embedding waits for a compatible tracker");
                 }
             }
             NoAnswer::TooOld(TooOld::NoEstimate) => {
                 if !self.no_estimate_logged.swap(true, Ordering::Relaxed) {
-                    tracing::warn!("ck-mc: Spending Tracker is too old for a request without a price; metered retrieval goes ahead unchecked");
+                    tracing::warn!(target: "mc_module::spend::budget", "ck-mc: Spending Tracker is too old for a request without a price; metered retrieval goes ahead unchecked");
                 }
             }
             NoAnswer::Silent if background || self.silent.swap(true, Ordering::Relaxed) => {}
             NoAnswer::Silent if goes_ahead => {
-                tracing::warn!("ck-mc: Spending Tracker did not answer a spending check; until it does, paid searches go ahead unchecked unless its last answer refused them");
+                tracing::warn!(target: "mc_module::spend::budget", "ck-mc: Spending Tracker did not answer a spending check; until it does, paid searches go ahead unchecked unless its last answer refused them");
             }
             NoAnswer::Silent => {
-                tracing::warn!("ck-mc: Spending Tracker did not answer a spending check, and a limit may be set; until it does, searches find by words only");
+                tracing::warn!(target: "mc_module::spend::budget", "ck-mc: Spending Tracker did not answer a spending check, and a limit may be set; until it does, searches find by words only");
             }
         }
     }

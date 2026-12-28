@@ -216,6 +216,7 @@ impl FitRefresh {
             } else {
                 entry.retry_at = Some(now + FIT_PROJECT_RETRY);
                 tracing::debug!(
+                    target: "mc_module::config::managed",
                     project_id = id,
                     "ck-mc: memory fit project settings refresh was not queued"
                 );
@@ -233,6 +234,7 @@ impl FitRefresh {
             .is_some()
         {
             tracing::debug!(
+                target: "mc_module::config::managed",
                 project_id = id,
                 "ck-mc: memory fit received project settings"
             );
@@ -246,6 +248,7 @@ impl FitRefresh {
             entry.outstanding_since = None;
             entry.retry_at = Some(now + FIT_PROJECT_RETRY);
             tracing::debug!(
+                target: "mc_module::config::managed",
                 project_id = id,
                 outcome,
                 code,
@@ -316,6 +319,7 @@ impl Managed {
             Ok(None) => State::Waiting { since: None },
             Err(why) => {
                 tracing::warn!(
+                    target: "mc_module::config::managed",
                     path = %view_path.display(),
                     reason = %why,
                     "ck-mc: the saved settings view cannot be read; waiting for the daemon's settings view"
@@ -326,6 +330,7 @@ impl Managed {
         let (saved_projects, projects) =
             load_project_views(&project_views_path).unwrap_or_else(|why| {
                 tracing::warn!(
+                    target: "mc_module::config::managed",
                     path = %project_views_path.display(),
                     reason = %why,
                     "ck-mc: the saved settings of the projects cannot be read; each project's settings apply once the daemon delivers them"
@@ -357,7 +362,7 @@ impl Managed {
         tier.remove_unknown_nightly_tasks(|kind| {
             if warned.insert(kind.to_owned()) {
                 let warning = super::nightly_tasks::note(kind);
-                tracing::info!(%warning, "ck-mc: configuration warning");
+                tracing::info!(target: "mc_module::config::managed", %warning, "ck-mc: configuration warning");
             }
         });
     }
@@ -498,6 +503,7 @@ impl Managed {
     fn log_first(&self, from: &str) {
         if !self.logged.swap(true, Ordering::Relaxed) {
             tracing::info!(
+                target: "mc_module::config::managed",
                 source = %from,
                 "ck-mc: the first settings resolution selected a source"
             );
@@ -741,7 +747,7 @@ impl Managed {
                 },
             );
         if previous.is_some_and(|previous| previous.refusal().is_some()) {
-            tracing::info!(project_id = %id, "ck-mc: the project's settings apply again");
+            tracing::info!(target: "mc_module::config::managed", project_id = %id, "ck-mc: the project's settings apply again");
         }
         self.project_changed.notify_waiters();
         self.fit_refresh.view(id);
@@ -771,6 +777,7 @@ impl Managed {
         match written {
             Ok(()) => *saved = next,
             Err(error) => tracing::warn!(
+                target: "mc_module::config::managed",
                 path = %self.project_views_path.display(),
                 project_id = %id,
                 %error,
@@ -786,7 +793,7 @@ impl Managed {
             && matches!(error, ConfigError::Refused(body) if matches!(body.code.as_str(),
                 "unknown_control_op" | "capability_not_advertised"));
         if unsupported && !self.projects_unsupported.swap(true, Ordering::Relaxed) {
-            tracing::info!("ck-mc: daemon does not serve project settings; using the user view");
+            tracing::info!(target: "mc_module::config::managed", "ck-mc: daemon does not serve project settings; using the user view");
             self.project_changed.notify_waiters();
         }
         unsupported
@@ -812,6 +819,7 @@ impl Managed {
             return;
         }
         tracing::warn!(
+            target: "mc_module::config::managed",
             project_id = %id,
             code = %refusal.code,
             daemon_message = %refusal.message,
@@ -1004,16 +1012,19 @@ pub fn rewrite_0_49(user_path: &Path, data_dir: &Path) -> Rewrite {
     let rewrite = rewrite_file(user_path, data_dir);
     match &rewrite {
         Rewrite::Rewritten(saved) => tracing::info!(
+            target: "mc_module::config::managed",
             path = %user_path.display(),
             backup_path = %saved.display(),
             "ck-mc: rewrote the user file in the shape of the daemon's managed settings and saved a copy of the original"
         ),
         Rewrite::Refused(why) => tracing::warn!(
+            target: "mc_module::config::managed",
             path = %user_path.display(),
             reason = %why,
             "ck-mc: the user file was not converted to the managed settings' shape"
         ),
         Rewrite::LeftToThePlugin => tracing::warn!(
+            target: "mc_module::config::managed",
             path = %user_path.display(),
             "ck-mc: the user file holds the Magic Context plugin's settings and was left as it is; ck-mc runs on its last approved settings or the defaults"
         ),
@@ -1056,6 +1067,7 @@ fn rewrite_file(user_path: &Path, data_dir: &Path) -> Rewrite {
     }
     for note in &notes {
         tracing::info!(
+            target: "mc_module::config::managed",
             path = %user_path.display(),
             %note,
             "ck-mc: managed settings: user file conversion notice"
@@ -1186,10 +1198,7 @@ impl Loader {
         }
     }
 
-    pub(crate) fn link_fit_project_queue(
-        &self,
-        queue: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) {
+    pub fn link_fit_project_queue(&self, queue: impl Fn(&str) -> bool + Send + Sync + 'static) {
         if let Some(managed) = &self.managed {
             let _ = managed.fit_refresh.queue.set(Box::new(queue));
         }
@@ -1203,8 +1212,8 @@ impl Loader {
             })
     }
 
-    #[cfg(test)]
-    pub(crate) fn fit_project_records(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fit_project_records(&self) -> usize {
         self.managed
             .as_ref()
             .unwrap()
@@ -1215,11 +1224,7 @@ impl Loader {
             .len()
     }
 
-    pub(crate) fn refresh_project_config(
-        &self,
-        handle: &subc_client_rs::ModuleHandle,
-        id: &str,
-    ) -> bool {
+    pub fn refresh_project_config(&self, handle: &subc_client_rs::ModuleHandle, id: &str) -> bool {
         if let Some(managed) = &self.managed {
             let advertised = handle.daemon_supports("config.settings.projects/v1");
             if advertised {
@@ -1238,7 +1243,7 @@ impl Loader {
     /// the SDK's shared 64-slot pool. Use one deadline per project so none of
     /// its requests waits past five seconds from the first wait, even if the
     /// daemon never sends a view.
-    pub(crate) async fn await_catalog_project_config(
+    pub async fn await_catalog_project_config(
         &self,
         handle: &subc_client_rs::ModuleHandle,
         id: &str,
@@ -1281,19 +1286,19 @@ impl Loader {
             .is_some_and(|managed| !managed.projects_unsupported.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn on_config_error(&self, error: &ConfigError) {
+    pub fn on_config_error(&self, error: &ConfigError) {
         if let Some(managed) = &self.managed {
             managed.config_error(error);
         }
     }
 
-    pub(crate) fn on_project_config_error(&self, id: String, error: ConfigError) {
+    pub fn on_project_config_error(&self, id: String, error: ConfigError) {
         if let Some(managed) = &self.managed {
             managed.project_error_and_fit(id, error);
         }
     }
 
-    pub(crate) fn on_project_config_state(&self, id: &str, state: &ConfigState) {
+    pub fn on_project_config_state(&self, id: &str, state: &ConfigState) {
         self.on_config_state(state);
         if let Some(managed) = &self.managed {
             match state {
@@ -1345,6 +1350,7 @@ impl Loader {
         match state {
             ConfigState::Failed { reasons, .. } => {
                 tracing::warn!(
+                    target: "mc_module::config::managed",
                     reasons = %reasons.join("; "),
                     "ck-mc: managed settings: failed"
                 )
@@ -1352,12 +1358,15 @@ impl Loader {
             ConfigState::ConfigGated { refusal, .. }
             | ConfigState::NotDeliveryTarget { refusal, .. }
             | ConfigState::AnchorPending { refusal, .. } => tracing::warn!(
+                target: "mc_module::config::managed",
                 state = %state.as_str(),
                 code = %refusal.code,
                 error = %refusal.message,
                 "ck-mc: managed settings: request was refused"
             ),
-            _ => tracing::info!(state = %state.as_str(), "ck-mc: managed settings: state changed"),
+            _ => {
+                tracing::info!(target: "mc_module::config::managed", state = %state.as_str(), "ck-mc: managed settings: state changed")
+            }
         }
         if let Some(managed) = &self.managed {
             managed.state_arrived(state);

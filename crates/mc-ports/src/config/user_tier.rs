@@ -17,18 +17,18 @@ use std::path::Path;
 
 use serde_json::Value;
 
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 use serde_json::{json, Map};
 
 /// The user tier: the user's settings, in the shape the resolvers read.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct UserTier(Value);
+pub struct UserTier(Value);
 
 impl UserTier {
     /// The user file as this build reads it: `{env:…}` and `{file:…}`
     /// expanded ([`super::expand_user`]), and with managed settings, the
     /// managed shape translated ([`Self::from_managed`]).
-    pub(crate) fn from_file(value: Value, user_path: &Path) -> Self {
+    pub fn from_file(value: Value, user_path: &Path) -> Self {
         let value = super::expand_user(value, user_path);
         #[cfg(feature = "managed-settings")]
         let value = Self::from_managed(value).0;
@@ -42,7 +42,7 @@ impl UserTier {
     }
 
     /// The settings as the resolvers read them.
-    pub(crate) fn value(&self) -> &Value {
+    pub fn value(&self) -> &Value {
         &self.0
     }
 
@@ -59,8 +59,8 @@ impl UserTier {
     /// Settings in the managed shape, translated member by member. A value
     /// that is not in the managed shape passes through as it is, so a file
     /// still in the 0.49 shape reads as before.
-    #[cfg(any(test, feature = "managed-settings"))]
-    pub(crate) fn from_managed(mut value: Value) -> Self {
+    #[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
+    pub fn from_managed(mut value: Value) -> Self {
         normalize_keeper_projects(&mut value);
         let Some(root) = value.as_object_mut() else {
             return Self(Value::Object(Map::new()));
@@ -139,8 +139,8 @@ impl UserTier {
     /// the person chose a threshold shows in the apps' session metadata
     /// (`execute_threshold_source`). The schema's defaults are the
     /// resolvers' own, so leaving them out changes no value.
-    #[cfg(any(test, feature = "managed-settings"))]
-    pub(crate) fn from_view(
+    #[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
+    pub fn from_view(
         effective: &Value,
         sources: &std::collections::BTreeMap<String, subc_client_rs::config::Layer>,
     ) -> Self {
@@ -183,7 +183,7 @@ fn normalize_keeper_projects(value: &mut Value) {
 
 /// Remove from `value` every leaf whose source is the schema's default, and
 /// every object left empty. `false` when nothing at all remains.
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 fn keep_set(
     value: &mut Value,
     path: &str,
@@ -202,14 +202,14 @@ fn keep_set(
     }
 }
 
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 fn union_kind(value: &Value) -> Option<&str> {
     value.get("kind").and_then(Value::as_str)
 }
 
 /// `query_instruction` and `document_prefix`: auto is absent, none is
 /// `false`, text is the text.
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 fn text_choice(section: &mut Map<String, Value>, key: &str) {
     let Some(choice) = section.get(key) else {
         return;
@@ -228,7 +228,7 @@ fn text_choice(section: &mut Map<String, Value>, key: &str) {
 
 /// `api_key`: none is absent, a vault credential is `{vault:<id>}`, the
 /// spelling the resolvers read a vault key from.
-#[cfg(any(test, feature = "managed-settings"))]
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 fn api_key(section: &mut Map<String, Value>) {
     let Some(key) = section.get("api_key") else {
         return;
@@ -245,7 +245,7 @@ fn api_key(section: &mut Map<String, Value>) {
             } else {
                 // Review refuses such an id; were one to arrive anyway, no
                 // key is sent rather than the id as if it were the key.
-                tracing::warn!("ck-mc: an api_key names a vault credential id ck-mc can't read; no key is sent");
+                tracing::warn!(target: "mc_module::config::user_tier", "ck-mc: an api_key names a vault credential id ck-mc can't read; no key is sent");
                 section.remove("api_key");
             }
         }

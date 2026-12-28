@@ -1,155 +1,7 @@
 use super::*;
 use cortexkit_role_budget::{self as contract, CatalogAnswer};
 
-pub(crate) const ALLOW: &str = r#"{"result":{"decision":"allow","hold_id":"example-hold","hold_expires_at_ms":1767342600000}}"#;
-pub(crate) const REFUSE: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"project","period":"day","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
-
-pub(crate) const REFUSE_OVERALL: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"overall","period":"month","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
-pub(crate) const REFUSE_CREDENTIAL: &str = r#"{"result":{"decision":"refuse","limit":{"scope":"sign_in","id":"apikey:voyage","period":"day","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":1767398400000}}}"#;
-
-pub(crate) enum Answer {
-    Reply(&'static str),
-    Absent,
-    Down,
-    Hang,
-}
-
-struct Tracker {
-    seen: mpsc::UnboundedSender<Value>,
-    answers: Mutex<VecDeque<Answer>>,
-    installed: Option<CatalogAnswer>,
-}
-
-#[async_trait::async_trait]
-impl budget::Route for Tracker {
-    async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, budget::RouteFailure> {
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        self.seen.send(body.clone()).unwrap();
-        if body["method"] == "budget.release" {
-            return Ok(br#"{"result":{"released":true}}"#.to_vec());
-        }
-        let answer = self
-            .answers
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("extra verdict call");
-        match answer {
-            Answer::Reply(bytes) => Ok(bytes.as_bytes().to_vec()),
-            Answer::Absent => Err(budget::RouteFailure::NotInstalled),
-            Answer::Down => Err(budget::RouteFailure::Unavailable),
-            Answer::Hang => std::future::pending().await,
-        }
-    }
-
-    async fn tracker(&self) -> Option<CatalogAnswer> {
-        self.installed
-    }
-}
-
-/// A tracker from before it said whether limits exist.
-pub(crate) fn tracker(
-    reporter: &Reporter,
-    answers: impl IntoIterator<Item = Answer>,
-) -> mpsc::UnboundedReceiver<Value> {
-    tracker_that(
-        reporter,
-        Some(CatalogAnswer::CompleteWithoutProvider),
-        answers,
-    )
-}
-
-/// `installed` is what the service says about a tracker that knows the word.
-pub(crate) fn tracker_that(
-    reporter: &Reporter,
-    installed: Option<CatalogAnswer>,
-    answers: impl IntoIterator<Item = Answer>,
-) -> mpsc::UnboundedReceiver<Value> {
-    let (seen, requests) = mpsc::unbounded_channel();
-    reporter.bind_budget(Tracker {
-        seen,
-        answers: Mutex::new(answers.into_iter().collect()),
-        installed,
-    });
-    requests
-}
-
-#[test]
-fn all_tracker_samples_decode_with_the_wire_types() {
-    use contract::{CardPolicy, Verdict};
-    macro_rules! sample {
-        ($name:literal) => {
-            serde_json::from_str::<Value>(include_str!(concat!(
-                "../../../testdata/budget-card-never-v1/",
-                $name,
-                ".json"
-            )))
-            .unwrap()
-        };
-    }
-    let original = sample!("role-budget-verdict-request-card-never");
-    let request = contract::validate_verdict_request(&original).unwrap();
-    assert_eq!(request.card, Some(CardPolicy::Never));
-    let original = sample!("role-budget-verdict-refuse-card-never");
-    let upstream = json!({"result":original});
-    assert!(matches!(
-        budget::decode(&upstream.to_string().into_bytes()),
-        Ok(Verdict::Refuse { .. })
-    ));
-    let allow = sample!("allow-with-hold");
-    let linked = sample!("ingest-linked-spend");
-    let release = sample!("release-hold");
-    for (sample, decision, card) in [
-        (allow.clone(), "allow", Some(CardPolicy::Never)),
-        (sample!("refuse-no-card"), "refuse", Some(CardPolicy::Never)),
-        (
-            sample!("refuse-at-limit"),
-            "refuse",
-            Some(CardPolicy::Never),
-        ),
-        (sample!("pending-without-policy"), "pending", None),
-    ] {
-        assert_eq!(sample["request"]["method"], contract::VERDICT);
-        let req = contract::validate_verdict_request(&sample["request"]["params"]).unwrap();
-        assert!(req.agent_id.is_none());
-        assert_eq!(req.card, card);
-        let verdict = budget::decode(sample["reply"].to_string().as_bytes()).unwrap();
-        assert_eq!(serde_json::to_value(verdict).unwrap()["decision"], decision);
-    }
-    for sample in [
-        sample!("malformed-unknown-card"),
-        sample!("malformed-media-card"),
-    ] {
-        let request = contract::validate_verdict_request(&sample["request"]["params"]);
-        assert_eq!(request.unwrap_err().field, "card");
-        // An established route returns these ErrorBody samples outside the reply envelope.
-        let error: subc_protocol::ErrorBody =
-            serde_json::from_value(sample["reply"].clone()).unwrap();
-        assert_eq!(
-            budget::too_old(&error.code, error.detail.as_ref()),
-            Some(budget::TooOld::Card)
-        );
-    }
-    assert_eq!(release["request"]["method"], contract::RELEASE);
-    let req: contract::ReleaseRequest =
-        serde_json::from_value(release["request"]["params"].clone()).unwrap();
-    assert_eq!(req.hold_id, allow["reply"]["result"]["hold_id"]);
-    assert!(
-        contract::decode_release_reply(release["reply"].to_string().as_bytes())
-            .unwrap()
-            .released
-    );
-    assert_eq!(linked["request"]["method"], INGEST);
-    let report: Report = serde_json::from_value(linked["request"]["params"].clone()).unwrap();
-    assert_eq!(
-        report.budget_request_id.as_deref(),
-        allow["request"]["params"]["request_id"].as_str()
-    );
-    assert!(matches!(
-        Delivery::reply(linked["reply"].to_string().as_bytes()),
-        Delivery::Delivered
-    ));
-}
+pub(crate) use crate::spend::test_support::*;
 
 #[tokio::test]
 async fn allow_makes_both_calls_and_ingests_their_matching_request_ids() {
@@ -469,14 +321,14 @@ fn unpriced_samples_read_as_the_tracker_and_this_module_mean_them() {
             contract::decode_verdict_ask(&sample["request"]["params"]).unwrap(),
             contract::VerdictAsk::Unpriced(_)
         ));
-        let verdict = budget::decode(sample["reply"].to_string().as_bytes()).unwrap();
+        let verdict = decode_verdict(sample["reply"].to_string().as_bytes()).unwrap();
         assert_eq!(serde_json::to_value(verdict).unwrap()["decision"], decision);
     }
     let refused = sample!("malformed-null-estimate");
     let error: subc_protocol::ErrorBody = serde_json::from_value(refused["reply"].clone()).unwrap();
     assert_eq!(
-        budget::too_old(&error.code, error.detail.as_ref()),
-        Some(budget::TooOld::NoEstimate)
+        too_old(&error.code, error.detail.as_ref()),
+        Some(TooOld::NoEstimate)
     );
 }
 

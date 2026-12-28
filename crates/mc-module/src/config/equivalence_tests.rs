@@ -6,8 +6,7 @@
 use serde_json::{json, Value};
 use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
 
-use super::convert_tests::convert;
-use super::UserTier;
+use crate::config::{convert_tests::convert, UserTier};
 use crate::pass::Settings;
 use crate::vault::Vault;
 
@@ -55,7 +54,7 @@ pub(super) fn assert_same(actual: &Settings, expected: &Settings, case: &str) {
 /// The effective view the daemon delivers for `user`, converted to a
 /// `UserTier`.
 fn delivered(user: &Value) -> UserTier {
-    let tuple = super::review::schema()
+    let tuple = crate::config::review::schema()
         .review_tuple(
             &[LayerValue::new(Layer::User, user.clone())],
             &ValidationContext::new("magic-context", None),
@@ -98,7 +97,7 @@ const MODELS: [&str; 4] = [
 fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
     let vault = Vault::none();
     let path = std::path::Path::new("/settings/magic-context.jsonc");
-    for (name, file) in super::convert_tests::corpus() {
+    for (name, file) in crate::config::convert_tests::corpus() {
         let (converted, _) = convert(&file);
         let readers = [
             ("as delivered", delivered(&converted)),
@@ -111,9 +110,14 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
             for project in projects() {
                 for model in MODELS {
                     let case = format!("{name}, {how}, project {project}, {model}");
-                    let expected =
-                        super::resolve_tiers(Some(&file), Some(&project), model, 200_000, &vault);
-                    let actual = super::resolve_tiers(
+                    let expected = crate::config::test_support::resolve_tiers(
+                        Some(&file),
+                        Some(&project),
+                        model,
+                        200_000,
+                        &vault,
+                    );
+                    let actual = crate::config::test_support::resolve_tiers(
                         Some(tier.value()),
                         Some(&project),
                         model,
@@ -123,8 +127,8 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
                     assert_same(&actual, &expected, &case);
                 }
                 assert_eq!(
-                    super::catalog_config(Some(tier.value()), &[&project], path),
-                    super::catalog_config(Some(&file), &[&project], path),
+                    crate::config::catalog_config_for_test(Some(tier.value()), &[&project], path),
+                    crate::config::catalog_config_for_test(Some(&file), &[&project], path),
                     "{name}, {how}, project {project}"
                 );
             }
@@ -143,10 +147,10 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
 /// shape, such as a 0.49 `git:` identity, since no project carries it.
 fn dreamer(user: &Value) -> Option<(u64, Vec<bool>, Vec<String>)> {
     let candidates = ["pj-0000000000000001", "pj-ffffffffffffffff"];
-    let installed = super::review::declared_task_kinds();
-    super::dreamer_settings(Some(user)).map(|settings| {
+    let installed = crate::config::review::declared_task_kinds();
+    crate::config::test_support::dreamer_settings(Some(user)).map(|settings| {
         let schedules =
-            super::nightly_tasks::TASK_KINDS
+            crate::config::test_support::TASK_KINDS
                 .iter()
                 .filter(|kind| installed.contains(**kind))
                 .map(|kind| {
@@ -171,10 +175,16 @@ fn a_number_keep_reasoning_tokens_survives_a_projects_map_once_converted() {
     let vault = Vault::none();
     let file = json!({"keep_reasoning_tokens": 4000});
     let project = json!({"keep_reasoning_tokens": {"anthropic/*": 8000}});
-    let today = super::resolve_tiers(Some(&file), Some(&project), "openai/gpt-5", 200_000, &vault);
+    let today = crate::config::test_support::resolve_tiers(
+        Some(&file),
+        Some(&project),
+        "openai/gpt-5",
+        200_000,
+        &vault,
+    );
     assert_eq!(today.keep_reasoning_tokens, 10_000);
     let converted = delivered(&convert(&file).0);
-    let managed = super::resolve_tiers(
+    let managed = crate::config::test_support::resolve_tiers(
         Some(converted.value()),
         Some(&project),
         "openai/gpt-5",
@@ -183,7 +193,7 @@ fn a_number_keep_reasoning_tokens_survives_a_projects_map_once_converted() {
     );
     assert_eq!(managed.keep_reasoning_tokens, 4000);
     // The project's own model still gets the project's value either way.
-    let anthropic = super::resolve_tiers(
+    let anthropic = crate::config::test_support::resolve_tiers(
         Some(converted.value()),
         Some(&project),
         "anthropic/claude-opus-5-5",
@@ -205,10 +215,22 @@ fn whether_the_person_set_a_threshold_shows_the_same_in_both_builds() {
         let tier = delivered(&converted);
         for model in MODELS {
             assert_eq!(
-                super::resolve_tiers(Some(tier.value()), None, model, 200_000, &vault)
-                    .execute_threshold_source,
-                super::resolve_tiers(Some(&file), None, model, 200_000, &vault)
-                    .execute_threshold_source,
+                crate::config::test_support::resolve_tiers(
+                    Some(tier.value()),
+                    None,
+                    model,
+                    200_000,
+                    &vault
+                )
+                .execute_threshold_source,
+                crate::config::test_support::resolve_tiers(
+                    Some(&file),
+                    None,
+                    model,
+                    200_000,
+                    &vault
+                )
+                .execute_threshold_source,
                 "{file}, {model}"
             );
         }

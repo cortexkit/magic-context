@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::embedding::circuit_tests::Endpoint;
-use crate::spend::tests::verdicts::{tracker, Answer, ALLOW};
+use crate::spend::test_support::{tracker, Answer, ALLOW};
 use crate::spend::{Context, Reporter, Retrieval};
 use crate::vault::{ApiKey, Vault};
 

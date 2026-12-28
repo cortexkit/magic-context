@@ -37,7 +37,7 @@ pub struct Route {
 
 /// Memory belongs to the project the runner names for the chat, by its root
 /// folder. The chat's working folder is used only when no project is named.
-pub(crate) fn memory_folder<'a>(
+pub fn memory_folder<'a>(
     project: Option<&'a Project>,
     workdir: Option<&'a str>,
 ) -> Option<&'a str> {

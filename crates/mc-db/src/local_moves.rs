@@ -106,6 +106,14 @@ impl SetupMoves {
         }
         Ok(Self(records))
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn lookup_for_test(
+        at: &SessionRef,
+        read: impl FnMut(&str) -> Result<Option<Value>, String>,
+    ) -> Result<Self, String> {
+        Self::lookup(at, read)
+    }
 }
 
 pub fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {

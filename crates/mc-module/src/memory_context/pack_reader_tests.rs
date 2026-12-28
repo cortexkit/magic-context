@@ -3,8 +3,12 @@ use std::path::{Path, PathBuf};
 use cortexkit_agent_identity::{ProjectPack, ProjectPackDependency};
 use serde_json::json;
 
-use super::*;
+use crate::memory_context::*;
+use crate::memory_profile::resolve;
 use crate::summary::prompts::SummaryPrompts;
+use cortexkit_project_identity::{Presence, RefusalCode};
+use cortexkit_role_compaction::read::SessionRef;
+use serde_json::Value;
 
 const CONTEXT: &str = "memory-context-v1";
 const PACK: &str = "memory-pack-v1";

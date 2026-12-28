@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::memory_levels::Authority;
 use crate::memory_writes::{self, SaveLevel, Writer};
+use crate::ports_joined_tests::workspace_members::answer;
 use crate::summary::run::session_class_tests::Client;
-use crate::workspace_members::tests::answer;
 
 pub(super) const PROJECT: &str = "project";
 /// The second turn's child: the first turn's.

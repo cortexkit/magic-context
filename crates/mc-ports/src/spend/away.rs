@@ -169,7 +169,7 @@ async fn retried<I: Send + 'static, T: Send + 'static>(
             Err(error) => error.to_string(),
         };
         if backoff == RETRY_FIRST {
-            tracing::warn!(%error, "ck-mc: what is known about spending limits could not be read or saved; trying again");
+            tracing::warn!(target: "mc_module::spend::away", %error, "ck-mc: what is known about spending limits could not be read or saved; trying again");
         }
         tokio::time::sleep(backoff).await;
         backoff = (2 * backoff).min(RETRY_MAX);

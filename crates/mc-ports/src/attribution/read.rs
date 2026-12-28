@@ -25,7 +25,7 @@ use subc_protocol::{ErrorBody, Principal};
 use crate::context_db::ContextDb;
 
 /// The read's method name.
-pub(crate) const METHOD: &str = "attribution.read";
+pub const METHOD: &str = "attribution.read";
 /// The one module admitted to the read.
 pub(crate) const READER: &str = "astrocyte";
 /// The page size when the request names none.
@@ -38,7 +38,7 @@ pub(crate) const CALLER_NOT_ADMITTED: &str = "caller_not_admitted";
 
 /// Whether `body` is a request for this read. A body that isn't JSON, or
 /// names another method, is not.
-pub(crate) fn requested(body: &[u8]) -> bool {
+pub fn requested(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|request| {
@@ -52,7 +52,7 @@ pub(crate) fn requested(body: &[u8]) -> bool {
 
 /// Admit the daemon-attested `reserved:astrocyte` and refuse every other
 /// caller.
-pub(crate) fn admit(principal: &Principal) -> Result<(), ErrorBody> {
+pub fn admit(principal: &Principal) -> Result<(), ErrorBody> {
     if matches!(principal, Principal::Reserved { module_id } if module_id == READER) {
         Ok(())
     } else {
@@ -114,14 +114,14 @@ fn page_of(request: &Value) -> Result<Page, ErrorBody> {
 
 /// One admitted read of `body`: the page in the management envelope,
 /// `{"result": {facts, next, through}}`.
-pub(crate) fn handle(db: Option<&ContextDb>, body: &[u8]) -> Result<Value, ErrorBody> {
+pub fn handle(db: Option<&ContextDb>, body: &[u8]) -> Result<Value, ErrorBody> {
     let request: Value = serde_json::from_slice(body).map_err(|_| invalid("request"))?;
     let page = page_of(&request)?;
     let db = db.ok_or_else(unavailable)?;
     let result = db
         .with_search_reader(|conn, _| read(conn, &page))
         .map_err(|error| {
-            tracing::warn!(method = %METHOD, %error, "ck-mc: attribution method failed");
+            tracing::warn!(target: "mc_module::attribution::read", method = %METHOD, %error, "ck-mc: attribution method failed");
             unavailable()
         })?;
     Ok(json!({ "result": result }))

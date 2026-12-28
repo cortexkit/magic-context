@@ -29,14 +29,14 @@ const CAPACITY: usize = 64;
 
 /// A project of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Member {
+pub struct Member {
     pub project_id: String,
     pub name: String,
 }
 
 /// A workspace and its projects.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkspaceMembers {
+pub struct WorkspaceMembers {
     pub workspace_id: String,
     /// The workspace's display name.
     pub name: String,
@@ -46,7 +46,7 @@ pub(crate) struct WorkspaceMembers {
 
 /// What Entorhinal says about one workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Lookup {
+pub enum Lookup {
     Members(Arc<WorkspaceMembers>),
     /// Entorhinal answered and lists no such workspace.
     Unknown,
@@ -65,7 +65,7 @@ fn identity() -> SessionRef {
 /// Ask Entorhinal for its projects, under `identity`: every project, or
 /// only those of `workspace`. `None` when it doesn't answer within
 /// [`DEADLINE`], refuses, or answers something that doesn't decode.
-pub(crate) async fn enumerate<C: RunnerClient>(
+pub async fn enumerate<C: RunnerClient>(
     client: &C,
     identity: &SessionRef,
     workspace: Option<&str>,
@@ -87,7 +87,7 @@ pub(crate) async fn enumerate<C: RunnerClient>(
 
 /// `workspace` as `reply` lists it. Only local projects count: a remote
 /// reference names another machine's project.
-pub(crate) fn members_of(reply: &EnumerateReply, workspace: &str) -> Lookup {
+pub fn members_of(reply: &EnumerateReply, workspace: &str) -> Lookup {
     let Some(listed) = reply
         .workspaces
         .iter()
@@ -125,7 +125,7 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, Lookup)>> {
 
 /// The workspace `workspace` and its projects, as Entorhinal lists them now
 /// or listed them recently.
-pub(crate) async fn workspace_members<C: RunnerClient>(client: &C, workspace: &str) -> Lookup {
+pub async fn workspace_members<C: RunnerClient>(client: &C, workspace: &str) -> Lookup {
     let now = Instant::now();
     if let Some((read, lookup)) = cache().lock().expect("workspace cache").get(workspace) {
         let keep = if *lookup == Lookup::NotAnswering {
@@ -158,7 +158,7 @@ pub(crate) async fn workspace_members<C: RunnerClient>(client: &C, workspace: &s
 /// Whether Entorhinal lists `project` in `workspace` now; `None` when it
 /// doesn't answer. It is asked anew each time: the kept answer can be ten
 /// minutes old, too old for a write that depends on the membership.
-pub(crate) async fn is_member<C: RunnerClient>(
+pub async fn is_member<C: RunnerClient>(
     client: &C,
     workspace: &str,
     project: &str,
@@ -172,7 +172,3 @@ pub(crate) async fn is_member<C: RunnerClient>(
         Lookup::Unknown | Lookup::NotAnswering => false,
     })
 }
-
-#[cfg(test)]
-#[path = "workspace_members_tests.rs"]
-pub(crate) mod tests;

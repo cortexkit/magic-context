@@ -1,5 +1,5 @@
 //! The settings schema ck-mc declares names the nightly tasks of the installed
-//! memory packs ([`super::review::settings_schema`]) as a closed group, and
+//! memory packs ([`crate::config::review::settings_schema`]) as a closed group, and
 //! the startup conversion removes the settings of any other task from the
 //! user file, so the file always fits the schema.
 
@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use serde_json::{json, Value};
 use subc_config::{Layer, LayerValue, Schema, ValidationContext};
 
-use super::convert::{convert_0_49, convert_with_tasks};
-use super::edit::{apply, Edit};
-use super::review::{catalog_value, settings_schema};
+use crate::config::convert::{convert_0_49, convert_with_tasks};
+use crate::config::edit::{apply, Edit};
+use crate::config::review::{catalog_value, settings_schema};
 
 fn kinds(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
@@ -184,7 +184,7 @@ fn the_declared_tasks_follow_the_installed_packs() {
 fn every_kind_ck_mc_knows_has_settings() {
     assert_eq!(
         named(catalog_value()),
-        kinds(&super::nightly_tasks::TASK_KINDS),
+        kinds(&crate::config::test_support::TASK_KINDS),
         "the asset has settings for every task kind a pack may declare"
     );
     let tasks = &catalog_value()["properties"]["dreamer"]["properties"]["tasks"];
@@ -206,7 +206,7 @@ fn assert_schedule_hints(case: &str, schema: &Value, expected: &[&str]) {
                     found.insert(path.to_owned());
                 }
                 for (key, child) in object {
-                    collect(child, &super::edit::child(path, key), found);
+                    collect(child, &crate::config::edit::child(path, key), found);
                 }
             }
             Value::Array(children) => {
@@ -235,9 +235,13 @@ fn task_schedule_display_hint_inventory_is_exact() {
     assert_schedule_hints(
         "static catalog",
         catalog_value(),
-        &super::nightly_tasks::TASK_KINDS,
+        &crate::config::test_support::TASK_KINDS,
     );
-    assert_schedule_hints("bundled packs", super::review::schema_value(), &SWE_1_3);
+    assert_schedule_hints(
+        "bundled packs",
+        crate::config::review::schema_value(),
+        &SWE_1_3,
+    );
     let extra = [SWE_1_3.as_slice(), &["verify"]].concat();
     assert_schedule_hints("one extra kind", &settings_schema(&kinds(&extra)), &extra);
     assert_schedule_hints("no kinds", &settings_schema(&BTreeSet::new()), &[]);
@@ -299,17 +303,24 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
 #[test]
 fn only_kinds_with_settings_change_the_declared_tasks() {
     let with = |more: &[&str]| kinds(&[SWE_1_3.as_slice(), more].concat());
-    assert!(!super::review::names_other_tasks(&with(&[])));
-    assert!(!super::review::names_other_tasks(&with(&["unheard-of"])));
-    assert!(super::review::names_other_tasks(&with(&["verify"])));
-    assert!(super::review::names_other_tasks(&kinds(&SWE_1_3[1..])));
+    assert!(!crate::config::review::names_other_tasks(&with(&[])));
+    assert!(!crate::config::review::names_other_tasks(&with(&[
+        "unheard-of"
+    ])));
+    assert!(crate::config::review::names_other_tasks(&with(&["verify"])));
+    assert!(crate::config::review::names_other_tasks(&kinds(
+        &SWE_1_3[1..]
+    )));
 }
 
 #[test]
 fn the_startup_conversion_removes_the_tasks_no_installed_pack_runs() {
     // Without a recorded install (as in tests) the declared schema names the
     // bundled packs' kinds, and the conversion keeps exactly those.
-    assert_eq!(super::review::declared_task_kinds(), kinds(&SWE_1_3));
+    assert_eq!(
+        crate::config::review::declared_task_kinds(),
+        kinds(&SWE_1_3)
+    );
     let file = leftovers();
     let (edits, notes) = convert_0_49(&file);
     assert_eq!(
@@ -354,7 +365,7 @@ fn the_startup_conversion_removes_the_tasks_no_installed_pack_runs() {
 /// them, the converted file gets a valid view, and the tasks never run.
 #[test]
 fn leftover_task_schedules_are_removed_and_never_run() {
-    let schema = super::review::schema();
+    let schema = crate::config::review::schema();
     let user = leftovers();
     let refusal = schema
         .review_tuple(&[LayerValue::new(Layer::User, user.clone())], &context())
@@ -366,7 +377,7 @@ fn leftover_task_schedules_are_removed_and_never_run() {
         "{refusal:?}"
     );
 
-    let (converted, _, _) = convert(&user, &super::review::declared_task_kinds());
+    let (converted, _, _) = convert(&user, &crate::config::review::declared_task_kinds());
     let tuple = schema
         .review_tuple(
             &[LayerValue::new(Layer::User, converted.clone())],
@@ -380,7 +391,7 @@ fn leftover_task_schedules_are_removed_and_never_run() {
         );
     }
     assert_eq!(
-        super::review::checks(&tuple.effective, std::path::Path::new("user.jsonc")),
+        crate::config::review::checks(&tuple.effective, std::path::Path::new("user.jsonc")),
         vec![]
     );
 
@@ -392,8 +403,8 @@ fn leftover_task_schedules_are_removed_and_never_run() {
         vec![],
         subc_client_rs::config::ConfigStatus::Active,
     );
-    let tier = super::UserTier::from_view(&view.effective, &view.sources);
-    let settings = super::dreamer_settings(Some(tier.value())).unwrap();
+    let tier = crate::config::UserTier::from_view(&view.effective, &view.sources);
+    let settings = crate::config::test_support::dreamer_settings(Some(tier.value())).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = crate::context_db::ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
     let engine = crate::dreamer::engine::Engine::new("test", crate::dreamer::tasks());

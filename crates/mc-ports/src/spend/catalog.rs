@@ -17,7 +17,7 @@ use tokio::time::Instant;
 mod latch;
 use latch::{LatchStore, Withdrawal};
 
-pub(crate) const MODULE: &str = "fusiform";
+pub const MODULE: &str = "fusiform";
 const VOYAGE: &str = "voyage";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,18 +25,18 @@ const TRUST_INTERVAL: Duration = Duration::from_secs(1);
 const TRUST_DEADLINE: Duration = Duration::from_millis(150);
 
 #[async_trait::async_trait]
-pub(crate) trait Route: Send + Sync + 'static {
+pub trait Route: Send + Sync + 'static {
     async fn read(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, ReadFailure>;
 }
 
 #[derive(Debug)]
-pub(crate) enum ReadFailure {
+pub enum ReadFailure {
     Unavailable,
     Withdrawn(Option<String>),
 }
 
 impl ReadFailure {
-    pub(crate) fn refused(code: &str, detail: Option<Value>) -> Self {
+    pub fn refused(code: &str, detail: Option<Value>) -> Self {
         if code == CODE_CATALOG_WITHDRAWN {
             let id = detail
                 .and_then(|detail| serde_json::from_value::<CatalogWithdrawnDetail>(detail).ok())
@@ -212,6 +212,7 @@ impl Catalog {
                 drop(state);
                 if first {
                     tracing::warn!(
+                        target: "mc_module::spend::catalog",
                         model,
                         reason = fallback.reason(),
                         "ck-mc: no Voyage price is known; spending checks go out without one"
@@ -311,7 +312,7 @@ impl Catalog {
                 prices,
             });
             if std::mem::take(&mut state.withdrawal_reported) {
-                tracing::info!("ck-mc: using Voyage prices again after Model Catalog recovery");
+                tracing::info!(target: "mc_module::spend::catalog", "ck-mc: using Voyage prices again after Model Catalog recovery");
             }
         }
     }
@@ -396,6 +397,7 @@ impl Catalog {
         }
         if !state.withdrawal_reported {
             tracing::warn!(
+                target: "mc_module::spend::catalog",
                 "ck-mc: stopped using Voyage prices because Model Catalog was withdrawn"
             );
             state.withdrawal_reported = true;
@@ -442,10 +444,11 @@ impl Catalog {
             if unreadable != state.unreadable_reported {
                 if unreadable {
                     tracing::warn!(
+                        target: "mc_module::spend::catalog",
                         "ck-mc: cannot verify Model Catalog trust; using the fixed Voyage estimate"
                     );
                 } else {
-                    tracing::info!("ck-mc: can verify Model Catalog trust again");
+                    tracing::info!(target: "mc_module::spend::catalog", "ck-mc: can verify Model Catalog trust again");
                 }
                 state.unreadable_reported = unreadable;
             }

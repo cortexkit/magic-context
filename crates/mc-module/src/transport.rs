@@ -6125,7 +6125,12 @@ mod attribution_read_tests {
         let head = SessionRef::new("broca", "pi", "head");
         let purpose = crate::attribution::Purpose::summary(&head, None, None);
         for name in ["head:mc-summary:a", "head:mc-summary:b"] {
-            crate::attribution::tests::put(&db, &SessionRef::new("broca", "pi", name), &purpose, 1);
+            crate::attribution::test_support::put(
+                &db,
+                &SessionRef::new("broca", "pi", name),
+                &purpose,
+                1,
+            );
         }
         let handler = handler(Some(db));
         bind(

@@ -4,10 +4,12 @@
 use serde_json::{json, Value};
 
 use super::convert::convert_0_49;
-use super::edit::{apply, Edit};
+use super::edit::apply;
+#[cfg(test)]
+use super::edit::Edit;
 
 /// The file after conversion, and the notes.
-pub(super) fn convert(file: &Value) -> (Value, Vec<String>) {
+pub fn convert(file: &Value) -> (Value, Vec<String>) {
     let (edits, notes) = convert_0_49(file);
     let text = apply(&file.to_string(), &edits).expect("the edits apply");
     (
@@ -19,7 +21,7 @@ pub(super) fn convert(file: &Value) -> (Value, Vec<String>) {
 /// Real-looking 0.49 user files, by name. Each is something a person could
 /// have in `~/.config/cortexkit/magic-context.jsonc` today, and none holds a
 /// value the converter can't convert (a literal key, `{env:…}`).
-pub(super) fn corpus() -> Vec<(&'static str, Value)> {
+pub fn corpus() -> Vec<(&'static str, Value)> {
     vec![
         ("empty", json!({})),
         (

@@ -8,10 +8,7 @@ type Reply = Option<(u16, &'static str, bool)>;
 /// Let real loopback I/O progress on a paused runtime without automatically
 /// spending a request's deadline while waiting for the OS. A blocking task
 /// holds the clock; the test can still explicitly advance product timers.
-pub(crate) async fn without_auto_advance<T>(
-    what: &str,
-    work: impl std::future::Future<Output = T>,
-) -> T {
+pub async fn without_auto_advance<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (expired, watchdog) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
@@ -32,10 +29,7 @@ pub(crate) async fn without_auto_advance<T>(
 /// The same for work that also waits for short timers of its own: the clock
 /// runs at most twenty times as fast as real time, so it can't jump to a
 /// distant deadline while real threads still work.
-pub(crate) async fn with_running_clock<T>(
-    what: &str,
-    work: impl std::future::Future<Output = T>,
-) -> T {
+pub async fn with_running_clock<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
     without_auto_advance(what, async {
         tokio::pin!(work);
         loop {
@@ -50,9 +44,9 @@ pub(crate) async fn with_running_clock<T>(
 }
 
 /// A real endpoint that can stall before headers or after sending headers.
-pub(crate) struct Endpoint {
-    pub(crate) url: String,
-    pub(crate) connections: Arc<AtomicUsize>,
+pub struct Endpoint {
+    pub url: String,
+    pub connections: Arc<AtomicUsize>,
     reply: Arc<Mutex<Reply>>,
     accepted: tokio::sync::mpsc::UnboundedReceiver<()>,
     task: tokio::task::JoinHandle<()>,
@@ -67,7 +61,7 @@ fn endpoint_url(addr: SocketAddr) -> String {
 }
 
 impl Endpoint {
-    pub(crate) async fn hanging() -> Self {
+    pub async fn hanging() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Self::serve(listener)
     }
@@ -115,26 +109,26 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn provider(&self) -> Provider {
+    pub fn provider(&self) -> Provider {
         Provider::for_test(&self.url, "test-model")
             .with_timeouts_for_test(Duration::from_millis(100), Duration::from_millis(100))
     }
 
-    pub(crate) async fn request_seen(&mut self) {
+    pub async fn request_seen(&mut self) {
         tokio::time::timeout(Duration::from_secs(2), self.accepted.recv())
             .await
             .unwrap()
             .unwrap();
     }
 
-    pub(crate) async fn read_request(&mut self) {
+    pub async fn read_request(&mut self) {
         self.accepted
             .recv()
             .await
             .expect("HTTP fixture stopped reading");
     }
 
-    pub(crate) fn respond(&self, status: u16, body: &'static str, stalled: bool) {
+    pub fn respond(&self, status: u16, body: &'static str, stalled: bool) {
         *self.reply.lock().unwrap() = Some((status, body, stalled));
     }
 }
@@ -145,6 +139,7 @@ impl Drop for Endpoint {
     }
 }
 
+#[cfg(test)]
 const VALID: &str = r#"{"model":"test-model","data":[{"embedding":[1,0]}]}"#;
 
 #[tokio::test(start_paused = true)]
