@@ -781,7 +781,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 
 **Start with `ck doctor`.** Run it, and every other `ck` command on this page, in a terminal on the computer where CortexKit runs. It inspects Magic Context's files without changing them. Most of its store checks need Magic Context to be stopped; while it runs, doctor says the stores are in use and reports what it can read from disk.
 
-To look for damage inside the store files, stop Magic Context and run `ck doctor --full`. This can take several minutes if your stores are large.
+To look for damage inside the store files, stop Magic Context with `ck module stop magic-context`, run `ck doctor --full`, and start it again with `ck module start magic-context`. With large stores the check can take several minutes.
 
 | `ck doctor` says | What it means | What to do |
 | --- | --- | --- |
