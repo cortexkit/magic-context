@@ -309,6 +309,8 @@ mod tests {
         let mut folders = vec![
             root.join("src"),
             root.join("../mc-db/src"),
+            root.join("../mc-ports/src"),
+            root.join("../mc-search/src"),
             module.join("src"),
             module.join("tests"),
         ];

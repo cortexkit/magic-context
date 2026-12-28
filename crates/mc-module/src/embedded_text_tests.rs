@@ -211,12 +211,14 @@ pub(crate) fn rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-pub(crate) fn shipped_source_roots() -> [PathBuf; 3] {
+pub(crate) fn shipped_source_roots() -> [PathBuf; 5] {
     let module = Path::new(env!("CARGO_MANIFEST_DIR"));
     [
         module.join("src"),
         module.join("../mc-base/src"),
         module.join("../mc-db/src"),
+        module.join("../mc-ports/src"),
+        module.join("../mc-search/src"),
     ]
 }
 

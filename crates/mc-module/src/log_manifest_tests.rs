@@ -5,7 +5,7 @@ use std::path::Path;
 use cortexkit_doctor::{LogSource, Manifest, ModuleId};
 use cortexkit_log_manifest::{generate, Diagnostic, ManifestMetadata};
 
-const CRATES: &[&str] = &["mc-module", "mc-base", "mc-db"];
+const CRATES: &[&str] = &["mc-module", "mc-base", "mc-db", "mc-ports", "mc-search"];
 
 fn copy_sources(src: &Path, dst: &Path, crate_root: bool) {
     fs::create_dir_all(dst).unwrap();

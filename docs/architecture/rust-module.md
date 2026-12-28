@@ -19,7 +19,7 @@ Two read-only services answer other modules without touching a session's work: a
 
 ## Where the code is
 
-Paths are under `crates/mc-module/src/` unless a crate is named explicitly. `mc-module` serves the daemon and re-exports its database and shared utilities. `mc-db` owns the context store, migrations and memory writers; it uses `mc-base` for text, token, clock, and storage utilities. Neither lower crate depends on `mc-module`.
+Paths are under `crates/mc-module/src/` unless a crate is named explicitly. `mc-module` serves the daemon and re-exports the lower crates. `mc-search` owns search, message indexing and upkeep; `mc-ports` owns settings and the runner, service and provider interfaces they use. `mc-db` owns the context store, migrations and memory writers; it uses `mc-base` for text, token, clock, and storage utilities. A lower crate never depends on a higher one.
 
 | File | Role |
 |---|---|
@@ -31,12 +31,12 @@ Paths are under `crates/mc-module/src/` unless a crate is named explicitly. `mc-
 | `view_builder.rs` | Builds the next view from the previous one and checks it with the functions the runner uses (`cortexkit-compaction-view`), so ck-mc never publishes a view the runner would refuse. |
 | `index.rs` | A compact index of the transcript from the last cut on. It grows from notices and reads; ck-mc never walks the whole conversation per step. |
 | `summary/` | The summarizer: trigger, chunking, prompt, validation, the history head (`head.rs`), and the two-pass run that reconciles new facts with the project's memories (`two_pass/`). |
-| `reduce.rs`, `expand.rs`, `notes.rs`, `memory_tool.rs`, `search/` | The five tools. Argument rules and reply text are the TypeScript tools', so an agent reads the same in both. |
+| `reduce.rs`, `expand.rs`, `notes.rs`, `memory_tool.rs`, `mc-search/src/search/` | The five tools. Argument rules and reply text are the TypeScript tools', so an agent reads the same in both. |
 | `nudges.rs` | Reminders to call `ctx_reduce`. |
 | `store.rs`, `store_text.rs` | ck-mc's own store, `sessions.db`. |
 | `mc-db/src/context_db.rs` | Access to `mc.db`, the module's knowledge and history store. |
-| `memory_context/`, `memory_sync/`, `mc-db/src/memory_profile/`, `mc-db/src/workspace.rs` | A session's project, workspace and memory profile; sync of new memories to the backup service. |
-| `upkeep.rs`, `embedding.rs`, `mc-db/src/chunk_embedding.rs` | Background project work: memory and commit vectors, commit indexing. |
+| `mc-ports/src/memory_context/`, `memory_sync/`, `mc-db/src/memory_profile/`, `mc-db/src/workspace.rs` | A session's project, workspace and memory profile; sync of new memories to the backup service. |
+| `mc-search/src/upkeep.rs`, `mc-ports/src/embedding.rs`, `mc-db/src/chunk_embedding.rs` | Background project work: memory and commit vectors, commit indexing. |
 | `signed_floor.rs`, `move_floor.rs` | Two entries a view must respect. The signed floor: some models sign their reasoning against the bytes before it, so the runner strips that reasoning up to a recorded entry whenever the request's tool list changes, and ck-mc must not count or edit what is already gone. The move floor: the entry a moved session's first view cut through. |
 | `move_in.rs`, `move_renumber.rs`, `rekey.rs` | Offline tools: move a session from a standalone host or another runner, and rename a runner in the store. |
 | `agent_data/` | The `agent-data/v1` participant: moving a runner session's data to another machine (below). |
