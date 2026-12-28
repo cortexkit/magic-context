@@ -43,7 +43,7 @@ run_probe() (
     shift
     local package=mc-module test_exe=$module_exe
     case "$1" in context_db::*) package=mc-db; test_exe=$db_exe ;; esac
-    export MC_WINDOWS_TEST_CWD="$workspace/crates/$package"
+    export MC_WINDOWS_TEST_CRATES="$workspace/crates"
     cd "crates/$package" || return
     bounded "$limit" bash "$runner" run-test "$test_exe" "$@"
 )

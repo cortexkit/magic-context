@@ -17,10 +17,17 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     shift
     executable=$(cygpath -u "$1")
     shift
-    # Archived tests read relative fixtures as if Cargo had run the executable.
-    if [[ -n ${MC_WINDOWS_TEST_CWD:-} && $(cygpath -am "$PWD") != "$MC_WINDOWS_TEST_CWD" ]]; then
-        printf 'Expected the test working directory %s, got %s.\n' "$MC_WINDOWS_TEST_CWD" "$PWD" >&2
-        exit 2
+    # Archived tests read relative fixtures as if Cargo had run the executable,
+    # and Cargo starts a library's tests in that library's own folder. The
+    # program mc_base-<hash>.exe holds the tests of crates/mc-base.
+    if [[ -n ${MC_WINDOWS_TEST_CRATES:-} ]]; then
+        package=$(basename -- "$executable")
+        package=${package%%-*}
+        expected=$MC_WINDOWS_TEST_CRATES/${package//_/-}
+        if [[ $(cygpath -am "$PWD") != "$expected" ]]; then
+            printf 'Expected the test working directory %s, got %s.\n' "$expected" "$PWD" >&2
+            exit 2
+        fi
     fi
     set_windows_test_home
     exec "$executable" "$@"

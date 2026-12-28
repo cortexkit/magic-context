@@ -14,7 +14,7 @@ source scripts/ci/rust-windows-lib-common.sh
 windows_features "$mode"
 libraries=(-p mc-base -p mc-db -p mc-ports -p mc-search -p mc-module --lib)
 workspace=$(windows_lib_path)
-export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
+export MC_WINDOWS_TEST_CRATES="$workspace/crates"
 
 if [[ $phase == cargo-lib ]]; then
     # Reuse the producer's archive so even a changed Cargo fingerprint cannot
