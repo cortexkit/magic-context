@@ -10,12 +10,14 @@ use cortexkit_role_compaction::read::SessionRef;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_client_rs::{
-    ModuleHandle, ScopeRef, ScopeWatchEvent, ScopeWatchSelector, ScopeWatchState, ScopeWatchStatus,
+    ModuleHandle, ScopeCallError, ScopeRef, ScopeSubscription, ScopeWatchEvent, ScopeWatchPush,
+    ScopeWatchSelector, ScopeWatchState, ScopeWatchStatus,
 };
 use subc_protocol::scope::{
     ParentState, ScopeCarrier, ScopeKind, ScopeParent, ScopeRecord, ScopeSelector, ScopeStamp,
@@ -785,7 +787,10 @@ impl Watch {
             ready,
         });
         tokio::spawn(watch_parents(
-            handle,
+            move |scopes| {
+                let handle = handle.clone();
+                async move { handle.scope_watch(scopes).await }
+            },
             serial,
             publisher,
             Arc::downgrade(&this),
@@ -889,14 +894,41 @@ impl Watch {
     }
 }
 
-async fn watch_parents(
-    handle: ModuleHandle,
+trait ParentFeed {
+    fn initial(&self) -> &[ScopeWatchState];
+    fn next_event(&mut self) -> impl Future<Output = Option<ScopeWatchPush>> + Send;
+}
+
+impl ParentFeed for ScopeSubscription {
+    fn initial(&self) -> &[ScopeWatchState] {
+        &self.initial.scopes
+    }
+
+    async fn next_event(&mut self) -> Option<ScopeWatchPush> {
+        self.next().await.ok().flatten()
+    }
+}
+
+const WATCH_REOPEN_SECONDS: [u64; 6] = [1, 2, 5, 10, 30, 60];
+
+fn watch_retry_deadline(retry: usize) -> tokio::time::Instant {
+    let seconds = WATCH_REOPEN_SECONDS[retry.min(WATCH_REOPEN_SECONDS.len() - 1)];
+    tokio::time::Instant::now() + Duration::from_secs(seconds)
+}
+
+async fn watch_parents<F, W>(
+    mut open: impl FnMut(Vec<ScopeWatchSelector>) -> F,
     serial: serial::Serial,
     publisher: Arc<dyn ScopePublisher>,
     watch: std::sync::Weak<Watch>,
     mut targets: watch::Receiver<Vec<ScopeWatchSelector>>,
     snapshots: watch::Sender<Vec<ScopeWatchState>>,
-) {
+) where
+    F: Future<Output = Result<W, ScopeCallError>>,
+    W: ParentFeed,
+{
+    let mut retry = 0usize;
+    let mut previously_live = Vec::new();
     loop {
         snapshots.send_replace(Vec::new());
         let scopes = targets.borrow_and_update().clone();
@@ -904,18 +936,34 @@ async fn watch_parents(
             if targets.changed().await.is_err() {
                 return;
             }
+            retry = 0;
+            previously_live.clear();
             continue;
         }
         let opened = tokio::select! {
-            result = handle.scope_watch(scopes) => result,
+            result = open(scopes) => result,
             changed = targets.changed() => {
                 if changed.is_err() { return; }
+                retry = 0;
+                previously_live.clear();
                 continue;
             }
         };
+        let mut deadline = watch_retry_deadline(retry);
         if let Ok(mut feed) = opened {
-            snapshots.send_replace(feed.initial.scopes.clone());
-            for entry in &feed.initial.scopes {
+            let initial = feed.initial().to_vec();
+            snapshots.send_replace(initial.clone());
+            let live: Vec<_> = initial
+                .iter()
+                .filter(|entry| entry.status == ScopeWatchStatus::Live)
+                .map(|entry| (entry.scope_ref.clone(), entry.epoch))
+                .collect();
+            if live.iter().any(|entry| !previously_live.contains(entry)) {
+                retry = 0;
+                deadline = watch_retry_deadline(retry);
+            }
+            previously_live = live;
+            for entry in &initial {
                 if matches!(
                     entry.status,
                     ScopeWatchStatus::Superseded
@@ -934,33 +982,32 @@ async fn watch_parents(
                 }
             }
             // A terminal selector cannot report the next live epoch. Keep
-            // watching the other parents, but reopen within a second if any
-            // selector still needs a fresh snapshot.
-            let mut needs_snapshot = feed
-                .initial
-                .scopes
+            // watching the other parents. Reopen for a fresh snapshot as a
+            // fallback, with fewer probes while the parent remains away.
+            let mut needs_snapshot = initial
                 .iter()
                 .any(|entry| entry.status != ScopeWatchStatus::Live);
-            let reopen = tokio::time::sleep(Duration::from_secs(1));
+            let reopen = tokio::time::sleep_until(deadline);
             tokio::pin!(reopen);
-            let mut refresh_now = false;
+            let mut targets_changed = false;
             loop {
                 tokio::select! {
                     () = &mut reopen, if needs_snapshot => {
-                        refresh_now = true;
                         break;
                     }
                     changed = targets.changed() => {
                         if changed.is_err() { return; }
+                        targets_changed = true;
                         break;
                     }
-                    event = feed.next() => {
-                        let Ok(Some(event)) = event else { break; };
+                    event = feed.next_event() => {
+                        let Some(event) = event else { break; };
+                        retry = 0;
+                        deadline = watch_retry_deadline(retry);
+                        reopen.as_mut().reset(deadline);
                         if !matches!(event.event, ScopeWatchEvent::Superseded | ScopeWatchEvent::Ended) { continue; }
-                        if !needs_snapshot {
-                            needs_snapshot = true;
-                            reopen.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
-                        }
+                        needs_snapshot = true;
+                        previously_live.retain(|(scope, epoch)| scope != &event.scope_ref || *epoch != event.epoch);
                         snapshots.send_modify(|states| {
                             if let Some(state) = states.iter_mut().find(|state| state.scope_ref == event.scope_ref && state.epoch == event.epoch) {
                                 state.status = if event.event == ScopeWatchEvent::Superseded { ScopeWatchStatus::Superseded } else { ScopeWatchStatus::Ended };
@@ -970,14 +1017,21 @@ async fn watch_parents(
                     }
                 }
             }
-            feed.unsubscribe();
-            if refresh_now || targets.has_changed().is_ok_and(|changed| changed) {
+            // Dropping the SDK subscription cancels it before the next open.
+            drop(feed);
+            if targets_changed || targets.has_changed().is_ok_and(|changed| changed) {
+                retry = 0;
+                previously_live.clear();
                 continue;
             }
         }
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {},
-            changed = targets.changed() => if changed.is_err() { return; },
+            () = tokio::time::sleep_until(deadline) => retry = retry.saturating_add(1),
+            changed = targets.changed() => {
+                if changed.is_err() { return; }
+                retry = 0;
+                previously_live.clear();
+            }
         }
     }
 }

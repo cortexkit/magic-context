@@ -6,6 +6,65 @@ use std::sync::atomic::AtomicBool;
 use subc_client_rs::async_trait;
 use subc_protocol::scope::ScopeAttributes;
 
+struct EndedFeed(Vec<ScopeWatchState>);
+
+impl ParentFeed for EndedFeed {
+    fn initial(&self) -> &[ScopeWatchState] {
+        &self.0
+    }
+
+    async fn next_event(&mut self) -> Option<ScopeWatchPush> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_scope_watch_backs_off_for_a_parent_that_stays_ended() {
+    let daemon = Arc::new(Daemon::default());
+    daemon.billing.store(true, Ordering::Release);
+    let parent = parent_of(&ChatScope::from_stamp(&parent(None, true)));
+    let (targets, desired) = watch::channel(vec![selector(&parent)]);
+    let (snapshots, _) = watch::channel(Vec::new());
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let history = opened.clone();
+    let start = tokio::time::Instant::now();
+    let watching = tokio::spawn(watch_parents(
+        move |selectors: Vec<ScopeWatchSelector>| {
+            history.lock().unwrap().push(start.elapsed().as_secs());
+            std::future::ready(Ok(EndedFeed(
+                selectors
+                    .into_iter()
+                    .map(|selector| ScopeWatchState {
+                        scope_ref: selector.scope_ref,
+                        epoch: selector.epoch,
+                        status: ScopeWatchStatus::Ended,
+                        by_epoch: None,
+                    })
+                    .collect(),
+            )))
+        },
+        serial::Serial::default(),
+        daemon,
+        std::sync::Weak::new(),
+        desired,
+        snapshots,
+    ));
+
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [0, 1, 3, 8, 18, 48, 108, 168, 228, 288, 348, 408, 468, 528, 588]
+    );
+
+    // Reconnecting to the daemon requests a new watch with the same
+    // selectors. It must not inherit the minute-long wait.
+    targets.send_modify(|_| {});
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(&opened.lock().unwrap()[15..], &[600, 601]);
+    drop(targets);
+    watching.await.unwrap();
+}
+
 #[tokio::test]
 async fn upgrade_drains_old_publications_before_admitting_a_new_one() {
     let gate = Arc::new(PublicationGate::default());
