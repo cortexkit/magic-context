@@ -12,15 +12,15 @@ test-support = ["dep:futures-util", "dep:subc-daemon", "dep:subc-jsonc", "dep:te
 [dependencies]
 async-trait = { workspace = true }
 cortexkit-agent-identity = { workspace = true }
-cortexkit-bus-naming = "=0.5.34"
-cortexkit-bus-trait = "=0.3.2"
-cortexkit-causes = "=0.1.3"
+cortexkit-bus-naming = { workspace = true }
+cortexkit-bus-trait = { workspace = true }
+cortexkit-causes = { workspace = true }
 cortexkit-paths = { workspace = true }
 cortexkit-project-identity = { workspace = true }
-cortexkit-role-budget = "=0.1.23"
+cortexkit-role-budget = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
-cortexkit-role-routing = "=0.10.18"
+cortexkit-role-routing = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 fusiform-protocol = { version = "=0.110.0", default-features = false }
 futures-util = { workspace = true, optional = true }
@@ -37,7 +37,7 @@ sha2 = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-config = { workspace = true, optional = true }
 subc-daemon = { workspace = true, optional = true }
-subc-jsonc = { version = "=0.1.8", optional = true }
+subc-jsonc = { workspace = true, optional = true }
 subc-protocol = { workspace = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
@@ -55,7 +55,7 @@ subc-client-rs = { workspace = true, features = ["test-support"] }
 subc-config = { workspace = true }
 subc-control = { workspace = true }
 subc-daemon = { workspace = true }
-subc-jsonc = "=0.1.8"
+subc-jsonc = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

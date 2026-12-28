@@ -14,7 +14,7 @@ test-support = ["dep:cortexkit-role-llm-runner", "dep:cortexkit-role-routing", "
 chrono = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true, optional = true }
-cortexkit-role-routing = { version = "=0.10.18", optional = true }
+cortexkit-role-routing = { workspace = true, optional = true }
 mc-base = { workspace = true }
 mc-db = { workspace = true }
 mc-ports = { workspace = true }
@@ -30,7 +30,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 cortexkit-role-llm-runner = { workspace = true }
-cortexkit-role-routing = "=0.10.18"
+cortexkit-role-routing = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 mc-base = { workspace = true, features = ["test-support"] }
 mc-db = { workspace = true, features = ["test-support"] }

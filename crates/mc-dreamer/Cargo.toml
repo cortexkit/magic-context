@@ -13,10 +13,10 @@ test-support = ["dep:async-trait", "mc-base/test-support", "mc-db/test-support",
 async-trait = { workspace = true, optional = true }
 chrono = { workspace = true }
 cortexkit-paths = { workspace = true }
-cortexkit-persona = "=0.3.1"
+cortexkit-persona = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
-cortexkit-role-routing = "=0.10.18"
+cortexkit-role-routing = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 futures-util = { workspace = true }
 mc-base = { workspace = true }
@@ -45,7 +45,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32
 
 [dev-dependencies]
 async-trait = { workspace = true }
-cortexkit-role-budget = "=0.1.23"
+cortexkit-role-budget = { workspace = true }
 filetime = { workspace = true }
 mc-base = { workspace = true, features = ["test-support"] }
 mc-db = { workspace = true, features = ["test-support"] }

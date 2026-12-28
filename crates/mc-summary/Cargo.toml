@@ -11,10 +11,10 @@ test-support = ["dep:mc-mock-runner", "dep:tempfile"]
 [dependencies]
 chrono = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
-cortexkit-role-budget = "=0.1.23"
+cortexkit-role-budget = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
-cortexkit-role-routing = "=0.10.18"
+cortexkit-role-routing = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-tokens = { workspace = true }
 mc-base = { workspace = true }

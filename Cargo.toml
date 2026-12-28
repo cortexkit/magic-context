@@ -22,6 +22,10 @@ warm-commands = [
 cortexkit-log = { version = "=0.3.11", features = ["store-paths"] }
 cortexkit-tokens = "0.2"
 cortexkit-paths = "=0.1.3"
+cortexkit-bus-naming = "=0.5.34"
+cortexkit-bus-trait = "=0.3.2"
+cortexkit-causes = "=0.1.3"
+cortexkit-persona = "=0.3.1"
 
 # Published subc wire/SDK crates use crates.io.
 #
@@ -39,6 +43,7 @@ subc-control = "=0.52.29"
 subc-transport = "=0.20.4"
 subc-client-rs = "=0.52.39"
 subc-config = "=0.2.19"
+subc-jsonc = "=0.1.8"
 subc-os = "=0.1.97"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
@@ -56,6 +61,8 @@ cortexkit-compaction-view = "=0.7.1"
 cortexkit-role-llm-runner = "=0.10.94"
 cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-role-step-transform-provider = "=0.5.1"
+cortexkit-role-budget = "=0.1.23"
+cortexkit-role-routing = "=0.10.18"
 
 # Internal crates.
 mc-base = { path = "crates/mc-base" }
