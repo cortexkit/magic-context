@@ -477,7 +477,7 @@ impl Drop for Pending {
     fn drop(&mut self) {
         self.seal_timing();
         if let Some(run) = self.run.take() {
-            self.writer.record(run);
+            self.writer.record(Box::new(move |conn| run.insert(conn)));
         }
     }
 }

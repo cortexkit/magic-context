@@ -185,7 +185,7 @@ pub(crate) struct Background {
 
 enum Command {
     Work(SessionRef, u64),
-    Historian(Box<crate::summary::telemetry::Finished>),
+    Historian(HistorianJob),
     /// A write another part of the module hands to this thread so that
     /// neither a session's worker nor an executor thread waits for it.
     Run(ContextJob),
@@ -197,6 +197,8 @@ enum Command {
 /// A job [`ContextWriter`] runs on the background thread's own connection
 /// to `mc.db`; `None` when the store can't be opened there.
 pub(crate) type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
+
+type HistorianJob = Box<dyn FnOnce(&mut Connection) -> rusqlite::Result<()> + Send>;
 
 /// Hands writes to the background thread's connection to `mc.db`.
 #[derive(Clone, Debug)]
@@ -250,8 +252,8 @@ impl HistorianWriter {
         Self(mpsc::channel().0)
     }
 
-    pub(crate) fn record(&self, run: Box<crate::summary::telemetry::Finished>) {
-        if self.0.send(Command::Historian(run)).is_err() {
+    pub(crate) fn record(&self, write: HistorianJob) {
+        if self.0.send(Command::Historian(write)).is_err() {
             tracing::warn!("ck-mc: historian telemetry not written: background writer stopped");
         }
     }
@@ -282,7 +284,7 @@ impl Background {
         client: Arc<C>,
         path: PathBuf,
         index: Arc<super::messages::IndexGeneration>,
-        diagnostics: Arc<crate::diagnostics_findings::Events>,
+        diagnostics: Arc<mc_base::log_findings::events::Events>,
     ) -> Self {
         // Client reconnects spawn reader/writer tasks on the current runtime.
         // They must belong to the module's continuously driven runtime, not
@@ -342,14 +344,14 @@ impl Background {
                             }
                             continue;
                         }
-                        Command::Historian(run) => {
+                        Command::Historian(write) => {
                             let result = (|| {
                                 if db.is_none() {
                                     db = Some(ContextDb::open_background(&path)?);
                                 }
                                 db.as_ref()
                                     .unwrap()
-                                    .with_connection(|conn| run.insert(conn))
+                                    .with_connection(write)
                                     .map_err(|error| error.to_string())
                             })();
                             if let Err(error) = &result {
