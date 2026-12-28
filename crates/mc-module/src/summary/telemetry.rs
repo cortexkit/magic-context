@@ -494,6 +494,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::Uncertain(_) => "unconfirmed",
         SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
         SummaryError::PackChanged => "pack_changed",
+        SummaryError::NothingToShow { .. } => "nothing_to_show",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message)
         | SummaryError::NoModel { error: message, .. }

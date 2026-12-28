@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::session::wrapup_switch::{SwitchWrapup, SwitchWrapupAnswer};
+use cortexkit_role_compaction::part::{Part, PartBody};
+use cortexkit_role_compaction::read::Role;
 
 type Module = crate::module::Module<SummaryClient>;
 
@@ -95,6 +97,10 @@ fn not_finished(saved: crate::store::Durable) {
 /// The runner applies its newest view, and the chat grows to `total`
 /// messages, as a turn's notice reports.
 async fn grow(f: &Fixture, module: &Module, total: u64) {
+    grow_with(f, module, total, |_| {}).await;
+}
+
+async fn grow_with(f: &Fixture, module: &Module, total: u64, edit: impl Fn(&mut Entry)) {
     let applied = offered(f).last().cloned();
     let entries: Vec<Entry> = {
         let mut held = f.trace.runner.entries.lock().unwrap();
@@ -102,6 +108,7 @@ async fn grow(f: &Fixture, module: &Module, total: u64) {
             let mut entry = held[1].clone();
             entry.ordinal = ordinal;
             entry.mid = format!("m{ordinal}");
+            edit(&mut entry);
             held.push(entry);
         }
         held.clone()
@@ -445,4 +452,63 @@ async fn switch_view_asks_again_for_the_agents_memories_a_setup_could_not_read()
         "{:?}",
         newest.edits
     );
+}
+
+/// An answer that only says "sent", which the summarizer never sees.
+fn says_sent(entry: &mut Entry) {
+    entry.role = Role::Assistant;
+    entry.parts = vec![Part::new(
+        format!("{}-sent", entry.mid),
+        PartBody::Text {
+            text: "sent".into(),
+        },
+    )];
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrapup_ends_at_the_newest_summary_when_nothing_after_it_can_be_summarized() {
+    for by_person in [false, true] {
+        let f = chat(Mode::Publish).await;
+        let module = f.start().await;
+        switch(&f, &module).await;
+        f.idle(&module).await;
+        let (sends, views) = (f.sends().len(), offered(&f).len());
+        grow_with(&f, &module, 26, says_sent).await;
+
+        let ran = at_handover(&f, not_finished);
+        if by_person {
+            person(&f, &module).await;
+        } else {
+            assert_eq!(switch(&f, &module).await, scheduled(2, true));
+        }
+        f.idle(&module).await;
+
+        let row = f.status(&module).await;
+        assert_eq!(row["wrapup"]["ended"], "finished", "{row}");
+        assert_eq!(row["wrapup"]["through_message_id"], "m24");
+        assert_eq!(row["state"], "idle", "{row}");
+        assert_eq!(f.sends().len(), sends, "no model is asked for nothing");
+        let saved = f.saved();
+        assert!(saved.wrapup_target.is_none());
+        assert!(saved.wrapup_retry.is_none(), "nothing is tried again");
+        // The first view could not cut m24, on which its request ended. A
+        // switch hands over the later cut before the wrap-up counts as
+        // finished; a person's wrap-up leaves that to the next rebuild.
+        let handed_over = usize::from(!by_person);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), handed_over);
+        assert_eq!(offered(&f).len(), views + handed_over);
+        if !by_person {
+            assert_eq!(cut(offered(&f).last().unwrap()), Some("m24"));
+        }
+
+        // The next real message is summarized with the ones left out before.
+        grow(&f, &module, 27).await;
+        assert_eq!(switch(&f, &module).await, scheduled(3, true));
+        f.idle(&module).await;
+        assert_eq!(f.sends().len(), sends + 1);
+        assert_eq!(
+            f.status(&module).await["wrapup"]["through_message_id"],
+            "m27"
+        );
+    }
 }
