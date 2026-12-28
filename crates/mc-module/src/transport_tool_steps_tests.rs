@@ -119,26 +119,34 @@ async fn a_slow_search_names_the_step_that_held_it_and_none_of_its_text() {
     ] {
         assert!(step_ms(line, step) < embed / 2, "{step} in {line}");
     }
-    // The steps add up to the call's time.
+    // Ahead reads overlap the main path, which accounts for the call's time.
     let elapsed: u128 = regex::Regex::new(r"elapsed_ms=(\d+)")
         .unwrap()
         .captures(line)
         .unwrap()[1]
         .parse()
         .unwrap();
+    let stamps = line
+        .split("steps=")
+        .nth(1)
+        .unwrap()
+        .split(" ahead=")
+        .next()
+        .unwrap();
+    assert!(
+        stamps
+            .split_whitespace()
+            .any(|step| step.starts_with("message_fts=") && step.contains("(ahead")),
+        "{line}"
+    );
+    assert!(stamps.contains("words_wait="), "{line}");
     let steps: u128 = regex::Regex::new(r"=(\d+)")
         .unwrap()
-        .captures_iter(
-            line.split("steps=")
-                .nth(1)
-                .unwrap()
-                .split(" ahead=")
-                .next()
-                .unwrap(),
-        )
+        .captures_iter(stamps)
+        .filter(|step| !stamps[step.get(0).unwrap().end()..].starts_with("(ahead"))
         .map(|step| step[1].parse::<u128>().unwrap())
         .sum();
-    assert!(steps <= elapsed && elapsed - steps < 50, "{line}");
+    assert_eq!(steps, elapsed, "{line}");
     // Nothing of what the model asked is written.
     assert!(!logs.contains("zebra"), "{logs}");
 }

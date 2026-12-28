@@ -31,6 +31,8 @@ pub mod memory_level_test_support;
 #[cfg(test)]
 mod memory_level_tests;
 #[cfg(test)]
+mod message_words_tests;
+#[cfg(test)]
 mod stop_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -680,6 +682,14 @@ impl Request<'_> {
             .as_ref()
             .is_none_or(|list| list.iter().any(|known| known == source))
     }
+
+    fn limit(&self) -> usize {
+        self.tool_limit.clamp(1, MAX_LIMIT)
+    }
+
+    fn tier(&self) -> usize {
+        (self.limit() * 3).max(DEFAULT_LIMIT)
+    }
 }
 
 fn parse(input: &Value) -> Result<Request<'_>, String> {
@@ -815,6 +825,11 @@ pub fn needs_embedding(input: &Value, memory_enabled: bool, git_commits_enabled:
             || (memory_enabled && (request.active("memory") || request.active("primer")))
             || (git_commits_enabled && request.active("git_commit"))
     })
+}
+
+/// Whether this explicit search asks for messages as a source.
+pub fn searches_messages(input: &Value) -> bool {
+    parse(input).is_ok_and(|request| request.active("message"))
 }
 
 /// A failed embedding matters only when a requested meaning lane could read
@@ -956,6 +971,145 @@ fn probes_detail(count: usize) -> &'static str {
     }
 }
 
+/// The word half of the message lane, read without the query vector.
+pub struct MessageWords {
+    name: Option<StorageName>,
+    reranked: bool,
+    live_message_matches: u64,
+    found: Vec<MessageHit>,
+    deeper: Vec<MessageHit>,
+    summaries: Vec<ChunkHit>,
+}
+
+/// Resolve the optional word read after the other lanes have run. `None`
+/// means it couldn't finish and the ordinary read must supply the words.
+pub type AwaitMessageWords =
+    Box<dyn FnOnce(&mut crate::tool_timing::Stamps) -> Option<MessageWords> + Send>;
+
+/// Read the word half of an explicit search on its own snapshot. Pass it
+/// only to the same search (same scope and input) in [`prepare_stamped`].
+pub fn read_message_words(
+    conn: &Connection,
+    coverage: &mut messages::Coverage,
+    scope: &Scope,
+    input: &Value,
+    reranked: bool,
+    stamps: &mut crate::tool_timing::Stamps,
+) -> Result<MessageWords, String> {
+    let request = parse(input)?;
+    let probes = text::literal_probes(request.query);
+    let wanted = messages::Query {
+        text: request.query,
+        limit: request.tier(),
+        probes: &probes,
+        dates: request.dates,
+        visible: scope.visible_messages.as_ref(),
+    };
+    read_words(
+        conn,
+        coverage,
+        scope,
+        &wanted,
+        message_name(conn, scope)?,
+        true,
+        reranked,
+        stamps,
+        &|| Ok(()),
+    )
+}
+
+fn message_name(conn: &Connection, scope: &Scope) -> Result<Option<StorageName>, String> {
+    // The chat's messages may be stored under an earlier name of it. A
+    // name the chat left has no messages of its own.
+    storage_of(conn, scope.harness, scope.session)
+        .map_err(|error| format!("Error: could not read the message index: {error}"))
+}
+
+fn lane_tier(tier: usize, reranked: bool) -> usize {
+    if reranked {
+        tier.max(rerank::LANE_LIMIT)
+    } else {
+        tier
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_words(
+    conn: &Connection,
+    coverage: &mut messages::Coverage,
+    scope: &Scope,
+    wanted: &messages::Query,
+    name: Option<StorageName>,
+    explicit: bool,
+    reranked: bool,
+    stamps: &mut crate::tool_timing::Stamps,
+    go_on: &impl Fn() -> Result<(), String>,
+) -> Result<MessageWords, String> {
+    let scans = coverage.scans();
+    let reach = name.as_ref().map_or(messages::Reach::Nothing, |name| {
+        messages::reach(conn, coverage, name, wanted.dates)
+    });
+    stamps.mark_detail(
+        "message_reach",
+        reach_detail(&reach, coverage.scans() > scans),
+    );
+    go_on()?;
+    let live_message_matches = if explicit {
+        let count = name.as_ref().map_or(0, |name| {
+            messages::count_live_matches(
+                conn,
+                name.id(),
+                wanted.text,
+                scope.cutoff,
+                wanted.dates,
+                wanted.visible,
+                &reach,
+            )
+        });
+        stamps.mark("message_count");
+        count
+    } else {
+        0
+    };
+    // The baseline keeps its own ranking: the rerank gathers both depths
+    // from the same reads, rather than replacing the baseline with its pool.
+    let depths: &[usize] = if reranked {
+        &[wanted.limit, RERANK_MESSAGE_DEPTH]
+    } else {
+        &[wanted.limit]
+    };
+    let mut hits = name
+        .as_ref()
+        .map(|name| messages::search_at(conn, name, wanted, depths, scope.cutoff, explicit, &reach))
+        .unwrap_or_default()
+        .into_iter();
+    stamps.mark_detail("message_fts", probes_detail(wanted.probes.len()));
+    go_on()?;
+    let summaries = if explicit {
+        let hits = summary_words::search(
+            conn,
+            scope,
+            name.as_ref(),
+            wanted.text,
+            wanted.dates,
+            lane_tier(wanted.limit, reranked),
+        );
+        stamps.mark("summary_fts");
+        go_on()?;
+        hits
+    } else {
+        Vec::new()
+    };
+    Ok(MessageWords {
+        name,
+        reranked,
+        live_message_matches,
+        found: hits.next().unwrap_or_default(),
+        deeper: hits.next().unwrap_or_default(),
+        summaries,
+    })
+}
+
 /// Every lane the request asks for, scored, ranked and cut to the request's
 /// limit. An explicit search also uses literal probes and a relaxed query
 /// for messages, and counts live matches for the reply; an automatic one
@@ -971,6 +1125,7 @@ fn collect(
     explicit: bool,
     diagnostics: &mut Diagnostics,
     mut lanes: Option<&mut rerank::Lanes>,
+    ahead: Option<AwaitMessageWords>,
     stamps: &mut crate::tool_timing::Stamps,
     cut: &dyn Fn() -> bool,
 ) -> Result<Vec<Hit>, String> {
@@ -988,8 +1143,8 @@ fn collect(
     let project = scope.project;
     let owners = scope.memory_owners();
     go_on()?;
-    let limit = request.tool_limit.clamp(1, MAX_LIMIT);
-    let tier = (limit * 3).max(DEFAULT_LIMIT);
+    let limit = request.limit();
+    let tier = request.tier();
     let probes = if explicit {
         text::literal_probes(query)
     } else {
@@ -1006,13 +1161,9 @@ fn collect(
         diagnostics.no_git_repository = true;
     }
     // A rerank fuses at least the plugin's lane depth from each source.
-    let lane_tier = if lanes.is_some() {
-        tier.max(rerank::LANE_LIMIT)
-    } else {
-        tier
-    };
+    let reranked = lanes.is_some();
+    let lane_tier = lane_tier(tier, reranked);
     let mut hits: Vec<Hit> = Vec::new();
-    let mut fused_history = Vec::new();
     if owners.any() && active("memory") && scope.memory_enabled {
         let mut halves = lanes.is_some().then(sources::Halves::default);
         let (found, suppressed) = sources::search_memories_with_suppression(
@@ -1056,61 +1207,19 @@ fn collect(
         }
         stamps.mark("primer");
     }
+    let load_words = |coverage: &mut messages::Coverage, name, stamps: &mut _| {
+        read_words(
+            conn, coverage, scope, &wanted, name, explicit, reranked, stamps, &go_on,
+        )
+    };
+    let mut fused_history = Vec::new();
+    let mut deferred = None;
     if active("message") {
-        // The chat's messages may be stored under an earlier name of it. A
-        // name the chat left has no messages of its own.
-        let name = storage_of(conn, scope.harness, scope.session)
-            .map_err(|error| format!("Error: could not read the message index: {error}"))?;
-        let scans = coverage.scans();
-        let reach = name.as_ref().map_or(messages::Reach::Nothing, |name| {
-            messages::reach(conn, coverage, name, dates)
-        });
-        stamps.mark_detail(
-            "message_reach",
-            reach_detail(&reach, coverage.scans() > scans),
-        );
-        go_on()?;
-        if explicit {
-            diagnostics.live_message_matches = name.as_ref().map_or(0, |name| {
-                messages::count_live_matches(
-                    conn,
-                    name.id(),
-                    query,
-                    scope.cutoff,
-                    dates,
-                    scope.visible_messages.as_ref(),
-                    &reach,
-                )
-            });
-            diagnostics.visibility_from_view = scope.visible_messages.is_some();
-            stamps.mark("message_count");
-        }
-        // A rerank also reads the message lane deeper, as the plugin's
-        // capture limit does, so the baseline's own ranking is unchanged.
-        // Both depths come from the same reads.
-        let depths: &[usize] = if lanes.is_some() {
-            &[tier, RERANK_MESSAGE_DEPTH]
+        let name = message_name(conn, scope)?;
+        let words = if ahead.is_none() {
+            Some(load_words(coverage, name.clone(), stamps)?)
         } else {
-            &[tier]
-        };
-        let mut depths = name
-            .as_ref()
-            .map(|name| {
-                messages::search_at(conn, name, &wanted, depths, scope.cutoff, explicit, &reach)
-            })
-            .unwrap_or_default()
-            .into_iter();
-        stamps.mark_detail("message_fts", probes_detail(probes.len()));
-        go_on()?;
-        let found = depths.next().unwrap_or_default();
-        let deeper = depths.next().unwrap_or_default();
-        let words = if explicit {
-            let words = summary_words::search(conn, scope, name.as_ref(), query, dates, lane_tier);
-            stamps.mark("summary_fts");
-            go_on()?;
-            words
-        } else {
-            Vec::new()
+            None
         };
         let chunks = match (scope.semantic, project) {
             (Some(semantic), Some(project)) => {
@@ -1129,31 +1238,21 @@ fn collect(
             }
             _ => Vec::new(),
         };
-        if let Some(lanes) = lanes.as_deref_mut() {
-            lanes.message_fts = deeper
-                .into_iter()
-                .take(rerank::LANE_LIMIT)
-                .map(Hit::Message)
-                .collect();
-            lanes.chunk_vector = chunks
-                .iter()
-                .take(rerank::LANE_LIMIT)
-                .cloned()
-                .map(Hit::Chunk)
-                .collect();
-            lanes.chunk_fts = words
-                .iter()
-                .take(rerank::LANE_LIMIT)
-                .cloned()
-                .map(Hit::Chunk)
-                .collect();
-        }
         go_on()?;
-        let history = fuse_history(found, &words, chunks, tier);
-        if !words.is_empty() {
-            fused_history.clone_from(&history);
+        if let Some(words) = words {
+            fused_history = add_history(
+                &mut hits,
+                diagnostics,
+                lanes.as_deref_mut(),
+                words,
+                chunks,
+                scope,
+                explicit,
+                tier,
+            );
+        } else {
+            deferred = Some((name, chunks));
         }
-        hits.extend(history);
     }
     if let Some(project) = project.filter(|_| active("git_commit") && scope.git_commits_enabled) {
         let mut halves = lanes.is_some().then(sources::Halves::default);
@@ -1183,7 +1282,7 @@ fn collect(
         };
         let found =
             sources::search_notes(conn, scope.harness, scope.session, project, &notes_wanted);
-        if let Some(lanes) = lanes {
+        if let Some(lanes) = lanes.as_deref_mut() {
             lanes.notes = found
                 .iter()
                 .take(rerank::LANE_LIMIT)
@@ -1193,6 +1292,24 @@ fn collect(
         }
         hits.extend(found.into_iter().map(Hit::Note));
         stamps.mark("note");
+    }
+    if let Some((name, chunks)) = deferred {
+        // A refused embedding can change the depth; a rename can change
+        // which rows belong to the chat. Trust the main snapshot and depth.
+        let words = match ahead.and_then(|await_words| await_words(stamps)) {
+            Some(words) if words.reranked == reranked && words.name == name => words,
+            _ => load_words(coverage, name, stamps)?,
+        };
+        fused_history = add_history(
+            &mut hits,
+            diagnostics,
+            lanes,
+            words,
+            chunks,
+            scope,
+            explicit,
+            tier,
+        );
     }
     hits.sort_by(compare);
     // Keep the cross-source slots chosen by the boosted scores, but rank the
@@ -1207,6 +1324,52 @@ fn collect(
     }
     hits.truncate(limit);
     Ok(hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_history(
+    hits: &mut Vec<Hit>,
+    diagnostics: &mut Diagnostics,
+    lanes: Option<&mut rerank::Lanes>,
+    words: MessageWords,
+    chunks: Vec<ChunkHit>,
+    scope: &Scope,
+    explicit: bool,
+    tier: usize,
+) -> Vec<Hit> {
+    if explicit {
+        diagnostics.live_message_matches = words.live_message_matches;
+        diagnostics.visibility_from_view = scope.visible_messages.is_some();
+    }
+    if let Some(lanes) = lanes {
+        lanes.message_fts = words
+            .deeper
+            .into_iter()
+            .take(rerank::LANE_LIMIT)
+            .map(Hit::Message)
+            .collect();
+        lanes.chunk_vector = chunks
+            .iter()
+            .take(rerank::LANE_LIMIT)
+            .cloned()
+            .map(Hit::Chunk)
+            .collect();
+        lanes.chunk_fts = words
+            .summaries
+            .iter()
+            .take(rerank::LANE_LIMIT)
+            .cloned()
+            .map(Hit::Chunk)
+            .collect();
+    }
+    let history = fuse_history(words.found, &words.summaries, chunks, tier);
+    if words.summaries.is_empty() {
+        hits.extend(history);
+        Vec::new()
+    } else {
+        hits.extend(history.iter().cloned());
+        history
+    }
 }
 
 /// A `ctx_search` call scored but not yet answered: its results, and for a
@@ -1262,6 +1425,7 @@ pub fn prepare(
         scope,
         input,
         pool,
+        None,
         &mut crate::tool_timing::Stamps::default(),
     )
 }
@@ -1275,6 +1439,7 @@ pub fn prepare_stamped(
     scope: &Scope,
     input: &Value,
     pool: Option<usize>,
+    ahead: Option<AwaitMessageWords>,
     stamps: &mut crate::tool_timing::Stamps,
 ) -> Result<Prepared, String> {
     let request = parse(input)?;
@@ -1288,6 +1453,7 @@ pub fn prepare_stamped(
         true,
         &mut diagnostics,
         lanes.as_mut(),
+        ahead,
         stamps,
         &|| false,
     )?;
@@ -1429,6 +1595,7 @@ pub fn auto_hits_until(
         &request,
         false,
         &mut diagnostics,
+        None,
         None,
         &mut crate::tool_timing::Stamps::default(),
         cut,

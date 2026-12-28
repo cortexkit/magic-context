@@ -5,6 +5,10 @@ use crate::config::ToolOptions;
 use crate::dreamer::tasks::keeper::{gate, lines::Lines, page, proposals};
 use crate::search::stop::Stop;
 
+#[cfg(test)]
+#[path = "message_words_tests.rs"]
+mod message_words_tests;
+
 impl Session {
     /// A `ctx_*` tool call.
     pub async fn tool<C: RunnerClient>(
@@ -260,10 +264,11 @@ impl Session {
                         return Ok(text);
                     }
                 }
-                // Embedded once, before the store is touched, so the request
-                // to the endpoint never holds the connection.
+                // Embed once, without holding the main reader over the request.
                 let query = input.get("query").and_then(Value::as_str).unwrap_or("");
                 let mut limited_by = None;
+                let mut pinned = None;
+                let mut ahead = None;
                 let (embedded, meaning_note) = match &settings.embedding {
                     Some(provider)
                         if crate::search::needs_embedding(
@@ -272,8 +277,42 @@ impl Session {
                             settings.git_commits_enabled,
                         ) =>
                     {
-                        let (vector, outcome) = provider.search_query_outcome(query.trim()).await;
-                        timing.mark_detail("embed", outcome);
+                        let embed = provider.search_query_outcome(query.trim());
+                        let vector = if crate::search::searches_messages(input) {
+                            let pin = async {
+                                let start = std::time::Instant::now();
+                                (self.pin_search(client, settings, query.trim()).await, start)
+                            };
+                            tokio::pin!(embed, pin);
+                            tokio::select! {
+                                biased;
+                                (vector, outcome) = &mut embed => {
+                                    timing.mark_detail("embed", outcome);
+                                    if !matches!(vector, Err(crate::embedding::SearchFailure::Budget(_))) {
+                                        let (result, _) = pin.await;
+                                        result.stamp(timing);
+                                        pinned = Some(result);
+                                    }
+                                    vector
+                                }
+                                (result, pin_start) = &mut pin => {
+                                    if let Some(detail) = result.detail() {
+                                        let mut stamps = crate::tool_timing::Stamps::default();
+                                        stamps.mark_detail("pin", detail);
+                                        timing.append_ahead(pin_start, &stamps);
+                                    }
+                                    ahead = start_message_words(&db, &scope, input, result.pool.is_some());
+                                    pinned = Some(result);
+                                    let (vector, outcome) = embed.await;
+                                    timing.mark_detail("embed", outcome);
+                                    vector
+                                }
+                            }
+                        } else {
+                            let (vector, outcome) = embed.await;
+                            timing.mark_detail("embed", outcome);
+                            vector
+                        };
                         match vector {
                             Ok(vector) => (
                                 Some((vector, provider.model_id(), provider.chunk_model_id())),
@@ -302,6 +341,8 @@ impl Session {
                     embedded,
                     meaning_note,
                     limited_by,
+                    pinned,
+                    ahead,
                     input,
                     fork,
                     timing,
@@ -362,6 +403,42 @@ impl Session {
         }
     }
 
+    async fn pin_search<C: RunnerClient>(
+        &self,
+        client: &C,
+        settings: &Settings,
+        query: &str,
+    ) -> SearchPin {
+        use crate::search::rerank::{self, Reranker};
+        if settings.rerank == Reranker::Off || !rerank::is_prose_query(query) {
+            return SearchPin::default();
+        }
+        match &settings.rerank {
+            Reranker::Synapse(module) => match rerank::pin_synapse(
+                module,
+                tokio::time::Instant::now() + rerank::SYNAPSE_DEADLINE,
+                |method| client.synapse_call(&self.key, module, method, serde_json::json!({})),
+            )
+            .await
+            {
+                Ok(pinned) => SearchPin {
+                    pool: Some(rerank::POOL),
+                    pinned: Some(pinned),
+                    failure: None,
+                },
+                Err(failure) => SearchPin {
+                    failure: Some(failure),
+                    ..SearchPin::default()
+                },
+            },
+            Reranker::Remote(remote) => SearchPin {
+                pool: Some(remote.top_n),
+                ..SearchPin::default()
+            },
+            Reranker::Off => SearchPin::default(),
+        }
+    }
+
     /// An explicit `ctx_search`, reranked when its query reads as prose and a
     /// reranker is configured (see [`crate::search::rerank`]). The store is
     /// not held while the reranker scores, and any failure keeps the ordinary
@@ -377,6 +454,8 @@ impl Session {
         embedded: Option<(Vec<f32>, String, String)>,
         meaning_note: Option<&str>,
         mut limited_by: Option<crate::spend::Limit>,
+        pin: Option<SearchPin>,
+        ahead: Option<crate::search::AwaitMessageWords>,
         input: &Value,
         fork: bool,
         timing: &mut crate::tool_timing::ToolTiming,
@@ -387,43 +466,27 @@ impl Session {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let prose = limited_by.is_none()
-            && settings.rerank != Reranker::Off
-            && rerank::is_prose_query(query);
-        // Synapse's model is pinned before any lane is read, so a missing
-        // Synapse costs no extra retrieval. Only the module the settings name
-        // is asked, here and for the scores.
-        let mut pinned = None;
-        let mut skipped_note = None;
-        if let (true, Reranker::Synapse(module)) = (prose, &settings.rerank) {
-            match rerank::pin_synapse(
-                module,
-                tokio::time::Instant::now() + rerank::SYNAPSE_DEADLINE,
-                |method| client.synapse_call(&self.key, module, method, serde_json::json!({})),
-            )
-            .await
-            {
-                Ok(pin) => pinned = Some(pin),
-                Err(failure) => {
-                    failure.log(module);
-                    skipped_note = Some(failure.line());
-                }
+        let SearchPin {
+            pool,
+            pinned,
+            failure,
+        } = match (limited_by, pin) {
+            (Some(_), _) => SearchPin::default(),
+            (None, Some(pin)) => pin,
+            (None, None) => {
+                let pin = self.pin_search(client, settings, query).await;
+                pin.stamp(timing);
+                pin
             }
-            timing.mark_detail(
-                "pin",
-                if pinned.is_some() {
-                    "pinned"
-                } else {
-                    "skipped"
-                },
-            );
-        }
-        let pool = match (&settings.rerank, &pinned) {
-            (Reranker::Synapse(_), Some(_)) => Some(rerank::POOL),
-            (Reranker::Remote(remote), _) if prose => Some(remote.top_n),
+        };
+        let mut skipped_note = match (&settings.rerank, failure) {
+            (Reranker::Synapse(module), Some(failure)) => {
+                failure.log(module);
+                Some(failure.line())
+            }
             _ => None,
         };
-        let prepare = |embedded: Option<(Vec<f32>, String, String)>, pool| {
+        let prepare = |embedded: Option<(Vec<f32>, String, String)>, pool, ahead| {
             let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
             on_blocking_thread(move || {
                 db.with_search_reader(|conn, coverage| {
@@ -436,13 +499,14 @@ impl Session {
                         &scope,
                         &input,
                         pool,
+                        ahead,
                         &mut stamps,
                     );
                     (prepared, stamps)
                 })
             })
         };
-        let (prepared, stamps) = prepare(embedded, pool).await;
+        let (prepared, stamps) = prepare(embedded, pool, ahead).await;
         timing.append(&stamps);
         timing.mark("read_end");
         let mut prepared = prepared?;
@@ -491,7 +555,7 @@ impl Session {
                     // The initial pool may contain semantic hits. A budget
                     // refusal returns the same results as a keyword-only read.
                     limited_by = crate::spend::Limit::from_reason(&reason);
-                    let (words, stamps) = prepare(None, None).await;
+                    let (words, stamps) = prepare(None, None, None).await;
                     timing.append(&stamps);
                     prepared = words?;
                 }
@@ -932,6 +996,72 @@ impl Session {
         // the work land now rather than hold it for a run that cannot start.
         self.features.summarizer && (self.summarizing || self.floor_lift_ready(settings))
     }
+}
+
+#[derive(Default)]
+struct SearchPin {
+    pool: Option<usize>,
+    pinned: Option<crate::search::rerank::Pinned>,
+    failure: Option<crate::search::rerank::PinFailure>,
+}
+
+impl SearchPin {
+    fn detail(&self) -> Option<&'static str> {
+        if self.pinned.is_some() {
+            Some("pinned")
+        } else {
+            self.failure.as_ref().map(|_| "skipped")
+        }
+    }
+
+    fn stamp(&self, timing: &mut crate::tool_timing::ToolTiming) {
+        if let Some(detail) = self.detail() {
+            timing.mark_detail("pin", detail);
+        }
+    }
+}
+
+fn start_message_words(
+    db: &Arc<ContextDb>,
+    scope: &Arc<crate::search::OwnedScope>,
+    input: &Value,
+    reranked: bool,
+) -> Option<crate::search::AwaitMessageWords> {
+    let reader = db.try_spare_search_reader()?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (scope, input) = (Arc::clone(scope), input.clone());
+    #[cfg(test)]
+    let words_hook = message_words_tests::take_hook();
+    tokio::task::spawn_blocking(move || {
+        let words = reader.read(|conn, coverage| {
+            let start = std::time::Instant::now();
+            let mut stamps = crate::tool_timing::Stamps::default();
+            let words = crate::search::read_message_words(
+                conn,
+                coverage,
+                &scope.scope(None),
+                &input,
+                reranked,
+                &mut stamps,
+            )
+            .ok();
+            #[cfg(test)]
+            if let Some(hook) = words_hook {
+                hook(reranked);
+            }
+            (words, start, stamps)
+        });
+        let _ = sender.send(words);
+    });
+    Some(Box::new(move |stamps| {
+        // The worker already reserved a place. A closed channel (including
+        // a panicked worker) means the main reader must do the word reads.
+        let result = receiver.blocking_recv();
+        stamps.mark("words_wait");
+        let (words, start, ahead) = result.ok().flatten()?;
+        stamps.append_ahead(start, &ahead);
+        words
+    }))
 }
 
 fn meaning_skipped(reason: crate::embedding::SearchFailure) -> &'static str {
