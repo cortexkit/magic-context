@@ -477,7 +477,7 @@ impl Baseline {
     /// Count memory IDs newly shown by this head, including removals and
     /// changes represented by a marker or the aggregate line. A marker
     /// records what changed in `shown`, but doesn't put the text in `seen`.
-    pub(crate) fn memory_changes_since(&self, before: Option<&Self>) -> u64 {
+    pub fn memory_changes_since(&self, before: Option<&Self>) -> u64 {
         self.shown
             .iter()
             .filter(|&(id, after)| {
