@@ -17,6 +17,8 @@ fn route(session: &str, root: &str) -> Route {
         }),
         workdir: None,
         agent_id: None,
+        paying_agent: None,
+        chat_scope: None,
     }
 }
 

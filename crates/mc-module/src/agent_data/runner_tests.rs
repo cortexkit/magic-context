@@ -488,6 +488,8 @@ async fn moved_chat(shared: &Arc<Shared>) -> Moved {
                 root: ROOT.into(),
             }),
             workdir: Some(ROOT.into()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
     };

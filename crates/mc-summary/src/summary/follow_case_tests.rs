@@ -540,6 +540,7 @@ fn a_shape_reads_back_as_written() {
             mark: Some((4, "m4".into())),
             lifted_before: None,
         }),
+        payer: crate::client::Payer::Unnamed,
     };
     let mut request = json!({"lane": "enabled"});
     shape.write(&mut request);
@@ -1288,6 +1289,7 @@ fn identity_with(
             job.session.harness.clone(),
             "child",
         ),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     };
     let recorded = run::Recorded {

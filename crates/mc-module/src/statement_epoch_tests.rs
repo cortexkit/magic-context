@@ -108,6 +108,8 @@ impl Fixture {
             session: self.key.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         assert_eq!(
@@ -286,6 +288,8 @@ async fn epoch_a_session_not_set_up_since_a_restart_asks_for_setup() {
         session: f.key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     // Any answer will do: the call starts the session's worker.
@@ -326,6 +330,8 @@ async fn epoch_a_setup_is_recorded_and_queued_under_one_lock() {
         session: f.key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

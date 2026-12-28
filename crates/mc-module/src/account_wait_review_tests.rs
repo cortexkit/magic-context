@@ -293,6 +293,7 @@ fn turn_two_job() -> turn_two::Job {
             keep_child: false,
             child: crate::client::Child {
                 session: SessionRef::new("runner", "pi", "summary-child"),
+                payer: crate::client::Payer::Unnamed,
                 project_root: Some("/project".into()),
             },
             model: ModelRef::new("provider", "model"),
@@ -414,6 +415,7 @@ async fn account_wait_review_a_run_paused_for_capacity_is_waited_for() {
     };
     let child = crate::client::Child {
         session: SessionRef::new("runner", "pi", "head:mc-summary:1-4:decision"),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     };
     match run::send_and_wait(&client, &child, "send", "prompt", &how, &mut None).await {

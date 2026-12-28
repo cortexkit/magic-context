@@ -42,6 +42,8 @@ async fn a_stalled_background_read_does_not_hold_rides_pre_user_or_another_sessi
                     session: key.clone(),
                     project: None,
                     workdir: None,
+                    paying_agent: None,
+                    chat_scope: None,
                     agent_id: None,
                 },
                 setup,
@@ -132,6 +134,8 @@ async fn runner_activity_classifies_new_rows_from_the_session_preset() {
             session: f.key.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let setup = SetupRequest::new(
@@ -178,6 +182,8 @@ async fn session_messages_never_enter_the_search_index() {
         session: f.key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(
@@ -233,6 +239,8 @@ async fn a_suspended_session_posts_no_search_marks() {
         session: f.key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     // A refused transcript read suspends compaction and must not independently
@@ -342,6 +350,8 @@ async fn person_facing_setup_reprojects_existing_search_rows_without_changing_th
                 session: f.key.clone(),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             },
             SetupRequest::new(
@@ -421,6 +431,8 @@ async fn setup_reconciles_an_older_changed_tool_even_when_the_tip_id_did_not_cha
         session: f.key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     module.setup(route.clone(), setup()).unwrap();

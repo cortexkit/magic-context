@@ -39,6 +39,7 @@ pub fn job(child_harness: &str) -> Job {
             keep_child: false,
             child: Child {
                 session: SessionRef::new("runner", child_harness, "summary-child"),
+                payer: crate::client::Payer::Unnamed,
                 project_root: Some("/project".into()),
             },
             model: ModelRef::new("provider", "model"),

@@ -271,6 +271,8 @@ pub(super) async fn start_with(
             root: project.root.clone(),
         }),
         workdir: config.project.as_ref().map(|project| project.root.clone()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let provider = InProcess {

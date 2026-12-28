@@ -425,6 +425,8 @@ async fn review4_chat_being_deleted_is_left_out_of_observations_page_and_facts_p
                     root: "/work/proj".into(),
                 }),
                 workdir: Some("/work/proj".into()),
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: Some("agent-live".into()),
             },
             SetupRequest::new(
@@ -500,6 +502,8 @@ async fn facts_page_stops_serving_a_previously_visible_chat_when_retire_holds_it
                     root: "/work/proj".into(),
                 }),
                 workdir: Some("/work/proj".into()),
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: Some(AGENT.into()),
             },
             SetupRequest::new(

@@ -26,6 +26,7 @@ pub struct Request<'a> {
     pub child_harness: Option<&'a str>,
     pub project_root: Option<&'a str>,
     pub project: Option<&'a str>,
+    pub payer: &'a crate::client::Payer,
     pub agent_id: Option<&'a str>,
     pub keep_subagents: bool,
     pub stretch: &'a HistoryStretch,
@@ -185,6 +186,7 @@ async fn write<C: RunnerClient + Router>(
             job.stretch.stretch_index, answer.decision_id
         );
         let first = FirstTurn {
+            payer: job.payer,
             owner: job.owner,
             child_harness,
             project_root: job.project_root,

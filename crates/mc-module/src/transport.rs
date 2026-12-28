@@ -148,7 +148,11 @@ use crate::child_scopes::ChildScopes;
 use crate::client::{Child, ClientError, RunnerClient};
 use crate::module::{Module, ModuleError, PRE_USER_BUDGET};
 use crate::pre_user::Addition;
-use crate::route::{Project, Route};
+use crate::route::{ChatScope, Project, Route};
+
+#[cfg(test)]
+#[path = "spend/owner_samples.rs"]
+mod owner_samples;
 use crate::routing::RouteError;
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
@@ -399,6 +403,7 @@ fn build_manifest(
         // declared flow operations: ck-mc never
         // treats a call from a flow as a call from the agent that owns it.
         subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_owned(),
+        subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_owned(),
     ];
     if agent_data {
         claims.push(cortexkit_role_agent_data::PROVIDES.to_owned());
@@ -723,83 +728,6 @@ impl SubcRunnerClient {
         crate::child_scopes::LAB_WORKER_SCOPE
             .try_with(|scope| scope.capabilities.clone())
             .unwrap_or_else(|_| self.runner_capabilities.clone())
-    }
-
-    /// An llm-runner call on a child's route, opened under ck-mc's child
-    /// scope for the parent's project folder. A daemon that restarted since
-    /// the last sync answers `scope_not_synced`; the scope is synced again
-    /// and the call made once more.
-    async fn child_call<P: Serialize, A: DeserializeOwned>(
-        &self,
-        child: &Child,
-        method: &str,
-        params: &P,
-    ) -> Result<A, ClientError> {
-        self.child_call_guarded(child, method, params, None).await
-    }
-
-    /// The call itself lies on the heap. A summary or a nightly send makes a
-    /// dozen of them, some while it answers for another, and each caller's
-    /// future would otherwise hold room for all of its calls: a run of nested
-    /// callers then took more of its thread's stack than there is.
-    async fn child_call_guarded<P: Serialize, A: DeserializeOwned>(
-        &self,
-        child: &Child,
-        method: &str,
-        params: &P,
-        check: Option<crate::client::DispatchCheck>,
-    ) -> Result<A, ClientError> {
-        Box::pin(self.child_call_unboxed(child, method, params, check)).await
-    }
-
-    async fn child_call_unboxed<P: Serialize, A: DeserializeOwned>(
-        &self,
-        child: &Child,
-        method: &str,
-        params: &P,
-        check: Option<crate::client::DispatchCheck>,
-    ) -> Result<A, ClientError> {
-        let root = child.project_root.as_deref().ok_or_else(|| {
-            ClientError::new(format!(
-                "{method}: the session has no project folder, so its summarizer has no child scope"
-            ))
-        })?;
-        let mut synced_again = false;
-        loop {
-            let scope = self
-                .child_scopes
-                .for_child(root)
-                .await
-                .map_err(|error| ClientError::new(format!("{method}: child scope: {error}")))?;
-            #[cfg(test)]
-            if let Some(reply) = self.child_call_replies.get(method) {
-                check_dispatch(check.as_ref())?;
-                return serde_json::from_value(reply.clone())
-                    .map_err(|error| ClientError::new(format!("{method} test answer: {error}")));
-            }
-            match self
-                .call_raw_with_error(
-                    &child.session,
-                    LLM_RUNNER_ROLE,
-                    method,
-                    params,
-                    Some(scope),
-                    call_error,
-                    check.clone(),
-                )
-                .await
-            {
-                Err(error) if !synced_again && error.message.contains("scope_not_synced") => {
-                    self.child_scopes.forget_sync().await;
-                    synced_again = true;
-                }
-                Err(error) => return Err(error),
-                Ok(reply) => {
-                    return cortexkit_role_llm_runner::wire::read_reply(&reply)
-                        .map_err(|error| ClientError::new(format!("{method} answer: {error:?}")))
-                }
-            }
-        }
     }
 
     /// Call the session's runner on the route for `role`, bound to the
@@ -1513,7 +1441,7 @@ impl RunnerClient for SubcRunnerClient {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
-        self.child_call(child, ops::SESSION_SEND, &request).await
+        self.dispatch_child(child, request, None).await
     }
 
     async fn send_child_guarded(
@@ -1522,8 +1450,7 @@ impl RunnerClient for SubcRunnerClient {
         request: SendRequest,
         check: crate::client::DispatchCheck,
     ) -> Result<SendReply, ClientError> {
-        self.child_call_guarded(child, ops::SESSION_SEND, &request, Some(check))
-            .await
+        self.dispatch_child(child, request, Some(check)).await
     }
 
     async fn child_send_status(
@@ -3838,7 +3765,6 @@ impl Handler {
                         None,
                     ));
                 }
-                let session = route.session.clone();
                 let answer = match crate::pre_user::person_blocks(&call.subject) {
                     Some((blocks, at_ms)) => {
                         // The runner's clock when it sends one, so a
@@ -3846,7 +3772,11 @@ impl Handler {
                         // message was written; ck-mc's own otherwise.
                         let addition = self
                             .module
-                            .pre_user(&session, &blocks.join("\n"), at_ms.unwrap_or_else(now_ms))
+                            .pre_user_on_route(
+                                route,
+                                &blocks.join("\n"),
+                                at_ms.unwrap_or_else(now_ms),
+                            )
                             .await;
                         hook_answer(addition, blocks.len())
                     }
@@ -4430,6 +4360,8 @@ impl ModuleHandler for Handler {
                             ),
                             project: None,
                             workdir: None,
+                            paying_agent: None,
+                            chat_scope: None,
                             agent_id: None,
                         },
                         role: RouteRole::Hooks,
@@ -4515,6 +4447,8 @@ impl ModuleHandler for Handler {
                                 ),
                                 project: None,
                                 workdir: None,
+                                paying_agent: None,
+                                chat_scope: None,
                                 agent_id: None,
                             },
                             role: RouteRole::Hooks,
@@ -4583,6 +4517,15 @@ impl ModuleHandler for Handler {
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.workdir.clone()),
+            paying_agent: request
+                .scope
+                .as_ref()
+                .and_then(ChatScope::paying_agent)
+                .map(str::to_owned),
+            chat_scope: request
+                .scope
+                .as_ref()
+                .map(|scope| Arc::new(ChatScope::from_stamp(scope))),
             agent_id: request
                 .scope
                 .as_ref()
@@ -5085,6 +5028,7 @@ mod config_tests {
         let mut client = SubcRunnerClient::new(temp.path().join("no-connection"), scopes);
         let child = Child {
             session: SessionRef::new("broca", "broca", "child"),
+            payer: crate::client::Payer::Unnamed,
             project_root: Some(temp.path().to_str().unwrap().into()),
         };
         let first = serde_json::from_slice::<Value>(include_bytes!(
@@ -5161,6 +5105,7 @@ mod config_tests {
         let root = temp.path().to_str().unwrap();
         let child = Child {
             session: SessionRef::new("broca", "broca", "child"),
+            payer: crate::client::Payer::Unnamed,
             project_root: Some(root.into()),
         };
         for name in [
@@ -5275,6 +5220,8 @@ mod config_tests {
             session: SessionRef::new("runner", "test", "catalog"),
             project: None,
             workdir: Some(root.to_string_lossy().into_owned()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let arguments = json!({"preset":"worker","composition":{"providers":[{"provider":"magic-context","tools":[{"name":"ctx_reduce"},{"name":"ctx_expand"},{"name":"ctx_search"},{"name":"ctx_keep"}]}],"compaction":{"provider":"magic-context"}},"system_text":{"preset":"worker"}});
@@ -5321,6 +5268,8 @@ mod agent_surface_tests {
             session: SessionRef::new("runner", "test", "pin"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let call = |pin: &str| {
@@ -5363,6 +5312,8 @@ mod agent_surface_tests {
             session: SessionRef::new("runner", "test", "fork"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let call = |name: &str, arguments: Value, fork_id: Value| {
@@ -7410,6 +7361,7 @@ mod flow_tests {
         let manifest = serde_json::to_value(super::manifest("magic-context")).unwrap();
         let claims = manifest["capabilities"]["provides"].as_array().unwrap();
         assert!(claims.contains(&json!("flow-scopes/v1")));
+        assert!(claims.contains(&json!("scope-on-behalf-of/v1")));
         let surface = manifest["provides"]
             .as_array()
             .unwrap()

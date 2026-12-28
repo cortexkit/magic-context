@@ -306,6 +306,8 @@ mod tests {
             session: SessionRef::new("runner", "host", "s"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let request = SetupRequest::new(
@@ -483,6 +485,8 @@ mod tests {
                 session: SessionRef::new("thalamus-harness", "opencode2", "s"),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let request = SetupRequest::new(
@@ -679,6 +683,8 @@ mod tests {
                 session: SessionRef::new("thalamus-harness", "opencode2", "s-tools"),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let request = SetupRequest::new(
@@ -756,6 +762,8 @@ mod tests {
                 session,
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let preset = crate::catalog::Preset::Head.as_str();
@@ -840,6 +848,8 @@ mod tests {
                 session: SessionRef::new("thalamus-harness", "opencode2", "s-not-sent"),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let preset = crate::catalog::Preset::Worker.as_str();
@@ -952,6 +962,8 @@ mod tests {
             session: SessionRef::new("runner", "test", "incremental"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let setup = SetupRequest::new(

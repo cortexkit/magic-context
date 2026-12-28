@@ -52,6 +52,7 @@ impl RunnerClient for Client {
 fn child() -> Child {
     Child {
         session: SessionRef::new("pending-send-test", "mock", "summary-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     }
 }

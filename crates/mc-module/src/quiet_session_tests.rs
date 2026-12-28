@@ -207,6 +207,8 @@ impl Fixture {
             session: SessionRef::new("runner", "mock", "s1"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let model = ModelRef::new("test", "model");

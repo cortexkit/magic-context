@@ -466,6 +466,8 @@ pub fn move_in(
         session: key.clone(),
         project: request.project.clone(),
         workdir: request.project.as_ref().map(|project| project.root.clone()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let db = Arc::new(db);

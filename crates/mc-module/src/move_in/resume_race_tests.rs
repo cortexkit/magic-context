@@ -31,6 +31,8 @@ fn assert_resume_after_finalization(setup: bool, at_save: bool) {
                 session: req.session.clone(),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let mut session = Session::new(

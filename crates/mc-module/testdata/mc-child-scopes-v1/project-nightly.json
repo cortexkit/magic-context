@@ -1,0 +1,21 @@
+{
+  "carriers": [
+    {
+      "principal": {
+        "kind": "reserved",
+        "module_id": "thalamus-harness"
+      }
+    },
+    {
+      "principal": {
+        "kind": "reserved",
+        "module_id": "broca"
+      }
+    }
+  ],
+  "kind": "ephemeral",
+  "project_id": "pj-nightly",
+  "ref": "mc-child-project-id-project-nightly",
+  "scope_epoch": 1,
+  "workdir": "/work/examples"
+}

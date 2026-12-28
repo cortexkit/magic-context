@@ -121,6 +121,7 @@ pub struct ChildOptions {
     pub harness: Option<String>,
     pub project_root: Option<String>,
     pub project: Option<String>,
+    pub payer: crate::client::Payer,
     pub agent_id: Option<String>,
     pub keep_subagents: bool,
 }

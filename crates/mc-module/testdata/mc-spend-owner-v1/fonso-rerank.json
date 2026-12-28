@@ -1,0 +1,40 @@
+{
+  "ingest": {
+    "method": "spend.event.ingest",
+    "params": {
+      "account_ref": "apikey:voyage",
+      "auth_selection": "apikey:voyage",
+      "budget_request_id": "example-request",
+      "measurements": [
+        {
+          "kind": "billed",
+          "quantity_exponent": 0,
+          "quantity_units": 23,
+          "role": "input",
+          "source": "provider",
+          "unit": "token"
+        }
+      ],
+      "model": "rerank-2.5",
+      "occurred_at_ms": 1800000000000,
+      "owner": {
+        "agent_id": "agent_example",
+        "project_id": "pj-examples"
+      },
+      "producer": "magic-context",
+      "producer_ref": "example-request",
+      "provider": "127.0.0.1"
+    }
+  },
+  "verdict": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "agent_example",
+      "card": "never",
+      "credential_id": "apikey:voyage",
+      "kind": "search",
+      "project_id": "pj-examples",
+      "request_id": "example-request"
+    }
+  }
+}

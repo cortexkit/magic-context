@@ -710,6 +710,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
             record.child.clone(),
         ),
         project_root: job.project_root.clone(),
+        payer: crate::client::Payer::Unnamed,
     };
     let window = fit::Window {
         counter: crate::count::Counter::for_model(Some(&shape.route_key)),
@@ -944,7 +945,12 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
     };
     let asked = Asked {
-        child: child.clone(),
+        // The continuation may create fresh check children. It remembers the
+        // first turn's payer, not the current Setup's.
+        child: Child {
+            payer: shape.payer.clone(),
+            ..child.clone()
+        },
         model: model.clone(),
         decision_id: decision_id.clone(),
         output_tokens: shape.output_tokens,

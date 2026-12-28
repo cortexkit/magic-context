@@ -566,6 +566,8 @@ fn fixture(corpus: &Path, heads: Vec<Head0>, root: &str) -> Fixture {
                 root: root.to_owned(),
             }),
             workdir: Some(root.to_owned()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let newest = cursor(&head.entry(head.length()));

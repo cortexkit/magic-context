@@ -315,6 +315,8 @@ async fn a_recorded_chat_goes_on_after_its_switch() {
             session: list.session.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let calls = json_file(folder(name).join("provider-got.json"));

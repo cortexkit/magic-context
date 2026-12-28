@@ -799,6 +799,7 @@ async fn run_status_reader_recognises_cause_for_each_send_kind() {
 fn child_session_for_test() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "summary-child-placement"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     }
 }
@@ -876,6 +877,7 @@ async fn super_summary_replays_stop_charge_no_attempt_and_hold_next_write() {
             let sent = crate::summary::stretch::history_stretches(&db, "h", "s").unwrap().remove(0);
             let owner = SessionRef::new("runner", "h", "s");
             let request = stretch_child::Request {
+                payer: &crate::client::Payer::Unnamed,
                 owner: &owner,
                 child_harness: Some("h"),
                 project_root: Some("/test"),

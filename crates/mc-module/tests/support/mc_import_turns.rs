@@ -136,6 +136,8 @@ pub(super) async fn alongside<T>(
     let route = Route {
         session: key.clone(),
         project: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
         workdir: None,
     };

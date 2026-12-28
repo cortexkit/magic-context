@@ -219,6 +219,7 @@ async fn write_stretch(
         ..HistoryStretch::default()
     };
     let request = Request {
+        payer: &crate::client::Payer::Unnamed,
         owner: &owner,
         child_harness: Some("child-harness"),
         project_root: Some("/test"),

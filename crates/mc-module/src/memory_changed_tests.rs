@@ -274,6 +274,8 @@ async fn an_agent_ctx_memory_write_wakes_its_project() {
             root: dir.path().display().to_string(),
         }),
         workdir: Some(dir.path().display().to_string()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let reply = module

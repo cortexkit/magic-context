@@ -728,6 +728,8 @@ impl Fixture {
                 root: folder.clone(),
             }),
             workdir: Some(folder),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: Some(AGENT.into()),
         };
         let client = Client(Arc::new(Mutex::new(Wire {

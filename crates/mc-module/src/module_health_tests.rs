@@ -23,6 +23,8 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
                 session: SessionRef::new("runner", "fixture", "session"),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             },
             SetupRequest::new(
@@ -183,6 +185,8 @@ async fn memory_sharing_does_not_change_a_saved_tool_answer_byte_for_byte() {
                 root: dir.path().display().to_string(),
             }),
             workdir: Some(dir.path().display().to_string()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let reply = module.tool(&route, "ctx_memory", json!({

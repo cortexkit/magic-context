@@ -267,7 +267,7 @@ enum Job {
     /// The harness switch's `wrapup.start` on this chat.
     SwitchWrapup(oneshot::Sender<crate::session::wrapup_switch::SwitchWrapupAnswer>),
     Setup(
-        Route,
+        Box<Route>,
         SetupRequest,
         preset::Features,
         Arc<AtomicBool>,
@@ -292,6 +292,7 @@ enum Job {
         timing: Box<crate::tool_timing::ToolTiming>,
     },
     PreUser {
+        owner: Option<crate::spend::Owner>,
         text: String,
         now: u64,
         reply: oneshot::Sender<Addition>,
@@ -1349,7 +1350,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         session = Some(cold);
                     }
                 }
-                let settings: Settings = match (&job, &session) {
+                let mut settings: Settings = match (&job, &session) {
                     (
                         Job::Idle(_)
                         | Job::Busy(_)
@@ -1397,6 +1398,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         None => Settings::default(),
                     },
                 };
+                if let Job::PreUser {
+                    owner: Some(owner), ..
+                } = &job
+                {
+                    settings = settings.with_spending_owner(owner.clone());
+                }
                 let settings = &settings;
                 let mut wrapup_stop_reply = None;
                 let mut wrapup_launch = None;
@@ -2016,7 +2023,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let project = session.config_project_id();
                         let settings = inner
                             .config
-                            .resolve_for_project(root, project, &model, usable);
+                            .resolve_for_project(root, project, &model, usable)
+                            .with_spending_owner(route.spend_owner());
                         let config = inner.config.catalog_for_tool_call(root, project);
                         timing.mark("config");
                         let answer = if !session.serves_tool(&name, &config) {
@@ -2059,6 +2067,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         text,
                         now,
                         mut reply,
+                        ..
                     } => {
                         // Whoever asked may leave while the job is queued or
                         // while it searches. Only the search ends then; the

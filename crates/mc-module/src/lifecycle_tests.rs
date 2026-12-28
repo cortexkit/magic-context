@@ -483,6 +483,8 @@ fn fixture() -> (Session, Client, Route, SetupRequest, Settings) {
         session: SessionRef::new("test", "mock", "s1"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

@@ -89,6 +89,8 @@ fn fixture() -> (tempfile::TempDir, Arc<ContextDb>, Session) {
                 root: dir.path().to_str().unwrap().into(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
         Some(db.clone()),

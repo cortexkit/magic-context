@@ -48,6 +48,8 @@ async fn translated_move_cleans_late_search_rows_from_an_unfenced_writer() {
             session,
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let setup = SetupRequest::new(

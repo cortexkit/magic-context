@@ -42,6 +42,7 @@ async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
     client.captured_catalogs = Some(requests.clone());
     let child = Child {
         session: SessionRef::new("test-runner", "test", "lab"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some(dir.path().to_str().unwrap().to_owned()),
     };
 

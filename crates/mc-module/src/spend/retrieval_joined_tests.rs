@@ -22,6 +22,15 @@ pub(crate) async fn configured(
     reporter: &Reporter,
     load_key: bool,
 ) -> (Provider, Reranker) {
+    let settings = configured_settings(endpoint, reporter, load_key).await;
+    (settings.embedding.unwrap(), settings.rerank)
+}
+
+pub(crate) async fn configured_settings(
+    endpoint: &Endpoint,
+    reporter: &Reporter,
+    load_key: bool,
+) -> crate::pass::Settings {
     let files = tempfile::tempdir().unwrap();
     let path = files.path().join("config.json");
     let key = format!("{{vault:{ACCOUNT}}}");
@@ -43,8 +52,7 @@ pub(crate) async fn configured(
             .await
             .unwrap();
     }
-    let settings = config.resolve_for_project(None, Some(PROJECT), "", 0);
-    (settings.embedding.unwrap(), settings.rerank)
+    config.resolve_for_project(None, Some(PROJECT), "", 0)
 }
 
 struct StandIn {
@@ -69,7 +77,7 @@ impl Route for StandIn {
     }
 }
 
-fn record(reporter: &Reporter) -> mpsc::UnboundedReceiver<Vec<u8>> {
+pub(crate) fn record(reporter: &Reporter) -> mpsc::UnboundedReceiver<Vec<u8>> {
     route(reporter, [], false)
 }
 
@@ -87,7 +95,7 @@ fn route(
     rx
 }
 
-async fn received(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
+pub(crate) async fn received(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
     serde_json::from_slice(&received_bytes(rx).await).unwrap()
 }
 

@@ -1169,6 +1169,8 @@ async fn quiet_wrapup_a_harness_switch_move_drops_the_waiting_retry() {
         session: new.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     module.setup(route, f.setup.clone()).unwrap();

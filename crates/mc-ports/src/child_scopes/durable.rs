@@ -1,5 +1,5 @@
-//! Only the ordinary project scopes are resumed. Lab Worker scopes are
-//! deliberately not stored, so a later sync cannot revive them.
+//! Ordinary scopes and their side-chat bindings are resumed. Lab Worker
+//! scopes are deliberately not stored, so a later sync cannot revive them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use subc_protocol::scope::{ScopeKind, ScopeRecord};
 
-use super::{Record, ScopeError, ScopeKey};
+use super::{Kind, Record, SavedScope, ScopeError, ScopeKey};
 
+use crate::metadata_keys::child_scopes::BINDINGS_PREFIX;
 pub(crate) use crate::metadata_keys::child_scopes::KEY_PREFIX;
 
 pub(super) struct OrdinaryStore {
     path: PathBuf,
     key: String,
+    bindings: String,
 }
 
 impl OrdinaryStore {
@@ -21,6 +23,7 @@ impl OrdinaryStore {
         Self {
             path: path.to_owned(),
             key: format!("{KEY_PREFIX}{module_id}"),
+            bindings: format!("{BINDINGS_PREFIX}{module_id}"),
         }
     }
 
@@ -35,17 +38,19 @@ impl OrdinaryStore {
         Ok(conn)
     }
 
-    pub(super) fn load(&self) -> Result<BTreeMap<ScopeKey, Record>, ScopeError> {
-        let saved: Option<String> = self
-            .connect()?
+    fn read(&self, key: &str) -> Result<Option<String>, ScopeError> {
+        self.connect()?
             .query_row(
                 "SELECT value FROM schema_migrations_meta WHERE key = ?1",
-                [&self.key],
+                [key],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(store_error)?;
-        let Some(saved) = saved else {
+            .map_err(store_error)
+    }
+
+    pub(super) fn load_folders(&self) -> Result<BTreeMap<ScopeKey, Record>, ScopeError> {
+        let Some(saved) = self.read(&self.key)? else {
             return Ok(BTreeMap::new());
         };
         let saved: Vec<ScopeRecord> = serde_json::from_str(&saved).map_err(store_error)?;
@@ -61,20 +66,105 @@ impl OrdinaryStore {
                 || wire.scope_epoch == 0
                 || wire.scope_ref.is_empty()
                 || !refs.insert(wire.scope_ref.clone())
-                || records.contains_key(&(folder.clone(), None))
+                || records.contains_key(&(folder.clone(), Kind::Folder))
             {
                 return Err(store_error("invalid or duplicate ordinary scope record"));
             }
-            records.insert((folder.clone(), None), Record { wire, worker: None });
+            records.insert(
+                (folder.clone(), Kind::Folder),
+                Record { wire, worker: None },
+            );
         }
         Ok(records)
     }
 
-    pub(super) fn save<'a>(
+    pub(super) fn load_bindings(
+        &self,
+        records: &mut BTreeMap<ScopeKey, Record>,
+    ) -> Result<Vec<SavedScope>, ScopeError> {
+        let Some(saved) = self.read(&self.bindings)? else {
+            return Ok(Vec::new());
+        };
+        let (projects, chats): (Vec<ScopeRecord>, Vec<SavedScope>) =
+            serde_json::from_str(&saved).map_err(store_error)?;
+        let mut refs: BTreeSet<_> = records
+            .values()
+            .map(|record| record.wire.scope_ref.clone())
+            .collect();
+        for wire in projects {
+            let folder = wire
+                .workdir
+                .as_ref()
+                .filter(|folder| Path::new(folder).is_absolute());
+            let (Some(folder), Some(project)) = (folder, wire.project_id.as_ref()) else {
+                return Err(store_error("a named scope has no workdir or project"));
+            };
+            let key = (folder.clone(), Kind::Project(project.clone()));
+            if wire.kind != ScopeKind::Ephemeral
+                || wire.scope_epoch == 0
+                || wire.scope_ref.is_empty()
+                || !refs.insert(wire.scope_ref.clone())
+                || records.contains_key(&key)
+            {
+                return Err(store_error("invalid or duplicate named scope"));
+            }
+            records.insert(key, Record { wire, worker: None });
+        }
+        let mut names = BTreeSet::new();
+        for chat in &chats {
+            let name = (
+                &chat.session.runner,
+                &chat.session.harness,
+                &chat.session.session,
+            );
+            if !refs.contains(&chat.scope_ref) || !names.insert(name) {
+                return Err(store_error("unknown scope or duplicate side chat"));
+            }
+        }
+        Ok(chats)
+    }
+
+    pub(super) fn open_stages(&self) -> Result<BTreeSet<String>, ScopeError> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT child_session_id FROM memory_stage_attempts
+             WHERE state IN ('reserved', 'sending', 'dispatched', 'replied')
+               AND child_session_id IS NOT NULL
+             UNION
+             SELECT CASE WHEN json_valid(request_json) THEN
+                        CASE WHEN json_type(request_json, '$.childSession') = 'text'
+                             THEN json_extract(request_json, '$.childSession') END END
+             FROM memory_check_attempts WHERE state = 'in_flight'",
+            )
+            .map_err(store_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(store_error)?;
+        rows.filter_map(Result::transpose)
+            .collect::<Result<_, _>>()
+            .map_err(store_error)
+    }
+
+    pub(super) fn save_folders<'a>(
         &self,
         records: impl Iterator<Item = &'a ScopeRecord>,
     ) -> Result<(), ScopeError> {
-        let value = serde_json::to_string(&records.collect::<Vec<_>>()).map_err(store_error)?;
+        self.write(&self.key, &records.collect::<Vec<_>>())
+    }
+
+    // Older builds load the entire folder set and reject multiple records for
+    // one folder. Keep project-specific scopes out of that row.
+    pub(super) fn save_bindings<'a>(
+        &self,
+        projects: impl Iterator<Item = &'a ScopeRecord>,
+        chats: &[SavedScope],
+    ) -> Result<(), ScopeError> {
+        self.write(&self.bindings, &(projects.collect::<Vec<_>>(), chats))
+    }
+
+    fn write(&self, key: &str, value: &impl serde::Serialize) -> Result<(), ScopeError> {
+        let value = serde_json::to_string(value).map_err(store_error)?;
         let conn = self.connect()?;
         // The daemon can acknowledge a scope before the database's next
         // checkpoint. Don't let a power loss erase the ordinary scope then.
@@ -83,7 +173,7 @@ impl OrdinaryStore {
         conn.execute(
             "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![self.key, value],
+            params![key, value],
         )
         .map_err(store_error)?;
         Ok(())

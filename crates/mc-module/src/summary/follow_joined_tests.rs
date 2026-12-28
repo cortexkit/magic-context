@@ -19,6 +19,7 @@ async fn turn_two_after_restart_sends_with_the_first_turns_scope() {
     let root = dir.path().to_str().unwrap().to_owned();
     let mut job = job();
     job.project_root = Some(root.clone());
+    job.payer = crate::client::Payer::Project(PROJECT.into());
     let runner = Runner::new(End::WithFact);
     // The runner keeps the child's identity and the scope stamped when it was
     // created. Only ck-mc's transport and registered scopes restart.
@@ -52,6 +53,23 @@ async fn turn_two_after_restart_sends_with_the_first_turns_scope() {
                     ));
                 }
             } else {
+                assert!(
+                    published
+                        .syncs
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .1
+                        .iter()
+                        .any(|scope| {
+                            scope.project_id.as_deref() == Some(PROJECT)
+                                && stamp
+                                    .as_ref()
+                                    .is_some_and(|stamp| stamp.scope_ref == scope.scope_ref)
+                        }),
+                    "the original child was project-billed"
+                );
                 *binding = Some((session.clone(), stamp.expect("scoped first send")));
             }
             Ok(SendReply::new(states::ACTIVE))
@@ -69,17 +87,24 @@ async fn turn_two_after_restart_sends_with_the_first_turns_scope() {
     send_and_stop(&runner, &db, &job).await;
     *runner.send_transport.lock().unwrap() = Some(fresh_transport());
 
+    // Setup can give the same parent a different payer while we were away.
+    job.payer = crate::client::Payer::Project("pj-later".into());
     let request = following(&db, &job).unwrap();
     let summarized = run::run(&runner, Some(&db), &request)
         .await
         .unwrap()
         .expect("the first turn is followed after restart");
     publish(&db, &job, &summarized);
+    let continuation = summarized.continuation.expect("a second turn");
+    assert_eq!(
+        continuation.child.payer,
+        crate::client::Payer::Project(PROJECT.into())
+    );
     let second = turn_two::Job {
         owner: job.session.clone(),
         project: PROJECT.into(),
         project_root: Some(root),
-        continuation: summarized.continuation.expect("a second turn"),
+        continuation,
         memory_enabled: true,
         auto_promote: true,
         embedding: None,

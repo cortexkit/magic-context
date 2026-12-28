@@ -161,7 +161,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
                 .map_err(ModuleError::Gated)?
-                .send(Job::Setup(route, request, features, view_seen, done))
+                .send(Job::Setup(
+                    Box::new(route),
+                    request,
+                    features,
+                    view_seen,
+                    done,
+                ))
                 .map_err(|_| ModuleError::Stopped)?;
         }
         set_up.insert(key, record);
@@ -286,11 +292,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// misses the budget, adds nothing: the message is never held up. The
     /// hook cannot refuse, so a session a move holds gets nothing added.
     pub async fn pre_user(&self, session: &SessionRef, text: &str, now: u64) -> Addition {
+        self.pre_user_with_owner(session, text, now, None).await
+    }
+
+    pub(crate) async fn pre_user_on_route(&self, route: &Route, text: &str, now: u64) -> Addition {
+        self.pre_user_with_owner(&route.session, text, now, Some(route.spend_owner()))
+            .await
+    }
+
+    async fn pre_user_with_owner(
+        &self,
+        session: &SessionRef,
+        text: &str,
+        now: u64,
+        owner: Option<crate::spend::Owner>,
+    ) -> Addition {
         if self.admit(session).is_err() {
             return Addition::default();
         }
         let (reply, answer) = oneshot::channel();
         let job = Job::PreUser {
+            owner,
             text: text.to_owned(),
             now,
             reply,

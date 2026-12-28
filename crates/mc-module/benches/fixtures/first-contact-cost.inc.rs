@@ -400,6 +400,8 @@ fn contact(size: usize) -> Value {
         session: key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let features = mc_module::preset::features("head").unwrap();

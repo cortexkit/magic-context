@@ -347,6 +347,7 @@ pub struct Session {
     agent_id: Option<String>,
     /// Kept separately so a tool call's route never becomes the saved Setup scope.
     setup_scope: Option<crate::store::SetupScope>,
+    chat_scope: Option<crate::route::ChatScope>,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,
@@ -1165,6 +1166,8 @@ mod summary_weight_tests {
             session: SessionRef::new("test", "mock", "summary-weight"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let request = SetupRequest::new(
@@ -1523,6 +1526,8 @@ mod config_tests {
             session: SessionRef::new("runner", "test", "budget"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let request = SetupRequest::new(

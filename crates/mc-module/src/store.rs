@@ -93,6 +93,8 @@ pub struct Durable {
     pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_scope: Option<SetupScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_scope: Option<crate::route::ChatScope>,
     #[serde(default)]
     pub pending_keep: Option<BTreeSet<(String, String)>>,
     #[serde(default)]

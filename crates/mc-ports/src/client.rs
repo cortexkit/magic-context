@@ -14,6 +14,37 @@ use cortexkit_role_llm_runner::send_status::{SendStatusReply, SendStatusRequest}
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
+/// Whose spending a new side chat should count against.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Payer {
+    #[default]
+    Unnamed,
+    Project(String),
+    Chat(crate::route::ChatScope),
+}
+
+impl Payer {
+    pub fn is_unnamed(&self) -> bool {
+        matches!(self, Self::Unnamed)
+    }
+
+    pub fn project(project: Option<&str>) -> Self {
+        project.map_or(Self::Unnamed, |id| Self::Project(id.to_owned()))
+    }
+
+    pub fn summary(chat: Option<&crate::route::ChatScope>) -> Self {
+        match chat {
+            Some(chat) if chat.attested() && chat.agent_id.is_none() => {
+                Self::project(chat.project_id.as_deref())
+            }
+            // Until a side-chat scope can inherit the parent chat's payer,
+            // a Fonso's summary must not look like a project-only expense.
+            _ => Self::Unnamed,
+        }
+    }
+}
+
 /// A child session of ck-mc's own on a session's runner, where a summarizer
 /// run happens. The route to it is opened under ck-mc's child scope for the
 /// session's project folder ([`crate::child_scopes`]); the runner creates the
@@ -25,6 +56,7 @@ pub struct Child {
     /// The parent session's project folder. A real runner refuses a child
     /// without one.
     pub project_root: Option<String>,
+    pub payer: Payer,
 }
 
 /// A call to the runner that got no answer, or a refusal.

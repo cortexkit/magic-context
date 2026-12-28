@@ -129,8 +129,12 @@ impl Provider {
     }
 
     pub fn set_spend_project(&mut self, project_id: Option<&str>) {
+        self.set_spend_owner(crate::spend::Owner::new(project_id, None));
+    }
+
+    pub(crate) fn set_spend_owner(&mut self, owner: crate::spend::Owner) {
         if let Self::Http(http) = self {
-            http.spend.owner.project_id = project_id.map(str::to_owned);
+            http.spend.owner = owner;
         }
     }
 

@@ -46,6 +46,7 @@ impl Session {
             workdir: folder_of(route),
             agent_id: route.agent_id.clone(),
             setup_scope: None,
+            chat_scope: None,
             key: route.session.clone(),
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
@@ -532,6 +533,8 @@ impl Session {
             session: key.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let mut session = Self::tools_only(&route, db);
@@ -628,6 +631,7 @@ impl Session {
             compaction: (!self.tools_only).then(|| (self.features, self.conditions.clone())),
             preset: (!self.tools_only).then(|| self.preset.as_str().to_owned()),
             setup_scope: self.setup_scope.clone(),
+            chat_scope: self.chat_scope.clone(),
             pending_keep: self.pending_keep.clone(),
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
@@ -673,6 +677,7 @@ impl Session {
         // A live command rollback must not undo a Setup received in this worker.
         if self.setup_scope.is_none() {
             self.setup_scope = durable.setup_scope;
+            self.chat_scope = durable.chat_scope;
         }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
@@ -1079,6 +1084,11 @@ impl Session {
         self.project = route.project.clone();
         self.workdir = folder_of(route);
         self.agent_id = route.agent_id.clone();
+        self.chat_scope = route
+            .chat_scope
+            .as_deref()
+            .filter(|scope| scope.attested())
+            .cloned();
         self.setup_scope = Some(crate::store::SetupScope {
             workdir: self.workdir.clone(),
             project: self.project.clone(),

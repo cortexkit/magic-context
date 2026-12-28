@@ -81,6 +81,8 @@ fn local_routes() -> (Route, Route) {
             root: "/synthetic-move".into(),
         }),
         workdir: Some("/synthetic-move".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     (
@@ -247,6 +249,8 @@ impl Fixture {
             session: key.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         Self {
@@ -510,6 +514,7 @@ async fn a_frozen_worker_holds_setup_and_notices_in_order_and_runs_them_when_let
         .send(
             &f.key,
             Job::PreUser {
+                owner: None,
                 text: "hello".into(),
                 now: 1,
                 reply: pre_user,
@@ -915,6 +920,8 @@ async fn moves_recorded_with_moves_on_stay_enforced_after_a_restart_with_them_of
                 session: key.clone(),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             },
             SetupRequest::new("head", model(), 100_000, 1000, rules(), vec![], 1),

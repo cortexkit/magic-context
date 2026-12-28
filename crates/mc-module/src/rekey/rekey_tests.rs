@@ -127,6 +127,8 @@ fn loaded_session(
         session: key.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(

@@ -64,6 +64,7 @@ pub fn job(authority: Option<Authority>) -> Job {
             keep_child: false,
             child: crate::client::Child {
                 session: SessionRef::new("runner", "pi", CHILD),
+                payer: crate::client::Payer::Unnamed,
                 project_root: Some("/project".into()),
             },
             model: ModelRef::new("provider", "model"),

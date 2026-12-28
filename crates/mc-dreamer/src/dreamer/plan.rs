@@ -293,6 +293,7 @@ pub(super) async fn select_reader_before<C: RunnerClient>(
     let child = &Child {
         session: SessionRef::new(crate::MODULE_ID, SELECT_HARNESS, SELECT_SESSION),
         project_root: Some(root.to_owned()),
+        payer: crate::client::Payer::Unnamed,
     };
     match select_ready_reader(client, child, candidates, deadline).await {
         Ok(reader) => Ok(reader),

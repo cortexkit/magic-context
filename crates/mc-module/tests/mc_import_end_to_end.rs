@@ -474,6 +474,8 @@ impl Backend for FixtureBackend {
                 root: self.folder.to_str().unwrap().into(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: Some(request.agent_id.clone()),
         };
         let mut setup = SetupRequest::new(

@@ -270,6 +270,8 @@ impl CatalogFixture {
                         root: self.dir.path().display().to_string(),
                     }),
                     workdir: None,
+                    paying_agent: None,
+                    chat_scope: None,
                     agent_id: None,
                 },
                 role,

@@ -7,6 +7,44 @@
 //! - the project is the daemon's scope stamp on the route.
 
 use cortexkit_role_compaction::read::SessionRef;
+use std::sync::Arc;
+use subc_protocol::{scope::ScopeStamp, Principal};
+
+/// The daemon's identity and attribution for a chat's own scope at Setup.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatScope {
+    pub owner: Principal,
+    pub scope_ref: String,
+    pub scope_epoch: u64,
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub owner_authorized: bool,
+}
+
+impl ChatScope {
+    pub fn from_stamp(stamp: &ScopeStamp) -> Self {
+        Self {
+            owner: stamp.owner.clone(),
+            scope_ref: stamp.scope_ref.clone(),
+            scope_epoch: stamp.scope_epoch,
+            agent_id: Self::paying_agent(stamp).map(str::to_owned),
+            project_id: stamp.project_id.clone(),
+            owner_authorized: stamp.owner_authorized,
+        }
+    }
+
+    pub fn paying_agent(stamp: &ScopeStamp) -> Option<&str> {
+        stamp
+            .attributes
+            .agent_id
+            .as_deref()
+            .or(stamp.attributes.on_behalf_of_agent.as_deref())
+    }
+
+    pub fn attested(&self) -> bool {
+        self.owner_authorized || self.agent_id.is_some()
+    }
+}
 
 /// A session's project: the id its memories and notes are kept under, and
 /// the folder its docs and configuration are read from.
@@ -33,6 +71,21 @@ pub struct Route {
     /// memory profile the agent pins; attribution only, never
     /// authority.
     pub agent_id: Option<String>,
+    /// Spending attribution can name a worker's Fonso without giving the
+    /// worker that Fonso's memory profile.
+    pub paying_agent: Option<String>,
+    pub chat_scope: Option<Arc<ChatScope>>,
+}
+
+impl Route {
+    pub fn spend_owner(&self) -> crate::spend::Owner {
+        let project = self
+            .chat_scope
+            .as_ref()
+            .and_then(|scope| scope.project_id.as_deref())
+            .or_else(|| self.project.as_ref().map(|project| project.id.as_str()));
+        crate::spend::Owner::new(project, self.paying_agent.as_deref())
+    }
 }
 
 /// Memory belongs to the project the runner names for the chat, by its root

@@ -163,6 +163,8 @@ async fn import(
             root: String::new(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some("fixture".into()),
     };
     let request: RunParams = serde_json::from_value(json!({

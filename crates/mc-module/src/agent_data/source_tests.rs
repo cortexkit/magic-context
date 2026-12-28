@@ -314,6 +314,8 @@ fn route(session: &str) -> Route {
         }),
         workdir: None,
         agent_id: None,
+        paying_agent: None,
+        chat_scope: None,
     }
 }
 

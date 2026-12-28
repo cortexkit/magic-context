@@ -110,6 +110,8 @@ async fn restore(
             session: config.session.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
         module: Mutex::new(InProcess::new_module(

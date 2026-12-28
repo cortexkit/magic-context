@@ -237,6 +237,7 @@ fn launch(
             cortexkit_role_compaction::setup::ModelRef::new("private-provider", "private-model");
         let child = Child {
             session: SessionRef::new(&owner.runner, "child-harness", &runner.id),
+            payer: crate::client::Payer::Unnamed,
             project_root: None,
         };
         let how = Model {
@@ -736,6 +737,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             scope::BIND_NO_PROJECT_CAPABILITY,
             scope::SCOPE_WORKDIR_CAPABILITY,
             scope::FLOW_SCOPES_CAPABILITY,
+            scope::SCOPE_ON_BEHALF_OF_CAPABILITY,
         ];
         expected.push("stop-session/v1");
         if enabled {

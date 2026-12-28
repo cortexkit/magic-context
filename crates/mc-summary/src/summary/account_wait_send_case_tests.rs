@@ -21,6 +21,7 @@ fn how(model: &ModelRef) -> Model<'_> {
 fn child() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "head:mc-summary:1-4:decision"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     }
 }

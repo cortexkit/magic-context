@@ -126,6 +126,8 @@ fn compaction_port_sample() {
             session: SessionRef::new("runner", "opencode2", "port-cost"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let setup = SetupRequest::new("worker", model(), WINDOW, RESERVE, rules(), vec![], 1)

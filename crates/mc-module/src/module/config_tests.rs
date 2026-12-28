@@ -46,6 +46,8 @@ fn managed_setup_in_an_unregistered_folder_uses_only_the_user_view() {
         session: SessionRef::new("runner", "test", "folder-config"),
         project: None,
         workdir: Some(root.to_string_lossy().into_owned()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     assert_eq!(
@@ -75,6 +77,8 @@ fn folder_only_setup_and_first_tool_match_later_passes() {
         session: SessionRef::new("runner", "test", "folder-config"),
         project: None,
         workdir: Some(root.to_string_lossy().into_owned()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

@@ -909,6 +909,7 @@ async fn second_turn(
             telemetry: None,
             child: Child {
                 session: SessionRef::new(RUNNER, HARNESS, child.clone()),
+                payer: crate::client::Payer::Unnamed,
                 project_root: None,
             },
             model: ModelRef::new("replay", "replay"),

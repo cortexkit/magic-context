@@ -330,6 +330,7 @@ impl Worker {
                                 child_harness: options.harness.as_deref(),
                                 project_root: options.project_root.as_deref(),
                                 project: options.project.as_deref(),
+                                payer: &options.payer,
                                 agent_id: options.agent_id.as_deref(),
                                 keep_subagents: options.keep_subagents,
                                 stretch: &stretch,

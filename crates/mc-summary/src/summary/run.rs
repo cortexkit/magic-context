@@ -102,6 +102,7 @@ pub struct Request {
     pub project_root: Option<String>,
     /// The actual project id, if any, for child attribution.
     pub project: Option<String>,
+    pub payer: crate::client::Payer,
     /// The user's `language`: the summarizer writes its prose in it.
     pub language: Option<String>,
     /// Memory is on: the summarizer may report facts.
@@ -1416,6 +1417,7 @@ async fn summarize_on<C: RunnerClient>(
     let send = match records {
         Some(records) => {
             let shape = turn_one::Shape {
+                payer: job.payer.clone(),
                 chunk_tokens,
                 has_more: chunk.has_more,
                 emergency: job.emergency,
@@ -1711,6 +1713,7 @@ pub(super) struct FirstTurn<'a> {
     pub owner: &'a SessionRef,
     pub child_harness: &'a str,
     pub project_root: Option<&'a str>,
+    pub payer: &'a crate::client::Payer,
     pub label: &'a str,
     pub how: Model<'a>,
 }
@@ -1730,6 +1733,7 @@ async fn attempt<C: RunnerClient>(
         owner: &job.session,
         child_harness: call.child_harness,
         project_root: job.project_root.as_deref(),
+        payer: &job.payer,
         label,
         how: call.first_model(),
     };
@@ -1786,6 +1790,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 child_name(&first.owner.session, first.label, retry),
             ),
             project_root: first.project_root.map(str::to_owned),
+            payer: first.payer.clone(),
         };
         // The first send to a child is identified by the child itself, so a
         // retry after a lost answer finds the run already started.

@@ -192,6 +192,8 @@ fn route() -> Route {
         session: SessionRef::new("broca", "fixture", "s1"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     }
 }

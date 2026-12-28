@@ -12,6 +12,8 @@ fn fixture(tokens: u64, long_history: bool) -> Session {
         session: SessionRef::new("runner", "harness", "planning"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

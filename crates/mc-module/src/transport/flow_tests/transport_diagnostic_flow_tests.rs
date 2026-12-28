@@ -70,6 +70,8 @@ fn module_with_a_chat(
         session: session.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let model = ModelRef::new("test", "model");

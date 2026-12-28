@@ -188,6 +188,7 @@ async fn a_running_reader_still_needs_nonce_verification() {
 fn lab_child() -> Child {
     Child {
         session: SessionRef::new("runner", "lab", "session"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/work".into()),
     }
 }

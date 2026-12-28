@@ -104,6 +104,7 @@ pub struct Shape {
     /// The floor lift the run spent when it started, if it spent one: a run
     /// a later process gives up gives it back.
     pub floor_lift: Option<FloorLift>,
+    pub payer: crate::client::Payer,
 }
 
 /// A floor lift a run spent: the mark it took (an ordinal and a message
@@ -161,6 +162,9 @@ impl Shape {
         });
         if let (Some(request), Value::Object(fields)) = (request.as_object_mut(), fields) {
             request.extend(fields);
+            if !self.payer.is_unnamed() {
+                request.insert("payer".into(), json!(self.payer));
+            }
             if let Some(digest) = &self.memory_pack_digest {
                 request.insert(super::pack_authority::PACK_DIGEST.into(), json!(digest));
             }
@@ -172,6 +176,10 @@ impl Shape {
         let flag = |key: &str| request.get(key)?.as_bool();
         let text = |key: &str| request.get(key)?.as_str().map(str::to_owned);
         Some(Self {
+            payer: request.get("payer").map_or_else(
+                || Some(crate::client::Payer::Unnamed),
+                |payer| serde_json::from_value(payer.clone()).ok(),
+            )?,
             chunk_tokens: number("chunkTokens")?,
             has_more: flag("hasMore")?,
             emergency: flag("emergency")?,

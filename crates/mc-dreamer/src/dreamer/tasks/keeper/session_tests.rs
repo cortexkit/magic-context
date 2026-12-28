@@ -329,6 +329,8 @@ async fn wire_fixture(two: bool, install: fn(&mut Client)) {
         session: child.session.clone(),
         project: None,
         workdir: child.project_root.clone(),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     assert!(tools::current(&route).is_err());
@@ -1346,6 +1348,7 @@ async fn history_attempt_on(scratch: &Path, db: &Arc<ContextDb>) -> (Arc<Attempt
             "broca",
             scratch.to_str().unwrap(),
         ),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     };
     let history = db
@@ -1624,6 +1627,8 @@ pub async fn deadline_cancels_the_child_and_keeps_its_last_submit(install: fn(&m
             session: child.session.clone(),
             project: None,
             workdir: child.project_root.clone(),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let attempt = tools::current(&route).expect("the child is still current");

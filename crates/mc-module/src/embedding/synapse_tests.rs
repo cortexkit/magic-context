@@ -1091,6 +1091,8 @@ async fn automatic_search_caps_the_deadline_sent_to_synapse() {
             session: SessionRef::new("test", "mock", "s"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
         &SetupRequest::new(

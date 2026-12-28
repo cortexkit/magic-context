@@ -394,7 +394,7 @@ async fn read_nonce(directory: &Path, id: &str) -> String {
 }
 
 impl Fixture {
-    async fn start(registration_channel: bool) -> Self {
+    async fn start(registration_channel: bool, scope_owner: Option<&str>) -> Self {
         let directory = ScratchDir::new("mc-registration-live");
         // With a group-writable umask the writer of the connection file would
         // refuse this folder.
@@ -415,6 +415,17 @@ impl Fixture {
             json!({"program": staged(env!("CARGO_BIN_EXE_mc-test-nonce-holder")),
                 "env": holder_env, "reserved": true}),
         );
+        if let Some(owner) = scope_owner {
+            let mut env = module_env.clone();
+            env.insert("NONCE_OUT".into(), directory.join(format!("{owner}-nonce")));
+            modules.insert(
+                owner.into(),
+                json!({
+                    "program": staged(env!("CARGO_BIN_EXE_mc-test-nonce-holder")),
+                    "env": env, "reserved": true,
+                }),
+            );
+        }
         // This daemon hands every module it starts a registration channel.
         // The channel launch runs ck-mc directly, so it adopts that channel.
         // The nonce launch runs it under a launcher that withholds the
@@ -678,7 +689,7 @@ impl Fixture {
 
 /// Binds, health, a catalog read and an outbound route, all answered promptly.
 async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {
-    let fixture = Arc::new(Fixture::start(registration_channel).await);
+    let fixture = Arc::new(Fixture::start(registration_channel, None).await);
     let path = if registration_channel {
         "channel"
     } else {
@@ -882,3 +893,6 @@ async fn channel_launch_answers_binds_health_and_opens_claimed_routes() {
 async fn nonce_launch_answers_binds_health_and_opens_attested_routes() {
     serves_binds_health_and_outbound_routes(false).await;
 }
+
+#[path = "support/payer_scope_wire.rs"]
+mod payer_scope_wire;

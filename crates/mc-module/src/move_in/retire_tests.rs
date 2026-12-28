@@ -566,6 +566,8 @@ async fn retiring_only_the_finished_moves_source_leaves_its_live_destination_unc
         session: c.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(

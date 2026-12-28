@@ -45,6 +45,7 @@ pub mod stored_text {
 
 pub mod child_scopes {
     pub const KEY_PREFIX: &str = "ck_mc_child_scopes:";
+    pub const BINDINGS_PREFIX: &str = "ck_mc_child_scope_bindings:";
 }
 
 pub mod row_map_cleanup {
@@ -102,6 +103,7 @@ const FAMILIES: &[(&str, Class)] = &[
     ("ck_mc_chunk_cursor:", Global),
     (stored_text::CURSOR, Global),
     (child_scopes::KEY_PREFIX, Global),
+    (child_scopes::BINDINGS_PREFIX, Global),
     (crate::context_migrations::cjk_117::CURSOR, Global),
     (
         crate::context_migrations::summary_search_123::CURSOR,

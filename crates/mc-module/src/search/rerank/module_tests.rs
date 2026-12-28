@@ -422,6 +422,8 @@ fn setup_search_session(dir: &std::path::Path, memories: &[&str], project: bool)
                 root: dir.to_string_lossy().into_owned(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
         Some(db),

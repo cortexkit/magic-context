@@ -189,6 +189,7 @@ async fn live_summarizer_read_after_two_publications_and_a_spent_quota() {
             continuation: Some(run::Continuation {
                 child: crate::client::Child {
                     session: SessionRef::new("test", "mock", "child"),
+                    payer: crate::client::Payer::Unnamed,
                     project_root: None,
                 },
                 telemetry: None,

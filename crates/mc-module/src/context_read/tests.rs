@@ -686,6 +686,8 @@ async fn context_read_held_runner_head_uses_its_live_project_and_persisted_condi
                     root: fixture._dir.path().to_string_lossy().into(),
                 }),
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             },
             setup,

@@ -201,6 +201,7 @@ async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
     let purpose = crate::attribution::Purpose::summary(&head, Some("agent_a"), Some("pj-a"));
     let child = Child {
         session: SessionRef::new("runner", "pi", "head:mc-summary:1-4:decision:turn-one"),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     };
     let mut how = Model {

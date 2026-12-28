@@ -67,6 +67,8 @@ fn setup(module: &Module<Client>, session: &str, project: &str) {
             root: "/nonexistent/legacy-projects-wake".to_owned(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

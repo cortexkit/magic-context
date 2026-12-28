@@ -5,6 +5,7 @@ async fn send(client: &Client, runner: &str) -> Result<Reply, SummaryError> {
     let model = ModelRef::new("provider", "model");
     let child = Child {
         session: SessionRef::new(runner, "mock", "summary-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     };
     let how = Model {

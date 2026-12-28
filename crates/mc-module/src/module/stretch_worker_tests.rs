@@ -509,6 +509,8 @@ fn setup(module: &Module<MockRunner>, session: &SessionRef) {
         session: session.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let mut request = SetupRequest::new(
@@ -2015,6 +2017,8 @@ fn direct_session(module: &Module<MockRunner>, owner: &SessionRef, summarizer: b
         session: owner.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

@@ -12,6 +12,8 @@ fn session_with(store: Option<Arc<crate::store::Store>>) -> Session {
         session: SessionRef::new("test", "mock", "s1"),
         project: None,
         workdir: Some("/work/a".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

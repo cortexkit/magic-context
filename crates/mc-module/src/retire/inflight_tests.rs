@@ -100,6 +100,8 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
             root: "/work/proj".into(),
         }),
         workdir: Some("/work/proj".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some(AGENT.into()),
     };
     let setup_req = SetupRequest::new(
@@ -208,6 +210,8 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
             root: "/work/proj".into(),
         }),
         workdir: Some("/work/proj".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some("agent-live".into()),
     };
     module.setup(sibling_route, setup_req).unwrap();
@@ -450,6 +454,8 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                 root: "/work/proj".into(),
             }),
             workdir: Some("/work/proj".into()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: Some(AGENT.into()),
         };
         let mut setup_req = SetupRequest::new(
@@ -558,6 +564,8 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                 root: "/work/proj".into(),
             }),
             workdir: Some("/work/proj".into()),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: Some(AGENT.into()),
         };
         let mut setup_req = SetupRequest::new(

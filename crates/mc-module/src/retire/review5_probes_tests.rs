@@ -1834,6 +1834,8 @@ async fn review5_control_q5_exact_statement_and_call_counts_when_nobody_is_retir
         session: SessionRef::new(RUNNER, HARNESS, "ses_cost_probe"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some(LIVE_AGENT.into()),
     };
     let setup_req = SetupRequest::new(

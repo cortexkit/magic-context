@@ -44,6 +44,8 @@ async fn app_read_seed_cost() {
         session: SessionRef::new("runner", "seed", "cost"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

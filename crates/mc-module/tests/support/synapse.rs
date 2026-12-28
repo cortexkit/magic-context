@@ -101,6 +101,8 @@ async fn unknown_synapse_route_is_remembered_across_search_sessions() {
                 session: SessionRef::new(RUNNER, "mock", id),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             },
             Some(db.clone()),

@@ -240,6 +240,8 @@ fn route(key: &SessionRef) -> Route {
         project: None,
         workdir: None,
         agent_id: None,
+        paying_agent: None,
+        chat_scope: None,
     }
 }
 

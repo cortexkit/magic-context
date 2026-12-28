@@ -610,6 +610,8 @@ impl RunnerClient for Client {
                 session: child.session.clone(),
                 workdir: child.project_root.clone(),
                 project: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let keeper =
@@ -700,6 +702,8 @@ impl RunnerClient for Client {
                     session: child.session.clone(),
                     workdir: child.project_root.clone(),
                     project: None,
+                    paying_agent: None,
+                    chat_scope: None,
                     agent_id: None,
                 };
                 let lab = self
@@ -1177,6 +1181,12 @@ async fn every_dreamer_child_is_attributed_to_its_task_and_project() {
         &[Ends::Reply("nonsense"), Ends::Reply("ok")],
     );
     run(&client, &job, &Task { fits: true }).await.unwrap();
+    assert!(client
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(child, _)| { child.payer == crate::client::Payer::Project("pj-dream".into()) }));
     let facts: Vec<serde_json::Value> = crate::attribution::test_support::rows(&db)
         .into_iter()
         .map(|(_, body, _)| serde_json::from_str(&body).unwrap())
@@ -1196,6 +1206,25 @@ async fn every_dreamer_child_is_attributed_to_its_task_and_project() {
         assert_eq!(fact["parent"], serde_json::Value::Null);
         assert_eq!(fact["alfonso"], serde_json::Value::Null);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_task_has_no_named_payer_even_in_a_project_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let purpose = crate::attribution::Purpose::dream("classify-memories", None);
+    let mut job = job();
+    job.attribution = Some(crate::attribution::Attribution {
+        db: &db,
+        purpose: &purpose,
+    });
+    let client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    run(&client, &job, &Task { fits: true }).await.unwrap();
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0.project_root.as_deref(), Some(job.project_root));
+    assert_eq!(sends[0].0.payer, crate::client::Payer::Unnamed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1757,6 +1786,7 @@ async fn a_later_send_in_a_dreamer_child_carries_no_policy() {
     let model = ModelRef::new("p", "a");
     let child = Child {
         session: SessionRef::new("ra", "ha", child_session("17", 0, 0)),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/work/project".into()),
     };
     let mut how = Model {
@@ -2095,6 +2125,7 @@ async fn a_run_ended_at_its_step_limit_is_a_failure_or_a_capped_run_by_caller() 
     let model = ModelRef::new("p", "a");
     let child = Child {
         session: SessionRef::new("ra", "ha", child_session("17", 0, 0)),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/work/project".into()),
     };
     let how = Model {

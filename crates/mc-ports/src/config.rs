@@ -154,6 +154,20 @@ impl From<Settings> for Config {
     }
 }
 
+impl Settings {
+    /// Settings still come from the chat's configuration, but spend is
+    /// attributed to the attested caller of this particular operation.
+    pub fn with_spending_owner(mut self, owner: crate::spend::Owner) -> Self {
+        if let Some(embedding) = &mut self.embedding {
+            embedding.set_spend_owner(owner.clone());
+        }
+        if let rerank::Reranker::Remote(remote) = &mut self.rerank {
+            remote.spend.owner = owner;
+        }
+        self
+    }
+}
+
 impl Config {
     /// The settings for one session: its project folder, its model (as
     /// `provider/model`) and its usable window, which token thresholds are
@@ -831,6 +845,7 @@ impl Loader {
                 reporter: Some(reporter.clone()),
                 owner: crate::spend::Owner {
                     project_id: project_id.map(str::to_owned),
+                    agent_id: None,
                 },
             };
             if let Some(embedding) = &mut settings.embedding {

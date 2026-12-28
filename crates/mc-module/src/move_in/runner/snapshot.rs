@@ -499,6 +499,8 @@ impl SessionInputs {
             session: request.session.clone(),
             project,
             workdir: root.clone(),
+            paying_agent: None,
+            chat_scope: None,
             agent_id,
         };
         let mut session = Session::new(&route, &setup, features, Some(db));

@@ -5,6 +5,7 @@ use crate::runner_capabilities::SessionRetention;
 fn child() -> Child {
     Child {
         session: SessionRef::new("retention-test", "mock", "summary-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     }
 }

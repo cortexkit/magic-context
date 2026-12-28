@@ -15,6 +15,8 @@ async fn media_limits_published_ride_is_served_on_the_compaction_route() {
         session: SessionRef::new("test", "mock", "media-limits"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let mut setup: Value = serde_json::from_slice(include_bytes!(

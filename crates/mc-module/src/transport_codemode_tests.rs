@@ -571,6 +571,8 @@ async fn codemode_catalog_without_params_follows_the_chats_setup_preset() {
                 session: SessionRef::new("runner-one", "harness-one", HEAD_CHAT),
                 project: None,
                 workdir: Some("/fixture/head".into()),
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: Some(AGENT.into()),
             },
             cortexkit_role_compaction::setup::SetupRequest::new(
@@ -723,6 +725,8 @@ async fn residence_recovers_a_head_without_a_live_route_and_caches_the_route() {
     let projects = f.entorhinal.calls("context.project");
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0]["params"], json!({"folder": "/fixture/head"}));
+    let routes = f.handler.residence_cache.lock().unwrap();
+    assert_eq!(routes[AGENT].1.paying_agent.as_deref(), Some(AGENT));
 }
 
 #[tokio::test]

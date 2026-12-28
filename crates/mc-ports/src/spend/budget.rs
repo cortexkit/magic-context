@@ -192,6 +192,7 @@ pub(super) struct Budget {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Question {
     project: Option<String>,
+    agent: Option<String>,
     credential: String,
     kind: &'static str,
 }
@@ -227,6 +228,7 @@ impl Answers {
 enum Covers {
     Everything,
     Project,
+    Agent,
     Credential,
     /// Nothing says what else the answer is about.
     Asked,
@@ -237,6 +239,7 @@ impl Covers {
         match self {
             Self::Everything => true,
             Self::Project => asked.project == question.project,
+            Self::Agent => asked.agent.is_some() && asked.agent == question.agent,
             Self::Credential => asked.credential == question.credential,
             Self::Asked => false,
         }
@@ -258,6 +261,7 @@ impl Refusal {
             covers: match limit.scope {
                 Scope::Overall => Covers::Everything,
                 Scope::Project => Covers::Project,
+                Scope::Alfonso => Covers::Agent,
                 Scope::SignIn => Covers::Credential,
                 _ => Covers::Asked,
             },
@@ -351,6 +355,7 @@ impl Budget {
         let project = &report.owner.project_id;
         let question = Question {
             project: project.clone(),
+            agent: report.owner.agent_id.clone(),
             credential: report.account_ref.clone(),
             kind: match work {
                 Retrieval::Embedding { .. } => "embedding",
@@ -379,6 +384,7 @@ impl Budget {
                     .with_card(CardPolicy::Never)
                     .with_credential_id(&report.account_ref);
                 request.project_id.clone_from(project);
+                request.agent_id.clone_from(&question.agent);
                 cortexkit_role_compaction::wire::encode(wire::VERDICT, &request)
             }
             // A guessed price would reserve an amount nobody can check. The
@@ -389,6 +395,7 @@ impl Budget {
                     .with_card(CardPolicy::Never)
                     .with_credential_id(&report.account_ref);
                 request.project_id.clone_from(project);
+                request.agent_id.clone_from(&question.agent);
                 cortexkit_role_compaction::wire::encode(wire::VERDICT, &request)
             }
         };
@@ -602,6 +609,7 @@ mod tests {
     fn question(project: &str, credential: &str, kind: &'static str) -> Question {
         Question {
             project: Some(project.into()),
+            agent: None,
             credential: credential.into(),
             kind,
         }
@@ -639,5 +647,40 @@ mod tests {
             now_held[1] = false;
             assert_eq!(holding(&answers, 8), now_held, "{covers:?}");
         }
+    }
+
+    #[test]
+    fn a_fonso_refusal_follows_its_owner_not_the_project_or_credential() {
+        let mut asked = question("p", "key", "embedding");
+        asked.agent = Some("agent-a".into());
+        let same = Question {
+            project: Some("q".into()),
+            credential: "other".into(),
+            kind: "rerank",
+            ..asked.clone()
+        };
+        let different = Question {
+            agent: Some("agent-b".into()),
+            ..asked.clone()
+        };
+        let unnamed = Question {
+            agent: None,
+            ..asked.clone()
+        };
+        let mut answers = Answers::default();
+        answers.refused.insert(
+            asked,
+            (
+                1,
+                Refusal {
+                    limit: Limit::Other,
+                    covers: Covers::Agent,
+                    ends: None,
+                },
+            ),
+        );
+        assert_eq!(answers.holding(&same, 0), Some(Limit::Other));
+        assert_eq!(answers.holding(&different, 0), None);
+        assert_eq!(answers.holding(&unnamed, 0), None);
     }
 }

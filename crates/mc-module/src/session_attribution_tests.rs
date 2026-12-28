@@ -13,6 +13,8 @@ fn session(agent_id: Option<&str>) -> Session {
             root: "/project".into(),
         }),
         workdir: Some("/project".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: agent_id.map(str::to_owned),
     };
     let request = SetupRequest::new(
@@ -38,6 +40,7 @@ fn continuation() -> run::Continuation {
         keep_child: false,
         child: crate::client::Child {
             session: SessionRef::new("broca", "pi", "head:mc-summary:child"),
+            payer: crate::client::Payer::Unnamed,
             project_root: Some("/project".into()),
         },
         model: ModelRef::new("provider", "model"),

@@ -93,6 +93,7 @@ pub(super) async fn child_wait_error(result: RunResult, harness: &str) -> Summar
     };
     let child = Child {
         session: SessionRef::new("thalamus-harness", harness, "summary-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     };
     let how = Model {

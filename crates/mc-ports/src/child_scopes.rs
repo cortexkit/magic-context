@@ -9,7 +9,8 @@
 //! `sidekick` use a separate Worker scope for the same folder.
 //!
 //! The daemon's `scope.sync` replaces an owner's whole set of scopes, so
-//! every sync carries the ordinary projects seen so far and active lab scopes.
+//! every sync carries the ordinary folders and projects seen so far, plus
+//! active lab scopes. A side-chat binding remembers which record is its own.
 //! Ordinary records survive a restart: a child accepts later sends only under
 //! the scope it was created with, and a sync that omits that scope ends it.
 
@@ -22,12 +23,20 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{async_trait, ModuleHandle, ScopeCallError};
 use subc_protocol::scope::{
     ScopeCarrier, ScopeKind, ScopeRecord, ScopeRecordOutcome, ScopeSelector,
 };
 use subc_protocol::Principal;
+
+use crate::client::{Child, Payer};
+use cortexkit_role_compaction::read::SessionRef;
+
+const SIDE_CHAT_IDLE_MS: u64 = 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS: u64 = 60 * 1000;
+const MAX_EPOCH_RAISES: usize = 3;
 
 tokio::task_local! {
     /// An opted-in lab uses a Worker scope for the runner session, including
@@ -70,7 +79,7 @@ impl WorkerScope {
     pub fn new(root: &str, project: &str, run: &str) -> Result<Arc<Self>, ScopeError> {
         Self::check_project_id(project)?;
         Ok(Arc::new(Self {
-            key: (root.into(), Some((project.into(), run.into()))),
+            key: (root.into(), Kind::Worker(project.into(), run.into())),
             attempted: AtomicBool::new(false),
             ended: Mutex::new(None),
             capabilities: Arc::default(),
@@ -79,7 +88,10 @@ impl WorkerScope {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn project(&self) -> &str {
-        &self.key.1.as_ref().expect("Worker scope identity").0
+        let Kind::Worker(project, _) = &self.key.1 else {
+            unreachable!("Worker scope identity");
+        };
+        project
     }
 
     fn end(&self, error: ScopeError) {
@@ -125,14 +137,24 @@ impl std::fmt::Display for ScopeError {
 /// or a stand-in in tests.
 #[async_trait]
 pub trait ScopePublisher: Send + Sync {
-    async fn sync(&self, generation: u64, scopes: Vec<ScopeRecord>) -> Result<(), ScopeError>;
+    /// An acknowledgment per submitted record, in submission order. A
+    /// transport or envelope failure applies to the whole call instead.
+    async fn sync(
+        &self,
+        generation: u64,
+        scopes: Vec<ScopeRecord>,
+    ) -> Result<Vec<Result<(), ScopeError>>, ScopeError>;
 }
 
 struct ModulePublisher(ModuleHandle);
 
 #[async_trait]
 impl ScopePublisher for ModulePublisher {
-    async fn sync(&self, generation: u64, scopes: Vec<ScopeRecord>) -> Result<(), ScopeError> {
+    async fn sync(
+        &self,
+        generation: u64,
+        scopes: Vec<ScopeRecord>,
+    ) -> Result<Vec<Result<(), ScopeError>>, ScopeError> {
         let expected: Vec<(String, u64)> = scopes
             .iter()
             .map(|scope| (scope.scope_ref.clone(), scope.scope_epoch))
@@ -159,38 +181,65 @@ impl ScopePublisher for ModulePublisher {
                 message: "scope.sync answered another generation or record count".into(),
             });
         }
+        let mut outcomes = Vec::with_capacity(expected.len());
         for (result, (scope_ref, epoch)) in reply.results.into_iter().zip(expected) {
-            if result.outcome == ScopeRecordOutcome::Refused {
-                return Err(ScopeError {
-                    code: result.code.unwrap_or_else(|| "child_scope_refused".into()),
-                    message: result
-                        .message
-                        .unwrap_or_else(|| "the daemon refused the child scope".into()),
-                });
-            }
             if result.scope_ref != scope_ref || result.scope_epoch != epoch {
                 return Err(ScopeError {
                     code: "child_scope_sync_protocol".into(),
                     message: "scope.sync answered for another scope".into(),
                 });
             }
+            outcomes.push(if result.outcome == ScopeRecordOutcome::Refused {
+                Err(ScopeError {
+                    code: result.code.unwrap_or_else(|| "child_scope_refused".into()),
+                    message: result
+                        .message
+                        .unwrap_or_else(|| "the daemon refused the child scope".into()),
+                })
+            } else {
+                Ok(())
+            });
         }
-        Ok(())
+        Ok(outcomes)
     }
 }
 
 #[derive(Default)]
 struct State {
     generation: u64,
-    /// The last sync was acknowledged, and covers `records`.
+    /// The last sync answered for `records`, with any refusals kept by record.
     synced: bool,
     records: BTreeMap<ScopeKey, Record>,
+    refused: BTreeMap<ScopeKey, ScopeError>,
+    chats: Vec<SavedScope>,
+    sweep_after: u64,
     durable: Option<durable::OrdinaryStore>,
 }
 
-// Keep ordinary records in folder order; Worker keys also include the
-// project ID and the lab run ID.
-type ScopeKey = (String, Option<(String, String)>);
+type ScopeKey = (String, Kind);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Folder,
+    Project(String),
+    Worker(String, String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedScope {
+    session: SessionRef,
+    scope_ref: String,
+    last_used_ms: u64,
+}
+
+/// A preflight has not created a chat. Only an initial send may pick a new
+/// scope; a resume without a binding uses the folder scope from older builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChildUse {
+    Preflight,
+    FirstSend,
+    Resume,
+}
 
 struct Record {
     wire: ScopeRecord,
@@ -199,18 +248,88 @@ struct Record {
 
 impl State {
     fn insert_ordinary(&mut self, key: ScopeKey, record: Record) -> Result<(), ScopeError> {
-        if let Some(store) = &self.durable {
+        if key.1 == Kind::Folder {
             // Commit before publishing. A crash after scope.sync but before the
             // send (or its answer) must not leave the next sync missing a ref.
-            let ordinary = self
-                .records
-                .values()
-                .filter(|record| record.worker.is_none())
-                .map(|record| &record.wire)
-                .chain(std::iter::once(&record.wire));
-            store.save(ordinary)?;
+            if let Some(store) = &self.durable {
+                let folders = self
+                    .records
+                    .iter()
+                    .filter(|(stored, _)| stored.1 == Kind::Folder && *stored != &key)
+                    .map(|(_, record)| &record.wire)
+                    .chain(std::iter::once(&record.wire));
+                store.save_folders(folders)?;
+            }
+        } else {
+            self.save_chats(Some((&key, &record.wire)))?;
         }
         self.records.insert(key, record);
+        Ok(())
+    }
+
+    fn save_chats(&self, pending: Option<(&ScopeKey, &ScopeRecord)>) -> Result<(), ScopeError> {
+        if let Some(store) = &self.durable {
+            let projects = self.records.iter().filter_map(|(key, record)| {
+                (matches!(key.1, Kind::Project(_))
+                    && pending.is_none_or(|(replacing, _)| replacing != key))
+                .then_some(&record.wire)
+            });
+            store.save_bindings(projects.chain(pending.map(|(_, wire)| wire)), &self.chats)?;
+        }
+        Ok(())
+    }
+
+    fn sweep(&mut self, now: u64) -> Result<(), ScopeError> {
+        let expired =
+            |chat: &SavedScope| now.saturating_sub(chat.last_used_ms) >= SIDE_CHAT_IDLE_MS;
+        if self.chats.iter().any(expired) {
+            let open = self
+                .durable
+                .as_ref()
+                .map(durable::OrdinaryStore::open_stages)
+                .transpose()?
+                .unwrap_or_default();
+            let previous = self.chats.clone();
+            self.chats
+                .retain(|chat| !expired(chat) || open.contains(chat.session.session.as_str()));
+            if self.chats.len() != previous.len() {
+                if let Err(error) = self.save_chats(None) {
+                    self.chats = previous;
+                    return Err(error);
+                }
+            }
+        }
+        self.sweep_after = now.saturating_add(SWEEP_INTERVAL_MS);
+        Ok(())
+    }
+
+    fn remember(
+        &mut self,
+        session: &SessionRef,
+        scope_ref: &str,
+        now: u64,
+    ) -> Result<(), ScopeError> {
+        if let Some(index) = self.chats.iter().position(|chat| &chat.session == session) {
+            let previous = self.chats[index].last_used_ms;
+            if previous >= now {
+                return Ok(());
+            }
+            self.chats[index].last_used_ms = now;
+            if let Err(error) = self.save_chats(None) {
+                self.chats[index].last_used_ms = previous;
+                return Err(error);
+            }
+        } else {
+            self.chats.push(SavedScope {
+                session: session.clone(),
+                scope_ref: scope_ref.into(),
+                last_used_ms: now,
+            });
+            if let Err(error) = self.save_chats(None) {
+                self.chats.pop();
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -219,25 +338,81 @@ impl State {
         publisher: &dyn ScopePublisher,
         pending: Option<(&ScopeKey, &Record)>,
     ) -> Result<(), ScopeError> {
-        self.records.retain(|_, record| {
-            record
-                .worker
-                .as_ref()
-                .is_none_or(|worker| worker.check_live().is_ok())
-        });
-        let mut records: Vec<_> = self.records.iter().chain(pending).collect();
-        if pending.is_some() {
-            records.sort_by_key(|(key, _)| *key);
-        }
-        let records = records
-            .into_iter()
-            .map(|(_, record)| record.wire.clone())
-            .collect();
-        self.generation += 1;
+        self.sweep(crate::wall_clock::now_ms())?;
         self.synced = false;
-        publisher.sync(self.generation, records).await?;
-        self.synced = true;
-        Ok(())
+        for retry in 0..=MAX_EPOCH_RAISES {
+            let live = |record: &Record| {
+                record
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| worker.check_live().is_ok())
+            };
+            self.records.retain(|_, record| live(record));
+            let pending = pending.filter(|(_, record)| live(record));
+            let mut records: Vec<_> = self.records.iter().chain(pending).collect();
+            if pending.is_some() {
+                records.sort_by_key(|(key, _)| *key);
+            }
+            let (keys, wires): (Vec<_>, Vec<_>) = records
+                .into_iter()
+                .map(|(key, record)| (key.clone(), record.wire.clone()))
+                .unzip();
+            self.generation += 1;
+            let outcomes = publisher.sync(self.generation, wires).await?;
+            if outcomes.len() != keys.len() {
+                return Err(ScopeError {
+                    code: "child_scope_sync_protocol".into(),
+                    message: "scope.sync answered another record count".into(),
+                });
+            }
+            self.refused.clear();
+            let mut raised = false;
+            for (key, outcome) in keys.into_iter().zip(outcomes) {
+                let Err(error) = outcome else { continue };
+                if matches!(key.1, Kind::Worker(..)) {
+                    let worker = self
+                        .records
+                        .get(&key)
+                        .or_else(|| {
+                            pending
+                                .filter(|(pending, _)| **pending == key)
+                                .map(|(_, record)| record)
+                        })
+                        .and_then(|record| record.worker.as_ref());
+                    if let Some(worker) = worker {
+                        worker.end(error.clone());
+                    }
+                    self.refused.insert(key, error);
+                    continue;
+                }
+                if retry < MAX_EPOCH_RAISES
+                    && error.code == subc_protocol::error_codes::SCOPE_EPOCH_ENDED
+                {
+                    let mut wire = self.records[&key].wire.clone();
+                    if let Some(epoch) = wire.scope_epoch.checked_add(1) {
+                        wire.scope_epoch = epoch;
+                        // A downgrade's full sync can end a newer build's
+                        // record. The same ref and payer live at the next epoch.
+                        match self.insert_ordinary(key.clone(), Record { wire, worker: None }) {
+                            Ok(()) => {
+                                raised = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                self.refused.insert(key, error);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                self.refused.insert(key, error);
+            }
+            if !raised {
+                self.synced = true;
+                return Ok(());
+            }
+        }
+        unreachable!("the final publication cannot raise an epoch")
     }
 
     // A full sync can install some records even when another was refused.
@@ -295,6 +470,8 @@ pub struct ChildScopes {
     /// the first sync of a new process ends the previous process's Workers.
     incarnation: String,
     publisher: Mutex<Option<Arc<dyn ScopePublisher>>>,
+    // Serializes outbound scope work only. Incoming binds and tool answers do
+    // not take this lock; a daemon sync can call back into the module.
     state: tokio::sync::Mutex<State>,
 }
 
@@ -319,8 +496,10 @@ impl ChildScopes {
         let mut scopes = Self::new(module_id);
         let store = durable::OrdinaryStore::new(context_path, &scopes.module_id);
         let state = scopes.state.get_mut();
-        state.records = store.load()?;
+        state.records = store.load_folders()?;
+        state.chats = store.load_bindings(&mut state.records)?;
         state.durable = Some(store);
+        state.sweep(crate::wall_clock::now_ms())?;
         Ok(scopes)
     }
 
@@ -348,13 +527,42 @@ impl ChildScopes {
     /// run that requests `sidekick` gets its own Worker scope, which also
     /// names the project; every other caller gets the folder's ordinary one.
     pub async fn for_child(&self, project_root: &str) -> Result<ScopeSelector, ScopeError> {
+        self.select(project_root, None).await
+    }
+
+    pub async fn for_session(
+        &self,
+        child: &Child,
+        purpose: ChildUse,
+    ) -> Result<ScopeSelector, ScopeError> {
+        self.select(
+            child.project_root.as_deref().unwrap_or(""),
+            Some((child, purpose)),
+        )
+        .await
+    }
+
+    async fn select(
+        &self,
+        project_root: &str,
+        child: Option<(&Child, ChildUse)>,
+    ) -> Result<ScopeSelector, ScopeError> {
         let worker = LAB_WORKER_SCOPE.try_with(Arc::clone).ok();
-        if !Path::new(project_root).is_absolute() {
-            return Err(ScopeError {
-                code: "child_scope_invalid_workdir".into(),
-                message: format!("{project_root} is not an absolute folder"),
-            });
-        }
+        let mut state = self.state.lock().await;
+        let now = crate::wall_clock::now_ms();
+        let saved = child.and_then(|(child, _)| {
+            state
+                .chats
+                .iter()
+                .find(|chat| chat.session == child.session)
+        });
+        let saved_key = saved.and_then(|saved| {
+            state
+                .records
+                .iter()
+                .find(|(_, record)| record.wire.scope_ref == saved.scope_ref)
+                .map(|(key, _)| key.clone())
+        });
         let key = match &worker {
             Some(worker) if worker.key.0 == project_root => worker.key.clone(),
             Some(_) => {
@@ -363,18 +571,37 @@ impl ChildScopes {
                     message: "the child folder is not the lab Worker scope's folder".into(),
                 })
             }
-            None => (project_root.into(), None),
+            None => saved_key.unwrap_or_else(|| {
+                let kind = match child {
+                    Some((
+                        Child {
+                            payer: Payer::Project(id),
+                            ..
+                        },
+                        purpose,
+                    )) if purpose != ChildUse::Resume => Kind::Project(id.clone()),
+                    _ => Kind::Folder,
+                };
+                (project_root.into(), kind)
+            }),
         };
-        let mut state = self.state.lock().await;
+        let project_root = key.0.as_str();
+        if !Path::new(project_root).is_absolute() {
+            return Err(ScopeError {
+                code: "child_scope_invalid_workdir".into(),
+                message: format!("{project_root} is not an absolute folder"),
+            });
+        }
         if let Some(worker) = &worker {
             worker.check_live()?;
         }
         let existing = state.records.get(&key);
+        let had_record = existing.is_some();
         let (scope_ref, epoch) = existing.map_or_else(
             || {
                 let folder_digest = hex(&Sha256::digest(project_root.as_bytes()));
                 let scope_ref = match &key.1 {
-                    Some((project, run)) => format!(
+                    Kind::Worker(project, run) => format!(
                         "mc-child-lab-worker-{}-{}",
                         self.incarnation,
                         hex(&Sha256::digest(format!(
@@ -383,9 +610,16 @@ impl ChildScopes {
                     ),
                     // A new record carries this process's incarnation, so it never
                     // matches a ref the daemon already ended, such as one whose
-                    // stored record was lost. Later processes resend the stored
-                    // record unchanged.
-                    None => format!("mc-child-project-{}-{folder_digest}", self.incarnation),
+                    // stored record was lost. Later processes reuse the stored
+                    // reference and payer.
+                    Kind::Folder => {
+                        format!("mc-child-project-{}-{folder_digest}", self.incarnation)
+                    }
+                    Kind::Project(project) => format!(
+                        "mc-child-project-id-{}-{}",
+                        self.incarnation,
+                        hex(&Sha256::digest(format!("{folder_digest}\0{project}")))
+                    ),
                 };
                 (scope_ref, 1)
             },
@@ -398,11 +632,29 @@ impl ChildScopes {
             &scope_ref,
             Some(epoch),
         );
-        if state.synced && existing.is_some() {
+        if state.synced && had_record {
+            if let Some(error) = state.refused.get(&key) {
+                return Err(error.clone());
+            }
+            if worker.is_none() {
+                if let Some((child, purpose)) = child {
+                    if saved.is_some() || purpose == ChildUse::FirstSend {
+                        state.remember(&child.session, &scope_ref, now)?;
+                    }
+                }
+            }
+            if now >= state.sweep_after {
+                state.sweep(now)?;
+            }
             return Ok(selector);
         }
         let publisher = self.publisher()?;
-        let project_id = key.1.as_ref().map(|(project, _)| project.clone());
+        let project_id = match &key.1 {
+            Kind::Project(project) | Kind::Worker(project, _) => Some(project.clone()),
+            Kind::Folder => None,
+        };
+        let remember = worker.is_none()
+            && (saved.is_some() || child.is_some_and(|(_, p)| p == ChildUse::FirstSend));
         let new_record = || {
             let kind = if worker.is_some() {
                 ScopeKind::Worker
@@ -411,7 +663,7 @@ impl ChildScopes {
             };
             // The folder is kept exactly as the session's scope spelled
             // it, never normalized.
-            let wire = ScopeRecord::new(scope_ref, epoch, kind)
+            let wire = ScopeRecord::new(scope_ref.clone(), epoch, kind)
                 .with_project_id(project_id)
                 .with_workdir(Some(project_root.to_owned()))
                 .with_carriers(
@@ -443,19 +695,34 @@ impl ChildScopes {
                 state
                     .publish_preserving_ordinary(publisher.as_ref(), Some((&key, &pending)), true)
                     .await?;
-                state.records.insert(key, pending);
+                worker.check_live()?;
+                state.records.insert(key.clone(), pending);
             }
         } else {
             // An ordinary record stays even when publication fails so a
             // later sync for another project never ends this one.
-            if existing.is_none() {
-                state.insert_ordinary(key, new_record())?;
+            if !had_record {
+                let record = new_record();
+                state.insert_ordinary(key.clone(), record)?;
+            }
+            if let Some((child, _)) = child.filter(|_| remember) {
+                state.remember(&child.session, &scope_ref, now)?;
             }
             state
                 .publish_preserving_ordinary(publisher.as_ref(), None, false)
                 .await?;
         }
-        Ok(selector)
+        if let Some(error) = state.refused.get(&key) {
+            return Err(error.clone());
+        }
+        if let Some(worker) = &worker {
+            worker.check_live()?;
+        }
+        Ok(ScopeSelector::new(
+            selector.owner,
+            scope_ref,
+            Some(state.records[&key].wire.scope_epoch),
+        ))
     }
 
     pub async fn end_worker_scope(&self, worker: &WorkerScope) -> Result<(), ScopeError> {
@@ -563,8 +830,13 @@ pub mod tests {
 
     #[async_trait]
     impl ScopePublisher for Recorder {
-        async fn sync(&self, generation: u64, scopes: Vec<ScopeRecord>) -> Result<(), ScopeError> {
+        async fn sync(
+            &self,
+            generation: u64,
+            scopes: Vec<ScopeRecord>,
+        ) -> Result<Vec<Result<(), ScopeError>>, ScopeError> {
             let has_worker = scopes.iter().any(|record| record.kind == ScopeKind::Worker);
+            let count = scopes.len();
             self.syncs.lock().unwrap().push((generation, scopes));
             if let Some(error) = self.errors.lock().unwrap().pop_front() {
                 return Err(error);
@@ -575,7 +847,7 @@ pub mod tests {
             if has_worker && self.stall_workers.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
-            Ok(())
+            Ok(vec![Ok(()); count])
         }
     }
 
@@ -886,3 +1158,7 @@ pub mod tests {
         assert_eq!(error.code, "child_scope_owner_unavailable");
     }
 }
+
+#[cfg(test)]
+#[path = "child_scopes/session_tests.rs"]
+mod session_tests;

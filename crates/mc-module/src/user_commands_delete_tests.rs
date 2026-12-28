@@ -372,6 +372,8 @@ async fn write_chat_note(owner: &Owner) {
             root: owner.dir.path().display().to_string(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     owner

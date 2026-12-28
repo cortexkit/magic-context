@@ -287,6 +287,7 @@ impl Router for Runner {
 pub fn child() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "summary"),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     }
 }

@@ -317,6 +317,7 @@ async fn run_case<C: RunnerClient + Router>(
             BENCH,
             format!("{BENCH}-{}", turn_one::uuid()),
         ),
+        payer: crate::client::Payer::Unnamed,
         project_root: job.project_root.clone(),
     };
     let bench = Bench {

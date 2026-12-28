@@ -299,6 +299,8 @@ async fn assert_disabled_auto_search_option_unused(pointer: &str, a: Value, b: V
                 root: dir.path().to_str().unwrap().into(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         },
         &SetupRequest::new(

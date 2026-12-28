@@ -199,6 +199,8 @@ fn module(domain: &'static str) -> (tempfile::TempDir, Module<Desk>, Route) {
             root: folder.clone(),
         }),
         workdir: Some(folder),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     (dir, module, route)

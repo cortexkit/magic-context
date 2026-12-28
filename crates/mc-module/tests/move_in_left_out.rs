@@ -140,6 +140,8 @@ impl Fixture {
             session: r.session.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let mut session = Session::new(

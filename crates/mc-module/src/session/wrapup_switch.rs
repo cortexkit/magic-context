@@ -184,6 +184,8 @@ impl Session {
             session: self.key.clone(),
             project: self.project.clone(),
             workdir: self.workdir.clone(),
+            paying_agent: None,
+            chat_scope: None,
             agent_id: self.agent_id.clone(),
         }
     }

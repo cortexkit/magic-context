@@ -372,6 +372,7 @@ pub fn job() -> Request {
         agent_id: None,
         follow: None,
         floor_lift: None,
+        payer: crate::client::Payer::Unnamed,
     }
 }
 

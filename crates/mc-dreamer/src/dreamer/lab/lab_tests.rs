@@ -35,12 +35,15 @@ async fn lab_registry_distinguishes_unregistered_children_from_route_mismatches(
     let registry = Registry::default();
     let child = Child {
         session: cortexkit_role_compaction::read::SessionRef::new("broca", "broca", "lab-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some(fixture.checkout.to_str().unwrap().into()),
     };
     let mut route = crate::route::Route {
         session: child.session.clone(),
         workdir: child.project_root.clone(),
         project: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     assert_eq!(

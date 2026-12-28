@@ -102,6 +102,8 @@ async fn lifecycle_a_tools_only_worker_still_requires_setup_for_notices() {
         session: SessionRef::new("mock-runner", "mock", "tools"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     assert!(module
@@ -479,6 +481,8 @@ async fn lifecycle_pre_user_honors_its_budget_behind_a_stuck_job() {
         session: SessionRef::new("mock-runner", "mock", "stuck"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

@@ -283,6 +283,8 @@ async fn quiet_review_a_tools_only_session_lets_its_worker_go_when_quiet() {
         session: SessionRef::new("runner", "mock", "tools-only"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     // Refused for a session ck-mc doesn't compact, but served by a worker.

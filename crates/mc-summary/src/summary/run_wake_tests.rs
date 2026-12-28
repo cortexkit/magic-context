@@ -70,6 +70,7 @@ impl RunnerClient for Client {
 fn child() -> Child {
     Child {
         session: SessionRef::new("broca", "broca", "mc-dream:run-1:0:0"),
+        payer: crate::client::Payer::Unnamed,
         project_root: Some("/project".into()),
     }
 }

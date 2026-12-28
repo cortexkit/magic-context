@@ -20,6 +20,8 @@ fn surface_route(fixture: &Fixture) -> Route {
             root: fixture.dir.path().to_string_lossy().into_owned(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     }
 }
@@ -90,6 +92,8 @@ fn surface_fixture(summaries: usize, memories: usize, tier_repeat: usize) -> Fix
             root: dir.path().to_string_lossy().into_owned(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let mut setup = SetupRequest::new("head", surface_model(), WINDOW, RESERVE, rules(), vec![], 1)

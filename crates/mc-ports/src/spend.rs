@@ -222,11 +222,20 @@ pub struct Context {
 pub struct Owner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id: Option<String>,
 }
 
 impl Owner {
+    pub fn new(project: Option<&str>, agent: Option<&str>) -> Self {
+        Self {
+            project_id: project.map(str::to_owned),
+            agent_id: agent.map(str::to_owned),
+        }
+    }
+
     fn is_empty(&self) -> bool {
-        self.project_id.is_none()
+        self.project_id.is_none() && self.agent_id.is_none()
     }
 }
 

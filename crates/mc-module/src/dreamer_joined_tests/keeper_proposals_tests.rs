@@ -813,6 +813,8 @@ async fn project_settings_admit_the_printed_call_from_the_head_or_another_sessio
                 root: root.to_str().unwrap().into(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let mut session = Session::tools_only(&route, Some(Arc::clone(&db)));
@@ -890,6 +892,8 @@ async fn keeper_answers_with_no_keeper_list_follow_the_dreamer_projects() {
             root: root.to_str().unwrap().into(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let mut session = Session::tools_only(&route, Some(db));

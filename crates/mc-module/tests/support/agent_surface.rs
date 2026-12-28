@@ -70,6 +70,8 @@ fn session(preset: &str) -> Session {
         session: SessionRef::new("test", "mock", "surface"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(

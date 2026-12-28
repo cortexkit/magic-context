@@ -23,7 +23,7 @@ async fn due_sample(shape: Shape, size: usize, legacy: bool, estimated: bool, pr
         original, added: vec![], view: View::seal(0, vec![]), offered: 0, views: vec![], record_views: false,
         foreground_reads: 0, background_reads: 0,
     }))));
-    let route = Route { session: SessionRef::new("runner", shape.harness(), "summary-cost"), project: None, workdir: None, agent_id: None };
+    let route = Route { session: SessionRef::new("runner", shape.harness(), "summary-cost"), project: None, workdir: None, agent_id: None, paying_agent: None, chat_scope: None };
     let model = if estimated { ModelRef::new("test", "unknown") } else { ModelRef::new("anthropic", "claude-opus-5-5") };
     let setup = SetupRequest::new("head", model, 100_000_000, RESERVE, rules(), vec![], 1).with_newest(client.0.newest());
     let settings = Settings::default();

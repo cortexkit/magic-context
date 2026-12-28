@@ -1596,6 +1596,8 @@ fn route(session: SessionRef) -> crate::route::Route {
         session,
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     }
 }

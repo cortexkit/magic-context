@@ -335,6 +335,7 @@ pub fn completed(text: impl Into<String>) -> RunResult {
 pub fn child() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "summary-child"),
+        payer: crate::client::Payer::Unnamed,
         project_root: None,
     }
 }

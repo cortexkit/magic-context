@@ -117,6 +117,8 @@ fn route(session: &str, agent: Option<&str>) -> Route {
         session: SessionRef::new("thalamus-harness", "pi", session),
         project: None,
         workdir: Some("/work/project".into()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: agent.map(str::to_owned),
     }
 }

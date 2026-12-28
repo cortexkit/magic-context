@@ -89,6 +89,8 @@ fn setup(fixed: &Fixed, context_window: u64) -> (Route, SetupRequest) {
         session: SessionRef::new("audit-runner", "mock", "audit"),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let mut request = SetupRequest::new(

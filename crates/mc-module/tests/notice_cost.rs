@@ -478,6 +478,8 @@ impl Fixture {
                 session: key.clone(),
                 project: None,
                 workdir: None,
+                paying_agent: None,
+                chat_scope: None,
                 agent_id: None,
             };
             let setup = SetupRequest::new("head", model(), WINDOW, RESERVE, rules(), vec![], 1)
@@ -644,6 +646,8 @@ fn trial_recording(
             session: fixture.key.clone(),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let mut setup = SetupRequest::new("head", model(), WINDOW, RESERVE, rules(), vec![], 1)

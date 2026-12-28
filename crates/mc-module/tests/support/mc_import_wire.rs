@@ -282,6 +282,8 @@ async fn first_setup_serves_the_imported_view_on_the_real_module_with_a_mock_run
             root: stores.project.display().to_string(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some("mock-import-agent".into()),
     };
     let request: RunParams = serde_json::from_value(json!({

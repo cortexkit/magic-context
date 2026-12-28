@@ -334,6 +334,8 @@ impl Handler {
             session: SessionRef::new(runner, harness, session),
             project,
             workdir,
+            paying_agent: Some(agent.to_owned()),
+            chat_scope: None,
             agent_id: Some(agent.to_owned()),
         })
     }

@@ -116,6 +116,8 @@ fn setup(module: &Module<Client>, session: &str, project: &str, folder: &str) {
             root: folder.to_owned(),
         }),
         workdir: Some(folder.to_owned()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let request = SetupRequest::new(

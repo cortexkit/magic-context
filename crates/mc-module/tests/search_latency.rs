@@ -1702,6 +1702,8 @@ fn ctx_memory_waits_for_ctx_search_on_its_session() {
                 root: root.clone(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         let read = json!({"action": "get", "ids": [1]});

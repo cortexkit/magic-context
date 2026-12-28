@@ -483,6 +483,8 @@ fn runner_move_keeps_hidden_gap_and_renders_the_same_head() {
         session: SessionRef::new(RUNNER, "opencode2", SOURCE),
         project: req.project.clone(),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(
@@ -1391,6 +1393,8 @@ fn move_receipt_is_not_part_of_the_serving_state_or_retained_after_clear() {
         session: req.session.clone(),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = SetupRequest::new(

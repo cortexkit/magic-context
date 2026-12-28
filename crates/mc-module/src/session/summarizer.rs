@@ -657,6 +657,7 @@ impl Session {
             until,
             project_root: self.workdir.clone(),
             project: self.project.as_ref().map(|project| project.id.clone()),
+            payer: crate::client::Payer::summary(self.chat_scope.as_ref()),
             summaries: self.summaries.clone(),
             language: settings.language.clone(),
             memory_enabled,

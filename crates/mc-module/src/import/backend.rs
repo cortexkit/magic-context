@@ -297,6 +297,8 @@ fn import_route(request: &RunParams) -> Route {
             root: String::new(),
         }),
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: Some(request.agent_id.clone()),
     }
 }

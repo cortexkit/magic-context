@@ -230,6 +230,8 @@ async fn runner_setup_refuses_an_archive_with_the_archive_id_and_no_holder() {
         session,
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let body = serde_json::to_vec(&json!({

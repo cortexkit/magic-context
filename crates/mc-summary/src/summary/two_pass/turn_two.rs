@@ -365,6 +365,7 @@ pub struct Carrier {
     /// are attributed to, with the owning session as their parent.
     alfonso: Option<String>,
     project: Option<String>,
+    payer: crate::client::Payer,
     telemetry: Option<crate::summary::telemetry::Record>,
 }
 
@@ -392,6 +393,7 @@ impl Carrier {
             keep_child: job.continuation.keep_child,
             alfonso: job.agent_id.clone(),
             project: job.actual_project(),
+            payer: job.continuation.child.payer.clone(),
             telemetry: job.continuation.telemetry.clone(),
         }
     }
@@ -405,6 +407,7 @@ impl Carrier {
         Child {
             session: SessionRef::new(self.runner.clone(), self.child_harness.clone(), session),
             project_root: self.project_root.clone(),
+            payer: crate::client::Payer::Unnamed,
         }
     }
 
@@ -424,6 +427,9 @@ impl Carrier {
         // Recovery needs the child's route, but check keys hash only the model
         // profile so a route change never causes the same check to be sent twice.
         model["childHarness"] = json!(self.child_harness);
+        if !self.payer.is_unnamed() {
+            model["payer"] = json!(self.payer);
+        }
         model
     }
 
@@ -456,6 +462,10 @@ impl Carrier {
             keep_child,
             alfonso: None,
             project: None,
+            payer: model.get("payer").map_or_else(
+                || Some(crate::client::Payer::Unnamed),
+                |payer| serde_json::from_value(payer.clone()).ok(),
+            )?,
             // Recovered stages belong to an earlier publication, not to the
             // run whose second turn happens to recover them.
             telemetry: None,
@@ -498,7 +508,7 @@ impl Carrier {
         prompt: impl Into<FollowUp<'a>> + Send,
         system: &str,
     ) -> Result<run::Reply, SummaryError> {
-        self.send_guarded(client, db, child, send_id, prompt, system, None)
+        self.send_guarded(client, db, self.child(child), send_id, prompt, system, None)
             .await
     }
 
@@ -507,7 +517,7 @@ impl Carrier {
         &self,
         client: &C,
         db: &ContextDb,
-        child: &str,
+        child: Child,
         send_id: &str,
         prompt: impl Into<FollowUp<'a>> + Send,
         system: &str,
@@ -526,11 +536,11 @@ impl Carrier {
             continuation: true,
             // Turn two reuses the first turn's child; memory fact checks use their
             // own child, even when reattaching an interrupted check by send id.
-            creates_child: child != self.child,
+            creates_child: child.session.session != self.child,
             keep_child: self.keep_child,
             cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
             plan: None,
-            send: if child == self.child {
+            send: if child.session.session == self.child {
                 SendKind::TurnTwo
             } else {
                 SendKind::FactCheck
@@ -546,7 +556,7 @@ impl Carrier {
             let mut observed = run::ObservedSend::default();
             let result = run::send_and_wait_guarded(
                 client,
-                &self.child(child),
+                &child,
                 send_id,
                 prompt.text,
                 &how,
@@ -571,7 +581,7 @@ impl Carrier {
         } else {
             run::send_and_wait_guarded(
                 client,
-                &self.child(child),
+                &child,
                 send_id,
                 prompt.text,
                 &how,
@@ -2285,23 +2295,37 @@ impl<C: RunnerClient> Resolver<'_, C> {
     ) -> Result<Result<Result<(), (String, bool)>, Stopped>, String> {
         let model = self.carrier.model_json();
         let key = gates::check_key(decision_key, check, &model);
+        let child_name = format!("{}:{CHECK_CHILD}:{}", self.carrier.owner, &key[..16]);
         let system = check.kind.system();
-        let stored: Option<Option<String>> = self.read(|conn| {
+        let stored: Option<(Option<String>, Option<String>)> = self.read(|conn| {
             conn.query_row(
-                "SELECT reply_json FROM memory_check_attempts WHERE check_key = ?1",
+                "SELECT reply_json, json_extract(request_json, '$.payer')
+                   FROM memory_check_attempts WHERE check_key = ?1",
                 params![key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
         })?;
         let reply: Value = match stored {
-            Some(Some(json)) => serde_json::from_str(&json).unwrap_or(Value::Null),
+            Some((Some(json), _)) => serde_json::from_str(&json).unwrap_or(Value::Null),
             _ => {
                 if stop_session::stopping() {
                     return Ok(Err(Stopped::Session));
                 }
-                if stored.is_none() {
+                let mut payer = self.carrier.payer.clone();
+                if let Some((_, stored_payer)) = stored {
+                    payer = stored_payer
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or_default();
+                } else {
                     let operand_ids = gates::expected_ids(check);
+                    let mut request = json!({"kind": check.kind.name(), "prompt": gates::render_input(check), "childSession": child_name});
+                    if !payer.is_unnamed() {
+                        request["payer"] = json!(payer);
+                    }
                     self.db
                         .with_connection(|conn| {
                             conn.execute(
@@ -2318,14 +2342,17 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                     serde_json::to_string(&operand_ids).expect("ids serialize"),
                                     lifecycle_text_hash(&check.input),
                                     lifecycle_text_hash(&json!({"model": model, "system": lifecycle_text_hash(&system)}).to_string()),
-                                    json!({"kind": check.kind.name(), "prompt": gates::render_input(check)}).to_string(),
+                                    request.to_string(),
                                     crate::memory_writes::now_ms(),
                                 ],
                             )
                         })
                         .map_err(|error| error.to_string())?;
                 }
-                let child = format!("{}:{CHECK_CHILD}:{}", self.carrier.owner, &key[..16]);
+                let child = Child {
+                    payer,
+                    ..self.carrier.child(&child_name)
+                };
                 let Ok((_, reader_digest)) = reader_for_send(&self.expected_pack) else {
                     return Ok(Err(Stopped::Session));
                 };
@@ -2340,7 +2367,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     .send_guarded(
                         self.client,
                         self.db,
-                        &child,
+                        child,
                         &key,
                         gates::render_input(check).as_str(),
                         &system,
@@ -3209,7 +3236,10 @@ pub fn saved_reply(
         return Ok(SavedReply::Nothing);
     };
     Ok(SavedReply::Ready(Box::new(Continuation {
-        child: carrier.child(&carrier.child),
+        child: Child {
+            payer: carrier.payer.clone(),
+            ..carrier.child(&carrier.child)
+        },
         telemetry: None,
         model: carrier.model,
         decision_id: carrier.decision_id,
@@ -3533,7 +3563,7 @@ async fn reattach<C: RunnerClient>(
             .send_guarded(
                 client,
                 db,
-                &carrier.child,
+                carrier.child(&carrier.child),
                 row.request["transportSendId"].as_str().unwrap_or(stage),
                 FollowUp {
                     text: &prompt,
@@ -4179,7 +4209,7 @@ async fn send_claimed<C: RunnerClient>(
         .send_guarded(
             client,
             db,
-            &carrier.child,
+            carrier.child(&carrier.child),
             &reserved.stage,
             FollowUp {
                 text: &reserved.prompt,

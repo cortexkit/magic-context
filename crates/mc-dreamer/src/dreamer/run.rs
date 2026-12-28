@@ -400,6 +400,12 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut next = None;
     let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
     let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
+    // The attribution purpose names a project only for a project-owned task,
+    // even when a workspace or personal task runs inside a member's folder.
+    let payer = crate::client::Payer::project(
+        job.attribution
+            .and_then(|attribution| attribution.purpose.project_id.as_deref()),
+    );
     let mut decisions = 0;
     while next.is_some() || selections_left > 0 {
         if keeper.is_some() && tokio::time::Instant::now() >= deadline {
@@ -523,6 +529,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 child_session(job.run_id, attempt, 0),
             ),
             project_root: Some(job.project_root.to_owned()),
+            payer: payer.clone(),
         };
         if let Some(keeper_run) = keeper.as_deref_mut() {
             let keeper = keeper_run.session;
@@ -1011,6 +1018,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     child_session(job.run_id, attempt, retry),
                 ),
                 project_root: Some(job.project_root.to_owned()),
+                payer: payer.clone(),
             };
             // The child names the send, so a retry after a lost answer finds
             // the run already started instead of starting a second one.

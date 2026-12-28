@@ -25,6 +25,8 @@ impl Fixture {
             session: SessionRef::new("runner", "test", "pin"),
             project: None,
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: None,
         };
         Self {

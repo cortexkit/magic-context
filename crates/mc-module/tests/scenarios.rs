@@ -865,6 +865,8 @@ fn in_process(
             root: project.root.clone(),
         }),
         workdir: config.project.as_ref().map(|project| project.root.clone()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     adjust(&mut route);
@@ -4521,6 +4523,8 @@ async fn a_session_whose_runner_never_answers_holds_up_no_other_session() {
         session: session(name),
         project: None,
         workdir: None,
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let setup = |newest: Option<cortexkit_role_compaction::read::Cursor>| {
@@ -5004,6 +5008,8 @@ async fn a_session_with_no_setup_gets_its_tools_but_none_that_act_on_a_transcrip
             root: dir.to_string_lossy().into_owned(),
         }),
         workdir: Some(dir.to_string_lossy().into_owned()),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let saved = module
@@ -5272,6 +5278,8 @@ async fn a_prose_search_answers_in_the_rerankers_order() {
             root: root.clone(),
         }),
         workdir: Some(root),
+        paying_agent: None,
+        chat_scope: None,
         agent_id: None,
     };
     let query = json!({"query": "how does the parser treat quoted text"});

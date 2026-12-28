@@ -73,6 +73,8 @@ impl Fixture {
                 root: root.to_str().unwrap().into(),
             }),
             workdir: None,
+            paying_agent: None,
+            chat_scope: None,
             agent_id: Some("agent".into()),
         };
         Self { dir, engine, route }
