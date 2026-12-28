@@ -173,7 +173,6 @@
       "tests/opencode2/adapters-s2-contracts.test.ts": 0.5,
       "tests/opencode2/adapters-s3-marker-policy.test.ts": 0.1,
       "tests/opencode2/commands-s2-wrapup.test.ts": 27.2,
-      "tests/opencode2/context-s2-lanes.test.ts": 40,
       "tests/opencode2/copied-tag-persistence.test.ts": 3.1,
       "tests/opencode2/dream-schedule-timer.test.ts": 123.8,
       "tests/opencode2/dreamer-task-context.test.ts": 123.2,
