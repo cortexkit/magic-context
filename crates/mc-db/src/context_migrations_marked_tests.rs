@@ -13,9 +13,9 @@ fn released_context_steps_keep_their_classifications() {
             }
         })
         .collect();
-    assert!(
-        actual.starts_with(released),
-        "released steps changed:\n{actual}"
+    assert_eq!(
+        actual, released,
+        "record new steps without reclassifying released ones"
     );
     assert_eq!(MIGRATIONS.last().unwrap().step.version, SCHEMA_VERSION);
     assert!(MIGRATIONS
