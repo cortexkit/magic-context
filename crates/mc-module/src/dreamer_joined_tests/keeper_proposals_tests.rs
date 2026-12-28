@@ -15,21 +15,15 @@ pub(crate) use mc_dreamer::dreamer::tasks::keeper::proposals::tests::{
     date, policy, reader, Fixture, NOW, PROJECT, WRITER,
 };
 
-pub(super) trait Call {
-    fn call(&mut self, input: Value) -> Result<Reply, String>;
-}
-
-impl Call for Fixture {
-    fn call(&mut self, input: Value) -> Result<Reply, String> {
-        memory_tool::call_with_keeper(
-            &mut self.conn,
-            &WRITER,
-            &input,
-            None,
-            &reader(),
-            Some(&policy()),
-        )
-    }
+pub(super) fn call_memory(fixture: &mut Fixture, input: Value) -> Result<Reply, String> {
+    memory_tool::call_with_keeper(
+        &mut fixture.conn,
+        &WRITER,
+        &input,
+        None,
+        &reader(),
+        Some(&policy()),
+    )
 }
 
 // Validate the memory tool's argument types and its allowed and required
@@ -107,7 +101,7 @@ fn printed_calls_apply_store_decline_and_restore_without_rewriting_arguments() {
         accept_call(4, four),
     ] {
         validate_printed(&input);
-        f.call(input).unwrap();
+        call_memory(&mut f, input).unwrap();
     }
     assert_eq!(f.row(1).content, "Keep the release checks.");
     assert_eq!(f.row(2).content, "New boundary.");
@@ -128,7 +122,7 @@ fn printed_calls_apply_store_decline_and_restore_without_rewriting_arguments() {
     assert_eq!(f.row(4).status, "archived");
     let restore = restore_call(4, f.row(4).revision);
     validate_printed(&restore);
-    f.call(restore).unwrap();
+    call_memory(&mut f, restore).unwrap();
     assert_eq!(f.row(4).status, "active");
 
     let history: String = f.scalar(
@@ -158,7 +152,7 @@ pub(crate) fn answer_samples() -> [(&'static str, Value); 2] {
     ]
     .map(|(name, input)| {
         validate_printed(&input);
-        let reply = f.call(input.clone()).unwrap();
+        let reply = call_memory(&mut f, input.clone()).unwrap();
         (name, json!({"arguments": input, "reply": reply.text}))
     })
 }
@@ -191,7 +185,7 @@ fn answers_to_a_proposal_follow_what_a_moved_chat_means_by_a_number() {
     let left = |f: &Fixture| f.scalar::<i64>("SELECT count(*) FROM session_moved_numbers", []);
 
     let (mut f, number) = moved(false);
-    let reply = f.call(accept_call(57, number)).unwrap();
+    let reply = call_memory(&mut f, accept_call(57, number)).unwrap();
     assert_eq!(f.row(91).content, "The port is 8080.");
     assert!(
         reply
@@ -201,12 +195,12 @@ fn answers_to_a_proposal_follow_what_a_moved_chat_means_by_a_number() {
         reply.text
     );
     let (mut f, number) = moved(false);
-    f.call(keep_call(57, number)).unwrap();
+    call_memory(&mut f, keep_call(57, number)).unwrap();
     assert_eq!(f.status(number), "declined");
 
     for call in [accept_call, keep_call] {
         let (mut f, number) = moved(true);
-        let refused = f.call(call(57, number)).unwrap_err();
+        let refused = call_memory(&mut f, call(57, number)).unwrap_err();
         assert!(
             refused.starts_with("Nothing was changed. 57 means two memories in this chat"),
             "{refused}"
@@ -214,7 +208,7 @@ fn answers_to_a_proposal_follow_what_a_moved_chat_means_by_a_number() {
         assert_eq!(f.status(number), "open");
         assert_eq!((f.row(57).revision, f.row(91).revision), (1, 1));
         assert_eq!(left(&f), 0);
-        f.call(call(91, number)).unwrap();
+        call_memory(&mut f, call(91, number)).unwrap();
         assert_ne!(f.status(number), "open");
     }
 
@@ -226,7 +220,7 @@ fn answers_to_a_proposal_follow_what_a_moved_chat_means_by_a_number() {
             [],
         )
         .unwrap();
-    let page = f.call(page::read_call()).unwrap().text;
+    let page = call_memory(&mut f, page::read_call()).unwrap().text;
     assert!(page.contains("91"), "{page}");
     assert_eq!(
         f.scalar::<String>("SELECT memories FROM session_moved_numbers", []),
@@ -253,7 +247,7 @@ fn edited_merge_checks_hard_text_rules_without_changing_either_row_on_refusal() 
     ] {
         let mut input = accept_call(1, number);
         input["content"] = json!(text);
-        assert!(f.call(input).unwrap_err().contains(error));
+        assert!(call_memory(&mut f, input).unwrap_err().contains(error));
         assert_eq!(f.status(number), "open");
         assert_eq!(f.row(1).revision, 1);
         assert_eq!(f.row(2).revision, 1);
@@ -263,7 +257,7 @@ fn edited_merge_checks_hard_text_rules_without_changing_either_row_on_refusal() 
     let other = f.proposal(2, "rewrite", json!({"new_text":"Later text."}), &[]);
     let mut input = accept_call(1, number);
     input["content"] = json!("  Agent's edited survivor text.  ");
-    let reply = f.call(input).unwrap();
+    let reply = call_memory(&mut f, input).unwrap();
     assert!(reply.text.contains("with edited text"));
     assert_eq!(f.status(number), "accepted");
     assert_eq!(f.status(other), "superseded");
@@ -283,14 +277,14 @@ fn only_the_current_proposal_number_can_be_answered() {
     let mut f = Fixture::new();
     f.memory(1, "swe:architecture", "Still live.");
     let old = f.proposal(1, "retire", json!({}), &[]);
-    f.call(keep_call(1, old)).unwrap();
+    call_memory(&mut f, keep_call(1, old)).unwrap();
     let open = f.proposal(1, "retire", json!({}), &[]);
     for input in [
         accept_call(1, old),
         keep_call(1, old),
         json!({"action":"keep","content":"","category":"","ids":[1]}),
     ] {
-        assert!(f.call(input).is_err());
+        assert!(call_memory(&mut f, input).is_err());
     }
     for ids in [
         json!([1, 0]),
@@ -301,7 +295,9 @@ fn only_the_current_proposal_number_can_be_answered() {
     ] {
         let mut input = accept_call(1, open);
         input["ids"] = ids;
-        assert!(f.call(input).unwrap_err().contains("positive integer"));
+        assert!(call_memory(&mut f, input)
+            .unwrap_err()
+            .contains("positive integer"));
     }
     assert_eq!(f.status(old), "declined");
     assert_eq!(f.status(open), "open");
@@ -330,8 +326,7 @@ fn standalone_keep_refuses_outside_the_keepers_eligible_project_rows() {
     let standalone = |id| json!({"action":"keep","content":"","category":"","ids":[id]});
     let before = f.conn.total_changes();
     for id in 1..=5 {
-        assert!(f
-            .call(standalone(id))
+        assert!(call_memory(&mut f, standalone(id))
             .unwrap_err()
             .contains("not an active, unprotected"));
     }
@@ -346,7 +341,7 @@ fn standalone_keep_refuses_outside_the_keepers_eligible_project_rows() {
     );
 
     for days in [14, 28, 56, 112, 180, 180] {
-        f.call(standalone(6)).unwrap();
+        call_memory(&mut f, standalone(6)).unwrap();
         assert_eq!(
             f.scalar::<i64>(
                 "SELECT interval_days FROM keeper_memory_state WHERE memory_id=6",
@@ -372,7 +367,7 @@ fn get_shows_the_full_open_payload_and_other_computers_cannot_answer() {
         json!({"until":"Verified by hand.","until_date":"2026-12-10"}),
         &[],
     );
-    let view = f.call(json!({"action":"get", "ids":[1]})).unwrap();
+    let view = call_memory(&mut f, json!({"action":"get", "ids":[1]})).unwrap();
     let expected = format!(
         "Open keeper proposal #{number} for memory #1 (end):
 
@@ -430,7 +425,7 @@ fn get_shows_the_proposed_text_cited_evidence_and_answer_calls_after_the_memory(
             params![number, evidence.to_string()],
         )
         .unwrap();
-    let view = f.call(json!({"action":"get", "ids":[1]})).unwrap();
+    let view = call_memory(&mut f, json!({"action":"get", "ids":[1]})).unwrap();
     let accept = accept_call(1, number);
     let keep = keep_call(1, number);
     for (call, action) in [(&accept, "accept"), (&keep, "keep")] {
@@ -490,13 +485,12 @@ fn ends_with_accepts_on_the_date_but_expires_on_its_reevaluation() {
     );
     let mut bad = accept_call(1, undated);
     bad["content"] = json!("some edit");
-    assert!(f
-        .call(bad)
+    assert!(call_memory(&mut f, bad)
         .unwrap_err()
         .contains("cannot be accepted with edited text"));
     assert_eq!(f.status(undated), "open");
     for (id, number) in [(1, undated), (2, dated)] {
-        f.call(accept_call(id, number)).unwrap();
+        call_memory(&mut f, accept_call(id, number)).unwrap();
         assert_eq!(f.status(number), "accepted");
         assert_eq!(f.row(id).content, format!("Condition {id}."));
     }
@@ -581,7 +575,7 @@ fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
                     .unwrap();
             }
             _ => {
-                f.call(json!({"action":action, "content":"Agent's change.", "category":"", "ids":[target]})).unwrap();
+                call_memory(&mut f, json!({"action":action, "content":"Agent's change.", "category":"", "ids":[target]})).unwrap();
             }
         }
         assert_eq!(
@@ -751,8 +745,7 @@ fn plain_merge_commits_the_successor_link_without_editing_the_survivor() {
         let input = accept_call(1, number);
         let mut edited = input.clone();
         edited["content"] = json!("Change survivor.");
-        assert!(f
-            .call(edited)
+        assert!(call_memory(&mut f, edited)
             .unwrap_err()
             .contains("cannot be accepted with edited text"));
         let who = Writer { session, ..WRITER };
@@ -1042,7 +1035,7 @@ fn keeping_a_memory_on_a_computer_that_shares_it_is_no_change_of_its_text() {
         (confirm, "2027-01-07"),
     ] {
         let before = f.row(1).revision;
-        f.call(input).unwrap();
+        call_memory(&mut f, input).unwrap();
         // What sharing sends rises by one revision, and the keeper's record
         // follows it. Behind it, the next interval would start over.
         assert_eq!(f.row(1).revision, before + 1);

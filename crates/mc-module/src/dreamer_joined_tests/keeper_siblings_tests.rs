@@ -1,4 +1,4 @@
-use super::keeper_proposals_tests::{Call, Fixture, PROJECT};
+use super::keeper_proposals_tests::{call_memory, Fixture, PROJECT};
 use crate::memory_writes::person;
 use mc_dreamer::dreamer::tasks::keeper::proposals::{accept_call, tests::proposed_by};
 use rusqlite::params;
@@ -28,7 +28,7 @@ fn merge(f: &Fixture, source: i64, text: Option<&str>) -> i64 {
 }
 
 fn accept(f: &mut Fixture, memory: i64, number: i64) -> Result<String, String> {
-    f.call(accept_call(memory, number)).map(|reply| reply.text)
+    call_memory(f, accept_call(memory, number)).map(|reply| reply.text)
 }
 
 const ORDERS: [[usize; 3]; 6] = [
@@ -117,7 +117,7 @@ fn a_text_written_for_the_earlier_text_is_accepted_only_with_both_parts() {
                 assert_eq!(f.row(TARGET), kept);
                 let mut input = accept_call(memory, number);
                 input["content"] = json!(both);
-                f.call(input).unwrap();
+                call_memory(&mut f, input).unwrap();
             }
             texts += usize::from(has_text);
         }
@@ -134,7 +134,7 @@ fn an_edit_made_while_accepting_leaves_the_runs_other_proposals_open() {
     let second = merge(&f, PLAIN, None);
     let mut input = accept_call(TARGET, first);
     input["content"] = json!("The cache is one table on disk.");
-    f.call(input).unwrap();
+    call_memory(&mut f, input).unwrap();
     accept(&mut f, PLAIN, second).unwrap();
     assert_eq!(f.row(TARGET).content, "The cache is one table on disk.");
     assert_eq!(f.row(PLAIN).superseded_by_memory_id, Some(TARGET));
@@ -177,13 +177,14 @@ fn any_other_change_of_the_target_still_closes_the_runs_proposals() {
                     .unwrap();
                 }
                 "archive" => {
-                    f.call(
+                    call_memory(
+                        &mut f,
                         json!({"action":"archive","content":"Gone.","category":"","ids":[TARGET]}),
                     )
                     .unwrap();
                 }
                 _ => {
-                    f.call(json!({"action":"update","content":"Agent's text.","category":"","ids":[TARGET]}))
+                    call_memory(&mut f, json!({"action":"update","content":"Agent's text.","category":"","ids":[TARGET]}))
                         .unwrap();
                 }
             }
@@ -340,8 +341,11 @@ fn a_merge_whose_own_memory_is_gone_is_refused_and_the_others_stay_open() {
     let rewrite = rewrite(&f, "New text.");
     let gone = merge(&f, PLAIN, None);
     let other = merge(&f, WITH_TEXT, None);
-    f.call(json!({"action":"archive","content":"Gone.","category":"","ids":[PLAIN]}))
-        .unwrap();
+    call_memory(
+        &mut f,
+        json!({"action":"archive","content":"Gone.","category":"","ids":[PLAIN]}),
+    )
+    .unwrap();
     assert!(accept(&mut f, PLAIN, gone)
         .unwrap_err()
         .contains("is not an active, unprotected"));
