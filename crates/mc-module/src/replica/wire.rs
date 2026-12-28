@@ -12,8 +12,7 @@
 //! The hub stores only the envelope: the ids a receiver needs to rebuild
 //! that binding, and the ciphertext.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
+pub use mc_db::replica_writer::{decode, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -144,15 +143,4 @@ impl Envelope {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_jcs::to_vec(self).expect("an envelope serializes")
     }
-}
-
-/// Bytes as the vault's wire carries them: canonical unpadded base64url.
-pub fn encode(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub fn decode(text: &str) -> Result<Vec<u8>, String> {
-    URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| "not canonical unpadded base64url".to_owned())
 }

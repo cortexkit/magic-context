@@ -68,7 +68,7 @@ pub(crate) mod removal;
 pub use crate::context_migrations::replica_schema as schema;
 pub mod seal;
 pub(crate) mod sharing;
-pub mod snapshot;
+pub use mc_db::replica_writer::snapshot;
 pub mod wire;
 
 /// Unplaced legacy project rows have paths in place of addresses, so they can
@@ -172,14 +172,7 @@ pub fn switch_from_build() -> bool {
     FEATURE
 }
 
-/// The replicated table of `kind`.
-pub(crate) fn table(kind: &str) -> &'static schema::Table {
-    match kind {
-        "observation" => &schema::OBSERVATIONS,
-        "primer" => &schema::PRIMERS,
-        _ => &schema::MEMORIES,
-    }
-}
+pub(crate) use mc_db::replica_writer::table;
 
 /// This computer's box id, as ck-bus supplies it on the module's bus
 /// account. Modules never derive it themselves.
@@ -187,111 +180,8 @@ pub fn box_id(client: &cortexkit_bus_client::BusClient) -> Option<String> {
     client.box_id().map(|id| id.as_str().to_owned())
 }
 
-/// Name the writer of the changes `tx` makes from here until
-/// [`unname_writer`], so their outbox rows say who made them. Only the
-/// dreamer's change lists name themselves: every other change is recorded
-/// as its row's source type (a create) or `ck-mc`. `epochs` are the
-/// generations of the dreamer leases the run holds, by role
-/// ([`crate::dreamer::lease::role`]). Each captured change carries the
-/// epoch of its own row's role ([`schema`]), and none when the run doesn't
-/// hold that role; a receiver skips a dreamer change older than the fence
-/// of the row it changes ([`apply`]).
-///
-/// A run that names epochs first freezes every change of another writer
-/// still waiting to be sent for a row of a role it holds: that change goes
-/// out as its own message, with the row as it stands now, and the run's
-/// change of the row becomes a message of its own at the next revision. A
-/// receiver that fences the run's change then still applies the other
-/// writer's, and a run's stale change never travels inside a message that
-/// carries no epoch. A run without epochs (no lease, or a build without
-/// `memory-replica`) writes changes no receiver fences, so they join the
-/// waiting ones as any change does.
-pub(crate) fn name_writer(
-    tx: &Connection,
-    actor: &str,
-    run_id: Option<i64>,
-    epochs: &[(String, i64)],
-) -> rusqlite::Result<()> {
-    tx.execute("DELETE FROM replica_writer", [])?;
-    if epochs.is_empty() {
-        tx.execute(
-            "INSERT INTO replica_writer (actor, run_id) VALUES (?1, ?2)",
-            params![actor, run_id],
-        )?;
-    }
-    for (role, epoch) in epochs {
-        tx.execute(
-            "INSERT INTO replica_writer (actor, run_id, role, epoch) VALUES (?1, ?2, ?3, ?4)",
-            params![actor, run_id, role, epoch],
-        )?;
-        freeze_waiting(tx, Some((actor, role, *epoch)))?;
-    }
-    Ok(())
-}
-
-/// End [`name_writer`]'s naming, before the transaction commits, so no
-/// other writer is ever named by it. The changes a run that named epochs
-/// made are frozen as they stand, so a change another writer makes before
-/// they are sent becomes a message of its own. That later message carries
-/// the run's change too, as the row stood when that writer changed it:
-/// the writer changed the row it saw, and its message is not fenced.
-pub(crate) fn unname_writer(tx: &Connection) -> rusqlite::Result<()> {
-    let epochs: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM replica_writer WHERE epoch IS NOT NULL)",
-        [],
-        |row| row.get(0),
-    )?;
-    if epochs {
-        freeze_waiting(tx, None)?;
-    }
-    tx.execute("DELETE FROM replica_writer", [])?;
-    Ok(())
-}
-
-/// Freeze the outbox rows waiting to be sent for rows already sent once:
-/// with `Some((actor, role, epoch))`, those of rows of `role` written by
-/// another actor or under another epoch; with `None`, those that carry an
-/// epoch (a run's own changes). A row never sent travels as a create, and
-/// no receiver holds an earlier change of it to fence it by, so its
-/// changes stay joined.
-fn freeze_waiting(tx: &Connection, other_than: Option<(&str, &str, i64)>) -> rusqlite::Result<()> {
-    let mut waiting: Vec<(i64, String, i64)> = Vec::new();
-    for table in schema::TABLES {
-        let role = schema::row_role(table, "t");
-        let (condition, values): (String, Vec<rusqlite::types::Value>) = match other_than {
-            Some((actor, role_held, epoch)) => (
-                format!("{role} = ?1 AND NOT (o.actor = ?2 AND o.epoch IS ?3)"),
-                vec![
-                    role_held.to_owned().into(),
-                    actor.to_owned().into(),
-                    epoch.into(),
-                ],
-            ),
-            None => ("o.epoch IS NOT NULL".to_owned(), Vec::new()),
-        };
-        let mut statement = tx.prepare(&format!(
-            "SELECT o.id, o.kind, o.local_id FROM replica_outbox o JOIN {name} t ON t.id = o.local_id
-              WHERE o.kind = '{kind}' AND o.state = 'pending' AND o.frozen IS NULL
-                AND o.change <> 'delete' AND t.global_id IS NOT NULL AND {condition}",
-            name = table.name,
-            kind = table.kind,
-        ))?;
-        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        for row in rows {
-            waiting.push(row?);
-        }
-    }
-    if waiting.is_empty() {
-        return Ok(());
-    }
-    let store = store_id(tx)?;
-    for (outbox_id, kind, local_id) in waiting {
-        publish::freeze(tx, outbox_id, &kind, local_id, &store)?;
-    }
-    Ok(())
-}
+#[allow(unused_imports)]
+pub(crate) use mc_db::replica_writer::{name_writer, unname_writer};
 
 /// How many messages one round reads or sends.
 pub const BATCH: usize = seal::MAX_BATCH;
@@ -527,14 +417,7 @@ impl Replica {
     }
 }
 
-/// The id this store's global ids are formed under.
-pub(crate) fn store_id(conn: &Connection) -> rusqlite::Result<String> {
-    conn.query_row(
-        "SELECT store_id FROM replica_state WHERE id = 1",
-        [],
-        |row| row.get(0),
-    )
-}
+pub(crate) use mc_db::replica_writer::store_id;
 
 /// Give this store a new store id, so the global ids it forms from now on
 /// are new everywhere. Rows already sent keep their ids.

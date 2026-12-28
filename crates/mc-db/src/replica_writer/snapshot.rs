@@ -10,7 +10,7 @@
 //! name this computer's state ([`LOCAL_METADATA_KEYS`]). A memory this
 //! computer archived because another holds the same fact under a lower
 //! global id travels with its own status and successor, not that archive,
-//! which every computer derives for itself ([`super::apply`]).
+//! which every computer derives for itself when applying the row.
 
 use rusqlite::types::Value as Sql;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,10 +19,10 @@ use serde_json::{json, Map, Value};
 use super::schema::{Table, LOCAL_METADATA_KEYS, MEMORIES};
 
 /// Memory columns whose value is another memory's local id.
-pub(crate) const LINK_COLUMNS: [&str; 2] = ["superseded_by_memory_id", "overrides_memory_id"];
+pub const LINK_COLUMNS: [&str; 2] = ["superseded_by_memory_id", "overrides_memory_id"];
 
 /// A row's replicated columns, read as JSON values.
-pub(crate) fn columns(
+pub fn columns(
     conn: &Connection,
     table: &Table,
     id: i64,
@@ -48,12 +48,12 @@ fn to_json(value: Sql) -> Value {
         Sql::Integer(number) => json!(number),
         Sql::Real(number) => json!(number),
         Sql::Text(text) => Value::String(text),
-        Sql::Blob(bytes) => Value::String(super::wire::encode(&bytes)),
+        Sql::Blob(bytes) => Value::String(super::encode(&bytes)),
     }
 }
 
 /// A snapshot value as SQL, for a column that holds a plain value.
-pub(crate) fn to_sql(value: &Value) -> Sql {
+pub fn to_sql(value: &Value) -> Sql {
     match value {
         Value::Null => Sql::Null,
         Value::Bool(flag) => Sql::Integer(i64::from(*flag)),
@@ -68,7 +68,7 @@ pub(crate) fn to_sql(value: &Value) -> Sql {
 
 /// `metadata` without this computer's keys, as the object a snapshot
 /// carries. Text that isn't a JSON object travels as it is.
-pub(crate) fn shared_metadata(metadata: &Value) -> Value {
+pub fn shared_metadata(metadata: &Value) -> Value {
     let Some(text) = metadata.as_str() else {
         return Value::Null;
     };
@@ -85,7 +85,7 @@ pub(crate) fn shared_metadata(metadata: &Value) -> Value {
 
 /// The metadata an arrival leaves on a row: the arriving keys, plus this
 /// computer's own values for its local keys.
-pub(crate) fn merged_metadata(arriving: &Value, local: Option<&str>) -> Option<String> {
+pub fn merged_metadata(arriving: &Value, local: Option<&str>) -> Option<String> {
     let mut merged = match arriving {
         Value::Object(object) => object.clone(),
         Value::String(text) => return Some(text.clone()),
@@ -115,11 +115,7 @@ pub(crate) fn merged_metadata(arriving: &Value, local: Option<&str>) -> Option<S
 /// under this store's id (`<store id>.m<local id>`), with the row queued so
 /// the id it is named by reaches the other computers too. `None` for a
 /// memory that doesn't exist.
-pub(crate) fn link_target(
-    conn: &Connection,
-    store_id: &str,
-    id: i64,
-) -> rusqlite::Result<Option<String>> {
+pub fn link_target(conn: &Connection, store_id: &str, id: i64) -> rusqlite::Result<Option<String>> {
     let found: Option<(Option<String>, i64)> = conn
         .query_row(
             "SELECT global_id, revision FROM memories WHERE id = ?1",
@@ -133,7 +129,7 @@ pub(crate) fn link_target(
     if let Some(global) = global {
         return Ok(Some(global));
     }
-    let global = super::wire::global_id(store_id, MEMORIES.kind, id);
+    let global = super::global_id(store_id, MEMORIES.kind, id);
     assign(conn, MEMORIES.kind, id, &global)?;
     conn.execute(
         "INSERT OR IGNORE INTO replica_outbox
@@ -146,7 +142,7 @@ pub(crate) fn link_target(
 
 /// Give local row `id` the global id it is sent under. The column is not
 /// replicated, so no capture trigger fires.
-pub(crate) fn assign(conn: &Connection, kind: &str, id: i64, global: &str) -> rusqlite::Result<()> {
+pub fn assign(conn: &Connection, kind: &str, id: i64, global: &str) -> rusqlite::Result<()> {
     let table = super::table(kind);
     conn.execute(
         &format!(
@@ -164,7 +160,7 @@ pub(crate) fn assign(conn: &Connection, kind: &str, id: i64, global: &str) -> ru
 
 /// The snapshot of local row `id` of `kind`, as it is now. `None` when the
 /// row is gone.
-pub(crate) fn read(
+pub fn read(
     conn: &Connection,
     kind: &str,
     store_id: &str,
@@ -175,7 +171,7 @@ pub(crate) fn read(
 
 /// A review cannot assign an id or queue a link target. A row with any
 /// unresolved link cannot be used as evidence of the content held by peers.
-pub(crate) fn read_for_removal(
+pub fn read_for_removal(
     conn: &Connection,
     kind: &str,
     id: i64,

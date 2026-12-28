@@ -757,10 +757,10 @@ impl Engine {
     ) -> Gated<T> {
         let stopped = std::cell::RefCell::new(None);
         let written = write_locked(db, gate.locks, &self.holder, |tx| {
-            crate::replica::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
+            mc_db::replica_writer::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
                 .map_err(|error| error.to_string())?;
             let value = write(tx)?;
-            crate::replica::unname_writer(tx).map_err(|error| error.to_string())?;
+            mc_db::replica_writer::unname_writer(tx).map_err(|error| error.to_string())?;
             let stop = match (gate.window)() {
                 Err(reason) => Some(Gated::LeaseClosed(reason)),
                 Ok(()) => self

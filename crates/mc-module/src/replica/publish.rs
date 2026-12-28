@@ -623,77 +623,9 @@ fn sent_somewhere(tx: &Connection, global: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// A message's fixed content: the row's global id and revision, the level
-/// and owner its subject names, and its snapshot (none for a delete).
-struct Frozen {
-    global_id: String,
-    revision: i64,
-    level: Option<String>,
-    owner: String,
-    snapshot: Option<Map<String, Value>>,
-}
-
-/// Fix outbox row `outbox_id`'s message to row `local_id` of `kind` as it
-/// stands now, storing its snapshot with the outbox row, its revision, and
-/// the global id, level and owner it is sent under. A row never sent gets
-/// its global id now when `assign`; otherwise it is left as it is and
-/// `None` returned, as it is when the row is gone.
-fn fix(
-    tx: &Connection,
-    outbox_id: i64,
-    kind: &str,
-    local_id: i64,
-    store_id: &str,
-    assign: bool,
-) -> rusqlite::Result<Option<Frozen>> {
-    let Some(current) = current(tx, kind, local_id)? else {
-        return Ok(None);
-    };
-    let global = match current.global_id {
-        Some(global) => global,
-        None if assign => {
-            let global = wire::global_id(store_id, kind, local_id);
-            snapshot::assign(tx, kind, local_id, &global)?;
-            global
-        }
-        None => return Ok(None),
-    };
-    let snapshot = snapshot::read(tx, kind, store_id, local_id)?;
-    tx.execute(
-        "UPDATE replica_outbox SET frozen = ?2, revision = ?3, global_id = ?4, level = ?5, owner = ?6
-          WHERE id = ?1",
-        params![
-            outbox_id,
-            serde_json::to_string(&snapshot).expect("a snapshot serializes"),
-            current.revision,
-            global,
-            current.level,
-            current.owner
-        ],
-    )?;
-    Ok(Some(Frozen {
-        global_id: global,
-        revision: current.revision,
-        level: current.level,
-        owner: current.owner,
-        snapshot,
-    }))
-}
-
-/// Freeze outbox row `outbox_id`, a change of row `local_id` of `kind`
-/// that was sent once before, as the row stands now
-/// ([`super::name_writer`]). From here on it carries this snapshot, and a
-/// further change of the row is an outbox row of its own.
-pub(crate) fn freeze(
-    tx: &Connection,
-    outbox_id: i64,
-    kind: &str,
-    local_id: i64,
-    store_id: &str,
-) -> rusqlite::Result<()> {
-    fix(tx, outbox_id, kind, local_id, store_id, false)?;
-    Ok(())
-}
+#[allow(unused_imports)]
+pub(crate) use mc_db::replica_writer::freeze;
+use mc_db::replica_writer::{current, fix, Current, Frozen};
 
 /// Queue row `local_id` of `kind`, sent before, to be sent to a stream
 /// made anew at `revision`, as the row stands now ([`super::same_stream`]).
@@ -770,38 +702,6 @@ pub(super) fn requeue_join(
     tx.execute("DELETE FROM replica_applying", [])?;
     queue_again(tx, kind, local, revision, &super::store_id(tx)?)?;
     Ok(())
-}
-
-/// A row's global id, revision, and the level and owner its subject names.
-struct Current {
-    global_id: Option<String>,
-    revision: i64,
-    level: Option<String>,
-    owner: String,
-}
-
-fn current(conn: &Connection, kind: &str, id: i64) -> rusqlite::Result<Option<Current>> {
-    let (level, owner) = match kind {
-        "memory" => ("level", "owner_id"),
-        "primer" => ("NULL", "project_path"),
-        _ => ("NULL", "'all'"),
-    };
-    conn.query_row(
-        &format!(
-            "SELECT global_id, revision, {level}, {owner} FROM {} WHERE id = ?1",
-            table(kind).name
-        ),
-        [id],
-        |row| {
-            Ok(Current {
-                global_id: row.get(0)?,
-                revision: row.get(1)?,
-                level: row.get(2)?,
-                owner: row.get(3)?,
-            })
-        },
-    )
-    .optional()
 }
 
 /// A claimed row's message can't be sent: it is over the size the hub

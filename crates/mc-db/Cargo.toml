@@ -12,6 +12,7 @@ test-support = ["dep:tempfile", "mc-base/test-support", "rusqlite/trace"]
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = "0.22"
 chrono = { workspace = true }
 cortexkit-agent-identity = { workspace = true }
 cortexkit-project-identity = { workspace = true }
