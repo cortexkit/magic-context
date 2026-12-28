@@ -665,6 +665,59 @@ mod tests {
     }
 
     #[test]
+    fn import_normalizes_missing_status_and_older_imports_can_still_be_archived() {
+        use crate::memory_writes as mw;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let old = legacy(&path);
+        old.execute_batch(
+            "INSERT INTO memories(id,project_path,category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at,status) VALUES
+              (1,'legacy','CONSTRAINTS','Old rule','one',1,1,1,1,NULL),
+              (2,'legacy','CONSTRAINTS','Ordinary rule','two',1,1,1,1,'active')",
+        )
+        .unwrap();
+        let module = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        let request = ProjectParams {
+            project_id: "pj-project".into(),
+            import_id: "first".into(),
+            folders: vec![],
+            old_projects: vec!["legacy".into()],
+        };
+        project_blocking(
+            &request,
+            &path,
+            &module,
+            &Copies::default(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let writer = mw::Writer {
+            harness: "pi",
+            session: "chat",
+            project: "pj-project",
+            authority: None,
+            line: None,
+        };
+        let reader = mc_db::memory_profile::visibility::Reader::for_session(None);
+        module.with_connection(|db| {
+            let imported = db.query_row("SELECT status FROM memories WHERE id=1", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+            // The second row stands in for a row from an older import.
+            db.execute("UPDATE memories SET status = NULL WHERE id=2", []).unwrap();
+            let memory = mw::get_agent_memory(db, 2, &reader).unwrap().unwrap();
+            assert!(memory.is_mutable());
+            mw::mutate_in(mw::immediate(db).unwrap(), &writer, &mw::Change {
+                operation: mw::Operation::Archive, targets: &[(2,memory.revision)],
+                content: None, category: None, reason: None,
+            }, Some(&reader)).unwrap();
+            let previous: String = db.query_row("SELECT json_extract(before_json, '$.snapshot.status') FROM memory_history WHERE memory_id=2", [], |r| r.get(0)).unwrap();
+            assert_eq!(previous, "active");
+            assert_eq!(imported.as_deref(), Some("active"));
+        });
+    }
+
+    #[test]
     fn git_timeout_refuses_all_rows_and_subfolders_share_the_checkout_key() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("checkout");

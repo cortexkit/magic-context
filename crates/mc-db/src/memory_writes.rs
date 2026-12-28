@@ -497,6 +497,7 @@ pub fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<Option<V
             .position(|name| *name == column)
             .map(|index| &values[index]);
         let json = match value {
+            Some(rusqlite::types::Value::Null) if field == "status" => json!("active"),
             None | Some(rusqlite::types::Value::Null) if NULLABLE.contains(&field) => Value::Null,
             Some(rusqlite::types::Value::Integer(number)) if !TEXT.contains(&field) => {
                 json!(number)
@@ -1288,7 +1289,8 @@ pub fn mutate_in(
     for (id, revision) in targets {
         let changed = tx.execute(
             "UPDATE memories SET revision = revision + 1
-              WHERE id = ?1 AND revision = ?2 AND status != 'archived' AND superseded_by_memory_id IS NULL",
+              WHERE id = ?1 AND revision = ?2 AND COALESCE(status, 'active') != 'archived'
+                AND superseded_by_memory_id IS NULL",
             params![id, revision],
         )?;
         if changed != 1 {

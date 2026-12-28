@@ -583,6 +583,9 @@ fn copy_one(
             ("overrides_revision", Value::Null),
             ("global_id", Value::Null),
         ]);
+        if source.get("status") == &Value::Null {
+            overrides.push(("status", Value::Text("active".into())));
+        }
     }
     let mut flagged = own.needs_review(source);
     let duplicate = if is_live(source) {
