@@ -165,10 +165,16 @@ fn table_names(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 // text index. Its storage tables are ordinary tables and are checked directly.
 fn check_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     let quoted = table.replace('\'', "''");
-    match conn.query_row(&format!("PRAGMA main.quick_check('{quoted}')"), [], |row| {
-        row.get::<_, String>(0)
-    }) {
-        // SQLite's messages may include row data. Keep only the verdict.
+    is_damaged(
+        conn.query_row(&format!("PRAGMA main.quick_check('{quoted}')"), [], |row| {
+            row.get(0)
+        }),
+    )
+}
+
+// SQLite's messages may include row data. Keep only the verdict.
+fn is_damaged(answer: rusqlite::Result<String>) -> rusqlite::Result<bool> {
+    match answer {
         Ok(answer) => Ok(answer != "ok"),
         Err(error)
             if matches!(
@@ -180,4 +186,19 @@ fn check_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+#[test]
+fn a_check_that_ends_with_an_error_of_damage_found_damage() {
+    let ended = |code| {
+        is_damaged(Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        )))
+    };
+    use rusqlite::ffi::{SQLITE_CORRUPT_INDEX, SQLITE_INTERRUPT, SQLITE_IOERR_READ, SQLITE_NOTADB};
+    assert!(ended(SQLITE_CORRUPT_INDEX).unwrap());
+    assert!(ended(SQLITE_NOTADB).unwrap());
+    assert!(ended(SQLITE_IOERR_READ).is_err());
+    assert!(ended(SQLITE_INTERRUPT).is_err());
 }
