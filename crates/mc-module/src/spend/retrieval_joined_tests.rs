@@ -263,3 +263,64 @@ async fn retrieval_does_not_wait_for_a_hanging_spend_route() {
     assert!(report.is_some(), "the spend route must actually be hung");
     assert_eq!(vector, Some(vec![1.0, 0.0]));
 }
+
+#[tokio::test]
+async fn the_search_behind_a_hint_is_asked_for_and_billed_to_the_fonso_who_got_the_message() {
+    use cortexkit_role_compaction::read::SessionRef;
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+
+    let endpoint = Endpoint::hanging().await;
+    let reporter = Reporter::default();
+    let mut verdicts = test_support::tracker(
+        &reporter,
+        [test_support::Answer::Reply(test_support::ALLOW)],
+    );
+    let mut reports = record(&reporter);
+    let mut settings = configured_settings(&endpoint, &reporter, true).await;
+    settings.auto_search.enabled = true;
+    settings.auto_search.min_prompt_chars = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let module = crate::module::Module::new(
+        crate::transport::SubcRunnerClient::new(
+            dir.path().join("connection.json"),
+            Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID)),
+        ),
+        settings,
+        Some(db),
+        None,
+    );
+    let route = crate::route::Route {
+        session: SessionRef::new("runner", "host", "hinted"),
+        project: None,
+        workdir: None,
+        paying_agent: Some("agent-example".into()),
+        chat_scope: None,
+        agent_id: Some("agent-example".into()),
+    };
+    module
+        .setup(
+            route.clone(),
+            SetupRequest::new(
+                "head",
+                ModelRef::new("test", "test"),
+                100_000,
+                1_000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                Vec::new(),
+                1,
+            ),
+        )
+        .unwrap();
+    endpoint.respond(200, EMBED, false);
+    module
+        .pre_user_on_route(&route, "How do workspace facts reach the search index?", 1)
+        .await;
+
+    let verdict = verdicts.try_recv().expect("the search asks before it pays");
+    assert_eq!(verdict["params"]["agent_id"], "agent-example");
+    let report = received(&mut reports).await;
+    assert_eq!(report["params"]["owner"]["agent_id"], "agent-example");
+}

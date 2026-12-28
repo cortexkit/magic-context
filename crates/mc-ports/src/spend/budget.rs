@@ -665,18 +665,14 @@ mod tests {
             ..asked.clone()
         };
         let mut answers = Answers::default();
-        answers.refused.insert(
-            asked,
-            (
-                1,
-                Refusal {
-                    limit: Limit::Other,
-                    covers: Covers::Agent,
-                    ends: None,
-                },
-            ),
-        );
-        assert_eq!(answers.holding(&same, 0), Some(Limit::Other));
+        let limit: SpendLimit = serde_json::from_value(serde_json::json!({
+            "scope": "alfonso", "id": "agent-a", "period": "day",
+            "limit_nanos": 1000, "spent_nanos": 1000, "resets_at_ms": 9
+        }))
+        .unwrap();
+        let held = Limit::of(&limit);
+        answers.refused.insert(asked, (1, Refusal::of(&limit)));
+        assert_eq!(answers.holding(&same, 0), Some(held));
         assert_eq!(answers.holding(&different, 0), None);
         assert_eq!(answers.holding(&unnamed, 0), None);
     }

@@ -226,6 +226,7 @@ async fn voyage_send(reporter: &Reporter, work: Retrieval<'_>) {
     let key = ApiKey::Vault(Vault::none().key("apikey:voyage"));
     let context = Context {
         reporter: Some(reporter.clone()),
+        owner: crate::spend::Owner::new(Some("pj-example"), Some("agent-example")),
         ..Context::default()
     };
     let request = crate::embedding::client_for(&endpoint.url)
@@ -264,6 +265,8 @@ async fn voyage_rerank_verdict_uses_cached_rate_instead_of_fixed_estimate() {
     let params = &budget.try_recv().unwrap()["params"];
     assert_eq!(params["kind"], "embedding");
     assert_eq!(params["est_cost_nanos"], 150);
+    assert_eq!(params["project_id"], "pj-example");
+    assert_eq!(params["agent_id"], "agent-example");
     route.assert_finished();
 }
 
