@@ -16,6 +16,64 @@ pub(crate) mod owner;
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Noun {
+    Memory,
+    Note,
+    Part,
+    Message,
+    Change,
+    Proposal,
+    Observation,
+    Character,
+    Entry,
+}
+
+impl Noun {
+    pub(crate) fn for_count(self, count: u64) -> &'static str {
+        let (one, many) = match self {
+            Self::Memory => ("memory", "memories"),
+            Self::Note => ("note", "notes"),
+            Self::Part => ("part", "parts"),
+            Self::Message => ("message", "messages"),
+            Self::Change => ("change", "changes"),
+            Self::Proposal => ("proposal", "proposals"),
+            Self::Observation => ("observation", "observations"),
+            Self::Character => ("character", "characters"),
+            Self::Entry => ("entry", "entries"),
+        };
+        if count == 1 {
+            one
+        } else {
+            many
+        }
+    }
+}
+
+#[cfg(test)]
+mod noun_tests {
+    use super::Noun;
+
+    #[test]
+    fn count_nouns_at_zero_one_and_two() {
+        for (noun, one, many) in [
+            (Noun::Memory, "memory", "memories"),
+            (Noun::Note, "note", "notes"),
+            (Noun::Part, "part", "parts"),
+            (Noun::Message, "message", "messages"),
+            (Noun::Change, "change", "changes"),
+            (Noun::Proposal, "proposal", "proposals"),
+            (Noun::Observation, "observation", "observations"),
+            (Noun::Character, "character", "characters"),
+            (Noun::Entry, "entry", "entries"),
+        ] {
+            assert_eq!(noun.for_count(0), many);
+            assert_eq!(noun.for_count(1), one);
+            assert_eq!(noun.for_count(2), many);
+        }
+    }
+}
+
 /// Every command this build declares: the session commands, then the
 /// person's commands on memories, observations, the dreamer and notes, whose
 /// subjects (computer, workspace, project, agent) user-commands 0.1.2 added.

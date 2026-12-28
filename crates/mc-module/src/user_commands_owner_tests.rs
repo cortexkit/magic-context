@@ -1866,6 +1866,12 @@ fn check_sample_bytes(dir: &std::path::Path, samples: &BTreeMap<String, String>,
         std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap_or_default(),
         sums
     );
+    let files: std::collections::BTreeSet<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    assert_eq!(files, samples.keys().cloned().collect());
 }
 
 /// Store a pending docs-upkeep proposal of `project` read in `checkout`, as
@@ -2097,6 +2103,39 @@ fn contract_reply(answer: &Value) -> wire::RunReply {
 }
 
 #[tokio::test]
+async fn archive_handler_counts_one_and_two_memories() {
+    for (count, noun) in [(1, "memory"), (2, "memories")] {
+        let owner = Owner::new();
+        let conn = owner.conn();
+        let ids = (0..count)
+            .map(|index| {
+                memory(
+                    &conn,
+                    "project",
+                    PROJECT,
+                    ARCHITECTURE,
+                    &format!("Rule {index}."),
+                )
+            })
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let (preview, answer) = owner
+            .apply(
+                "project_memory_archive",
+                project(),
+                json!({"ids": ids}),
+                "noun-count",
+            )
+            .await;
+        assert_eq!(preview["facts"][0]["value"], json!(count as f64));
+        assert_eq!(preview["facts"][0]["noun"], noun);
+        assert_eq!(answer["facts"][0]["value"], json!(count as f64));
+        assert_eq!(answer["facts"][0]["noun"], noun);
+    }
+}
+
+#[tokio::test]
 async fn an_archive_answer_names_each_memory_it_left_as_it_is_in_the_order_sent() {
     let owner = Owner::new();
     let conn = owner.conn();
@@ -2119,8 +2158,8 @@ async fn an_archive_answer_names_each_memory_it_left_as_it_is_in_the_order_sent(
         preview["facts"],
         json!([
             {"label": "Memories", "value": 2.0, "unit": "count", "noun": "memories"},
-            {"label": "Already archived", "value": 1.0, "unit": "count", "noun": "memories"},
-            {"label": "History can't record", "value": 1.0, "unit": "count", "noun": "memories"},
+            {"label": "Already archived", "value": 1.0, "unit": "count", "noun": "memory"},
+            {"label": "History can't record", "value": 1.0, "unit": "count", "noun": "memory"},
         ])
     );
     contract_reply(&answer);
@@ -2230,7 +2269,7 @@ async fn a_restore_answer_still_counts_only_what_it_restored() {
     assert_eq!(
         answer,
         json!({"outcome": "applied", "facts": [
-            {"label": "Memories restored", "value": 1.0, "unit": "count", "noun": "memories"},
+            {"label": "Memories restored", "value": 1.0, "unit": "count", "noun": "memory"},
         ]})
     );
 }
@@ -2322,25 +2361,25 @@ fn recorded_samples(dir: &std::path::Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The tagged sample set `mc-user-commands-samples-v5`: every v4 sample,
-/// byte for byte, and the two archive answers that name the memories they
-/// left as they are. Regenerate with `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or
-/// set `MC_USER_COMMAND_SAMPLES_V5_DIR` to a writable folder).
-#[tokio::test]
-async fn owner_commands_record_v5_samples() {
+/// The v5 samples retain every v4 body and add two archive answers.
+#[test]
+fn owner_commands_check_frozen_v5_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v4"));
-    for (name, bytes) in archive_left_alone_samples().await {
-        assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
+    let dir = testdata.join("mc-user-commands-samples-v5");
+    let samples = recorded_samples(&dir);
+    let mut expected = recorded_samples(&testdata.join("mc-user-commands-samples-v4"));
+    for name in [
+        "project-memory-archive-mixed-run.json",
+        "project-memory-archive-capped-run.json",
+    ] {
+        expected.insert(name.into(), samples[name].clone());
     }
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V5_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v5"));
-    check_sample_dir(&dir, &samples);
+    assert_eq!(samples, expected);
+    check_sample_bytes(&dir, &samples, false);
 }
 
 /// The v6 samples are frozen for released app versions. Check their file
-/// list and hashes; the live replies are pinned in v10.
+/// list and hashes; the live replies are pinned in v11.
 #[test]
 fn owner_commands_check_frozen_v6_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
@@ -2368,13 +2407,56 @@ fn owner_commands_check_frozen_v7_samples() {
     check_sample_bytes(&dir, &samples, false);
 }
 
-#[tokio::test]
-async fn owner_commands_record_v10_samples() {
+#[test]
+fn owner_commands_check_frozen_session_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    // The v8 and v9 additions still have live producers in their tests.
-    // Regenerate the v6 and v7 replies that can change with keeper support.
-    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v9"));
-    let mut samples = previous.clone();
+    for (folder, names) in [
+        (
+            "mc-user-commands-samples-v1",
+            &[
+                "describe.json",
+                "flush-preview-available.json",
+                "flush-preview-not-managed.json",
+                "flush-preview-nothing-to-land.json",
+                "flush-preview-queued-in-recent-tail.json",
+                "flush-preview-summary-running.json",
+                "flush-preview-thinking-hold.json",
+                "flush-run.json",
+                "status-preview-not-managed.json",
+                "status-preview.json",
+                "wrapup-preview-available.json",
+                "wrapup-preview-unavailable.json",
+                "wrapup-run.json",
+            ][..],
+        ),
+        (
+            "mc-user-commands-flush-memory-v1",
+            &[
+                "flush-preview-first-head-and-drops.json",
+                "flush-preview-first-head.json",
+                "flush-preview-memory-changes-and-drops.json",
+                "flush-preview-memory-changes.json",
+                "wrapup-run-no-safe-boundary.json",
+            ][..],
+        ),
+    ] {
+        let dir = testdata.join(folder);
+        let samples = recorded_samples(&dir);
+        assert_eq!(
+            samples.keys().map(String::as_str).collect::<Vec<_>>(),
+            names
+        );
+        check_sample_bytes(&dir, &samples, false);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_commands_record_v11_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    // Generate each reply from its current handler, then check the union of
+    // the released sets' filenames below.
+    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v10"));
+    let mut samples = BTreeMap::new();
     let mut handler_samples = real_handler_samples().await;
     handler_samples.extend(archive_left_alone_samples().await);
     let v6 = recorded_samples(&testdata.join("mc-user-commands-samples-v6"));
@@ -2383,6 +2465,10 @@ async fn owner_commands_record_v10_samples() {
         v6.keys().collect::<Vec<_>>()
     );
     samples.extend(handler_samples);
+    samples.extend(delete_tests::approval_samples().await);
+    samples.extend(super::session_handler_samples().await);
+    samples.extend(super::memory_changes::flush_memory_samples().await);
+    samples.extend(not_ready_sample().await);
     let owner = Owner::new();
     let described = owner.call("commands.describe", json!({})).await.unwrap();
     let refusal = super::status_refusal().await;
@@ -2398,32 +2484,34 @@ async fn owner_commands_record_v10_samples() {
     for (name, preview) in super::wrapup::preview_state_samples().await {
         let body = serde_json::to_value(preview).unwrap();
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
-        assert!(samples.insert(name.into(), bytes).is_some(), "{name}");
+        assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
-    assert_eq!(
-        samples.keys().collect::<Vec<_>>(),
-        previous.keys().collect::<Vec<_>>()
-    );
     for (name, body) in crate::dreamer::tasks::keeper::proposals::tests::answer_samples() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V10_DIR")
+    let mut names: std::collections::BTreeSet<_> = previous.keys().cloned().collect();
+    names.extend(
+        recorded_samples(&testdata.join("mc-user-commands-samples-v1"))
+            .into_keys()
+            .filter(|name| !name.starts_with("status-preview")),
+    );
+    names.extend(recorded_samples(&testdata.join("mc-user-commands-flush-memory-v1")).into_keys());
+    assert_eq!(
+        samples
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        names
+    );
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V11_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v10"));
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v11"));
     check_sample_dir(&dir, &samples);
 }
 
-/// The tagged sample set `mc-user-commands-samples-v8`: every v7 sample,
-/// byte for byte, and the `not_ready` run reply. A `wrapup` run answers it
-/// when the chat's transcript or applied view is not read yet (a read failed
-/// or is still pending): nothing started, try again. Regenerate with
-/// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V8_DIR`
-/// to a writable folder).
-#[tokio::test]
-async fn owner_commands_record_v8_samples() {
-    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v7"));
+async fn not_ready_sample() -> BTreeMap<String, String> {
+    let mut samples = BTreeMap::new();
     // A chat in memory whose transcript read has not succeeded yet, run
     // against the preview it showed then.
     let (mut session, client, settings) = super::wrapup::ready();
@@ -2442,8 +2530,24 @@ async fn owner_commands_record_v8_samples() {
         "wrapup-run-not-ready.json".into(),
         format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
     );
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V8_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v8"));
-    check_sample_dir(&dir, &samples);
+    samples
+}
+
+#[test]
+fn owner_commands_check_frozen_v8_v9_v10_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    for version in [8, 9, 10] {
+        let dir = testdata.join(format!("mc-user-commands-samples-v{version}"));
+        let samples = recorded_samples(&dir);
+        let previous =
+            recorded_samples(&testdata.join(format!("mc-user-commands-samples-v{}", version - 1)));
+        assert!(previous.keys().all(|name| samples.contains_key(name)));
+        let added = match version {
+            8 => 1,
+            9 => 8,
+            _ => 2,
+        };
+        assert_eq!(samples.len(), previous.len() + added);
+        check_sample_bytes(&dir, &samples, false);
+    }
 }

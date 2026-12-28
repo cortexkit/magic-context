@@ -112,7 +112,7 @@ async fn flush_with_nothing_to_show_still_makes_no_baseline() {
     let shown = preview(&mut session, &client, &settings, "flush").await;
     assert_eq!(
         shown.effect.as_deref(),
-        Some("Lands queued drops and cleanup in one rebuild")
+        Some("Lands queued drops in one rebuild")
     );
     let reply = flush(&mut session, &client, &settings, &shown).await;
     assert_eq!(reply.outcome, "scheduled");
@@ -264,7 +264,7 @@ async fn worker_flush_does_not_promise_a_first_baseline_for_old_summaries() {
     let shown = preview(&mut session, &client, &settings, "flush").await;
     assert_eq!(
         shown.effect.as_deref(),
-        Some("Lands queued drops and cleanup in one rebuild"),
+        Some("Lands queued drops in one rebuild"),
         "a worker's flush must not promise to show the old summaries"
     );
     assert_eq!(

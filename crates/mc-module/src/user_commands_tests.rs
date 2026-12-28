@@ -138,11 +138,11 @@ async fn user_commands_describe_omits_status_and_preserves_flush_and_wrapup() {
             .map(|command| serde_json::to_vec(command).unwrap())
             .collect::<Vec<_>>()
     };
-    let v6 = serde_json::from_str(include_str!(
-        "../testdata/mc-user-commands-samples-v6/describe.json"
+    let v11 = serde_json::from_str(include_str!(
+        "../testdata/mc-user-commands-samples-v11/describe.json"
     ))
     .unwrap();
-    assert_eq!(session_commands(&described), session_commands(&v6));
+    assert_eq!(session_commands(&described), session_commands(&v11));
 }
 
 async fn status_refusal() -> Value {
@@ -466,29 +466,9 @@ async fn user_commands_flush_never_folds_even_with_fold_due() {
         .any(|e| e.op == m0));
 }
 
-#[tokio::test]
-async fn user_commands_record_real_handler_samples() {
-    use sha2::{Digest, Sha256};
+async fn session_handler_samples() -> std::collections::BTreeMap<String, String> {
     let (mut session, client, settings) = ready();
     let mut samples = std::collections::BTreeMap::new();
-    // Keep the original declarations and status replies alongside the flush
-    // and wrapup samples that can still be recorded from the handlers.
-    for (name, body) in [
-        (
-            "describe.json",
-            include_str!("../testdata/mc-user-commands-samples-v1/describe.json"),
-        ),
-        (
-            "status-preview.json",
-            include_str!("../testdata/mc-user-commands-samples-v1/status-preview.json"),
-        ),
-        (
-            "status-preview-not-managed.json",
-            include_str!("../testdata/mc-user-commands-samples-v1/status-preview-not-managed.json"),
-        ),
-    ] {
-        samples.insert(name, serde_json::from_str(body).unwrap());
-    }
     {
         let (mut session, client, settings) = wrapup::ready();
         let p = wrapup::preview_keep(&mut session, &client, &settings, None).await;
@@ -583,36 +563,15 @@ async fn user_commands_record_real_handler_samples() {
             serde_json::to_value(p).unwrap(),
         );
     }
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("testdata/mc-user-commands-samples-v1")
-        });
-    let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
-    if update {
-        std::fs::create_dir_all(&dir).unwrap();
-    }
-    let mut sums = String::new();
-    for (name, body) in samples {
-        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
-        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
-        if update {
-            std::fs::write(dir.join(name), &bytes).unwrap();
-        }
-        assert_eq!(
-            std::fs::read_to_string(dir.join(name)).unwrap(),
-            bytes,
-            "{name}"
-        );
-    }
-    if update {
-        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-    }
-    assert_eq!(
-        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-        sums
-    );
+    samples
+        .into_iter()
+        .map(|(name, body)| {
+            (
+                name.to_owned(),
+                format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+            )
+        })
+        .collect()
 }
 
 #[test]

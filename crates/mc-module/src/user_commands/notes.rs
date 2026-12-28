@@ -148,7 +148,11 @@ fn write_notes(
 fn chars(text: &str) -> FactValue {
     let mut data = FactValue::number(text.chars().count() as f64);
     data.unit = Some("count".into());
-    data.noun = Some("characters".into());
+    data.noun = Some(
+        super::Noun::Character
+            .for_count(text.chars().count() as u64)
+            .into(),
+    );
     data
 }
 
@@ -198,7 +202,7 @@ pub(super) fn delete(
 
 fn applied(label: &str, notes: usize) -> RunReply {
     let mut reply = RunReply::new("applied");
-    reply.facts = Some(vec![count(label, notes, Some("notes"))]);
+    reply.facts = Some(vec![count(label, notes, Some(super::Noun::Note))]);
     reply
 }
 
@@ -230,7 +234,7 @@ pub(super) fn plan<'a>(
             }
             let mut preview = Preview::new(version, true);
             preview.effect = Some("Replaces this note's text; agents see the new text.".into());
-            preview.facts = Some(vec![count("Notes", 1, Some("notes"))]);
+            preview.facts = Some(vec![count("Notes", 1, Some(super::Noun::Note))]);
             preview.table = before_after(vec![(
                 "Text length".into(),
                 chars(&note.content),
@@ -275,8 +279,12 @@ pub(super) fn plan<'a>(
                 if open.len() == 1 { "it" } else { "them" }
             ));
             preview.facts = Some(vec![
-                count("Notes", open.len(), Some("notes")),
-                count("Already dismissed", notes.len() - open.len(), Some("notes")),
+                count("Notes", open.len(), Some(super::Noun::Note)),
+                count(
+                    "Already dismissed",
+                    notes.len() - open.len(),
+                    Some(super::Noun::Note),
+                ),
             ]);
             Ok(Plan::available(
                 preview,
@@ -307,7 +315,7 @@ pub(super) fn plan<'a>(
                     format!("{} notes", notes.len())
                 }
             ));
-            preview.facts = Some(vec![count("Notes", notes.len(), Some("notes"))]);
+            preview.facts = Some(vec![count("Notes", notes.len(), Some(super::Noun::Note))]);
             Ok(Plan::permanent(
                 preview,
                 Deletion::Notes {

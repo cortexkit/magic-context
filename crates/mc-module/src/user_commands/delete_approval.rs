@@ -75,19 +75,17 @@ impl Command {
     }
 
     fn summary(self, count: usize) -> String {
-        let noun = match (self, count == 1) {
-            (Self::GlobalMemory, true) => "global memory",
-            (Self::GlobalMemory, false) => "global memories",
-            (Self::WorkspaceMemory, true) => "workspace memory",
-            (Self::WorkspaceMemory, false) => "workspace memories",
-            (Self::ProjectMemory, true) => "project memory",
-            (Self::ProjectMemory, false) => "project memories",
-            (Self::AgentMemory, true) => "agent memory",
-            (Self::AgentMemory, false) => "agent memories",
-            (Self::Note, true) => "note",
-            (Self::Note, false) => "notes",
+        let (prefix, noun) = match self {
+            Self::GlobalMemory => ("global ", super::Noun::Memory),
+            Self::WorkspaceMemory => ("workspace ", super::Noun::Memory),
+            Self::ProjectMemory => ("project ", super::Noun::Memory),
+            Self::AgentMemory => ("agent ", super::Noun::Memory),
+            Self::Note => ("", super::Noun::Note),
         };
-        format!("Delete {count} {noun} for good")
+        format!(
+            "Delete {count} {prefix}{} for good",
+            noun.for_count(count as u64)
+        )
     }
 }
 

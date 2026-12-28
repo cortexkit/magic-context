@@ -724,10 +724,8 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn owner_commands_record_v9_samples() {
-    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v8"));
+pub(super) async fn approval_samples() -> BTreeMap<String, String> {
+    let mut samples = BTreeMap::new();
     for (level, prefix) in [("project", "memory-delete"), ("note", "note-delete")] {
         let owner = Owner::new();
         let command = DeleteCommand::seed(&owner.conn(), level);
@@ -772,8 +770,5 @@ async fn owner_commands_record_v9_samples() {
             )
             .is_none());
     }
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V9_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v9"));
-    check_sample_dir(&dir, &samples);
+    samples
 }

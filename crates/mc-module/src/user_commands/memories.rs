@@ -95,7 +95,11 @@ fn applied(facts: Vec<Fact>) -> RunReply {
 fn chars(text: &str) -> FactValue {
     let mut data = FactValue::number(text.chars().count() as f64);
     data.unit = Some("count".into());
-    data.noun = Some("characters".into());
+    data.noun = Some(
+        Noun::Character
+            .for_count(text.chars().count() as u64)
+            .into(),
+    );
     data
 }
 
@@ -226,7 +230,7 @@ fn edit<'a>(
         "Changes this {} memory's {what}. History keeps the old row; undo restores it.",
         owner.level
     ));
-    preview.facts = Some(vec![count("Memories", 1, Some("memories"))]);
+    preview.facts = Some(vec![count("Memories", 1, Some(super::Noun::Memory))]);
     preview.table = before_after(vec![
         (
             "Text length".into(),
@@ -256,7 +260,7 @@ fn edit<'a>(
                 .map_err(|error| person_refused(&command, error))?;
             changed(db, &owner);
             Ok(applied(vec![
-                count("Memories changed", 1, Some("memories")),
+                count("Memories changed", 1, Some(super::Noun::Memory)),
                 Fact::new("Revision", plain(target.revision + 1)),
             ]))
         }),
@@ -380,21 +384,21 @@ fn status<'a>(
     };
     let level = owner.level.clone();
     let mut facts = vec![
-        count("Memories", targets.len(), Some("memories")),
-        count(skipped_label, skipped, Some("memories")),
+        count("Memories", targets.len(), Some(super::Noun::Memory)),
+        count(skipped_label, skipped, Some(super::Noun::Memory)),
     ];
     if duplicates > 0 {
         facts.push(count(
             "Would repeat a live memory",
             duplicates,
-            Some("memories"),
+            Some(super::Noun::Memory),
         ));
     }
     if unrecordable > 0 {
         facts.push(count(
             "History can't record",
             unrecordable,
-            Some("memories"),
+            Some(super::Noun::Memory),
         ));
     }
     let mut preview = Preview::new(version, true);
@@ -424,7 +428,7 @@ fn status<'a>(
             db.with_connection(|conn| person::set_status(conn, &owner, &targets, change))
                 .map_err(|error| person_refused(&command, error))?;
             changed(db, &owner);
-            let mut facts = vec![count(done, targets.len(), Some("memories"))];
+            let mut facts = vec![count(done, targets.len(), Some(super::Noun::Memory))];
             // An archive names each memory it left as it is, after the
             // count, while the answer has room; the last fact counts any it
             // had no room to name. A restore's answer stays the count.
@@ -442,7 +446,7 @@ fn status<'a>(
                     facts.push(count(
                         "More unchanged",
                         skips.len() - named,
-                        Some("memories"),
+                        Some(super::Noun::Memory),
                     ));
                 }
             }
@@ -483,8 +487,12 @@ fn delete<'a>(
         )
     ));
     preview.facts = Some(vec![
-        count("Memories", targets.len(), Some("memories")),
-        count("History entries", history as usize, Some("entries")),
+        count("Memories", targets.len(), Some(super::Noun::Memory)),
+        count(
+            "History entries",
+            history as usize,
+            Some(super::Noun::Entry),
+        ),
     ]);
     Ok(Plan::permanent(
         preview,
@@ -510,7 +518,7 @@ pub(super) fn apply_delete(
     Ok(applied(vec![count(
         "Memories deleted",
         targets.len(),
-        Some("memories"),
+        Some(super::Noun::Memory),
     )]))
 }
 
@@ -580,7 +588,7 @@ fn undo<'a>(
             owner.level
         ),
     });
-    preview.facts = Some(vec![count("Memories", 1, Some("memories"))]);
+    preview.facts = Some(vec![count("Memories", 1, Some(super::Noun::Memory))]);
     preview.table = before_after(vec![
         (
             "Text length".into(),
@@ -610,7 +618,7 @@ fn undo<'a>(
                 .map_err(|error| person_refused(&command, error))?;
             changed(db, &owner);
             Ok(applied(vec![
-                count("Memories changed", 1, Some("memories")),
+                count("Memories changed", 1, Some(super::Noun::Memory)),
                 Fact::new("Revision", plain(target.revision + 1)),
             ]))
         }),
@@ -692,7 +700,7 @@ pub(super) fn promote<'a>(
         category.label
     ));
     preview.facts = Some(vec![
-        count("Memories", 1, Some("memories")),
+        count("Memories", 1, Some(super::Noun::Memory)),
         Fact::new("Text length", chars(&content)),
     ]);
     Ok(Plan::available(
@@ -705,7 +713,7 @@ pub(super) fn promote<'a>(
                 .map_err(|error| person_refused("observation_promote", error))?;
             changed(db, &owner);
             Ok(applied(vec![
-                count("Memories saved", 1, Some("memories")),
+                count("Memories saved", 1, Some(super::Noun::Memory)),
                 Fact::new("Memory id", plain(memory)),
             ]))
         }),
@@ -739,11 +747,15 @@ pub(super) fn dismiss<'a>(
         plural(pending.len(), "observation", "observations")
     ));
     preview.facts = Some(vec![
-        count("Observations", pending.len(), Some("observations")),
+        count(
+            "Observations",
+            pending.len(),
+            Some(super::Noun::Observation),
+        ),
         count(
             "Already reviewed",
             rows.len() - pending.len(),
-            Some("observations"),
+            Some(super::Noun::Observation),
         ),
     ]);
     Ok(Plan::available(
@@ -758,7 +770,7 @@ pub(super) fn dismiss<'a>(
             Ok(applied(vec![count(
                 "Observations dismissed",
                 dismissed,
-                Some("observations"),
+                Some(super::Noun::Observation),
             )]))
         }),
     ))

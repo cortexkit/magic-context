@@ -462,10 +462,10 @@ pub(super) fn ids(args: &Map<String, Value>, key: &str) -> Result<Vec<i64>, Erro
 }
 
 /// A count fact.
-pub(super) fn count(label: &str, value: usize, noun: Option<&str>) -> Fact {
+pub(super) fn count(label: &str, value: usize, noun: Option<super::Noun>) -> Fact {
     let mut data = FactValue::number(value as f64);
     data.unit = Some("count".into());
-    data.noun = noun.map(str::to_owned);
+    data.noun = noun.map(|noun| noun.for_count(value as u64).to_owned());
     Fact::new(label, data)
 }
 

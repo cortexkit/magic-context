@@ -59,7 +59,7 @@ pub(super) fn dismiss<'a>(
     ));
     preview.facts = Some(vec![
         Fact::new("Proposal", plain(id)),
-        count("Changes", proposal.changes.len(), Some("changes")),
+        count("Changes", proposal.changes.len(), Some(super::Noun::Change)),
     ]);
     let checkout = proposal.checkout.clone();
     Ok(Plan::available(
@@ -80,7 +80,11 @@ pub(super) fn dismiss<'a>(
             }
             proposals::ended(db, &project, &[(id, checkout)]);
             let mut reply = RunReply::new("applied");
-            reply.facts = Some(vec![count("Proposals dismissed", 1, Some("proposals"))]);
+            reply.facts = Some(vec![count(
+                "Proposals dismissed",
+                1,
+                Some(super::Noun::Proposal),
+            )]);
             Ok(reply)
         }),
     ))

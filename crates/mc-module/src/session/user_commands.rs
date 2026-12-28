@@ -1,5 +1,6 @@
 use super::wrapup_cold::{ends_by_itself, NOT_READY};
 use super::*;
+use crate::user_commands::Noun;
 use cortexkit_role_compaction::part::Part;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_user_commands::{
@@ -30,12 +31,12 @@ pub(super) fn number(
     label: &str,
     value: u64,
     unit: &str,
-    noun: Option<&str>,
+    noun: Option<Noun>,
     approx: bool,
 ) -> Fact {
     let mut data = FactValue::number(value as f64);
     data.unit = Some(unit.into());
-    data.noun = noun.map(str::to_owned);
+    data.noun = noun.map(|noun| noun.for_count(value).to_owned());
     data.approx = approx.then_some(true);
     Fact::new(label, data)
 }
@@ -47,6 +48,39 @@ pub(super) fn landing(drops: bool, cleanup: bool) -> Option<&'static str> {
         (true, false) => Some("queued drops"),
         (false, true) => Some("cleanup"),
         (false, false) => None,
+    }
+}
+
+fn flush_effect(summarized: bool, lands: Option<&str>) -> String {
+    if summarized {
+        format!(
+            "Replaces the summarized messages with their summaries{} in one rebuild",
+            lands.map_or_else(String::new, |what| format!(" and lands {what}"))
+        )
+    } else {
+        lands.map_or_else(
+            || "Lands queued drops and cleanup in one rebuild".into(),
+            |what| format!("Lands {what} in one rebuild"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::{flush_effect, landing};
+
+    #[test]
+    fn flush_effect_names_only_what_lands() {
+        for (drops, cleanup, normal, summary) in [
+            (false, false, "Lands queued drops and cleanup in one rebuild", "Replaces the summarized messages with their summaries in one rebuild"),
+            (true, false, "Lands queued drops in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops in one rebuild"),
+            (false, true, "Lands cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands cleanup in one rebuild"),
+            (true, true, "Lands queued drops and cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"),
+        ] {
+            let lands = landing(drops, cleanup);
+            assert_eq!(flush_effect(false, lands), normal);
+            assert_eq!(flush_effect(true, lands), summary);
+        }
     }
 }
 
@@ -325,7 +359,7 @@ impl Session {
                     && self.baseline.is_none()
                     && self.summaries_await_view()
                 {
-                    "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild".into()
+                    flush_effect(true, lands)
                 } else if self.baseline.is_none()
                     && built
                         .as_ref()
@@ -341,7 +375,7 @@ impl Session {
                         lands.map_or_else(String::new, |what| format!(" and lands {what}"))
                     )
                 } else {
-                    "Lands queued drops and cleanup in one rebuild".into()
+                    flush_effect(false, lands)
                 },
             );
             let mut facts = Vec::new();
@@ -351,11 +385,7 @@ impl Session {
                     "Memory changes",
                     memory_changes,
                     "count",
-                    Some(if memory_changes == 1 {
-                        "memory"
-                    } else {
-                        "memories"
-                    }),
+                    Some(Noun::Memory),
                     false,
                 ));
             }
@@ -364,7 +394,7 @@ impl Session {
                     "Queued drops",
                     queued.len() as u64,
                     "count",
-                    Some("parts"),
+                    Some(Noun::Part),
                     false,
                 ),
                 number("Drops remove", queued_tokens, "tokens", None, true),
@@ -444,7 +474,13 @@ impl Session {
         self.install_command_snapshot(*state);
         let mut reply = RunReply::new("scheduled");
         reply.facts = Some(vec![
-            number("Parts dropped", plan.parts, "count", Some("parts"), false),
+            number(
+                "Parts dropped",
+                plan.parts,
+                "count",
+                Some(Noun::Part),
+                false,
+            ),
             number("Tokens removed", plan.removed, "tokens", None, true),
             number("Prompt after", plan.after, "tokens", None, true),
         ]);

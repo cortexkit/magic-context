@@ -357,11 +357,19 @@ pub(super) fn undo_run<'a>(
     // The counts: memories and, when the run wrote any, mappings restored,
     // then the memories left alone.
     let counts = move || {
-        let mut facts = vec![count("Memories restored", restoring, Some("memories"))];
+        let mut facts = vec![count(
+            "Memories restored",
+            restoring,
+            Some(super::Noun::Memory),
+        )];
         if mapping > 0 {
-            facts.push(count("Mappings restored", mapping, Some("memories")));
+            facts.push(count(
+                "Mappings restored",
+                mapping,
+                Some(super::Noun::Memory),
+            ));
         }
-        facts.push(count("Left alone", leaving, Some("memories")));
+        facts.push(count("Left alone", leaving, Some(super::Noun::Memory)));
         facts
     };
     preview.facts = Some(counts());
@@ -403,7 +411,11 @@ pub(super) fn undo_run<'a>(
                 facts.push(Fact::new(label, FactValue::state(state)));
             }
             if named < leaving {
-                facts.push(count("More left alone", leaving - named, Some("memories")));
+                facts.push(count(
+                    "More left alone",
+                    leaving - named,
+                    Some(super::Noun::Memory),
+                ));
             }
             let mut reply = RunReply::new("applied");
             reply.facts = Some(facts);

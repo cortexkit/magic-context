@@ -138,7 +138,7 @@ impl Session {
                     "To summarize",
                     head.len() as u64,
                     "count",
-                    Some("messages"),
+                    Some(crate::user_commands::Noun::Message),
                     false,
                 ),
                 number(
@@ -152,7 +152,7 @@ impl Session {
                     "Stay raw",
                     raw as u64 - head.len() as u64,
                     "count",
-                    Some("messages"),
+                    Some(crate::user_commands::Noun::Message),
                     false,
                 ),
                 Fact::new("Summarizer", FactValue::state(state)),

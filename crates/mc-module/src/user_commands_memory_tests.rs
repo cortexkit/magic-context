@@ -1,6 +1,5 @@
 use super::super::head_bytes_tests::execute;
 use super::*;
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 pub(super) fn project_store(session: &mut Session, dir: &std::path::Path) {
@@ -137,7 +136,7 @@ async fn flush_counts_each_corrected_new_or_archived_memory_until_its_view_is_ap
         );
         assert_eq!(
             already_shown.effect.as_deref(),
-            Some("Lands queued drops and cleanup in one rebuild")
+            Some("Lands queued drops in one rebuild")
         );
     }
 }
@@ -190,7 +189,7 @@ async fn flush_of_a_chat_with_current_memories_ignores_hidden_edits_byte_for_byt
     );
     assert_eq!(
         before.effect.as_deref(),
-        Some("Lands queued drops and cleanup in one rebuild")
+        Some("Lands queued drops in one rebuild")
     );
     // Hide the previously visible row, and add another row from an unreadable category.
     execute(
@@ -209,13 +208,8 @@ async fn flush_of_a_chat_with_current_memories_ignores_hidden_edits_byte_for_byt
     );
 }
 
-/// The tagged sample set `mc-user-commands-flush-memory-v1`: what Flush says
-/// about changed memories and about a chat's first head, and a "Summarize
-/// history" that finds nothing to do only when it runs. Regenerate with
-/// `MC_UPDATE_USER_COMMAND_SAMPLES=1`, or set `MC_FLUSH_MEMORY_SAMPLES_DIR` to
-/// a writable folder when the checkout is read-only.
-#[tokio::test]
-async fn flush_with_memories_records_its_samples() {
+/// Current flush-memory and wrap-up replies for the version 11 sample set.
+pub(super) async fn flush_memory_samples() -> BTreeMap<String, String> {
     let mut samples = BTreeMap::new();
     for (name, queued) in [
         ("flush-preview-memory-changes.json", false),
@@ -288,34 +282,13 @@ async fn flush_with_memories_records_its_samples() {
         serde_json::to_value(answer).unwrap(),
     );
 
-    let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
-    let dir = std::env::var_os("MC_FLUSH_MEMORY_SAMPLES_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("testdata/mc-user-commands-flush-memory-v1")
-        });
-    if update {
-        std::fs::create_dir_all(&dir).unwrap();
-    }
-    let mut sums = String::new();
-    for (name, body) in samples {
-        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
-        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
-        if update {
-            std::fs::write(dir.join(name), &bytes).unwrap();
-        }
-        assert_eq!(
-            std::fs::read_to_string(dir.join(name)).unwrap(),
-            bytes,
-            "{name}"
-        );
-    }
-    if update {
-        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-    }
-    assert_eq!(
-        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-        sums
-    );
+    samples
+        .into_iter()
+        .map(|(name, body)| {
+            (
+                name.to_owned(),
+                format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+            )
+        })
+        .collect()
 }
