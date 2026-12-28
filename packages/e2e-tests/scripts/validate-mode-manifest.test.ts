@@ -31,7 +31,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(176);
+        expect(ts).toHaveLength(177);
         expect(rust).toHaveLength(60);
         expect(rust).toContain("tests/rust-compaction-marker-catchup.test.ts");
         expect(rust).toContain("tests/rust-tool-attachments.test.ts");
@@ -67,7 +67,7 @@ describe("mode manifest validator", () => {
         expect(ts).toContain("tests/reasoning-token-budget.test.ts");
         expect(rust).not.toContain("tests/reasoning-token-budget.test.ts");
         expect(filesForMode(validation, "ts", "pi")).toHaveLength(37);
-        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(115);
+        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(116);
         // These OpenCode 2 files are ts-only with hosts ["opencode2"], so only the
         // OpenCode 2 host lane runs them; the other host lanes never select them.
         for (const path of [
@@ -76,6 +76,7 @@ describe("mode manifest validator", () => {
             "tests/opencode2/issue-889-model-switch.test.ts",
             "tests/opencode2/overflow-terminal-errors.test.ts",
             "tests/opencode2/cold-request-overflow.test.ts",
+            "tests/opencode2/context-s2-lanes.test.ts",
             "tests/opencode2/message-index-continuity.test.ts",
             "tests/opencode2/error-result-compaction.test.ts",
             "tests/opencode2/cut-off-answer-compaction.test.ts",
@@ -148,7 +149,6 @@ describe("mode manifest validator", () => {
             "tests/opencode2/commands-s2-keymap.test.ts",
             "tests/opencode2/commands-s2-tui-feedback.test.ts",
             "tests/opencode2/conflict-notice.test.ts",
-            "tests/opencode2/context-s2-lanes.test.ts",
             "tests/opencode2/converted-store-overwindow.test.ts",
             "tests/opencode2/fork-inheritance.test.ts",
             "tests/opencode2/hidden-run-notifications.test.ts",

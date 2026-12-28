@@ -486,7 +486,7 @@
         },
         {
             "path": "tests/issue-797-restart-tool-rows.test.ts",
-            "exclusion": {"reason": "triage-pending", "since": "2026-11-27"},
+            "exclusion": {"reason": "manual-opt-in-probe"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "opt-in real-host check (MC_REPRO_797=1): after a restart with stored tool-definition rows of 74 tools the route no longer offers and an expired provider cache, the first pass sizes the session from the request's own tools (no emergency drop) and the retired rows are deleted, with PID lsof throwaway-store containment; runs by hand on OpenCode 1 and OpenCode 2, outside the mode lanes",
@@ -1600,13 +1600,12 @@
         },
         {
             "path": "tests/opencode2/context-s2-lanes.test.ts",
-            "exclusion": {"reason": "triage-pending", "since": "2026-11-27"},
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Real GA OpenCode 2 context-hook lane; invoked separately from v1 TS and Rust",
+            "rationale": "Magic Context's hooks on a real OpenCode 2 host: once per model request, never for titles or checkpoints, byte-identical passes that change nothing, the refusal at the limit, the dropped-input guard, and compaction switched off",
             "contract_refs": [
                 "I3",
                 "I4",
