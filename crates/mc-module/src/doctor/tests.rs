@@ -13,6 +13,9 @@ use crate::store::Store;
 
 use super::*;
 
+#[path = "damage_tests.rs"]
+mod damage_tests;
+
 const NOW: i64 = 24 * 60 * 60 * 1_000;
 
 struct Fixture {
@@ -1059,7 +1062,7 @@ fn walks_get_only_the_time_remaining_after_store_work() {
 }
 
 #[test]
-fn full_check_never_consults_the_quick_clock_and_still_completes_both_walks() {
+fn full_check_keeps_both_walks_without_quick_limits() {
     let f = Fixture::healthy();
     chmod(&f.data.join(CONTEXT_DB), 0o644);
     let backup = f.data.join("backups/large");
@@ -1068,7 +1071,15 @@ fn full_check_never_consults_the_quick_clock_and_still_completes_both_walks() {
         .set_len(BACKUP_LIMIT + 1)
         .unwrap();
     chmod(&backup, 0o644);
-    let budget = Budget::new(Mode::Full, || panic!("full mode consulted the quick clock"));
+    let start = Instant::now();
+    let tick = AtomicU32::new(0);
+    let budget = Budget::new(Mode::Full, move || {
+        if tick.fetch_add(1, Ordering::Relaxed) == 0 {
+            start
+        } else {
+            start + CHECK_BUDGET
+        }
+    });
     let findings = check_at(f.home.path(), &budget, NOW);
     assert_eq!(findings.len(), 2);
     assert_eq!(

@@ -781,12 +781,15 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 
 **Start with `ck doctor`.** Run it, and every other `ck` command on this page, in a terminal on the computer where CortexKit runs. It inspects Magic Context's files without changing them. Most of its store checks need Magic Context to be stopped; while it runs, doctor says the stores are in use and reports what it can read from disk.
 
+To look for damage inside the store files, stop Magic Context and run `ck doctor --full`. This can take several minutes if your stores are large.
+
 | `ck doctor` says | What it means | What to do |
 | --- | --- | --- |
 | The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Run `ck upgrade` to install the newest release, or take the store back as the newer version's release notes say. |
 | The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start CortexKit again. |
 | Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | If you have a backup of your computer, for example from Time Machine, restore this file from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
+| A part of Magic Context's stores on this disk is damaged. | Some pages of a store file can no longer be read. This usually happens because of a disk problem or a power loss. The rest of the store still works. | With the service stopped, restore the file from a backup, such as Time Machine. If you have no backup, send a report with `ck doctor --issue`. Check the disk with your system's own disk tool. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
 | Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Do not delete the journal: it says which computer holds each moved chat. If you have a backup of your computer, for example from Time Machine, restore the data folder from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
 | Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix`, which asks before each change. Where it says a change by hand is needed, remove group and other permissions yourself. |

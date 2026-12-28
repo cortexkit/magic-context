@@ -1,5 +1,6 @@
 //! On-disk diagnostics that do not initialize the serving module.
 
+mod damage;
 #[cfg_attr(windows, path = "files_windows.rs")]
 mod files;
 mod packs;
@@ -10,7 +11,7 @@ mod tests;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, PreflightError};
@@ -20,6 +21,7 @@ use cortexkit_doctor::{
 
 const WALK_BUDGET: Duration = Duration::from_secs(4);
 const CHECK_BUDGET: Duration = Duration::from_secs(8);
+const DAMAGE_CHECK_BUDGET: Duration = Duration::from_secs(20 * 60);
 // The serving parser has no cap: completed move records are kept indefinitely,
 // so a large journal can be valid even when the quick check skips it.
 const JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
@@ -58,10 +60,10 @@ pub fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
     ))
 }
 
-#[derive(Clone)]
 struct Budget {
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
     limits: Option<QuickLimits>,
+    damage_deadline: OnceLock<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,12 +81,13 @@ impl Budget {
                 walk: WALK_BUDGET,
                 journal_bytes: JOURNAL_LIMIT,
             }),
-            // Full mode lifts the quick limits; the deep store inspection is not implemented yet.
+            // Full mode lifts the quick limits and bounds the page scan separately.
             Mode::Full => None,
         };
         Self {
             now: Arc::new(now),
             limits,
+            damage_deadline: OnceLock::new(),
         }
     }
 
@@ -94,6 +97,30 @@ impl Budget {
 
     fn expired_at(&self, deadline: Option<Instant>) -> bool {
         deadline.is_some_and(|deadline| (self.now)() >= deadline)
+    }
+
+    fn is_full(&self) -> bool {
+        self.limits.is_none()
+    }
+
+    fn damage_deadline(&self) -> Option<Instant> {
+        self.is_full().then(|| {
+            *self
+                .damage_deadline
+                .get_or_init(|| (self.now)() + DAMAGE_CHECK_BUDGET)
+        })
+    }
+
+    fn attach_progress_handler(
+        &self,
+        conn: &mut rusqlite::Connection,
+        deadline: Option<Instant>,
+    ) -> rusqlite::Result<()> {
+        if let Some(deadline) = deadline {
+            let now = Arc::clone(&self.now);
+            conn.progress_handler(1000, Some(move || now() >= deadline))?;
+        }
+        Ok(())
     }
 
     fn walk_deadline(&self) -> Option<Instant> {

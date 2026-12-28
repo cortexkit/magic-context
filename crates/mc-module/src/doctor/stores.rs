@@ -13,6 +13,7 @@ use crate::replica::local_only_outbox_count;
 pub(super) use crate::sqlite_checkpoint::immutable;
 use crate::storage_paths::{CONTEXT_DB, SESSION_DB};
 
+use super::damage::{self, StoreDamage};
 #[cfg(unix)]
 use super::files::{child_dir, regular_file};
 use super::files::{sidecar, DataDir, Sidecars};
@@ -25,12 +26,17 @@ pub(super) struct StoreScan {
     timed_out: bool,
     lookup_failed: u64,
     journal_bytes: Option<u64>,
+    damage_incomplete: Vec<Evidence>,
 }
 
 impl StoreScan {
     pub(super) fn evidence(self) -> Vec<Evidence> {
-        let mut details = Vec::new();
-        if self.timed_out || self.lookup_failed > 0 || self.journal_bytes.is_some() {
+        let mut details = self.damage_incomplete;
+        if self.timed_out
+            || self.lookup_failed > 0
+            || self.journal_bytes.is_some()
+            || !details.is_empty()
+        {
             details.push(code("stores_phase", "stores"));
             if self.timed_out {
                 details.push(evidence("stores_timed_out", EvidenceValue::Bool(true)));
@@ -77,10 +83,14 @@ pub(super) fn check_with_open(
     }
     let mut unreadable = Vec::new();
     let mut in_use = Vec::new();
+    let mut sessions_damage = StoreDamage::default();
+    let mut context_damage = StoreDamage::default();
     let mut missing_plans = std::collections::BTreeSet::new();
     let sessions_header = header(data, SESSION_DB);
     let sessions_current =
         matches!(&sessions_header, Ok(Some(found)) if *found == crate::store::SCHEMA_VERSION);
+    let inspect_sessions =
+        sessions_current || (budget.is_full() && matches!(&sessions_header, Ok(Some(_))));
     match sessions_header {
         Ok(Some(found)) if found > crate::store::SCHEMA_VERSION => {
             findings.push(finding(
@@ -102,7 +112,7 @@ pub(super) fn check_with_open(
     let mut sessions_unknown = Vec::new();
     if !scan.expired(budget) {
         let mut sessions = data.sidecars(SESSION_DB);
-        if sessions_current
+        if inspect_sessions
             && !read_closed_store(
                 data,
                 SESSION_DB,
@@ -110,11 +120,17 @@ pub(super) fn check_with_open(
                 budget,
                 &mut scan,
                 immutable,
-                |conn| {
-                    // Tables a retire does not know, named in its finding.
-                    sessions_unknown = crate::retire::decide::unknown_tables_in(&conn, "sessions")
-                        .unwrap_or_default();
-                    super::packs::read(&conn, budget, findings)
+                |mut conn| {
+                    let normal = if sessions_current {
+                        // Name unrecognized session tables that prevent cleanup of retired chats.
+                        sessions_unknown =
+                            crate::retire::decide::unknown_tables_in(&conn, "sessions")
+                                .unwrap_or_default();
+                        super::packs::read(&conn, budget, findings)
+                    } else {
+                        Ok(())
+                    };
+                    sessions_damage.after_read(&mut conn, budget, normal)
                 },
             )
         {
@@ -144,15 +160,16 @@ pub(super) fn check_with_open(
                 &mut scan,
                 open,
                 |mut conn| {
-                    missing_plans = read_context(
+                    let normal = read_context(
                         &mut conn,
                         budget,
                         unix_ms,
                         sessions.clear(),
                         &sessions_unknown,
                         findings,
-                    )?;
-                    Ok(())
+                    )
+                    .map(|plans| missing_plans = plans);
+                    context_damage.after_read(&mut conn, budget, normal)
                 },
             ) {
                 record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
@@ -175,6 +192,7 @@ pub(super) fn check_with_open(
             unreadable,
         ));
     }
+    scan.damage_incomplete = damage::report(data, &sessions_damage, &context_damage, findings);
     if !in_use.is_empty() {
         findings.push(finding(
             "store.in_use",
@@ -735,7 +753,7 @@ const MOST_EVIDENCE: usize = 16;
 
 /// A table name as a doctor code value: lower case, with any other byte a
 /// code can't hold shown as `-`, at most 64 bytes.
-fn table_code(name: &str) -> String {
+pub(super) fn table_code(name: &str) -> String {
     name.chars()
         .map(|c| {
             let c = c.to_ascii_lowercase();
@@ -753,11 +771,7 @@ pub(super) fn attach_progress_handler(
     conn: &mut Connection,
     budget: &Budget,
 ) -> rusqlite::Result<()> {
-    if budget.limits.is_some() {
-        let budget = budget.clone();
-        conn.progress_handler(1000, Some(move || budget.expired()))?;
-    }
-    Ok(())
+    budget.attach_progress_handler(conn, budget.limits.map(|limits| limits.deadline))
 }
 
 fn record_unreadable(data: &DataDir, details: &mut Vec<Evidence>, key: &str, db: &str) {
