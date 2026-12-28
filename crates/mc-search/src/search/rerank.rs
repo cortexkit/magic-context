@@ -446,6 +446,13 @@ pub struct Pinned {
     inline_budget: InlineBudget,
 }
 
+#[cfg(feature = "test-support")]
+impl Pinned {
+    pub fn lane_for_test(&self) -> &str {
+        &self.lane
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InlineBudget {
     max_items: usize,

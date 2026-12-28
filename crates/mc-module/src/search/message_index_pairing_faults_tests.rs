@@ -2,7 +2,7 @@
 
 use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::{Entry, Role};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::message_index::UNMAPPED_LIMIT;
 use crate::search::messages::row_map::cleanup;

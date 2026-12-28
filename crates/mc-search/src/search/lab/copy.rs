@@ -117,7 +117,7 @@ impl HistoryCopy {
 
     /// How many of the person's messages and of the summaries were read from
     /// the store since the copy began.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rows_read(&self) -> (usize, usize) {
         (
             self.people.as_ref().map_or(0, |people| people.read),
@@ -190,7 +190,7 @@ impl SharedCopy {
         drop(closed);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_closed(&self) -> bool {
         matches!(*self.lock(), State::Closed)
     }

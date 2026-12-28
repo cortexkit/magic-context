@@ -603,7 +603,7 @@ impl HistorySession {
 }
 
 impl History {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load(
         conn: &Connection,
         project: &str,

@@ -25,7 +25,7 @@ async fn the_engine_samples_decode_for_both_tasks() {
     ] {
         let response = sample_response(sample);
         let actual = pin(response.clone()).unwrap();
-        assert_eq!(actual.as_ref().map(|p| p.lane.as_str()), expected_rerank);
+        assert_eq!(actual.as_ref().map(|p| p.lane_for_test()), expected_rerank);
         if let Some(pinned) = actual {
             assert_eq!(pinned.table_epoch, 2);
             assert_eq!(
