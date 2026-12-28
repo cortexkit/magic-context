@@ -7,8 +7,9 @@
 //! and vectors from two lanes live in different spaces. With no model set,
 //! ck-mc pins the lane marked `default_for_task: "embed"` in `models.list`.
 //! For a configured model, it chooses the first enabled lane in the order
-//! above. The gate is `serving_admission`, not `certified`: a lane does not
-//! certify itself until its first request.
+//! above. A lane can accept requests when `serving_admission` is `enabled`.
+//! Do not require `certified`: a lane only certifies itself on its first
+//! request.
 //!
 //! The lane is part of the vectors' identity: `synapse:v1:` and the SHA-256
 //! of the stable JSON of `{fingerprint, model}`, the formula 0.49 used, with

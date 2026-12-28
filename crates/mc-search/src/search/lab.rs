@@ -666,7 +666,7 @@ impl History {
         self.scope.skipped
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search(
         &self,
         conn: &Connection,
