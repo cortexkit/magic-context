@@ -261,8 +261,8 @@ async fn a_second_transaction_retries_without_repeating_the_first() {
     });
 }
 
-/// A write that is missing from the tools' own lists of writes would fail at
-/// once, or wait inside SQLite with the shared connection in its hand.
+/// A write that is missing from the tools' own lists of writes would fail
+/// after SQLite's short wait instead of trying again.
 #[tokio::test(start_paused = true)]
 async fn every_write_of_the_two_tools_waits_outside_the_store() {
     let fixture = Fixture::new(Reply::NoPin);
