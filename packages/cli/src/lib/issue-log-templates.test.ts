@@ -20,6 +20,7 @@ function createRustSourceRoots(root: string) {
         "mc-search",
         "mc-view",
         "mc-summary",
+        "mc-dreamer",
         "mc-module",
     ])
         mkdirSync(join(root, "crates", name, "src"), { recursive: true });
@@ -40,6 +41,7 @@ test("every shipped logging call is represented by the regenerated template modu
         "crates/mc-search/src/",
         "crates/mc-view/src/",
         "crates/mc-summary/src/",
+        "crates/mc-dreamer/src/",
         "crates/mc-module/src/",
     ]) {
         expect(ISSUE_LOG_SOURCE_FILES.some((path) => path.startsWith(directory))).toBe(true);

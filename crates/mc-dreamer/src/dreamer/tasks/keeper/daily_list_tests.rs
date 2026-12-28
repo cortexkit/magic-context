@@ -487,8 +487,9 @@ fn a_backlog_of_proposals_neither_hides_the_newest_nor_changes_the_room_for_chan
     assert_eq!(body["open"]["count"], 3);
 }
 
-#[test]
-fn daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them() {
+pub fn daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them(
+    validate_printed: fn(&Value),
+) {
     let (_dir, db) = store();
     for id in 1..=100 {
         realistic_proposal(&db, id);
@@ -506,7 +507,7 @@ fn daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them() {
     assert!(body["proposals"].as_array().unwrap().len() < 99);
     let read = json!({"action":"list","category":"keeper-proposals","content":"","ids":[]});
     assert_eq!(body["open"], json!({"count":99,"read":read}));
-    proposals::tests::validate_printed(&body["open"]["read"]);
+    validate_printed(&body["open"]["read"]);
 
     // A project the keeper stopped running for still gets its changes, but
     // nobody there can read or answer its proposals.
@@ -543,7 +544,8 @@ fn daily_list_open_samples_are_current() {
     );
     let out = std::env::var_os("MC_KEEPER_LIST_SAMPLES_OUT").map(std::path::PathBuf::from);
     let folder = out.clone().unwrap_or_else(|| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/keeper/daily-list-open-v1")
+        std::path::Path::new(env!("MC_MODULE_MANIFEST_DIR"))
+            .join("testdata/keeper/daily-list-open-v1")
     });
     let mut sums = String::new();
     let mut files = Vec::new();

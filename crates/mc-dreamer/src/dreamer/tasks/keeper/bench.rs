@@ -80,7 +80,7 @@ struct Neighbours {
     related: Vec<i64>,
 }
 
-pub(crate) struct Start {
+pub struct Start {
     project: String,
     root: PathBuf,
     store: PathBuf,
@@ -195,14 +195,14 @@ impl Start {
         })
     }
 
-    pub(crate) fn out_dir(&self) -> &Path {
+    pub fn out_dir(&self) -> &Path {
         self.output
             .verdicts
             .parent()
             .expect("bench output has a parent")
     }
 
-    pub(crate) async fn execute<C: RunnerClient + Router>(self, client: &C) {
+    pub async fn execute<C: RunnerClient + Router>(self, client: &C) {
         let check_only = self.expected_neighbours.is_some();
         let mut report = json!({
             "mode": if check_only { "check_neighbours" } else { "run" },
@@ -218,7 +218,7 @@ impl Start {
         }
         report["status"] = json!(if result.is_ok() { "complete" } else { "failed" });
         if let Err(error) = self.output.finish(&report) {
-            tracing::warn!(%error, "ck-mc: keeper bench could not write its final report");
+            tracing::warn!(target: "mc_module::dreamer::tasks::keeper::bench", %error, "ck-mc: keeper bench could not write its final report");
         }
     }
 
@@ -610,6 +610,7 @@ fn write_new(path: &Path, data: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "bench_tests.rs"]
-mod tests;
+pub mod tests;

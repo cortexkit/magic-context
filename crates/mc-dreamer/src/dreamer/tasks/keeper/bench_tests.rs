@@ -275,13 +275,14 @@ fn successful_pass() -> Vec<Ends> {
         .collect()
 }
 
-#[tokio::test]
-async fn keeper_bench_runs_isolated_scheduled_cohorts_and_exports_latest_verdicts() {
+pub async fn keeper_bench_runs_isolated_scheduled_cohorts_and_exports_latest_verdicts(
+    install: fn(&mut Client),
+) {
     let fixture = Fixture::new();
     let pin = fs::read(&fixture.pin).unwrap();
     let mut pass_ids = BTreeSet::new();
     for pass in ["pass-one", "pass-two", "pass-three"] {
-        let client = client(&[ROUTE], &successful_pass());
+        let client = client(&[ROUTE], &successful_pass()).with_transport(install);
         fixture.run(pass, &client).await;
         let result = fixture.result(pass, "run.json");
         assert_eq!(result["status"], "complete", "{result}");

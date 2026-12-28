@@ -99,9 +99,8 @@ pub(crate) const MAX_REPAIRS: usize = 20;
 #[cfg(test)]
 use crate::memory_writes::mapping::mapping_of_json;
 use crate::memory_writes::mapping::{clear_attempt, same_mapping, ATTEMPT_KEY, METADATA_OBJECT};
-pub(crate) use crate::memory_writes::mapping::{
-    mapping_json, mapping_rows, put_mapping, MappingRow, MAPPER,
-};
+pub(crate) use crate::memory_writes::mapping::{mapping_json, MAPPER};
+pub use crate::memory_writes::mapping::{mapping_rows, put_mapping, MappingRow};
 /// The origin of a file-independent mark the module wrote in place of files
 /// it refused.
 pub(crate) const REJECTED: &str = "host_rejected_fallback";
@@ -121,7 +120,11 @@ const NAMES_PER_MEMORY: usize = 3;
 /// seconds on a loaded test machine, and a test that expects the search's
 /// evidence must not lose it to the clock. The limit itself is tested through
 /// `search_with_limits`.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 2 });
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+    120
+} else {
+    2
+});
 const SEARCH_MAX_OUTPUT: usize = 256 * 1024;
 /// How long listing the checkout's tracked files may take, and how much it
 /// may print.
@@ -828,6 +831,7 @@ impl MapMemories {
             })
         });
         tracing::info!(
+            target: "mc_module::dreamer::tasks::map_memories",
             task = %context.task_id(),
             %project,
             skipped_count = %recent,
@@ -1216,7 +1220,7 @@ impl MapBatch {
 /// mapping before and after, in both snapshot columns, where undoing a
 /// dreamer run reads them. The entry has no memory rows, so the run's page
 /// counts no memory written for it.
-pub(crate) fn record_mappings(
+pub fn record_mappings(
     tx: &Transaction<'_>,
     project: &str,
     key: &str,
@@ -1260,6 +1264,7 @@ pub(crate) fn record_mappings(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "map_memories_tests.rs"]
-mod tests;
+pub mod tests;

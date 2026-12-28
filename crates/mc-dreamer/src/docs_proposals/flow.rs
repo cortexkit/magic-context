@@ -35,12 +35,12 @@ use super::heads::ProjectHeads;
 use crate::context_db::ContextDb;
 
 /// The event read.
-pub(crate) const EVENTS_GET: &str = "events_get";
+pub const EVENTS_GET: &str = "events_get";
 /// The proposal status read.
-pub(crate) const STATE: &str = "docs_proposals.state";
+pub const STATE: &str = "docs_proposals.state";
 /// The only methods a flow-scoped route may call. A new flow op joins this
 /// list deliberately.
-pub(crate) const FLOW_ROUTE_METHODS: &[&str] =
+pub const FLOW_ROUTE_METHODS: &[&str] =
     &[EVENTS_GET, STATE, mc_ports::causes::DIAGNOSTICS_FINDINGS_OP];
 /// The module that carries every flow's calls to other modules.
 const FLOW_CARRIER: &str = "basal";
@@ -52,13 +52,13 @@ fn reserved(principal: &Principal, module: &str) -> bool {
 }
 
 /// Whether the daemon bound a route under a flow's scope.
-pub(crate) fn flow_scoped(scope: Option<&ScopeStamp>) -> bool {
+pub fn flow_scoped(scope: Option<&ScopeStamp>) -> bool {
     scope.is_some_and(|scope| scope.attributes.flow_id.is_some())
 }
 
 /// The allowed method, or the name to include in a refusal. A tool call
 /// (`{"name", "arguments"}`) carries no method and is refused too.
-pub(crate) fn flow_route_method(request: &Value) -> Result<&'static str, &str> {
+pub fn flow_route_method(request: &Value) -> Result<&'static str, &str> {
     let method = request.get("method").and_then(Value::as_str);
     if let Some(op) = FLOW_ROUTE_METHODS
         .iter()
@@ -73,11 +73,11 @@ pub(crate) fn flow_route_method(request: &Value) -> Result<&'static str, &str> {
         .unwrap_or("(no method)"))
 }
 
-pub(crate) fn flow_route_refusal(named: &str) -> ErrorBody {
+pub fn flow_route_refusal(named: &str) -> ErrorBody {
     ErrorBody::new("flow_route_not_admitted", flow_route_refusal_message(named))
 }
 
-pub(crate) fn flow_route_refusal_message(named: &str) -> String {
+pub fn flow_route_refusal_message(named: &str) -> String {
     format!("a flow-scoped route may call only {FLOW_ROUTE_METHODS:?}, not `{named}`")
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn flow_route_refusal_message(named: &str) -> String {
 /// made for a flow. Every refusal names the field that failed. With only
 /// `flow-scopes/v1` declared the daemon sends no explicit call mode, so the
 /// mode is derived from the stamp exactly as the SDK derives it for the bind.
-pub(crate) fn authorize_caller<'a>(
+pub fn authorize_caller<'a>(
     method: &str,
     principal: Option<&Principal>,
     scope: Option<&'a ScopeStamp>,
@@ -138,7 +138,7 @@ fn unavailable() -> ErrorBody {
     ErrorBody::new("store_unavailable", "The memory store could not be read.")
 }
 
-pub(crate) enum ReadRefusal {
+pub enum ReadRefusal {
     Request(ErrorBody),
     /// A fixed, log-only reason. Never include request or fleet data here.
     NotAddressed(&'static str),
@@ -196,7 +196,7 @@ fn object<'a>(params: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Val
 
 /// One flow request, `{"method", "params"}`, once its route is admitted:
 /// the reply in the management envelope, `{"result": ...}`.
-pub(crate) async fn handle(
+pub async fn handle(
     db: Option<&ContextDb>,
     request: &Value,
     agent_id: Option<&str>,
@@ -248,7 +248,7 @@ async fn events_get(
             .ok_or_else(unavailable)?
             .with_connection(|conn| daily_list::by_key(conn, key))
             .map_err(|error| {
-                tracing::warn!(%error, "ck-mc: events_get failed");
+                tracing::warn!(target: "mc_module::docs_proposals::flow", %error, "ck-mc: events_get failed");
                 unavailable()
             })?
             .ok_or_else(not_visible)?;
@@ -284,7 +284,7 @@ async fn events_get(
             Ok(visible.then_some(proposal))
         })
         .map_err(|error| {
-            tracing::warn!(%error, "ck-mc: events_get failed");
+            tracing::warn!(target: "mc_module::docs_proposals::flow", %error, "ck-mc: events_get failed");
             unavailable()
         })?
         .ok_or_else(not_visible)?;
@@ -314,7 +314,7 @@ async fn state(
     let scope = ReadScope::lookup(agent_id, heads).await?;
     let db = db.ok_or_else(unavailable)?;
     let store_error = |error| {
-        tracing::warn!(method = %STATE, %error, "ck-mc: docs proposal state change failed");
+        tracing::warn!(target: "mc_module::docs_proposals::flow", method = %STATE, %error, "ck-mc: docs proposal state change failed");
         unavailable()
     };
     let proposal = db

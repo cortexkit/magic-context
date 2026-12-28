@@ -5,13 +5,13 @@ use std::time::Duration;
 use super::*;
 
 /// A git repository in a temporary folder, for tests that need a checkout.
-pub(crate) struct Repo {
+pub struct Repo {
     pub dir: tempfile::TempDir,
 }
 
 impl Repo {
     /// A repository whose first commit holds `files` (path, text).
-    pub(crate) fn new(files: &[(&str, &str)]) -> Self {
+    pub fn new(files: &[(&str, &str)]) -> Self {
         let repo = Self {
             dir: tempfile::tempdir().unwrap(),
         };
@@ -22,7 +22,7 @@ impl Repo {
     }
 
     /// A repository whose first commit, on branch `branch`, holds `files`.
-    pub(crate) fn on(branch: &str, files: &[(&str, &str)]) -> Self {
+    pub fn on(branch: &str, files: &[(&str, &str)]) -> Self {
         let repo = Self {
             dir: tempfile::tempdir().unwrap(),
         };
@@ -36,7 +36,7 @@ impl Repo {
     /// A worktree of this repository in a new temporary folder, on a new
     /// branch `branch` from the current commit. The folder lives as long as
     /// the returned guard.
-    pub(crate) fn worktree(&self, branch: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    pub fn worktree(&self, branch: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let outer = tempfile::tempdir().unwrap();
         let path = outer.path().join("wt");
         self.git(&[
@@ -50,15 +50,15 @@ impl Repo {
         (outer, path)
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    pub(crate) fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         git_at(self.path(), args)
     }
 
-    pub(crate) fn write(&self, files: &[(&str, &str)]) {
+    pub fn write(&self, files: &[(&str, &str)]) {
         for (path, text) in files {
             let full = self.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -90,7 +90,7 @@ impl Repo {
 }
 
 /// Run git with `args` in `dir` as the tests' author; what it printed.
-pub(crate) fn git_at(dir: &Path, args: &[&str]) -> String {
+pub fn git_at(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args([
             "-c",

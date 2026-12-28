@@ -41,7 +41,7 @@ const FALLBACK_QUESTION: &str = "How does this project subsystem work?";
 
 /// One stored primer candidate: a standing question one summary noticed.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub id: i64,
     pub project: String,
     pub harness: String,
@@ -132,7 +132,7 @@ fn primer(row: &rusqlite::Row<'_>) -> rusqlite::Result<Primer> {
 
 /// The project's candidates whose source is no older than the clustering
 /// window at `now`, in the order of their source occurrence, then by id.
-pub(crate) fn candidates_for_promotion(
+pub fn candidates_for_promotion(
     conn: &Connection,
     project: &str,
     now: i64,
@@ -677,6 +677,7 @@ pub(crate) fn promote_in(tx: &Connection, project: &str, now: i64) -> rusqlite::
     Ok(done)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "promote_tests.rs"]
 pub(crate) mod tests;

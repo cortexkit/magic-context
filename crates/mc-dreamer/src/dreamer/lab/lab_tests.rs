@@ -11,18 +11,18 @@ use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
 use crate::dreamer::ChildRouteMiss;
 
-mod facts_tests;
+pub mod facts_tests;
 mod findings_tests;
 mod guidance_tests;
 #[path = "history_tools_tests.rs"]
-mod history_tools;
+pub mod history_tools;
 mod related_tests;
 #[path = "rerank_lab_tests.rs"]
-mod rerank_lab;
+pub mod rerank_lab;
 mod round10_tests;
-mod second_look_tests;
+pub mod second_look_tests;
 mod service_tier_tests;
-mod sidekick_catalog_tests;
+pub mod sidekick_catalog_tests;
 mod sidekick_reader_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
@@ -73,6 +73,7 @@ impl Start {
 }
 
 struct Fixture {
+    install_transport: Option<fn(&mut Client)>,
     _temp: tempfile::TempDir,
     root: PathBuf,
     live: PathBuf,
@@ -85,7 +86,7 @@ struct Fixture {
 
 impl Fixture {
     fn open_frozen(&self) -> rusqlite::Connection {
-        crate::retire::metadata::test_guard::open(&self.frozen).unwrap()
+        mc_db::metadata_keys::test_guard::open(&self.frozen).unwrap()
     }
 
     fn new() -> Self {
@@ -146,6 +147,7 @@ impl Fixture {
         drop(db);
         fs::copy(&live, &frozen).unwrap();
         Self {
+            install_transport: None,
             _temp: temp,
             root,
             live,
@@ -155,6 +157,11 @@ impl Fixture {
             out,
             spec,
         }
+    }
+
+    fn with_transport(mut self, install: fn(&mut Client)) -> Self {
+        self.install_transport = Some(install);
+        self
     }
 
     fn spec_value(&self) -> Value {
@@ -184,6 +191,9 @@ impl Fixture {
         client.catalog = Ok(vec![("read", &["code.read/v1"]), ("aft_search", &[])]);
         client.lab = Some(registry.clone());
         client.lab_verdicts_path = Some(self.out.join("verdicts.json"));
+        if let Some(install) = self.install_transport {
+            install(&mut client);
+        }
         configure(&mut client);
         let client = Arc::new(client);
         self.start(&value)
@@ -305,9 +315,10 @@ fn live_contents_except_attribution(path: &Path) -> BTreeMap<(String, String), V
         .collect()
 }
 
-#[tokio::test]
-async fn scripted_lab_records_verdicts_and_request_with_only_attribution_in_the_live_store() {
-    let fixture = Fixture::new();
+pub async fn scripted_lab_records_verdicts_and_request_with_only_attribution_in_the_live_store(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let live_before = live_contents_except_attribution(&fixture.live);
     let frozen_before = fs::read(&fixture.frozen).unwrap();
     let mut spec = fixture.spec_value();
@@ -371,7 +382,7 @@ async fn scripted_lab_records_verdicts_and_request_with_only_attribution_in_the_
     assert_eq!(
         request["system_text"],
         sent.plan.as_ref().unwrap()["system_text_items"][0]["params"]
-            [crate::catalog::DREAMER_TEXT_PARAM]
+            [mc_ports::catalog_definition::DREAMER_TEXT_PARAM]
     );
     assert_eq!(sent.runner_params["stop_when"]["max_steps"], 12);
     assert_eq!(
@@ -454,7 +465,7 @@ fn all_lab_tool_definitions() -> Vec<Value> {
     tool_definitions(&spec, &history.scope).unwrap()
 }
 
-pub(crate) fn tool_text_variants() -> Vec<Vec<Value>> {
+pub fn tool_text_variants() -> Vec<Vec<Value>> {
     let db = ContextDb::fresh_in_memory();
     let sessions = ["session-a".to_owned(), "session-b".to_owned()];
     for session in &sessions {
@@ -573,9 +584,8 @@ Returns active matches first, then archived matches marked as archived, with eac
     }
 }
 
-#[tokio::test]
-async fn a_lab_session_runs_without_our_step_and_output_limits() {
-    let fixture = Fixture::new();
+pub async fn a_lab_session_runs_without_our_step_and_output_limits(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let mut spec = fixture.spec_value();
     spec.as_object_mut().unwrap().remove("step_cap");
     let client = fixture
@@ -804,9 +814,10 @@ async fn a_lab_asks_for_the_same_confined_reader_in_its_fetch_and_its_plan() {
     );
 }
 
-#[tokio::test]
-async fn lab_single_checkout_is_the_read_and_git_root_without_a_folder_hint() {
-    let fixture = Fixture::new();
+pub async fn lab_single_checkout_is_the_read_and_git_root_without_a_folder_hint(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let checkout = fixture.root.join("code");
     fs::rename(&fixture.checkout, &checkout).unwrap();
     fs::create_dir(checkout.join("src")).unwrap();
@@ -1222,9 +1233,8 @@ async fn assert_sidekick_refusal(presets: Option<&[&str]>, tools: &[&str], reaso
     assert!(error.contains(reason), "{error}");
 }
 
-#[tokio::test]
-async fn incomplete_lab_keeps_accepted_calls_and_lists_missing_ids() {
-    let fixture = Fixture::new();
+pub async fn incomplete_lab_keeps_accepted_calls_and_lists_missing_ids(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let mut spec = fixture.spec_value();
     spec["tools"] = json!(["submit"]);
     spec["route"] = json!("p/a");
@@ -1289,9 +1299,8 @@ async fn interrupted_run_reason_reaches_the_lab_artifact() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn lab_restart_resumes_same_run_and_completes_verdicts() {
-    let fixture = Fixture::new();
+pub async fn lab_restart_resumes_same_run_and_completes_verdicts(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let before = verdict(7, "before restart");
     let after = verdict(2, "after restart");
     let client = fixture
@@ -1580,27 +1589,7 @@ async fn memory_search_does_not_use_history_session_selection() {
     assert!(error.contains("does not accept \"sources\""), "{error}");
 }
 
-#[tokio::test]
-async fn frozen_memory_search_keeps_the_operators_unchecked_pack_rows() {
-    let constructor = concat!("::from_frozen_", "memory_copy(");
-    let callers: Vec<_> = crate::embedded_text_tests::shipped_rust_sources()
-        .into_iter()
-        .filter_map(|(name, path)| {
-            let count = crate::embedded_text_tests::production_source(
-                &crate::embedded_text_tests::source_text(&path),
-            )
-            .matches(constructor)
-            .count();
-            (count > 0).then_some((name, count))
-        })
-        .collect();
-    assert_eq!(
-        callers,
-        [
-            ("dreamer/lab/mod.rs".to_owned(), 1),
-            ("dreamer/lab/second_look.rs".to_owned(), 1)
-        ]
-    );
+pub async fn frozen_memory_search_keeps_the_operators_unchecked_pack_rows() {
     let fixture = Fixture::new();
     fixture
         .open_frozen()
@@ -2106,9 +2095,10 @@ async fn lab_review_only_mapped_harness_contributes_history_for_shared_ids() {
     );
 }
 
-#[tokio::test]
-async fn history_omits_sessions_mapped_to_multiple_harnesses_in_the_same_project() {
-    let fixture = Fixture::new();
+pub async fn history_omits_sessions_mapped_to_multiple_harnesses_in_the_same_project(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let db = fixture.open_frozen();
     db.execute_batch(
         "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
@@ -2184,10 +2174,11 @@ async fn lab_routing_not_ready_is_reported_as_a_refusal() {
     );
 }
 
-#[tokio::test]
-async fn lab_review_account_limit_after_submit_never_starts_a_second_child() {
+pub async fn lab_review_account_limit_after_submit_never_starts_a_second_child(
+    install: fn(&mut Client),
+) {
     use cortexkit_role_llm_runner::run::{states, RunError, RunResult};
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().with_transport(install);
     let registry = Arc::new(Registry::default());
     let mut client = review_client(
         &registry,
@@ -2195,7 +2186,8 @@ async fn lab_review_account_limit_after_submit_never_starts_a_second_child() {
             Ends::LabTools(vec![submit(&[verdict(7, "saved")])]),
             Ends::Reply("must not run"),
         ],
-    );
+    )
+    .with_transport(install);
     let mut run = RunResult::new("run", states::ERROR);
     let error = RunError::new(
         "transient",
@@ -2251,9 +2243,8 @@ async fn lab_review_artifacts_distinguish_exact_text_preflight_tools_and_receipt
     assert!(result["request_written_at"].is_number(), "{result}");
 }
 
-#[tokio::test]
-async fn lab_review_complete_verdicts_remain_complete_at_step_cap() {
-    let fixture = Fixture::new();
+pub async fn lab_review_complete_verdicts_remain_complete_at_step_cap(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let registry = Arc::new(Registry::default());
     let mut client = review_client(
         &registry,
@@ -2261,7 +2252,8 @@ async fn lab_review_complete_verdicts_remain_complete_at_step_cap() {
             verdict(7, "one"),
             verdict(2, "two"),
         ])])],
-    );
+    )
+    .with_transport(install);
     client.lab_result = Some(cortexkit_role_llm_runner::run::RunResult::new(
         "run",
         cortexkit_role_llm_runner::run::states::MAX_STEPS,
@@ -2302,9 +2294,10 @@ async fn lab_review_usage_reports_known_missing_steps() {
     assert_eq!(result["usage"]["total"]["output"], 60);
 }
 
-#[tokio::test]
-async fn lab_review_merge_requires_an_active_project_destination_outside_or_inside_sample() {
-    let fixture = Fixture::new();
+pub async fn lab_review_merge_requires_an_active_project_destination_outside_or_inside_sample(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let conn = fixture.open_frozen();
     for (id, status) in [(50, "active"), (51, "inactive")] {
         conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at,status)
@@ -2408,10 +2401,11 @@ async fn lab_review_merge_into_an_outside_memory_accepts_optional_nonblank_text(
     assert_eq!(fixture.output("verdicts.json"), json!([revised]));
 }
 
-#[tokio::test]
-async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
-    let fixture = Fixture::new();
-    let clean = Fixture::new();
+pub async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
+    let clean = Fixture::new().with_transport(install);
     for fixture in [&fixture, &clean] {
         let conn = fixture.open_frozen();
         for id in [3, 4] {
@@ -2464,9 +2458,8 @@ async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
     );
 }
 
-#[tokio::test]
-async fn submit_names_only_accepted_replacements_and_keeps_guards() {
-    let fixture = Fixture::new();
+pub async fn submit_names_only_accepted_replacements_and_keeps_guards(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let original_7 = verdict(7, "original seven");
     let original_2 = verdict(2, "original two");
     let updated_2 = verdict(2, "updated two");
@@ -2497,9 +2490,8 @@ async fn submit_names_only_accepted_replacements_and_keeps_guards() {
     assert_eq!(text(2), "recorded 2; 0 of 2 still open\nreplaced: 2, 7\nEvery verdict is recorded. Answer with the single word done.");
 }
 
-#[tokio::test]
-async fn lab_review_invalid_submit_changes_no_entries_on_disk() {
-    let fixture = Fixture::new();
+pub async fn lab_review_invalid_submit_changes_no_entries_on_disk(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let mut missing_note = verdict(2, "prior must stay");
     missing_note.as_object_mut().unwrap().remove("note");
     let mut blank_text = verdict(7, "blank rewrite");

@@ -50,8 +50,8 @@ packages/plugin/src/features/magic-context/memory/turn-two-scoring.ts text eol=l
 
 # These fixtures are embedded by module tests. The docs maintenance tests
 # also embed the real architecture document and verify the proposed bytes.
-crates/mc-module/src/dreamer/lab/fixtures/PERSONA.md text eol=lf
-crates/mc-module/src/dreamer/lab/fixtures/first-message.md text eol=lf
+crates/mc-dreamer/src/dreamer/lab/fixtures/PERSONA.md text eol=lf
+crates/mc-dreamer/src/dreamer/lab/fixtures/first-message.md text eol=lf
 crates/mc-module/src/summary/stretch/print/no-text-history-f5c471da89.json text eol=lf
 crates/mc-module/src/summary/two_pass/envelope_goldens.json text eol=lf
 crates/mc-module/src/summary/two_pass/text_goldens.json text eol=lf

@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 use rusqlite::TransactionBehavior;
 use serde_json::{json, Value};
 
-use super::super::page::read_call;
-use super::super::page::tests::{call_as, day, item, listed_in, policy, shown};
-use super::super::proposals::siblings_tests::proposed_by;
-use super::super::proposals::tests::{reader, Fixture, PROJECT};
-use super::super::proposals::{accept_call, keep_call};
+use super::keeper_page_tests::{call_as, day, item, listed_in, policy, shown};
+use super::keeper_proposals_tests::{reader, Fixture, PROJECT};
+use mc_dreamer::dreamer::tasks::keeper::page::read_call;
+use mc_dreamer::dreamer::tasks::keeper::proposals::tests::proposed_by;
+use mc_dreamer::dreamer::tasks::keeper::proposals::{accept_call, keep_call};
 
 /// Store what one night proposed, with its receipts and list items. Creates
 /// the memories that don't exist yet.

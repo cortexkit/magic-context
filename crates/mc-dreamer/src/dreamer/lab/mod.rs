@@ -11,11 +11,12 @@ mod persona;
 mod ranking;
 mod second_look;
 mod spec;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "lab_tests.rs"]
-mod tests;
-#[cfg(test)]
-pub(crate) use tests::tool_text_variants;
+pub mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub use tests::tool_text_variants;
 pub(crate) mod verdicts;
 pub(crate) use spec::UNCAPPED_STEPS;
 
@@ -74,16 +75,13 @@ const READER_NAMES: [&str; 9] = [
 ];
 
 #[derive(Default)]
-pub(crate) struct Registry {
+pub struct Registry {
     children: Mutex<HashMap<String, (Child, Arc<Lab>)>>,
     active_outputs: Mutex<HashSet<PathBuf>>,
 }
 
 impl Registry {
-    pub(crate) fn get(
-        &self,
-        route: &crate::route::Route,
-    ) -> Result<Arc<Lab>, super::ChildRouteMiss> {
+    pub fn get(&self, route: &crate::route::Route) -> Result<Arc<Lab>, super::ChildRouteMiss> {
         use super::ChildRouteMiss;
         let children = self.children.lock().expect("lab sessions");
         let (child, lab) = children
@@ -143,7 +141,7 @@ impl Drop for Registered<'_> {
     }
 }
 
-pub(crate) struct Lab {
+pub struct Lab {
     spec: Spec,
     context: String,
     memories: frozen::Memories,
@@ -164,17 +162,13 @@ pub(crate) struct Lab {
     stopped: AtomicBool,
 }
 
-pub(crate) enum CommandStart {
+pub enum CommandStart {
     Lab(Box<Start>),
     KeeperBench(Box<bench::Start>),
 }
 
 impl CommandStart {
-    pub(crate) async fn load(
-        path: &Path,
-        live: &Path,
-        registry: Arc<Registry>,
-    ) -> Result<Self, String> {
+    pub async fn load(path: &Path, live: &Path, registry: Arc<Registry>) -> Result<Self, String> {
         let (input, db) = (path.to_owned(), live.to_owned());
         let value = validate_with_limit(Duration::from_secs(15), move |_| {
             bench_json::<Value>(&input, &db)
@@ -196,14 +190,14 @@ impl CommandStart {
             .map(Self::Lab)
     }
 
-    pub(crate) fn out_dir(&self) -> &Path {
+    pub fn out_dir(&self) -> &Path {
         match self {
             Self::Lab(lab) => lab.out_dir(),
             Self::KeeperBench(bench) => bench.out_dir(),
         }
     }
 
-    pub(crate) async fn execute_with<C: RunnerClient + Router>(
+    pub async fn execute_with<C: RunnerClient + Router>(
         self,
         client: Arc<C>,
         registry: Arc<Registry>,
@@ -250,7 +244,7 @@ pub(crate) fn bench_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-pub(crate) struct Start {
+pub struct Start {
     spec: Spec,
     live: PathBuf,
     related: frozen::Related,
@@ -262,11 +256,7 @@ pub(crate) struct Start {
 }
 
 impl Start {
-    pub(crate) async fn load(
-        path: &Path,
-        live: &Path,
-        registry: Arc<Registry>,
-    ) -> Result<Self, String> {
+    pub async fn load(path: &Path, live: &Path, registry: Arc<Registry>) -> Result<Self, String> {
         let (path, live) = (path.to_owned(), live.to_owned());
         let runtime = tokio::runtime::Handle::current();
         validate_with_limit(Duration::from_secs(15), move |deadline| {
@@ -314,11 +304,11 @@ impl Start {
         .await
     }
 
-    pub(crate) fn out_dir(&self) -> &Path {
+    pub fn out_dir(&self) -> &Path {
         &self.spec.out_dir
     }
 
-    pub(crate) async fn execute_with<C: RunnerClient + Router>(
+    pub async fn execute_with<C: RunnerClient + Router>(
         mut self,
         client: Arc<C>,
         registry: Arc<Registry>,
@@ -461,11 +451,11 @@ impl Start {
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         if let Err(error) = finished {
-            tracing::info!(%error, "ck-mc: dreamer lab could not record the result");
+            tracing::info!(target: "mc_module::dreamer::lab", %error, "ck-mc: dreamer lab could not record the result");
         }
         if let Some(worker_scope) = worker_scope {
             if let Err(error) = client.end_worker_scope(worker_scope).await {
-                tracing::warn!(%error, "ck-mc: dreamer lab could not end its Worker scope");
+                tracing::warn!(target: "mc_module::dreamer::lab", %error, "ck-mc: dreamer lab could not end its Worker scope");
             }
         }
         drop(worker_guard);
@@ -835,11 +825,11 @@ impl Lab {
         registry.register(child.clone(), self.clone())
     }
 
-    pub(crate) fn tools(&self) -> &[Value] {
+    pub fn tools(&self) -> &[Value] {
         &self.tools
     }
 
-    pub(crate) fn note_tool_call(&self) {
+    pub fn note_tool_call(&self) {
         self.called_tool.store(true, Ordering::Release);
     }
 
@@ -862,7 +852,7 @@ impl Lab {
         .map_err(|e| format!("checking merge destination {id}: {e}"))
     }
 
-    pub(crate) async fn tool(self: Arc<Self>, name: &str, input: Value) -> Result<String, String> {
+    pub async fn tool(self: Arc<Self>, name: &str, input: Value) -> Result<String, String> {
         if self.stopped.load(Ordering::Acquire) {
             return Err("the dreamer lab has ended".into());
         }

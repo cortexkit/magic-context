@@ -3,7 +3,7 @@
  * one checkout, and write the model's whole trajectory beside it.
  *
  * The request is one that a ck-mc replay harness wrote (in
- * `crates/mc-module/src/dreamer/`): a `verify.request.json`
+ * `crates/mc-dreamer/src/dreamer/`): a `verify.request.json`
  * (`verify_replay_tests.rs`), `map.request.json` (`map_replay_tests.rs`),
  * `refresh.request.json` (`primer_replay_tests.rs`), `reflect.request.json`
  * (`reflect_replay_tests.rs`) or `docs.request.json` (`docs_replay_tests.rs`),

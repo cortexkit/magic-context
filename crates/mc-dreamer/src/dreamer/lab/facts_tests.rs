@@ -219,9 +219,8 @@ async fn facts_replace_by_trimmed_case_insensitive_subject_in_first_acceptance_o
     assert_eq!(fixture.output("facts.json"), json!([replacement, flag]));
 }
 
-#[tokio::test]
-async fn facts_run_reports_the_final_distinct_count() {
-    let fixture = Fixture::new();
+pub async fn facts_run_reports_the_final_distinct_count(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let replacement = fact("queue", "restarted", "1970-01-01", "abc124");
     fixture
         .run(

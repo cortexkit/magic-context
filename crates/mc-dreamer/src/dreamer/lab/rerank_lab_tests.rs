@@ -3,23 +3,13 @@ use crate::search::rerank;
 
 const METAL: &str = "gte-reranker-modernbert-base-metal";
 
-#[tokio::test]
-async fn budget_refused_lab_searches_return_words_without_a_paid_rerank() {
-    use crate::embedding::circuit_tests::Endpoint;
-    use crate::ports_joined_tests::spend::verdicts::{tracker, Answer, REFUSE, REFUSE_OVERALL};
+pub async fn budget_refused_lab_searches_return_words_without_a_paid_rerank(
+    endpoint: &crate::embedding::circuit_tests::Endpoint,
+    mut verdicts: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    embedding: crate::embedding::Provider,
+    rerank: rerank::Reranker,
+) {
     use crate::spend::Limit;
-    let endpoint = Endpoint::hanging().await;
-    let reporter = crate::spend::Reporter::default();
-    let mut verdicts = tracker(
-        &reporter,
-        [
-            Answer::Reply(REFUSE),
-            Answer::Reply(REFUSE_OVERALL),
-            Answer::Reply(REFUSE_OVERALL),
-        ],
-    );
-    let (embedding, rerank) =
-        crate::ports_joined_tests::spend::configured(&endpoint, &reporter, true).await;
     let fixture = Fixture::new();
     let mut spec = fixture.spec_value();
     spec["tools"] = json!(["history_search", "memory_search"]);

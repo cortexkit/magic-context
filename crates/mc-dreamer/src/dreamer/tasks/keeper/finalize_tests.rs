@@ -415,8 +415,13 @@ fn vector(f: &Fixture, id: i64) {
     f.execute("INSERT INTO memory_embeddings(memory_id,model_id,embedding) VALUES (?1,'fixture',X'0000803F')",[id]);
 }
 
-#[test]
-fn keeper_merge_preserves_survivor_and_the_source_can_be_restored() {
+pub fn keeper_merge_preserves_survivor_and_the_source_can_be_restored(
+    call_memory: fn(
+        &mut rusqlite::Connection,
+        &crate::memory_writes::Writer<'_>,
+        &Value,
+    ) -> Result<(), String>,
+) {
     let f = Fixture::new();
     f.memory(1, "swe:architecture", "Source text");
     f.memory(2, "swe:constraints", "Survivor text");
@@ -449,7 +454,7 @@ fn keeper_merge_preserves_survivor_and_the_source_can_be_restored() {
     assert_eq!(f.list()[0].1["archived_revision"], 2);
     assert_eq!(f.list()[0].1["into"], 2);
     f.db.with_connection(|conn| {
-        crate::memory_tool::run(conn, &agent(), &json!({"action":"restore","ids":[1,2]}))
+        call_memory(conn, &agent(), &json!({"action":"restore","ids":[1,2]}))
     })
     .unwrap();
     assert_eq!(f.row(1).status, "active");
@@ -466,14 +471,19 @@ fn keeper_merge_preserves_survivor_and_the_source_can_be_restored() {
 /// memory that was already sent when it changes. The restore the daily list
 /// offers must name the revision the archive really left, for a retired and
 /// for a merged memory.
-#[test]
-fn the_offered_restore_of_a_shared_memory_works_until_it_changes() {
+pub fn the_offered_restore_of_a_shared_memory_works_until_it_changes(
+    call_memory: fn(
+        &mut rusqlite::Connection,
+        &crate::memory_writes::Writer<'_>,
+        &Value,
+    ) -> Result<(), String>,
+) {
     for (run, merges) in [(81, false), (82, true)] {
         for changed in [false, true] {
             let f = Fixture::new();
             f.memory(1, "swe:architecture", "Source text");
             f.memory(2, "swe:constraints", "Survivor text");
-            f.db.with_connection(|conn| crate::replica::test_support::mark_sent(conn));
+            f.db.with_connection(|conn| mc_db::replica_writer::test_support::mark_sent(conn));
             let vote = if merges {
                 into(1, 2, 95)
             } else {
@@ -492,7 +502,7 @@ fn the_offered_restore_of_a_shared_memory_works_until_it_changes() {
                 f.execute("UPDATE memories SET revision=revision+1 WHERE id=1", []);
             }
             let answer =
-                f.db.with_connection(|conn| crate::memory_tool::run(conn, &agent(), &call));
+                f.db.with_connection(|conn| call_memory(conn, &agent(), &call));
             if changed {
                 assert!(answer
                     .unwrap_err()
@@ -1192,8 +1202,13 @@ fn disabling_project_preserves_committed_items_and_closes_remaining_work() {
     }
 }
 
-#[test]
-fn real_agent_and_apps_undos_force_the_same_kind_to_proposal_without_protection() {
+pub fn real_agent_and_apps_undos_force_the_same_kind_to_proposal_without_protection(
+    call_memory: fn(
+        &mut rusqlite::Connection,
+        &crate::memory_writes::Writer<'_>,
+        &Value,
+    ) -> Result<(), String>,
+) {
     for method in ["agent_restore", "single", "run"] {
         let f = Fixture::new();
         f.memory(1, "swe:architecture", "Source");
@@ -1202,8 +1217,7 @@ fn real_agent_and_apps_undos_force_the_same_kind_to_proposal_without_protection(
         assert_eq!(f.receipt(&first, 1), "applied");
         f.db.with_connection(|conn| match method {
             "agent_restore" => {
-                crate::memory_tool::run(conn, &agent(), &json!({"action":"restore","ids":[1]}))
-                    .unwrap();
+                call_memory(conn, &agent(), &json!({"action":"restore","ids":[1]})).unwrap();
             }
             "single" => {
                 let entry = person::entry(conn, 1, 2).unwrap().unwrap();
@@ -1222,8 +1236,13 @@ fn real_agent_and_apps_undos_force_the_same_kind_to_proposal_without_protection(
     }
 }
 
-#[test]
-fn keeper_written_text_and_agent_text_restoration_are_not_rewritten_autonomously() {
+pub fn keeper_written_text_and_agent_text_restoration_are_not_rewritten_autonomously(
+    call_memory: fn(
+        &mut rusqlite::Connection,
+        &crate::memory_writes::Writer<'_>,
+        &Value,
+    ) -> Result<(), String>,
+) {
     for restored in [false, true] {
         let f = Fixture::new();
         f.memory(1, "swe:architecture", "Source memory text");
@@ -1232,7 +1251,7 @@ fn keeper_written_text_and_agent_text_restoration_are_not_rewritten_autonomously
         assert_eq!(f.receipt(&key, 1), "applied");
         if restored {
             f.db.with_connection(|conn| {
-                crate::memory_tool::run(
+                call_memory(
                     conn,
                     &agent(),
                     &json!({

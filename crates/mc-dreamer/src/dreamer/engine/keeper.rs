@@ -104,11 +104,11 @@ impl Engine {
         if let Err(error) = daily_list::on_tick(db, local_date(now), |project| {
             self.keeper_listed(project, settings)
         }) {
-            tracing::warn!(%error, "ck-mc: dreamer: sealing keeper lists failed");
+            tracing::warn!(target: "mc_module::dreamer::engine::keeper", %error, "ck-mc: dreamer: sealing keeper lists failed");
         }
     }
 
-    pub(crate) fn with_keeper_settings(
+    pub fn with_keeper_settings(
         mut self,
         read: impl Fn() -> Option<Settings> + Send + Sync + 'static,
     ) -> Self {
@@ -247,6 +247,7 @@ impl Engine {
             );
         if !freed {
             tracing::warn!(
+                target: "mc_module::dreamer::engine::keeper",
                 project = %owner.owner_id,
                 "ck-mc: dreamer: ending the keeper session that a failed run left failed; the project's next keeper run fails and tries this again"
             );
@@ -587,8 +588,9 @@ fn finish_pass(db: &ContextDb, run: &str) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
     use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
     use crate::dreamer::tasks::keeper::lines::Lines;
@@ -863,8 +865,9 @@ mod tests {
 
     /// The reads that show a session its memories take long in a large store.
     /// They must not hold the connection that every chat waits for.
-    #[tokio::test]
-    async fn a_keepers_long_reads_leave_the_shared_connection_free() {
+    pub async fn a_keepers_long_reads_leave_the_shared_connection_free(
+        refusal: crate::client::ClientError,
+    ) {
         use std::sync::mpsc::channel;
         const WAIT: Duration = Duration::from_secs(60);
 
@@ -872,11 +875,7 @@ mod tests {
         let mut client = Client::new(&["p/a"], &[]);
         client.plans = vec!["ra"];
         client.catalog = Ok(vec![("read", &["code.read/v1"])]);
-        client
-            .send_errors
-            .get_mut()
-            .unwrap()
-            .push_back(crate::summary::placement_tests::direct_refusal());
+        client.send_errors.get_mut().unwrap().push_back(refusal);
         let mut pause = fixture.db.pause_next_search_read();
         let db = fixture.db.clone();
         let other = std::thread::spawn(move || {
@@ -899,17 +898,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_keeper_whose_spending_approval_changed_waits_for_its_next_night() {
+    pub async fn a_keeper_whose_spending_approval_changed_waits_for_its_next_night(
+        refusal: crate::client::ClientError,
+    ) {
         let fixture = KeeperFixture::new(240);
         let mut client = Client::new(&["p/a", "p/b"], &[]);
         client.plans = vec!["ra", "rb"];
         client.catalog = Ok(vec![("read", &["code.read/v1"])]);
-        client
-            .send_errors
-            .get_mut()
-            .unwrap()
-            .push_back(crate::summary::placement_tests::direct_refusal());
+        client.send_errors.get_mut().unwrap().push_back(refusal);
         let client = Arc::new(client);
         let (outcome, failure_class, error, _) = fixture.run(&client).await;
         assert_eq!(outcome, "waiting", "{error:?}");

@@ -562,8 +562,14 @@ fn learnings(items: &[String]) -> String {
     format!("<learnings>\n{}\n</learnings>", items.join("\n"))
 }
 
-#[test]
-fn every_check_drops_a_learning_that_fails_it_with_its_reason() {
+pub fn every_check_drops_a_learning_that_fails_it_with_its_reason(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = fixture();
     let batch = store.plan().remove(0);
     let good = "Plan for the host to restart the runner whenever its config changes.";
@@ -672,7 +678,7 @@ fn every_check_drops_a_learning_that_fails_it_with_its_reason() {
     assert_eq!(written.applied.applied, 1);
     assert_eq!(written.applied.dropped.len(), cases.len() - 1);
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+        assert_run_dropped_kinds(
             conn,
             KIND,
             &written.applied,
@@ -1086,7 +1092,7 @@ fn an_accepted_reply_needs_a_complete_list() {
 /// engine names it ([`crate::replica`]).
 #[test]
 fn a_learning_queues_one_outbox_row_for_what_it_writes() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     for (kind, category, text, expected) in [
         (
             "memory",

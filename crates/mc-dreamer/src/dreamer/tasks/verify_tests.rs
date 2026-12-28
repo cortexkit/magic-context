@@ -956,8 +956,9 @@ async fn verify_planning_keeps_the_lease_reader_running() {
     );
 }
 
-#[tokio::test]
-async fn a_request_refusal_defers_one_memory_without_stopping_verification() {
+pub async fn a_request_refusal_defers_one_memory_without_stopping_verification(
+    assert_stored_run_dropped_kinds: fn(&rusqlite::Connection, i64, &[Option<&str>]),
+) {
     let fixture = live_and_gone(&[
         row(1, "`live_function` runs first."),
         row(2, "`gone_function` does it."),
@@ -988,11 +989,7 @@ async fn a_request_refusal_defers_one_memory_without_stopping_verification() {
                 |row| row.get(0),
             )
             .unwrap();
-        crate::app_read::dreamer_tests::assert_stored_run_dropped_kinds(
-            conn,
-            run,
-            &[Some("deferred")],
-        );
+        assert_stored_run_dropped_kinds(conn, run, &[Some("deferred")]);
     });
     let initial = ran.sent().len();
     assert_eq!(initial, 4);

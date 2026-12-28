@@ -656,7 +656,7 @@ fn the_input_follows_its_frame_line_for_line() {
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -1147,8 +1147,14 @@ fn applying_writes_each_changed_classification_with_one_history_decision() {
     assert_eq!(store.journal().len(), 1);
 }
 
-#[test]
-fn applying_never_overwrites_a_memory_changed_or_retired_since_the_batch_read_it() {
+pub fn applying_never_overwrites_a_memory_changed_or_retired_since_the_batch_read_it(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = apply_pool();
     let batch = &store.batches()[0];
     // Edited after the batch read it, and archived after it.
@@ -1163,7 +1169,7 @@ fn applying_never_overwrites_a_memory_changed_or_retired_since_the_batch_read_it
     let applied = store.apply(batch, &manifest(&entries), 7);
     assert_eq!(applied.applied, 7);
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+        assert_run_dropped_kinds(
             conn,
             KIND,
             &applied,
@@ -1394,7 +1400,7 @@ fn a_classification_makes_a_second_turn_edit_read_before_it_stale() {
 /// each memory's revision raised once ([`crate::replica`]).
 #[test]
 fn applying_queues_one_outbox_row_per_classified_memory() {
-    use crate::replica::test_support::{assert_captured, mark_sent, revisions};
+    use mc_db::replica_writer::test_support::{assert_captured, mark_sent, revisions};
     let store = apply_pool();
     let batch = &store.batches()[0];
     let mut entries = vec![

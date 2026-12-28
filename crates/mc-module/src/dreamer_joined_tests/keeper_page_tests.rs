@@ -1,17 +1,23 @@
-use super::super::lines::{Line, Lines};
-use super::super::mirror::WatchedFile;
-use super::super::proposals::tests::{reader, Fixture, PROJECT, WRITER};
-use super::*;
+use super::keeper_proposals_tests::{reader, Fixture, PROJECT, WRITER};
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::Reader;
 use crate::memory_tool;
 use chrono::NaiveDate;
+use mc_dreamer::dreamer::tasks::keeper::lines::{Line, Lines};
+use mc_dreamer::dreamer::tasks::keeper::mirror::WatchedFile;
+use mc_dreamer::dreamer::tasks::keeper::{
+    daily_list, offers,
+    page::*,
+    proposals::{self, Access, Policy},
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
 
-pub(in crate::dreamer::tasks::keeper) fn day(day: u32) -> NaiveDate {
+pub(super) fn day(day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
 }
 
-pub(in crate::dreamer::tasks::keeper) fn policy(date: u32) -> Policy<'static> {
+pub(super) fn policy(date: u32) -> Policy<'static> {
     Policy {
         today: day(date),
         now: day(date)
@@ -23,7 +29,7 @@ pub(in crate::dreamer::tasks::keeper) fn policy(date: u32) -> Policy<'static> {
     }
 }
 
-pub(in crate::dreamer::tasks::keeper) fn call_as(
+pub(super) fn call_as(
     f: &mut Fixture,
     input: &Value,
     reader: &Reader,
@@ -48,13 +54,7 @@ fn proposed(f: &Fixture, date: u32, id: i64, kind: &str, confidence: i64, fields
     number
 }
 
-pub(in crate::dreamer::tasks::keeper) fn item(
-    f: &Fixture,
-    date: u32,
-    id: i64,
-    number: i64,
-    kind: &str,
-) {
+pub(super) fn item(f: &Fixture, date: u32, id: i64, number: i64, kind: &str) {
     f.conn
         .execute(
             "INSERT INTO keeper_list_items(project_id,pass_date,kind,payload_json) VALUES (?1,?2,'proposal',?3)",
@@ -74,7 +74,7 @@ pub(in crate::dreamer::tasks::keeper) fn item(
 }
 
 /// The `[memory, proposal]` pairs a page shows, in its order.
-pub(in crate::dreamer::tasks::keeper) fn shown(page: &str) -> Vec<(i64, i64)> {
+pub(super) fn shown(page: &str) -> Vec<(i64, i64)> {
     page.lines()
         .filter_map(|line| line.strip_prefix("ids "))
         .map(|line| {
@@ -470,7 +470,7 @@ fn a_huge_proposal_is_cut_and_a_full_page_ends_early_without_a_gap() {
     assert!(!shown(&page).is_empty());
 }
 
-pub(in crate::dreamer::tasks::keeper) fn listed_in(db: &ContextDb, date: u32) -> Option<Vec<i64>> {
+pub(super) fn listed_in(db: &ContextDb, date: u32) -> Option<Vec<i64>> {
     daily_list::seal(db, PROJECT, day(date), true).unwrap();
     let event = db
         .with_connection(|conn| daily_list::by_key(conn, &format!("{PROJECT}:{}", day(date))))
@@ -969,7 +969,7 @@ fn watched(name: &str, text: &str) -> WatchedFile {
 /// everything they leave in the store is the same.
 #[test]
 fn generated_pages_are_what_one_transaction_would_read_and_record() {
-    use super::super::proposals::siblings_tests::proposed_by;
+    use mc_dreamer::dreamer::tasks::keeper::proposals::tests::proposed_by;
     const FILES: [&str; 4] = ["a.txt", "b.txt", "c.txt", "d.txt"];
     let mut random = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = |below: usize| {
@@ -1103,14 +1103,14 @@ struct WhileChecking;
 
 impl WhileChecking {
     fn run(act: impl FnMut() + 'static) -> Self {
-        super::super::mirror::BEFORE_CHECK.set(Some(Box::new(act)));
+        mc_dreamer::dreamer::tasks::keeper::mirror::BEFORE_CHECK.set(Some(Box::new(act)));
         Self
     }
 }
 
 impl Drop for WhileChecking {
     fn drop(&mut self) {
-        super::super::mirror::BEFORE_CHECK.set(None);
+        mc_dreamer::dreamer::tasks::keeper::mirror::BEFORE_CHECK.set(None);
     }
 }
 

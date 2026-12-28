@@ -9,23 +9,23 @@ pub mod curate_workspace;
 mod directive;
 // Scheduling and finalization call the keeper's pass and recovery entry points.
 #[allow(dead_code)]
-pub(crate) mod keeper {
-    pub(crate) mod bench;
+pub mod keeper {
+    pub mod bench;
     mod carried;
-    pub(crate) mod daily_list;
-    pub(crate) mod finalize;
-    pub(crate) mod gate;
-    pub(crate) mod lines;
+    pub mod daily_list;
+    pub mod finalize;
+    pub mod gate;
+    pub mod lines;
     pub(crate) mod merge;
-    pub(crate) mod mirror;
-    mod offers;
-    pub(crate) mod page;
-    pub(crate) mod proposals;
-    pub(crate) mod select;
-    pub(crate) mod session;
+    pub mod mirror;
+    pub mod offers;
+    pub mod page;
+    pub mod proposals;
+    pub mod select;
+    pub mod session;
     mod siblings;
-    pub(crate) mod tools;
-    pub(crate) use mc_db::memory_until as until;
+    pub mod tools;
+    pub use mc_db::memory_until as until;
 }
 pub mod lift_workspace;
 pub mod maintain_docs;

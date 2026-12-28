@@ -2139,6 +2139,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-dreamer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "cortexkit-paths",
+ "cortexkit-persona",
+ "cortexkit-role-budget",
+ "cortexkit-role-compaction",
+ "cortexkit-role-llm-runner 0.10.94",
+ "cortexkit-role-routing",
+ "cortexkit-role-tool-provider",
+ "filetime",
+ "futures-util",
+ "mc-base",
+ "mc-db",
+ "mc-ports",
+ "mc-search",
+ "mc-summary",
+ "mc-view",
+ "nix",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-client-rs",
+ "subc-control",
+ "subc-protocol",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mc-mock-runner"
 version = "0.1.0"
 dependencies = [
@@ -2201,6 +2237,7 @@ dependencies = [
  "iana-time-zone",
  "mc-base",
  "mc-db",
+ "mc-dreamer",
  "mc-mock-runner",
  "mc-ports",
  "mc-search",

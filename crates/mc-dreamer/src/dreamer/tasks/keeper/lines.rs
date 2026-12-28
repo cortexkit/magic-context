@@ -9,20 +9,20 @@ use crate::dreamer::git_path::git_compatible;
 
 /// A shown line. The session can store this record without storing the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Line {
-    pub(crate) name: String,
-    pub(crate) worktree: PathBuf,
-    pub(crate) commit: String,
+pub struct Line {
+    pub name: String,
+    pub worktree: PathBuf,
+    pub commit: String,
 }
 
-pub(crate) struct Lines {
+pub struct Lines {
     /// Live lines with or without a checkout, in the order `Refs` folded them.
     pub(crate) live: Vec<LiveBranch>,
-    pub(crate) shown: Vec<Line>,
+    pub shown: Vec<Line>,
 }
 
 impl Lines {
-    pub(crate) fn discover(project: &Path, branches: &[String]) -> Result<Self, String> {
+    pub fn discover(project: &Path, branches: &[String]) -> Result<Self, String> {
         let project = git_compatible(project);
         let refs = Refs::read(&project)?;
         let live = refs.lines(&project, branches)?;

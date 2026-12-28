@@ -153,7 +153,7 @@ impl Engine {
     }
 
     /// Let the next normal round reconsider waits already in place at receipt.
-    pub(crate) fn retry_routes(&self, db: &ContextDb, observed_at_ms: i64) {
+    pub fn retry_routes(&self, db: &ContextDb, observed_at_ms: i64) {
         let running = self.running.lock().expect("dreamer runs").clone();
         let candidates = {
             let mut retries = self.route_retries.lock().expect("dreamer route waits");
@@ -172,7 +172,7 @@ impl Engine {
         let checked = match check_waits(db, candidates, observed_at_ms) {
             Ok(checked) => checked,
             Err(error) => {
-                tracing::warn!(%error, "ck-mc: dreamer: checking route waits failed");
+                tracing::warn!(target: "mc_module::dreamer::engine::route_retry", %error, "ck-mc: dreamer: checking route waits failed");
                 return;
             }
         };
@@ -238,7 +238,7 @@ impl Engine {
                     .collect()
             }
             Err(error) => {
-                tracing::warn!(%error, "ck-mc: dreamer: checking route waits failed");
+                tracing::warn!(target: "mc_module::dreamer::engine::route_retry", %error, "ck-mc: dreamer: checking route waits failed");
                 Vec::new()
             }
         }

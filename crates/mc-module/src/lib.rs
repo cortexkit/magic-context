@@ -86,19 +86,19 @@ pub use mc_ports::clock_note;
 pub use mc_ports::config;
 pub mod context_read;
 pub use mc_base::count;
-pub(crate) use mc_base::cron;
 pub use mc_db::context_store_startup;
 mod diagnostics_findings;
-pub(crate) mod docs_proposals;
+pub(crate) use mc_dreamer::docs_proposals;
 pub mod doctor;
-pub(crate) mod dreamer;
+pub(crate) use mc_dreamer::dreamer;
+#[cfg(test)]
+mod dreamer_joined_tests;
 #[cfg(test)]
 mod embedded_text_tests;
 pub use mc_ports::embedding;
 /// Following Entorhinal's change markers over the bus.
 pub(crate) mod entorhinal_changes;
 pub mod expand;
-pub(crate) use mc_base::git_command;
 /// The `mc-harness-switch/v1` service: prefrontal checks and moves a chat's
 /// memory to another harness on this computer.
 pub mod harness_switch;
@@ -170,7 +170,6 @@ pub(crate) mod retire;
 pub use mc_base::search_write_timing;
 /// One module process serves a store pair at a time.
 pub use mc_base::serving_lock;
-pub(crate) use mc_ports::role_leases;
 pub use mc_ports::route;
 pub use mc_ports::routing;
 pub use mc_ports::run_ends;

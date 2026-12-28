@@ -164,6 +164,7 @@ mod tests {
             crate_root.join("../mc-search/src"),
             crate_root.join("../mc-view/src"),
             crate_root.join("../mc-summary/src"),
+            crate_root.join("../mc-dreamer/src"),
             crate_root.join("../mc-module/src"),
         ] {
             let mut folders = vec![root.clone()];

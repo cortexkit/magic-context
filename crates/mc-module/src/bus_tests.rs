@@ -5,8 +5,9 @@
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use crate::docs_proposals::tests::{flow_read, proposed};
+use crate::docs_proposals::tests::proposed;
 use crate::dreamer::tasks::maintain_docs::tests::PROJECT;
+use crate::dreamer_joined_tests::proposal_tests::flow_read;
 
 /// A publisher that records what it was given.
 #[derive(Default)]

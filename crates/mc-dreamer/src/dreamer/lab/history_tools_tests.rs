@@ -434,10 +434,9 @@ async fn history_read_round_trips_short_refs_and_dates_in_a_single_session() {
     assert!(!by_ref.contains("LIVE"));
 }
 
-#[tokio::test]
-async fn history_references_stay_short_from_prompt_to_saved_verdict() {
+pub async fn history_references_stay_short_from_prompt_to_saved_verdict(install: fn(&mut Client)) {
     for mode in ["single", "explicit", "implicit"] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().with_transport(install);
         let db = fixture.open_frozen();
         db.execute_batch(
             "UPDATE session_projects SET session_id = CASE session_id WHEN 'session-p' THEN 'ses_Z' ELSE 'ses_A' END WHERE project_path = 'p';
@@ -912,9 +911,10 @@ async fn submit_requires_integer_confidence_from_one_to_one_hundred() {
     );
 }
 
-#[tokio::test]
-async fn submit_requires_bounded_reasoning_for_removals_but_not_keep_and_refuses_them_alone() {
-    let fixture = Fixture::new();
+pub async fn submit_requires_bounded_reasoning_for_removals_but_not_keep_and_refuses_them_alone(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let invalid = removal(7, "retire");
     let mut blank = invalid.clone();
     blank["reasoning"] = json!("\t ");
@@ -982,9 +982,8 @@ async fn submit_accepts_not_found_evidence_with_a_free_text_ref() {
     assert_eq!(properties["ref"]["description"], "Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as history:s2:165002-165159, using the ref you were shown after `history:`. Cite one of the person's messages the same way, with the message's ref. Either must be one you opened with history_read. For not_found, the search you ran and where you ran it.");
 }
 
-#[tokio::test]
-async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
-    let fixture = Fixture::new();
+pub async fn submit_confirmation_off_preserves_the_reply_and_file_shape(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let mut retire = removal(7, "retire");
     reasoning(&mut retire);
     let keep = verdict(2, "still relevant");
@@ -1005,9 +1004,10 @@ async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
     );
 }
 
-#[tokio::test]
-async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries_and_settle_once() {
-    let fixture = Fixture::new();
+pub async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries_and_settle_once(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let conn = fixture.open_frozen();
     let origin = format!("Origin detail {} not sent", "é".repeat(4050));
     conn.execute(
@@ -1126,9 +1126,8 @@ async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries
     assert_eq!(fixture.output("run.json")["missing_ids"], json!([11]));
 }
 
-#[tokio::test]
-async fn submit_record_merge_resent_without_text_is_unchanged() {
-    let fixture = Fixture::new();
+pub async fn submit_record_merge_resent_without_text_is_unchanged(install: fn(&mut Client)) {
+    let fixture = Fixture::new().with_transport(install);
     let mut spec = fixture.spec_value();
     spec["confirm_record_removals"] = json!(true);
     let mut merge = removal(7, "merge");

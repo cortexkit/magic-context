@@ -64,13 +64,13 @@ enum Disposition {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Liveness {
+pub enum Liveness {
     Gone,
     Alive,
     Unknown,
 }
 
-pub(super) fn start_run(
+pub fn start_run(
     conn: &mut Connection,
     due: &Due,
     kind: &str,
@@ -370,9 +370,9 @@ pub(super) fn history(
     )
 }
 
-pub(super) struct Recovery {
+pub struct Recovery {
     pub closed: usize,
-    pub retries: Vec<Retry>,
+    pub(super) retries: Vec<Retry>,
     pub limited: Vec<String>,
     pub alive: Vec<String>,
 }
@@ -384,7 +384,7 @@ pub(super) struct Retry {
 
 /// A stopped process's run and any change to its schedule are recorded
 /// together. A second startup before dispatch won't move the retry later.
-pub(super) fn recover(
+pub fn recover(
     conn: &mut Connection,
     now: i64,
     namespace: Option<&str>,
@@ -601,7 +601,7 @@ fn mark(
     .map(drop)
 }
 
-pub(super) fn pid_namespace() -> Option<String> {
+pub fn pid_namespace() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link("/proc/self/ns/pid")

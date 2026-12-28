@@ -71,8 +71,8 @@ def allow_list():
     module("Memory writer fixtures keep the legacy harness field value.",
            f'harness: "{OLD}"', ("src/memory_tool.rs", 3), ("src/memory_tool_level_tests.rs", 1),
            ("src/memory_changed_tests.rs", 1))
-    module("The verification fixture names the historical branch literally.",
-           f"{OLD}-clean", ("src/dreamer/tasks/verify/lines_tests.rs", 5))
+    allow("The verification fixture names the historical branch literally.",
+          f"{OLD}-clean", ("crates/mc-dreamer/src/dreamer/tasks/verify/lines_tests.rs", 5))
     allow("The converter test uses this Mac's real branch setting.",
           f"{OLD}-clean", ("crates/mc-ports/src/config/convert_tests.rs", 1))
     allow("The release script must match the literal branch accepted by the tag workflow.",

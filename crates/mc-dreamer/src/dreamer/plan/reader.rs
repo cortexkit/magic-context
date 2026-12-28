@@ -108,8 +108,8 @@ impl Reader {
     }
 
     /// A reader of a provider that can't confine.
-    #[cfg(test)]
-    pub(crate) fn open(provider: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open(provider: &str) -> Self {
         Self {
             provider: provider.to_owned(),
             params: Map::new(),

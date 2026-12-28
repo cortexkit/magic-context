@@ -4,9 +4,7 @@ pub use mc_summary::summary::{
     account_wait, chunk, drain, fit, hashes, head, index, mark_stretch_rewrites, prompt, prompts,
     render, trigger, validate,
 };
-pub(crate) use mc_summary::summary::{
-    dates, due, follow, hold, line, no_model, placement, runner_tags, telemetry,
-};
+pub(crate) use mc_summary::summary::{dates, due, follow, line, no_model, placement, telemetry};
 
 #[cfg(test)]
 pub(crate) use mc_summary::summary::{

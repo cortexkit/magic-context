@@ -28,7 +28,8 @@ use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 #[path = "dispatch_fence.rs"]
 pub(crate) mod dispatch_fence;
 #[path = "run_error_policy_tests.rs"]
-mod run_error_policy_tests;
+pub mod run_error_policy_tests;
+#[cfg(test)]
 #[path = "run_reformat_tests.rs"]
 mod run_reformat_tests;
 
@@ -38,7 +39,7 @@ pub(crate) static AFT: std::sync::LazyLock<Reader> =
 
 /// How the runner ends one run.
 #[derive(Clone)]
-pub(crate) enum Ends {
+pub enum Ends {
     Reply(&'static str),
     DelayedReply(Duration),
     /// A reply whose run reports this many input tokens used.
@@ -105,6 +106,19 @@ pub(crate) type LabCatalogs = BTreeMap<
     Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, &'static str>,
 >;
 
+type ToolReply = Result<Vec<u8>, cortexkit_role_compaction::wire::Refusal>;
+type KeeperTool = for<'a> fn(
+    &'a [u8],
+    std::sync::Arc<crate::dreamer::tasks::keeper::tools::Attempt>,
+    &'a crate::route::Route,
+) -> futures_util::future::BoxFuture<'a, ToolReply>;
+type LabTool = for<'a> fn(
+    &'a [u8],
+    std::sync::Arc<crate::dreamer::lab::Lab>,
+) -> futures_util::future::BoxFuture<'a, ToolReply>;
+type DecodeCatalog =
+    fn(&[u8]) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError>;
+
 fn lab_worker_project() -> Option<String> {
     crate::child_scopes::LAB_WORKER_SCOPE
         .try_with(|scope| scope.project().to_owned())
@@ -116,27 +130,30 @@ fn lab_worker_project() -> Option<String> {
 /// answers every select with that refusal instead. The runner ends each run
 /// with the next of `ends`, and declares `session_retention` with these
 /// limits when `retention` is set.
-pub(crate) struct Client {
+pub struct Client {
+    pub keeper_tool: Option<KeeperTool>,
+    pub lab_tool: Option<LabTool>,
+    pub decode_catalog: Option<DecodeCatalog>,
     pub(crate) routes: Vec<&'static str>,
     pub(crate) runner_identity: Option<(String, String)>,
     pub(crate) no_harness: Vec<&'static str>,
     pub(crate) refuse: Option<routing::RouteError>,
     pub(crate) retention: Option<SessionRetention>,
     pub(crate) ends: Mutex<VecDeque<Ends>>,
-    pub(crate) selects: Mutex<Vec<SelectRequest>>,
-    pub(crate) reports: Mutex<Vec<String>>,
+    pub selects: Mutex<Vec<SelectRequest>>,
+    pub reports: Mutex<Vec<String>>,
     report_ids: Mutex<Vec<Option<String>>>,
-    pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
-    pub(crate) send_replies: Mutex<VecDeque<SendReply>>,
-    pub(crate) send_errors: Mutex<VecDeque<ClientError>>,
+    pub sends: Mutex<Vec<(Child, SendRequest)>>,
+    pub send_replies: Mutex<VecDeque<SendReply>>,
+    pub send_errors: Mutex<VecDeque<ClientError>>,
     send_error_at: usize,
     run_reads: Mutex<Vec<String>>,
     pub(crate) tool_calls_available: bool,
     pub(crate) tool_calls_pending: bool,
     pub(crate) tool_calls_requests: Mutex<Vec<(Child, ToolCallsRequest)>>,
     pub(crate) tool_calls_pages: Mutex<VecDeque<Result<ToolCallsPage, ClientError>>>,
-    pub(crate) status: Option<RunStatus>,
-    pub(crate) cancels: Mutex<Vec<(String, String, tokio::time::Instant)>>,
+    pub status: Option<RunStatus>,
+    pub cancels: Mutex<Vec<(String, String, tokio::time::Instant)>>,
     pub(crate) cancel_delay: Option<Duration>,
     withdrawals: Mutex<Vec<String>>,
     cache_policy: bool,
@@ -207,7 +224,14 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(routes: &[&'static str], ends: &[Ends]) -> Self {
+    pub fn with_transport(mut self, install: fn(&mut Self)) -> Self {
+        install(&mut self);
+        self
+    }
+}
+
+impl Client {
+    pub fn new(routes: &[&'static str], ends: &[Ends]) -> Self {
         Self {
             routes: routes.to_vec(),
             runner_identity: None,
@@ -247,6 +271,9 @@ impl Client {
             reader_params: Mutex::default(),
             asked: Mutex::default(),
             lab_catalogs: None,
+            keeper_tool: None,
+            lab_tool: None,
+            decode_catalog: None,
             lab_sidekick_answer: None,
             lab_guidance_requests: Mutex::default(),
             lab_sidekick_requests: Mutex::default(),
@@ -275,7 +302,7 @@ impl Client {
         }
     }
 
-    pub(crate) fn children(&self) -> Vec<String> {
+    pub fn children(&self) -> Vec<String> {
         let sends = self.sends.lock().unwrap();
         sends
             .iter()
@@ -490,7 +517,13 @@ impl RunnerClient for Client {
         let mut answer = self.tool_catalog(child, provider, request).await?;
         if provider == "prefrontal" {
             match &self.lab_sidekick_answer {
-                Some(Ok(bytes)) => return crate::transport::decode_tool_catalog(bytes),
+                Some(Ok(bytes)) => {
+                    return self
+                        .decode_catalog
+                        .expect("scripted runner needs a catalog decode hook")(
+                        bytes
+                    );
+                }
                 Some(Err(error)) if request.params.contains_key("default_root") => {
                     return Err(error.clone());
                 }
@@ -606,9 +639,14 @@ impl RunnerClient for Client {
                     };
                     serde_json::to_vec(&json!({"content":[{"type":"text","text":text}]})).unwrap()
                 } else {
-                    crate::transport::keeper_tool(&bytes, keeper.clone(), &route, false, &mut None)
-                        .await
-                        .unwrap()
+                    self.keeper_tool
+                        .expect("scripted runner needs a keeper tool hook")(
+                        &bytes,
+                        keeper.clone(),
+                        &route,
+                    )
+                    .await
+                    .unwrap()
                 };
                 self.lab_tool_results
                     .lock()
@@ -680,9 +718,13 @@ impl RunnerClient for Client {
                 result.usage = Some(usage);
                 for call in calls {
                     let bytes = serde_json::to_vec(&call).unwrap();
-                    let reply = crate::transport::lab_tool(&bytes, lab.clone(), false)
-                        .await
-                        .unwrap();
+                    let reply = self
+                        .lab_tool
+                        .expect("scripted runner needs a lab tool hook")(
+                        &bytes, lab.clone()
+                    )
+                    .await
+                    .unwrap();
                     self.lab_tool_results
                         .lock()
                         .unwrap()
@@ -888,8 +930,8 @@ async fn account_reroute_dreamer_selects_again_immediately() {
 
 /// A task whose input always fits, unless `fits` is false, and which
 /// accepts only the reply `"ok"`.
-struct Task {
-    fits: bool,
+pub struct Task {
+    pub fits: bool,
 }
 
 impl TaskInput for Task {
@@ -916,7 +958,7 @@ fn classify() -> &'static DreamDemand {
         .unwrap()
 }
 
-fn job() -> TaskRun<'static> {
+pub fn job() -> TaskRun<'static> {
     TaskRun {
         demand: classify(),
         run_id: "17",
@@ -938,9 +980,9 @@ async fn broca_drain_send_classify_follows_finished_retry_on_the_original_send()
     client.cache_policy = true;
     client.status = Some(RunStatus::new(states::COMPLETED));
     let recordings: [&[u8]; 3] = [
-        include_bytes!("../../testdata/drain-planless-cache-v1/first-send.json"),
-        include_bytes!("../../testdata/drain-planless-cache-v1/retry.json"),
-        include_bytes!("../../testdata/drain-planless-cache-v1/send-status.json"),
+        include_bytes!("../../../mc-module/testdata/drain-planless-cache-v1/first-send.json"),
+        include_bytes!("../../../mc-module/testdata/drain-planless-cache-v1/retry.json"),
+        include_bytes!("../../../mc-module/testdata/drain-planless-cache-v1/send-status.json"),
     ];
     client
         .send_replies
@@ -966,84 +1008,23 @@ async fn broca_drain_send_classify_follows_finished_retry_on_the_original_send()
     assert!(client.withdrawals.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn ordinary_dreamer_catalog_is_silent() {
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = subc_daemon::ProjectRootId::from_path(dir.path()).unwrap();
+pub async fn ordinary_dreamer_catalog_is_silent(
+    workdir: &std::path::Path,
+    fetch_ordinary_catalog: BeforeChildSend,
+    install: fn(&mut Client),
+) {
     let job = TaskRun {
         run_id: "ordinary-catalog",
-        project_root: workdir.as_path().to_str().unwrap(),
+        project_root: workdir.to_str().unwrap(),
         ..verify()
     };
-    let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]).with_transport(install);
     client.runner_identity = Some(("broca".into(), "broca".into()));
     client.plans = vec!["broca"];
     client.catalog = Ok(vec![("read", &["code.read/v1"])]);
     client.before_child_send = Some(fetch_ordinary_catalog);
     run(&client, &job, &Task { fits: true }).await.unwrap();
     assert_eq!(client.children(), ["mc-dream:ordinary-catalog:0.0"]);
-}
-
-fn fetch_ordinary_catalog<'a>(
-    child: &'a Child,
-    send: &'a SendRequest,
-) -> futures_util::future::BoxFuture<'a, ()> {
-    use crate::child_scopes::tests::Recorder;
-    use crate::transport::{Handler, SubcRunnerClient};
-    use cortexkit_role_tool_provider::catalog::SystemTextItem;
-    use cortexkit_role_tool_provider::ops::TOOL_CATALOG;
-    use subc_client_rs::{ModuleHandler, RouteBindRequest, RouteHandle};
-    use subc_protocol::tool_call::ToolCallRequest;
-    use subc_protocol::{BindIdentity, Principal, RouteTarget};
-
-    Box::pin(async move {
-        let scopes = std::sync::Arc::new(ChildScopes::new(crate::MODULE_ID));
-        let recorder = std::sync::Arc::new(Recorder::default());
-        scopes.set_publisher(recorder.clone());
-        let scope = recorder
-            .mint_stamp(&scopes, child.project_root.as_deref().unwrap())
-            .await;
-        let handler = Handler::new(crate::module::Module::new(
-            SubcRunnerClient::new("unused-connection-file".into(), scopes),
-            crate::pass::Settings::default(),
-            None,
-            None,
-        ));
-        let plan = send.plan.as_ref().unwrap();
-        let preset = crate::catalog::Preset::Dreamer.as_str();
-        let args = CatalogRequest::default()
-            .with_preset(preset)
-            .with_composition(plan["composition"].as_object().unwrap().clone())
-            .with_system_text(
-                serde_json::from_value::<SystemTextItem>(plan["system_text_items"][0].clone())
-                    .unwrap(),
-            );
-        let mut call = ToolCallRequest::new(TOOL_CATALOG, serde_json::to_value(args).unwrap());
-        call.preset = Some(preset.into());
-        let call = serde_json::to_vec(&call).unwrap();
-        let mut bind = RouteBindRequest::new(
-            RouteHandle::detached(7, 1),
-            RouteTarget::ToolProvider {
-                module_id: crate::MODULE_ID.into(),
-            },
-            BindIdentity::new("runner", child.session.session.clone()),
-        );
-        bind.scope = Some(scope);
-        bind.principal = Some(Principal::Reserved {
-            module_id: child.session.runner.clone(),
-        });
-        for roles in [
-            Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
-            None,
-        ] {
-            bind.role_versions = roles;
-            handler.on_bind(&bind).await;
-            let (reply, logs) = crate::test_log::logged_async(handler.dispatch(7, &call)).await;
-            let reply: serde_json::Value = serde_json::from_slice(&reply.unwrap()).unwrap();
-            assert_eq!(reply["tools"], json!([]));
-            assert!(logs.is_empty(), "{logs}");
-        }
-    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -1342,6 +1323,7 @@ async fn a_routing_refusal_with_a_reset_time_is_a_wait_not_a_failure() {
 
 /// Routing's refusal when every model slot is taken, with its reset when
 /// given.
+#[cfg(test)]
 fn capacity_full(reset: Option<i64>) -> routing::RouteError {
     let mut detail = json!({"reason": "concurrency_full"});
     if let Some(reset) = reset {
@@ -1413,6 +1395,7 @@ async fn an_unanswered_cancel_of_a_spend_limited_run_ends_the_task_run() {
     assert_eq!(client.children(), ["mc-dream:17:0.0"]);
 }
 
+#[cfg(test)]
 fn spend_limited(reset: i64) -> Ends {
     Ends::Result(Box::new(crate::summary::spend_limit_fixture::paused(
         reset, None,
@@ -1731,6 +1714,7 @@ async fn unsafe_or_missing_reader_tools_fail_the_run_unsent() {
 
 /// The `retention_policy` a declaring runner is sent to keep a child `days`
 /// days.
+#[cfg(test)]
 fn kept(days: u32) -> serde_json::Value {
     json!({"keep": {"days": days}, "archive_after_days": 0, "backup": false, "request_dumps": false})
 }
@@ -1869,11 +1853,14 @@ async fn a_runner_without_session_retention_gets_the_same_dreamer_send_bytes_as_
 
 /// A code-reading task with the step cap ([`STEP_CAP`]), accepting only the
 /// reply `"ok"`, as verify's and map-memories' batches are.
+#[cfg(test)]
 struct CappedTask;
 
 /// The finalize message [`CappedTask`] gives its capped runs.
+#[cfg(test)]
 const STOP: &str = "Stop reading and answer.";
 
+#[cfg(test)]
 impl TaskInput for CappedTask {
     fn system(&self) -> &str {
         "You verify memories."
@@ -2151,223 +2138,4 @@ async fn a_run_ended_at_its_step_limit_is_a_failure_or_a_capped_run_by_caller() 
             .as_deref(),
         Some("the run ended max_steps: no reason given")
     );
-}
-
-mod spending_placement {
-    use super::*;
-    use crate::summary::account_wait::{SendKind, TEST_NOW_MS};
-    use crate::summary::placement;
-    use crate::summary::placement_tests::{
-        direct_refusal, run_result as broca_result, run_status as broca_status, send_status_reply,
-        stream_error, thalamus_run_result, thalamus_run_status, thalamus_send_status,
-        PlacementRunner,
-    };
-
-    fn pending_receipt() -> SendReply {
-        let mut reply = SendReply::new(send_states::PENDING);
-        reply.submission_id = Some("dream-queued-1".into());
-        reply
-    }
-
-    fn task_error_placement(error: &TaskError) -> AccountWait {
-        let TaskError::AccountWait {
-            wait,
-            usage,
-            pre_admission_no_model,
-        } = error
-        else {
-            panic!("expected TaskError::AccountWait, got {error:?}");
-        };
-        assert!(wait.is_placement_changed(), "{wait:?}");
-        assert_eq!(wait.send, SendKind::Dream);
-        assert_eq!(wait.until_ms - wait.at_ms, placement::HOLD_MS);
-        assert!(usage.is_none(), "no model steps were spent");
-        assert!(!pre_admission_no_model);
-        wait.clone()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nightly_task_replays_stop_on_one_request_as_cancelled_and_run_later_fresh() {
-        let now = 1_800_000_000_000_i64;
-        TEST_NOW_MS
-            .scope(now, async {
-                let mut native_cases: Vec<(&str, Client, bool)> = Vec::new();
-
-                // Direct refusal of session.send (detail.cause).
-                let mut direct = Client::new(&["p/a", "p/b"], &[Ends::Reply("ok")]);
-                direct
-                    .send_errors
-                    .get_mut()
-                    .unwrap()
-                    .push_back(direct_refusal());
-                native_cases.push(("broca direct", direct, false));
-
-                // Broca queued: pending receipt, then finished send status naming the run.
-                let mut broca_queued = Client::new(
-                    &["p/a", "p/b"],
-                    &[
-                        Ends::Result(Box::new(broca_result("placement"))),
-                        Ends::Reply("ok"),
-                    ],
-                );
-                broca_queued
-                    .send_replies
-                    .get_mut()
-                    .unwrap()
-                    .extend([pending_receipt(), send_status_reply()]);
-                native_cases.push(("broca queued poll", broca_queued, true));
-
-                // Same queued case when the send names its run at once: one send call.
-                let mut broca_named = Client::new(
-                    &["p/a", "p/b"],
-                    &[
-                        Ends::Result(Box::new(broca_result("placement"))),
-                        Ends::Reply("ok"),
-                    ],
-                );
-                broca_named
-                    .send_replies
-                    .get_mut()
-                    .unwrap()
-                    .push_back(send_status_reply());
-                native_cases.push(("broca send_status finished", broca_named, false));
-
-                // Resumed after restart (run.result) and stream error payload.
-                let mut resumed = Client::new(
-                    &["p/a", "p/b"],
-                    &[
-                        Ends::Result(Box::new(broca_result("resumed"))),
-                        Ends::Reply("ok"),
-                    ],
-                );
-                resumed.status = Some(broca_status("resumed"));
-                native_cases.push(("broca resumed", resumed, false));
-
-                let mut from_stream = Client::new(
-                    &["p/a", "p/b"],
-                    &[
-                        Ends::Result(Box::new(
-                            RunResult::new("stream-run", states::ERROR).with_error(stream_error()),
-                        )),
-                        Ends::Reply("ok"),
-                    ],
-                );
-                from_stream
-                    .send_replies
-                    .get_mut()
-                    .unwrap()
-                    .push_back(SendReply::new(states::ACTIVE).with_run_id("stream-run"));
-                native_cases.push(("stream error", from_stream, false));
-
-                // Thalamus first-question and after-a-pause, via run.result and run.status errors.
-                for case in ["first-question", "after-a-pause"] {
-                    let mut via_result = Client::new(
-                        &["p/a", "p/b"],
-                        &[
-                            Ends::Result(Box::new(thalamus_run_result(case))),
-                            Ends::Reply("ok"),
-                        ],
-                    );
-                    via_result.status = Some(thalamus_run_status(case));
-                    via_result
-                        .send_replies
-                        .get_mut()
-                        .unwrap()
-                        .push_back(thalamus_send_status(case));
-                    native_cases.push((
-                        if case == "first-question" {
-                            "thalamus first-question result"
-                        } else {
-                            "thalamus after-a-pause result"
-                        },
-                        via_result,
-                        false,
-                    ));
-                }
-
-                let mut expected: Option<TaskError> = None;
-                for (name, client, poll_twice) in native_cases {
-                    let error = run(&client, &job(), &Task { fits: true })
-                        .await
-                        .expect_err("placement refusal never completes a nightly batch");
-                    task_error_placement(&error);
-                    if let Some(first) = &expected {
-                        assert_eq!(
-                            &error, first,
-                            "{name}: all recordings end in the same TaskError"
-                        );
-                    } else {
-                        expected = Some(error);
-                    }
-                    assert_eq!(
-                        client.selects.lock().unwrap().len(),
-                        1,
-                        "{name}: only one model selected"
-                    );
-                    assert_eq!(
-                        *client.reports.lock().unwrap(),
-                        ["decision-a cancelled"],
-                        "{name}: cancelled, never failed"
-                    );
-                    assert!(
-                        client.cancels.lock().unwrap().is_empty(),
-                        "{name}: nothing cancelled"
-                    );
-                    {
-                        let sends = client.sends.lock().unwrap();
-                        if poll_twice {
-                            assert_eq!(sends.len(), 2, "{name}: {sends:?}");
-                            assert_eq!(sends[0].1.send_id, sends[1].1.send_id);
-                            assert_eq!(sends[0].1.prompt, sends[1].1.prompt);
-                        } else {
-                            assert_eq!(sends.len(), 1, "{name}: one request only");
-                        }
-                    }
-
-                    // A later new run is a new request with a new send id and a fresh select.
-                    let mut later_job = job();
-                    later_job.run_id = "next-night-18";
-                    let reply = run(&client, &later_job, &Task { fits: true })
-                        .await
-                        .expect("a later new nightly run is not refused");
-                    assert_eq!(reply.text, "ok");
-                    let sends = client.sends.lock().unwrap();
-                    let last = &sends.last().unwrap().1;
-                    assert_ne!(last.send_id, sends[0].1.send_id, "{name}: fresh send id");
-                    assert_eq!(
-                        client.selects.lock().unwrap().len(),
-                        2,
-                        "{name}: fresh spending check select"
-                    );
-                }
-
-                // `run.status` carrying the cause while `run.result` is unreadable.
-                for status in [
-                    broca_status("resumed"),
-                    broca_status("placement"),
-                    thalamus_run_status("first-question"),
-                    thalamus_run_status("after-a-pause"),
-                ] {
-                    let client = PlacementRunner::status_only(status);
-                    let error = run(&client, &job(), &Task { fits: true })
-                        .await
-                        .expect_err("status error must end dreamer run as hold");
-                    let TaskError::AccountWait { wait, usage, .. } = &error else {
-                        panic!("expected TaskError::AccountWait, got {error:?}");
-                    };
-                    assert!(wait.is_placement_changed(), "{wait:?}");
-                    assert_eq!(wait.send, SendKind::Dream);
-                    assert_eq!(wait.until_ms - wait.at_ms, placement::HOLD_MS);
-                    assert!(usage.is_none());
-                    assert_eq!(client.select_count(), 1);
-                    assert_eq!(client.sends.lock().unwrap().len(), 1);
-                    assert!(client.cancels.lock().unwrap().is_empty());
-                    assert!(*client.status_reads.lock().unwrap() >= 1);
-                }
-            })
-            .await;
-    }
-
-    use crate::summary::account_wait::AccountWait;
-    use cortexkit_role_llm_runner::send::states as send_states;
 }

@@ -469,7 +469,7 @@ Rules:
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -1031,8 +1031,14 @@ fn applying_drops_an_invalid_cue_and_writes_the_rest() {
     assert_eq!(store.stored(3).0, None);
 }
 
-#[test]
-fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_read_it() {
+pub fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_read_it(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = store(&(1..=6).map(row).collect::<Vec<_>>());
     let batch = &store.batches()[0];
     store.execute(
@@ -1059,7 +1065,7 @@ fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_r
         ]
     );
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+        assert_run_dropped_kinds(
             conn,
             KIND,
             &applied,
@@ -1232,8 +1238,14 @@ fn compress_cues_leaves_memories_in_a_former_packs_category_alone() {
     );
 }
 
-#[test]
-fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
+pub fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = store(&[Row {
         content: "Never publish unfinished reviews.".into(),
         ..row(1)
@@ -1242,12 +1254,7 @@ fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
         let batch = store.batches().remove(0);
         let applied = store.apply(&batch, &manifest(&[(1, "(leaks #1")]));
         store.db.with_connection(|conn| {
-            crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-                conn,
-                KIND,
-                &applied,
-                &[Some("unsuitable_text")],
-            );
+            assert_run_dropped_kinds(conn, KIND, &applied, &[Some("unsuitable_text")]);
         });
     }
     let (cue, _, _, _, _, _) = store.stored(1);
@@ -1360,7 +1367,7 @@ fn a_cue_leaves_a_second_turn_edit_read_before_it_applicable() {
 /// each memory that got one, its revision raised once ([`crate::replica`]).
 #[test]
 fn applying_queues_one_outbox_row_per_cued_memory() {
-    use crate::replica::test_support::{assert_captured, mark_sent, revisions};
+    use mc_db::replica_writer::test_support::{assert_captured, mark_sent, revisions};
     let store = store(&[row(1), row(2), row(3)]);
     let batch = &store.batches()[0];
     let before = store.db.with_connection(|conn| {

@@ -28,7 +28,7 @@ impl Mirror {
         // A test never writes into the person's cache folder (the Windows CI
         // home audit fails on any folder a test leaves in the profile), so
         // tests that run a whole keeper pass mirror into the temp folder.
-        let cache = if cfg!(test) {
+        let cache = if cfg!(any(test, feature = "test-support")) {
             crate::dreamer::git_path::canonicalize_for_git(&std::env::temp_dir())
                 .map_err(|error| format!("the temp folder: {error}"))?
                 .join("mc-keeper-mirror-tests")
@@ -130,7 +130,7 @@ impl Mirror {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct WatchedFile {
+pub struct WatchedFile {
     pub(crate) line: String,
     pub(crate) path: PathBuf,
     pub(crate) sha256: String,
@@ -139,8 +139,8 @@ pub(crate) struct WatchedFile {
 impl WatchedFile {
     /// Missing lines and files, links, and files over the size cap all count
     /// as changes. The caller treats a failed project lookup as no lines.
-    pub(crate) fn unchanged(&self, current: &[Line]) -> bool {
-        #[cfg(test)]
+    pub fn unchanged(&self, current: &[Line]) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
         before_check();
         relative(&self.path)
             && find_line(current, &self.line)
@@ -149,15 +149,15 @@ impl WatchedFile {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// What a test does each time this thread is about to check a watched
     /// file: whatever another part of the module could do at that moment.
-    pub(super) static BEFORE_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    pub static BEFORE_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn before_check() {
     // Taken out while it runs, so it may check files itself.
     if let Some(mut act) = BEFORE_CHECK.take() {

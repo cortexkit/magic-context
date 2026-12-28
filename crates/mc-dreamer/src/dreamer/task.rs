@@ -20,9 +20,8 @@ use serde_json::Value;
 use super::run::{TaskInput, TaskReply};
 use crate::context_db::ContextDb;
 use crate::embedding::Provider;
-pub(crate) use crate::memory_profile::task_prompts::{
-    document_prompts, run_document, task_prompts,
-};
+pub use crate::memory_profile::task_prompts::run_document;
+pub(crate) use crate::memory_profile::task_prompts::{document_prompts, task_prompts};
 use crate::memory_profile::Profile;
 use crate::workspace_members::WorkspaceMembers;
 
@@ -43,7 +42,7 @@ pub(crate) type PlanningWrite =
 pub(crate) type AfterWrite = Box<dyn FnOnce(&ContextDb) + Send>;
 
 #[derive(Default)]
-pub(crate) struct RunPlan {
+pub struct RunPlan {
     pub batches: Vec<Box<dyn Batch>>,
     pub write: Option<PlanningWrite>,
     /// Run once `write` is committed, and never when it isn't.
@@ -68,7 +67,7 @@ pub enum Owner {
 }
 
 /// What a task kind reads its work from.
-pub(crate) struct TaskContext<'a> {
+pub struct TaskContext<'a> {
     pub db: ReadStore<'a>,
     pub owner: &'a Owner,
     pub profile: &'a Profile,
@@ -113,7 +112,7 @@ impl TaskContext<'_> {
 /// a planner that tries to write fails instead of changing the store behind
 /// that gate.
 #[derive(Clone, Copy)]
-pub(crate) struct ReadStore<'a>(&'a ContextDb);
+pub struct ReadStore<'a>(&'a ContextDb);
 
 impl<'a> ReadStore<'a> {
     pub(crate) fn new(db: &'a ContextDb) -> Self {
@@ -143,7 +142,7 @@ impl<'a> From<&'a ContextDb> for ReadStore<'a> {
 }
 
 /// One kind of dreamer task.
-pub(crate) trait Task: Send + Sync {
+pub trait Task: Send + Sync {
     /// The kind memory profiles name (`classify-memories`).
     fn kind(&self) -> &'static str;
     /// Whether the task works on the person's global memories rather than a
@@ -247,13 +246,13 @@ pub(crate) trait Task: Send + Sync {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WithoutBatch {
+pub enum WithoutBatch {
     NoWork(String),
     Skipped(super::skip::Reason),
 }
 
 /// One message of a run, and how its accepted reply is written.
-pub(crate) trait Batch: TaskInput + Send {
+pub trait Batch: TaskInput + Send {
     /// Check what `reply` proposes and write what passes, inside `tx`. Every
     /// history row it writes names `run`, so the run can be undone as one.
     /// A proposal that fails its check is dropped with its reason; it never
@@ -376,7 +375,7 @@ pub(crate) trait Batch: TaskInput + Send {
 
 /// A cue write belongs in the run's change list, but not its undo journal.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct CueWrite {
+pub struct CueWrite {
     pub id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -402,7 +401,7 @@ impl Applied {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Applied {
     pub(crate) fn dropped_texts(&self) -> Vec<String> {
         self.dropped
@@ -420,7 +419,7 @@ mod tests;
 /// committed, as the engine does for a run whose project may still run
 /// nightly tasks, for tests that plan a task without the engine. Returns
 /// what the write recorded; 0 without one.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn write_planned_for_tests(
     db: &ContextDb,
     write: Option<PlanningWrite>,

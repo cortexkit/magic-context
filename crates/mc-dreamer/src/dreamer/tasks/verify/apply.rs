@@ -935,6 +935,7 @@ fn stamp_verified(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "apply_tests.rs"]
-mod tests;
+pub mod tests;

@@ -107,7 +107,7 @@ impl Handoff<'_> {
 
 static CHILDREN: LazyLock<Mutex<HashMap<String, Arc<Attempt>>>> = LazyLock::new(Mutex::default);
 
-pub(crate) fn current(route: &Route) -> Result<Arc<Attempt>, ChildRouteMiss> {
+pub fn current(route: &Route) -> Result<Arc<Attempt>, ChildRouteMiss> {
     let children = CHILDREN.lock().expect("keeper child registry");
     let attempt = children
         .get(&route.session.session)
@@ -135,7 +135,7 @@ impl Drop for Registered {
     }
 }
 
-pub(crate) struct Attempt {
+pub struct Attempt {
     child: Child,
     db: Arc<ContextDb>,
     pass: Arc<Pass>,
@@ -162,7 +162,7 @@ const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out";
 /// Stamps from the blocking reader, also visible if the caller times out
 /// before that reader returns.
 #[derive(Default)]
-pub(crate) struct ReadTiming(Mutex<ReadStamps>);
+pub struct ReadTiming(Mutex<ReadStamps>);
 
 #[derive(Default)]
 struct ReadStamps {
@@ -172,7 +172,7 @@ struct ReadStamps {
 }
 
 impl ReadTiming {
-    pub(crate) fn durations(&self) -> Option<(Duration, Duration)> {
+    pub fn durations(&self) -> Option<(Duration, Duration)> {
         let stamps = self.0.lock().expect("keeper read timing");
         let waiting = stamps.waiting?;
         let finished = stamps.finished.unwrap_or_else(Instant::now);
@@ -212,6 +212,7 @@ impl HistorySteps {
         let elapsed = self.started.elapsed();
         if elapsed > Duration::from_secs(2) {
             tracing::warn!(
+                target: "mc_module::dreamer::tasks::keeper::tools",
                 op = "history_search",
                 session = session.session.as_str(),
                 caller = session.runner.as_str(),
@@ -283,7 +284,7 @@ impl Attempt {
         Ok(Registered(self.clone()))
     }
 
-    pub(crate) fn definitions(&self) -> &[Value] {
+    pub fn definitions(&self) -> &[Value] {
         &self.definitions
     }
 
@@ -315,7 +316,7 @@ impl Attempt {
         }
     }
 
-    pub(crate) async fn tool(
+    pub async fn tool(
         self: Arc<Self>,
         session: &SessionRef,
         name: &str,

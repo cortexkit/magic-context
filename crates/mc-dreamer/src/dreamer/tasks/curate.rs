@@ -195,7 +195,7 @@ fn strings(value: &Value) -> Vec<String> {
 
 /// One live memory of a category as the task reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Memory {
+pub struct Memory {
     pub id: i64,
     pub content: String,
     pub revision: i64,
@@ -205,7 +205,7 @@ pub(crate) struct Memory {
 }
 
 /// The live memories `project` keeps in `category` at `now`, by id.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn live_memories(
     conn: &Connection,
     project: &str,
@@ -256,7 +256,7 @@ pub(crate) fn pool(
 
 /// A memory every session of the owner already sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Shown {
+pub struct Shown {
     pub id: i64,
     /// The tag of its category, as the prompts name categories.
     pub tag: String,
@@ -272,7 +272,7 @@ pub(crate) struct Shown {
 /// `workspace` is the project's workspace when it holds two or more
 /// projects, and `None` otherwise: the head of a project in no such
 /// workspace shows no workspace memories.
-pub(crate) fn shown_memories(
+pub fn shown_memories(
     conn: &Connection,
     project: &str,
     workspace: Option<&str>,
@@ -2255,6 +2255,7 @@ impl CurateBatch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "curate_tests.rs"]
-mod tests;
+pub mod tests;

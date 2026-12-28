@@ -43,7 +43,7 @@ struct Project {
 }
 
 #[derive(Default)]
-pub(crate) struct ProjectHeads(BTreeMap<String, Option<String>>);
+pub struct ProjectHeads(BTreeMap<String, Option<String>>);
 
 impl ProjectHeads {
     fn decode(reply: &[u8]) -> Result<Self, serde_json::Error> {
@@ -64,7 +64,7 @@ impl ProjectHeads {
         Ok(Self(heads))
     }
 
-    pub(crate) fn unique_head(&self, project: &str) -> Option<&str> {
+    pub fn unique_head(&self, project: &str) -> Option<&str> {
         self.0.get(project).and_then(Option::as_deref)
     }
 }
@@ -72,7 +72,7 @@ impl ProjectHeads {
 /// A fleet read concerns no session. Use the module's own unscoped identity,
 /// and send no change token: with one, Entorhinal may answer "unchanged"
 /// without the agents, and this read needs the agent list every time.
-pub(crate) async fn lookup(client: &impl RunnerClient) -> Result<ProjectHeads, String> {
+pub async fn lookup(client: &impl RunnerClient) -> Result<ProjectHeads, String> {
     let identity = SessionRef::new(crate::MODULE_ID, "magic-context", "docs-proposal");
     let answer = tokio::time::timeout(BUDGET, client.entorhinal_call(&identity, REQUEST.to_vec()))
         .await
@@ -81,7 +81,7 @@ pub(crate) async fn lookup(client: &impl RunnerClient) -> Result<ProjectHeads, S
     decode_answer(answer)
 }
 
-pub(crate) fn decode_answer(
+pub fn decode_answer(
     answer: Option<Result<Vec<u8>, EntorhinalRefusal>>,
 ) -> Result<ProjectHeads, String> {
     match answer {

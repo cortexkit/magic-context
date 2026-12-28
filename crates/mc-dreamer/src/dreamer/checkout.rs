@@ -754,6 +754,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     run_git_within(root, args, GIT_TIMEOUT)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "checkout_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

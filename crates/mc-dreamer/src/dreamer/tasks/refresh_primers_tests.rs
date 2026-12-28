@@ -440,8 +440,14 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
     );
 }
 
-#[test]
-fn a_primer_changed_after_the_run_read_it_is_not_overwritten() {
+pub fn a_primer_changed_after_the_run_read_it_is_not_overwritten(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = store();
     store.db.with_connection(|conn| {
         insert_primer(conn, &primer(1), "active");
@@ -460,12 +466,7 @@ fn a_primer_changed_after_the_run_read_it_is_not_overwritten() {
         vec!["primer 1: it changed after the run read it".to_owned()]
     );
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-            conn,
-            KIND,
-            &applied,
-            &[Some("changed")],
-        );
+        assert_run_dropped_kinds(conn, KIND, &applied, &[Some("changed")]);
     });
     assert_eq!(store.stored(1).0, "It works.");
 }
@@ -592,7 +593,7 @@ fn a_run_with_nothing_to_refresh_still_promotes_and_sends_nothing() {
 /// ([`crate::replica`]).
 #[test]
 fn a_refreshed_answer_queues_one_outbox_row_for_the_primer() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let store = store();
     store
         .db

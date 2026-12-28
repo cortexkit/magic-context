@@ -1,16 +1,16 @@
 //! A skipped task has a diagnostic for the log and a separate, safe sentence
 //! for the app. Only the sentence goes in the schedule and run history.
 
-pub(crate) const PERSON_PREFIX: &str = "Skipped because";
+pub const PERSON_PREFIX: &str = "Skipped because";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Reason {
+pub struct Reason {
     pub kind: Kind,
     pub technical: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     MultipleFolders { count: usize, task: String },
     NoApprovedFolder,
     FolderListUnavailable,

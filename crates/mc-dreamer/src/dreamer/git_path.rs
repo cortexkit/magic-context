@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Use this for Git and comparisons with Git paths; keep both sides of filesystem containment checks natively canonical.
-pub(super) fn canonicalize_for_git(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_for_git(path: &Path) -> io::Result<PathBuf> {
     let real = path.canonicalize()?;
     match git_compatible(&real) {
         Cow::Borrowed(path) if path == real => Ok(real),

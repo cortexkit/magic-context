@@ -3,7 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Registry {
     answer: Option<Result<RegisteredRoots, String>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fixture: bool,
 }
 
@@ -65,7 +65,7 @@ impl Registry {
         }
         match &self.answer {
             Some(answer) => Self::approved(answer, project, kind),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             None if self.fixture => Ok(TaskRoots::One(runner_folder.to_owned())),
             None => Err(SkipReason::new(
                 SkipKind::FolderListUnavailable,
@@ -229,6 +229,7 @@ fn record_folder_end(
     root: &str,
 ) {
     tracing::info!(
+        target: "mc_module::dreamer::engine::roots",
         %run_id,
         project = %due.owner.owner_id,
         %root,

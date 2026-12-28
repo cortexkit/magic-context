@@ -572,7 +572,7 @@ fn an_updated_primer_keeps_the_provenance_of_a_pruned_source() {
 /// ([`crate::replica`]).
 #[test]
 fn promotion_queues_one_outbox_row_per_primer_it_writes() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let (_dir, db) = store();
     let now = JAN_1 + 30 * DAY;
     db.with_connection(|conn| {

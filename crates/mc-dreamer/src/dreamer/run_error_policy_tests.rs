@@ -1,7 +1,7 @@
 use super::*;
 
 const CAPTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    env!("MC_MODULE_MANIFEST_DIR"),
     "/testdata/broca-run-errors-1129"
 );
 
@@ -28,8 +28,13 @@ fn structured_retry_captures_match_their_hashes() {
     assert_eq!(actual, sums);
 }
 
-fn refusal(code: &str, message: &str, detail: serde_json::Value) -> ClientError {
-    crate::transport::send_refusal_from_wire_for_test(
+fn refusal(
+    decode: fn(&[u8]) -> ClientError,
+    code: &str,
+    message: &str,
+    detail: serde_json::Value,
+) -> ClientError {
+    decode(
         &serde_json::to_vec(&json!({"code": code, "message": message, "detail": detail})).unwrap(),
     )
 }
@@ -44,9 +49,9 @@ async fn refused_send(
     (result, client.children(), started.elapsed())
 }
 
-#[tokio::test(start_paused = true)]
-async fn permanent_send_ignores_retry_words() {
+pub async fn permanent_send_ignores_retry_words(decode: fn(&[u8]) -> ClientError) {
     let (result, children, _) = refused_send(refusal(
+        decode,
         "open_failed",
         "The previous request said timeout and 429.",
         json!({"class": "permanent"}),
@@ -56,14 +61,15 @@ async fn permanent_send_ignores_retry_words() {
     assert!(result.unwrap_err().to_string().contains("timeout and 429"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_nightly_task_goes_on_with_the_next_model_when_one_cannot_be_used() {
+pub async fn a_nightly_task_goes_on_with_the_next_model_when_one_cannot_be_used(
+    decode: fn(&[u8]) -> ClientError,
+) {
     for refused in [
         &include_bytes!(
-            "../../testdata/broca-model-refused-v1/provider_not_signed_in.session.send.reply.json"
+            "../../../mc-module/testdata/broca-model-refused-v1/provider_not_signed_in.session.send.reply.json"
         )[..],
         &include_bytes!(
-            "../../testdata/broca-model-refused-v1/model_unknown.session.send.reply.json"
+            "../../../mc-module/testdata/broca-model-refused-v1/model_unknown.session.send.reply.json"
         )[..],
     ] {
         let started = tokio::time::Instant::now();
@@ -72,31 +78,30 @@ async fn a_nightly_task_goes_on_with_the_next_model_when_one_cannot_be_used() {
             .send_errors
             .lock()
             .unwrap()
-            .push_back(crate::transport::send_refusal_from_wire_for_test(refused));
+            .push_back(decode(refused));
         let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
         assert_eq!(reply.text, "ok");
         assert_eq!(client.children().len(), 2);
-        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(started.elapsed(), Duration::ZERO); // timing-ok: the joined test starts Tokio paused.
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn transient_send_with_plain_text_retries() {
-    let (result, children, _) = refused_send(crate::transport::send_refusal_from_wire_for_test(
-        &recorded("routing_unavailable.unreachable.json"),
-    ))
-    .await;
+pub async fn transient_send_with_plain_text_retries(decode: fn(&[u8]) -> ClientError) {
+    let (result, children, _) =
+        refused_send(decode(&recorded("routing_unavailable.unreachable.json"))).await;
     assert_eq!(result.unwrap().text, "ok");
     assert_eq!(children, ["mc-dream:17:0.0", "mc-dream:17:0.1"]);
 }
 
 /// Refused as passing each time, the send says nothing about the model: the
 /// run waits and goes on later, instead of ending with its batches unsent.
-#[tokio::test(start_paused = true)]
-async fn a_send_that_stays_transient_waits_instead_of_failing_the_model() {
+pub async fn a_send_that_stays_transient_waits_instead_of_failing_the_model(
+    decode: fn(&[u8]) -> ClientError,
+) {
     let client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
     for _ in 0..3 {
         client.send_errors.lock().unwrap().push_back(refusal(
+            decode,
             "routing_unavailable",
             "No account decision in time.",
             json!({"class": "transient", "retry_after_secs": 30}),
@@ -113,13 +118,13 @@ async fn a_send_that_stays_transient_waits_instead_of_failing_the_model() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn permanent_saved_head_authentication_is_not_retried() {
+pub async fn permanent_saved_head_authentication_is_not_retried(decode: fn(&[u8]) -> ClientError) {
     for message in [
         "open failed: head publication: Head(Authentication)",
         "The saved head could not be authenticated.",
     ] {
         let (result, children, _) = refused_send(refusal(
+            decode,
             "open_failed",
             message,
             json!({"class": "permanent"}),
@@ -130,19 +135,18 @@ async fn permanent_saved_head_authentication_is_not_retried() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn classless_or_unknown_send_does_not_retry_on_words() {
+pub async fn classless_or_unknown_send_does_not_retry_on_words(decode: fn(&[u8]) -> ClientError) {
     for detail in [json!(null), json!({"class": "unknown"})] {
         let (result, children, _) =
-            refused_send(refusal("open_failed", "503 overloaded", detail)).await;
+            refused_send(refusal(decode, "open_failed", "503 overloaded", detail)).await;
         assert_eq!(children, ["mc-dream:17:0.0"]);
         assert!(result.is_err());
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn transient_send_code_keeps_backoff_for_a_short_hint() {
+pub async fn transient_send_code_keeps_backoff_for_a_short_hint(decode: fn(&[u8]) -> ClientError) {
     let (result, children, elapsed) = refused_send(refusal(
+        decode,
         "transient",
         "Try the request again.",
         json!({"retry_after_secs": 1.25}),
@@ -153,23 +157,27 @@ async fn transient_send_code_keeps_backoff_for_a_short_hint() {
     assert!((Duration::from_secs(2)..=Duration::from_secs(3)).contains(&elapsed));
 }
 
-#[tokio::test(start_paused = true)]
-async fn transient_send_honors_a_longer_hint() {
+pub async fn transient_send_honors_a_longer_hint(decode: fn(&[u8]) -> ClientError) {
     for (detail, seconds) in [
         (json!({"retry_after_secs": 10.5, "retry_after_s": 10}), 10.5),
         (json!({"retry_after_s": 30}), 30.0),
     ] {
-        let (result, children, elapsed) =
-            refused_send(refusal("transient", "Try the request again.", detail)).await;
+        let (result, children, elapsed) = refused_send(refusal(
+            decode,
+            "transient",
+            "Try the request again.",
+            detail,
+        ))
+        .await;
         assert!(result.is_ok());
         assert_eq!(children.len(), 2);
         assert_eq!(elapsed, Duration::from_secs_f64(seconds));
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn transient_send_does_not_retry_above_thirty_seconds() {
+pub async fn transient_send_does_not_retry_above_thirty_seconds(decode: fn(&[u8]) -> ClientError) {
     let (result, children, elapsed) = refused_send(refusal(
+        decode,
         "transient",
         "Try the request again.",
         json!({"retry_after_secs": 30.5}),
@@ -228,7 +236,7 @@ async fn broca_context_overflow_defers_that_request() {
 #[tokio::test(start_paused = true)]
 async fn thalamus_context_overflow_defers_that_request() {
     let status = serde_json::from_slice(include_bytes!(
-        "../../testdata/length-refusal-v1/03-context-overflow-run-status.json"
+        "../../../mc-module/testdata/length-refusal-v1/03-context-overflow-run-status.json"
     ))
     .unwrap();
     let (result, sends, _) = ended_run(status_as_result(status)).await;

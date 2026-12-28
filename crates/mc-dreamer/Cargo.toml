@@ -1,0 +1,56 @@
+[package]
+name = "mc-dreamer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+memory-replica = []
+test-support = ["dep:async-trait", "mc-base/test-support", "mc-db/test-support", "mc-ports/test-support", "mc-search/test-support", "mc-summary/test-support", "mc-view/test-support"]
+
+[dependencies]
+async-trait = { workspace = true, optional = true }
+chrono = { workspace = true }
+cortexkit-paths = { workspace = true }
+cortexkit-persona = "=0.3.1"
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+cortexkit-role-routing = "=0.10.18"
+cortexkit-role-tool-provider = { workspace = true }
+futures-util = { workspace = true }
+mc-base = { workspace = true }
+mc-db = { workspace = true }
+mc-ports = { workspace = true }
+mc-search = { workspace = true }
+mc-summary = { workspace = true }
+mc-view = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-client-rs = { workspace = true }
+subc-control = { workspace = true }
+subc-protocol = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["dir", "fs", "signal", "time", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+cortexkit-role-budget = "=0.1.23"
+filetime = { workspace = true }
+mc-base = { workspace = true, features = ["test-support"] }
+mc-db = { workspace = true, features = ["test-support"] }
+mc-ports = { workspace = true, features = ["test-support"] }
+mc-search = { workspace = true, features = ["test-support"] }
+mc-summary = { workspace = true, features = ["test-support"] }
+mc-view = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

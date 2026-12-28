@@ -42,7 +42,7 @@
 //!   the run keeps the role and goes on, still within its deadline, and the
 //!   next notice renews the window without `handback`.
 //!
-//! The live client is the transport's ([`crate::transport`]); tests drive
+//! The live client is supplied by the module's transport; tests drive
 //! the same [`Lease`] with a double fed Entorhinal's published samples
 //! (`testdata/role-lease-v1.5`).
 //!
@@ -114,8 +114,7 @@ pub const MARGIN_MS: u64 = 10_000;
 
 /// The role of `owner`'s dreamer: `dreamer.global` for the person's own
 /// memories, `dreamer.<owner id>` for a project's or a workspace's. The
-/// replica's capture triggers ([`crate::replica::schema`]) and its
-/// receivers ([`crate::replica::apply`]) name a changed row's role by the
+/// replica's capture triggers and receivers name a changed row's role by the
 /// same rule.
 pub fn role(owner: &OwnerKey) -> String {
     match owner.level.as_str() {
@@ -632,6 +631,7 @@ async fn take(
             // Debug, because a held role gets a notice every 20 seconds; the
             // slow, failed and late ones below warn.
             tracing::debug!(
+                target: "mc_module::dreamer::lease",
                 role,
                 seq,
                 issued_at_ms,
@@ -642,6 +642,7 @@ async fn take(
             );
             match ack {
                 Ok(Ok(())) if ack_latency_ms > SLOW_ACK_MS => tracing::warn!(
+                    target: "mc_module::dreamer::lease",
                     role,
                     seq,
                     ack_latency_ms,
@@ -649,6 +650,7 @@ async fn take(
                 ),
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(
+                    target: "mc_module::dreamer::lease",
                     ack_latency_ms,
                     %role,
                     %seq,
@@ -656,6 +658,7 @@ async fn take(
                     "ck-mc: dreamer: acknowledging a role notice failed"
                 ),
                 Err(_) => tracing::warn!(
+                    target: "mc_module::dreamer::lease",
                     ack_latency_ms,
                     %role,
                     %seq,

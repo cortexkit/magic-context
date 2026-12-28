@@ -1,119 +1,25 @@
-use super::super::page;
-use super::*;
 use crate::catalog::{self, Surface};
 use crate::dreamer::git_path::canonicalize_for_git;
 use crate::memory_tool::{self, Reply};
-use crate::memory_writes::{get_memory, immediate, normalized_hash, person, MemoryRow, Writer};
+use crate::memory_writes::{immediate, person, Writer};
+use mc_db::memory_categories::Categories;
+use mc_db::memory_profile::visibility::Reader;
+use mc_dreamer::dreamer::tasks::keeper::page;
+use mc_dreamer::dreamer::tasks::keeper::{gate, lines::Lines, mirror::WatchedFile, proposals::*};
+use mc_summary::summary::two_pass::envelope::end_of_date_ms;
+use rusqlite::params;
+use serde_json::{json, Value};
 
-pub(crate) const PROJECT: &str = "keeper-project";
-const NOW: i64 = 1_796_889_600_000;
-pub(crate) const WRITER: Writer<'_> = Writer {
-    harness: "opencode",
-    session: "head",
-    project: PROJECT,
-    authority: None,
-    line: None,
+pub(crate) use mc_dreamer::dreamer::tasks::keeper::proposals::tests::{
+    date, policy, reader, Fixture, NOW, PROJECT, WRITER,
 };
 
-fn date() -> NaiveDate {
-    "2026-12-10".parse().unwrap()
+pub(super) trait Call {
+    fn call(&mut self, input: Value) -> Result<Reply, String>;
 }
 
-fn policy() -> Policy<'static> {
-    Policy {
-        today: date(),
-        now: NOW,
-        lines: None,
-    }
-}
-
-pub(crate) struct Fixture {
-    _root: tempfile::TempDir,
-    pub(crate) conn: Connection,
-}
-
-impl Fixture {
-    pub(crate) fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let conn =
-            crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
-        crate::memory_profile::visibility::install_sql(&conn).unwrap();
-        Self { _root: root, conn }
-    }
-
-    /// A second connection to the store, as the module's own jobs have.
-    pub(crate) fn db(&self) -> crate::context_db::ContextDb {
-        crate::context_db::ContextDb::open(&self._root.path().join("context.db")).unwrap()
-    }
-
-    pub(crate) fn memory(&self, id: i64, category: &str, content: &str) {
-        let tag = category
-            .split_once(':')
-            .unwrap()
-            .1
-            .replace('-', "_")
-            .to_uppercase();
-        self.conn.execute(
-            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
-               first_seen_at,created_at,updated_at,last_seen_at,source_type,importance)
-             VALUES (?1,'project',?2,?3,?4,?5,?6,1,1,1,1,'historian',72)",
-            params![id, PROJECT, category, tag, content, normalized_hash(content)],
-        ).unwrap();
-    }
-
-    pub(crate) fn proposal(
-        &self,
-        id: i64,
-        kind: &str,
-        fields: Value,
-        watched: &[WatchedFile],
-    ) -> i64 {
-        let mut payload = json!({"id": id,"verdict": kind,"confidence":89,"note":"Judged."});
-        payload
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        let survivor = payload["into"].as_i64();
-        let watched = json!(watched).to_string();
-        self.conn.execute(
-            "INSERT INTO keeper_memory_state(memory_id,project_id,next_look_date,interval_days,
-                    last_verdict,last_confidence,last_revision,watched_files_json)
-               VALUES (?1,?2,'2026-12-24',14,?3,89,?4,?5)
-               ON CONFLICT(memory_id) DO UPDATE SET last_revision=excluded.last_revision,
-                   last_verdict=excluded.last_verdict,watched_files_json=excluded.watched_files_json",
-            params![id, PROJECT, kind, self.row(id).revision, watched],
-        ).unwrap();
-        self.scalar(
-            "INSERT INTO keeper_proposals(project_id,memory_id,memory_revision,survivor_id,survivor_revision,
-               verdict_kind,payload_json,evidence_json,watched_files_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-               RETURNING proposal_id",
-            params![PROJECT, id, self.row(id).revision, survivor, survivor.map(|id|self.row(id).revision),
-                kind,payload.to_string(),r#"{"proof":"file","evidence":[{"ref":"main/proof.txt"}]}"#,watched],
-        )
-    }
-
-    pub(crate) fn scalar<T: rusqlite::types::FromSql>(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> T {
-        self.conn.query_row(sql, params, |r| r.get(0)).unwrap()
-    }
-
-    pub(crate) fn row(&self, id: i64) -> MemoryRow {
-        get_memory(&self.conn, id).unwrap().unwrap()
-    }
-
-    pub(crate) fn status(&self, number: i64) -> String {
-        self.scalar(
-            "SELECT status FROM keeper_proposals WHERE proposal_id=?1",
-            [number],
-        )
-    }
-
-    pub(crate) fn call(&mut self, input: Value) -> Result<Reply, String> {
+impl Call for Fixture {
+    fn call(&mut self, input: Value) -> Result<Reply, String> {
         memory_tool::call_with_keeper(
             &mut self.conn,
             &WRITER,
@@ -123,10 +29,6 @@ impl Fixture {
             Some(&policy()),
         )
     }
-}
-
-pub(crate) fn reader() -> Reader {
-    Reader::for_profile(&crate::memory_profile::bundled_swe().unwrap())
 }
 
 // Validate the memory tool's argument types and its allowed and required
@@ -787,8 +689,8 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
 /// when no file changed, and leaves alone what changed while it looked.
 #[test]
 fn the_nightly_check_takes_the_store_only_to_close_what_is_still_open() {
-    use super::super::mirror::BEFORE_CHECK;
     use crate::dreamer::tasks::keeper::lines::Line;
+    use mc_dreamer::dreamer::tasks::keeper::mirror::BEFORE_CHECK;
     use sha2::{Digest, Sha256};
     let f = Fixture::new();
     let lines = Lines {
@@ -1058,7 +960,7 @@ async fn keeper_answers_with_no_keeper_list_follow_the_dreamer_projects() {
 
 /// The memories a night at `date` would give to the keeper.
 fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
-    use super::super::lines::Line;
+    use mc_dreamer::dreamer::tasks::keeper::lines::Line;
     let folder = std::env::temp_dir();
     let lines = Lines {
         live: vec![],
@@ -1068,7 +970,7 @@ fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
             commit: "fixture".into(),
         }],
     };
-    let night = super::super::select::Night {
+    let night = mc_dreamer::dreamer::tasks::keeper::select::Night {
         run: "night",
         project: PROJECT,
         folder: &folder,
@@ -1078,7 +980,7 @@ fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
         reader: &reader(),
         categories: gate::coding_categories(),
     };
-    super::super::select::candidates(db, &night).unwrap()
+    mc_dreamer::dreamer::tasks::keeper::select::candidates(db, &night).unwrap()
 }
 
 #[test]
@@ -1164,7 +1066,7 @@ fn after_a_change_of_the_pack_a_proposal_can_be_declined_but_not_accepted() {
 fn keeping_a_memory_on_a_computer_that_shares_it_is_no_change_of_its_text() {
     let mut f = Fixture::new();
     f.memory(1, "swe:architecture", "This boundary still applies.");
-    crate::replica::test_support::mark_sent(&f.conn);
+    mc_db::replica_writer::test_support::mark_sent(&f.conn);
     let number = f.proposal(1, "retire", json!({}), &[]);
     let confirm = json!({"action":"keep","content":"","category":"","ids":[1]});
     for (input, next) in [
@@ -1190,7 +1092,7 @@ fn keeping_a_memory_on_a_computer_that_shares_it_is_no_change_of_its_text() {
             ),
             next
         );
-        crate::replica::test_support::mark_sent(&f.conn);
+        mc_db::replica_writer::test_support::mark_sent(&f.conn);
     }
     assert!(due(&f.db(), "2027-01-06").is_empty());
     assert_eq!(due(&f.db(), "2027-01-07"), [1]);
@@ -1234,4 +1136,8 @@ async fn a_kept_memory_is_left_alone_by_the_keeper_of_every_computer_until_its_t
     for (db, id) in [(&here.db, id), (&other.db, there)] {
         assert_eq!(due(db, "2026-12-11"), [id]);
     }
+}
+#[test]
+fn daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them() {
+    mc_dreamer::dreamer::tasks::keeper::daily_list::tests::daily_list_counts_all_open_proposals_and_prints_the_call_that_reads_them(validate_printed);
 }

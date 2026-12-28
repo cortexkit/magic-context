@@ -1,4 +1,7 @@
 use super::*;
+
+type AppLast =
+    fn(std::path::PathBuf, &str, String, String) -> futures_util::future::BoxFuture<'_, Value>;
 use crate::dreamer::checkout::tests::Repo;
 use crate::dreamer::lease_double::SampleLeases;
 use crate::dreamer::run::tests::{reading_client, Client};
@@ -165,28 +168,14 @@ impl Fixture {
             .collect()
     }
 
-    async fn app_last(&self, kind: &str) -> Value {
-        let app =
-            crate::app_read::AppRead::new(None, Some(self._scratch.path().join("context.db")));
-        app.session_seen(
-            &cortexkit_role_compaction::read::SessionRef::new("runner", "test", "session"),
-            &crate::route::Project {
-                id: PROJECT.into(),
-                root: self.chat.clone(),
-            },
-            "head",
-        );
-        let response = app
-            .read("dreamer.status", json!({"project": PROJECT}))
-            .await
-            .unwrap();
-        response["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["task"] == self.task_id(kind))
-            .unwrap()["last"]
-            .clone()
+    async fn app_last(&self, kind: &str, read: AppLast) -> Value {
+        read(
+            self._scratch.path().join("context.db"),
+            PROJECT,
+            self.chat.clone(),
+            self.task_id(kind).to_owned(),
+        )
+        .await
     }
 }
 
@@ -219,8 +208,7 @@ async fn registered_roots_one_root_supplies_checkout_not_the_chat() {
     assert_eq!(*fixture.calls.lock().unwrap(), [("verify", root)]);
 }
 
-#[tokio::test]
-async fn two_folder_skip_reaches_dreamer_status() {
+pub async fn two_folder_skip_reaches_dreamer_status(read: AppLast) {
     let fixture = Fixture::new();
     let (_a, a) = repository();
     let (_b, b) = repository();
@@ -229,13 +217,12 @@ async fn two_folder_skip_reaches_dreamer_status() {
 
     let sentence = "Skipped because this project has two folders. Memory keeper works only for projects with one.";
     assert_eq!(
-        fixture.app_last("keeper").await,
+        fixture.app_last("keeper", read).await,
         json!({"status":"skipped", "error":sentence, "reason":sentence})
     );
 }
 
-#[tokio::test]
-async fn docs_with_all_folders_skipped_settle_with_the_first_folders_reason() {
+pub async fn docs_with_all_folders_skipped_settle_with_the_first_folders_reason(read: AppLast) {
     let fixture = Fixture::new();
     let (_repo, present) = repository();
     let removed = tempfile::tempdir_in(&present).unwrap();
@@ -269,7 +256,7 @@ async fn docs_with_all_folders_skipped_settle_with_the_first_folders_reason() {
         ]
     );
     assert_eq!(
-        fixture.app_last("maintain-docs").await,
+        fixture.app_last("maintain-docs", read).await,
         json!({"status": "skipped", "error": no_reader, "reason": no_reader})
     );
 

@@ -4,7 +4,7 @@
 # context); the dashboard's Tauri crate is its own standalone build, excluded here.
 [workspace]
 resolver = "2"
-members = ["crates/mc-base", "crates/mc-db", "crates/mc-mock-runner", "crates/mc-module", "crates/mc-ports", "crates/mc-search", "crates/mc-summary", "crates/mc-tokenizer", "crates/mc-view"]
+members = ["crates/mc-base", "crates/mc-db", "crates/mc-dreamer", "crates/mc-mock-runner", "crates/mc-module", "crates/mc-ports", "crates/mc-search", "crates/mc-summary", "crates/mc-tokenizer", "crates/mc-view"]
 exclude = ["packages/dashboard/src-tauri"]
 
 # Commands the shared ck-motor build runner runs on the default branch to fill its
@@ -13,7 +13,7 @@ exclude = ["packages/dashboard/src-tauri"]
 [workspace.metadata.motor]
 warm-commands = [
     "cargo build --locked --workspace --all-targets",
-    "cargo test --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-module --lib --no-run",
+    "cargo test --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib --no-run",
     "cargo clippy --locked --workspace --all-targets",
 ]
 
@@ -60,6 +60,7 @@ cortexkit-role-step-transform-provider = "=0.5.1"
 # Internal crates.
 mc-base = { path = "crates/mc-base" }
 mc-db = { path = "crates/mc-db" }
+mc-dreamer = { path = "crates/mc-dreamer" }
 mc-ports = { path = "crates/mc-ports" }
 mc-search = { path = "crates/mc-search" }
 mc-summary = { path = "crates/mc-summary" }

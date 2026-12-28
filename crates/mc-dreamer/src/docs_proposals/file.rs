@@ -18,7 +18,7 @@ use super::{DocumentResult, NewProposal, DOCUMENTS};
 pub(crate) const FOLDER: &str = ".cortexkit/magic-context/docs-update-proposals";
 
 /// The copy of proposal `id`, relative to the main checkout.
-pub(crate) fn relative(id: i64) -> String {
+pub fn relative(id: i64) -> String {
     format!("{FOLDER}/{id}.md")
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn markdown(id: i64, proposal: &NewProposal, tokens: u64, budget: u64
 /// Write `text` as the copy of proposal `id` in `checkout`, creating the
 /// folder when missing. The text goes to a temporary file in the same folder
 /// first and is renamed into place, so a reader never sees half of it.
-pub(crate) fn write(checkout: &Path, id: i64, text: &str) -> Result<PathBuf, String> {
+pub fn write(checkout: &Path, id: i64, text: &str) -> Result<PathBuf, String> {
     let target = path(checkout, id);
     let folder = target.parent().expect("the copy has a folder");
     std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
@@ -119,6 +119,7 @@ pub(crate) fn write_logged(id: i64, proposal: &NewProposal, tokens: u64, budget:
     let text = markdown(id, proposal, tokens, budget);
     if let Err(error) = write(Path::new(&proposal.checkout), id, &text) {
         tracing::warn!(
+            target: "mc_module::docs_proposals::file",
             proposal_id = %id,
             project = %proposal.project,
             %error,
@@ -134,6 +135,7 @@ pub(crate) fn remove(checkout: &Path, id: i64) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => tracing::warn!(
+            target: "mc_module::docs_proposals::file",
             proposal_id = %id,
             path = %target.display(),
             %error,

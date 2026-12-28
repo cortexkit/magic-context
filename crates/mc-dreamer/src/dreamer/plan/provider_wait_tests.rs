@@ -8,11 +8,11 @@ use super::*;
 use crate::dreamer::run::tests::Client;
 
 const RESTARTING: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    env!("MC_MODULE_MANIFEST_DIR"),
     "/testdata/catalog-state-v1/catalog-list.accepting.reply.json"
 ));
 const REPLACED: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    env!("MC_MODULE_MANIFEST_DIR"),
     "/testdata/catalog-state-v1/catalog-list.replaced.reply.json"
 ));
 const NO_READER: &str = "no code-reading tools: no module provides tool-provider/v1";

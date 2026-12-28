@@ -14,9 +14,9 @@ use super::gate::{Kind, Row};
 use super::proposals::{self, Access, Answerable, Outdated, Policy, Proposal};
 use super::siblings;
 
-pub(super) struct Candidate {
-    pub(super) proposal: Proposal,
-    pub(super) checked: Answerable,
+pub struct Candidate {
+    pub proposal: Proposal,
+    pub checked: Answerable,
     effect: Effect,
 }
 
@@ -41,13 +41,13 @@ impl Candidate {
     }
 }
 
-pub(super) struct Offers<'a> {
-    pub(super) offered: Vec<&'a Candidate>,
+pub struct Offers<'a> {
+    pub offered: Vec<&'a Candidate>,
     /// Numbers of the proposals that contradict an offered one.
-    pub(super) held_back: Vec<i64>,
+    pub held_back: Vec<i64>,
     /// Outdated proposals that would have held others back. They are neither
     /// offered nor held back; whoever may write can close them.
-    pub(super) outdated: Vec<(&'a Proposal, Outdated)>,
+    pub outdated: Vec<(&'a Proposal, Outdated)>,
 }
 
 /// What accepting a proposal does to the memories it names.
@@ -101,7 +101,7 @@ impl Effect {
 /// The project's open proposals, newest first, that an answer could act on, as
 /// the store has them now. Without `access` no session's rights are checked,
 /// which is for a list that isn't made for one session.
-pub(super) fn candidates(
+pub fn candidates(
     conn: &Connection,
     project: &str,
     now: i64,
@@ -126,7 +126,7 @@ pub(super) fn candidates(
 /// Those of the [`candidates`] that don't contradict each other. A proposal
 /// nobody could accept holds nothing back. This reads files, but nothing from
 /// the store, so a caller need not hold the store for it.
-pub(super) fn choose<'a>(candidates: &'a [Candidate], policy: &Policy<'_>) -> Offers<'a> {
+pub fn choose<'a>(candidates: &'a [Candidate], policy: &Policy<'_>) -> Offers<'a> {
     let mut kept: Vec<&Effect> = Vec::new();
     let mut offers = Offers {
         offered: Vec::new(),
@@ -161,12 +161,8 @@ pub(super) fn choose<'a>(candidates: &'a [Candidate], policy: &Policy<'_>) -> Of
 /// when the project's branches can't be read, because it can't prove the
 /// evidence still holds. A list still offers it: otherwise one failed look at
 /// the repository would close a whole page of proposals nobody answered.
-pub(super) fn outdated(checked: &Answerable, policy: &Policy<'_>) -> Option<Outdated> {
+pub fn outdated(checked: &Answerable, policy: &Policy<'_>) -> Option<Outdated> {
     checked
         .outdated(policy)
         .filter(|why| *why != Outdated::WatchedFile || policy.lines.is_some())
 }
-
-#[cfg(test)]
-#[path = "offers_tests.rs"]
-mod tests;

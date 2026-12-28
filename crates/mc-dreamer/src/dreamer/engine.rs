@@ -45,7 +45,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[path = "engine/keeper.rs"]
-mod keeper;
+pub mod keeper;
 #[path = "engine/pack_round.rs"]
 mod pack_round;
 #[path = "engine/roots.rs"]
@@ -136,8 +136,8 @@ pub fn default_schedule(kind: &str) -> &'static str {
 }
 
 /// The kinds that have a default schedule.
-#[cfg(test)]
-pub(crate) fn scheduled_kinds() -> impl Iterator<Item = &'static str> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn scheduled_kinds() -> impl Iterator<Item = &'static str> {
     DEFAULT_SCHEDULES.iter().map(|(kind, _)| *kind)
 }
 
@@ -260,7 +260,7 @@ struct StartupRecovery {
 impl StartupRecovery {
     fn failed(&mut self, class: RecoveryFailure) {
         if !self.reported.contains(&class) {
-            tracing::warn!(?class, "ck-mc: dreamer: closing interrupted runs failed");
+            tracing::warn!(target: "mc_module::dreamer::engine", ?class, "ck-mc: dreamer: closing interrupted runs failed");
             self.reported.push(class);
         }
     }
@@ -335,7 +335,7 @@ type KeeperSettings = Arc<dyn Fn() -> Option<Settings> + Send + Sync>;
 impl Engine {
     /// Two processes with the same numeric PID must still be distinct lock
     /// holders when they share the store across process namespaces.
-    pub(crate) fn for_process(tasks: Vec<Box<dyn Task>>) -> Self {
+    pub fn for_process(tasks: Vec<Box<dyn Task>>) -> Self {
         static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         Self::with_holder(
             HOLDER
@@ -347,7 +347,7 @@ impl Engine {
 
     /// An engine whose runs open no lease until [`Self::with_leases`] gives
     /// it Entorhinal: until then every run is skipped as unanswered.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(holder: impl Into<String>, tasks: Vec<Box<dyn Task>>) -> Self {
         let mut engine = Self::with_holder(holder, tasks);
         // Standalone task and replay fixtures supply their checkout directly.
@@ -379,7 +379,7 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn refresh_registry_roots(&self, client: &impl RunnerClient) {
+    pub async fn refresh_registry_roots(&self, client: &impl RunnerClient) {
         let answer = crate::memory_context::project_registry::read(client).await;
         self.roots.lock().expect("dreamer roots").replace(answer);
     }
@@ -398,8 +398,8 @@ impl Engine {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_idle_for_tests(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_idle_for_tests(&self) -> bool {
         self.running.lock().unwrap().is_empty()
     }
 
@@ -410,12 +410,12 @@ impl Engine {
         self
     }
 
-    pub(crate) fn with_mural_enabled(mut self, enabled: MuralEnabled) -> Self {
+    pub fn with_mural_enabled(mut self, enabled: MuralEnabled) -> Self {
         self.mural_enabled = Some(enabled);
         self
     }
 
-    pub(crate) fn bind_runtime(&self, dreamer: &tokio::runtime::Handle) {
+    pub fn bind_runtime(&self, dreamer: &tokio::runtime::Handle) {
         assert!(
             self.runtimes
                 .set((dreamer.clone(), super::runtime::OnRuntime::current()))
@@ -424,7 +424,7 @@ impl Engine {
         );
     }
 
-    pub(crate) fn spawn<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    pub fn spawn<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
@@ -476,12 +476,14 @@ impl Engine {
             Ok(recovery) => {
                 if recovery.closed > 0 {
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         closed_count = %recovery.closed,
                         "ck-mc: dreamer: open runs were marked interrupted during startup recovery"
                     );
                 }
                 for retry in recovery.retries {
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         kind = %retry.kind,
                         resume = %retry.number,
                         spend = "checkpointed",
@@ -490,12 +492,14 @@ impl Engine {
                 }
                 for kind in recovery.limited {
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         %kind,
                         "ck-mc: dreamer: an interrupted task reached the same-slot resume limit"
                     );
                 }
                 for kind in recovery.alive {
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         %kind,
                         "ck-mc: dreamer: an interrupted task did not resume because its previous writer is still running"
                     );
@@ -882,6 +886,7 @@ impl Engine {
         match crate::memory_profile::prompt_profile(context) {
             Ok(profile) => self.see_project(db, project, root, Arc::new(profile), settings, now),
             Err(refusal) => tracing::warn!(
+                target: "mc_module::dreamer::engine",
                 %project,
                 ?refusal,
                 "ck-mc: dreamer: the project's memory profile could not load"
@@ -1041,7 +1046,7 @@ impl Engine {
             Ok::<_, rusqlite::Error>(())
         });
         if let Err(error) = scheduled {
-            tracing::warn!(%project, %error, "ck-mc: dreamer: scheduling a project failed");
+            tracing::warn!(target: "mc_module::dreamer::engine", %project, %error, "ck-mc: dreamer: scheduling a project failed");
             return;
         }
         tell(db, &owner);
@@ -1074,7 +1079,7 @@ impl Engine {
     /// declares their tasks has been seen. A due task of a project not seen
     /// since the process started stays due: it runs once one of its sessions
     /// is set up again.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn tick<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
@@ -1085,7 +1090,7 @@ impl Engine {
         self.tick_checked(db, client, settings, now, None);
     }
 
-    pub(crate) fn tick_checked<C: RunnerClient + Router + Send + Sync + 'static>(
+    pub fn tick_checked<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
         client: &Arc<C>,
@@ -1100,7 +1105,7 @@ impl Engine {
         let due = match db.with_connection(|conn| store::due(conn, now)) {
             Ok(due) => due,
             Err(error) => {
-                tracing::warn!(%error, "ck-mc: dreamer: reading due tasks failed");
+                tracing::warn!(target: "mc_module::dreamer::engine", %error, "ck-mc: dreamer: reading due tasks failed");
                 return;
             }
         };
@@ -1270,6 +1275,7 @@ impl Engine {
             });
             if !tasks.is_empty() {
                 tracing::info!(
+                    target: "mc_module::dreamer::engine",
                     project = %whose,
                     tasks = ?tasks,
                     reason = %reason.technical,
@@ -1278,6 +1284,7 @@ impl Engine {
             }
             if let Err(error) = settled {
                 tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     project = %whose,
                     %error,
                     "ck-mc: dreamer: recording skipped tasks failed"
@@ -1349,6 +1356,7 @@ impl Engine {
                                 Ok::<_, rusqlite::Error>(())
                             }) {
                                 tracing::warn!(
+                                    target: "mc_module::dreamer::engine",
                                     %workspace,
                                     %error,
                                     "ck-mc: dreamer: scheduling a workspace failed"
@@ -1462,6 +1470,7 @@ impl Engine {
                 store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
             }) {
                 Ok(()) => tracing::info!(
+                    target: "mc_module::dreamer::engine",
                     %task,
                     %project,
                     %workspace,
@@ -1469,6 +1478,7 @@ impl Engine {
                     "ck-mc: dreamer: skipped a project task in a workspace"
                 ),
                 Err(error) => tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     %task,
                     %project,
                     %error,
@@ -1499,6 +1509,7 @@ impl Engine {
                 db.with_connection(|conn| store::unlock_all(conn, &locks, &self.holder))
             {
                 tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     %project,
                     %error,
                     "ck-mc: dreamer: releasing the project's locks failed"
@@ -1527,6 +1538,7 @@ impl Engine {
             }
             Err(error) => {
                 tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     %project,
                     %task,
                     %error,
@@ -1564,6 +1576,7 @@ impl Engine {
         let (run, end) = match begin_run(db, &due, kind, &seen.profile, None) {
             Ok(run_id) => {
                 tracing::info!(
+                    target: "mc_module::dreamer::engine",
                     %run_id,
                     %task,
                     %project,
@@ -1614,6 +1627,7 @@ impl Engine {
             None => store::settle_once(conn, &owner, task, workspace, None, &end, ended),
         }) {
             tracing::warn!(
+                target: "mc_module::dreamer::engine",
                 %task,
                 %project,
                 %error,
@@ -1662,6 +1676,7 @@ impl Engine {
                 store::due_at(conn, &owner, task, ended + CURATE_AFTER_LIFT)
             }) {
                 tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     %task,
                     %workspace,
                     %error,
@@ -1701,6 +1716,7 @@ impl Engine {
                     if let Settled::Skipped { reason } = &settled {
                         if let Some(kind) = checkout_kind {
                             tracing::info!(
+                                target: "mc_module::dreamer::engine",
                                 project = %carrier,
                                 task = %kind,
                                 reason = %reason.technical,
@@ -1713,6 +1729,7 @@ impl Engine {
                 }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
+                    target: "mc_module::dreamer::engine",
                     task = %due.task,
                     owner_id = %due.owner.owner_id,
                     %error,
@@ -1817,7 +1834,7 @@ impl Engine {
         // this lock. Settlement precedes unlocking the owner's store row.
         let same_slot = db.with_connection(|conn| store::same_slot(conn, &due));
         if let Err(error) = &same_slot {
-            tracing::warn!(%error, "ck-mc: dreamer: rechecking a due slot failed");
+            tracing::warn!(target: "mc_module::dreamer::engine", %error, "ck-mc: dreamer: rechecking a due slot failed");
         }
         if !matches!(same_slot, Ok(true)) {
             self.unlock_owner(db, &due.owner);
@@ -1851,7 +1868,7 @@ impl Engine {
                 Ok(Some(run)) => Ok(run),
                 result => {
                     if let Err(error) = result {
-                        tracing::warn!(%error, "ck-mc: dreamer: preparing route retries failed");
+                        tracing::warn!(target: "mc_module::dreamer::engine", %error, "ck-mc: dreamer: preparing route retries failed");
                     }
                     self.unlock_owner(db, &due.owner);
                     close(leases).await;
@@ -2054,6 +2071,7 @@ impl Engine {
                 Err(error) => {
                     let pause = pauses.next();
                     tracing::warn!(
+                        target: "mc_module::dreamer::engine",
                         task = %due.task,
                         owner_id = %due.owner.owner_id,
                         %error,
@@ -2080,6 +2098,7 @@ impl Engine {
     fn unlock_owner(&self, db: &ContextDb, owner: &OwnerKey) {
         if let Err(error) = db.with_connection(|conn| store::unlock(conn, owner, &self.holder)) {
             tracing::warn!(
+                target: "mc_module::dreamer::engine",
                 owner_id = %owner.owner_id,
                 %error,
                 "ck-mc: dreamer: releasing the owner's lock failed"
@@ -2090,7 +2109,7 @@ impl Engine {
     /// Why the person can't start `kind` for `project` now, or the profile's
     /// task id it would run with the project's schedule row. Recovery must
     /// succeed before the preview or the run reads the schedule.
-    pub(crate) fn run_now_check(
+    pub fn run_now_check(
         &self,
         db: &ContextDb,
         project: &str,
@@ -2171,7 +2190,7 @@ impl Engine {
     /// task's schedule when it ends, so it counts as the task's run. Returns
     /// the profile's task id and the run's id once the run is recorded; the
     /// rest of the run continues in the background.
-    pub(crate) fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
+    pub fn run_now<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
         db: &Arc<ContextDb>,
         client: &Arc<C>,
@@ -2266,6 +2285,7 @@ impl Engine {
         };
         tell(db, &due.owner);
         tracing::info!(
+            target: "mc_module::dreamer::engine",
             %run_id,
             task = %due.task,
             %project,
@@ -2417,6 +2437,7 @@ impl Engine {
                 Ok(guidance) => Some(guidance),
                 Err(reason) => {
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         %run_id,
                         task = %due.task,
                         owner_id = %due.owner.owner_id,
@@ -2480,6 +2501,7 @@ impl Engine {
                     {
                         Ok(recorded) => {
                             tracing::info!(
+                                target: "mc_module::dreamer::engine",
                                 %run_id,
                                 recorded_count = %recorded,
                                 "ck-mc: dreamer: recorded changes that needed no model"
@@ -2543,6 +2565,7 @@ impl Engine {
             }
         }
         tracing::info!(
+            target: "mc_module::dreamer::engine",
             %run_id,
             task = %due.task,
             owner_id = %due.owner.owner_id,
@@ -2637,6 +2660,7 @@ impl Engine {
         let (resumed_run, carried) = budget.carry.map_or((None, 0), |(prior, tokens)| {
             if budget.last_waited {
                 tracing::info!(
+                    target: "mc_module::dreamer::engine",
                     %run_id,
                     task = %due.task,
                     owner_id = %due.owner.owner_id,
@@ -2787,7 +2811,7 @@ impl Engine {
                     })
                     .is_err()
             {
-                tracing::warn!("ck-mc: dreamer: checkpointing a batch's token spend failed");
+                tracing::warn!(target: "mc_module::dreamer::engine", "ck-mc: dreamer: checkpointing a batch's token spend failed");
             }
             // Nor is an answer written once that is learned while the batch
             // ran; what it cost is still counted.
@@ -2922,6 +2946,7 @@ impl Engine {
                         entry.insert("skipped".into(), json!(skipped.reason));
                     }
                     tracing::info!(
+                        target: "mc_module::dreamer::engine",
                         task = %due.task,
                         owner_id = %due.owner.owner_id,
                         %run_id,
@@ -3327,7 +3352,7 @@ fn write_locked<T>(
 }
 
 /// A manual run's schedule and the interrupted run it would continue, if any.
-pub(crate) struct RunNowSlot {
+pub struct RunNowSlot {
     pub due: store::Due,
     pub retry: Option<i64>,
 }
@@ -3444,6 +3469,7 @@ fn log_run_skip(run_id: i64, due: &store::Due, end: &RunEnd) {
     }
     if let Some(reason) = &end.skip_reason {
         tracing::info!(
+            target: "mc_module::dreamer::engine",
             %run_id,
             task = %due.task,
             owner_id = %due.owner.owner_id,
@@ -3459,12 +3485,14 @@ fn log_slot_skip(due: &store::Due, reason: &SkipReason) {
         | SkipKind::FolderMissing
         | SkipKind::NoGitHistory
         | SkipKind::NoCodeReader => tracing::warn!(
+            target: "mc_module::dreamer::engine",
             task = %due.task,
             owner_id = %due.owner.owner_id,
             reason = %reason.technical,
             "ck-mc: dreamer: skipped a task for its owner"
         ),
         _ => tracing::info!(
+            target: "mc_module::dreamer::engine",
             task = %due.task,
             owner_id = %due.owner.owner_id,
             reason = %reason.technical,
@@ -3607,9 +3635,10 @@ fn now_ms() -> i64 {
     crate::summary::run::now_ms()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "engine_tests.rs"]
-mod tests;
+pub mod tests;
 
 #[cfg(test)]
 #[path = "engine_lift_tests.rs"]
@@ -3635,13 +3664,15 @@ mod planning_tests;
 #[path = "engine_primer_tests.rs"]
 mod primer_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "engine_retire_tests.rs"]
-mod retire_tests;
+pub mod retire_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "engine_roots_tests.rs"]
-mod roots_tests;
+pub mod roots_tests;
 
 #[cfg(test)]
 #[path = "engine_docs_reformat_tests.rs"]

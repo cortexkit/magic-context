@@ -41,7 +41,7 @@ use crate::memory_profile::FRAMES;
 use crate::memory_writes::now_ms;
 use crate::summary::fit::Window;
 
-pub(crate) mod promote;
+pub mod promote;
 
 use promote::Primer;
 
@@ -260,6 +260,7 @@ impl RefreshPrimers {
             };
             if pruned > 0 {
                 tracing::info!(
+                    target: "mc_module::dreamer::tasks::refresh_primers",
                     %project,
                     pruned_count = %pruned,
                     "ck-mc: dreamer: pruned expired primer candidates"
@@ -356,7 +357,7 @@ impl RefreshPrimers {
     /// The planning write of a run without an embedding provider
     /// ([`Self::promotion`]): questions without a vector cluster by their
     /// text.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn promote_by_text(&self, context: &TaskContext<'_>) -> Result<RunPlan, String> {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's primers only"));
@@ -372,6 +373,7 @@ impl RefreshPrimers {
 
 fn log_promotion(project: &str, promoted: &promote::Promoted) {
     tracing::info!(
+        target: "mc_module::dreamer::tasks::refresh_primers",
         %project,
         candidate_count = %promoted.candidates,
         promoted_count = %promoted.promoted,
@@ -428,6 +430,7 @@ impl Task for RefreshPrimers {
                             .collect();
                     }
                     None => tracing::info!(
+                        target: "mc_module::dreamer::tasks::refresh_primers",
                         %project,
                         "ck-mc: dreamer: embedding unavailable; primer questions without a vector cluster by their text"
                     ),
@@ -566,6 +569,7 @@ impl Batch for RefreshBatch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "refresh_primers_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

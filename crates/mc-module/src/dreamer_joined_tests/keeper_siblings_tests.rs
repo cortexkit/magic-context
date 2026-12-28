@@ -1,43 +1,12 @@
-use super::tests::{Fixture, PROJECT};
-use super::*;
+use super::keeper_proposals_tests::{Call, Fixture, PROJECT};
 use crate::memory_writes::person;
+use mc_dreamer::dreamer::tasks::keeper::proposals::{accept_call, tests::proposed_by};
+use rusqlite::params;
+use serde_json::json;
 
 const TARGET: i64 = 1;
 const PLAIN: i64 = 2;
 const WITH_TEXT: i64 = 3;
-
-/// Record that `run` proposed something for each of `ids`.
-pub(in crate::dreamer::tasks::keeper) fn proposed_by(f: &Fixture, run: &str, ids: &[i64]) {
-    f.conn
-        .execute(
-            "INSERT INTO keeper_passes(run_id,project_id,pass_date,project_folder)
-             VALUES (?1,?2,?1,'/project')",
-            params![run, PROJECT],
-        )
-        .unwrap();
-    f.conn
-        .execute(
-            "INSERT INTO keeper_sessions(run_id,session_index) VALUES (?1,0)",
-            [run],
-        )
-        .unwrap();
-    for (position, id) in ids.iter().enumerate() {
-        f.conn
-            .execute(
-                "INSERT INTO keeper_session_memories(run_id,session_index,memory_id,position,shown,revision)
-                 VALUES (?1,0,?2,?3,1,1)",
-                params![run, id, position as i64],
-            )
-            .unwrap();
-        f.conn
-            .execute(
-                "INSERT INTO keeper_receipts(run_id,session_index,memory_id,status) VALUES (?1,0,?2,'proposed')",
-                params![run, id],
-            )
-            .unwrap();
-    }
-}
-
 fn memories() -> Fixture {
     let f = Fixture::new();
     f.memory(TARGET, "swe:architecture", "The cache lives in memory.");

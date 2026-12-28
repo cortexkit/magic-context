@@ -13,7 +13,7 @@ use crate::dreamer::tasks::curate::Curate;
 use crate::dreamer::tasks::curate_workspace::tests::{insert, personal, rule, Row};
 use crate::dreamer::tasks::curate_workspace::CurateWorkspace;
 use crate::dreamer::tasks::lift_workspace::LiftWorkspace;
-use crate::ports_joined_tests::workspace_members::answer;
+use mc_summary::summary::workspace_fixture::answer;
 
 /// The bundled profile, with the lift switched on.
 fn profile() -> Arc<Profile> {
@@ -704,7 +704,7 @@ fn a_due_workspace_slot_whose_projects_are_all_refused_is_skipped_once() {
     engine.see_project_context(
         &db,
         project,
-        env!("CARGO_MANIFEST_DIR"),
+        env!("MC_MODULE_MANIFEST_DIR"),
         None,
         &settings,
         now,

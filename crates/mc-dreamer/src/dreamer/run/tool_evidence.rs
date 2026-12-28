@@ -35,7 +35,7 @@ pub(super) async fn confirmed(
         Err(_) => "tool_calls_failed",
     };
     if reason != "tool_calls_unavailable" || !WARNED_UNAVAILABLE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(%reason, "ck-mc: dreamer: primer refresh has no confirmed tool result");
+        tracing::warn!(target: "mc_module::dreamer::run::tool_evidence", %reason, "ck-mc: dreamer: primer refresh has no confirmed tool result");
     }
     false
 }

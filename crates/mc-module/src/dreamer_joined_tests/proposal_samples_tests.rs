@@ -20,8 +20,10 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::tests::{apply_by_hand, flow_read, proposed};
-use super::*;
+use super::proposal_tests::flow_read;
+use crate::context_db::ContextDb;
+use crate::docs_proposals::tests::{apply_by_hand, proposed};
+use crate::docs_proposals::*;
 use crate::dreamer::tasks::maintain_docs::tests::{Fixture, PROJECT};
 
 /// The time every proposal's notice was published, fixed so the replies

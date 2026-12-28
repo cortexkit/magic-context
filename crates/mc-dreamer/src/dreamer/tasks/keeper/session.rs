@@ -56,20 +56,20 @@ impl Task for Keeper {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Key {
+pub struct Key {
     pub(crate) run: String,
     pub(crate) index: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Planned {
-    pub(crate) key: Key,
+    pub key: Key,
     pub(crate) ids: Vec<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Recovery {
-    pub(crate) key: Key,
+pub struct Recovery {
+    pub key: Key,
     pub(crate) project: String,
 }
 
@@ -177,11 +177,11 @@ impl Worktrees {
     }
 }
 
-pub(super) fn display(error: impl std::fmt::Display) -> String {
+pub fn display(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-pub(super) fn atomic<T>(
+pub fn atomic<T>(
     db: &ContextDb,
     work: impl FnOnce(&Transaction<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -373,7 +373,7 @@ pub(crate) fn planned(db: &ContextDb, run: &str) -> Result<Vec<Planned>, String>
     })
 }
 
-pub(crate) fn recover_started(db: &ContextDb) -> Result<Vec<Recovery>, String> {
+pub fn recover_started(db: &ContextDb) -> Result<Vec<Recovery>, String> {
     db.with_connection(|conn| {
         let mut rows = conn
             .prepare_cached(
@@ -504,7 +504,7 @@ fn release_rows(tx: &Transaction<'_>, key: &Key) -> Result<(), String> {
 pub(crate) struct Session {
     pub(super) db: Arc<ContextDb>,
     pub(super) pass: Arc<Pass>,
-    pub(super) key: Key,
+    pub key: Key,
     options: SessionOptions,
     pub(super) bench: Option<Arc<BenchSettings>>,
     pub(crate) deadline: tokio::time::Instant,
@@ -711,7 +711,7 @@ impl Session {
             Ok((ids, facts, discarded))
         })?;
         if let Some(discarded) = discarded {
-            tracing::info!(run = %self.key.run, discarded, "ck-mc: keeper: discarded carried facts without the current memory pack");
+            tracing::info!(target: "mc_module::dreamer::tasks::keeper::session", run = %self.key.run, discarded, "ck-mc: keeper: discarded carried facts without the current memory pack");
         }
         Ok((ids, facts))
     }
@@ -1193,6 +1193,7 @@ fn render(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "session_tests.rs"]
-mod tests;
+pub mod tests;

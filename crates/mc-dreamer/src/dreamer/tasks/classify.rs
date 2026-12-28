@@ -38,7 +38,7 @@ use crate::summary::fit::Window;
 use crate::summary::two_pass::constants::MAX_STAGE2_ATTEMPTS;
 
 /// The kind memory profiles name.
-pub(crate) const KIND: &str = "classify-memories";
+pub const KIND: &str = "classify-memories";
 /// Magic Context's frame that the task's message fills with the memories.
 const INPUT_FRAME: &str = "dreamer/classify-memories.input";
 /// Who the undo history names as the decider.
@@ -705,6 +705,7 @@ impl ClassifyBatch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "classify_tests.rs"]
-mod tests;
+pub mod tests;

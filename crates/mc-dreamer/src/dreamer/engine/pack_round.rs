@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) struct DuePacks {
+pub struct DuePacks {
     pub projects: BTreeSet<String>,
     pub scheduled: BTreeSet<String>,
 }
@@ -24,7 +24,7 @@ impl Engine {
     /// Settings changes can move a schedule into or out of this round. They
     /// need not fetch the pack: each due send still requires a carrier
     /// whose pack record was read for this round.
-    pub(crate) fn due_packs(
+    pub fn due_packs(
         &self,
         db: &ContextDb,
         settings: &Settings,
@@ -151,7 +151,7 @@ impl Engine {
             Ok(record) if once_retry_at(&record, workspace).is_some_and(|at| at <= now) => {}
             Ok(_) => return false,
             Err(error) => {
-                tracing::warn!(%task, project = %owner.owner_id, %error, "ck-mc: dreamer: reading the task's record for the project failed");
+                tracing::warn!(target: "mc_module::dreamer::engine::pack_round", %task, project = %owner.owner_id, %error, "ck-mc: dreamer: reading the task's record for the project failed");
                 return false;
             }
         }
@@ -163,13 +163,13 @@ impl Engine {
         }) {
             Ok(ready) => ready,
             Err(error) => {
-                tracing::warn!(%task, project = %owner.owner_id, %error, "ck-mc: dreamer: reading the project's earlier runs for the task failed");
+                tracing::warn!(target: "mc_module::dreamer::engine::pack_round", %task, project = %owner.owner_id, %error, "ck-mc: dreamer: reading the project's earlier runs for the task failed");
                 false
             }
         }
     }
 
-    pub(crate) fn forget_pack_folder(&self, project: &str) {
+    pub fn forget_pack_folder(&self, project: &str) {
         self.see_workspace(project, None);
         self.refused
             .lock()

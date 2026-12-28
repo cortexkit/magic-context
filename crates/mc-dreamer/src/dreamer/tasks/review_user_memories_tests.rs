@@ -869,7 +869,7 @@ fn the_task_runs_only_for_the_person_and_once_per_machine() {
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -1126,8 +1126,14 @@ fn promotions(entries: &str) -> String {
     format!(r#"{{"promote": [{entries}]}}"#)
 }
 
-#[test]
-fn a_promotion_needs_enough_shown_pending_observations() {
+pub fn a_promotion_needs_enough_shown_pending_observations(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let memories = fixture().memory_ids();
     for (entry, reason, kind) in [
         (
@@ -1156,7 +1162,7 @@ fn a_promotion_needs_enough_shown_pending_observations() {
         assert_eq!(applied.applied, 0, "{entry}");
         assert_eq!(applied.dropped_texts(), [reason], "{entry}");
         store.db.with_connection(|conn| {
-            crate::app_read::dreamer_tests::assert_run_dropped_kinds(conn, KIND, &applied, &[Some(kind)]);
+            assert_run_dropped_kinds(conn, KIND, &applied, &[Some(kind)]);
         });
         assert_eq!(store.memory_ids(), memories, "{entry}");
         assert_eq!(store.pending(), [101, 102, 103, 104], "{entry}");
@@ -1360,8 +1366,14 @@ fn an_update_keeps_a_filed_memorys_category_and_files_an_unsorted_one() {
     assert_eq!(store.stored(2).2, USER_UNSORTED_CATEGORY);
 }
 
-#[test]
-fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it() {
+pub fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     for (entry, reason) in [
         (
             r#"{"memory_id": 4, "content": "Likes tabs a lot", "category": "PREFERENCES"}"#,
@@ -1409,12 +1421,7 @@ fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it() {
         ]
     );
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-            conn,
-            KIND,
-            &applied,
-            &[Some("changed"), Some("gone")],
-        );
+        assert_run_dropped_kinds(conn, KIND, &applied, &[Some("changed"), Some("gone")]);
     });
     assert_eq!(store.stored(1).4, "Prefers very concise answers");
 
@@ -1849,7 +1856,7 @@ fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
 /// each queued once, their revisions raised once ([`crate::replica`]).
 #[test]
 fn applying_queues_one_outbox_row_per_memory_and_observation_it_changes() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let store = fixture();
     let batch = store.batch();
     let before = store.db.with_connection(|conn| {

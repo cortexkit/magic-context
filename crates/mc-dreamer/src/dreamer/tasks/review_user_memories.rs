@@ -194,7 +194,7 @@ pub(crate) fn live_memories(
 
 /// A pending observation about the person: a candidate for promotion.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub id: i64,
     pub content: String,
     /// The user category tag the summarizer filed it under. Observations
@@ -208,8 +208,8 @@ pub(crate) struct Candidate {
 /// past the cutoff is never read: the run's decay takes it out of review
 /// unreviewed, so its text is not needed, and a text that can't be decoded
 /// must not fail the run whose decay removes it.
-#[cfg(test)]
-pub(crate) fn pending_candidates(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Candidate>> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn pending_candidates(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Candidate>> {
     pending_candidates_as(conn, now, None)
 }
 
@@ -646,6 +646,7 @@ impl ReviewUserMemories {
             let decayed = decayed.load(Ordering::SeqCst);
             if decayed > 0 {
                 tracing::info!(
+                    target: "mc_module::dreamer::tasks::review_user_memories",
                     decayed_count = %decayed,
                     "ck-mc: dreamer: observations about the person waited over 30 days and left review"
                 );
@@ -1393,6 +1394,7 @@ fn written(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Value> {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "review_user_memories_tests.rs"]
-mod tests;
+pub mod tests;

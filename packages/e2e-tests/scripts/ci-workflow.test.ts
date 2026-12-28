@@ -512,7 +512,7 @@ test("Windows checks exactly one partition per test without recompiling library 
     const [archive, common, part, probes, nonLib, results, timing] = await Promise.all([
         script("lib-archive"), script("lib-common"), script("lib-part"), script("lib-probes"), script("build-and-test"), script("lib-results"), script("lib-timing"),
     ]);
-    expect(archive).toContain('libraries=(-p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-module --lib)');
+    expect(archive).toContain('libraries=(-p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib)');
     expect(archive).toContain('"$nextest" nextest archive --locked "${libraries[@]}"');
     expect(archive).toContain("sha256sum cargo-nextest.exe > cargo-nextest.sha256");
     expect(common).toContain("sha256sum --check archive.sha256 cargo-nextest.sha256");
@@ -539,7 +539,7 @@ test("Windows checks exactly one partition per test without recompiling library 
     // The durable crash-resume test runs in the library partitions under their nextest timeout.
     expect(probes).not.toContain("move_in::tests::crash_resume_at_every_transaction_boundary");
     expect(timing).toContain("verify_windows_lib_archive");
-    expect(timing).toContain('"$nextest" nextest run --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-module --lib');
+    expect(timing).toContain('"$nextest" nextest run --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');
     expect(nonLib).not.toContain('"${features[@]}" -- --exact "$test_name"');
     expect(nonLib).toContain("test_module_binary integration-scenarios 10m --test scenarios");
@@ -626,14 +626,14 @@ test("CI and release cover the shipped module, scenarios, mock runner and real d
     expect(workflow.jobs["rust-mc-module-integration"]!.steps.some((step) => step.run?.includes(integrationScript))).toBe(true);
     expect(workflow.jobs["rust-mc-module-integration"]!.steps.some((step) => step.run === "bash scripts/wire-gate.sh")).toBe(true);
     expect(workflow.jobs["rust-workspace-crates"]!.steps.some((step) => step.run?.includes(remainingScript))).toBe(true);
-    expect(await Bun.file(resolve(root, remainingScript)).text()).toContain("cargo test --locked --workspace --exclude mc-base --exclude mc-db --exclude mc-ports --exclude mc-search --exclude mc-view --exclude mc-summary --exclude mc-module --no-fail-fast");
+    expect(await Bun.file(resolve(root, remainingScript)).text()).toContain("cargo test --locked --workspace --exclude mc-base --exclude mc-db --exclude mc-ports --exclude mc-search --exclude mc-view --exclude mc-summary --exclude mc-dreamer --exclude mc-module --no-fail-fast");
     const wire = await Bun.file(resolve(root, "scripts/wire-gate.sh")).text();
     expect(wire).toContain("cargo build --locked -p mc-mock-runner --bin ck-mock-runner");
     expect(wire).toContain("--test wire --no-fail-fast -- --ignored");
     expect(wire).toContain("--skip rehearsal_a_head_on_a_real_store");
     const release = releaseWorkflow.jobs["rust-module"]!;
     const commands = release.steps.map((step) => step.run ?? "").join("\n");
-    expect(commands).toContain("cargo test --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-module --lib --no-fail-fast");
+    expect(commands).toContain("cargo test --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib --no-fail-fast");
     expect(commands).toContain(integrationScript);
     expect(commands).toContain(remainingScript);
     expect(commands).toContain("bash scripts/wire-gate.sh");

@@ -5,7 +5,7 @@
 //!
 //! The task never writes the documents. A proposal reaches the person through
 //! an app read ([`app_read`]) and a command to dismiss it, and the project's
-//! head agent through a bus event (`docs_proposal`, [`crate::bus`]) and a
+//! head agent through a bus event (`docs_proposal`) and a
 //! markdown copy in the main checkout ([`file`]). A proposal's status is
 //! checked against the files whenever it is read ([`refresh`]): it stays
 //! `pending` while both documents keep the hashes it was based on, becomes
@@ -27,26 +27,26 @@ use sha2::{Digest, Sha256};
 
 use crate::context_db::ContextDb;
 
-pub(crate) mod file;
-pub(crate) mod flow;
-pub(crate) mod heads;
+pub mod file;
+pub mod flow;
+pub mod heads;
 
 /// The two documents the task keeps, at the top of the main checkout, in the
 /// order every list of them uses.
-pub(crate) const DOCUMENTS: [&str; 2] = ["ARCHITECTURE.md", "STRUCTURE.md"];
+pub const DOCUMENTS: [&str; 2] = ["ARCHITECTURE.md", "STRUCTURE.md"];
 /// The event a new proposal is announced by, and its version.
-pub(crate) const EVENT_NAME: &str = "docs_proposal";
-pub(crate) const EVENT_VERSION: u32 = 1;
+pub const EVENT_NAME: &str = "docs_proposal";
+pub const EVENT_VERSION: u32 = 1;
 /// The headers its notice carries, as the module's manifest declares them.
-pub(crate) const EVENT_HEADERS: [&str; 3] = ["agent", "event_key", "project_id"];
+pub const EVENT_HEADERS: [&str; 3] = ["agent", "event_key", "project_id"];
 
-pub(crate) const PENDING: &str = "pending";
-pub(crate) const APPLIED: &str = "applied";
-pub(crate) const STALE: &str = "stale";
+pub const PENDING: &str = "pending";
+pub const APPLIED: &str = "applied";
+pub const STALE: &str = "stale";
 
 /// One section change the task kept: what the model answered, checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SectionChange {
+pub struct SectionChange {
     pub file: String,
     pub action: String,
     pub heading: String,
@@ -56,7 +56,7 @@ pub(crate) struct SectionChange {
 
 /// A change the task's checks dropped, with why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DroppedChange {
+pub struct DroppedChange {
     pub file: String,
     pub action: String,
     pub heading: String,
@@ -65,7 +65,7 @@ pub(crate) struct DroppedChange {
 
 /// One document as a proposal found it and as it would be once applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DocumentResult {
+pub struct DocumentResult {
     pub name: &'static str,
     /// Its text as read; `None` when it doesn't exist.
     pub base: Option<String>,
@@ -77,7 +77,7 @@ pub(crate) struct DocumentResult {
 
 /// A proposal the task is about to store.
 #[derive(Clone, Debug)]
-pub(crate) struct NewProposal {
+pub struct NewProposal {
     pub project: String,
     pub run_id: Option<i64>,
     /// The main checkout the documents were read in.
@@ -91,7 +91,7 @@ pub(crate) struct NewProposal {
 
 /// A stored proposal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Proposal {
+pub struct Proposal {
     pub id: i64,
     pub project: String,
     pub run_id: Option<i64>,
@@ -113,7 +113,7 @@ pub(crate) struct Proposal {
 
 impl Proposal {
     /// The key its event is fetched by: `<project>:<proposal id>`.
-    pub(crate) fn event_key(&self) -> String {
+    pub fn event_key(&self) -> String {
         event_key(&self.project, self.id)
     }
 }
@@ -121,7 +121,7 @@ impl Proposal {
 /// The `docs_proposal` event as the module's manifest declares it: a notice
 /// with no body when a proposal is made. Flows can filter by project or by
 /// the project's head agent when the notice names one.
-pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
+pub fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION)
         .with_headers(
             EVENT_HEADERS
@@ -135,12 +135,12 @@ pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
 }
 
 /// The key of proposal `id` of `project`'s event.
-pub(crate) fn event_key(project: &str, id: i64) -> String {
+pub fn event_key(project: &str, id: i64) -> String {
     format!("{project}:{id}")
 }
 
 /// The lowercase hex SHA-256 of `bytes`.
-pub(crate) fn sha256(bytes: &[u8]) -> String {
+pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -171,7 +171,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
 }
 
 /// The proposal with this id.
-pub(crate) fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Proposal>> {
+pub fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Proposal>> {
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM docs_proposals WHERE id = ?1"),
         params![id],
@@ -181,7 +181,7 @@ pub(crate) fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Propo
 }
 
 /// The project's pending proposal, as stored.
-pub(crate) fn pending_of(conn: &Connection, project: &str) -> rusqlite::Result<Option<Proposal>> {
+pub fn pending_of(conn: &Connection, project: &str) -> rusqlite::Result<Option<Proposal>> {
     conn.query_row(
         &format!(
             "SELECT {COLUMNS} FROM docs_proposals
@@ -194,11 +194,7 @@ pub(crate) fn pending_of(conn: &Connection, project: &str) -> rusqlite::Result<O
 }
 
 /// The pending proposals whose notice isn't on the bus yet, oldest first.
-pub(crate) fn unpublished(
-    conn: &Connection,
-    limit: usize,
-    now: i64,
-) -> rusqlite::Result<Vec<Proposal>> {
+pub fn unpublished(conn: &Connection, limit: usize, now: i64) -> rusqlite::Result<Vec<Proposal>> {
     let held_before = mc_db::restored_notices::held_before(conn, now)?;
     conn.prepare(&format!(
         "SELECT {COLUMNS} FROM docs_proposals
@@ -211,7 +207,7 @@ pub(crate) fn unpublished(
 
 /// Acknowledge only the notice we sent. If its project or body changed
 /// while the notice was in flight, leave the new version for the next round.
-pub(crate) fn mark_published(conn: &Connection, sent: &Proposal, now: i64) -> rusqlite::Result<()> {
+pub fn mark_published(conn: &Connection, sent: &Proposal, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE docs_proposals SET published_at = ?2
            WHERE id = ?1 AND published_at IS NULL AND project = ?3 AND body = ?4",
@@ -221,7 +217,7 @@ pub(crate) fn mark_published(conn: &Connection, sent: &Proposal, now: i64) -> ru
 }
 
 /// Move a proposal without changing the bytes of a notice already published.
-pub(crate) fn move_joined(conn: &Connection, id: i64, to: &str, now: i64) -> rusqlite::Result<()> {
+pub fn move_joined(conn: &Connection, id: i64, to: &str, now: i64) -> rusqlite::Result<()> {
     // The target's pending proposal wins its unique slot. Keep the source
     // proposal as a stale record instead of deleting it on collision.
     conn.execute(
@@ -279,7 +275,7 @@ pub(crate) fn body(id: i64, proposal: &NewProposal) -> String {
 
 /// What storing a proposal did.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Stored {
+pub struct Stored {
     pub id: i64,
     /// The pending proposals of the project it replaced, now stale: their
     /// markdown copies go once the transaction commits.
@@ -288,7 +284,7 @@ pub(crate) struct Stored {
 
 /// Store `proposal` in `tx` as the project's pending proposal, marking the
 /// project's earlier pending one stale.
-pub(crate) fn insert(tx: &Transaction<'_>, proposal: &NewProposal) -> rusqlite::Result<Stored> {
+pub fn insert(tx: &Transaction<'_>, proposal: &NewProposal) -> rusqlite::Result<Stored> {
     let replaced: Vec<(i64, String)> = tx
         .prepare(
             "SELECT id, checkout FROM docs_proposals WHERE project = ?1 AND status = 'pending'",
@@ -377,7 +373,7 @@ pub(crate) fn judged(proposal: &Proposal, now: &[Option<String>; 2]) -> &'static
 /// Check the project's pending proposal against its documents, store the
 /// status they show, and return the proposal as it is now (pending, or the
 /// status it just took). `None` when the project has no pending proposal.
-pub(crate) fn refresh_pending(db: &ContextDb, project: &str) -> rusqlite::Result<Option<Proposal>> {
+pub fn refresh_pending(db: &ContextDb, project: &str) -> rusqlite::Result<Option<Proposal>> {
     let Some(proposal) = db.with_connection(|conn| pending_of(conn, project))? else {
         return Ok(None);
     };
@@ -385,7 +381,7 @@ pub(crate) fn refresh_pending(db: &ContextDb, project: &str) -> rusqlite::Result
 }
 
 /// [`refresh_pending`] for the proposal with this id.
-pub(crate) fn refresh_id(db: &ContextDb, id: i64) -> rusqlite::Result<Option<Proposal>> {
+pub fn refresh_id(db: &ContextDb, id: i64) -> rusqlite::Result<Option<Proposal>> {
     let Some(proposal) = db.with_connection(|conn| by_id(conn, id))? else {
         return Ok(None);
     };
@@ -432,7 +428,7 @@ pub(crate) fn store_judged(conn: &Connection, judged: &Judged, at: i64) -> rusql
 /// Check `proposal` against its documents when it is pending, and store the
 /// status they show. A proposal that stops being pending loses its markdown
 /// copy, and the project's dreamer page hears of it.
-pub(crate) fn refresh(db: &ContextDb, mut proposal: Proposal) -> rusqlite::Result<Proposal> {
+pub fn refresh(db: &ContextDb, mut proposal: Proposal) -> rusqlite::Result<Proposal> {
     let Some(judged) = judge(&proposal) else {
         return Ok(proposal);
     };
@@ -454,7 +450,7 @@ pub(crate) fn refresh(db: &ContextDb, mut proposal: Proposal) -> rusqlite::Resul
 
 /// After proposals of `project` stopped being pending: remove their markdown
 /// copies and tell the project's dreamer page.
-pub(crate) fn ended(db: &ContextDb, project: &str, proposals: &[(i64, String)]) {
+pub fn ended(db: &ContextDb, project: &str, proposals: &[(i64, String)]) {
     for (id, checkout) in proposals {
         file::remove(Path::new(checkout), *id);
     }
@@ -465,7 +461,7 @@ pub(crate) fn ended(db: &ContextDb, project: &str, proposals: &[(i64, String)]) 
 
 /// Set pending proposal `id` aside at `now`, in `tx`. False when it is no
 /// longer pending.
-pub(crate) fn dismiss(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<bool> {
+pub fn dismiss(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<bool> {
     tx.execute(
         "UPDATE docs_proposals SET status = 'dismissed', status_at = ?2
           WHERE id = ?1 AND status = 'pending'",
@@ -476,7 +472,7 @@ pub(crate) fn dismiss(tx: &Transaction<'_>, id: i64, now: i64) -> rusqlite::Resu
 
 /// The proposal as the app read shows it: the stored body's id, time,
 /// documents and dropped changes, with its status now.
-pub(crate) fn shown(proposal: &Proposal) -> Value {
+pub fn shown(proposal: &Proposal) -> Value {
     let body: Value = serde_json::from_str(&proposal.body).unwrap_or(Value::Null);
     json!({
         "id": proposal.id,
@@ -487,10 +483,7 @@ pub(crate) fn shown(proposal: &Proposal) -> Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "proposal_tests.rs"]
-pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "samples_tests.rs"]
-mod samples_tests;
+pub mod tests;

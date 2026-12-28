@@ -6,10 +6,8 @@ use subc_control::CatalogState;
 use subc_protocol::manifest::ProviderRole;
 use tokio::time::{interval_at, sleep, timeout_at, Instant, MissedTickBehavior};
 
-use crate::{
-    agent_data::service::ready_participants,
-    client::{ClientError, RunnerClient},
-};
+use crate::client::{ClientError, RunnerClient};
+use mc_ports::runner_capabilities::ready_participants;
 
 const POLL: Duration = Duration::from_secs(2);
 const LIMIT: Duration = Duration::from_secs(120);
@@ -71,7 +69,7 @@ where
     if modules.is_empty() || Instant::now() >= end {
         return Err(original_error);
     }
-    tracing::info!(%modules, "ck-mc: dreamer: waiting for tool providers to start or restart");
+    tracing::info!(target: "mc_module::dreamer::plan::provider_wait", %modules, "ck-mc: dreamer: waiting for tool providers to start or restart");
     let mut polls = interval_at(Instant::now() + POLL, POLL);
     polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let retry = timeout_at(end, async {
@@ -96,6 +94,7 @@ where
     let (selected, outcome) = retry.unwrap_or((None, "timed_out"));
     let waited_s = start.elapsed().as_secs();
     tracing::info!(
+        target: "mc_module::dreamer::plan::provider_wait",
         %modules,
         outcome,
         waited_s,

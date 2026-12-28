@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const SAMPLES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    env!("MC_MODULE_MANIFEST_DIR"),
     "/testdata/module-sidekick-catalog-v2"
 );
 const CATALOG_DIGEST: &str = "52b9a7c836bbe534f5d21b11f49b931bf59fbabf569cc5c1bf97f129207076be";
@@ -34,15 +34,16 @@ fn module_sidekick_catalog_checksums() {
     assert_eq!(listed, files);
 }
 
-#[test]
-fn module_sidekick_catalog_decodes_both_recorded_replies() {
+pub fn module_sidekick_catalog_decodes_both_recorded_replies(
+    decode: fn(&[u8]) -> Result<CatalogAnswer, crate::client::ClientError>,
+) {
     for name in [
         "catalog-reply.json",
         "catalog-without-default-root-reply.json",
     ] {
         let bytes = sample(name);
         let wire: Value = serde_json::from_slice(&bytes).unwrap();
-        let catalog = crate::transport::decode_tool_catalog(&bytes).unwrap();
+        let catalog = decode(&bytes).unwrap();
         assert_eq!(catalog.tools.len(), 1, "{name}");
         assert_eq!(catalog.tools[0].name, "sidekick", "{name}");
         let guidance = catalog.system_text.unwrap();
@@ -73,9 +74,10 @@ fn sidekick_spec(fixture: &Fixture) -> Value {
     spec
 }
 
-#[tokio::test]
-async fn sidekick_lab_sends_verbatim_guidance_and_records_catalog_facts() {
-    let fixture = Fixture::new();
+pub async fn sidekick_lab_sends_verbatim_guidance_and_records_catalog_facts(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     fs::write(
         fixture.persona.join("first-message.md"),
         "Before guidance\n\n{{ tool_guidance.prefrontal }}\n\nAfter guidance\n",
@@ -106,8 +108,8 @@ async fn sidekick_lab_sends_verbatim_guidance_and_records_catalog_facts() {
     assert_eq!(run["sidekick_guidance_bytes"], text.len());
 }
 
-async fn assert_guidance_refusal(answer: Value, expected: &str) {
-    let fixture = Fixture::new();
+async fn assert_guidance_refusal(install: fn(&mut Client), answer: Value, expected: &str) {
+    let fixture = Fixture::new().with_transport(install);
     let client = fixture
         .run_with(sidekick_spec(&fixture), Ends::LabTools(vec![]), |client| {
             scripted_sidekick(client, answer);
@@ -119,27 +121,25 @@ async fn assert_guidance_refusal(answer: Value, expected: &str) {
     assert!(client.sends.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_missing_system_text() {
+pub async fn sidekick_lab_refuses_missing_system_text(install: fn(&mut Client)) {
     let mut answer = recorded_sidekick_reply();
     answer.as_object_mut().unwrap().remove("system_text");
-    assert_guidance_refusal(answer, "did not return system_text guidance").await;
+    assert_guidance_refusal(install, answer, "did not return system_text guidance").await;
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_empty_guidance_text() {
+pub async fn sidekick_lab_refuses_empty_guidance_text(install: fn(&mut Client)) {
     let mut answer = recorded_sidekick_reply();
     answer["system_text"]["text"] = json!("");
     answer["system_text"]["item_digest"] = json!(catalog::system_text_digest(""));
-    assert_guidance_refusal(answer, "system_text.text guidance is empty").await;
+    assert_guidance_refusal(install, answer, "system_text.text guidance is empty").await;
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_nonmatching_guidance_names() {
+pub async fn sidekick_lab_refuses_nonmatching_guidance_names(install: fn(&mut Client)) {
     for names in [json!(["read"]), json!(["sidekick", "sidekick"])] {
         let mut answer = recorded_sidekick_reply();
         answer["system_text"]["tool_names"] = names;
         assert_guidance_refusal(
+            install,
             answer,
             "system_text.tool_names differs from the served tool",
         )
@@ -147,25 +147,30 @@ async fn sidekick_lab_refuses_nonmatching_guidance_names() {
     }
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_mismatching_item_digest() {
+pub async fn sidekick_lab_refuses_mismatching_item_digest(install: fn(&mut Client)) {
     let mut answer = recorded_sidekick_reply();
     answer["system_text"]["item_digest"] = json!("0".repeat(64));
-    assert_guidance_refusal(answer, "system_text.item_digest does not match its text").await;
+    assert_guidance_refusal(
+        install,
+        answer,
+        "system_text.item_digest does not match its text",
+    )
+    .await;
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_a_reply_missing_item_digest() {
+pub async fn sidekick_lab_refuses_a_reply_missing_item_digest(install: fn(&mut Client)) {
     let mut answer = recorded_sidekick_reply();
     answer["system_text"]
         .as_object_mut()
         .unwrap()
         .remove("item_digest");
-    assert_guidance_refusal(answer, "missing field `item_digest`").await;
+    assert_guidance_refusal(install, answer, "missing field `item_digest`").await;
 }
 
-#[tokio::test]
-async fn sidekick_lab_refuses_every_recorded_default_root_error_verbatim() {
+pub async fn sidekick_lab_refuses_every_recorded_default_root_error_verbatim(
+    install: fn(&mut Client),
+    decode_refusal: fn(&[u8]) -> crate::client::ClientError,
+) {
     for name in [
         "catalog-refusal-no-project.json",
         "catalog-refusal-outside-project.json",
@@ -174,13 +179,11 @@ async fn sidekick_lab_refuses_every_recorded_default_root_error_verbatim() {
     ] {
         let bytes = sample(name);
         let wire: Value = serde_json::from_slice(&bytes).unwrap();
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().with_transport(install);
         let client = fixture
             .run_with(sidekick_spec(&fixture), Ends::LabTools(vec![]), |client| {
                 available_sidekick(client);
-                client.lab_sidekick_answer = Some(Err(
-                    crate::transport::sidekick_catalog_refusal_from_wire(&bytes),
-                ));
+                client.lab_sidekick_answer = Some(Err(decode_refusal(&bytes)));
             })
             .await;
         let run = fixture.output("run.json");

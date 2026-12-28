@@ -3,7 +3,7 @@ use crate::dreamer::git_path::canonicalize_for_git;
 use crate::dreamer::run::tests::{Client, Ends, AFT};
 
 #[path = "session_route_tests.rs"]
-mod session_route_tests;
+pub mod session_route_tests;
 
 fn store(scratch: &Path) -> Arc<ContextDb> {
     Arc::new(ContextDb::create_for_tests(&scratch.join("context.db")).unwrap())
@@ -209,7 +209,7 @@ async fn keeper_asks_for_the_same_confined_reader_in_its_fetch_and_its_plan() {
     }
 }
 
-async fn wire_fixture(two: bool) {
+async fn wire_fixture(two: bool, install: fn(&mut Client)) {
     let scratch = tempfile::tempdir().unwrap();
     let root = canonicalize_for_git(scratch.path()).unwrap();
     let pass = pass(&root, two).await;
@@ -265,7 +265,8 @@ async fn wire_fixture(two: bool) {
     let client = client(
         &["p/a"],
         &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
-    );
+    )
+    .with_transport(install);
     let end = run_session(
         &client,
         db.clone(),
@@ -311,7 +312,7 @@ async fn wire_fixture(two: bool) {
         .trim_end()
         .ends_with("Give every memory above one verdict with `submit`."));
     let system = request.plan.as_ref().unwrap()["system_text_items"][0]["params"]
-        [crate::catalog::DREAMER_TEXT_PARAM]
+        [mc_ports::catalog_definition::DREAMER_TEXT_PARAM]
         .as_str()
         .unwrap();
     assert!(system.contains(if two {
@@ -375,10 +376,13 @@ async fn wire_fixture(two: bool) {
 }
 
 fn check_persona(system: &str, user: &str, two: bool) {
-    const PERSONA: &str = include_str!("../../../../testdata/keeper/persona-26/PERSONA.md");
-    const FIRST: &str = include_str!("../../../../testdata/keeper/persona-26/first-message.md");
-    const OWNER_SYSTEM: &str =
-        include_str!("../../../../profiles/memory-swe/prompts/dreamer/keeper/system.md");
+    const PERSONA: &str =
+        include_str!("../../../../../mc-module/testdata/keeper/persona-26/PERSONA.md");
+    const FIRST: &str =
+        include_str!("../../../../../mc-module/testdata/keeper/persona-26/first-message.md");
+    const OWNER_SYSTEM: &str = include_str!(
+        "../../../../../mc-module/profiles/memory-swe/prompts/dreamer/keeper/system.md"
+    );
     let names = if two {
         "`main/` and `release/v1/`"
     } else {
@@ -434,18 +438,17 @@ fn check_persona(system: &str, user: &str, two: bool) {
     assert_eq!(user.trim_end(), expected.trim_end());
 }
 
-#[tokio::test]
-async fn scheduled_wire_one_line() {
-    wire_fixture(false).await;
+pub async fn scheduled_wire_one_line(install: fn(&mut Client)) {
+    wire_fixture(false, install).await;
 }
 
-#[tokio::test]
-async fn scheduled_wire_two_lines() {
-    wire_fixture(true).await;
+pub async fn scheduled_wire_two_lines(install: fn(&mut Client)) {
+    wire_fixture(true, install).await;
 }
 
-#[tokio::test]
-async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge() {
+pub async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge(
+    install: fn(&mut Client),
+) {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;
     let db = store(scratch.path());
@@ -471,7 +474,8 @@ async fn fallback_that_cannot_fit_does_not_split_or_lose_the_saved_merge() {
             calls,
             Box::new(Ends::Error("lost model")),
         )],
-    );
+    )
+    .with_transport(install);
     client.route_windows.insert("p/b", 1_000);
     let end = run_session(
         &client,
@@ -540,7 +544,9 @@ async fn first_route_halves(resolved: bool) {
     let mut client = client(&["p/a"], &[Ends::Reply("noted")]);
     // Choose a window between the one-block and two-block sizes, with room
     // for the small headers and context of the fixture.
-    let system = include_str!("../../../../profiles/memory-swe/prompts/dreamer/keeper/system.md");
+    let system = include_str!(
+        "../../../../../mc-module/profiles/memory-swe/prompts/dreamer/keeper/system.md"
+    );
     let double = body.repeat(2);
     let counter = crate::count::Counter::for_model(Some("p/a"));
     let chosen = (5_000..200_000)
@@ -733,8 +739,9 @@ async fn backfill_only_reads_visible_project_memories_with_the_configured_model(
     assert_eq!(neighbours(&[1], &rows).related[&1], [2]);
 }
 
-#[tokio::test]
-async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_finalization() {
+pub async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_finalization(
+    install: fn(&mut Client),
+) {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;
     let db = store(scratch.path());
@@ -743,7 +750,7 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
     let plan = reserve(&db, "wait", &pass.project, &pass.folder, day(10), [1, 2])
         .unwrap()
         .remove(0);
-    let before = client(&["p/a"], &[]);
+    let before = client(&["p/a"], &[]).with_transport(install);
     before
         .send_errors
         .lock()
@@ -770,7 +777,8 @@ async fn account_wait_releases_an_unsent_plan_but_leaves_a_paid_submit_for_final
             calls,
             Box::new(Ends::SpentFull(reset, 50)),
         )],
-    );
+    )
+    .with_transport(install);
     let result = run_session(
         &after,
         db.clone(),
@@ -959,8 +967,7 @@ async fn a_run_the_provider_refused_before_any_step_gives_its_slots_back() {
     assert_eq!(counts, (0, 0), "slot rows, charges");
 }
 
-#[tokio::test]
-async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
+pub async fn fallback_sees_only_unjudged_memories_and_carried_facts(install: fn(&mut Client)) {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;
     let db = store(scratch.path());
@@ -980,7 +987,8 @@ async fn fallback_sees_only_unjudged_memories_and_carried_facts() {
             Ends::KeeperTools(calls, Box::new(Ends::Error("broken route"))),
             Ends::Reply("done"),
         ],
-    );
+    )
+    .with_transport(install);
     let result = run_session(
         &client,
         db.clone(),
@@ -1099,8 +1107,7 @@ fn opaque_history_refs_do_not_need_a_separate_session_field() {
     });
 }
 
-#[tokio::test]
-async fn submit_normalization_accepts_history_refs_in_the_keeper() {
+pub async fn submit_normalization_accepts_history_refs_in_the_keeper(install: fn(&mut Client)) {
     for labelled in [false, true] {
         let scratch = tempfile::tempdir().unwrap();
         let root = canonicalize_for_git(scratch.path()).unwrap();
@@ -1149,7 +1156,8 @@ async fn submit_normalization_accepts_history_refs_in_the_keeper() {
         let client = client(
             &["p/a"],
             &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
-        );
+        )
+        .with_transport(install);
         let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
             .await
             .unwrap();
@@ -1188,8 +1196,9 @@ async fn submit_normalization_accepts_history_refs_in_the_keeper() {
     }
 }
 
-#[tokio::test]
-async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names() {
+pub async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names(
+    install: fn(&mut Client),
+) {
     let scratch = tempfile::tempdir().unwrap();
     let root = canonicalize_for_git(scratch.path()).unwrap();
     let pass = pass(&root, false).await;
@@ -1240,7 +1249,8 @@ async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names() {
     let client = client(
         &["p/a"],
         &[Ends::KeeperTools(calls, Box::new(Ends::Reply("done")))],
-    );
+    )
+    .with_transport(install);
     let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
@@ -1270,8 +1280,7 @@ async fn keeper_counts_a_differently_written_ref_as_the_summary_it_names() {
 
 /// The nightly keeper and the lab share the length rule but save verdicts
 /// through different code, so the lab's tests don't cover what is stored here.
-#[tokio::test]
-async fn keeper_stores_a_long_check_as_one_shortened_line() {
+pub async fn keeper_stores_a_long_check_as_one_shortened_line(install: fn(&mut Client)) {
     let tmp = tempfile::tempdir().unwrap();
     let pass = pass(tmp.path(), false).await;
     let db = store(tmp.path());
@@ -1296,7 +1305,8 @@ async fn keeper_stores_a_long_check_as_one_shortened_line() {
             ],
             Box::new(Ends::Reply("done")),
         )],
-    );
+    )
+    .with_transport(install);
     let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options())
         .await
         .unwrap();
@@ -1589,9 +1599,7 @@ async fn keeper_history_searches_of_a_session_share_one_copy_that_ends_with_it()
     assert!(attempt.history_copy().is_closed());
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
+pub async fn deadline_cancels_the_child_and_keeps_its_last_submit(install: fn(&mut Client)) {
     let scratch = tempfile::tempdir().unwrap();
     let pass = pass(scratch.path(), false).await;
     let db = store(scratch.path());
@@ -1606,7 +1614,8 @@ async fn deadline_cancels_the_child_and_keeps_its_last_submit() {
             vec![submit(retire(1, "memory", "2"))],
             Box::new(Ends::HeldResult(entered.clone())),
         )],
-    );
+    )
+    .with_transport(install);
     client.status = Some(cortexkit_role_llm_runner::run::RunStatus::new("active"));
     let submitted = async {
         entered.notified().await;

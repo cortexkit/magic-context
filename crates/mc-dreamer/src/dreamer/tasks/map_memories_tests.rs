@@ -651,7 +651,7 @@ fn the_input_follows_its_frame_line_for_line() {
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -1269,8 +1269,9 @@ async fn an_invalid_final_reply_records_the_attempt_but_still_fails_the_run() {
 /// task reads the store and the checkout, each memory goes to a child of
 /// its own with AFT's reader tools, and each reply's mappings are written
 /// under the run's id.
-#[tokio::test]
-async fn a_due_run_maps_each_memory_in_a_child_of_its_own_through_the_engine() {
+pub async fn a_due_run_maps_each_memory_in_a_child_of_its_own_through_the_engine(
+    assert_stored_run_dropped_kinds: fn(&rusqlite::Connection, i64, &[Option<&str>]),
+) {
     let store = store(&[
         Row {
             content: "Views are built in `src/view.rs`.".into(),
@@ -1307,11 +1308,7 @@ async fn a_due_run_maps_each_memory_in_a_child_of_its_own_through_the_engine() {
         let run = conn
             .query_row("SELECT id FROM dream_task_runs", [], |row| row.get(0))
             .unwrap();
-        crate::app_read::dreamer_tests::assert_stored_run_dropped_kinds(
-            conn,
-            run,
-            &[Some("unreadable")],
-        );
+        assert_stored_run_dropped_kinds(conn, run, &[Some("unreadable")]);
     });
     let sends = ran.client.sends.lock().unwrap();
     assert_eq!(
@@ -1601,7 +1598,7 @@ fn a_run_from_a_worktree_maps_to_files_the_main_checkouts_last_commit_holds() {
 /// its revision raised once ([`crate::replica`]).
 #[test]
 fn applying_queues_one_outbox_row_per_mapped_memory() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let store = store(&[
         row(1),
         row(2),
@@ -1634,7 +1631,7 @@ fn applying_queues_one_outbox_row_per_mapped_memory() {
 
 #[test]
 fn an_attempt_without_a_mapping_queues_only_its_memory_in_the_outbox() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let store = store(&[row(1), row(2)]);
     let batch = store.batches().remove(0);
     let before = store.db.with_connection(|conn| {

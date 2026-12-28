@@ -127,6 +127,7 @@ impl Task for CurateWorkspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "curate_workspace_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

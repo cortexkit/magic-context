@@ -12,7 +12,7 @@ use crate::summary::fit::Window;
 
 #[cfg(unix)]
 #[path = "engine_restart_tests.rs"]
-mod restart_tests;
+pub mod restart_tests;
 
 #[path = "engine_put_aside_tests.rs"]
 mod put_aside_tests;
@@ -20,7 +20,7 @@ mod put_aside_tests;
 const PROJECT: &str = "pj-test";
 /// A folder that exists, for a project whose tasks read none of its files:
 /// a run starts only in a folder that exists.
-pub(super) const FOLDER: &str = env!("CARGO_MANIFEST_DIR");
+pub(super) const FOLDER: &str = env!("MC_MODULE_MANIFEST_DIR");
 
 /// A classify-memories stand-in: `batches` batches, each accepting only the
 /// reply `"ok"` and writing one row naming its run when applied.
@@ -385,9 +385,12 @@ async fn compress_cues_stops_after_two_refused_repairs_and_counts_one_night() {
     assert!(dropped.contains("polarity-missing-mechanism"), "{dropped}");
 }
 
-#[tokio::test]
-async fn compress_cues_reports_written_cues_as_changes_without_undo_history() {
-    use crate::app_read::AppRead;
+pub async fn compress_cues_reports_written_cues_as_changes_without_undo_history(
+    read: fn(
+        std::path::PathBuf,
+    )
+        -> futures_util::future::BoxFuture<'static, (serde_json::Value, serde_json::Value)>,
+) {
     use crate::mural::content_hash;
 
     const CONTENT: &str = "Review staged changes before release.";
@@ -438,10 +441,7 @@ async fn compress_cues_reports_written_cues_as_changes_without_undo_history() {
                 '{\"rows\":[{\"memoryId\":24,\"before\":{\"status\":\"active\",\"content\":\"Old rule\"},\"after\":{\"status\":\"active\",\"content\":\"New rule\"}}]}'
          FROM dream_task_runs WHERE id = 2;",
     )).unwrap();
-    let app = AppRead::new(None, Some(db.path.clone()));
-    app.freeze_clock(Some(1700020002000)).await;
-    let cue_only = app.read("dreamer.run", json!({"id": 1})).await.unwrap();
-    let mixed = app.read("dreamer.run", json!({"id": 2})).await.unwrap();
+    let (cue_only, mixed) = read(db.path.clone()).await;
     db.with_connection(|conn| {
         use crate::memory_writes::person::{plan_run_undo, OwnerRef};
         let owner = OwnerRef {
@@ -658,13 +658,7 @@ impl Batch for JournalingBatch {
     }
 }
 
-#[tokio::test]
-async fn an_applied_memory_task_wakes_its_project() {
-    let test_bus = crate::bus::tests::TestBus::new();
-    let (_dir, db, wakes, mut publisher) = crate::memory_changed::tests::watched(&test_bus);
-    let floor = db
-        .with_connection(|conn| crate::memory_changed::revision(conn))
-        .unwrap();
+pub async fn apply_journaling_task(db: Arc<ContextDb>) -> &'static str {
     let engine = Arc::new(
         Engine::new("this", vec![Box::new(Journaling)])
             .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
@@ -676,17 +670,7 @@ async fn an_applied_memory_task_wakes_its_project() {
         .settled(&engine)
         .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
-    let sent = publisher.round(&db, wakes.take()).await;
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(
-        sent[0].owner,
-        crate::memory_changed::Owner::of("project", PROJECT).unwrap()
-    );
-    assert!(sent[0].revision > floor);
-    assert_eq!(
-        test_bus.notices()[0].0,
-        format!("project:{PROJECT}:{}", sent[0].revision)
-    );
+    PROJECT
 }
 
 #[tokio::test]
@@ -787,7 +771,7 @@ async fn a_settled_attempt_that_spends_the_budget_cannot_send_a_fallback() {
             conn.query_row(
                 "SELECT outcome, input_tokens FROM dream_task_runs",
                 [],
-                |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
+                |row| Ok((row.get(0)?, mc_base::storage_values::read_unsigned(row, 1)?)),
             )
         })
         .unwrap();
@@ -830,7 +814,7 @@ async fn fallback_and_unsuccessful_batches_count_in_the_run_total() {
                 conn.query_row(
                     "SELECT outcome, input_tokens FROM dream_task_runs",
                     [],
-                    |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
+                    |row| Ok((row.get(0)?, mc_base::storage_values::read_unsigned(row, 1)?)),
                 )
             })
             .unwrap();
@@ -862,7 +846,7 @@ async fn account_waits_share_the_scheduled_occurrences_token_budget() {
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    crate::store::read_unsigned::<u64>(row, 1)?,
+                    mc_base::storage_values::read_unsigned::<u64>(row, 1)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -2516,31 +2500,13 @@ async fn a_run_that_panicked_leaves_its_project_free_for_the_next_one() {
     assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_spending_placement_change_ends_the_night_as_a_wait_with_sentence_and_next_slot() {
+pub async fn a_spending_placement_change_ends_the_night_as_a_wait_with_sentence_and_next_slot<
+    C: RunnerClient + Router + Send + Sync + 'static,
+>(
+    cases: Vec<(&str, C)>,
+    observations: impl Fn(&C) -> (usize, bool, bool),
+) {
     use crate::summary::placement;
-    use crate::summary::placement_tests::{run_result as broca_result, PlacementRunner};
-
-    let cases: Vec<(&str, PlacementRunner)> = vec![
-        ("broca direct", PlacementRunner::direct()),
-        ("broca queued", PlacementRunner::queued("placement")),
-        (
-            "broca placement",
-            PlacementRunner::ended(broca_result("placement")),
-        ),
-        (
-            "broca resumed",
-            PlacementRunner::ended(broca_result("resumed")),
-        ),
-        (
-            "thalamus first-question",
-            PlacementRunner::thalamus_delivery("first-question"),
-        ),
-        (
-            "thalamus after-a-pause",
-            PlacementRunner::thalamus_delivery("after-a-pause"),
-        ),
-    ];
     let text = placement::task_error_text();
 
     for (name, runner) in cases {
@@ -2601,31 +2567,25 @@ async fn a_spending_placement_change_ends_the_night_as_a_wait_with_sentence_and_
             failures, 2,
             "{name}: failure count neither incremented nor reset"
         );
-        assert_eq!(client.select_count(), 1, "{name}: no other model selected");
-        assert!(client.cancels.lock().unwrap().is_empty(), "{name}");
-        assert!(
-            client.reports.lock().unwrap().iter().all(|report| {
-                report.outcome == cortexkit_role_routing::report::Outcome::Cancelled
-            }),
-            "{name}"
-        );
+        let (selects, no_cancels, only_cancelled) = observations(&client);
+        assert_eq!(selects, 1, "{name}: no other model selected");
+        assert!(no_cancels, "{name}");
+        assert!(only_cancelled, "{name}");
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_scheduled_slot() {
-    use crate::summary::placement_tests::{run_result as broca_result, PlacementRunner};
-
+pub async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_scheduled_slot<
+    C: RunnerClient + Router + Send + Sync + 'static,
+>(
+    runner: impl Fn() -> C,
+    send_ids: impl Fn(&C) -> Vec<String>,
+) {
     // Both a daily slot far away and a per-minute slot under ten minutes away
     // run at their next scheduled slot, never sooner and never later.
     for schedule_expr in ["0 5 * * *", "* * * * *"] {
         let (_dir, db) = store();
         let engine = engine(1);
-        let client = Arc::new(PlacementRunner::new());
-        client.results.lock().unwrap().extend([
-            Ok(broca_result("placement")),
-            Ok(crate::summary::placement_tests::completed_text_result("ok")),
-        ]);
+        let client = Arc::new(runner());
         engine.see_project(&db, PROJECT, FOLDER, profile(), &Settings::default(), 1);
         make_due(&db);
         db.with_connection(|conn| {
@@ -2647,27 +2607,20 @@ async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_scheduled
             Some(now + 10 * 60_000),
             "not the ten-minute summary floor"
         );
-        assert_eq!(client.sends.lock().unwrap().len(), 1);
+        assert_eq!(send_ids(&client).len(), 1);
 
         // Asking again before the next slot sends nothing.
         DispatchFence::tick(&engine, &db, &client, &Settings::default(), now_ms())
             .settled(&engine)
             .await;
-        assert_eq!(
-            client.sends.lock().unwrap().len(),
-            1,
-            "not before next slot"
-        );
+        assert_eq!(send_ids(&client).len(), 1, "not before next slot");
 
         // At the next slot a fresh request with a new id goes out.
         DispatchFence::tick(&engine, &db, &client, &Settings::default(), expected_slot)
             .settled(&engine)
             .await;
-        let sends = client.sends.lock().unwrap();
+        let sends = send_ids(&client);
         assert_eq!(sends.len(), 2, "next scheduled run sends ({schedule_expr})");
-        assert_ne!(
-            sends[0].1.send_id, sends[1].1.send_id,
-            "fresh send id at next slot"
-        );
+        assert_ne!(sends[0], sends[1], "fresh send id at next slot");
     }
 }

@@ -101,8 +101,14 @@ fn a_verified_memory_records_time_commit_and_the_named_files_as_its_mapping() {
     assert!(live[0].confirmation.is_some());
 }
 
-#[test]
-fn a_confirmation_without_usable_cites_counts_as_a_skip_and_says_why() {
+pub fn a_confirmation_without_usable_cites_counts_as_a_skip_and_says_why(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let fixture = fixture();
     let batch = plan_one(&fixture);
     let applied = fixture.apply(
@@ -114,7 +120,7 @@ fn a_confirmation_without_usable_cites_counts_as_a_skip_and_says_why() {
     );
     assert_eq!((applied.proposed, applied.applied), (2, 0));
     fixture.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+        assert_run_dropped_kinds(
             conn,
             "verify-memories",
             &applied,
@@ -1031,7 +1037,7 @@ fn undoing_a_verify_run_puts_back_its_rows_and_the_mappings_it_replaced() {
 /// ([`crate::replica`]).
 #[test]
 fn each_verdict_queues_one_outbox_row_per_memory() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     for reply in [
         r#"<verified id="1" files="src/live.rs" cites="src/live.rs:1-1"/>
 <skip id="2" reason="code can't decide it"/>"#,

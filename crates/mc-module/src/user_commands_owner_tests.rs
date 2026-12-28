@@ -2486,7 +2486,7 @@ async fn owner_commands_record_v11_samples() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
-    for (name, body) in crate::dreamer::tasks::keeper::proposals::tests::answer_samples() {
+    for (name, body) in crate::dreamer_joined_tests::keeper_proposals_tests::answer_samples() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }

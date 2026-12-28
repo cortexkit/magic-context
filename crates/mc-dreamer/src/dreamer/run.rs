@@ -271,7 +271,7 @@ enum AttemptError {
 }
 
 /// Run `task` once.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn run<C: RunnerClient + Router>(
     client: &C,
     job: &TaskRun<'_>,
@@ -1595,6 +1595,7 @@ pub fn child_session(run_id: &str, attempt: usize, retry: usize) -> String {
     format!("{CHILD}:{run_id}:{attempt}.{retry}")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "run_tests.rs"]
-pub(super) mod tests;
+pub mod tests;

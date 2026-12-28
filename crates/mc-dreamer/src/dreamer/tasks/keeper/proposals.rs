@@ -17,45 +17,45 @@ use crate::memory_categories::Categories;
 use crate::memory_profile::visibility::Reader;
 use crate::summary::two_pass::envelope::end_of_date_ms;
 
-pub(crate) const OTHER_COMPUTER: &str = "the keeper for this project runs on another computer";
+pub const OTHER_COMPUTER: &str = "the keeper for this project runs on another computer";
 
 fn printed_call(action: &str, memory: i64, number: i64) -> Value {
     json!({"action": action, "content": "", "category": "", "ids": [memory, number]})
 }
 
-pub(crate) fn accept_call(memory: i64, proposal: i64) -> Value {
+pub fn accept_call(memory: i64, proposal: i64) -> Value {
     printed_call("accept", memory, proposal)
 }
 
-pub(crate) fn keep_call(memory: i64, proposal: i64) -> Value {
+pub fn keep_call(memory: i64, proposal: i64) -> Value {
     printed_call("keep", memory, proposal)
 }
 
-pub(crate) fn restore_call(memory: i64, revision: i64) -> Value {
+pub fn restore_call(memory: i64, revision: i64) -> Value {
     printed_call("restore", memory, revision)
 }
 
-pub(crate) struct Policy<'a> {
-    pub(crate) today: NaiveDate,
-    pub(crate) now: i64,
-    pub(crate) lines: Option<&'a Lines>,
+pub struct Policy<'a> {
+    pub today: NaiveDate,
+    pub now: i64,
+    pub lines: Option<&'a Lines>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Access<'a> {
-    pub(crate) reader: &'a Reader,
-    pub(crate) categories: &'a Categories,
+pub struct Access<'a> {
+    pub reader: &'a Reader,
+    pub categories: &'a Categories,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Proposal {
-    pub(super) number: i64,
-    pub(super) memory: i64,
+pub struct Proposal {
+    pub number: i64,
+    pub memory: i64,
     revision: i64,
     survivor: Option<(i64, i64)>,
     kind: String,
-    pub(super) payload: String,
-    pub(super) evidence: String,
+    pub payload: String,
+    pub evidence: String,
     watched: String,
 }
 
@@ -118,7 +118,7 @@ fn open(
 /// The daily keeper list carries only a proposal's short fields, so `get`
 /// shows the rest: the proposed text or merge target, the evidence with its
 /// refs and prose, and the exact calls that accept or decline it.
-pub(crate) fn describe_open(
+pub fn describe_open(
     conn: &Connection,
     project: &str,
     memory: i64,
@@ -272,10 +272,10 @@ fn eligible(
 }
 
 /// A proposal whose stored rows all passed the checks an answer makes.
-pub(super) struct Answerable {
+pub struct Answerable {
     pub(super) source: Row,
     pub(super) survivor: Option<Row>,
-    pub(super) verdict: Verdict,
+    pub verdict: Verdict,
     watched: Vec<WatchedFile>,
 }
 
@@ -355,7 +355,7 @@ pub(super) fn answerable(
 
 /// What happened since the review that ends a proposal without an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Outdated {
+pub enum Outdated {
     WatchedFile,
     EndDate,
 }
@@ -374,11 +374,7 @@ impl Answerable {
 
 /// Close an outdated proposal. After a passed end date the memory itself is
 /// due for another look; after a file change its watches already make it due.
-pub(super) fn supersede(
-    tx: &Transaction<'_>,
-    p: &Proposal,
-    outdated: Outdated,
-) -> Result<(), String> {
+pub fn supersede(tx: &Transaction<'_>, p: &Proposal, outdated: Outdated) -> Result<(), String> {
     close(tx, p.number, "superseded")?;
     if outdated == Outdated::EndDate {
         tx.execute(
@@ -405,7 +401,7 @@ fn close(tx: &Transaction<'_>, proposal: i64, status: &str) -> Result<(), String
 
 /// Keep a memory as it is, in the write transaction the caller found it in,
 /// and commit it.
-pub(crate) fn keep(
+pub fn keep(
     tx: Transaction<'_>,
     project: &str,
     memory: i64,
@@ -471,7 +467,7 @@ pub(crate) fn keep(
 
 /// Accept a proposal, in the write transaction the caller found its memory
 /// in, and commit it.
-pub(crate) fn accept(
+pub fn accept(
     tx: Transaction<'_>,
     project: &str,
     memory: i64,
@@ -621,7 +617,7 @@ fn watches(
 ///
 /// The files are read and hashed while the store is free for others, and only
 /// a night that found a changed one writes.
-pub(crate) fn recheck_watches(
+pub fn recheck_watches(
     db: &ContextDb,
     project: &str,
     lines: Option<&Lines>,
@@ -654,10 +650,7 @@ pub(crate) fn recheck_watches(
     })
 }
 
-#[cfg(test)]
-#[path = "proposals_tests.rs"]
-pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "siblings_tests.rs"]
-pub(super) mod siblings_tests;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+#[path = "proposals_fixture_tests.rs"]
+pub mod tests;

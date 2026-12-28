@@ -19,7 +19,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn summary(self) -> &'static str {
+    pub fn summary(self) -> &'static str {
         match self {
             Self::Changed => "It changed after the dreamer read it.",
             Self::Gone => "It is no longer an active memory here.",
@@ -59,13 +59,13 @@ impl Dropped {
         Self::Text(text.into())
     }
 
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         match self {
             Self::Classified { text, .. } | Self::Text(text) => text,
         }
     }
 
-    pub(crate) fn kind(&self) -> Option<Kind> {
+    pub fn kind(&self) -> Option<Kind> {
         match self {
             Self::Classified { kind, .. } => Some(*kind),
             Self::Text(_) => None,

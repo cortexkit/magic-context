@@ -313,6 +313,7 @@ mod tests {
             root.join("../mc-search/src"),
             root.join("../mc-view/src"),
             root.join("../mc-summary/src"),
+            root.join("../mc-dreamer/src"),
             module.join("src"),
             module.join("tests"),
         ];

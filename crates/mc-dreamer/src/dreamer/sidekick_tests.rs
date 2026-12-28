@@ -5,7 +5,11 @@ macro_rules! sample {
     ($name:literal) => {
         (
             $name,
-            include_bytes!(concat!("../../testdata/sidekick-module-stop-v1/", $name)).as_slice(),
+            include_bytes!(concat!(
+                "../../../mc-module/testdata/sidekick-module-stop-v1/",
+                $name
+            ))
+            .as_slice(),
         )
     };
 }

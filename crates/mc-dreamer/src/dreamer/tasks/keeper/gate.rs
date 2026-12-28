@@ -8,15 +8,15 @@ use serde_json::Value;
 use super::lines::{Line, Lines};
 use super::mirror::WatchedFile;
 use crate::dreamer::tasks::{directive::PROJECT_RULES, verify::manifest::js_trim};
-pub(crate) use crate::memory_categories::{
+pub use crate::memory_categories::{
     keeper_categories as categories, keeper_declaration as declaration,
 };
 use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
 
 /// The coding pack's, for tests of projects that have that pack.
-#[cfg(test)]
-pub(crate) fn coding_categories() -> &'static [String] {
+#[cfg(any(test, feature = "test-support"))]
+pub fn coding_categories() -> &'static [String] {
     static CATEGORIES: std::sync::LazyLock<Vec<String>> =
         std::sync::LazyLock::new(|| categories(&crate::memory_profile::bundled_swe().unwrap()));
     &CATEGORIES
@@ -57,11 +57,11 @@ impl Kind {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Verdict {
+pub struct Verdict {
     pub(crate) id: i64,
     #[serde(rename = "verdict")]
     pub(crate) kind: Kind,
-    pub(crate) confidence: u8,
+    pub confidence: u8,
     pub(crate) note: String,
     pub(crate) into: Option<i64>,
     pub(crate) new_text: Option<String>,
@@ -123,12 +123,12 @@ impl Refusal {
     }
 }
 
-pub(crate) struct Row {
+pub struct Row {
     pub(crate) memory: MemoryRow,
-    pub(crate) protected: bool,
+    pub protected: bool,
     pub(crate) source_branch: Option<String>,
     pub(crate) expires_at: Option<i64>,
-    pub(crate) open_proposal: bool,
+    pub open_proposal: bool,
 }
 
 /// A keeper can only inspect a row of its own project. Return `None` for a
@@ -148,7 +148,7 @@ pub(super) fn readable(
     .optional()
 }
 
-pub(super) fn row(
+pub fn row(
     conn: &Connection,
     project: &str,
     id: i64,
@@ -188,7 +188,7 @@ pub(super) fn stored_row(conn: &Connection, id: i64) -> rusqlite::Result<Option<
 }
 
 impl Row {
-    pub(crate) fn active(&self, project: &str, now: i64) -> bool {
+    pub fn active(&self, project: &str, now: i64) -> bool {
         self.memory.is_project_owned_by(project)
             && self.memory.status == "active"
             && self.memory.superseded_by_memory_id.is_none()
@@ -201,7 +201,7 @@ impl Row {
     }
 }
 
-pub(crate) fn watched_unchanged(watched: &[WatchedFile], lines: Option<&Lines>) -> bool {
+pub fn watched_unchanged(watched: &[WatchedFile], lines: Option<&Lines>) -> bool {
     let shown = lines.map_or(&[][..], |lines| lines.shown.as_slice());
     watched.iter().all(|file| file.unchanged(shown))
 }

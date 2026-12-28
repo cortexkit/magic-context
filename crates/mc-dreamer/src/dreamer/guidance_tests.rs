@@ -15,22 +15,22 @@ use crate::workspace_members::{Member, WorkspaceMembers};
 const SAMPLES: &[(&str, &str)] = &[
     (
         "no_file.json",
-        include_str!("../../testdata/workspace-document-v1/no_file.json"),
+        include_str!("../../../mc-module/testdata/workspace-document-v1/no_file.json"),
     ),
     (
         "no_root.json",
-        include_str!("../../testdata/workspace-document-v1/no_root.json"),
+        include_str!("../../../mc-module/testdata/workspace-document-v1/no_root.json"),
     ),
     (
         "refused.json",
-        include_str!("../../testdata/workspace-document-v1/refused.json"),
+        include_str!("../../../mc-module/testdata/workspace-document-v1/refused.json"),
     ),
     (
         "served.json",
-        include_str!("../../testdata/workspace-document-v1/served.json"),
+        include_str!("../../../mc-module/testdata/workspace-document-v1/served.json"),
     ),
 ];
-const SUMS: &str = include_str!("../../testdata/workspace-document-v1/SHA256SUMS");
+const SUMS: &str = include_str!("../../../mc-module/testdata/workspace-document-v1/SHA256SUMS");
 
 fn sample(name: &str) -> Value {
     let (_, text) = SAMPLES

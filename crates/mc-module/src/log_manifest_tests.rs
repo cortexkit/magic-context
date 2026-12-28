@@ -13,6 +13,7 @@ const CRATES: &[&str] = &[
     "mc-search",
     "mc-view",
     "mc-summary",
+    "mc-dreamer",
 ];
 
 fn copy_sources(src: &Path, dst: &Path, crate_root: bool) {

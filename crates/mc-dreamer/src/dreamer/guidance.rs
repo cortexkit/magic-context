@@ -6,8 +6,8 @@
 //! the line.
 //!
 //! The engine asks core once per curate run, before the run is planned,
-//! with `persona.workspace_document` on the `prefrontal` management surface
-//! ([`crate::prefrontal`]). Core reads the file afresh on every call. A run
+//! with `persona.workspace_document` on the `prefrontal` management surface.
+//! Core reads the file afresh on every call. A run
 //! shows the guidance only when core serves it (`served`) and its audience
 //! includes head agents ([`HEAD`]): curate keeps the memories head agents
 //! read beside it. In every other case (the workspace has no root folder or
@@ -247,7 +247,7 @@ pub(crate) async fn for_run<C: RunnerClient>(
 
 /// The guidance a replay shows for `text`, as if core had served it to head
 /// agents: the same rules as a run's, for a request written from a file.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn served(text: &str) -> Result<String, String> {
     shown(Reply::Document(Document::Served {
         workspace_id: "(replay)".to_owned(),

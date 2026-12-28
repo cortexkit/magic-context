@@ -8,27 +8,27 @@ use serde_json::{json, Value};
 use super::{offers, page, proposals, session::display};
 use crate::{context_db::ContextDb, docs_proposals, summary::two_pass::envelope::end_of_date_ms};
 
-pub(crate) const EVENT_NAME: &str = "memory_keeper_list";
-pub(crate) const EVENT_VERSION: u32 = 1;
+pub const EVENT_NAME: &str = "memory_keeper_list";
+pub const EVENT_VERSION: u32 = 1;
 const MAX_BODY_BYTES: usize = 24 * 1024;
 
-pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
+pub fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
     subc_protocol::manifest::EventDeclaration::new(EVENT_NAME, EVENT_VERSION)
         .with_headers(docs_proposals::EVENT_HEADERS.map(str::to_owned).into())
         .with_summary(Some("the daily list of memory suggestions is ready".into()))
 }
 
 #[derive(Debug)]
-pub(crate) struct Event {
-    pub(crate) project: String,
+pub struct Event {
+    pub project: String,
     date: String,
-    pub(crate) body: String,
-    pub(crate) digest: String,
+    pub body: String,
+    pub digest: String,
     pub(crate) publication_state: String,
 }
 
 impl Event {
-    pub(crate) fn key(&self) -> String {
+    pub fn key(&self) -> String {
         format!("{}:{}", self.project, self.date)
     }
 }
@@ -45,7 +45,7 @@ fn event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
 
 const EVENT_COLUMNS: &str = "project_id, list_date, body, body_digest, publication_state";
 
-pub(crate) fn by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<Event>> {
+pub fn by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<Event>> {
     let Some((project, date)) = key.rsplit_once(':') else {
         return Ok(None);
     };
@@ -60,11 +60,7 @@ pub(crate) fn by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<Ev
     .optional()
 }
 
-pub(crate) fn unpublished(
-    conn: &Connection,
-    limit: usize,
-    now: i64,
-) -> rusqlite::Result<Vec<Event>> {
+pub fn unpublished(conn: &Connection, limit: usize, now: i64) -> rusqlite::Result<Vec<Event>> {
     // Lists record the day, not the time they were made ready to send. A new
     // list on the restore day also waits, but remains readable meanwhile.
     let cutoff = mc_db::restored_notices::held_before(conn, now)?;
@@ -78,7 +74,7 @@ pub(crate) fn unpublished(
     .collect()
 }
 
-pub(crate) fn mark_published(conn: &Connection, sent: &Event) -> rusqlite::Result<()> {
+pub fn mark_published(conn: &Connection, sent: &Event) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE keeper_daily_lists SET publication_state='published'
           WHERE project_id=?1 AND list_date=?2 AND publication_state='pending'
@@ -385,7 +381,7 @@ fn put_on_list(
 
 /// Count proposals an agent read outside the daily body as listed on `date`,
 /// so the next bodies don't bring them again before their seven days are over.
-pub(super) fn mark_read(
+pub fn mark_read(
     tx: &Transaction<'_>,
     project: &str,
     shown: &[i64],
@@ -423,12 +419,7 @@ pub(super) fn mark_read(
 
 /// Seal even an empty pass date so late finalizations cannot reopen it. The
 /// item assignments and re-ask date are committed with the exact body bytes.
-pub(crate) fn seal(
-    db: &ContextDb,
-    project: &str,
-    date: NaiveDate,
-    listed: bool,
-) -> Result<(), String> {
+pub fn seal(db: &ContextDb, project: &str, date: NaiveDate, listed: bool) -> Result<(), String> {
     let day = date;
     let date = date.to_string();
     db.with_connection(|conn| {
@@ -487,7 +478,7 @@ pub(crate) fn seal_earlier(db: &ContextDb, project: &str, date: NaiveDate) -> Re
 }
 
 /// Publish-ready work is independent of model scheduling or project setup.
-pub(crate) fn on_tick(
+pub fn on_tick(
     db: &ContextDb,
     date: NaiveDate,
     listed: impl Fn(&str) -> bool,
@@ -524,6 +515,7 @@ pub(crate) fn on_tick(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "daily_list_tests.rs"]
-mod tests;
+pub mod tests;

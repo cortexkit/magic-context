@@ -77,7 +77,7 @@ pub(crate) fn parse_cites(raw: &str) -> Result<Vec<Span>, String> {
 
 /// One cited span as the module read it at a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Cited {
+pub struct Cited {
     /// The file's path from the repository's top.
     pub path: String,
     pub start: usize,
@@ -96,7 +96,7 @@ impl Cited {
 /// The evidence a confirmation rests on: the commit it read and the spans
 /// it cited there, with the `derive` that computed any number.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Confirmation {
+pub struct Confirmation {
     pub commit: String,
     pub spans: Vec<Cited>,
     pub derive: Option<String>,
@@ -105,7 +105,7 @@ pub(crate) struct Confirmation {
 impl Confirmation {
     /// The evidence as stored under [`STORED_KEY`], for a confirmation made
     /// at `verified_at`.
-    pub(crate) fn json(&self, verified_at: i64) -> Value {
+    pub fn json(&self, verified_at: i64) -> Value {
         let mut stored = json!({
             "verifiedAt": verified_at,
             "commit": self.commit,
@@ -165,7 +165,7 @@ impl Confirmation {
 /// with cited lines: it keeps evidence for the confirmation its
 /// `dreamerVerifiedAt` stamp records. A confirmation without them counts as
 /// never made wherever the module shows whether a memory is verified.
-pub(crate) fn cites_its_confirmation(metadata_json: Option<&str>) -> bool {
+pub fn cites_its_confirmation(metadata_json: Option<&str>) -> bool {
     let Some(metadata) = metadata_json.and_then(|text| serde_json::from_str::<Value>(text).ok())
     else {
         return false;

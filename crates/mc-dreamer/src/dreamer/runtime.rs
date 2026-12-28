@@ -20,18 +20,18 @@ pub fn build() -> std::io::Result<Runtime> {
 /// Run an I/O operation on its owning runtime, even when maintenance
 /// calls it. Unbound clients (such as test doubles) use the caller's runtime.
 #[derive(Clone, Default)]
-pub(crate) struct OnRuntime(Option<Handle>);
+pub struct OnRuntime(Option<Handle>);
 
 impl OnRuntime {
-    pub(crate) fn current() -> Self {
+    pub fn current() -> Self {
         Self(Some(Handle::current()))
     }
 
-    pub(crate) fn try_current() -> Self {
+    pub fn try_current() -> Self {
         Self(Handle::try_current().ok())
     }
 
-    pub(crate) async fn run<F>(&self, operation: F) -> Result<F::Output, JoinError>
+    pub async fn run<F>(&self, operation: F) -> Result<F::Output, JoinError>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,

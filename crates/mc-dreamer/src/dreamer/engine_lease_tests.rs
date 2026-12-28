@@ -597,7 +597,7 @@ async fn a_capped_batch_cannot_commit_skip_bookkeeping_after_lease_loss() {
         let count = db
             .with_connection(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM memories", [], |row| {
-                    crate::store::read_unsigned::<usize>(row, 0)
+                    mc_base::storage_values::read_unsigned::<usize>(row, 0)
                 })
             })
             .unwrap();
@@ -841,7 +841,7 @@ fn lift(
     let engine = engine(db, task, leases, clock);
     engine.see_workspace(PROJECT, Some(workspace));
     let mut client = Client::new(&["p/a"], &vec![Ends::Reply("ok"); batches]);
-    client.entorhinal = Some(crate::ports_joined_tests::workspace_members::answer(
+    client.entorhinal = Some(mc_summary::summary::workspace_fixture::answer(
         &[(workspace, "CortexKit")],
         &[
             (PROJECT, "lease", Some(workspace), "local"),

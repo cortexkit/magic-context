@@ -9,7 +9,7 @@ use crate::dreamer::checkout::tests::Repo;
 use crate::dreamer::store;
 use crate::memory_profile::prompt_profile;
 
-pub(crate) const PROJECT: &str = "pj-docs";
+pub const PROJECT: &str = "pj-docs";
 pub(crate) const TASK: &str = "swe:maintain-docs";
 
 pub(crate) const ARCHITECTURE: &str = "# Architecture\n\n## Core\nThe parser lives in src/parser.rs.\n\n## Guard\n<!-- mc:protected START hand-authored -->\nHand authored\n<!-- mc:protected END -->\n";
@@ -17,7 +17,7 @@ pub(crate) const STRUCTURE: &str = "# Structure\n\n## Layout\nsrc/ holds the cod
 
 /// A project whose main checkout is a git repository, and a store with the
 /// task's schedule row.
-pub(crate) struct Fixture {
+pub struct Fixture {
     pub repo: Repo,
     _dir: tempfile::TempDir,
     pub db: ContextDb,
@@ -43,7 +43,7 @@ impl Fixture {
     }
 
     /// Both documents and a parser.
-    pub(crate) fn documented() -> Self {
+    pub fn documented() -> Self {
         Self::new(&[
             ("ARCHITECTURE.md", ARCHITECTURE),
             ("STRUCTURE.md", STRUCTURE),
@@ -97,7 +97,7 @@ impl Fixture {
         }
     }
 
-    pub(crate) fn batch(&self) -> Box<DocsBatch> {
+    pub fn batch(&self) -> Box<DocsBatch> {
         match self.plan() {
             Planned::Batch(batch) => batch,
             Planned::Skip(reason) | Planned::Blocked(reason) => {
@@ -130,7 +130,7 @@ impl Fixture {
 
     /// Apply `answer` to `batch` as the engine does: in one transaction,
     /// then what follows it.
-    pub(crate) fn apply(&self, batch: &DocsBatch, answer: &Value) -> Applied {
+    pub fn apply(&self, batch: &DocsBatch, answer: &Value) -> Applied {
         let applied = self.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
             let applied = batch
@@ -143,7 +143,7 @@ impl Fixture {
         applied
     }
 
-    pub(crate) fn proposal(&self, id: i64) -> proposals::Proposal {
+    pub fn proposal(&self, id: i64) -> proposals::Proposal {
         self.db
             .with_connection(|conn| proposals::by_id(conn, id))
             .unwrap()
@@ -169,7 +169,7 @@ pub(crate) fn replacement() -> Value {
 }
 
 /// A change the documents name, recorded from the first commit.
-pub(crate) fn changed(fixture: &Fixture) {
+pub fn changed(fixture: &Fixture) {
     fixture.record(&fixture.head());
     fixture
         .repo
@@ -329,13 +329,16 @@ fn the_request_fills_the_frames_byte_for_byte() {
     // The system prompt is the profile's, with the answer frame in it.
     assert_eq!(
         batch.system(),
-        include_str!("../../../testdata/memory_profile/today/dreamer/maintain-docs.system.md")
+        include_str!(
+            "../../../../mc-module/testdata/memory_profile/today/dreamer/maintain-docs.system.md"
+        )
     );
     // The message: the frame's lines, filled. A document that exists shows
     // its text; one that doesn't, the frame's missing form.
-    let frame: Vec<&str> = include_str!("../../../frames/dreamer/maintain-docs.input.md")
-        .lines()
-        .collect();
+    let frame: Vec<&str> =
+        include_str!("../../../../mc-module/frames/dreamer/maintain-docs.input.md")
+            .lines()
+            .collect();
     let change_set::Outcome::Changes(changes) = change_set::build(
         fixture.repo.path(),
         &change_set::Range {
@@ -363,10 +366,12 @@ fn the_request_fills_the_frames_byte_for_byte() {
     ]
     .join("\n");
     assert_eq!(frame.len(), 10, "the frame's shape this test reads");
-    let user = include_str!("../../../profiles/memory-swe/prompts/dreamer/maintain-docs/user.md")
-        .trim_end_matches('\n')
-        .replace("⟦projectIdentity⟧", PROJECT)
-        .replace("⟦mc:maintain-docs.input⟧", &input);
+    let user = include_str!(
+        "../../../../mc-module/profiles/memory-swe/prompts/dreamer/maintain-docs/user.md"
+    )
+    .trim_end_matches('\n')
+    .replace("⟦projectIdentity⟧", PROJECT)
+    .replace("⟦mc:maintain-docs.input⟧", &input);
     assert_eq!(batch.message(), user);
     assert!(changes.contains("src/parser.rs"));
     assert_eq!(
@@ -598,8 +603,14 @@ fn an_answer_whose_changes_all_fail_proposes_nothing_and_moves_the_watermark() {
     assert_eq!(fixture.commit_recorded(), Some(fixture.head()));
 }
 
-#[test]
-fn documents_that_changed_while_the_run_read_them_propose_nothing_and_keep_the_watermark() {
+pub fn documents_that_changed_while_the_run_read_them_propose_nothing_and_keep_the_watermark(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let fixture = Fixture::documented();
     changed(&fixture);
     let recorded = fixture.commit_recorded();
@@ -615,12 +626,7 @@ fn documents_that_changed_while_the_run_read_them_propose_nothing_and_keep_the_w
     );
     assert_eq!(fixture.pending(), None);
     fixture.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-            conn,
-            KIND,
-            &applied,
-            &[Some("changed")],
-        );
+        assert_run_dropped_kinds(conn, KIND, &applied, &[Some("changed")]);
     });
     assert_eq!(fixture.commit_recorded(), recorded);
 }

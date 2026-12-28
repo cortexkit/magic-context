@@ -75,7 +75,7 @@ pub(crate) fn main_checkout(folder: &Path) -> Result<PathBuf, String> {
 /// When none of the recorded folders exists any more, the first is returned
 /// as it is: a task that needs it checks that the folder exists before it
 /// starts. `None` only when `roots` is empty.
-pub(crate) fn project_folder(roots: &[String]) -> Option<String> {
+pub fn project_folder(roots: &[String]) -> Option<String> {
     project_folder_outside(
         roots,
         crate::storage_paths::cortexkit_data_root().as_deref(),
@@ -226,6 +226,7 @@ impl Refs {
         for name in named {
             let Some(commit) = self.heads.get(name).or_else(|| self.origin.get(name)) else {
                 tracing::info!(
+                    target: "mc_module::dreamer::branches",
                     branch = %name,
                     path = %repo.display(),
                     "ck-mc: dreamer: live branch is not a branch of the repository; it is left out"
@@ -509,6 +510,7 @@ impl Drop for Copy {
         if let Err(error) = std::fs::remove_dir_all(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
+                    target: "mc_module::dreamer::branches",
                     path = %self.path.display(),
                     %error,
                     "ck-mc: dreamer: removing the copy failed"

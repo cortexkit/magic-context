@@ -191,7 +191,7 @@ fn manifest(entries: &[(i64, &str)]) -> String {
 }
 
 fn file(path: &str) -> String {
-    std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap()
+    std::fs::read_to_string(PathBuf::from(env!("MC_MODULE_MANIFEST_DIR")).join(path)).unwrap()
 }
 
 #[test]
@@ -608,8 +608,14 @@ fn lifting_a_memory_closes_only_its_pending_classification_item() {
     assert_eq!(items, [(1, "scored".into()), (2, "pending".into())]);
 }
 
-#[test]
-fn a_move_whose_text_the_workspace_already_holds_is_refused() {
+pub fn a_move_whose_text_the_workspace_already_holds_is_refused(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = store(&[
         row(1),
         row(2),
@@ -640,12 +646,7 @@ fn a_move_whose_text_the_workspace_already_holds_is_refused() {
         ["memory 1's text already exists at the workspace level as memory 3"]
     );
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-            conn,
-            KIND,
-            &applied,
-            &[Some("duplicate")],
-        );
+        assert_run_dropped_kinds(conn, KIND, &applied, &[Some("duplicate")]);
     });
     assert_eq!(store.placed(1).0, "project");
     assert_eq!(store.placed(2).0, "workspace");
@@ -692,7 +693,7 @@ fn a_memory_changed_after_the_batch_read_it_is_not_moved() {
 /// ([`crate::replica`]).
 #[test]
 fn a_lift_queues_one_outbox_row_for_the_moved_memory() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     let store = store(&[row(1), row(2)]);
     let (_, batches) = store.plan(&three());
     let before = store.db.with_connection(|conn| {

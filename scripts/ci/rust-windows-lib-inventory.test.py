@@ -42,7 +42,7 @@ class InventoryTests(unittest.TestCase):
                 test: {"ignored": ignored, "filter-match": {"status": "matches" if test in selected else "mismatch"}}
                 for test, ignored in self.names.items() if packages[test] == package
             },
-        } for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-module")}}))
+        } for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-dreamer", "mc-module")}}))
 
     def test_exact_disjoint_inventory_preserves_ignored_names(self):
         self.write_selection("lib-1", {"a", "probe"})
@@ -343,7 +343,7 @@ def windows_fixture(root, scratch):
     bin_dir.mkdir()
     compiler_dir = scratch / "compiler tools"
     compiler_dir.mkdir()
-    for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-module"):
+    for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-dreamer", "mc-module"):
         (checkout / "crates" / package).mkdir(parents=True)
     (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
 
@@ -411,7 +411,7 @@ fi
     # The probes take each test's library from the inventory, so the fixture
     # spreads the names that the script lists over two of them.
     script = (checkout / "scripts/ci/rust-windows-lib-probes.sh").read_text(encoding="utf-8")
-    suites = {package: {"binary-path": "none", "testcases": {}} for package in ("mc-base", "mc-ports", "mc-search", "mc-view", "mc-summary")}
+    suites = {package: {"binary-path": "none", "testcases": {}} for package in ("mc-base", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-dreamer")}
     for package, chosen in (("mc-module", False), ("mc-db", True)):
         program = Path(env["PATH"].split(os.pathsep)[0]) / (package.replace("-", "_") + "-0a1b2c3d4e5f6071.exe")
         names = [name for name in re.findall(r"^probe \S+ \S+ (\S+)", script, re.M) if name.startswith("context_db::") == chosen]
@@ -434,7 +434,7 @@ class FreshCheckoutTests(unittest.TestCase):
             checkout, env, stub = windows_fixture(root, Path(scratch))
             crates = (checkout / "crates").resolve()
             env |= {"MC_WINDOWS_TEST_CRATES": str(crates), "MC_WINDOWS_TEST_HOME": scratch}
-            for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-module"):
+            for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-view", "mc-summary", "mc-dreamer", "mc-module"):
                 program = package.replace("-", "_") + "-0123456789abcdef.exe"
                 stub(program, 'printf "ran\\n"\n')
                 for folder in ("mc-base", "mc-module"):

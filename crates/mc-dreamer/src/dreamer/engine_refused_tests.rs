@@ -17,7 +17,7 @@ use crate::memory_profile::MemoryContext;
 use crate::summary::fit::Window;
 
 const PROJECT: &str = "pj-refused";
-const FOLDER: &str = env!("CARGO_MANIFEST_DIR");
+const FOLDER: &str = env!("MC_MODULE_MANIFEST_DIR");
 
 /// A task of `kind` whose one batch records, in a table of its own, the run
 /// that applied it.
@@ -96,7 +96,7 @@ fn store() -> (tempfile::TempDir, Arc<ContextDb>) {
 /// the profile choice give it.
 fn context(domain: Option<&str>) -> MemoryContext {
     let records: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-        "../../testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
+        "../../../mc-module/testdata/entorhinal-memory/pre-1.4/memory-context-v1/context-project.json"
     ))
     .unwrap();
     let mut result = records[0]["reply"]["result"].clone();

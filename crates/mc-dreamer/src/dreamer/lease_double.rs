@@ -21,51 +21,52 @@ use super::lease::{
 pub(crate) const SAMPLES: [(&str, &str); 11] = [
     (
         "ack.json",
-        include_str!("../../testdata/role-lease-v1.5/ack.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/ack.json"),
     ),
     (
         "handback.json",
-        include_str!("../../testdata/role-lease-v1.5/handback.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/handback.json"),
     ),
     (
         "holding.json",
-        include_str!("../../testdata/role-lease-v1.5/holding.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/holding.json"),
     ),
     (
         "hub-first-take.json",
-        include_str!("../../testdata/role-lease-v1.5/hub-first-take.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/hub-first-take.json"),
     ),
     (
         "lapsed.json",
-        include_str!("../../testdata/role-lease-v1.5/lapsed.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/lapsed.json"),
     ),
     (
         "local-after-hub.json",
-        include_str!("../../testdata/role-lease-v1.5/local-after-hub.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/local-after-hub.json"),
     ),
     (
         "not-holding.json",
-        include_str!("../../testdata/role-lease-v1.5/not-holding.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/not-holding.json"),
     ),
     (
         "refusals.json",
-        include_str!("../../testdata/role-lease-v1.5/refusals.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/refusals.json"),
     ),
     (
         "sharing-disabled.json",
-        include_str!("../../testdata/role-lease-v1.5/sharing-disabled.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/sharing-disabled.json"),
     ),
     (
         "yield-transferred.json",
-        include_str!("../../testdata/role-lease-v1.5/yield-transferred.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/yield-transferred.json"),
     ),
     (
         "yield-withdrawn.json",
-        include_str!("../../testdata/role-lease-v1.5/yield-withdrawn.json"),
+        include_str!("../../../mc-module/testdata/role-lease-v1.5/yield-withdrawn.json"),
     ),
 ];
 
-pub(crate) const SHA256SUMS: &str = include_str!("../../testdata/role-lease-v1.5/SHA256SUMS");
+pub(crate) const SHA256SUMS: &str =
+    include_str!("../../../mc-module/testdata/role-lease-v1.5/SHA256SUMS");
 
 /// One request a sample records: the op, its params, the principal its
 /// route was bound to, and every frame the handler served.
@@ -174,7 +175,7 @@ struct Shared {
 /// role with neither gets a watch that delivers nothing until a test sends
 /// it something.
 #[derive(Default)]
-pub(crate) struct SampleLeases {
+pub struct SampleLeases {
     scripts: Mutex<HashMap<String, Vec<Step>>>,
     default: Mutex<Vec<Step>>,
     refusals: Mutex<HashMap<String, LeaseError>>,
@@ -195,7 +196,7 @@ impl SampleLeases {
     /// `sharing-disabled.json` records for `dreamer.global` (gen 1,
     /// 45-second windows), issued as each watch opens on the system's
     /// monotonic clock.
-    pub(crate) fn granting() -> Arc<Self> {
+    pub fn granting() -> Arc<Self> {
         let leases = Self {
             rebase: Some(super::lease::system_clock()),
             ..Self::default()

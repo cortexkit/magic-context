@@ -69,13 +69,13 @@ use crate::dreamer::task::{
 use crate::memory_writes::table_exists;
 use crate::summary::fit::Window;
 
-mod apply;
+pub mod apply;
 pub(crate) mod cites;
 mod confirm;
 mod live;
 pub(crate) mod manifest;
 mod numbers;
-pub(crate) mod spans;
+pub mod spans;
 
 #[cfg(test)]
 pub(crate) use apply::Decided;
@@ -121,11 +121,11 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a memory a verify run decided without confirming it waits
 /// before it is sent again, unless its text or one of its files changes.
 pub(crate) const RECHECK_AFTER_MS: i64 = 7 * DAY_MS;
-pub(crate) use crate::memory_writes::{CHECKED_REVISION_KEY, NOT_CODE_KEY};
+pub use crate::memory_writes::{CHECKED_REVISION_KEY, NOT_CODE_KEY};
 
 /// One live project memory as the task reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Memory {
+pub struct Memory {
     pub id: i64,
     /// The tag it was written under (`origin_category`), which the model is
     /// shown.
@@ -289,7 +289,7 @@ pub(crate) fn live_memories(
 /// What git says about the mapped files: what changed since each verified
 /// commit, when each file was last committed, and which files are gone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Changes {
+pub struct Changes {
     /// The files changed since each commit, uncommitted changes included. A
     /// commit git couldn't diff against is absent.
     pub since: HashMap<String, BTreeSet<String>>,
@@ -349,7 +349,7 @@ impl Changes {
 /// confirmed with cited lines, or one of its files is gone, or one of its
 /// files or of the files its confirmation cited changed since that
 /// confirmation's commit. When git can't tell, it is checked.
-pub(crate) fn changed(memory: &Memory, changes: &Changes) -> bool {
+pub fn changed(memory: &Memory, changes: &Changes) -> bool {
     if memory.files.is_empty() {
         return false;
     }
@@ -784,6 +784,7 @@ impl Verify {
                     // read their branch.
                     Err(error) => {
                         tracing::warn!(
+                            target: "mc_module::dreamer::tasks::verify",
                             task = %declared.task,
                             %project,
                             %branch,
@@ -813,6 +814,7 @@ impl Verify {
             // one of their files changes, or the wait is over.
             if held > 0 {
                 tracing::info!(
+                    target: "mc_module::dreamer::tasks::verify",
                     task = %declared.task,
                     %project,
                     held_count = %held,
@@ -824,6 +826,7 @@ impl Verify {
             // checked and a later run plans them again.
             if !left_out.is_empty() {
                 tracing::info!(
+                    target: "mc_module::dreamer::tasks::verify",
                     task = %declared.task,
                     %project,
                     skipped_count = %left_out.len(),
@@ -833,6 +836,7 @@ impl Verify {
             }
             if lookup.cut {
                 tracing::warn!(
+                    target: "mc_module::dreamer::tasks::verify",
                     task = %declared.task,
                     %project,
                     file_count = %lookup.files,
@@ -1341,7 +1345,7 @@ pub(crate) struct VerifyBatch {
 type ConfirmationKey = (i64, Option<String>, Option<String>);
 
 impl VerifyBatch {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn read(&self) -> &[Read] {
         &self.read
     }
@@ -1568,9 +1572,10 @@ impl Batch for VerifyBatch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "verify_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;
 
 #[cfg(test)]
 mod lines_tests;

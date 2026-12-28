@@ -60,7 +60,7 @@ use crate::summary::fit::Window;
 
 /// The plugin's schema at its last version, the one the export was taken
 /// at; the same file the migration tests build their stores from.
-const PLUGIN_SCHEMA: &str = include_str!("../../testdata/context-schema.sql");
+const PLUGIN_SCHEMA: &str = include_str!("../../../mc-module/testdata/context-schema.sql");
 /// The task's id in the bundled profile.
 const TASK_ID: &str = "swe:classify-memories";
 /// The run every batch is applied as. The engine names a run by its row in

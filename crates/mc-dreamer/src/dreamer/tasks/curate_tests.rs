@@ -741,7 +741,7 @@ fn the_input_follows_its_frame_line_for_line() {
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -1532,8 +1532,14 @@ fn a_duplicate_archive_can_quote_one_line_of_a_covering_paragraph() {
     );
 }
 
-#[test]
-fn protected_memories_are_shown_as_protected_and_never_changed() {
+pub fn protected_memories_are_shown_as_protected_and_never_changed(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = fixture();
     let batch = store.rules();
     // Safety-critical, permanent, a policy, edited by the person, written
@@ -1568,7 +1574,7 @@ fn protected_memories_are_shown_as_protected_and_never_changed() {
     assert_eq!((applied.proposed, applied.applied), (5, 1), "{applied:?}");
     assert_eq!(applied.dropped.len(), 4);
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+        assert_run_dropped_kinds(
             conn,
             KIND,
             &applied,
@@ -1949,7 +1955,7 @@ fn without_a_workspace_of_two_projects_the_request_is_the_same_as_before() {
         )
     };
     let pinned = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/dreamer/curate-request.txt"),
+        PathBuf::from(env!("MC_MODULE_MANIFEST_DIR")).join("testdata/dreamer/curate-request.txt"),
     )
     .unwrap();
     // No workspace, and a workspace of this project alone: byte for byte
@@ -2187,7 +2193,7 @@ fn a_split_part_and_a_merge_survivor_carry_the_line_their_sources_share() {
 /// and raise each memory's revision once ([`crate::replica`]).
 #[test]
 fn a_shorten_an_archive_and_a_merge_queue_one_outbox_row_per_memory() {
-    use crate::replica::test_support::{assert_changes_captured, mark_sent, state};
+    use mc_db::replica_writer::test_support::{assert_changes_captured, mark_sent, state};
     for (changes, expected) in [
         (
             "<shorten id=\"3\">Releases need two reviewers and a green CI run of 45 minutes.</shorten>",

@@ -245,9 +245,10 @@ async fn fact_ref_keeps_its_bytes_on_disk_but_cannot_start_a_new_prompt_line() {
     );
 }
 
-#[tokio::test]
-async fn second_look_narrows_by_rank_liveness_and_later_verdict_and_renders_reasons() {
-    let fixture = Fixture::new();
+pub async fn second_look_narrows_by_rank_liveness_and_later_verdict_and_renders_reasons(
+    install: fn(&mut Client),
+) {
+    let fixture = Fixture::new().with_transport(install);
     let conn = fixture.open_frozen();
     for id in 10..=40 {
         let text = if id == 38 {

@@ -736,19 +736,19 @@ fn metadata(raw: Option<&str>) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-pub(crate) enum Writer {
+pub enum Writer {
     Keeper,
     Accept,
 }
 
-pub(crate) struct Change<'a> {
-    pub(crate) verdict: &'a Verdict,
-    pub(crate) key: &'a str,
-    pub(crate) project: &'a str,
-    pub(crate) evidence: Value,
-    pub(crate) today: NaiveDate,
-    pub(crate) now: i64,
-    pub(crate) writer: Writer,
+pub struct Change<'a> {
+    pub verdict: &'a Verdict,
+    pub key: &'a str,
+    pub project: &'a str,
+    pub evidence: Value,
+    pub today: NaiveDate,
+    pub now: i64,
+    pub writer: Writer,
 }
 
 /// Apply a checked mutating verdict and record the full decision. `None`
@@ -756,7 +756,7 @@ pub(crate) struct Change<'a> {
 /// Proposal accepts use this same operation after checking hard rules and
 /// marking their own proposal accepted, so the write supersedes only the
 /// other proposals that name a changed row.
-pub(crate) fn write_change(
+pub fn write_change(
     tx: &Transaction<'_>,
     mut change: Change<'_>,
 ) -> rusqlite::Result<Option<Value>> {
@@ -940,6 +940,7 @@ fn recorded_expiry(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "finalize_tests.rs"]
-mod tests;
+pub mod tests;

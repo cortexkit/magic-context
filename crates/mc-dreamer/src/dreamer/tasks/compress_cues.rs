@@ -875,6 +875,7 @@ impl CompressCuesBatch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "compress_cues_tests.rs"]
-mod tests;
+pub mod tests;

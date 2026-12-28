@@ -482,7 +482,7 @@ fn similar_memories_come_from_the_workspaces_other_parts() {
 /// Compare `actual` with the golden file `name`. With
 /// `MC_REGENERATE_DREAMER_GOLDENS` set, write it first.
 fn golden(name: &str, actual: &str) {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = std::path::PathBuf::from(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata/dreamer")
         .join(name);
     if std::env::var_os("MC_REGENERATE_DREAMER_GOLDENS").is_some() {
@@ -638,8 +638,14 @@ fn refused(store: &Store, batch: &CurateBatch, changes: &str) -> Vec<Option<Stri
     written.refusals
 }
 
-#[test]
-fn a_change_that_fails_a_check_leaves_the_memory_as_it_is_and_says_why() {
+pub fn a_change_that_fails_a_check_leaves_the_memory_as_it_is_and_says_why(
+    assert_run_dropped_kinds: fn(
+        &rusqlite::Connection,
+        &str,
+        &crate::dreamer::task::Applied,
+        &[Option<&str>],
+    ),
+) {
     let store = fixture();
     let batch = store.rules();
     let cases: &[(&str, &str)] = &[
@@ -705,12 +711,7 @@ fn a_change_that_fails_a_check_leaves_the_memory_as_it_is_and_says_why() {
         ["PROJECT_RULES part 1, archive 5: memory 5 is protected"]
     );
     store.db.with_connection(|conn| {
-        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
-            conn,
-            KIND,
-            &applied,
-            &[Some("protected")],
-        );
+        assert_run_dropped_kinds(conn, KIND, &applied, &[Some("protected")]);
     });
 
     // A memory of the person that stops being live is no longer a valid

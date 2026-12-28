@@ -457,6 +457,7 @@ impl MaintainDocs {
                 let result = match skip {
                     Planned::Skip(reason) => {
                         tracing::info!(
+                            target: "mc_module::dreamer::tasks::maintain_docs",
                             task = %KIND,
                             %key,
                             %reason,
@@ -535,7 +536,7 @@ struct Made {
 }
 
 /// The run's one message, and how its answer becomes a proposal.
-pub(crate) struct DocsBatch {
+pub struct DocsBatch {
     project: String,
     task: String,
     root: String,
@@ -744,6 +745,7 @@ pub(crate) fn unified_diff(
     result.map_err(|error| format!("diffing {name}: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "maintain_docs_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

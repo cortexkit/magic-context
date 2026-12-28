@@ -9,27 +9,33 @@
 
 pub mod branches;
 pub mod checkout;
-pub(crate) use crate::cron;
+pub use mc_base::cron;
 pub mod dropped;
 pub mod engine;
-mod git_path;
+pub mod git_path;
 pub mod guidance;
-pub(crate) mod lab;
+pub mod lab;
 pub mod lease;
-#[cfg(test)]
-pub(crate) mod lease_double;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod lease_double;
 pub mod plan;
 mod restart;
+#[cfg(feature = "test-support")]
+pub mod restart_test_support {
+    pub use super::restart::{pid_namespace, recover, start_run, Liveness, Recovery};
+}
 pub mod run;
-pub(crate) mod runtime;
+pub mod runtime;
 mod sidekick;
-pub(crate) mod skip;
+pub mod skip;
 pub mod store;
 pub mod task;
 pub mod tasks;
 
-#[cfg(test)]
-pub(crate) mod curate_replay_tests;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod curate_replay_tests;
 #[cfg(test)]
 mod curate_workspace_replay_tests;
 #[cfg(test)]
@@ -50,14 +56,14 @@ mod review_replay_tests;
 mod verify_replay_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChildRouteMiss {
+pub enum ChildRouteMiss {
     Unregistered,
     Session,
     Workdir,
 }
 
 impl ChildRouteMiss {
-    pub(crate) fn warning_reason(self) -> Option<&'static str> {
+    pub fn warning_reason(self) -> Option<&'static str> {
         match self {
             Self::Unregistered => None,
             Self::Session => Some("session mismatch"),
@@ -68,7 +74,7 @@ impl ChildRouteMiss {
 
 /// Every task kind the module runs. A profile's task of any other kind is
 /// not scheduled.
-pub(crate) fn tasks() -> Vec<Box<dyn task::Task>> {
+pub fn tasks() -> Vec<Box<dyn task::Task>> {
     vec![
         Box::new(tasks::classify::Classify),
         Box::new(tasks::compress_cues::CompressCues),

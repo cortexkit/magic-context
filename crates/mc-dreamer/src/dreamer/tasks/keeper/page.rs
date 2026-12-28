@@ -17,21 +17,21 @@ use super::{daily_list, session::display};
 /// What `ctx_memory` `list` is given as its category to list proposals. A
 /// pack may name a category `PROPOSALS`, and `list` ignores case, so a plain
 /// `proposals` could mean that category. No category tag can hold a hyphen.
-pub(crate) const CATEGORY: &str = "keeper-proposals";
+pub const CATEGORY: &str = "keeper-proposals";
 
-const PAGE_PROPOSALS: usize = 40;
-const PAGE_BYTES: usize = 24 * 1024;
+pub const PAGE_PROPOSALS: usize = 40;
+pub const PAGE_BYTES: usize = 24 * 1024;
 /// Characters shown of each text of a proposal. Every text at this length,
 /// at four bytes a character, still leaves one proposal well below
 /// [`PAGE_BYTES`], so a page always has room for its first proposal.
 const TEXT_CHARS: usize = 800;
 
 /// The call that reads the first page.
-pub(super) fn read_call() -> Value {
+pub fn read_call() -> Value {
     json!({"action": "list", "content": "", "category": CATEGORY, "ids": []})
 }
 
-fn next_call(offset: usize) -> Value {
+pub fn next_call(offset: usize) -> Value {
     let mut call = read_call();
     call["offset"] = json!(offset);
     call
@@ -39,7 +39,7 @@ fn next_call(offset: usize) -> Value {
 
 /// The store a page is read from. The page asks for it in short steps and
 /// looks at the project's files in between, when it doesn't have it.
-pub(crate) trait Store {
+pub trait Store {
     fn with<T>(&mut self, work: impl FnOnce(&mut Connection) -> T) -> T;
 }
 
@@ -112,16 +112,16 @@ impl Snapshot {
     }
 }
 
-struct Open<'a> {
-    proposal: &'a Proposal,
-    checked: &'a Answerable,
-    reviewed: &'a Option<String>,
+pub struct Open<'a> {
+    pub proposal: &'a Proposal,
+    pub checked: &'a Answerable,
+    pub reviewed: &'a Option<String>,
 }
 
 /// The numbers a page opens with.
-struct Counts {
-    offered: usize,
-    held_back: usize,
+pub struct Counts {
+    pub offered: usize,
+    pub held_back: usize,
 }
 
 /// A page and what goes with it into the store.
@@ -138,7 +138,7 @@ struct Draft<'a> {
 
 /// How often a page is worked out again because the proposals changed while
 /// their files were read. After that it is worked out while the store waits.
-const RETRIES: usize = 3;
+pub const RETRIES: usize = 3;
 
 enum Step {
     Done((String, Vec<i64>)),
@@ -154,7 +154,7 @@ enum Step {
 /// The page is worked out from a snapshot, with the files behind the
 /// proposals, while others use the store. The write that follows only makes
 /// sure the snapshot still holds.
-pub(crate) fn read(
+pub fn read(
     store: &mut impl Store,
     project: &str,
     offset: usize,
@@ -315,7 +315,7 @@ impl<'a> Draft<'a> {
     }
 }
 
-fn render(shown: &[Open<'_>], offset: usize, passed: usize, counts: &Counts) -> String {
+pub fn render(shown: &[Open<'_>], offset: usize, passed: usize, counts: &Counts) -> String {
     let total = counts.offered;
     if total == 0 {
         return "This project has no open keeper proposals.".into();
@@ -386,7 +386,7 @@ fn answer(action: &str) -> String {
     format!(r#"{{"action":"{action}","content":"","category":"","ids":[memory, proposal]}}"#)
 }
 
-fn describe(open: &Open<'_>) -> String {
+pub fn describe(open: &Open<'_>) -> String {
     let verdict = &open.checked.verdict;
     let source = &open.checked.source.memory;
     let mut lines = vec![
@@ -474,7 +474,3 @@ fn cut(text: &str) -> String {
         text[end..].chars().count()
     )
 }
-
-#[cfg(test)]
-#[path = "page_tests.rs"]
-pub(super) mod tests;

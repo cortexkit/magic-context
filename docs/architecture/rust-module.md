@@ -30,6 +30,7 @@ Paths are under `crates/mc-module/src/` unless a crate is named explicitly. `mc-
 | `mc-view/src/lanes.rs` | The kinds of reduction a view carries: queued drops, the age sweep (old tool output and old notices), duplicate and superseded output, reasoning clearing, text compression of old messages, the emergency drop. |
 | `mc-view/src/view_builder.rs` | Builds the next view from the previous one and checks it with the functions the runner uses (`cortexkit-compaction-view`), so ck-mc never publishes a view the runner would refuse. |
 | `mc-view/src/index.rs` | A compact index of the transcript from the last cut on. It grows from notices and reads; ck-mc never walks the whole conversation per step. |
+| `mc-dreamer/src/` | Scheduled maintenance, the keeper, the dreamer lab, and documentation proposals. |
 | `mc-summary/src/summary/` | The summarizer: trigger, chunking, prompt, validation, the history head (`head.rs`), and the two-pass run that reconciles new facts with the project's memories (`two_pass/`). |
 | `mc-view/src/reduce.rs`, `expand.rs`, `notes.rs`, `memory_tool.rs`, `mc-search/src/search/` | The five tools. Argument rules and reply text are the TypeScript tools', so an agent reads the same in both. |
 | `mc-view/src/nudges.rs` | Reminders to call `ctx_reduce`. |
