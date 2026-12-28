@@ -394,6 +394,7 @@ impl Fixture {
             templates: vec![],
             accepts_images: None,
             view_anchor: true,
+            view_in_setup: false,
         };
         let runner = Runner::start(config, NoopProvider).await.unwrap();
         let client = Client {

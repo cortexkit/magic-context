@@ -76,10 +76,7 @@ impl Session {
     /// to [`FIRST_HEAD_TOKENS`] are then written to the cache again. That is
     /// accepted: it happens at most once in a chat.
     fn first_head_due(&mut self, settings: &Settings) -> bool {
-        if !self.features.summarizer
-            || !self.awaits_first_view()
-            || self.first_view_tries >= FIRST_HEAD_TRIES
-        {
+        if !self.features.summarizer || !self.may_try_first_view() {
             return false;
         }
         let entries = self.index.entries();
@@ -97,11 +94,15 @@ impl Session {
     /// doesn't say so: a view that never arrived keeps its number, because no
     /// number may be used twice. A chat whose runner lost an applied view is
     /// left out, since `lost_view_due` has its own rule and bound.
-    fn awaits_first_view(&self) -> bool {
+    pub(super) fn awaits_first_view(&self) -> bool {
         self.latest.is_none()
             && !self.latest_unknown
             && self.newest_applied == 0
             && !self.lost_view_due
+    }
+
+    pub(super) fn may_try_first_view(&self) -> bool {
+        self.awaits_first_view() && self.first_view_tries < FIRST_HEAD_TRIES
     }
 
     /// Count a view the chat is about to offer while it holds none (see

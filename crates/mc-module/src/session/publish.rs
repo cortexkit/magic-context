@@ -422,6 +422,7 @@ impl Session {
     }
 
     pub(super) fn accept(&mut self, view: View) {
+        self.note_setup_view();
         self.count_first_view();
         let flush = std::mem::take(&mut self.next_flush);
         let _timing = crate::build_timing::stage("publish.accept");
@@ -550,6 +551,9 @@ impl Session {
         // state went back, or that stopped applying any view, measures its
         // requests under what it applies now.
         let previous_applied = self.newest_applied;
+        if applied.is_some() {
+            self.note_setup_view();
+        }
         self.newest_applied = applied.map_or(0, |applied| applied.version);
         self.app_confirm_head(self.newest_applied);
         // The view the runner applies is ck-mc's own when ck-mc holds it,
@@ -990,6 +994,7 @@ impl Session {
             self.restore_unconfirmed_keep(&pending[first_discarded..]);
         }
         if let Some(view) = &answer.view {
+            self.note_setup_view();
             self.reset_transcript_retry();
             if view.version < self.version && self.shows_another_m0(view) {
                 self.baseline = None;

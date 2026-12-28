@@ -576,17 +576,13 @@ async fn quiet_expiry_forgets_only_the_retired_sessions_setup_and_checkout() {
     let inner = &f.module.inner;
     Module::<Client>::expire_quiet(inner, tokio::time::Instant::now() + QUIET_CARRY_TTL);
     assert_eq!(count(), 1);
-    assert_eq!(
-        *inner.set_up.lock().unwrap(),
-        [(
-            sibling.session.clone(),
-            SetUp {
-                epoch: Some("epoch".into()),
-                preset: crate::catalog::Preset::Worker,
-            }
-        )]
-        .into()
-    );
+    {
+        let setups = inner.set_up.lock().unwrap();
+        assert_eq!(setups.len(), 1);
+        let setup = &setups[&sibling.session];
+        assert_eq!(setup.epoch.as_deref(), Some("epoch"));
+        assert_eq!(setup.preset, crate::catalog::Preset::Worker);
+    }
     assert_eq!(
         *inner.session_projects.lock().unwrap(),
         [(sibling.session.clone(), project.clone())].into()

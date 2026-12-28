@@ -85,6 +85,9 @@ pub struct SessionConfig {
     /// False omits the Setup member and emulates a pre-anchor runner.
     #[serde(default = "anchor_enabled")]
     pub view_anchor: bool,
+    /// Ask the provider for a first view that can be used after Setup.
+    #[serde(default)]
+    pub view_in_setup: bool,
 }
 
 fn anchor_enabled() -> bool {
@@ -145,6 +148,9 @@ pub struct UserEdit {
 /// routes calls between module processes) binds its routes to it, and an
 /// in-process provider is built for it.
 pub trait Provider {
+    /// Make the runner endpoint available before Setup can call back.
+    fn bind_host(&self, _host: &Host) {}
+
     /// The provider's current catalog declarations, reread on every Setup.
     fn compaction_provides(&self) -> impl Future<Output = Result<Vec<String>, CallError>> {
         std::future::ready(Ok(Vec::new()))
@@ -1115,6 +1121,9 @@ impl<P: Provider> Runner<P> {
             provider,
             report: Report::default(),
         };
+        if runner.host.lock().config.view_in_setup {
+            runner.provider.bind_host(&runner.host);
+        }
         match runner.setup().await {
             Ok(_) => {}
             // The provider has no such preset: the session runs without
@@ -1137,7 +1146,7 @@ impl<P: Provider> Runner<P> {
     }
 
     /// Setup, which restarts the notice count on both sides (compaction contract S3).
-    async fn setup(&self) -> Result<SetupAnswer, CallError> {
+    async fn setup(&mut self) -> Result<SetupAnswer, CallError> {
         let provides = self.provider.compaction_provides().await?;
         let request = {
             let mut state = self.host.lock();
@@ -1161,6 +1170,8 @@ impl<P: Provider> Runner<P> {
                 state.now,
             );
             request.applied_view = state.applied.as_ref().map(View::applied);
+            request.view_in_setup =
+                (state.config.view_in_setup && request.applied_view.is_none()).then_some(true);
             request.newest = state.transcript.cursor();
             request.accepts_images = state.config.accepts_images;
             request.view_anchor = state.config.view_anchor.then_some(true);
@@ -1172,7 +1183,13 @@ impl<P: Provider> Runner<P> {
             request
         };
         let started = Instant::now();
+        let view_in_setup = request.view_in_setup == Some(true);
         let answer = self.provider.setup(request).await;
+        if view_in_setup && matches!(answer, Ok(SetupAnswer::Ready)) {
+            // Take the view already waiting at `ready` using the same
+            // admission rules as any other request boundary.
+            self.step_boundary();
+        }
         if let Some(log) = &mut self.host.lock().observations {
             log.values.setups.push(SetupObservation {
                 elapsed_ms: started.elapsed().as_secs_f64() * 1_000.0,
@@ -1468,7 +1485,7 @@ impl<P: Provider> Runner<P> {
             tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
         }
         self.deliver_steers().await;
-        self.step_boundary().await;
+        self.step_boundary();
 
         let cache_cause = {
             let mut state = self.host.lock();
@@ -1771,7 +1788,7 @@ impl<P: Provider> Runner<P> {
     }
 
     /// Apply the view that arrived since the last request.
-    async fn step_boundary(&mut self) {
+    fn step_boundary(&mut self) {
         let Some(view) = self.host.lock().pending.take() else {
             return;
         };

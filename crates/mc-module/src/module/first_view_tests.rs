@@ -1,0 +1,514 @@
+use super::*;
+use crate::client::{Child, ClientError};
+use crate::embedding::circuit_tests::without_auto_advance;
+use cortexkit_role_compaction::{
+    media::{MediaCount, MediaLimits},
+    notice::Conditions,
+    part::{Attachment, AttachmentItem, FileMedia, Part, PartBody, ToolPart, ToolStatus},
+    read::{Cursor, Entry, Head, ReadPage, ReadRequest, Role, Select},
+    rules::{EditCost, ProviderRules, SignedParts},
+    setup::ModelRef,
+    view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest},
+};
+use cortexkit_role_llm_runner::{
+    run::{RunResult, RunResultRequest},
+    send::{SendReply, SendRequest},
+};
+use std::future::{poll_fn, Future};
+use std::task::Poll;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::{advance, Instant};
+
+#[derive(Default)]
+struct Client {
+    entries: Mutex<Vec<Entry>>,
+    offered: Mutex<Vec<(SessionRef, View)>>,
+    hold_offer: Option<Hold>,
+    hold_read: Option<Hold>,
+    hold_media: Option<Hold>,
+}
+
+struct Hold {
+    started: Notify,
+    release: Semaphore,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            started: Notify::new(),
+            release: Semaphore::new(0),
+        }
+    }
+
+    async fn pass(&self) {
+        self.started.notify_one();
+        self.release.acquire().await.unwrap().forget();
+    }
+}
+
+fn cursor(entry: &Entry) -> Cursor {
+    Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone())
+}
+
+impl RunnerClient for Client {
+    async fn read(&self, key: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        if key.session == "first" {
+            let hold = match request.select {
+                Select::After { .. } => self.hold_read.as_ref(),
+                Select::Mids { .. } => self.hold_media.as_ref(),
+                _ => None,
+            };
+            if let Some(hold) = hold {
+                hold.pass().await;
+            }
+        }
+        let entries = self.entries.lock().unwrap();
+        let mut head = Head::new();
+        head.newest = entries.last().map(cursor);
+        let selected = entries.iter().filter(|entry| match &request.select {
+            Select::After { after_ordinal, .. } => entry.ordinal > after_ordinal.unwrap_or(0),
+            Select::Mids { mids } => mids.contains(&entry.mid),
+            _ => false,
+        });
+        Ok(ReadPage::new(selected.cloned().collect(), head))
+    }
+
+    async fn apply_view(
+        &self,
+        key: &SessionRef,
+        request: ApplyViewRequest,
+    ) -> Result<ApplyViewAnswer, ClientError> {
+        self.offered
+            .lock()
+            .unwrap()
+            .push((key.clone(), request.view));
+        if key.session == "first" {
+            if let Some(hold) = &self.hold_offer {
+                hold.pass().await;
+            }
+        }
+        Ok(ApplyViewAnswer::Accepted)
+    }
+
+    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        Ok(AppliedViewAnswer::new())
+    }
+
+    async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+        unreachable!("no handler in this fixture calls the model")
+    }
+
+    async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+        unreachable!("short transcripts do not need summaries")
+    }
+
+    async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        unreachable!("short transcripts do not need summaries")
+    }
+}
+
+impl Router for Client {
+    async fn select(
+        &self,
+        _: cortexkit_role_routing::select::SelectRequest,
+    ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
+        unreachable!()
+    }
+
+    async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {
+        unreachable!()
+    }
+}
+
+fn text(ordinal: u64, role: Role) -> Entry {
+    let mid = format!("m{ordinal}");
+    let part = Part::new(
+        "p",
+        PartBody::Text {
+            text: format!("Message {ordinal}").into(),
+        },
+    )
+    .with_tag(ordinal);
+    Entry::new(ordinal, mid, role, ordinal, vec![part])
+}
+
+struct Fixture {
+    module: Module<Client>,
+    dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(client: Client, docs: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        if docs {
+            std::fs::write(
+                dir.path().join("ARCHITECTURE.md"),
+                "Cells run independently.",
+            )
+            .unwrap();
+        }
+        let module = Module::new(client, Settings::default(), None, None);
+        Self { module, dir }
+    }
+
+    fn client(&self) -> &Client {
+        self.module.inner.client.as_ref()
+    }
+
+    fn route(&self, chat: &str) -> Route {
+        Route {
+            session: SessionRef::new("runner", "mock", chat),
+            project: Some(crate::route::Project {
+                id: "test-project".into(),
+                root: self.dir.path().display().to_string(),
+            }),
+            workdir: None,
+            agent_id: None,
+        }
+    }
+
+    fn request(&self) -> SetupRequest {
+        let mut request = SetupRequest::new(
+            "head",
+            ModelRef::new("test", "model"),
+            100_000,
+            1_000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix),
+            vec![],
+            1,
+        );
+        request.newest = self.client().entries.lock().unwrap().last().map(cursor);
+        request.view_in_setup = Some(true);
+        request
+    }
+}
+
+/// Poll exactly once, without waiting or allowing the virtual clock to jump.
+async fn pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_view_in_setup_times_out_without_cancelling_the_offer_or_blocking_another_chat() {
+    without_auto_advance("both Setup jobs", async {
+        let f = Fixture::new(
+            Client {
+                entries: Mutex::new(vec![text(1, Role::User)]),
+                hold_offer: Some(Hold::new()),
+                ..Client::default()
+            },
+            true,
+        );
+        let route = f.route("first");
+        let request = f.request();
+        let start = Instant::now();
+        let mut ready = std::pin::pin!(f.module.setup_ready(route.clone(), request.clone()));
+        pending(ready.as_mut()).await;
+        let hold = f.client().hold_offer.as_ref().unwrap();
+        hold.started.notified().await;
+        pending(ready.as_mut()).await;
+
+        let sibling = f.route("sibling");
+        assert_eq!(
+            f.module
+                .setup_ready(sibling.clone(), request.clone())
+                .await
+                .unwrap(),
+            SetupAnswer::Ready
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        {
+            let offered = f.client().offered.lock().unwrap();
+            assert_eq!(offered.len(), 2);
+            assert_eq!(offered[1].0, sibling.session);
+        }
+
+        advance(Duration::from_millis(1_199)).await;
+        pending(ready.as_mut()).await;
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(ready.await.unwrap(), SetupAnswer::Ready);
+        assert_eq!(start.elapsed(), Duration::from_millis(1_200));
+
+        let reply = text(2, Role::Assistant);
+        f.client().entries.lock().unwrap().push(reply.clone());
+        let mut notice = NoticeRequest::new(
+            1,
+            Conditions::new(
+                request.model,
+                request.context_window,
+                request.output_reserve,
+                request.rules,
+            ),
+        );
+        notice.newest = Some(cursor(&reply));
+        notice.entries = vec![reply];
+        assert_eq!(
+            f.module.notice(&route.session, notice).unwrap(),
+            NoticeAnswer::Received
+        );
+        hold.release.add_permits(1);
+        f.module.idle_foreground(&route.session).await.unwrap();
+        let offered = f.client().offered.lock().unwrap();
+        assert_eq!(
+            offered
+                .iter()
+                .filter(|(key, _)| *key == route.session)
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_view_in_setup_releases_ready_after_reading_an_answered_chat_before_media_reads() {
+    without_auto_advance("the transcript and trailing media reads", async {
+        let tool = ToolPart::new(
+            "call",
+            "fetch",
+            serde_json::json!({}),
+            ToolStatus::Completed,
+        )
+        .with_output_bytes(12)
+        .with_attachments(
+            ["page-1", "page-2"]
+                .into_iter()
+                .map(|page| {
+                    Attachment::new(
+                        page,
+                        AttachmentItem::File(FileMedia::inline("application/pdf", None)),
+                    )
+                })
+                .collect(),
+        );
+        let reply = Entry::new(
+            2,
+            "reply",
+            Role::Assistant,
+            2,
+            vec![Part::new("p", PartBody::Tool(tool)).with_tag(2)],
+        );
+        let f = Fixture::new(
+            Client {
+                entries: Mutex::new(vec![text(1, Role::User), reply]),
+                hold_read: Some(Hold::new()),
+                hold_media: Some(Hold::new()),
+                ..Client::default()
+            },
+            true,
+        );
+        let route = f.route("first");
+        let mut request = f.request();
+        request.rules.media = Some(MediaLimits::new().with_count(MediaCount::new(1, None)));
+        let start = Instant::now();
+        let mut ready = std::pin::pin!(f.module.setup_ready(route.clone(), request));
+        pending(ready.as_mut()).await;
+        let read = f.client().hold_read.as_ref().unwrap();
+        read.started.notified().await;
+        pending(ready.as_mut()).await;
+        read.release.add_permits(1);
+
+        let media = f.client().hold_media.as_ref().unwrap();
+        media.started.notified().await;
+        assert_eq!(ready.await.unwrap(), SetupAnswer::Ready);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(f.client().offered.lock().unwrap().is_empty());
+        media.release.add_permits(1);
+        f.module.idle_foreground(&route.session).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_view_in_setup_has_nothing_to_offer_without_docs_memories_or_write_rights() {
+    without_auto_advance("Setup without head sources", async {
+        let f = Fixture::new(
+            Client {
+                entries: Mutex::new(vec![text(1, Role::User)]),
+                ..Client::default()
+            },
+            false,
+        );
+        let start = Instant::now();
+        let mut route = f.route("first");
+        route.project = None;
+        assert_eq!(
+            f.module
+                .setup_ready(route.clone(), f.request())
+                .await
+                .unwrap(),
+            SetupAnswer::Ready
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert!(f.client().offered.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_view_in_setup_after_a_missed_ready_reoffers_only_the_same_bytes() {
+    without_auto_advance("repeated Setup", async {
+        for applied in [false, true] {
+            let f = Fixture::new(
+                Client {
+                    entries: Mutex::new(vec![text(1, Role::User)]),
+                    ..Client::default()
+                },
+                true,
+            );
+            let route = f.route("first");
+            let mut request = f.request();
+            f.module
+                .setup_ready(route.clone(), request.clone())
+                .await
+                .unwrap();
+            let view = f.client().offered.lock().unwrap()[0].1.clone();
+            std::fs::write(
+                f.dir.path().join("ARCHITECTURE.md"),
+                "Cells share their work now.",
+            )
+            .unwrap();
+
+            request.applied_view = applied.then(|| view.applied());
+            assert!(f
+                .module
+                .queue_setup(route.clone(), request)
+                .unwrap()
+                .is_none());
+            f.module.idle_foreground(&route.session).await.unwrap();
+            let offered = f.client().offered.lock().unwrap();
+            assert_eq!(offered.len(), if applied { 1 } else { 2 });
+            assert_eq!(
+                serde_json::to_vec(&offered.last().unwrap().1).unwrap(),
+                serde_json::to_vec(&view).unwrap()
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_view_in_setup_does_not_wait_without_the_flag_or_after_the_chat_is_dropped() {
+    without_auto_advance("drop during Setup", async {
+        let f = Fixture::new(
+            Client {
+                entries: Mutex::new(vec![text(1, Role::User)]),
+                hold_read: Some(Hold::new()),
+                ..Client::default()
+            },
+            true,
+        );
+        let route = f.route("first");
+        let request = f.request();
+        let mut without_flag = request.clone();
+        without_flag.view_in_setup = None;
+        assert!(f
+            .module
+            .queue_setup(route.clone(), without_flag)
+            .unwrap()
+            .is_none());
+
+        let wait = f
+            .module
+            .queue_setup(route.clone(), request)
+            .unwrap()
+            .unwrap();
+        let mut ready = std::pin::pin!(wait.ready());
+        pending(ready.as_mut()).await;
+        let hold = f.client().hold_read.as_ref().unwrap();
+        hold.started.notified().await;
+        let start = Instant::now();
+        {
+            let mut setups = f.module.inner.set_up.lock().unwrap();
+            f.module
+                .drop_session_locked(&mut setups, &route.session, SessionDrop::Retired);
+        }
+        ready.await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        hold.release.add_permits(2);
+    })
+    .await;
+}
+
+/// A timing sample, not a latency assertion. Only the Setup-to-ready interval
+/// is measured; each sample uses a distinct chat against the same seeded DB.
+#[tokio::test]
+#[ignore = "manual first-view timing on an isolated store"]
+async fn first_view_in_setup_timing_sample() {
+    let f = Fixture::new(Client::default(), false);
+    let source = f.dir.path().join("seed.db");
+    let copy = f.dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&source).unwrap();
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        conn.execute_batch(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+                 normalized_hash, importance, first_seen_at, created_at, updated_at, last_seen_at)
+             SELECT i, 'project', 'test-project', 'swe:project-rules', 'PROJECT_RULES',
+                 'Invented entry ' || i || ': check the staging build before shipping.',
+                 'timing-hash-' || i, 80, 1, 1, 1, 1 FROM n;
+             COMMIT;",
+        )?;
+        conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])?;
+        Ok(())
+    })
+    .unwrap();
+    let module = Module::new(
+        Client::default(),
+        Settings::default(),
+        Some(ContextDb::open(&copy).unwrap()),
+        Some(Store::open(&f.dir.path().join("sessions.db")).unwrap()),
+    );
+    let client = module.inner.client.as_ref();
+    for (case, len) in [("new-chat", 1), ("answered-200", 200)] {
+        *client.entries.lock().unwrap() = (1..=len)
+            .map(|ordinal| {
+                text(
+                    ordinal,
+                    if ordinal % 2 == 0 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    },
+                )
+            })
+            .collect();
+        let mut samples = Vec::new();
+        for i in 0..20 {
+            let route = f.route(&format!("{case}-{i}"));
+            let mut request = f.request();
+            request.newest = client.entries.lock().unwrap().last().map(cursor);
+            let start = std::time::Instant::now();
+            let ready = module.setup_ready(route.clone(), request).await.unwrap();
+            samples.push(start.elapsed().as_secs_f64() * 1_000.0);
+            assert_eq!(ready, SetupAnswer::Ready);
+            {
+                let offered = client.offered.lock().unwrap();
+                if len == 1 {
+                    let (key, view) = offered.last().unwrap();
+                    assert_eq!(*key, route.session);
+                    assert!(serde_json::to_string(view)
+                        .unwrap()
+                        .contains("Invented entry"));
+                } else {
+                    assert!(offered.iter().all(|(key, _)| *key != route.session));
+                }
+            }
+            module.idle_foreground(&route.session).await.unwrap();
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "first-view Setup {case}: n={}, median={:.3} ms, worst={:.3} ms; sorted={samples:?}",
+            samples.len(),
+            (samples[9] + samples[10]) / 2.0,
+            samples[19]
+        );
+    }
+}

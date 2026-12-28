@@ -436,6 +436,7 @@ fn config() -> SessionConfig {
         templates: crate::nudges::templates(),
         accepts_images: None,
         view_anchor: true,
+        view_in_setup: false,
     }
 }
 

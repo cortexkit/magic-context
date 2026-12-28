@@ -208,6 +208,34 @@ async fn a_setup_with_a_message_and_nothing_to_show_offers_no_view() {
     assert_eq!(next(&mut session, &client, &settings, 1).await, 0);
 }
 
+#[tokio::test]
+async fn first_view_in_setup_skips_a_loading_pack_but_the_first_reply_can_offer_the_head() {
+    let dir = scratch_dir("first-head-loading-pack");
+    let (mut session, client, settings) = replied(dir.path());
+    with_docs(&mut session, dir.path());
+    let reply = client.entries.lock().unwrap().pop().unwrap();
+    session.index = Index::default();
+    let mut context = super::pack_follow_head_tests::coding_context();
+    context.loading = true;
+    session.set_memory_context(context);
+    let (_, _, mut route, mut setup, _) = fixture();
+    route.project = session.project.clone();
+    setup.newest = client.entries.lock().unwrap().last().map(cursor);
+    setup.view_in_setup = Some(true);
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    assert!(session.index_ready);
+    assert!(client.offered.lock().unwrap().is_empty());
+
+    session.set_memory_context(super::pack_follow_head_tests::coding_context());
+    client.entries.lock().unwrap().push(reply);
+    assert_eq!(next(&mut session, &client, &settings, 1).await, 1);
+    let shown = m0(session.latest.as_ref().unwrap()).unwrap();
+    assert!(shown.contains("The layers."), "{shown}");
+}
+
 /// Work that lands before there is anything to show goes out without a head,
 /// and the head's first fold then holds what came first.
 #[tokio::test]

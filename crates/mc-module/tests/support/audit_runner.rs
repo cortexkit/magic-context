@@ -250,6 +250,7 @@ pub(super) fn config(preset: &str) -> SessionConfig {
         templates: mc_module::nudges::templates(),
         accepts_images: None,
         view_anchor: true,
+        view_in_setup: false,
     }
 }
 

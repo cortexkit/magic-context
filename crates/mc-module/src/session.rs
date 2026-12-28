@@ -177,6 +177,9 @@ pub struct Session {
     /// How many views the chat offered while it held none ([`pressure`]).
     /// Not saved.
     first_view_tries: u8,
+    /// Lets the Setup dispatcher tell whether this process has handled a view
+    /// without borrowing the live session from its worker.
+    setup_view_seen: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What the chat's history head would be rendered from when it last had
     /// nothing to show ([`pressure`]). Not saved.
     empty_head: Option<pressure::HeadSources>,

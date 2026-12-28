@@ -2,16 +2,65 @@
 
 use super::*;
 
+const FIRST_VIEW_SETUP_WAIT: Duration = Duration::from_millis(1_200);
+
+/// A queued Setup may give the runner its first view before answering. The
+/// worker owns the completion sender, including while its job is in a queue.
+pub(crate) struct SetupWait {
+    done: oneshot::Receiver<()>,
+    session_live: watch::Receiver<()>,
+    module_live: watch::Receiver<()>,
+    deadline: tokio::time::Instant,
+}
+
+impl SetupWait {
+    pub(crate) async fn answer(
+        queued: Result<Option<Self>, ModuleError>,
+    ) -> Result<SetupAnswer, ModuleError> {
+        if let Some(wait) = queued? {
+            wait.ready().await;
+        }
+        Ok(SetupAnswer::Ready)
+    }
+
+    pub(crate) async fn ready(mut self) {
+        tokio::select! {
+            _ = &mut self.done => {},
+            _ = self.session_live.changed() => {},
+            _ = self.module_live.changed() => {},
+            _ = tokio::time::sleep_until(self.deadline) => {},
+        }
+    }
+}
+
 use cortexkit_role_compaction::notice::NoticeAnswer;
 use cortexkit_role_compaction::ride::RideAnswer;
 use cortexkit_role_compaction::setup::SetupAnswer;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
-    /// `compaction.setup` for the session `route` is bound to. Answers at
-    /// once; the session reads its transcript afterwards, on its worker.
+    /// Queue a Setup without waiting for its worker. Wire callers use the
+    /// optional wait returned by `queue_setup` instead.
     pub fn setup(&self, route: Route, request: SetupRequest) -> Result<SetupAnswer, ModuleError> {
+        self.queue_setup(route, request).map(|_| SetupAnswer::Ready)
+    }
+
+    /// In-process equivalent of the wire Setup, including its first-view wait.
+    pub async fn setup_ready(
+        &self,
+        route: Route,
+        request: SetupRequest,
+    ) -> Result<SetupAnswer, ModuleError> {
+        SetupWait::answer(self.queue_setup(route, request)).await
+    }
+
+    pub(crate) fn queue_setup(
+        &self,
+        route: Route,
+        request: SetupRequest,
+    ) -> Result<Option<SetupWait>, ModuleError> {
         use crate::agent_data::gate::SetupMoves;
 
+        let deadline = tokio::time::Instant::now() + FIRST_VIEW_SETUP_WAIT;
         let gate = self.inner.journal.gate();
         gate.check_journal(&route.session)
             .map_err(ModuleError::Gated)?;
@@ -75,7 +124,36 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
         project_packs::remember_folder(&self.inner, &route, true);
         let key = route.session.clone();
-        let epoch = request.statement_epoch.clone();
+        let (view_seen, live) = set_up.get(&key).map_or_else(
+            || (Arc::new(AtomicBool::new(false)), watch::channel(()).0),
+            |held| (Arc::clone(&held.view_seen), held.live.clone()),
+        );
+        if request.applied_view.is_some() {
+            view_seen.store(true, Ordering::Relaxed);
+        }
+        let (done, wait) = if request.view_in_setup == Some(true)
+            && features.summarizer
+            && !view_seen.load(Ordering::Relaxed)
+        {
+            let (done, answer) = oneshot::channel();
+            (
+                Some(done),
+                Some(SetupWait {
+                    done: answer,
+                    session_live: live.subscribe(),
+                    module_live: self.inner.stretch_live.clone(),
+                    deadline,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        let record = SetUp {
+            epoch: request.statement_epoch.clone(),
+            preset,
+            view_seen: Arc::clone(&view_seen),
+            live,
+        };
         {
             let mut workers = self.inner.workers.lock().expect("worker map");
             let slot = self
@@ -83,14 +161,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .map_err(ModuleError::Gated)?;
             self.running(slot, &key)
                 .map_err(ModuleError::Gated)?
-                .send(Job::Setup(route, request, features))
+                .send(Job::Setup(route, request, features, view_seen, done))
                 .map_err(|_| ModuleError::Stopped)?;
         }
-        set_up.insert(key, SetUp { epoch, preset });
+        set_up.insert(key, record);
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
-        Ok(SetupAnswer::Ready)
+        Ok(wait)
     }
 
     /// Whether a notice or ride (`kind`) with `conditions` belongs to the

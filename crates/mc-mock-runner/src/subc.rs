@@ -183,6 +183,8 @@ impl Role {
     }
 }
 
+type SessionHosts = Arc<Mutex<HashMap<(String, String), Host>>>;
+
 /// The runner's calls to a compaction provider module for one session. Every
 /// call goes over a route bound to the session, one route per role, so the
 /// provider learns the session from the route and the runner from the
@@ -191,6 +193,7 @@ pub struct SubcProvider {
     consumer: SubcConsumer,
     provider: String,
     session: SessionRef,
+    hosts: Option<SessionHosts>,
     /// The session's scope, for a session with a project: its routes to the
     /// provider are opened under it, so the daemon tells the provider the
     /// project's folder and id.
@@ -210,6 +213,7 @@ impl SubcProvider {
             consumer,
             provider,
             session,
+            hosts: None,
             scope: None,
         })
     }
@@ -269,6 +273,13 @@ impl SubcProvider {
 }
 
 impl Provider for SubcProvider {
+    fn bind_host(&self, host: &Host) {
+        if let Some(hosts) = &self.hosts {
+            let key = (self.session.harness.clone(), self.session.session.clone());
+            hosts.lock().expect("host map").insert(key, host.clone());
+        }
+    }
+
     async fn compaction_provides(&self) -> Result<Vec<String>, CallError> {
         let catalog = self
             .consumer
@@ -426,7 +437,7 @@ pub struct Handler {
     connection_file: PathBuf,
     provider: String,
     /// Played sessions by harness and session id.
-    hosts: Arc<Mutex<HashMap<(String, String), Host>>>,
+    hosts: SessionHosts,
     /// The scopes of played sessions with a project.
     pub scopes: Arc<Scopes>,
     callers: Mutex<HashMap<u16, Caller>>,
@@ -669,15 +680,28 @@ impl Handler {
                 let key = (session.harness.clone(), session.session.clone());
                 let mut provider =
                     SubcProvider::connect(&connection_file, provider, session).await?;
+                let view_in_setup = request.config.view_in_setup;
+                if view_in_setup {
+                    provider.hosts = Some(Arc::clone(&hosts));
+                }
                 if let Some(project) = &request.config.project {
                     provider.scope = Some(scopes.for_project(project).await?);
                 }
-                let mut runner = if std::env::var_os("MC_MOCK_OBSERVE").as_deref()
+                let runner = if std::env::var_os("MC_MOCK_OBSERVE").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 {
-                    Runner::start_observed(request.config, provider).await?
+                    Runner::start_observed(request.config, provider).await
                 } else {
-                    Runner::start(request.config, provider).await?
+                    Runner::start(request.config, provider).await
+                };
+                let mut runner = match runner {
+                    Ok(runner) => runner,
+                    Err(error) => {
+                        if view_in_setup {
+                            hosts.lock().expect("host map").remove(&key);
+                        }
+                        return Err(error);
+                    }
                 };
                 hosts
                     .lock()

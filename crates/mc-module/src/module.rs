@@ -54,7 +54,10 @@ use crate::summary::stretch::write::{queue, schedule};
 mod app_reads;
 pub(crate) mod chat_erase;
 mod compaction;
+pub(crate) use compaction::SetupWait;
 mod dreamer;
+#[cfg(test)]
+mod first_view_tests;
 mod lifecycle;
 mod memory_packs;
 mod moves;
@@ -243,10 +246,12 @@ enum Dropped {
     Retired,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
+    view_seen: Arc<AtomicBool>,
+    live: watch::Sender<()>,
 }
 
 #[cfg(test)]
@@ -261,7 +266,13 @@ enum Job {
     },
     /// The harness switch's `wrapup.start` on this chat.
     SwitchWrapup(oneshot::Sender<crate::session::wrapup_switch::SwitchWrapupAnswer>),
-    Setup(Route, SetupRequest, preset::Features),
+    Setup(
+        Route,
+        SetupRequest,
+        preset::Features,
+        Arc<AtomicBool>,
+        Option<oneshot::Sender<()>>,
+    ),
     Notice(NoticeRequest),
     Ride(
         RideRequest,
@@ -1285,6 +1296,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 if let Some(fault) = failed {
+                    if let Job::Setup(_, _, _, _, done) = &mut job {
+                        drop(done.take());
+                    }
                     read_again.failed(fault.damaged);
                     let refused = saved_state::Refused::of(&inner, &held_key, fault.damaged);
                     hold_unread(job, &mut unread, refused);
@@ -1438,7 +1452,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("activate");
                     }
                 }
-                if let Job::Setup(_, request, features) = &job {
+                if let Job::Setup(_, request, features, ..) = &job {
                     recent_restore_pending = false;
                     // Each Setup names the preset again.
                     subagent = !features.summarizer;
@@ -1749,14 +1763,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
-                    Job::Setup(route, request, features) => match &mut session {
+                    Job::Setup(route, request, features, view_seen, mut done) => match &mut session
+                    {
                         // A session that so far only called tools starts
                         // afresh below, like any new one.
                         Some(existing) if existing.compacting() => {
+                            existing.watch_setup_view(view_seen, &mut done);
                             project_packs::ensure(&inner, &route, existing, Some(features), &own)
                                 .await;
                             existing
-                                .setup(inner.client.as_ref(), settings, &route, &request, features)
+                                .setup_with_wait(
+                                    inner.client.as_ref(),
+                                    settings,
+                                    &route,
+                                    &request,
+                                    features,
+                                    done,
+                                )
                                 .await;
                             crate::retire::record_setup(
                                 inner
@@ -1800,10 +1823,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 Some(durable) => fresh.restore(durable),
                                 None => fresh.arrived_without_state(),
                             }
+                            fresh.watch_setup_view(view_seen, &mut done);
                             project_packs::ensure(&inner, &route, &mut fresh, Some(features), &own)
                                 .await;
                             fresh
-                                .setup(inner.client.as_ref(), settings, &route, &request, features)
+                                .setup_with_wait(
+                                    inner.client.as_ref(),
+                                    settings,
+                                    &route,
+                                    &request,
+                                    features,
+                                    done,
+                                )
                                 .await;
                             crate::retire::record_setup(
                                 inner

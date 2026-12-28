@@ -632,6 +632,10 @@ fn call_error(error: ModuleError) -> CallError {
 }
 
 impl Provider for InProcess {
+    fn bind_host(&self, host: &Host) {
+        *self.client.host.lock().unwrap() = Some(host.clone());
+    }
+
     async fn compaction_provides(&self) -> Result<Vec<String>, CallError> {
         Ok(mc_module::transport::manifest("ck-mc")
             .capabilities
@@ -641,7 +645,8 @@ impl Provider for InProcess {
 
     async fn setup(&self, request: SetupRequest) -> Result<SetupAnswer, CallError> {
         self.module()
-            .setup(self.route.clone(), request)
+            .setup_ready(self.route.clone(), request)
+            .await
             .map_err(call_error)
     }
 
@@ -778,6 +783,7 @@ fn config(preset: &str, kind: Kind, rules: ProviderRules) -> SessionConfig {
         templates: mc_module::nudges::templates(),
         accepts_images: None,
         view_anchor: true,
+        view_in_setup: false,
     }
 }
 
@@ -3860,6 +3866,9 @@ async fn start_with_message(
 }
 
 const SETUP: Step = Step::SetupAgain { timeout_ms: 60_000 };
+
+#[path = "scenarios/first_view_in_setup.rs"]
+mod first_view_in_setup;
 
 fn views_requested_with(runner: &Runner<InProcess>) -> Vec<Option<u64>> {
     let requests = &runner.report.requests;

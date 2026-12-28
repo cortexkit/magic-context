@@ -95,6 +95,7 @@ fn config(context_window: u64) -> SessionConfig {
         templates: Vec::new(),
         accepts_images: None,
         view_anchor: true,
+        view_in_setup: false,
     }
 }
 

@@ -3657,7 +3657,9 @@ impl Handler {
         let session = &route.session;
         let answer = match method.as_str() {
             ops::COMPACTION_SETUP => {
-                let setup = self.module.setup(route.clone(), wire::params(params)?);
+                let setup = self
+                    .module
+                    .queue_setup(route.clone(), wire::params(params)?);
                 #[cfg(feature = "managed-settings")]
                 if setup.is_ok() {
                     if let (Some(handle), Some(project), Some(loader)) = (
@@ -3668,7 +3670,7 @@ impl Handler {
                         loader.refresh_project_config(handle, &project.id);
                     }
                 }
-                to_value(setup)
+                to_value(crate::module::SetupWait::answer(setup).await)
             }
             ops::COMPACTION_NOTICE => to_value(self.module.notice(
                 session,

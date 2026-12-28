@@ -1,6 +1,9 @@
 //! Creating, restoring and freeing a session, and Setup.
 
 use super::*;
+use cortexkit_role_compaction::read::Role;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 
 impl Session {
     pub(super) fn counter(&self) -> crate::count::Counter {
@@ -83,6 +86,7 @@ impl Session {
             view_anchor: request.view_anchor == Some(true),
             latest: None,
             first_view_tries: 0,
+            setup_view_seen: None,
             empty_head: None,
             version: 0,
             newest_applied: 0,
@@ -877,11 +881,9 @@ impl Session {
     /// the runner applies (after a restart of either side it may not).
     ///
     /// A new session with a head and an empty transcript gets its first view
-    /// right away, before its first request, even when the head has nothing to
-    /// show: nothing is cached yet, so it costs nothing, and the model sees
-    /// its memories and docs from the first step. Behind a first message it
-    /// comes with a notice after the first reply, once there is something to
-    /// show (see [`Session::first_head_due`]).
+    /// right away. A runner that can use a view from Setup also gets a first
+    /// view for an unanswered transcript if the head has something to show.
+    /// Otherwise a notice can offer the first view after the model replies.
     ///
     /// Its end is logged with what it cost: a slow first step can wait on
     /// Setup's reads from the runner, and the line that opens Setup says
@@ -894,6 +896,45 @@ impl Session {
         request: &SetupRequest,
         features: Features,
     ) {
+        self.setup_with_wait(client, settings, route, request, features, None)
+            .await;
+    }
+
+    pub(crate) fn watch_setup_view(
+        &mut self,
+        seen: Arc<AtomicBool>,
+        done: &mut Option<oneshot::Sender<()>>,
+    ) {
+        self.setup_view_seen = Some(seen);
+        if !self.awaits_first_view() {
+            self.note_setup_view();
+        }
+        if !self.summaries.is_empty()
+            || self.cut.is_some()
+            || self
+                .setup_view_seen
+                .as_ref()
+                .is_some_and(|seen| seen.load(Ordering::Relaxed))
+        {
+            drop(done.take());
+        }
+    }
+
+    pub(super) fn note_setup_view(&self) {
+        if let Some(seen) = &self.setup_view_seen {
+            seen.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) async fn setup_with_wait<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+        route: &Route,
+        request: &SetupRequest,
+        features: Features,
+        mut done: Option<oneshot::Sender<()>>,
+    ) {
         let started = std::time::Instant::now();
         self.app_memory_packs
             .get_or_insert_with(|| crate::app_read::memory_packs(None));
@@ -901,7 +942,7 @@ impl Session {
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
         self.read_wait.begin_setup();
-        self.set_up(client, settings, route, request, features)
+        self.set_up(client, settings, route, request, features, &mut done)
             .await;
         self.check_media_texts();
         self.read_ahead_for_media(client).await;
@@ -953,7 +994,11 @@ impl Session {
         route: &Route,
         request: &SetupRequest,
         features: Features,
+        done: &mut Option<oneshot::Sender<()>>,
     ) {
+        // Early returns release `ready` before Setup's trailing media reads.
+        // A Setup that actually offers a first view keeps it until Setup ends.
+        let mut waiting = done.take();
         let statement_epoch = request
             .statement_epoch
             .as_deref()
@@ -992,6 +1037,13 @@ impl Session {
         // then the Setup takes nothing (the worker holds it meanwhile).
         if !self.summaries_ready() {
             return;
+        }
+        let pack_loading = self
+            .memory_context
+            .as_ref()
+            .is_some_and(|pack| pack.loading);
+        if request.newest.is_some() && pack_loading {
+            drop(waiting.take());
         }
         self.features = features;
         self.preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
@@ -1108,6 +1160,19 @@ impl Session {
             }
             return;
         }
+        let first_view = request.newest.is_some()
+            && request.view_in_setup == Some(true)
+            && request.applied_view.is_none()
+            && lost.is_none()
+            && self.features.summarizer
+            && !pack_loading
+            && self.summaries.is_empty()
+            && self.may_try_first_view()
+            && self.unanswered()
+            && self.has_head_to_show(settings);
+        if request.newest.is_some() && !first_view {
+            drop(waiting.take());
+        }
         // An owed check is answered by the read when it returned the message
         // the newest summary ends on.
         self.settle_owed_check(client, request.newest.as_ref())
@@ -1155,19 +1220,31 @@ impl Session {
             }
             return;
         }
-        // An empty transcript keeps its own rule: a session with a head and
-        // no view of ck-mc's gets its first view now.
-        if request.newest.is_none() {
-            if self.features.summarizer && self.latest.is_none() {
-                let (view, _) = self.build_now(client, settings).await;
-                if let Some(view) = view {
-                    self.publish(client, view).await;
-                }
+        // Empty transcripts still get a first view even when the runner
+        // doesn't look for one during Setup.
+        if first_view
+            || (request.newest.is_none() && self.features.summarizer && self.latest.is_none())
+        {
+            let (view, _) = self.build_now(client, settings).await;
+            if let Some(view) = view {
+                self.publish(client, view).await;
+                *done = waiting;
             }
         } else if let Some(current) = lost {
             self.offer_at_setup(client, settings, request.applied_view.as_ref(), current)
                 .await;
         }
+    }
+
+    /// A partial index cannot establish that no model has answered: any
+    /// assistant entries could be in the prefix it left out.
+    fn unanswered(&self) -> bool {
+        self.index.start() == 1
+            && self
+                .index
+                .entries()
+                .iter()
+                .all(|entry| entry.role != Role::Assistant)
     }
 
     /// The chat is about to be set up here without a saved state. With
