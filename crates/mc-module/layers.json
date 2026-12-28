@@ -64,6 +64,7 @@
     "summary": "rest",
     "thalamus_media_samples_tests": "rest",
     "thread_protection_tests": "rest",
+    "tool_write": "rest",
     "transport": "rest",
     "user_commands": "rest",
     "view_builder": "rest"
