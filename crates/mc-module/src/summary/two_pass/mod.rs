@@ -6,6 +6,7 @@
 //! `memory/turn-one-publication.ts`, `turn-two*.ts` and `lifecycle-*.ts`.
 
 pub mod applier;
+pub(crate) mod closed_material;
 pub mod constants;
 pub mod envelope;
 pub mod gates;

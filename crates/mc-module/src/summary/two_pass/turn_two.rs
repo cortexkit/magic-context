@@ -67,10 +67,10 @@ use super::envelope::{
     self, Decision, Entry, Neighbour, PromptBlock, PromptFact, PromptItem, Score,
 };
 use super::gates::{self, AddedClause, ChangedClause, Check, Revision, Verdict};
-use super::stored_text;
 use super::text::{
     lifecycle_text_hash, normalize_lifecycle_text, split_memory_clauses, EvidenceBlock,
 };
+use super::{closed_material, stored_text};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::{self, Reader};
@@ -1333,7 +1333,7 @@ fn close_stage(
         ],
     )?;
     // A retired session's material it held is gone: its copies go too.
-    crate::retire::scrub::after_close(tx, stage)?;
+    closed_material::after_close(tx, stage)?;
     Ok(Some(released))
 }
 
@@ -1397,7 +1397,7 @@ fn revoke_in(tx: &Transaction<'_>, stage: &str, unsent: Option<&str>) -> rusqlit
         params![stage],
     )?;
     // A retired session's material it held is gone: its copies go too.
-    crate::retire::scrub::after_close(tx, stage)?;
+    closed_material::after_close(tx, stage)?;
     Ok(true)
 }
 
@@ -1787,7 +1787,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 )?;
                 // A retired session's material it held is gone: its
                 // copies go too.
-                crate::retire::scrub::after_close(tx, stage)?;
+                closed_material::after_close(tx, stage)?;
             }
             Ok(())
         })
@@ -2375,7 +2375,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 )?;
                                 // A retired chat's fact it decided is gone:
                                 // its copies of that chat's text go too.
-                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                closed_material::check_closed(&tx, &key)?;
                                 tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
@@ -2417,7 +2417,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                     "UPDATE memory_check_attempts SET state = 'transport_failed' WHERE check_key = ?1",
                                     params![key],
                                 )?;
-                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                closed_material::check_closed(&tx, &key)?;
                                 tx.commit()
                             })
                             .map_err(|error| error.to_string())?;

@@ -347,7 +347,11 @@ fn every_trigger_compiles_against_the_inventorys_columns() {
 fn a_table_the_scrub_edits_is_never_declared_every_row_goes() {
     use crate::retire::scrub::EDITED;
     // With LF line ends whatever the checkout wrote.
-    let source = include_str!("scrub.rs").replace("\r\n", "\n");
+    let source = concat!(
+        include_str!("scrub.rs"),
+        include_str!("../summary/two_pass/closed_material.rs"),
+    )
+    .replace("\r\n", "\n");
     // The scrub's record of the chat's saved fact ids, keyed by the chat
     // itself: not another chat's row.
     const OWN_RECORD: &str = "schema_migrations_meta";
