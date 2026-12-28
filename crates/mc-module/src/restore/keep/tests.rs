@@ -224,6 +224,60 @@ fn distinct_memories_created_together_are_both_carried() {
     });
 }
 
+#[test]
+fn observations_still_claimed_for_removal_are_not_carried() {
+    check_observation_claims(false);
+}
+
+#[test]
+fn a_plan_written_by_an_older_restore_still_skips_claimed_observations() {
+    check_observation_claims(true);
+}
+
+fn check_observation_claims(older_plan: bool) {
+    let f = Fixture::new();
+    db(&f.undo).execute_batch(r#"
+        INSERT INTO memory_observations (id, content, session_id, project_id, created_at)
+            VALUES (1,'Changed after review','chat','pj-restore',4),
+                   (2,'Approved for removal','chat','pj-restore',5);
+        INSERT INTO project_removal_groups(removal_id,computer,group_id,scope,state,next_item,work_json)
+            VALUES ('r','old','memories_local','this_computer','deleting',1,
+              '[{"kind":"memory_observations","id":1,"revision":"checked"},
+                {"kind":"memory_observations","id":2,"revision":"checked"}]');
+    "#).unwrap();
+    if older_plan {
+        let cut = std::panic::catch_unwind(|| {
+            let _ = f.open(&BTreeSet::new(), |boundary| {
+                if boundary == Boundary::Kept(Kept::List) {
+                    std::panic::panic_any(Kept::List);
+                }
+            });
+        })
+        .unwrap_err();
+        assert_eq!(cut.downcast_ref::<Kept>(), Some(&Kept::List));
+        let changed = db(&f.backup)
+            .execute(
+                "UPDATE context_store_meta SET value=json_set(value,'$.observations',json('[1,2]'))
+             WHERE key='restore:run:rr_keep_fixture:kept'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert!(table(db, "project_removal_groups").is_empty());
+        let carried: Vec<String> = db
+            .prepare("SELECT content FROM memory_observations ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(carried, ["Changed after review"]);
+    });
+}
+
 fn kept_tables(f: &Fixture) -> BTreeMap<String, Vec<Vec<Value>>> {
     let context = db(&f.backup);
     let sessions = Connection::open(f.backup.join("sessions.db")).unwrap();

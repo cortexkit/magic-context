@@ -23,7 +23,19 @@ pub(super) fn restore(
     let mut numbers = NumbersReceipt::default();
     let mut copied = Numbers::new();
     let mut tx = conn.transaction()?;
-    let replicable_rows = !plan.memories.is_empty() || !plan.observations.is_empty();
+    // Older versions could plan to copy observations already claimed by a
+    // removal. Check the claims when copying, even after resuming a plan.
+    let observations = if plan.observations.is_empty() {
+        Vec::new()
+    } else {
+        let claimed = super::deleted::claimed_observations(&tx)?;
+        plan.observations
+            .iter()
+            .copied()
+            .filter(|id| !claimed.contains(id))
+            .collect()
+    };
+    let replicable_rows = !plan.memories.is_empty() || !observations.is_empty();
     if replicable_rows {
         tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     }
@@ -77,7 +89,7 @@ pub(super) fn restore(
     numbers.skipped += super::context::project_rows(
         &mut tx,
         "memory_observations",
-        &plan.observations,
+        &observations,
         "d.global_id = s.global_id OR (d.global_id IS NULL AND s.global_id IS NULL AND
          d.id = s.id AND d.created_at = s.created_at AND d.session_id = s.session_id AND d.content = s.content)",
         plan.now,

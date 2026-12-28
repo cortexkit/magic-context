@@ -26,12 +26,24 @@ pub(super) fn retired_agents(conn: &Connection) -> rusqlite::Result<BTreeSet<Str
 /// Items before the cursor were already decided, including rows the remover
 /// left because they changed. Neither the old work nor its cursor travels.
 pub(super) fn claimed_rows(conn: &Connection, kind: &str) -> rusqlite::Result<BTreeSet<i64>> {
-    let mut statement = conn.prepare_cached(
+    claimed_in(conn, "project_removal_groups", kind)
+}
+
+pub(super) fn claimed_observations(conn: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
+    claimed_in(
+        conn,
+        "import_source.project_removal_groups",
+        "memory_observations",
+    )
+}
+
+fn claimed_in(conn: &Connection, groups: &str, kind: &str) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT CAST(json_extract(item.value, '$.id') AS INTEGER)
-           FROM project_removal_groups g JOIN json_each(g.work_json) item
+           FROM {groups} g JOIN json_each(g.work_json) item
           WHERE g.state = 'deleting' AND CAST(item.key AS INTEGER) >= g.next_item
             AND json_extract(item.value, '$.kind') = ?1 AND json_type(item.value, '$.id') = 'integer'",
-    )?;
+    ))?;
     let rows = statement.query_map([kind], |row| row.get(0))?;
     rows.collect()
 }
