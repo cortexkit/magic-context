@@ -151,6 +151,7 @@ mod tests {
         const ALLOWED: &[&str] = &[
             "preset.rs",
             "catalog.rs",
+            "catalog_definition.rs",
             "transport.rs",
             "dreamer/guidance.rs",
             "retire/rows.rs",
