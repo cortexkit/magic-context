@@ -52,7 +52,7 @@ impl Session {
             harness: self.child_harness.clone(),
             project_root: self.workdir.clone(),
             project: self.project.as_ref().map(|project| project.id.clone()),
-            payer: crate::client::Payer::summary(self.chat_scope.as_ref()),
+            payer: self.summary_payer(),
             agent_id: self.agent_id.clone(),
             keep_subagents: settings.keep_subagents,
         }
