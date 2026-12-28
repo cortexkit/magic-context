@@ -1559,7 +1559,7 @@ async fn payer_second_turn_rests_on_its_ids_and_only_setup_reads_it_after_restar
         {"fact_id": 2, "action": "new", "check": "new fact"}
     ]}})
     .to_string();
-    let after = Client::new(vec![], vec![completed(reply)]);
+    let after = Client::new(vec![active()], vec![completed(reply)]);
     assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
     assert!(after.reads.lock().unwrap().is_empty());
     assert_eq!(
