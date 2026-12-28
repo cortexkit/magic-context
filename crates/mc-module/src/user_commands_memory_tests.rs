@@ -1,5 +1,7 @@
 use super::super::head_bytes_tests::execute;
 use super::*;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 
 pub(super) fn project_store(session: &mut Session, dir: &std::path::Path) {
     session.db = Some(Arc::new(
@@ -195,5 +197,100 @@ async fn flush_of_a_chat_with_current_memories_ignores_hidden_edits_byte_for_byt
     assert_eq!(
         serde_json::to_vec(&hidden).unwrap(),
         serde_json::to_vec(&before).unwrap()
+    );
+}
+
+/// The tagged sample set `mc-user-commands-flush-memory-v1`: what Flush says
+/// about changed memories and about a chat's first head, and a "Summarize
+/// history" that finds nothing to do only when it runs. Regenerate with
+/// `MC_UPDATE_USER_COMMAND_SAMPLES=1`, or set `MC_FLUSH_MEMORY_SAMPLES_DIR` to
+/// a writable folder when the checkout is read-only.
+#[tokio::test]
+async fn flush_with_memories_records_its_samples() {
+    let mut samples = BTreeMap::new();
+    for (name, queued) in [
+        ("flush-preview-memory-changes.json", false),
+        ("flush-preview-memory-changes-and-drops.json", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, client, settings) = ready();
+        project_store(&mut session, dir.path());
+        session.features.summarizer = true;
+        session.queued.clear();
+        execute(&session, PROJECT_MEMORY);
+        let initial = shown_head(&mut session, &settings);
+        session.accept(initial.clone());
+        confirm(&mut session, &initial);
+        execute(
+            &session,
+            "UPDATE memories SET content = 'Run the new gate.' WHERE id = 1;",
+        );
+        if queued {
+            session.queued.insert(("old".into(), "p".into()));
+        }
+        let shown = preview(&mut session, &client, &settings, "flush").await;
+        samples.insert(name, serde_json::to_value(shown).unwrap());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, settings) = wrapup::ready();
+    project_store(&mut session, dir.path());
+    execute(&session, PROJECT_MEMORY);
+    let shown = preview(&mut session, &client, &settings, "flush").await;
+    assert!(shown
+        .effect
+        .as_ref()
+        .unwrap()
+        .starts_with("Shows this chat"));
+    samples.insert(
+        "flush-preview-first-head.json",
+        serde_json::to_value(shown).unwrap(),
+    );
+
+    // Its preview, made from the saved state of a chat that isn't in memory,
+    // could still say `available`.
+    let (mut session, client, settings) = wrapup::ready();
+    let request = wrapup::request(&session, Some(22));
+    let version = session.wrapup_preview(&settings, 22).version;
+    let request = wire::ModuleRunRequest::new(request, version, "nothing-yet");
+    let answer = session
+        .command_run(&client, &settings, &request)
+        .await
+        .unwrap();
+    assert_eq!(answer.outcome, "no_safe_boundary");
+    samples.insert(
+        "wrapup-run-no-safe-boundary.json",
+        serde_json::to_value(answer).unwrap(),
+    );
+
+    let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
+    let dir = std::env::var_os("MC_FLUSH_MEMORY_SAMPLES_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/mc-user-commands-flush-memory-v1")
+        });
+    if update {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    let mut sums = String::new();
+    for (name, body) in samples {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
+        if update {
+            std::fs::write(dir.join(name), &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap(),
+            bytes,
+            "{name}"
+        );
+    }
+    if update {
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        sums
     );
 }
