@@ -43,7 +43,7 @@ jobs:
   rust-windows:
     name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} ${{ matrix.lane }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +58,11 @@ jobs:
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      # Every test program is linked with all of the module's crates, and the
+      # crates are built twice: once as they ship, and once with the helpers
+      # that only tests use. Without debug info both take much less time.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
       - &windows-bash-image
@@ -92,7 +97,7 @@ jobs:
           exit 1
       - name: Build and test non-library targets
         shell: bash
-        timeout-minutes: 47
+        timeout-minutes: 62
         run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" "${{ matrix.lane }}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

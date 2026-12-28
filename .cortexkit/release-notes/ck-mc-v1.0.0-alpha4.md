@@ -11,3 +11,9 @@
 - **Alfonso can say in your language why a chat's summaries wait or pause.** Until now the reason was always an English sentence. The apps show it with their next versions.
 - **`ck doctor --full` finds damage inside Magic Context's store files.** Until now only a file that couldn't be opened at all was noticed. The check needs Magic Context to be stopped; the page of the module says how.
 - **When you bring back a backup, Magic Context takes it only from the computer that you confirmed.** If the files turn out to come from another one, it opens nothing and says so. The released versions of CortexKit can't bring back a whole computer yet; this prepares for it.
+
+## Repaired
+
+- **A chat from Claude Code can move to another program again when a program had renamed one of its messages.** The move stopped at its check with "stores message … at 89, but the transcript has … there". Magic Context now takes the message's right name when the messages around it prove that the place is right. It happened with word-for-word identical answers in one chat, under Third-Party Harnesses 0.1.1 and 0.1.2.
+- **A chat with a failed answer in it can move to another program again.** When a model's answer had failed and the next message was sent after it, the program that keeps the chat can store both messages as one. The move then stopped at its check with `summary_covers_no_runner_entry`. Now a summary of such messages keeps its place beside the ones before it.
+- **A Fonso's memory or note is saved when the store is busy for a moment.** On a slow disk, a save could fail with "database is locked" after a quarter of a second. Now Magic Context tries again for up to three seconds, and other chats can read meanwhile.

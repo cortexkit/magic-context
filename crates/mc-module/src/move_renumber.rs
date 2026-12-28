@@ -34,6 +34,8 @@
 //! don't name the messages the transcript has at those numbers, the stored
 //! numbering doesn't belong to this transcript, and the move refuses
 //! (`ordinal_mismatch`).
+//! An id that the transcript has nowhere is replaced instead when the exact
+//! ids around it prove its place (`Numbering::summary_boundary_is_pinned`).
 //! Endpoints on rows the runner left out move inward to the first and last
 //! covered entries, including their ids, so a later transcript check can
 //! still find the summary's boundaries.
@@ -1231,24 +1233,31 @@ impl Numbering {
                 .is_some_and(|owner| start <= owner && self.mid(owner) == Some(end_id))
     }
 
+    /// Whether the message that the transcript has at the boundary `side`
+    /// (0: first, 1: last) of a summary is the one that the summary means,
+    /// although it stored another id. `facing` is the boundary next to it of
+    /// the summary before or after.
     fn summary_boundary_is_pinned(
         &self,
-        (ordinal, stored): (i64, &str),
-        (other, other_id): (i64, &str),
-        neighbour: Option<(i64, &str)>,
-        direction: i64,
+        boundaries: [(i64, &str); 2],
+        side: usize,
+        facing: Option<(i64, &str)>,
     ) -> bool {
+        let (ordinal, stored) = boundaries[side];
+        let exact = |(ordinal, id): (i64, &str)| self.mid(ordinal) == Some(id);
+        let step = if side == 0 { -1 } else { 1 };
         // An id at a different position is evidence of a shift. An absent
         // id can be replaced only if exact ids pin both edges of the range:
-        // its own opposite boundary and the facing boundary next to it.
+        // the facing boundary next to it, and its own opposite boundary. In
+        // a summary of one message that is the same message with the same
+        // dead id; there the check of the other side asks for the exact
+        // boundary beyond it.
         self.source_ordinals.is_some()
             && !self.by_mid.contains_key(stored)
             && !self.source_marker_mids.contains(stored)
             && !self.destination_ids.contains_key(stored)
-            && self.mid(other) == Some(other_id)
-            && neighbour.is_some_and(|(adjacent, id)| {
-                ordinal.checked_add(direction) == Some(adjacent) && self.mid(adjacent) == Some(id)
-            })
+            && facing.is_some_and(|near| ordinal.checked_add(step) == Some(near.0) && exact(near))
+            && (boundaries[0] == boundaries[1] || exact(boundaries[1 - side]))
     }
 
     /// Whether the plugin kept `ordinal` for a message its branch walk no
@@ -2115,15 +2124,13 @@ impl Rewrite<'_> {
                     continue;
                 }
                 let opposite = 1 - side;
-                let direction = if side == 0 { -1 } else { 1 };
                 let neighbour = sequence
-                    .checked_add(direction)
+                    .checked_add(if side == 0 { -1 } else { 1 })
                     .and_then(|key| by_sequence.get(&key));
                 healed[side] = self.numbering.summary_boundary_is_pinned(
-                    (ordinal, stored),
-                    boundaries[opposite],
-                    neighbour.map(|(adjacent, _)| adjacent[opposite]),
-                    direction,
+                    boundaries,
+                    side,
+                    neighbour.map(|(ends, _)| ends[opposite]),
                 );
                 if healed[side] {
                     continue;

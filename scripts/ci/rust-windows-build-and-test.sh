@@ -29,7 +29,7 @@ fi
 
 start_windows_home "$MC_WINDOWS_TARGET"
 if [[ $lane == scenarios ]]; then
-    record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
+    record "module-$mode-test-compile" bounded 30m cargo test --locked -p mc-module \
         "${features[@]}" --no-run --test scenarios
     # The 40-round head-session scenario alone took 335s on x64.
     test_module_binary integration-scenarios 10m --test scenarios
@@ -47,7 +47,7 @@ for test_file in crates/mc-module/tests/*.rs; do
 done
 # Cargo's unqualified --no-run would also link the libtest executable. The
 # archive jobs are the only jobs that build it.
-record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
+record "module-$mode-test-compile" bounded 30m cargo test --locked -p mc-module \
     "${features[@]}" --no-run --bin ck-mc "${integration_args[@]}"
 
 # Keep collecting each executable's result if an earlier test times out.

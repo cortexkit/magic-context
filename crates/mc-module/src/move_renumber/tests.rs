@@ -607,6 +607,55 @@ fn dead_boundary_same_id_plan_heals_only_the_accepted_id() {
     assert_eq!(store.query::<String>(endpoints), expected, "only the accepted dead id should be replaced; the owner end and all exact ids stay verbatim");
 }
 
+/// A runner can replace the message at a number, for example when it gives up
+/// a stopped reply for the one that the program stored.
+#[test]
+fn dead_id_of_a_one_message_summary_heals_between_two_exact_neighbours() {
+    let endpoints =
+        "SELECT start_message_id || ',' || end_message_id FROM compartments ORDER BY sequence";
+    let numbering = runner_numbering();
+    let store = |name: &str, before: (i64, &str), after: Option<(i64, &str)>| {
+        let store = Store::new(&format!("dead-one-message-{name}"));
+        store.summary(1, (1, "runner-1"), before);
+        store.summary(2, (3, "replaced"), (3, "replaced"));
+        if let Some(after) = after {
+            store.summary(3, after, (5, "runner-5"));
+        }
+        store
+    };
+    let healed = store("healed", (2, "runner-2"), Some((4, "runner-4")));
+    run(&healed, &numbering).unwrap();
+    assert_eq!(
+        healed.query::<String>(endpoints),
+        [
+            "runner-1,runner-2",
+            "runner-3,runner-3",
+            "runner-4,runner-5"
+        ]
+    );
+
+    let refused = mismatch(2, 3, "replaced", "runner-3");
+    // Without a summary after it, or with a gap beside it, nothing shows
+    // that the numbers on that side belong to this transcript.
+    for (name, before, after) in [
+        ("newest", (2, "runner-2"), None),
+        ("gap-before", (1, "runner-1"), Some((4, "runner-4"))),
+        ("gap-after", (2, "runner-2"), Some((5, "runner-5"))),
+    ] {
+        let store = store(name, before, after);
+        assert_eq!(run(&store, &numbering).unwrap_err(), refused, "{name}");
+    }
+    // Two messages with two dead ids: no exact id lies in the range.
+    let two = Store::new("dead-two-messages");
+    two.summary(1, (1, "runner-1"), (1, "runner-1"));
+    two.summary(2, (2, "gone-2"), (3, "gone-3"));
+    two.summary(3, (4, "runner-4"), (5, "runner-5"));
+    assert_eq!(
+        run(&two, &numbering).unwrap_err(),
+        mismatch(2, 2, "gone-2", "runner-2")
+    );
+}
+
 #[test]
 fn dead_boundary_refuses_id_on_an_unnumbered_source_marker() {
     let store = Store::new("dead-boundary-marker");
