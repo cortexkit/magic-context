@@ -89,6 +89,51 @@ async fn routing_account_wait_untimed_all_inadequate_and_permanent_reasons_still
     }
 }
 
+#[tokio::test]
+async fn project_settings_that_rule_out_every_model_do_not_prevent_a_later_selection() {
+    let mut client = Client::new(Answer::Completed);
+    let job = job();
+    let sentence = "No model matches the project's settings.";
+    client.route_refusal = Some(RouteError {
+        code: "no_route".into(),
+        message: sentence.into(),
+        detail: Some(json!({"reason": "project_settings"})),
+    });
+    let error = run(&client, None, &job).await.expect_err("routing refused");
+    let SummaryError::NoModel { refusal, .. } = error else {
+        panic!("expected a no-model cause: {error:?}");
+    };
+    assert_eq!(refusal.cause()["message"], sentence);
+    assert_eq!(*client.selects.lock().unwrap(), 1);
+    assert_eq!(*client.sends.lock().unwrap(), 0);
+
+    client.route_refusal = None;
+    assert!(run(&client, None, &job).await.unwrap().is_some());
+    assert_eq!(*client.selects.lock().unwrap(), 2);
+    assert_eq!(*client.sends.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn project_settings_that_routing_cannot_read_yet_are_a_transient_wait() {
+    let mut client = Client::new(Answer::Completed);
+    client.route_refusal = Some(RouteError {
+        code: "routing_not_ready".into(),
+        message: "Waiting for the project's settings.".into(),
+        detail: Some(json!({"reason": "project_settings", "retry_after_ms": 4_000})),
+    });
+    let error = run(&client, None, &job())
+        .await
+        .expect_err("routing is not ready");
+    let SummaryError::NeverRan(wait) = error else {
+        panic!("expected a wait before the first send: {error:?}");
+    };
+    assert_eq!(wait.code, "routing_not_ready");
+    assert_eq!(wait.until_ms - wait.at_ms, 4_000);
+    assert!(wait.no_model.is_none());
+    assert_eq!(*client.selects.lock().unwrap(), 1);
+    assert_eq!(*client.sends.lock().unwrap(), 0);
+}
+
 #[test]
 fn routing_account_wait_temporary_reasons_without_a_time_wait_five_minutes() {
     for reason in ["quota_or_cooldown", "accounts_blocked"] {

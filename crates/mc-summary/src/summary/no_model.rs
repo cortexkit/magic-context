@@ -40,9 +40,9 @@ impl NoModel {
     ///
     /// Of routing's refusals only `no_route` counts, with these reasons:
     /// `no_available_model`, `harness_unavailable`, `missing_capability`,
-    /// `context_too_small` and `all_inadequate`. Each is about which models
-    /// there are and what they may be used for, so it lasts until someone
-    /// changes that, even when routing also names a time to ask again.
+    /// `context_too_small`, `all_inadequate` and `project_settings`. Each is
+    /// about which models there are and what they may be used for, so it lasts
+    /// until someone changes that, even when routing names a time to ask again.
     /// `quota_or_cooldown`, `accounts_blocked` and `concurrency_full` end by
     /// themselves. A reason newer than the routing crate counts when routing
     /// names no time at which it ends; a refusal without a reason says too
@@ -62,7 +62,8 @@ impl NoModel {
             | NoRouteReason::HarnessUnavailable
             | NoRouteReason::MissingCapability
             | NoRouteReason::ContextTooSmall
-            | NoRouteReason::AllInadequate => true,
+            | NoRouteReason::AllInadequate
+            | NoRouteReason::ProjectSettings => true,
             NoRouteReason::QuotaOrCooldown
             | NoRouteReason::AccountsBlocked
             | NoRouteReason::ConcurrencyFull => false,
@@ -148,6 +149,7 @@ mod tests {
             "missing_capability",
             "context_too_small",
             "all_inadequate",
+            "project_settings",
         ];
         let passing = ["quota_or_cooldown", "accounts_blocked", "concurrency_full"];
         for reason in NoRouteReason::KNOWN {
