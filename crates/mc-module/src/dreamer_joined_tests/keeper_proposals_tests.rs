@@ -10,6 +10,7 @@ use mc_summary::summary::two_pass::envelope::end_of_date_ms;
 use rusqlite::params;
 use serde_json::{json, Value};
 
+use mc_dreamer::dreamer::tasks::keeper::proposals::tests::due;
 pub(crate) use mc_dreamer::dreamer::tasks::keeper::proposals::tests::{
     date, policy, reader, Fixture, NOW, PROJECT, WRITER,
 };
@@ -631,20 +632,17 @@ fn watched_file_changes_close_the_proposal_at_accept_or_at_the_nightly_check() {
         f.memory(1, "swe:architecture", "Supported by a file.");
         let path = f._root.path().join("proof.txt");
         std::fs::write(&path, "original bytes").unwrap();
-        let lines = Lines {
-            live: Vec::new(),
-            shown: vec![Line {
-                name: "main".into(),
-                worktree: canonicalize_for_git(f._root.path()).unwrap(),
-                commit: "abc".into(),
-            }],
-        };
+        let lines = Lines::from_shown_for_test(vec![Line {
+            name: "main".into(),
+            worktree: canonicalize_for_git(f._root.path()).unwrap(),
+            commit: "abc".into(),
+        }]);
         use sha2::{Digest, Sha256};
-        let watched = WatchedFile {
-            line: "main".into(),
-            path: "proof.txt".into(),
-            sha256: format!("{:x}", Sha256::digest(b"original bytes")),
-        };
+        let watched = WatchedFile::for_test(
+            "main",
+            "proof.txt",
+            format!("{:x}", Sha256::digest(b"original bytes")),
+        );
         assert!(watched.unchanged(&lines.shown));
         let number = f.proposal(1, "retire", json!({}), &[watched]);
         recheck_watches(&f.db(), PROJECT, Some(&lines), &reader()).unwrap();
@@ -693,18 +691,13 @@ fn the_nightly_check_takes_the_store_only_to_close_what_is_still_open() {
     use mc_dreamer::dreamer::tasks::keeper::mirror::BEFORE_CHECK;
     use sha2::{Digest, Sha256};
     let f = Fixture::new();
-    let lines = Lines {
-        live: Vec::new(),
-        shown: vec![Line {
-            name: "main".into(),
-            worktree: canonicalize_for_git(f._root.path()).unwrap(),
-            commit: "abc".into(),
-        }],
-    };
-    let file = |name: &str| WatchedFile {
-        line: "main".into(),
-        path: name.into(),
-        sha256: format!("{:x}", Sha256::digest("original")),
+    let lines = Lines::from_shown_for_test(vec![Line {
+        name: "main".into(),
+        worktree: canonicalize_for_git(f._root.path()).unwrap(),
+        commit: "abc".into(),
+    }]);
+    let file = |name: &str| {
+        WatchedFile::for_test("main", name, format!("{:x}", Sha256::digest("original")))
     };
     let numbers: Vec<i64> = (1..=4)
         .map(|id| {
@@ -956,31 +949,6 @@ async fn keeper_answers_with_no_keeper_list_follow_the_dreamer_projects() {
             .unwrap();
         assert_eq!(f.status(number), expected);
     }
-}
-
-/// The memories a night at `date` would give to the keeper.
-fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
-    use mc_dreamer::dreamer::tasks::keeper::lines::Line;
-    let folder = std::env::temp_dir();
-    let lines = Lines {
-        live: vec![],
-        shown: vec![Line {
-            name: "main".into(),
-            worktree: folder.clone(),
-            commit: "fixture".into(),
-        }],
-    };
-    let night = mc_dreamer::dreamer::tasks::keeper::select::Night {
-        run: "night",
-        project: PROJECT,
-        folder: &folder,
-        date: date.parse().unwrap(),
-        now: NOW,
-        lines: &lines,
-        reader: &reader(),
-        categories: gate::coding_categories(),
-    };
-    mc_dreamer::dreamer::tasks::keeper::select::candidates(db, &night).unwrap()
 }
 
 #[test]

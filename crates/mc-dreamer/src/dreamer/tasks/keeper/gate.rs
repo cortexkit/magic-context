@@ -16,7 +16,7 @@ use crate::memory_writes::{get_memory, normalized_hash, MemoryRow};
 
 /// The coding pack's, for tests of projects that have that pack.
 #[cfg(any(test, feature = "test-support"))]
-pub fn coding_categories() -> &'static [String] {
+pub(crate) fn coding_categories() -> &'static [String] {
     static CATEGORIES: std::sync::LazyLock<Vec<String>> =
         std::sync::LazyLock::new(|| categories(&crate::memory_profile::bundled_swe().unwrap()));
     &CATEGORIES

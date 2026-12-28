@@ -605,19 +605,7 @@ pub(crate) fn assert_run_dropped_kinds(
     use crate::dreamer::store::{finish_run, start_run, OwnerKey, RunEnd};
 
     let id = start_run(conn, &OwnerKey::project(PROJECT), task, task, "test", T).unwrap();
-    finish_run(
-        conn,
-        id,
-        &RunEnd {
-            outcome: "applied".into(),
-            proposed: applied.proposed,
-            applied: applied.applied,
-            dropped: applied.dropped.clone(),
-            ..RunEnd::default()
-        },
-        T + 1,
-    )
-    .unwrap();
+    finish_run(conn, id, &RunEnd::from_applied_for_test(applied), T + 1).unwrap();
     assert_stored_run_dropped_kinds(conn, id, kinds);
 }
 

@@ -137,6 +137,15 @@ pub struct WatchedFile {
 }
 
 impl WatchedFile {
+    #[cfg(feature = "test-support")]
+    pub fn for_test(line: &str, path: &str, sha256: String) -> Self {
+        Self {
+            line: line.into(),
+            path: path.into(),
+            sha256,
+        }
+    }
+
     /// Missing lines and files, links, and files over the size cap all count
     /// as changes. The caller treats a failed project lookup as no lines.
     pub fn unchanged(&self, current: &[Line]) -> bool {

@@ -31,6 +31,30 @@ pub fn proposed_by(f: &Fixture, run: &str, ids: &[i64]) {
 }
 
 use super::*;
+/// The memories a night at `date` would give to the keeper.
+pub fn due(db: &crate::context_db::ContextDb, date: &str) -> Vec<i64> {
+    use crate::dreamer::tasks::keeper::lines::Line;
+    let folder = std::env::temp_dir();
+    let lines = Lines {
+        live: vec![],
+        shown: vec![Line {
+            name: "main".into(),
+            worktree: folder.clone(),
+            commit: "fixture".into(),
+        }],
+    };
+    let night = crate::dreamer::tasks::keeper::select::Night {
+        run: "night",
+        project: PROJECT,
+        folder: &folder,
+        date: date.parse().unwrap(),
+        now: NOW,
+        lines: &lines,
+        reader: &reader(),
+        categories: crate::dreamer::tasks::keeper::gate::coding_categories(),
+    };
+    crate::dreamer::tasks::keeper::select::candidates(db, &night).unwrap()
+}
 use crate::memory_writes::{get_memory, normalized_hash, MemoryRow, Writer};
 
 pub const PROJECT: &str = "keeper-project";

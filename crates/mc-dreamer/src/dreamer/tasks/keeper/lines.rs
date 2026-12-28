@@ -22,6 +22,14 @@ pub struct Lines {
 }
 
 impl Lines {
+    #[cfg(feature = "test-support")]
+    pub fn from_shown_for_test(shown: Vec<Line>) -> Self {
+        Self {
+            live: Vec::new(),
+            shown,
+        }
+    }
+
     pub fn discover(project: &Path, branches: &[String]) -> Result<Self, String> {
         let project = git_compatible(project);
         let refs = Refs::read(&project)?;

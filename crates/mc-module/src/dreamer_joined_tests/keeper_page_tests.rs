@@ -313,19 +313,18 @@ fn proposals_an_answer_would_refuse_are_not_shown_and_outdated_ones_are_closed()
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("proof.txt");
     std::fs::write(&path, "original bytes").unwrap();
-    let watched = |line: &str| WatchedFile {
-        line: line.into(),
-        path: "proof.txt".into(),
-        sha256: format!("{:x}", Sha256::digest(b"original bytes")),
+    let watched = |line: &str| {
+        WatchedFile::for_test(
+            line,
+            "proof.txt",
+            format!("{:x}", Sha256::digest(b"original bytes")),
+        )
     };
-    let lines = Lines {
-        live: Vec::new(),
-        shown: vec![Line {
-            name: "main".into(),
-            worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
-            commit: "abc".into(),
-        }],
-    };
+    let lines = Lines::from_shown_for_test(vec![Line {
+        name: "main".into(),
+        worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
+        commit: "abc".into(),
+    }]);
     let updated = proposed(&f, 10, 1, "retire", 95, json!({}));
     let archived = proposed(&f, 10, 2, "retire", 95, json!({}));
     let deleted = proposed(&f, 10, 3, "retire", 95, json!({}));
@@ -670,20 +669,17 @@ fn the_printed_calls_meet_every_answerable_proposal_once_past_outdated_and_held_
         std::fs::write(folder.path().join(name), "original bytes").unwrap();
     }
     let watched = |name: &str| {
-        [WatchedFile {
-            line: "main".into(),
-            path: name.into(),
-            sha256: format!("{:x}", Sha256::digest(b"original bytes")),
-        }]
+        [WatchedFile::for_test(
+            "main",
+            name,
+            format!("{:x}", Sha256::digest(b"original bytes")),
+        )]
     };
-    let lines = Lines {
-        live: Vec::new(),
-        shown: vec![Line {
-            name: "main".into(),
-            worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
-            commit: "abc".into(),
-        }],
-    };
+    let lines = Lines::from_shown_for_test(vec![Line {
+        name: "main".into(),
+        worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
+        commit: "abc".into(),
+    }]);
     std::fs::write(folder.path().join("changed.txt"), "changed bytes").unwrap();
     let policy = Policy {
         lines: Some(&lines),
@@ -944,24 +940,17 @@ fn worktree(files: &[&str], text: &str) -> (tempfile::TempDir, Lines) {
     for name in files {
         std::fs::write(folder.path().join(name), text).unwrap();
     }
-    let lines = Lines {
-        live: Vec::new(),
-        shown: vec![Line {
-            name: "main".into(),
-            worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
-            commit: "abc".into(),
-        }],
-    };
+    let lines = Lines::from_shown_for_test(vec![Line {
+        name: "main".into(),
+        worktree: crate::dreamer::git_path::canonicalize_for_git(folder.path()).unwrap(),
+        commit: "abc".into(),
+    }]);
     (folder, lines)
 }
 
 fn watched(name: &str, text: &str) -> WatchedFile {
     use sha2::{Digest, Sha256};
-    WatchedFile {
-        line: "main".into(),
-        path: name.into(),
-        sha256: format!("{:x}", Sha256::digest(text)),
-    }
+    WatchedFile::for_test("main", name, format!("{:x}", Sha256::digest(text)))
 }
 
 /// Two stores with the same generated proposals get the same calls. One reads

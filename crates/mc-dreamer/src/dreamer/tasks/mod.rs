@@ -21,7 +21,7 @@ pub mod keeper {
     pub mod offers;
     pub mod page;
     pub mod proposals;
-    pub mod select;
+    mod select;
     pub mod session;
     mod siblings;
     pub mod tools;

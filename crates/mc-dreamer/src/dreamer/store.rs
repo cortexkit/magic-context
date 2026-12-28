@@ -761,6 +761,17 @@ pub struct RunEnd {
 }
 
 impl RunEnd {
+    #[cfg(feature = "test-support")]
+    pub fn from_applied_for_test(applied: &super::task::Applied) -> Self {
+        Self {
+            outcome: "applied".into(),
+            proposed: applied.proposed,
+            applied: applied.applied,
+            dropped: applied.dropped.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn skip(&mut self, reason: super::skip::Reason) {
         self.outcome = "skipped".into();
         self.failure_class = None;
