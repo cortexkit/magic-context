@@ -461,11 +461,13 @@ impl State {
             self.records.retain(|_, record| live(record));
             let pending = pending.filter(|(_, record)| live(record));
             let supported = publisher.supports_billing();
+            let closed = self.closed_links();
             let mut records: Vec<_> = self
                 .records
                 .iter()
                 .chain(pending)
                 .filter(|(_, record)| supported || !record.wire.billed_to_parent)
+                .filter(|(_, record)| !closed.contains(record.wire.scope_ref.as_str()))
                 .collect();
             if pending.is_some() {
                 records.sort_by_key(|(key, _)| *key);

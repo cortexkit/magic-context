@@ -99,7 +99,9 @@ struct Daemon {
     parent: Mutex<Option<ScopeStamp>>,
     described: Notify,
     sent: Mutex<Vec<ScopeRecord>>,
+    sync_sizes: Mutex<Vec<usize>>,
     refuse: AtomicBool,
+    refuse_one: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -119,10 +121,14 @@ impl ScopePublisher for Daemon {
         _: u64,
         records: Vec<ScopeRecord>,
     ) -> Result<Vec<Result<(), ScopeError>>, ScopeError> {
+        let refuse_one = self.refuse_one.lock().unwrap();
         let answer = records
             .iter()
             .map(|record| {
-                if record.billed_to_parent && self.refuse.load(Ordering::Acquire) {
+                if record.billed_to_parent
+                    && (self.refuse.load(Ordering::Acquire)
+                        || refuse_one.as_ref() == Some(&record.scope_ref))
+                {
                     Err(ScopeError {
                         code: NOT_PERMITTED.into(),
                         message: "not a listed child owner".into(),
@@ -132,6 +138,7 @@ impl ScopePublisher for Daemon {
                 }
             })
             .collect();
+        self.sync_sizes.lock().unwrap().push(records.len());
         *self.sent.lock().unwrap() = records;
         Ok(answer)
     }
@@ -173,6 +180,121 @@ fn open_scopes(path: &Path, daemon: &Arc<Daemon>) -> ChildScopes {
     let scopes = ChildScopes::open("mc-test", path).unwrap();
     scopes.set_publisher(daemon.clone());
     scopes
+}
+
+#[tokio::test]
+async fn setup_and_parent_watch_publish_one_batch_per_parent_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let mut stamp = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(stamp.clone()));
+    let scopes = open_scopes(&path, &daemon);
+    let publisher: Arc<dyn ScopePublisher> = daemon.clone();
+    let head = SessionRef::new("broca", "test", "head-session");
+    let scope_ref = ScopeRef {
+        owner: stamp.owner.clone(),
+        scope_ref: stamp.scope_ref.clone(),
+    };
+    let mut prior = 0;
+    for n in [8, 32, 64] {
+        for i in prior..n {
+            let side_chat = child(dir.path(), &stamp, &format!("summary-{i}"));
+            scopes
+                .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+                .await
+                .unwrap();
+            scopes.finish_link(&side_chat.session, false).await;
+        }
+        prior = n;
+        for from_watch in [false, true] {
+            let old = stamp.scope_epoch;
+            stamp.scope_epoch += 1;
+            *daemon.parent.lock().unwrap() = Some(stamp.clone());
+            daemon.sync_sizes.lock().unwrap().clear();
+            if from_watch {
+                refresh_watched(
+                    &scopes.serial,
+                    &publisher,
+                    &std::sync::Weak::new(),
+                    &scope_ref,
+                    old,
+                    Some(stamp.scope_epoch),
+                )
+                .await;
+            } else {
+                scopes
+                    .note_chat_scope(&head, &ChatScope::from_stamp(&stamp))
+                    .await;
+            }
+            assert_eq!(*daemon.sync_sizes.lock().unwrap(), [n]);
+            assert!(daemon.sent.lock().unwrap().iter().all(|wire| wire
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.scope_epoch == stamp.scope_epoch)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn refreshing_one_parent_keeps_accepted_links_and_does_not_restore_a_refused_payer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let mut stamp = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(stamp.clone()));
+    let scopes = open_scopes(&path, &daemon);
+    let refused = child(dir.path(), &stamp, "refused");
+    let accepted = child(dir.path(), &stamp, "accepted");
+    let first = scopes
+        .for_session_with_billing(&refused, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    let second = scopes
+        .for_session_with_billing(&accepted, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    *daemon.refuse_one.lock().unwrap() = Some(first.scope_ref.clone());
+
+    stamp.scope_epoch += 1;
+    *daemon.parent.lock().unwrap() = Some(stamp.clone());
+    scopes
+        .note_chat_scope(
+            &SessionRef::new("broca", "test", "head-session"),
+            &ChatScope::from_stamp(&stamp),
+        )
+        .await;
+
+    let accepted_scope = scopes
+        .for_session_with_billing(&accepted, ChildUse::ContinueSend, true)
+        .await
+        .unwrap();
+    assert_eq!(accepted_scope.scope_ref, second.scope_ref);
+    let reopened = open_scopes(&path, &daemon);
+    let names = [first.scope_ref, second.scope_ref];
+    let epochs = reopened
+        .serial
+        .run(move |state| async move {
+            let records = state.linked_records();
+            let epochs = names.map(|name| {
+                records[name.as_str()]
+                    .1
+                    .wire
+                    .parent
+                    .as_ref()
+                    .unwrap()
+                    .scope_epoch
+            });
+            (state, epochs)
+        })
+        .await
+        .unwrap();
+    assert_eq!(epochs, [stamp.scope_epoch; 2]);
+    let error = reopened
+        .for_session_with_billing(&refused, ChildUse::ContinueSend, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, NOT_PERMITTED);
 }
 
 #[tokio::test(start_paused = true)]

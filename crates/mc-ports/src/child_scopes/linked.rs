@@ -9,7 +9,7 @@ use super::{
 use cortexkit_role_compaction::read::SessionRef;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -140,6 +140,24 @@ pub(super) fn parent_of(chat: &crate::route::ChatScope) -> ScopeParent {
 }
 
 impl State {
+    fn linked_records(&self) -> HashMap<&str, (&ScopeKey, &Record)> {
+        self.records
+            .iter()
+            .filter_map(|(key, record)| match &key.1 {
+                Kind::Linked(scope_ref) => Some((scope_ref.as_str(), (key, record))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn closed_links(&self) -> HashSet<&str> {
+        self.chats
+            .iter()
+            .filter(|saved| saved.link.as_ref().is_some_and(|link| link.closed))
+            .map(|saved| saved.scope_ref.as_str())
+            .collect()
+    }
+
     pub(super) fn save_links(
         &self,
         pending: Option<(&ScopeRecord, &SavedScope)>,
@@ -148,6 +166,7 @@ impl State {
             return Ok(());
         };
         let replacing = pending.map(|(wire, _)| &wire.scope_ref);
+        let records = self.linked_records();
         let linked = self
             .chats
             .iter()
@@ -155,10 +174,7 @@ impl State {
         store.save_links(
             linked
                 .filter_map(|chat| {
-                    let record = self
-                        .records
-                        .values()
-                        .find(|record| record.wire.scope_ref == chat.scope_ref)?;
+                    let (_, record) = records.get(chat.scope_ref.as_str())?;
                     Some((&record.wire, chat))
                 })
                 .chain(pending),
@@ -249,27 +265,18 @@ impl State {
                 .unwrap_or_default()
         })
         .await;
+        let records = self.linked_records();
         watch.update(|active| {
             for saved in self
                 .chats
                 .iter()
                 .filter(|saved| open.contains(&saved.session.session))
             {
-                if let Some(parent) = self.watched_parent(saved) {
+                if let Some(parent) = watched_parent(saved, &records) {
                     active.insert(saved.scope_ref.clone(), selector(parent));
                 }
             }
         });
-    }
-
-    fn watched_parent(&self, saved: &SavedScope) -> Option<&ScopeParent> {
-        saved.link.as_ref().filter(|link| !link.closed)?;
-        self.records
-            .values()
-            .find(|record| record.wire.scope_ref == saved.scope_ref)?
-            .wire
-            .parent
-            .as_ref()
     }
 
     pub(super) async fn select_link(
@@ -608,11 +615,15 @@ impl State {
             .as_ref()
             .and_then(|link| link.parent_session.as_deref())
         {
-            tracing::info!(target: "mc_module::child_scopes", %session, epoch = parent.scope_epoch,
-                "ck-mc: the parent's epoch reached the side chat link");
+            log_repoint(session, parent.scope_epoch);
         }
         serial::disk(self, |state| state.save_links(None)).await
     }
+}
+
+fn log_repoint(session: &str, epoch: u64) {
+    tracing::info!(target: "mc_module::child_scopes", %session, epoch,
+        "ck-mc: the parent's epoch reached the side chat link");
 }
 
 fn selection(module: &str, scope_ref: String, parent: ScopeParent) -> Selection {
@@ -662,10 +673,12 @@ impl State {
         if !publisher.supports_billing() {
             return Err(pending());
         }
+        let records = self.linked_records();
         let matches: Vec<_> = self
             .chats
             .iter()
-            .filter_map(|saved| {
+            .enumerate()
+            .filter_map(|(index, saved)| {
                 let link = saved.link.as_ref()?;
                 if link.closed
                     || session
@@ -673,10 +686,7 @@ impl State {
                 {
                     return None;
                 }
-                let (key, record) = self
-                    .records
-                    .iter()
-                    .find(|(_, record)| record.wire.scope_ref == saved.scope_ref)?;
+                let &(key, record) = records.get(saved.scope_ref.as_str())?;
                 let prior = record.wire.parent.as_ref()?;
                 if old.is_some_and(|old| old != prior) {
                     return None;
@@ -688,7 +698,7 @@ impl State {
                 {
                     return None;
                 }
-                Some((key.clone(), saved.clone(), prior.clone()))
+                Some((index, key.clone(), prior.clone()))
             })
             .collect();
         if matches.is_empty() {
@@ -697,22 +707,69 @@ impl State {
         let live = live_parent(publisher, parent).await?;
         let current = ScopeParent::new(parent.owner.clone(), &parent.scope_ref, live.scope_epoch);
         let identity = Identity::of(&live);
+        let mut changed = Vec::new();
         let mut failure = None;
-        for (key, saved, prior) in matches {
+        for (index, key, prior) in matches {
             if &prior == parent && current == prior {
                 continue;
             }
-            if saved
-                .link
-                .as_ref()
-                .is_some_and(|link| link.identity != identity)
-            {
-                self.close_link(key, saved).await?;
+            let saved = &mut self.chats[index];
+            let link = saved.link.as_mut().expect("linked binding");
+            self.checked_links.remove(&saved.scope_ref);
+            if link.identity != identity {
+                link.closed = true;
                 failure = Some(identity_changed());
-            } else if let Err(error) = self.repoint(publisher, key, saved, &current).await {
-                failure = Some(error);
+            } else {
+                self.records
+                    .get_mut(&key)
+                    .expect("linked record")
+                    .wire
+                    .parent = Some(current.clone());
+                changed.push((key, saved.scope_ref.clone(), link.parent_session.clone()));
             }
         }
+        if changed.is_empty() && failure.is_none() {
+            return Ok(());
+        }
+        let synced = self
+            .publish_preserving_ordinary(publisher, None, false)
+            .await;
+        let mut closed = HashSet::new();
+        for (key, scope_ref, session) in changed {
+            let result = synced
+                .as_ref()
+                .map_err(|error| as_link_wait(error.clone()))
+                .and_then(|_| {
+                    if !publisher.supports_billing() {
+                        Err(pending())
+                    } else if !self.records.contains_key(&key) {
+                        Err(ended())
+                    } else {
+                        self.refused.get(&key).cloned().map_or(Ok(()), Err)
+                    }
+                });
+            match result {
+                Ok(()) => {
+                    if let Some(session) = session {
+                        log_repoint(&session, current.scope_epoch);
+                    }
+                }
+                Err(error) => {
+                    // Retry with the updated billing link, not the old payer. A
+                    // different billing identity cannot use this link again.
+                    if error.code == IDENTITY_CHANGED {
+                        closed.insert(scope_ref);
+                    }
+                    failure = Some(error);
+                }
+            }
+        }
+        for saved in &mut self.chats {
+            if closed.contains(&saved.scope_ref) {
+                saved.link.as_mut().expect("linked binding").closed = true;
+            }
+        }
+        serial::disk(self, |state| state.save_links(None)).await?;
         failure.map_or(Ok(()), Err)
     }
 
@@ -749,6 +806,19 @@ impl State {
             let _ = self.close_link(key, saved).await;
         }
     }
+}
+
+fn watched_parent<'a>(
+    saved: &SavedScope,
+    records: &HashMap<&str, (&ScopeKey, &'a Record)>,
+) -> Option<&'a ScopeParent> {
+    saved.link.as_ref().filter(|link| !link.closed)?;
+    records
+        .get(saved.scope_ref.as_str())?
+        .1
+        .wire
+        .parent
+        .as_ref()
 }
 
 fn selector(parent: &ScopeParent) -> ScopeWatchSelector {
@@ -877,13 +947,15 @@ impl Watch {
     }
 
     pub(super) fn reconcile(&self, state: &State) {
+        let records = state.linked_records();
+        let parents: HashMap<_, _> = state
+            .chats
+            .iter()
+            .filter_map(|saved| Some((saved.scope_ref.as_str(), watched_parent(saved, &records)?)))
+            .collect();
         self.update(|active| {
             active.retain(|scope_ref, parent| {
-                let saved = state
-                    .chats
-                    .iter()
-                    .find(|saved| &saved.scope_ref == scope_ref);
-                if let Some(updated) = saved.and_then(|saved| state.watched_parent(saved)) {
+                if let Some(updated) = parents.get(scope_ref.as_str()) {
                     *parent = selector(updated);
                     true
                 } else {
