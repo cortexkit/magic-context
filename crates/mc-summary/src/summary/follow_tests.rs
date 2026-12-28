@@ -477,9 +477,39 @@ impl RunnerClient for Runner {
     }
     async fn child_result(
         &self,
-        _: &Child,
+        child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
+        self.result(child, request).await
+    }
+    async fn child_result_unscoped(
+        &self,
+        child: &Child,
+        request: RunResultRequest,
+    ) -> Result<RunResult, ClientError> {
+        self.result(child, request).await
+    }
+    async fn child_send_status_unscoped(
+        &self,
+        child: &Child,
+        request: SendStatusRequest,
+    ) -> Result<SendReply, ClientError> {
+        self.child_send_status(child, request)
+            .await
+            .unwrap_or_else(|| Err(ClientError::refused("unsupported", "no receipt")))
+    }
+    async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
+        self.cancels.lock().unwrap().push(run_id.to_owned());
+        Ok(*self.cancel_accepted.lock().unwrap())
+    }
+    async fn child_temperature(&self, _: &Child) -> bool {
+        *self.temperature_reads.lock().unwrap() += 1;
+        *self.temperature.lock().unwrap()
+    }
+}
+
+impl Runner {
+    async fn result(&self, _: &Child, request: RunResultRequest) -> Result<RunResult, ClientError> {
         *self.reads.lock().unwrap() += 1;
         self.read.notify_one();
         if request.run_id == "run-2" {
@@ -591,14 +621,6 @@ impl RunnerClient for Runner {
             });
         result.usage = usage.map(|value| serde_json::from_value(value).unwrap());
         Ok(result)
-    }
-    async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
-        self.cancels.lock().unwrap().push(run_id.to_owned());
-        Ok(*self.cancel_accepted.lock().unwrap())
-    }
-    async fn child_temperature(&self, _: &Child) -> bool {
-        *self.temperature_reads.lock().unwrap() += 1;
-        *self.temperature.lock().unwrap()
     }
 }
 

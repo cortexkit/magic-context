@@ -397,6 +397,32 @@ pub trait RunnerClient: Send + Sync + 'static {
         child: &Child,
         request: RunResultRequest,
     ) -> impl Future<Output = Result<RunResult, ClientError>> + Send;
+    /// Read a run of a child session we opened, on a route with no scope.
+    fn child_result_unscoped(
+        &self,
+        _child: &Child,
+        _request: RunResultRequest,
+    ) -> impl Future<Output = Result<RunResult, ClientError>> + Send {
+        async {
+            Err(ClientError::refused(
+                "unsupported",
+                "unscoped run.result unavailable",
+            ))
+        }
+    }
+    /// Read the original send's receipt on a route with no scope.
+    fn child_send_status_unscoped(
+        &self,
+        _child: &Child,
+        _request: SendStatusRequest,
+    ) -> impl Future<Output = Result<SendStatusReply, ClientError>> + Send {
+        async {
+            Err(ClientError::refused(
+                "unsupported",
+                "unscoped session.send_status unavailable",
+            ))
+        }
+    }
     /// Whether the child's runner advertises per-run tool outcomes.
     fn child_tool_calls_available(&self, _child: &Child) -> impl Future<Output = bool> + Send {
         async { false }
