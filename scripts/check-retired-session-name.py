@@ -45,8 +45,8 @@ def allow_list():
     for suffix in ("move", "batch", "renumber", "rekey", "runner_move"):
         allow("Persisted move and progress keys must still be readable after an upgrade.",
               f"{OLD}_{suffix}:", ("crates/mc-db/src/metadata_keys.rs", 1))
-    module("The content-addressed text reference is persisted in session state.",
-           f'"{OLD}_text"', ("src/store_text.rs", 4))
+    allow("The content-addressed text reference is persisted in session state.",
+          f'"{OLD}_text"', ("crates/mc-db/src/store_text.rs", 4))
     module("These storage goldens include the same persisted reference.",
            f'\\"{OLD}_text\\"', ("testdata/head-bytes-df3a14aa.json", 3),
            ("testdata/head-bytes-before-line.json", 3))

@@ -36,7 +36,7 @@ const formatted = execFileSync(
     { input: output, encoding: "utf8" },
 );
 // ck-mc embeds its own copies of the same three prompts (`include_str!` in
-// crates/mc-module/src/summary/two_pass/), so it sends byte-identical text.
+// crates/mc-summary/src/summary/two_pass/), so it sends byte-identical text.
 // They're generated here with their checksums, never edited by hand.
 const rustRoot = resolve(import.meta.dir, "../../../crates/mc-module/testdata/two-pass");
 const rust: Record<string, string> = {

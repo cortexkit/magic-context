@@ -136,7 +136,7 @@ describe("m[0] mural image fold (on-demand render → wire)", () => {
 
     it("keeps the Rust mural block byte-equal and the system prompt unchanged", () => {
         const rust = readFileSync(
-            new URL("../../../../../crates/mc-module/src/mural/mod.rs", import.meta.url),
+            new URL("../../../../../crates/mc-view/src/mural/mod.rs", import.meta.url),
             "utf8",
         );
         const literal = rust.match(/const BLOCK: &str =\s*("[^;]+");/)![1]!;
