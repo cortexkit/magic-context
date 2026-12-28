@@ -601,8 +601,9 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
             "plan_sha256": digest, "step": {"module": crate::MODULE_ID, "phase": "start"}
         })
     };
+    let handoff = Handoff::new(crate::MODULE_ID, vec![]).with_restore_run("rr_fixture");
     let ask = |answer: serde_json::Value| {
-        super::run::ask(Some("rr_fixture"), crate::MODULE_ID, move |run, limit| {
+        super::run::ask(&handoff, crate::MODULE_ID, move |run, limit| {
             assert_eq!(run, "rr_fixture");
             assert_eq!(limit, std::time::Duration::from_secs(10));
             std::future::ready(Ok::<_, &'static str>(Ok(answer.clone())))
@@ -624,14 +625,14 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
         (ask(response("expired")).await, true),
         (ask(no_ids).await, true),
         (
-            super::run::ask(Some("rr_fixture"), crate::MODULE_ID, |_, _| {
+            super::run::ask(&handoff, crate::MODULE_ID, |_, _| {
                 std::future::pending::<Result<super::run::Answer, &'static str>>()
             })
             .await,
             true,
         ),
         (
-            super::run::ask(Some("rr_unknown"), crate::MODULE_ID, |_, _| {
+            super::run::ask(&handoff, crate::MODULE_ID, |_, _| {
                 std::future::ready(Ok::<_, &'static str>(Err("run_unknown".to_owned())))
             })
             .await,
@@ -641,7 +642,7 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
         let f = Fixture::new();
         seed(&f);
         name_test_agents(&f);
-        let (context, store) = f.open(&lost, |_| ()).unwrap();
+        let (context, store) = f.open(&lost.unwrap(), |_| ()).unwrap();
         assert_eq!(
             store
                 .load(&SessionRef::new("runner", HARNESS, "chat-local"))
@@ -672,6 +673,81 @@ async fn keeps_every_other_fonso_and_all_when_run_did_not_answer_running() {
             assert_eq!(seen.contains("fon_alder"), alder_kept, "{seen}");
             assert!(seen.contains("fon_elm"), "{seen}");
         });
+    }
+}
+
+/// The person confirmed the backup of one computer. A folder of another one is
+/// refused before a store is opened, on an empty computer (without an undo
+/// folder) as well.
+#[tokio::test]
+async fn a_backup_of_another_computer_than_the_confirmed_one_is_refused() {
+    use cortexkit_restore::folder::Computer;
+    use cortexkit_restore::plan::Plan;
+    use cortexkit_restore::run::restore_document_sha256;
+    let computer = |id: &str| {
+        serde_json::from_value::<Computer>(json!({"machine_id": id, "name": "Study"})).unwrap()
+    };
+    for (from, confirmed, here, with_undo, taken) in [
+        (Some("m-study"), Some("m-study"), false, true, true),
+        (Some("m-study"), Some("m-study"), false, false, true),
+        (None, None, false, true, true),
+        (Some("m-kitchen"), Some("m-study"), false, true, false),
+        (Some("m-kitchen"), Some("m-study"), false, false, false),
+        (None, Some("m-study"), false, true, false),
+        (Some("m-study"), None, false, true, false),
+        (Some("m-study"), Some("m-study"), true, true, false),
+    ] {
+        let case = format!("{from:?} {confirmed:?} {here} {with_undo}");
+        let f = Fixture::new();
+        seed(&f);
+        let mut handoff =
+            Handoff::new(crate::MODULE_ID, vec![]).with_restore_run("rr_keep_fixture");
+        if with_undo {
+            handoff = handoff.with_undo(f.undo.to_str().unwrap());
+        }
+        if let Some(from) = from {
+            handoff = handoff.with_computer(computer(from));
+        }
+        Restored::write(&f.backup, &handoff, NOW as u64).unwrap();
+
+        let mut plan = Plan::default();
+        plan.this_computer = here;
+        plan.lost = confirmed
+            .map(|id| serde_json::from_value(json!({"machine_id": id, "name": "Study"})).unwrap());
+        plan.backup.commit_hash = "a".repeat(64);
+        let answer = json!({
+            "op": "restore.run", "state": "running", "run": "rr_keep_fixture", "plan": plan,
+            "plan_sha256": restore_document_sha256(&plan.canonical_bytes().unwrap()),
+            "step": {"module": crate::MODULE_ID, "phase": "start"}
+        });
+        let context = f.backup.join("mc.db");
+        let pending = super::super::pending(&context, crate::MODULE_ID)
+            .unwrap()
+            .unwrap();
+        let answer = super::run::ask(pending.handoff(), crate::MODULE_ID, |_, _| {
+            std::future::ready(Ok::<_, &'static str>(Ok(answer.clone())))
+        })
+        .await;
+        let before = files(&f.backup);
+        let opened = pending.finish(&context, answer, || false);
+        assert_eq!(opened.is_ok(), taken, "{case}");
+        if taken {
+            continue;
+        }
+        let error = opened.err().unwrap();
+        assert!(error.contains("folder_unreadable"), "{case}: {error}");
+        assert!(
+            matches!(
+                Restored::status(&f.backup).unwrap(),
+                RestoredStatus::Refused { code } if code == "folder_unreadable"
+            ),
+            "{case}"
+        );
+        let mut after = files(&f.backup);
+        after.remove(cortexkit_restore::folder::REFUSED_NAME);
+        assert_eq!(after, before, "{case}: the stores stay as they were");
+        // The next start doesn't try again.
+        assert!(super::super::pending(&context, crate::MODULE_ID).is_err());
     }
 }
 
@@ -885,7 +961,7 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
         let pending = crate::restore::pending(&f.backup.join("mc.db"), crate::MODULE_ID)
             .unwrap()
             .expect("the restore is still open");
-        let finished = pending.finish(&f.backup.join("mc.db"), BTreeSet::new(), || {
+        let finished = pending.finish(&f.backup.join("mc.db"), Ok(BTreeSet::new()), || {
             asked.set(asked.get() + 1);
             asked.get() > stops
         });

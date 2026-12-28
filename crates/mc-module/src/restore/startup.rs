@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cortexkit_restore::answer::codes;
-use cortexkit_restore::folder::{Restored, RestoredStatus, REFUSED_NAME};
+use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
 use cortexkit_restore::What;
 
 use crate::{context_db, context_store_startup, storage_paths, store};
@@ -19,18 +19,21 @@ type Stores = (context_db::ContextDb, store::Store);
 pub struct Pending(Restored);
 
 impl Pending {
-    pub fn run(&self) -> Option<&str> {
-        self.0.handoff.undo.as_ref()?;
-        self.0.handoff.restore_run.as_deref()
+    pub fn handoff(&self) -> &Handoff {
+        &self.0.handoff
     }
 
     /// Open upgraded stores and finish the handoff after registration.
     pub fn finish(
         self,
         context: &Path,
-        lost: BTreeSet<String>,
+        confirmed: keep::run::Confirmed,
         stopping: impl Fn() -> bool,
     ) -> Result<Stores, String> {
+        let lost = confirmed.map_err(|error| {
+            let code = codes::FOLDER_UNREADABLE;
+            refusal(code, &error, self.0.refuse(code))
+        })?;
         finish_at(
             self.0,
             context,

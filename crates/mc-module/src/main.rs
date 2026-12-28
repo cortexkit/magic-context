@@ -826,7 +826,7 @@ async fn serve(
         // after set_ready: it receives health checks and the readiness ACK.
         let serve = tokio::spawn(serve);
         let service = consumer.clone();
-        let lost = mc_module::restore::ask(pending.run(), &module_id, |run, limit| {
+        let confirmed = mc_module::restore::ask(pending.handoff(), &module_id, |run, limit| {
             let service = service.clone();
             async move { service.restore_run(run, limit).await }
         })
@@ -835,7 +835,9 @@ async fn serve(
         let connection = handle.clone();
         let context = context_path.clone();
         let stores = tokio::task::spawn_blocking(move || {
-            pending.finish(&context, lost, || stop.stopping() || connection.is_closed())
+            pending.finish(&context, confirmed, || {
+                stop.stopping() || connection.is_closed()
+            })
         })
         .await?
         .map_err(CliPathRefusal)?;
