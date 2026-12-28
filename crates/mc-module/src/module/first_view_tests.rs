@@ -413,6 +413,13 @@ async fn first_view_in_setup_does_not_wait_without_the_flag_or_after_the_chat_is
             .queue_setup(route.clone(), without_flag)
             .unwrap()
             .is_none());
+        let mut worker = request.clone();
+        worker.preset = "worker".into();
+        assert!(f
+            .module
+            .queue_setup(f.route("worker"), worker)
+            .unwrap()
+            .is_none());
 
         let wait = f
             .module
@@ -431,7 +438,7 @@ async fn first_view_in_setup_does_not_wait_without_the_flag_or_after_the_chat_is
         }
         ready.await;
         assert_eq!(start.elapsed(), Duration::ZERO);
-        hold.release.add_permits(2);
+        hold.release.add_permits(3);
     })
     .await;
 }

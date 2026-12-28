@@ -237,16 +237,18 @@ async fn first_view_in_setup_skips_a_loading_pack_but_the_first_reply_can_offer_
 }
 
 /// The messages before the index may hold an answer, so a chat that is read
-/// from the middle isn't taken for a new one.
+/// from the middle isn't taken for a new one. And each refused view counts,
+/// whether a Setup or a notice offered it.
 #[tokio::test]
-async fn first_view_in_setup_is_not_offered_to_a_chat_read_from_the_middle() {
-    for (start, offered) in [(3, 0), (1, 1)] {
+async fn first_view_in_setup_is_only_for_a_whole_new_chat_with_tries_left() {
+    for (start, tries, offered) in [(3, 0, 0), (1, pressure::FIRST_HEAD_TRIES, 0), (1, 0, 1)] {
         let dir = scratch_dir("first-head-partial-index");
         let (mut session, client, settings) = replied(dir.path());
         with_docs(&mut session, dir.path());
         let questions = vec![text(1, "one"), text(2, "two"), text(3, "three")];
         *client.entries.lock().unwrap() = questions;
         session.index = Index::starting_at(start);
+        session.first_view_tries = tries;
         let (_, _, mut route, mut setup, _) = fixture();
         route.project = session.project.clone();
         setup.newest = client.entries.lock().unwrap().last().map(cursor);
@@ -257,7 +259,11 @@ async fn first_view_in_setup_is_not_offered_to_a_chat_read_from_the_middle() {
             .await;
         assert!(session.index_ready);
         assert_eq!(session.index.start(), start);
-        assert_eq!(client.offered.lock().unwrap().len(), offered, "{start}");
+        assert_eq!(
+            client.offered.lock().unwrap().len(),
+            offered,
+            "{start} {tries}"
+        );
     }
 }
 

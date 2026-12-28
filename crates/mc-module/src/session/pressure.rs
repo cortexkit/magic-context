@@ -13,7 +13,7 @@ const FIRST_HEAD_TOKENS: u64 = 30_000;
 /// first history head stops asking for one. A refusal is usually a race with
 /// the first turn, which the next notice wins; a runner that keeps refusing
 /// must not cost a rebuild at every notice.
-const FIRST_HEAD_TRIES: u8 = 3;
+pub(super) const FIRST_HEAD_TRIES: u8 = 3;
 
 /// What a history head without summaries is rendered from. While it stays the
 /// same, a chat that had nothing to show still has nothing to show.

@@ -942,8 +942,11 @@ impl Session {
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
         self.read_wait.begin_setup();
-        self.set_up(client, settings, route, request, features, done)
+        self.set_up(client, settings, route, request, features)
             .await;
+        // The runner's Setup call waits for a first view, not for the media
+        // reads below.
+        drop(done);
         self.check_media_texts();
         self.read_ahead_for_media(client).await;
         self.read_wait.end_setup();
@@ -994,10 +997,6 @@ impl Session {
         route: &Route,
         request: &SetupRequest,
         features: Features,
-        // The runner's Setup call waits for this. It is let go as soon as
-        // there is no first view to offer, or when that view is offered, so
-        // the call never waits for the media reads after it.
-        mut waiting: Option<oneshot::Sender<()>>,
     ) {
         let statement_epoch = request
             .statement_epoch
@@ -1037,13 +1036,6 @@ impl Session {
         // then the Setup takes nothing (the worker holds it meanwhile).
         if !self.summaries_ready() {
             return;
-        }
-        let pack_loading = self
-            .memory_context
-            .as_ref()
-            .is_some_and(|pack| pack.loading);
-        if request.newest.is_some() && pack_loading {
-            drop(waiting.take());
         }
         self.features = features;
         self.preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
@@ -1160,6 +1152,10 @@ impl Session {
             }
             return;
         }
+        let pack_loading = self
+            .memory_context
+            .as_ref()
+            .is_some_and(|pack| pack.loading);
         // A chat with summaries never gets here as unanswered: its history
         // holds an answer, or its index starts behind the summaries.
         let first_view = request.newest.is_some()
@@ -1171,9 +1167,6 @@ impl Session {
             && self.may_try_first_view()
             && self.unanswered()
             && self.has_head_to_show(settings);
-        if request.newest.is_some() && !first_view {
-            drop(waiting.take());
-        }
         // An owed check is answered by the read when it returned the message
         // the newest summary ends on.
         self.settle_owed_check(client, request.newest.as_ref())
