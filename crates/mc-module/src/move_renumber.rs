@@ -21,7 +21,9 @@
 //!   primer source) maps to the entries of the messages it covers, from the
 //!   first to the last; a range that covers only marker rows can't be mapped,
 //!   and the move refuses (`summary_covers_no_runner_entry` for summaries,
-//!   `ordinal_unmapped` for other ranges) and changes nothing;
+//!   `ordinal_unmapped` for other ranges) and changes nothing. When a chat
+//!   moves to another program, such a summary shares the entry before it
+//!   instead (`Numbering::shared_entry`);
 //! - a position in the session (a note's anchor, the search indexer's
 //!   progress) maps to the last entry at or before it;
 //! - a search-index row names its message id, and moves to that message's
@@ -1330,11 +1332,25 @@ impl Numbering {
     /// would ever have read the second one. The summary ends before that entry
     /// instead, and the first message is summarized a second time. A summary
     /// of nothing but joined messages keeps its text and shares the entry
-    /// before with the summary that ends there.
+    /// before with the summary that ends there ([`Self::shared_entry`]).
     pub(crate) fn summary_range(&self, start: i64, end: i64) -> Option<(i64, i64)> {
-        let (first, last) = self.range(start, end)?;
+        let (first, last) = self
+            .range(start, end)
+            .or_else(|| self.shared_entry(start, end).map(|entry| (entry, entry)))?;
         let last = self.summary_limit.map_or(last, |limit| last.min(limit));
         Some((first.min(last), last))
+    }
+
+    /// The entry before a summary of `start..=end` whose messages got no entry
+    /// of their own when the chat moved to another program. There a failed
+    /// answer has nothing to carry over, and a prompt that follows it is
+    /// joined to the prompt before it. Without an entry before, no other
+    /// summary covers what this one would claim, so there is none to share.
+    fn shared_entry(&self, start: i64, end: i64) -> Option<i64> {
+        if !self.translates_ids() || self.at(start).is_none() || self.at(end).is_none() {
+            return None;
+        }
+        Some(self.position(start - 1)).filter(|&entry| entry > 0)
     }
 
     /// The last entry at or before the plugin's position `ordinal`; 0 before
@@ -2054,8 +2070,12 @@ impl Rewrite<'_> {
             .translated_newest
             .filter(|_| self.numbering.closed_through().is_none())
             .map(|newest| {
-                let ordinary =
-                    Self::ordinary_summary_gaps(newest, ranges.iter().copied().flatten());
+                // A shared entry is no proof that its own message has a summary.
+                let claimed = rows.iter().zip(&ranges).filter_map(|(row, range)| {
+                    self.numbering.range(row.2, row.3)?;
+                    *range
+                });
+                let ordinary = Self::ordinary_summary_gaps(newest, claimed);
                 let merge_targets = self.uncovered_merges(
                     rows.iter().map(|&(_, _, start, end, _, _)| (start, end)),
                     newest,

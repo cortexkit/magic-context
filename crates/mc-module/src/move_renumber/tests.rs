@@ -765,6 +765,85 @@ fn probe_numbering(ids: impl IntoIterator<Item = u64>) -> Numbering {
     .unwrap()
 }
 
+/// Six messages of a chat that moves to another program: a prompt, its
+/// answer, a prompt whose answer (4) failed, the next prompt (5), which is
+/// joined to the one before, and its answer.
+fn numbering_with_a_failed_answer() -> Numbering {
+    translated(&[Some(1), Some(2), Some(3), None, None, Some(4)])
+}
+
+/// Messages numbered from 1 whose destination entries are `targets`.
+fn translated(targets: &[Option<u64>]) -> Numbering {
+    let rows: Vec<_> = (1u64..)
+        .zip(targets.iter().copied())
+        .map(|(source, entry)| HostMessage {
+            mid: entry.map_or_else(String::new, |entry| format!("t-{entry}")),
+            entry,
+            source_entry: Some(Some(source)),
+            source_mid: Some(format!("m{source}")),
+            merged_into: (entry.is_none() && source == 5).then_some(3),
+            added: false,
+            finished_summary: false,
+            numbers: Vec::new(),
+            pi: None,
+            parts: Vec::new(),
+            source_parts: None,
+        })
+        .collect();
+    let newest = targets.iter().flatten().max().unwrap();
+    let cursor = Cursor::new(*newest, format!("t-{newest}"), "digest");
+    Numbering::runner_for_move(&rows, &cursor, true).unwrap()
+}
+
+#[test]
+fn a_summary_of_messages_without_an_entry_shares_the_one_before() {
+    let ranges = "SELECT start_message||'-'||end_message||' '||start_message_id||' '||end_message_id FROM compartments ORDER BY sequence";
+    // The joined prompt, the failed answer, and both in one summary.
+    for (name, before, without, after) in [
+        ("joined", (1, 4), (5, 5), (6, 6)),
+        ("failed", (1, 3), (4, 4), (5, 6)),
+        ("both", (1, 3), (4, 5), (6, 6)),
+    ] {
+        let store = Store::new(&format!("no-entry-{name}"));
+        for (sequence, (start, end)) in (1..).zip([before, without, after]) {
+            store.summary(
+                sequence,
+                (start, &format!("m{start}")),
+                (end, &format!("m{end}")),
+            );
+        }
+        run(&store, &numbering_with_a_failed_answer()).unwrap();
+        assert_eq!(
+            store.query::<String>(ranges),
+            ["1-3 t-1 t-3", "3-3 t-3 t-3", "4-4 t-4 t-4"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_summary_of_messages_without_an_entry_needs_one_before() {
+    let store = Store::new("no-entry-before");
+    store.summary(1, (1, "m1"), (1, "m1"));
+    store.summary(2, (2, "m2"), (2, "m2"));
+    assert!(run(&store, &translated(&[None, Some(1), Some(2)]))
+        .unwrap_err()
+        .starts_with("summary_covers_no_runner_entry: summary 1"));
+}
+
+#[test]
+fn a_shared_entry_does_not_count_as_summarized() {
+    // Nothing summarizes message 3, whose entry the second summary shares.
+    let store = Store::new("shared-entry-gap");
+    store.summary(1, (1, "m1"), (2, "m2"));
+    store.summary(2, (4, "m4"), (4, "m4"));
+    let refused = run(&store, &numbering_with_a_failed_answer()).unwrap_err();
+    assert_eq!(
+        refused,
+        "summaries_do_not_reach_newest: destination entry 3 is not summarized"
+    );
+}
+
 fn owner_probe_store(name: &str) -> Store {
     let store = Store::new(name);
     store.summary(1, (1, "m1"), (3, "m3"));

@@ -993,11 +993,12 @@ fn runner_move_rehearsal_counts_independent_obstacles_before_any_write() {
             ("primer_candidate_collision".to_owned(), 1),
             ("primer_message_unmapped".to_owned(), 1),
             ("summaries_do_not_reach_newest".to_owned(), 2),
-            ("summary_covers_no_runner_entry".to_owned(), 1),
+            // Summary 2 shares the entry of the message its own was joined to.
+            ("summary_covers_no_runner_entry".to_owned(), 0),
         ]
         .into()
     );
-    assert_eq!(report.details.len(), 5);
+    assert_eq!(report.details.len(), 4);
     assert!(report
         .details
         .iter()

@@ -536,26 +536,41 @@ fn stored_tag_above_the_recorded_floor_wins() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_summary_only_of_the_dropped_row_blocks_the_check_without_writes() {
+async fn a_summary_only_of_the_dropped_row_shares_the_entry_before() {
     let _serial = SERIAL.lock().await;
     let request = request();
     let fixture = Fixture::new(&[(1, 1), (2, 3), (4, 4)], 30);
     let replay = Replay::pages(1);
     let module = fixture.service(replay.clone());
     let before = fixture.dump();
-    let obstacle = "summary_covers_no_runner_entry";
-    let detail = "summary_covers_no_runner_entry: summary 3 of synthetic-old-session covers only rows the runner left out (4..4)";
     let report = fixture.inspect(&request);
-    assert_eq!(report.details, [detail]);
-    assert_eq!(report.counts[obstacle], 1);
-    assert_eq!(fixture.dump(), before);
+    assert!(report.details.is_empty(), "{:?}", report.details);
     let check = replay_outcome(&module, MOVE_CHECK).await.unwrap();
     assert_eq!(
         check,
-        json!({"state": "done", "ok": false, "obstacles": [{"code": obstacle, "count": 1}], "hidden_unsummarized": 0})
+        json!({"state": "done", "ok": true, "messages": 4, "summaries": 3, "hidden_unsummarized": 0})
     );
     assert_eq!(fixture.dump(), before);
     assert!(replay.replies.lock().unwrap().is_empty());
+
+    fixture.run(&request).unwrap();
+    let summaries: Vec<(i64, i64, String, String)> = fixture
+        .context()
+        .prepare("SELECT start_message,end_message,start_message_id,end_message_id FROM compartments ORDER BY sequence")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        summaries,
+        [
+            (1, 1, "msg_u1", "msg_u1"),
+            (2, 3, "msg_a1", ADDED_MID),
+            (3, 3, ADDED_MID, ADDED_MID)
+        ]
+        .map(|(start, end, first, last)| (start, end, first.into(), last.into()))
+    );
 }
 
 #[tokio::test(start_paused = true)]
