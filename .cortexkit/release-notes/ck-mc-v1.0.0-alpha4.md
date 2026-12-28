@@ -15,3 +15,5 @@
 ## Repaired
 
 - **A chat from Claude Code can move to another program again when a program had renamed one of its messages.** The move stopped at its check with "stores message … at 89, but the transcript has … there". Magic Context now takes the message's right name when the messages around it prove that the place is right. It happened with word-for-word identical answers in one chat, under Third-Party Harnesses 0.1.1 and 0.1.2.
+- **A chat with a failed answer in it can move to another program again.** When a model's answer had failed and the next message was sent after it, the program that keeps the chat can store both messages as one. The move then stopped at its check with `summary_covers_no_runner_entry`. Now a summary of such messages keeps its place beside the ones before it.
+- **A Fonso's memory or note is saved when the store is busy for a moment.** On a slow disk, a save could fail with "database is locked" after a quarter of a second. Now Magic Context tries again for up to three seconds, and other chats can read meanwhile.
