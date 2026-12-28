@@ -120,11 +120,12 @@ const NAMES_PER_MEMORY: usize = 3;
 /// seconds on a loaded test machine, and a test that expects the search's
 /// evidence must not lose it to the clock. The limit itself is tested through
 /// `search_with_limits`.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
-    120
-} else {
-    2
-});
+const SEARCH_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+        120
+    } else {
+        2
+    });
 const SEARCH_MAX_OUTPUT: usize = 256 * 1024;
 /// How long listing the checkout's tracked files may take, and how much it
 /// may print.
