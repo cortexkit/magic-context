@@ -231,13 +231,77 @@ async fn a_refused_scope_does_not_stop_others_and_an_ended_epoch_recovers_under_
             .filter(|(scope, _)| scope == &refused.scope_ref)
             .map(|(_, epoch)| *epoch)
             .collect::<Vec<_>>(),
-        [1, 1]
+        [1, 1, 1]
     );
+    // Nothing else changes, but the daemon takes the record now.
+    let (accepting, _) = {
+        let recorder = Arc::new(Recorder::default());
+        fresh.set_publisher(recorder.clone());
+        (
+            fresh.for_session(&invalid, ChildUse::Resume).await,
+            recorder,
+        )
+    };
+    assert_eq!(accepting.unwrap(), refused);
     drop(fresh);
 
     let (scopes, _) = open(&db);
     assert_eq!(
         scopes.for_session(&named, ChildUse::Resume).await.unwrap(),
         after
+    );
+}
+
+#[tokio::test]
+async fn a_side_chats_calls_rarely_write_its_last_use_and_go_on_when_that_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap();
+    let (scopes, _) = open(&db);
+    let named = child(dir.path(), "named", Payer::Project("pj-example".into()));
+    let first = scopes
+        .for_session(&named, ChildUse::FirstSend)
+        .await
+        .unwrap();
+    let stored = || {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT value FROM schema_migrations_meta WHERE key LIKE 'ck_mc_child_scope_bindings:%'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .unwrap()
+    };
+    let set_last_use = |state: &mut State, at: u64| state.chats[0].last_used_ms = at;
+
+    // A use a moment ago is close enough.
+    let now = crate::wall_clock::now_ms();
+    set_last_use(&mut *scopes.state.lock().await, now - LAST_USE_MS / 2);
+    let before = stored();
+    scopes.for_session(&named, ChildUse::Resume).await.unwrap();
+    assert_eq!(stored(), before);
+
+    // An older one is written, long before the side chat counts as idle.
+    set_last_use(&mut *scopes.state.lock().await, now - 2 * LAST_USE_MS);
+    scopes.for_session(&named, ChildUse::Resume).await.unwrap();
+    assert_ne!(stored(), before);
+
+    // Neither that write nor forgetting idle side chats may stop a call.
+    db.with_connection(|conn| conn.execute_batch("DROP TABLE schema_migrations_meta"))
+        .unwrap();
+    {
+        let state = &mut *scopes.state.lock().await;
+        set_last_use(state, now - 2 * LAST_USE_MS);
+        state.sweep_after = 0;
+    }
+    assert_eq!(
+        scopes.for_session(&named, ChildUse::Resume).await.unwrap(),
+        first
+    );
+    scopes.state.lock().await.chats[0].last_used_ms = 0;
+    scopes.forget_sync().await;
+    assert_eq!(
+        scopes.for_session(&named, ChildUse::Resume).await.unwrap(),
+        first
     );
 }

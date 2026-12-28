@@ -36,6 +36,9 @@ use cortexkit_role_compaction::read::SessionRef;
 
 const SIDE_CHAT_IDLE_MS: u64 = 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS: u64 = 60 * 1000;
+/// How old a side chat's stored last use may get. Every call of the side chat
+/// counts as a use, and each write waits for the disk, so most only compare.
+const LAST_USE_MS: u64 = SIDE_CHAT_IDLE_MS / 6;
 const MAX_EPOCH_RAISES: usize = 3;
 
 tokio::task_local! {
@@ -279,7 +282,17 @@ impl State {
         Ok(())
     }
 
-    fn sweep(&mut self, now: u64) -> Result<(), ScopeError> {
+    /// Forget side chats that nobody asked about for an hour. Only a tidy-up:
+    /// when the store can't be read or written now, they stay until the next.
+    fn sweep(&mut self, now: u64) {
+        self.sweep_after = now.saturating_add(SWEEP_INTERVAL_MS);
+        if let Err(error) = self.forget_idle(now) {
+            tracing::warn!(target: "mc_module::child_scopes", %error,
+                "ck-mc: idle side chats could not be forgotten");
+        }
+    }
+
+    fn forget_idle(&mut self, now: u64) -> Result<(), ScopeError> {
         let expired =
             |chat: &SavedScope| now.saturating_sub(chat.last_used_ms) >= SIDE_CHAT_IDLE_MS;
         if self.chats.iter().any(expired) {
@@ -299,7 +312,6 @@ impl State {
                 }
             }
         }
-        self.sweep_after = now.saturating_add(SWEEP_INTERVAL_MS);
         Ok(())
     }
 
@@ -311,13 +323,16 @@ impl State {
     ) -> Result<(), ScopeError> {
         if let Some(index) = self.chats.iter().position(|chat| &chat.session == session) {
             let previous = self.chats[index].last_used_ms;
-            if previous >= now {
+            if now.saturating_sub(previous) < LAST_USE_MS {
                 return Ok(());
             }
             self.chats[index].last_used_ms = now;
             if let Err(error) = self.save_chats(None) {
+                // The binding itself is stored, so the call can go on. The
+                // side chat's next call writes its last use again.
                 self.chats[index].last_used_ms = previous;
-                return Err(error);
+                tracing::warn!(target: "mc_module::child_scopes", %error,
+                    "ck-mc: a side chat's last use could not be saved");
             }
         } else {
             self.chats.push(SavedScope {
@@ -338,7 +353,7 @@ impl State {
         publisher: &dyn ScopePublisher,
         pending: Option<(&ScopeKey, &Record)>,
     ) -> Result<(), ScopeError> {
-        self.sweep(crate::wall_clock::now_ms())?;
+        self.sweep(crate::wall_clock::now_ms());
         self.synced = false;
         for retry in 0..=MAX_EPOCH_RAISES {
             let live = |record: &Record| {
@@ -499,7 +514,7 @@ impl ChildScopes {
         state.records = store.load_folders()?;
         state.chats = store.load_bindings(&mut state.records)?;
         state.durable = Some(store);
-        state.sweep(crate::wall_clock::now_ms())?;
+        state.sweep(crate::wall_clock::now_ms());
         Ok(scopes)
     }
 
@@ -632,10 +647,9 @@ impl ChildScopes {
             &scope_ref,
             Some(epoch),
         );
-        if state.synced && had_record {
-            if let Some(error) = state.refused.get(&key) {
-                return Err(error.clone());
-            }
+        // A refused record is offered again with every call that needs it: the
+        // daemon may take it now, for example once its folder is back.
+        if state.synced && had_record && !state.refused.contains_key(&key) {
             if worker.is_none() {
                 if let Some((child, purpose)) = child {
                     if saved.is_some() || purpose == ChildUse::FirstSend {
@@ -644,7 +658,7 @@ impl ChildScopes {
                 }
             }
             if now >= state.sweep_after {
-                state.sweep(now)?;
+                state.sweep(now);
             }
             return Ok(selector);
         }
