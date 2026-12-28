@@ -11,20 +11,22 @@
 //! writes the reply. The caller makes the reranker's call between
 //! [`prepare`] and [`finish`], without holding the store.
 
-pub(crate) mod background;
-pub(crate) mod lab;
+pub mod background;
+pub mod lab;
 pub mod messages;
 pub mod rerank;
-pub(crate) mod retired_text;
+pub mod retired_text;
 pub mod sources;
-pub(crate) mod stop;
+pub mod stop;
 mod summary_words;
 pub mod text;
 
-#[cfg(test)]
-pub(crate) mod held_rows;
+#[cfg(any(test, feature = "test-support"))]
+pub mod held_rows;
 #[cfg(test)]
 mod hint_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod memory_level_test_support;
 #[cfg(test)]
 mod memory_level_tests;
 #[cfg(test)]
@@ -50,7 +52,7 @@ const MEMORY_BOOST: f64 = 1.3;
 const MESSAGE_BOOST: f64 = 1.275;
 const GIT_COMMIT_BOOST: f64 = 1.2;
 const PRIMER_BOOST: f64 = 1.25;
-pub(crate) use crate::tool_timing::SOURCES;
+pub use crate::tool_timing::SOURCES;
 /// Reciprocal-rank constant for fusing message and summary hits.
 const RRF_K: f64 = 60.0;
 /// How deep a reranked search reads the message lane for its candidates.
@@ -718,7 +720,7 @@ fn parse(input: &Value) -> Result<Request<'_>, String> {
 
 /// Whether [`by_ids`] has anything to say to this call: its query is made only
 /// of memory ids, or its arguments are refused.
-pub(crate) fn may_answer_by_ids(input: &Value) -> bool {
+pub fn may_answer_by_ids(input: &Value) -> bool {
     !parse(input).is_ok_and(|request| id_query(request.query).is_none())
 }
 
@@ -732,7 +734,7 @@ pub fn by_ids(conn: &Connection, scope: &Scope, input: &Value) -> Option<Result<
 /// something else before the chat moved here. Such a number is answered with
 /// every memory it can mean. The caller forgets the old meaning of what was
 /// shown ([`moved_numbers::shown`]), because this only reads.
-pub(crate) fn by_ids_shown(
+pub fn by_ids_shown(
     conn: &Connection,
     scope: &Scope,
     input: &Value,
@@ -816,7 +818,7 @@ pub fn needs_embedding(input: &Value, memory_enabled: bool, git_commits_enabled:
 
 /// A failed embedding matters only when a requested meaning lane could read
 /// this scope. The message lane needs a project to search summary chunks.
-pub(crate) fn wants_meaning(input: &Value, scope: &OwnedScope) -> bool {
+pub fn wants_meaning(input: &Value, scope: &OwnedScope) -> bool {
     parse(input).is_ok_and(|request| {
         id_query(request.query).is_none()
             && ((scope.project.is_some()
@@ -1329,7 +1331,7 @@ pub fn finish(conn: &mut Connection, scope: &Scope, prepared: Prepared) -> Strin
 }
 
 /// A fork passes no writer, so rendering its read never changes retrieval counts.
-pub(crate) fn render_reply(
+pub fn render_reply(
     conn: Option<&mut Connection>,
     scope: &Scope,
     prepared: Prepared,
@@ -1353,7 +1355,7 @@ pub(crate) fn render_reply(
         .collect();
     moved_numbers::shown_in_answer(conn, scope.harness, scope.session, &returned, &notes);
     if let Err(error) = sources::count_retrievals(conn, &returned) {
-        tracing::warn!(
+        tracing::warn!(target: "mc_module::search",
             session = %scope.session,
             %error,
             "ck-mc: session: counting memory retrievals failed"
@@ -1365,7 +1367,7 @@ pub(crate) fn render_reply(
 /// Write the reply without counting any retrieval, for a call that must
 /// leave memories as it found them: retrieval counts feed memory ranking and
 /// the dreamer's memory curation, so a call on a fork of a session counts none.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn reply(scope: &Scope, prepared: Prepared) -> String {
     render_reply(None, scope, prepared, "")
 }
@@ -1400,7 +1402,7 @@ pub fn auto_hits(
 /// so, no further lane starts and the answer is an error. `cut` can also
 /// become true in the last lane; the caller then has to drop the answer, as
 /// [`crate::context_db::ContextDb::with_search_reader_until`] does.
-pub(crate) fn auto_hits_until(
+pub fn auto_hits_until(
     conn: &Connection,
     coverage: &mut messages::Coverage,
     scope: &Scope,
@@ -1520,7 +1522,7 @@ pub fn build_hint(hits: Vec<(Hit, f64)>, threshold: f64, prompt: &str, now: i64)
     };
     let body = std::iter::once(header)
         .chain(lines)
-        .chain(std::iter::once(crate::pre_user::HINT_FOOTER.to_owned()))
+        .chain(std::iter::once(mc_base::hint_text::HINT_FOOTER.to_owned()))
         .collect::<Vec<_>>()
         .join("\n");
     let wrapped = format!("<ctx-search-hint>\n{body}\n</ctx-search-hint>");

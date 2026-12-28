@@ -30,22 +30,22 @@ mod history_cost_tests;
 mod history_read_tests;
 mod people;
 mod words;
-pub(crate) use history_copy::{HistoryCopy, Prepared, SharedCopy, Stop};
+pub use history_copy::{HistoryCopy, Prepared, SharedCopy, Stop};
 
 // Bound the relevance ranking before sorting by date so newest stays about the subject.
 const NEWEST_RANK_LIMIT: usize = 30;
-pub(crate) const DEFAULT_HISTORY_EXCERPT_CHARS: usize = 400;
-pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
-pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
+pub const DEFAULT_HISTORY_EXCERPT_CHARS: usize = 400;
+pub const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
+pub const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
 /// Only the lab can authorize searching the operator's frozen store without
 /// excluding rows that a memory pack keeps private from other packs.
 #[derive(Clone, Copy)]
-pub(crate) struct FrozenMemoryRead<'a>(&'a Connection);
+pub struct FrozenMemoryRead<'a>(&'a Connection);
 
 impl<'a> FrozenMemoryRead<'a> {
     /// The lab must have opened the connection on a frozen copy of the store.
-    pub(crate) fn from_frozen_memory_copy(conn: &'a Connection) -> Self {
+    pub fn from_frozen_memory_copy(conn: &'a Connection) -> Self {
         Self(conn)
     }
 
@@ -54,7 +54,7 @@ impl<'a> FrozenMemoryRead<'a> {
     }
 }
 
-pub(crate) fn search_until<T>(
+pub fn search_until<T>(
     conn: &mut Connection,
     deadline: Instant,
     timed_out: &str,
@@ -67,14 +67,14 @@ pub(crate) fn search_until<T>(
         .unwrap_or_else(|| Err(timed_out.into()))
 }
 
-pub(crate) struct HistorySearchTiming {
+pub struct HistorySearchTiming {
     deadline: Instant,
-    pub(crate) fts: Duration,
-    pub(crate) vector: Duration,
+    pub fts: Duration,
+    pub vector: Duration,
 }
 
 impl HistorySearchTiming {
-    pub(crate) fn new(deadline: Instant) -> Self {
+    pub fn new(deadline: Instant) -> Self {
         Self {
             deadline,
             fts: Duration::ZERO,
@@ -107,7 +107,7 @@ impl HistorySearchTiming {
     }
 }
 
-pub(crate) fn memory_search(
+pub fn memory_search(
     frozen: FrozenMemoryRead<'_>,
     project: &str,
     input: &Value,
@@ -119,7 +119,7 @@ pub(crate) fn memory_search(
     .map(|(text, _)| text)
 }
 
-pub(crate) fn memory_search_served(
+pub fn memory_search_served(
     conn: &Connection,
     project: &str,
     input: &Value,
@@ -206,7 +206,7 @@ fn visibility(reader: Option<&super::MemoryReader>, alias: &str, parameter: u8) 
 
 /// The live relevance-ranked lane shared with the lab's memory_search tool.
 /// The tool additionally formats records and fills spare slots with archived hits.
-pub(crate) fn ranked_memory_ids(
+pub fn ranked_memory_ids(
     frozen: FrozenMemoryRead<'_>,
     project: &str,
     query: &str,
@@ -343,16 +343,16 @@ fn limit(input: &Value, default: usize, max: usize) -> usize {
         .map_or(default, |limit| (limit as usize).clamp(1, max))
 }
 
-pub(crate) struct History {
+pub struct History {
     excerpt_chars: usize,
     project: String,
     /// The chats a search reads. `scope` can hold more: it resolves references.
     sessions: Vec<HistorySession>,
-    pub(crate) scope: HistoryScope,
+    pub scope: HistoryScope,
     coverage: Mutex<messages::Coverage>,
 }
 
-pub(crate) struct HistoryScope {
+pub struct HistoryScope {
     sessions: BTreeMap<String, ScopeEntry>,
     labelled: bool,
     whole_project: bool,
@@ -469,7 +469,7 @@ impl HistoryScope {
         sessions
     }
 
-    pub(crate) fn report(&self) -> BTreeMap<String, &str> {
+    pub fn report(&self) -> BTreeMap<String, &str> {
         self.sessions
             .iter()
             .map(|(id, entry)| {
@@ -483,7 +483,7 @@ impl HistoryScope {
             .collect()
     }
 
-    pub(crate) fn labels(&self) -> Option<Vec<String>> {
+    pub fn labels(&self) -> Option<Vec<String>> {
         self.has_session_field().then(|| {
             self.ordered()
                 .iter()
@@ -492,7 +492,7 @@ impl HistoryScope {
         })
     }
 
-    pub(crate) fn legend(&self) -> Option<String> {
+    pub fn legend(&self) -> Option<String> {
         (self.has_session_field() && !self.sessions.is_empty()).then(|| {
             let mut legend = vec!["History session labels:".to_owned()];
             for (_, entry) in self.ordered() {
@@ -507,7 +507,7 @@ impl HistoryScope {
         })
     }
 
-    pub(crate) fn reference_form(&self) -> &'static str {
+    pub fn reference_form(&self) -> &'static str {
         if self.labelled {
             if self.whole_project {
                 "<search ref>"
@@ -563,7 +563,7 @@ impl HistoryScope {
         })
     }
 
-    pub(crate) fn contains(&self, session: &str) -> bool {
+    pub fn contains(&self, session: &str) -> bool {
         self.sessions.contains_key(session)
     }
 
@@ -604,7 +604,7 @@ impl HistorySession {
 
 impl History {
     #[cfg(test)]
-    pub(crate) fn load(
+    pub fn load(
         conn: &Connection,
         project: &str,
         selected: Option<&[String]>,
@@ -612,7 +612,7 @@ impl History {
         Self::for_lab(conn, project, selected, true)
     }
 
-    pub(crate) fn for_lab(
+    pub fn for_lab(
         conn: &Connection,
         project: &str,
         selected: Option<&[String]>,
@@ -622,12 +622,12 @@ impl History {
         Self::with_scope(conn, project, searchable, scope)
     }
 
-    pub(crate) fn for_keeper(conn: &Connection, project: &str) -> Result<Self, String> {
+    pub fn for_keeper(conn: &Connection, project: &str) -> Result<Self, String> {
         let scope = HistoryScope::load(conn, project, None, true)?;
         Self::with_scope(conn, project, true, scope)
     }
 
-    pub(crate) fn with_excerpt_chars(mut self, excerpt_chars: usize) -> Self {
+    pub fn with_excerpt_chars(mut self, excerpt_chars: usize) -> Self {
         self.excerpt_chars = excerpt_chars;
         self
     }
@@ -662,12 +662,12 @@ impl History {
         })
     }
 
-    pub(crate) fn skipped_session_ids(&self) -> usize {
+    pub fn skipped_session_ids(&self) -> usize {
         self.scope.skipped
     }
 
     #[cfg(test)]
-    pub(crate) fn search(
+    pub fn search(
         &self,
         conn: &Connection,
         input: &Value,
@@ -689,7 +689,7 @@ impl History {
         })
     }
 
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         conn: &Connection,
         input: &Value,
@@ -710,7 +710,7 @@ impl History {
         )
     }
 
-    pub(crate) fn prepare_for_keeper(
+    pub fn prepare_for_keeper(
         &self,
         conn: &Connection,
         input: &Value,
@@ -970,20 +970,20 @@ struct Found {
     skipped: usize,
 }
 
-pub(crate) struct PreparedHistory {
+pub struct PreparedHistory {
     excerpt_chars: usize,
     skipped: usize,
-    pub(crate) groups: Vec<Group>,
+    pub groups: Vec<Group>,
 }
 
-pub(crate) struct SearchResult {
-    pub(crate) text: String,
-    pub(crate) shown: Vec<String>,
-    pub(crate) log: SearchLog,
+pub struct SearchResult {
+    pub text: String,
+    pub shown: Vec<String>,
+    pub log: SearchLog,
 }
 
 #[derive(Serialize)]
-pub(crate) struct SearchLog {
+pub struct SearchLog {
     reranked: BTreeMap<&'static str, bool>,
     not_reranked: BTreeMap<&'static str, String>,
     hits: Vec<LoggedHit>,
@@ -1002,7 +1002,7 @@ struct LoggedHit {
 }
 
 impl PreparedHistory {
-    pub(crate) fn scoring_order(&mut self) -> impl Iterator<Item = &mut Group> {
+    pub fn scoring_order(&mut self) -> impl Iterator<Item = &mut Group> {
         let mut groups: Vec<_> = self.groups.iter_mut().collect();
         // Keep the model's display and the pooled tie order unchanged.
         groups.sort_by_key(|group| match group.key {
@@ -1014,7 +1014,7 @@ impl PreparedHistory {
         groups.into_iter()
     }
 
-    pub(crate) fn render(
+    pub fn render(
         self,
         scope: &HistoryScope,
         floor: Option<f64>,
@@ -1185,14 +1185,14 @@ fn pooled_floor(
     (floor, ranks)
 }
 
-pub(crate) struct Group {
+pub struct Group {
     key: &'static str,
     title: &'static str,
     limit: usize,
     hits: Vec<Evidence>,
     rerank_candidates: Vec<Evidence>,
-    pub(crate) documents: Vec<String>,
-    pub(crate) rerank_skip: Option<String>,
+    pub documents: Vec<String>,
+    pub rerank_skip: Option<String>,
 }
 
 impl Group {
@@ -1208,7 +1208,7 @@ impl Group {
         }
     }
 
-    pub(crate) fn reorder(&mut self, scores: &[f64]) {
+    pub fn reorder(&mut self, scores: &[f64]) {
         if scores.is_empty() || scores.len() > self.rerank_candidates.len() {
             return;
         }
@@ -1400,9 +1400,9 @@ impl IndexedTimes {
     }
 
     /// The dates of a summary of messages `start..=end`, by the rule history
-    /// headings use ([`crate::summary::dates::summary_times`]).
+    /// headings use ([`mc_db::summary_dates::summary_times`]).
     fn range(&self, start: i64, end: i64) -> Option<SummaryRange> {
-        let (start, end) = crate::summary::dates::summary_times(self, start, end)?;
+        let (start, end) = mc_db::summary_dates::summary_times(self, start, end)?;
         Some(SummaryRange { start, end })
     }
 
@@ -1416,7 +1416,7 @@ impl IndexedTimes {
     }
 }
 
-impl crate::summary::dates::TimedMessages for IndexedTimes {
+impl mc_db::summary_dates::TimedMessages for IndexedTimes {
     type Time = DateTime<Utc>;
     fn first_in(&self, start: i64, end: i64) -> Option<DateTime<Utc>> {
         self.inside(start, end).1.first().map(|(_, time)| *time)
@@ -1434,12 +1434,12 @@ impl crate::summary::dates::TimedMessages for IndexedTimes {
     }
 }
 
-pub(crate) struct Timeline {
+pub struct Timeline {
     summaries: Vec<Summary>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Summary {
+pub struct Summary {
     id: i64,
     start: i64,
     end: i64,
@@ -1455,11 +1455,7 @@ impl Timeline {
     /// can use the same session id. When the project has that id under more
     /// than one host, nothing is returned: reading one host's history for
     /// another's reference would be a wrong answer that looks right.
-    pub(crate) fn load(
-        conn: &Connection,
-        project: &str,
-        session: &str,
-    ) -> Result<Option<Self>, String> {
+    pub fn load(conn: &Connection, project: &str, session: &str) -> Result<Option<Self>, String> {
         Self::load_mapped(conn, project, session, true)
     }
 
@@ -1523,7 +1519,7 @@ impl Timeline {
         Ok(Some(Self { summaries }))
     }
 
-    pub(crate) fn origin(&self, spans: &[(i64, i64)], created: i64) -> Option<Origin> {
+    pub fn origin(&self, spans: &[(i64, i64)], created: i64) -> Option<Origin> {
         let valid = || {
             spans
                 .iter()
@@ -1568,17 +1564,17 @@ impl Timeline {
     }
 }
 
-pub(crate) struct Origin {
+pub struct Origin {
     summary: Summary,
     later: bool,
 }
 
 impl Origin {
-    pub(crate) fn reference(&self, scope: &HistoryScope, session: &str) -> String {
+    pub fn reference(&self, scope: &HistoryScope, session: &str) -> String {
         self.summary.reference(scope, session)
     }
 
-    pub(crate) fn label(&self, scope: &HistoryScope, session: &str) -> String {
+    pub fn label(&self, scope: &HistoryScope, session: &str) -> String {
         format!(
             "{}{}",
             self.summary.label(scope, session),
@@ -1586,7 +1582,7 @@ impl Origin {
         )
     }
 
-    pub(crate) fn render(
+    pub fn render(
         &self,
         conn: &Connection,
         scope: &HistoryScope,
@@ -1707,7 +1703,7 @@ impl HistoryScope {
         )
     }
 
-    pub(crate) fn citation(
+    pub fn citation(
         &self,
         conn: &Connection,
         project: &str,
@@ -1726,7 +1722,7 @@ impl HistoryScope {
         )
     }
 
-    pub(crate) fn verdict_citation(
+    pub fn verdict_citation(
         &self,
         conn: &Connection,
         project: &str,
@@ -1751,7 +1747,7 @@ impl HistoryScope {
         )
     }
 
-    pub(crate) fn shown_summaries(
+    pub fn shown_summaries(
         conn: &Connection,
         project: &str,
         selected: Option<&[String]>,
@@ -1984,13 +1980,13 @@ impl HistoryScope {
     }
 }
 
-pub(crate) struct ReadHistory {
-    pub(crate) text: String,
-    pub(crate) opened: Vec<String>,
-    pub(crate) opened_person: Option<String>,
+pub struct ReadHistory {
+    pub text: String,
+    pub opened: Vec<String>,
+    pub opened_person: Option<String>,
 }
 
-pub(crate) fn history_read(
+pub fn history_read(
     conn: &Connection,
     project: &str,
     scope: &HistoryScope,

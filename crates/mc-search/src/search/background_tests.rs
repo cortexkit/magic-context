@@ -8,25 +8,26 @@ use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(test)]
 #[path = "move_stop_tests.rs"]
 mod move_stop_tests;
 
 type ReadRange = (Option<u64>, Option<u64>);
 
 #[derive(Clone, Default)]
-struct Fake {
-    entries: Arc<Mutex<Vec<Entry>>>,
-    reads: Arc<AtomicUsize>,
+pub struct Fake {
+    pub entries: Arc<Mutex<Vec<Entry>>>,
+    pub reads: Arc<AtomicUsize>,
     read_ranges: Arc<Mutex<Vec<ReadRange>>>,
     fail_read: Arc<AtomicUsize>,
     panic_read: Arc<AtomicUsize>,
-    refuse_read: Arc<AtomicUsize>,
+    pub refuse_read: Arc<AtomicUsize>,
     active: Arc<Mutex<std::collections::HashSet<SessionRef>>>,
-    pause: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
-    started: Arc<Notify>,
+    pub pause: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    pub started: Arc<Notify>,
 }
 
-fn entries(count: u64, prefix: &str) -> Vec<Entry> {
+pub fn entries(count: u64, prefix: &str) -> Vec<Entry> {
     (1..=count)
         .map(|n| {
             Entry::new(
@@ -46,14 +47,14 @@ fn entries(count: u64, prefix: &str) -> Vec<Entry> {
 }
 
 impl Fake {
-    fn cursor(&self) -> Option<Cursor> {
+    pub fn cursor(&self) -> Option<Cursor> {
         self.entries
             .lock()
             .unwrap()
             .last()
             .map(|e| Cursor::new(e.ordinal, e.mid.clone(), e.digest.clone()))
     }
-    fn mark(&self, from: Option<u64>) -> Mark {
+    pub fn mark(&self, from: Option<u64>) -> Mark {
         Mark {
             limits: crate::reads::Limits::default(),
             read_wait: Default::default(),
@@ -76,7 +77,7 @@ impl<T> Progress<T> {
     }
 }
 
-pub(crate) async fn index_moved_window(
+pub async fn index_moved_window(
     conn: &mut Connection,
     key: &SessionRef,
     window: Vec<Entry>,
@@ -127,7 +128,7 @@ pub(super) fn take_work_observer() -> Option<WorkObserver> {
     OBSERVE_NEXT_WORKER.with_borrow_mut(Option::take)
 }
 
-pub(crate) async fn exercise_move_marks(
+pub async fn exercise_move_marks(
     path: &std::path::Path,
     key: &SessionRef,
     entries: Vec<Entry>,
@@ -204,11 +205,7 @@ pub(crate) async fn exercise_move_marks(
     );
 }
 
-pub(crate) fn replace_move_test_suffix(
-    conn: &mut Connection,
-    key: &SessionRef,
-    entries: Vec<Entry>,
-) {
+pub fn replace_move_test_suffix(conn: &mut Connection, key: &SessionRef, entries: Vec<Entry>) {
     let entries = Arc::new(entries);
     let client = Fake {
         entries: Arc::new(Mutex::new(entries.as_ref().clone())),
@@ -321,121 +318,15 @@ impl crate::routing::Router for Fake {
     }
 }
 
-#[tokio::test]
-async fn a_stalled_background_read_does_not_hold_rides_pre_user_or_another_session() {
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::notice::{Conditions, NoticeRequest};
-    use cortexkit_role_compaction::ride::{RideCause, RideRequest};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-    let f = Fixture::new(3);
-    let module = Module::new(
-        (*f.client).clone(),
-        Settings::default(),
-        Some(ContextDb::open(&f.path).unwrap()),
-        None,
-    );
-    let other = SessionRef::new("runner", "pi", "other");
-    let model = ModelRef::new("test", "model");
-    let rules = ProviderRules::new(SignedParts::None, EditCost::Suffix);
-    for key in [&f.key, &other] {
-        let setup = SetupRequest::new(
-            "head",
-            model.clone(),
-            1_000_000,
-            128_000,
-            rules.clone(),
-            vec![],
-            1,
-        )
-        .with_newest(f.client.cursor().unwrap());
-        module
-            .setup(
-                Route {
-                    session: key.clone(),
-                    project: None,
-                    workdir: None,
-                    agent_id: None,
-                },
-                setup,
-            )
-            .unwrap();
-        module.idle(key).await.unwrap();
-    }
-    let pause = Arc::new(tokio::sync::Semaphore::new(0));
-    *f.client.pause.lock().unwrap() = Some(pause.clone());
-    let mut all = entries(4, "old");
-    let added = all.pop().unwrap();
-    f.client.entries.lock().unwrap().push(added.clone());
-    let conditions: Conditions=serde_json::from_value(serde_json::json!({"model":model,"context_window":1000000,"output_reserve":128000,"rules":rules,"now":2,"last_prompt_tokens":436000})).unwrap();
-    let mut request =
-        NoticeRequest::new(1, conditions.clone()).with_newest(f.client.cursor().unwrap());
-    request.entries = vec![added];
-    module.notice(&f.key, request).unwrap();
-    let gap_worker = f.worker();
-    let gap = SessionRef::new("runner", "pi", "missing-archive");
-    gap_worker.mark(&gap, f.client.mark(None));
-    f.client.started.notified().await;
-    tokio::time::timeout(Duration::from_millis(500), async {
-        module.idle_foreground(&f.key).await.unwrap();
-        for key in [&f.key, &other] {
-            module
-                .pre_user(key, "continue with the focused verification", 2)
-                .await;
-            module
-                .ride(
-                    key,
-                    RideRequest::new(vec![RideCause::SurfaceChange], 500, conditions.clone()),
-                )
-                .await
-                .unwrap();
-        }
-    })
-    .await
-    .expect("foreground work waited for a stalled background runner read");
-    *f.client.pause.lock().unwrap() = None;
-    pause.add_permits(1);
-    module.search_idle(&f.key).await.unwrap();
-    gap_worker.idle(&gap).await.unwrap();
-}
-
-struct Fixture {
+pub struct Fixture {
     _dir: tempfile::TempDir,
-    path: PathBuf,
-    key: SessionRef,
-    client: Arc<Fake>,
-}
-
-#[tokio::test]
-async fn stop_session_does_not_cancel_the_chat_search_index() {
-    use crate::{module::Module, pass::Settings};
-
-    let f = Fixture::new(1);
-    let pause = Arc::new(tokio::sync::Semaphore::new(0));
-    *f.client.pause.lock().unwrap() = Some(pause.clone());
-    let worker = f.worker();
-    worker.mark(&f.key, f.client.mark(None));
-    f.client.started.notified().await;
-
-    let module = Module::new((*f.client).clone(), Settings::default(), None, None);
-    let key = cortexkit_role_tool_provider::stop_session::SessionKey::new(
-        &f.key.runner,
-        &f.key.harness,
-        &f.key.session,
-    );
-    assert!(module
-        .stop_session(key, "stop-index".into())
-        .await
-        .items
-        .is_empty());
-    *f.client.pause.lock().unwrap() = None;
-    pause.add_permits(1);
-    worker.idle(&f.key).await.unwrap();
-    f.assert_rows(1);
+    pub path: PathBuf,
+    pub key: SessionRef,
+    pub client: Arc<Fake>,
 }
 
 impl Fixture {
-    fn new(count: u64) -> Self {
+    pub fn new(count: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         ContextDb::create_for_tests(&path).unwrap();
@@ -448,26 +339,26 @@ impl Fixture {
             client,
         }
     }
-    fn worker(&self) -> Background {
+    pub fn worker(&self) -> Background {
         Background::new(self.client.clone(), self.path.clone(), Arc::default())
     }
-    fn assert_rows(&self, expected: usize) {
+    pub fn assert_rows(&self, expected: usize) {
         let conn = Connection::open(&self.path).unwrap();
         let source: usize = conn
             .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-                crate::store::read_unsigned(r, 0)
+                mc_base::storage_values::read_unsigned(r, 0)
             })
             .unwrap();
         let fts: usize = conn
             .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| {
-                crate::store::read_unsigned(r, 0)
+                mc_base::storage_values::read_unsigned(r, 0)
             })
             .unwrap();
         let distinct: usize = conn
             .query_row(
                 "SELECT COUNT(DISTINCT message_ordinal) FROM message_history_fts",
                 [],
-                |r| crate::store::read_unsigned(r, 0),
+                |r| mc_base::storage_values::read_unsigned(r, 0),
             )
             .unwrap();
         assert_eq!((source, fts, distinct), (expected, expected, expected));
@@ -487,7 +378,7 @@ async fn diagnostics_background_abandoned_lock_and_non_wal_writes_are_counted_bu
         ("read", "injected read failure", None),
     ] {
         let f = Fixture::new(1);
-        let evidence = Arc::new(crate::diagnostics_findings::Events::at_test_time(
+        let evidence = Arc::new(mc_base::log_findings::events::Events::at_test_time(
             1_800_000_000_000,
         ));
         let worker = Background::new_observed(
@@ -540,7 +431,7 @@ async fn diagnostics_background_abandoned_lock_and_non_wal_writes_are_counted_bu
     }
 }
 
-fn last_active(conn: &Connection, key: &SessionRef) -> Option<i64> {
+pub fn last_active(conn: &Connection, key: &SessionRef) -> Option<i64> {
     conn.query_row(
         "SELECT last_response_time FROM session_meta WHERE harness=?1 AND session_id=?2",
         params![key.harness, key.session],
@@ -551,13 +442,15 @@ fn last_active(conn: &Connection, key: &SessionRef) -> Option<i64> {
     .flatten()
 }
 
+#[cfg(test)]
 fn count_activity_writes(conn: &Connection) -> usize {
     conn.query_row("SELECT COUNT(*) FROM activity_writes", [], |row| {
-        crate::store::read_unsigned(row, 0)
+        mc_base::storage_values::read_unsigned(row, 0)
     })
     .unwrap()
 }
 
+#[cfg(test)]
 fn track_activity_writes(conn: &Connection) {
     conn.execute_batch(
         "CREATE TABLE activity_writes (at INTEGER);
@@ -572,6 +465,7 @@ fn track_activity_writes(conn: &Connection) {
 }
 
 // Kept verbatim from get_sessions in packages/dashboard/src-tauri/src/db.rs.
+#[cfg(test)]
 const DASHBOARD_LIST_SQL: &str = "
         WITH comp_stats AS (
             SELECT session_id,
@@ -639,109 +533,6 @@ async fn runner_activity_creates_a_minimal_row_returned_by_the_dashboard_list_qu
         )
         .unwrap();
     assert_eq!(defaults, ("pi".into(), None, 0));
-}
-
-#[tokio::test]
-async fn runner_activity_classifies_new_rows_from_the_session_preset() {
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-
-    for (preset, expected) in [("worker", 1), ("reader", 1), ("head", 0)] {
-        let f = Fixture::new(3);
-        let module = Module::new(
-            (*f.client).clone(),
-            Settings::default(),
-            Some(ContextDb::open(&f.path).unwrap()),
-            None,
-        );
-        let route = Route {
-            session: f.key.clone(),
-            project: None,
-            workdir: None,
-            agent_id: None,
-        };
-        let setup = SetupRequest::new(
-            preset,
-            ModelRef::new("test", "model"),
-            1_000_000,
-            128_000,
-            ProviderRules::new(SignedParts::None, EditCost::Suffix),
-            vec![],
-            1,
-        )
-        .with_newest(f.client.cursor().unwrap());
-        module.setup(route, setup).unwrap();
-        module.idle_foreground(&f.key).await.unwrap();
-        module.search_idle(&f.key).await.unwrap();
-
-        let conn = Connection::open(&f.path).unwrap();
-        let is_subagent: i64 = conn
-            .query_row(
-                "SELECT is_subagent FROM session_meta WHERE harness=?1 AND session_id=?2",
-                params![f.key.harness, f.key.session],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(is_subagent, expected, "preset {preset}");
-        assert_eq!(last_active(&conn, &f.key), Some(3));
-    }
-}
-
-#[tokio::test]
-async fn session_messages_never_enter_the_search_index() {
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-
-    let f = Fixture::new(3);
-    let module = Module::new(
-        (*f.client).clone(),
-        Settings::default(),
-        Some(ContextDb::open(&f.path).unwrap()),
-        None,
-    );
-    let route = Route {
-        session: f.key.clone(),
-        project: None,
-        workdir: None,
-        agent_id: None,
-    };
-    let setup = SetupRequest::new(
-        "session",
-        ModelRef::new("test", "model"),
-        1_000_000,
-        128_000,
-        ProviderRules::new(SignedParts::None, EditCost::Suffix),
-        vec![],
-        1,
-    )
-    .with_newest(f.client.cursor().unwrap());
-    module.setup(route, setup).unwrap();
-    module.idle_foreground(&f.key).await.unwrap();
-    module.search_idle(&f.key).await.unwrap();
-    // The historian fence is ordered after earlier jobs on the context writer.
-    assert!(module.historian_idle().await.is_none());
-
-    f.assert_rows(0);
-    let conn = Connection::open(&f.path).unwrap();
-    let metadata = conn
-        .query_row(
-            "SELECT is_subagent FROM session_meta WHERE harness=?1 AND session_id=?2",
-            params![f.key.harness, f.key.session],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap();
-    assert_eq!(
-        metadata,
-        crate::preset::HistorySource::CleanSlate.column_value()
-    );
-    assert_eq!(
-        conn.query_row("SELECT count(*) FROM message_fts_rowid_map", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
 }
 
 #[test]
@@ -939,18 +730,6 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
     assert_eq!(count_activity_writes(&conn), 1);
 }
 
-#[test]
-fn tools_only_plugin_sessions_cannot_post_activity_marks() {
-    let route = crate::route::Route {
-        session: SessionRef::new("runner", "opencode2", "plugin-session"),
-        project: None,
-        workdir: None,
-        agent_id: None,
-    };
-    let session = crate::session::Session::tools_only(&route, None);
-    assert!(!session.search_enabled());
-}
-
 #[tokio::test]
 async fn coalesced_batches_fill_the_gap_in_order_without_duplicate_fts_rows() {
     let f = Fixture::new(1_201);
@@ -1125,47 +904,6 @@ async fn a_revert_removes_unmapped_fts_rows_even_when_the_source_rows_are_gone()
 }
 
 #[tokio::test]
-async fn a_suspended_session_posts_no_search_marks() {
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-    let f = Fixture::new(3);
-    let module = Module::new(
-        (*f.client).clone(),
-        Settings::default(),
-        Some(ContextDb::open(&f.path).unwrap()),
-        None,
-    );
-    let route = Route {
-        session: f.key.clone(),
-        project: None,
-        workdir: None,
-        agent_id: None,
-    };
-    // A refused transcript read suspends compaction and must not independently
-    // start a background retry on the very same permission refusal.
-    f.client.refuse_read.store(1, Ordering::SeqCst);
-    let setup = SetupRequest::new(
-        "head",
-        ModelRef::new("test", "model"),
-        1_000_000,
-        128_000,
-        ProviderRules::new(SignedParts::None, EditCost::Suffix),
-        vec![],
-        1,
-    )
-    .with_newest(f.client.cursor().unwrap());
-    module.setup(route, setup).unwrap();
-    module.idle_foreground(&f.key).await.unwrap();
-    module.search_idle(&f.key).await.unwrap();
-    assert_eq!(
-        f.client.reads.load(Ordering::SeqCst),
-        1,
-        "suspended Setup still posted background search work"
-    );
-}
-
-#[tokio::test]
 async fn not_wal_stays_dirty_and_only_foreground_open_establishes_wal() {
     let f = Fixture::new(13);
     let conn = Connection::open(&f.path).unwrap();
@@ -1186,7 +924,7 @@ async fn not_wal_stays_dirty_and_only_foreground_open_establishes_wal() {
         assert!(worker.shared.state.lock().unwrap().sessions[&f.key].warned_non_wal);
         let rows: usize = conn
             .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-                crate::store::read_unsigned(r, 0)
+                mc_base::storage_values::read_unsigned(r, 0)
             })
             .unwrap();
         assert_eq!(rows, 0);
@@ -1320,7 +1058,7 @@ async fn revert_and_replacement_remove_stale_rows_and_restart_detects_a_lost_rev
         restarted.idle(&f.key).await.unwrap();
         f.assert_rows(150);
         let conn = Connection::open(&f.path).unwrap();
-        let stale: usize = conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE message_ordinal>100 AND message_id LIKE 'old-%'", [], |r|crate::store::read_unsigned(r, 0)).unwrap();
+        let stale: usize = conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE message_ordinal>100 AND message_id LIKE 'old-%'", [], |r|mc_base::storage_values::read_unsigned(r, 0)).unwrap();
         assert_eq!(stale, 0);
     }
 }
@@ -1365,7 +1103,7 @@ async fn restart_finishes_a_failed_chunked_revert_from_its_durable_dirty_floor()
         .query_row(
             "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id=?1",
             [&f.key.session],
-            |r| crate::store::read_unsigned(r, 0),
+            |r| mc_base::storage_values::read_unsigned(r, 0),
         )
         .unwrap();
     assert_eq!(floor, 101);
@@ -1378,201 +1116,6 @@ async fn restart_finishes_a_failed_chunked_revert_from_its_durable_dirty_floor()
     f.assert_rows(150);
 }
 
-#[tokio::test]
-async fn person_facing_setup_reprojects_existing_search_rows_without_changing_the_runner_digest() {
-    use super::super::messages;
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-    use serde_json::json;
-
-    let f = Fixture::new(3);
-    let tool = |name, input| {
-        Part::new(
-            "tool",
-            PartBody::Tool(ToolPart::new("c", name, input, ToolStatus::Completed)),
-        )
-    };
-    let text = || {
-        Part::new(
-            "text",
-            PartBody::Text {
-                text: "sent".into(),
-            },
-        )
-    };
-    let ordinary = Entry::new(
-        1,
-        "ordinary",
-        Role::Assistant,
-        0,
-        vec![text(), tool("read", json!({"path":"a.rs"}))],
-    );
-    let spoken = Entry::new(
-        2,
-        "spoken",
-        Role::Assistant,
-        0,
-        vec![
-            text(),
-            tool(
-                "say",
-                json!({"text":"The sapphire deployment is complete."}),
-            ),
-        ],
-    );
-    f.client.entries.lock().unwrap()[..2].clone_from_slice(&[ordinary.clone(), spoken.clone()]);
-    let mut conn = Connection::open(&f.path).unwrap();
-    let stored = |conn: &Connection, id: &str| -> (String, String, i64) {
-        conn.query_row(
-            "SELECT source_version,normalized_content_hash,updated_at FROM message_history_source WHERE session_id=?1 AND message_id=?2",
-            params![f.key.session,id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).unwrap()
-    };
-    // Seed a row as an older build projected it: the index saw only the text part,
-    // but stored the runner's digest for the whole message.
-    let mut old = spoken.clone();
-    old.parts.truncate(1);
-    messages::index(&mut conn, &f.key.harness, &f.key.session, &[ordinary, old]).unwrap();
-    conn.execute("UPDATE message_history_source SET updated_at=0", [])
-        .unwrap();
-    let before_ordinary = stored(&conn, "ordinary");
-    let before_spoken = stored(&conn, "spoken");
-    assert_eq!(before_spoken.0, spoken.digest.to_string());
-    assert!(messages::app_page(
-        &conn,
-        &crate::storage_name::StorageId::own(&f.key.session),
-        "sapphire",
-        0,
-        10
-    )
-    .is_empty());
-
-    let module = Module::new(
-        (*f.client).clone(),
-        Settings::default(),
-        Some(ContextDb::open(&f.path).unwrap()),
-        None,
-    );
-    module
-        .setup(
-            Route {
-                session: f.key.clone(),
-                project: None,
-                workdir: None,
-                agent_id: None,
-            },
-            SetupRequest::new(
-                "head",
-                ModelRef::new("test", "model"),
-                1_000_000,
-                128_000,
-                ProviderRules::new(SignedParts::None, EditCost::Suffix),
-                vec![],
-                1,
-            )
-            .with_newest(f.client.cursor().unwrap()),
-        )
-        .unwrap();
-    module.idle(&f.key).await.unwrap();
-    assert_eq!(
-        messages::app_page(
-            &conn,
-            &crate::storage_name::StorageId::own(&f.key.session),
-            "sapphire",
-            0,
-            10
-        )
-        .len(),
-        1
-    );
-    let after_spoken = stored(&conn, "spoken");
-    assert_eq!(after_spoken.0, before_spoken.0);
-    assert_ne!(after_spoken.1, before_spoken.1);
-    assert_eq!(stored(&conn, "ordinary"), before_ordinary);
-}
-
-#[tokio::test]
-async fn setup_reconciles_an_older_changed_tool_even_when_the_tip_id_did_not_change() {
-    use crate::{module::Module, pass::Settings, route::Route};
-    use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
-    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
-    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
-    let f = Fixture::new(5);
-    let tool = |output: &str| {
-        let mut tool = ToolPart::new(
-            "call",
-            "read",
-            serde_json::json!({"path":"a.rs"}),
-            ToolStatus::Completed,
-        );
-        tool.output = Some(output.into());
-        tool.output_bytes = Some(output.len() as u64);
-        Entry::new(
-            3,
-            "tool",
-            Role::Assistant,
-            3,
-            vec![Part::new("tool-part", PartBody::Tool(tool))],
-        )
-    };
-    f.client.entries.lock().unwrap()[2] = tool("old result");
-    let module = Module::new(
-        (*f.client).clone(),
-        Settings::default(),
-        Some(ContextDb::open(&f.path).unwrap()),
-        None,
-    );
-    let setup = || {
-        SetupRequest::new(
-            "head",
-            ModelRef::new("test", "model"),
-            1_000_000,
-            128_000,
-            ProviderRules::new(SignedParts::None, EditCost::Suffix),
-            vec![],
-            1,
-        )
-        .with_newest(f.client.cursor().unwrap())
-    };
-    let route = Route {
-        session: f.key.clone(),
-        project: None,
-        workdir: None,
-        agent_id: None,
-    };
-    module.setup(route.clone(), setup()).unwrap();
-    module.idle(&f.key).await.unwrap();
-    let tip = f.client.cursor().unwrap();
-    f.client.entries.lock().unwrap()[2] = tool("updated result after interrupted notice");
-    assert_eq!(f.client.cursor().unwrap(), tip);
-    module.setup(route, setup()).unwrap();
-    module.idle(&f.key).await.unwrap();
-    let conn = Connection::open(&f.path).unwrap();
-    let digest:String=conn.query_row("SELECT source_version FROM message_history_source WHERE session_id=?1 AND message_ordinal=3",[&f.key.session],|r|r.get(0)).unwrap();
-    assert_eq!(
-        digest,
-        f.client.entries.lock().unwrap()[2].digest,
-        "stale source digest survived Setup reconciliation"
-    );
-    let source: usize = conn
-        .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-            crate::store::read_unsigned(r, 0)
-        })
-        .unwrap();
-    let fts: usize = conn
-        .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| {
-            crate::store::read_unsigned(r, 0)
-        })
-        .unwrap();
-    assert_eq!(
-        (source, fts),
-        (5, 4),
-        "tool-only output remains excluded from FTS, with one source row per entry"
-    );
-}
 #[test]
 fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
     use crate::search::messages::row_map_tests::assert_fts_seeks;
@@ -1601,7 +1144,7 @@ fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
 
 /// Truncate the session's index from `from` on, as a revert does, in as many
 /// steps as it takes.
-pub(crate) fn truncate(conn: &mut Connection, key: &SessionRef, from: u64) {
+pub fn truncate(conn: &mut Connection, key: &SessionRef, from: u64) {
     let generation = super::super::messages::IndexGeneration::default();
     for _ in 0..100 {
         if let Progress::Indexed(true) = truncate_chunk(conn, &generation, key, from).unwrap() {
@@ -1614,7 +1157,7 @@ pub(crate) fn truncate(conn: &mut Connection, key: &SessionRef, from: u64) {
 /// Bring the chat's index level with `entries`, all its messages, as the
 /// background thread does after a notice. On a thread of its own, so that a
 /// test may call it with or without a runtime.
-pub(crate) fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
+pub fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
     let client = Fake {
         entries: Arc::new(Mutex::new(entries.to_vec())),
         ..Fake::default()

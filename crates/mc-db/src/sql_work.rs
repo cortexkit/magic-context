@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 /// What a connection did since it was watched or last asked.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Counted {
+pub struct Counted {
     /// How often SQLite went round a loop, about once per row or index entry
     /// it looked at, also the ones no statement returned.
     pub steps: u64,
@@ -29,7 +29,7 @@ impl Counted {
     }
 }
 
-pub(crate) struct SqlWork(Arc<Mutex<Counted>>);
+pub struct SqlWork(Arc<Mutex<Counted>>);
 
 impl SqlWork {
     /// Count from now on. A connection has one such watch at a time.

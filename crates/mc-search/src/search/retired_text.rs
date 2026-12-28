@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::storage_name::StorageId;
 
-pub(crate) fn set_message_secure_delete(conn: &Connection, on: bool) -> rusqlite::Result<()> {
+pub fn set_message_secure_delete(conn: &Connection, on: bool) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', ?1)",
         [i64::from(on)],
@@ -12,7 +12,7 @@ pub(crate) fn set_message_secure_delete(conn: &Connection, on: bool) -> rusqlite
     .map(|_| ())
 }
 
-pub(crate) fn message_secure_delete(conn: &Connection) -> rusqlite::Result<bool> {
+pub fn message_secure_delete(conn: &Connection) -> rusqlite::Result<bool> {
     let on = conn
         .query_row(
             "SELECT CAST(v AS INTEGER) FROM message_history_fts_config WHERE k = 'secure-delete'",
@@ -27,11 +27,7 @@ pub(crate) fn message_secure_delete(conn: &Connection) -> rusqlite::Result<bool>
 /// its writer.
 /// Apply the same erasure to its content and terms without changing another
 /// retire's current FTS setting. The caller owns an immediate transaction.
-pub(super) fn delete_retired_text(
-    conn: &Connection,
-    rowid: i64,
-    id: &StorageId,
-) -> rusqlite::Result<()> {
+pub fn delete_retired_text(conn: &Connection, rowid: i64, id: &StorageId) -> rusqlite::Result<()> {
     let before = conn.pragma_query_value(None, "secure_delete", |row| row.get::<_, i64>(0))?;
     conn.pragma_update(None, "secure_delete", 1)?;
     let deleted = (|| {

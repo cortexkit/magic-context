@@ -9,8 +9,8 @@ use cortexkit_role_compaction::read::{Entry, Role};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::Connection;
 
-use super::{index, read_hold};
-use crate::agent_data::gate::LocalMoveHold;
+use crate::search::messages::{index, test_support::read_hold};
+use mc_db::local_moves::LocalMoveHold;
 
 const GONE: &str = "ses_retired_index";
 const LIVE: &str = "ses_live_index";

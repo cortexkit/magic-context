@@ -10,31 +10,31 @@ use tokio::time::Instant;
 /// runs on a blocking thread, where ending the wait for it doesn't end it,
 /// so that thread asks for itself.
 #[derive(Clone, Debug)]
-pub(crate) struct Stop {
+pub struct Stop {
     deadline: Instant,
     unwanted: Arc<AtomicBool>,
 }
 
 impl Stop {
-    pub(crate) fn at(deadline: Instant) -> Self {
+    pub fn at(deadline: Instant) -> Self {
         Self {
             deadline,
             unwanted: Arc::default(),
         }
     }
 
-    pub(crate) fn is_due(&self) -> bool {
+    pub fn is_due(&self) -> bool {
         self.unwanted.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 
     /// What the one waiting holds for as long as it waits. Dropping it
     /// stops the search.
-    pub(crate) fn waiting(&self) -> Waiting {
+    pub fn waiting(&self) -> Waiting {
         Waiting(Arc::clone(&self.unwanted))
     }
 }
 
-pub(crate) struct Waiting(Arc<AtomicBool>);
+pub struct Waiting(Arc<AtomicBool>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {

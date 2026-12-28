@@ -21,7 +21,7 @@ const PAGES_PER_BATCH: usize = 4;
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
 use super::messages::{end_stopped, read_hold, write_hold, write_name, WriteOutcome, LEFT_BEHIND};
-use crate::agent_data::gate::LocalMoveHold;
+use mc_db::local_moves::LocalMoveHold;
 
 #[derive(Debug)]
 enum Progress<T> {
@@ -70,7 +70,7 @@ impl BatchError {
 }
 
 #[derive(Clone)]
-pub(crate) struct Mark {
+pub struct Mark {
     pub limits: crate::reads::Limits,
     pub read_wait: crate::reads::ReadWaitHandle,
     pub newest: Option<Cursor>,
@@ -177,7 +177,7 @@ struct Shared {
     changed: Notify,
 }
 
-pub(crate) struct Background {
+pub struct Background {
     tx: mpsc::Sender<Command>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -189,35 +189,35 @@ enum Command {
     /// A write another part of the module hands to this thread so that
     /// neither a session's worker nor an executor thread waits for it.
     Run(ContextJob),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     HistorianFence(tokio::sync::oneshot::Sender<Option<Result<(), String>>>),
     Stop,
 }
 
 /// A job [`ContextWriter`] runs on the background thread's own connection
 /// to `mc.db`; `None` when the store can't be opened there.
-pub(crate) type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
+pub type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
 
 type HistorianJob = Box<dyn FnOnce(&mut Connection) -> rusqlite::Result<()> + Send>;
 
 /// Hands writes to the background thread's connection to `mc.db`.
 #[derive(Clone, Debug)]
-pub(crate) struct ContextWriter(mpsc::Sender<Command>);
+pub struct ContextWriter(mpsc::Sender<Command>);
 
 impl ContextWriter {
     /// Queue `job`; `false` when the thread has stopped and the job was
     /// dropped without running.
-    pub(crate) fn run(&self, job: ContextJob) -> bool {
+    pub fn run(&self, job: ContextJob) -> bool {
         self.0.send(Command::Run(job)).is_ok()
     }
 
     /// Archive readers need the marker even though this chat never goes
     /// through the indexer's normal activity writes.
-    pub(crate) fn record_clean_slate(&self, key: SessionRef) {
+    pub fn record_clean_slate(&self, key: SessionRef) {
         self.run(Box::new(move |conn| {
             let Some(conn) = conn else { return };
             if let Err(error) = record_clean_slate(conn, &key) {
-                tracing::warn!(session = %key.session, %error, "ck-mc: session: could not record the clean-slate history marker");
+                tracing::warn!(target: "mc_module::search::background", session = %key.session, %error, "ck-mc: session: could not record the clean-slate history marker");
             }
         }));
     }
@@ -242,19 +242,19 @@ fn record_clean_slate(conn: &mut Connection, key: &SessionRef) -> rusqlite::Resu
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct HistorianWriter(mpsc::Sender<Command>);
+pub struct HistorianWriter(mpsc::Sender<Command>);
 
 impl HistorianWriter {
     /// A writer whose records go nowhere, for tests that read a run's
     /// record before it is written.
-    #[cfg(test)]
-    pub(crate) fn detached() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detached() -> Self {
         Self(mpsc::channel().0)
     }
 
-    pub(crate) fn record(&self, write: HistorianJob) {
+    pub fn record(&self, write: HistorianJob) {
         if self.0.send(Command::Historian(write)).is_err() {
-            tracing::warn!("ck-mc: historian telemetry not written: background writer stopped");
+            tracing::warn!(target: "mc_module::search::background", "ck-mc: historian telemetry not written: background writer stopped");
         }
     }
 }
@@ -271,7 +271,7 @@ impl Drop for Background {
 }
 
 impl Background {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new<C: RunnerClient>(
         client: Arc<C>,
         path: PathBuf,
@@ -280,7 +280,7 @@ impl Background {
         Self::new_observed(client, path, index, Arc::default())
     }
 
-    pub(crate) fn new_observed<C: RunnerClient>(
+    pub fn new_observed<C: RunnerClient>(
         client: Arc<C>,
         path: PathBuf,
         index: Arc<super::messages::IndexGeneration>,
@@ -294,24 +294,24 @@ impl Background {
         let shared = Arc::new(Shared::default());
         let own = shared.clone();
         let next = tx.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let observer = tests::take_work_observer();
         let thread = std::thread::Builder::new()
             .name("mc-message-index".into())
             .spawn(move || {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 let _log = observer.as_ref().map(|observer| observer.log.enter());
                 // No caller waits on this thread's start, so it has no way to
                 // report a failure.
                 crate::thread_protection::protect_or_abort("message index");
                 let mut db = None;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 let mut last_historian_write = None;
                 while let Ok(command) = rx.recv() {
                     let (key, instance) = match command {
                         Command::Work(key, instance) => (key, instance),
                         Command::Stop => break,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         Command::HistorianFence(done) => {
                             let _ = done.send(last_historian_write.take());
                             continue;
@@ -324,7 +324,7 @@ impl Background {
                                         true
                                     }
                                     Err(error) => {
-                                        tracing::warn!(%error, "ck-mc: a background write could not open mc.db");
+                                        tracing::warn!(target: "mc_module::search::background", %error, "ck-mc: a background write could not open mc.db");
                                         false
                                     }
                                 }
@@ -340,7 +340,7 @@ impl Background {
                                 // A panic poisons the private connection lock;
                                 // the next job opens a fresh connection.
                                 db = None;
-                                tracing::warn!("ck-mc: a background write panicked");
+                                tracing::warn!(target: "mc_module::search::background", "ck-mc: a background write panicked");
                             }
                             continue;
                         }
@@ -355,9 +355,9 @@ impl Background {
                                     .map_err(|error| error.to_string())
                             })();
                             if let Err(error) = &result {
-                                tracing::warn!(%error, "ck-mc: historian telemetry not written");
+                                tracing::warn!(target: "mc_module::search::background", %error, "ck-mc: historian telemetry not written");
                             }
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             {
                                 last_historian_write = Some(result);
                             }
@@ -384,7 +384,7 @@ impl Background {
                             std::mem::take(&mut pending.activity),
                         )
                     };
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     if let Some(observer) = &observer {
                         observer.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -447,9 +447,9 @@ impl Background {
                         Ok(Progress::Stopped(hold)) => {
                             if !pending.logged_move_hold {
                                 if hold == LocalMoveHold::Retired {
-                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: background search indexing stopped for a chat a retire is deleting");
+                                    tracing::info!(target: "mc_module::search::background", runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: background search indexing stopped for a chat a retire is deleting");
                                 } else {
-                                    tracing::info!(runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
+                                    tracing::info!(target: "mc_module::search::background", runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
                                 }
                                 pending.logged_move_hold = true;
                             }
@@ -467,7 +467,7 @@ impl Background {
                             }
                             let non_wal = error.contains("context_wal_required:");
                             if !reader.wait_logged() && (!non_wal || !pending.warned_non_wal) {
-                                tracing::warn!(
+                                tracing::warn!(target: "mc_module::search::background",
                                     session = %key.session,
                                     %error,
                                     "ck-mc: session: updating the background search index failed"
@@ -534,17 +534,17 @@ impl Background {
         }
     }
 
-    pub(crate) fn historian_writer(&self) -> HistorianWriter {
+    pub fn historian_writer(&self) -> HistorianWriter {
         HistorianWriter(self.tx.clone())
     }
 
     /// A handle that queues writes on this thread's connection.
-    pub(crate) fn context_writer(&self) -> ContextWriter {
+    pub fn context_writer(&self) -> ContextWriter {
         ContextWriter(self.tx.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) async fn historian_idle(&self) -> Option<Result<(), String>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn historian_idle(&self) -> Option<Result<(), String>> {
         let (done, answer) = tokio::sync::oneshot::channel();
         assert!(self.tx.send(Command::HistorianFence(done)).is_ok());
         answer.await.expect("historian writer fence")
@@ -608,7 +608,7 @@ fn merge(held: &mut Option<Mark>, next: Mark) {
     }
 }
 
-pub(crate) struct SessionGuard<'a> {
+pub struct SessionGuard<'a> {
     background: &'a Background,
     key: SessionRef,
 }
@@ -863,7 +863,7 @@ fn truncate_chunk(
                 params![
                     name.id(),
                     from as i64,
-                    crate::store::bind_unsigned(PAGE_ENTRIES)?
+                    mc_base::storage_values::bind_unsigned(PAGE_ENTRIES)?
                 ],
                 |r| r.get(0),
             )?;
@@ -886,11 +886,16 @@ fn truncate_chunk(
     Ok(Progress::Indexed(!remains && !legacy_remains))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "background_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use tests::{
+#[cfg(any(test, feature = "test-support"))]
+pub use tests::{
     exercise_move_marks, index_moved_window, replace_move_test_suffix, run_indexer, truncate,
 };
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    pub use super::tests::{entries, last_active, Fixture};
+}

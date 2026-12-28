@@ -584,7 +584,7 @@ fn a_partly_mapped_session_loads_only_its_own_stored_rows() {
                   WHERE message_history_fts MATCH 'content : (\"alpha\")' {filter}"
             ),
             [],
-            |row| crate::store::read_unsigned(row, 0),
+            |row| mc_base::storage_values::read_unsigned(row, 0),
         )
         .unwrap()
     };

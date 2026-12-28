@@ -40,8 +40,8 @@ use crate::context_db::ContextDb;
 use crate::embedding::{encode, DocumentsFailure, Provider};
 use crate::git_command::keep_output;
 
-pub(crate) mod cjk_reindex;
-pub(crate) mod summary_fts;
+pub mod cjk_reindex;
+pub mod summary_fts;
 
 /// How often a project's upkeep runs: the plugin's maintenance cadence.
 pub const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -177,7 +177,7 @@ pub async fn run_project(
 
 /// `owned` is read again inside every chunk write transaction, so a session
 /// moved to another project while the provider ran cannot leave misfiled rows.
-pub(crate) async fn run_project_scoped(
+pub async fn run_project_scoped(
     db: &ContextDb,
     project: &str,
     root: &Path,
@@ -210,8 +210,8 @@ pub(crate) async fn run_project_scoped(
     report
 }
 
-pub(crate) mod chunks;
-pub(crate) use chunks::move_chunk_cursor;
+pub mod chunks;
+pub use chunks::move_chunk_cursor;
 
 fn missing_root(project: &str, root: &Path) -> bool {
     // Removed worktrees can remain active until their last session expires.
@@ -226,7 +226,7 @@ fn missing_root(project: &str, root: &Path) -> bool {
         .expect("missing roots");
     if missing {
         if projects.insert(project.to_owned()) {
-            tracing::info!(
+            tracing::info!(target: "mc_module::upkeep",
                 %project,
                 path = %root.display(),
                 "ck-mc: skipping commit sweep because the project root is missing"
@@ -244,10 +244,7 @@ fn missing_root(project: &str, root: &Path) -> bool {
 /// workspace head keeps as its own (the agent level). It takes settings
 /// without a project overlay, so the user's provider is the only one that
 /// receives them, as it is the one a chat without a project searches with.
-pub(crate) async fn run_workspace(
-    db: &ContextDb,
-    user: &crate::config::pass_settings::Settings,
-) -> usize {
+pub async fn run_workspace(db: &ContextDb, user: &crate::config::pass_settings::Settings) -> usize {
     let Some(provider) = user.embedding.as_ref().filter(|_| user.memory_enabled) else {
         return 0;
     };
@@ -619,7 +616,7 @@ where
                 return saved;
             }
             Err(error) => {
-                tracing::warn!(%scope, %error, "ck-mc: upkeep could not read memories");
+                tracing::warn!(target: "mc_module::upkeep", %scope, %error, "ck-mc: upkeep could not read memories");
                 return saved;
             }
         };
@@ -642,7 +639,7 @@ where
         }) {
             Ok(count) => saved += count,
             Err(error) => {
-                tracing::warn!(%scope, %error, "ck-mc: upkeep could not save memory vectors");
+                tracing::warn!(target: "mc_module::upkeep", %scope, %error, "ck-mc: upkeep could not save memory vectors");
                 return saved;
             }
         }
@@ -663,13 +660,13 @@ where
         )
     });
     if let Ok(remaining @ 1..) = remaining {
-        tracing::info!(%scope, embedded_count = %saved, remaining_count = %remaining,
+        tracing::info!(target: "mc_module::upkeep", %scope, embedded_count = %saved, remaining_count = %remaining,
             "ck-mc: memory embedding drain reached its round budget");
     }
     saved
 }
 
-pub(crate) fn save_memory_vectors(
+pub fn save_memory_vectors(
     conn: &mut Connection,
     project: Option<&str>,
     model_id: &str,
@@ -795,7 +792,7 @@ fn park(db: &ContextDb, project: &str, holder: &str, clock: &(impl Fn() -> i64 +
 
 fn fail(db: &ContextDb, project: &str, holder: &str, message: String) -> Sweep {
     let _ = db.with_connection(|conn| release_lease(conn, project, holder));
-    tracing::warn!(%project, error = %message, "ck-mc: commit sweep failed");
+    tracing::warn!(target: "mc_module::upkeep", %project, error = %message, "ck-mc: commit sweep failed");
     Sweep::Failed(message)
 }
 
@@ -1314,7 +1311,7 @@ fn is_object_name(sha: &str) -> bool {
 /// `Date.toISOString()` for a time in milliseconds (RFC 3339, UTC, to the
 /// millisecond, ending in `Z`): what `git log --since` reads, and how a
 /// view's confirmation line states when the view was handed over.
-pub(crate) fn iso_8601(ms: i64) -> String {
+pub fn iso_8601(ms: i64) -> String {
     let (days, rest) = (ms.div_euclid(DAY_MS), ms.rem_euclid(DAY_MS));
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
@@ -1337,6 +1334,7 @@ pub(crate) fn iso_8601(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{add_memory, endpoint, endpoint_refusing};
     use super::*;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1383,158 +1381,11 @@ mod tests {
         repo
     }
 
-    /// An embeddings endpoint answering one vector per input, counting
-    /// requests and the inputs they carried.
-    async fn endpoint() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        endpoint_refusing(400, |_| false).await
-    }
-
-    /// [`endpoint`], answering `status` to a request that carries a text
-    /// `refused` names.
-    async fn endpoint_refusing(
-        status: u16,
-        refused: impl Fn(&str) -> bool + Send + 'static,
-    ) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (requests, inputs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (request_count, input_count) = (Arc::clone(&requests), Arc::clone(&inputs));
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let body = loop {
-                    let read = socket.read(&mut chunk).await.unwrap_or(0);
-                    if read == 0 {
-                        break None;
-                    }
-                    raw.extend_from_slice(&chunk[..read]);
-                    let text = String::from_utf8_lossy(&raw).into_owned();
-                    let Some(end) = text.find("\r\n\r\n") else {
-                        continue;
-                    };
-                    let length = text[..end]
-                        .lines()
-                        .find_map(|line| {
-                            line.to_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(str::to_owned)
-                        })
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if raw.len() >= end + 4 + length {
-                        break Some(text[end + 4..].to_owned());
-                    }
-                };
-                let Some(body) = body else { continue };
-                let request: serde_json::Value = serde_json::from_str(&body).unwrap();
-                let count = request["input"].as_array().map_or(0, Vec::len);
-                request_count.fetch_add(1, Ordering::SeqCst);
-                input_count.fetch_add(count, Ordering::SeqCst);
-                let refuse = request["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|text| refused(text.as_str().unwrap()));
-                if refuse {
-                    let response = format!(
-                        "HTTP/1.1 {status} No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    continue;
-                }
-                let data: Vec<_> = (0..count)
-                    .map(|index| serde_json::json!({"index": index, "embedding": [1.0, index as f64]}))
-                    .collect();
-                let body = serde_json::json!({"model": "mock-embed", "data": data}).to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-        });
-        (format!("http://{address}"), requests, inputs)
-    }
-
-    fn add_memory(db: &ContextDb, project: &str, content: &str, status: &str) -> i64 {
-        db.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO memories (level, owner_id, category, origin_category, content, normalized_hash, status, \
-                 first_seen_at, created_at, updated_at, last_seen_at) \
-                 VALUES ('project', ?1, 'swe:architecture', 'ARCHITECTURE', ?2, ?3, ?4, 1, 1, 1, 1)",
-                params![project, content, format!("hash:{content}"), status],
-            )
-            .unwrap();
-            conn.last_insert_rowid()
-        })
-    }
-
     fn count(db: &ContextDb, sql: &str) -> i64 {
         db.with_connection(|conn| conn.query_row(sql, [], |row| row.get(0)).unwrap())
     }
 
     const PROJECT: &str = "pj-upkeep";
-
-    #[tokio::test]
-    async fn upkeep_embeds_workspace_facts_without_any_recent_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        let db = ContextDb::create_for_tests(&path).unwrap();
-        let (url, requests, inputs) = endpoint().await;
-        let fact = add_memory(
-            &db,
-            "pj-dormant",
-            "Use the shared check-in desk.",
-            "permanent",
-        );
-        let archived = add_memory(
-            &db,
-            "pj-dormant",
-            "The desk used to be downstairs.",
-            "archived",
-        );
-        add_memory(
-            &db,
-            "pj-dormant",
-            "The private project uses desk B.",
-            "active",
-        );
-        db.with_connection(|conn| {
-            conn.execute(
-                "UPDATE memories SET level='workspace', owner_id='team', source_project_id='pj-dormant'
-                 WHERE id IN (?1, ?2)",
-                params![fact, archived],
-            ).unwrap();
-        });
-        let config_path = dir.path().join("magic-context.jsonc");
-        std::fs::write(&config_path, serde_json::json!({
-            "embedding": {"provider": "openai-compatible", "endpoint": url, "model": "mock-embed"},
-        }).to_string()).unwrap();
-        let config = crate::config::Config::Files(
-            crate::config::Loader::with_user_path(config_path)
-                .with_vault(crate::vault::Vault::none()),
-        );
-        let client = crate::transport::SubcRunnerClient::new(
-            "unused-connection-file".into(),
-            Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID)),
-        );
-        let module = crate::module::Module::new(client, config, Some(db), None);
-        assert!(
-            module.run_upkeep().await.is_empty(),
-            "no project upkeep ran"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(inputs.load(Ordering::SeqCst), 1);
-        let conn = Connection::open(path).unwrap();
-        let embedded: i64 = conn
-            .query_row("SELECT memory_id FROM memory_embeddings", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(embedded, fact);
-    }
 
     /// A workspace head's chat has no project, so the memories it saves for
     /// itself are its own. They get vectors from the person's provider, and
@@ -1568,11 +1419,11 @@ mod tests {
         let project = add("project", PROJECT, "The project uses desk B.", false);
         let provider = Provider::for_test(&url, "mock-embed");
         for off in [
-            crate::pass::Settings {
+            crate::config::pass_settings::Settings {
                 embedding: None,
                 ..Default::default()
             },
-            crate::pass::Settings {
+            crate::config::pass_settings::Settings {
                 embedding: Some(provider.clone()),
                 memory_enabled: false,
                 ..Default::default()
@@ -1581,7 +1432,7 @@ mod tests {
             assert_eq!(run_workspace(&db, &off).await, 0);
         }
         assert_eq!(requests.load(Ordering::SeqCst), 0);
-        let user = crate::pass::Settings {
+        let user = crate::config::pass_settings::Settings {
             embedding: Some(provider.clone()),
             ..Default::default()
         };
@@ -2643,3 +2494,5 @@ mod tests {
         );
     }
 }
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

@@ -403,7 +403,7 @@ async fn three_switches_in_a_row_leave_one_chat_under_its_first_storage_name() {
         app,
         crate::app_read::storage_name_tests::app_answers(&plain, &mids)
     );
-    let embed = |db| crate::upkeep::chunks::tests::embedded(db, NOW, 3);
+    let embed = |db| crate::search_joined_tests::chunks::embedded(db, NOW, 3);
     let vectors = embed(&moved).await;
     assert_eq!(vectors.0, 3);
     assert_eq!(vectors, embed(&plain).await);
@@ -520,12 +520,12 @@ async fn until_the_clean_up_no_reader_takes_a_row_after_the_border() {
     assert!(times[1][1].is_u64() && times[2][1].is_null(), "{times}");
     // The vectors of the summary after the border wait; those of the closed
     // ones do not.
-    let (count, texts, _) = crate::upkeep::chunks::tests::embedded(&db, NOW, 3).await;
+    let (count, texts, _) = crate::search_joined_tests::chunks::embedded(&db, NOW, 3).await;
     assert_eq!(count, 2, "{texts:?}");
     assert!(!old_words(&format!("{texts:?}")), "{texts:?}");
     chat.index();
     chat.finds_all("after the clean-up");
-    let (count, texts, _) = crate::upkeep::chunks::tests::embedded(&db, NOW, 3).await;
+    let (count, texts, _) = crate::search_joined_tests::chunks::embedded(&db, NOW, 3).await;
     // Each round has a model of its own here, so all three are embedded.
     assert_eq!(count, 3);
     assert!(format!("{texts:?}").contains("page 8"), "{texts:?}");
@@ -1489,7 +1489,7 @@ async fn a_mark_that_stands_in_a_chat_that_never_switched_hides_nothing() {
     .unwrap();
     assert_eq!(read(), before);
     chat.finds_all("with a standing mark");
-    let (count, texts, _) = crate::upkeep::chunks::tests::embedded(&db, NOW, 3).await;
+    let (count, texts, _) = crate::search_joined_tests::chunks::embedded(&db, NOW, 3).await;
     assert_eq!(count, 3, "{texts:?}");
 }
 

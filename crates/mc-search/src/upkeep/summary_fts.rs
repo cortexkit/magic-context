@@ -8,7 +8,7 @@ use crate::{context_db::ContextDb, context_migrations::summary_search_123 as sch
 
 use super::cjk_reindex::{SCAN_ROWS, WRITE_HOLD};
 
-pub(crate) fn spawn(path: PathBuf) {
+pub fn spawn(path: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(super::BOOT_QUIET).await;
         loop {
@@ -30,14 +30,16 @@ pub(crate) fn spawn(path: PathBuf) {
                 .and_then(|result| result)
             {
                 Ok(()) => break,
-                Err(error) => tracing::warn!(%error, "ck-mc: summary word backfill will retry"),
+                Err(error) => {
+                    tracing::warn!(target: "mc_module::upkeep::summary_fts", %error, "ck-mc: summary word backfill will retry")
+                }
             }
             tokio::time::sleep(super::INTERVAL).await;
         }
     });
 }
 
-pub(crate) fn batch(conn: &mut Connection) -> rusqlite::Result<bool> {
+pub fn batch(conn: &mut Connection) -> rusqlite::Result<bool> {
     let cursor = |conn: &Connection| {
         conn.query_row(
             "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",

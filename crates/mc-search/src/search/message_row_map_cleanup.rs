@@ -6,19 +6,65 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use super::{cleanup_done, data_version, CLEANUP_DONE, FIND_UNPAIRED};
-use crate::retire::rows::{closed_chat, unfinished_plans};
 use crate::search::messages::IndexGeneration;
 use crate::storage_name::{chat_stored_at, StorageId};
-
-#[cfg(test)]
-#[path = "message_row_map_cleanup_tests.rs"]
-mod tests;
+use mc_db::closed_chats::{closed_chat, unfinished_plans};
 
 use crate::context_db::message_index::{meta, SCANNED};
-pub(crate) use crate::context_migrations::storage_names_121::{
-    DEFERRED, DEFERRED_END, RETRY, SCAN,
-};
-pub(crate) use crate::metadata_keys::row_map_cleanup::REVISION;
+pub use crate::context_migrations::storage_names_121::{DEFERRED, DEFERRED_END, RETRY, SCAN};
+pub use crate::metadata_keys::row_map_cleanup::REVISION;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::{Connection, IndexGeneration};
+
+    pub const PAGE: usize = super::PAGE;
+    pub const FIND_MISSING: &str = super::FIND_MISSING;
+    pub const FTS_OWNER: &str = super::FTS_OWNER;
+    pub const DUPLICATE_NUMBER: &str = super::DUPLICATE_NUMBER;
+
+    type BeforeApply = Box<dyn FnOnce(&Connection)>;
+    thread_local! {
+        static BEFORE_APPLY: std::cell::RefCell<Option<BeforeApply>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn before_next_apply(hook: BeforeApply) {
+        BEFORE_APPLY.with_borrow_mut(|next| *next = Some(hook));
+    }
+
+    pub(super) fn before_apply(conn: &Connection) {
+        if let Some(hook) = BEFORE_APPLY.with_borrow_mut(Option::take) {
+            hook(conn);
+        }
+    }
+
+    pub fn batch(
+        conn: &mut Connection,
+        generation: &IndexGeneration,
+        limit: usize,
+    ) -> rusqlite::Result<bool> {
+        super::batch(conn, generation, limit)
+    }
+
+    pub fn run_round(
+        conn: &mut Connection,
+        generation: &IndexGeneration,
+    ) -> rusqlite::Result<bool> {
+        super::run_round(conn, generation)
+    }
+
+    pub fn deferred_key(rowid: i64) -> String {
+        super::deferred_key(rowid)
+    }
+
+    pub fn write_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+        super::write_meta(conn, key, value)
+    }
+
+    pub fn remove_meta(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+        super::remove_meta(conn, key)
+    }
+}
 const PAGE: usize = 32;
 // Cover the ordinary store in one round without making upkeep unbounded.
 const PAGES_PER_ROUND: usize = 160;
@@ -44,7 +90,7 @@ const DUPLICATE_ID: &str = "SELECT EXISTS(SELECT 1 FROM message_history_source s
 
 /// Short commits advance a durable cursor. Running operations have their own
 /// retry keys, so a single held chat cannot restart the store-wide walk.
-pub(crate) fn run(path: &Path, generation: &IndexGeneration) -> Result<bool, String> {
+pub fn run(path: &Path, generation: &IndexGeneration) -> Result<bool, String> {
     let db = crate::context_db::ContextDb::open_background(path)?;
     db.with_connection(|conn| run_round(conn, generation))
         .map_err(|error| error.to_string())
@@ -60,7 +106,7 @@ fn run_round(conn: &mut Connection, generation: &IndexGeneration) -> rusqlite::R
     cleanup_done(conn)
 }
 
-pub(crate) fn revision(conn: &Connection) -> rusqlite::Result<i64> {
+pub fn revision(conn: &Connection) -> rusqlite::Result<i64> {
     conn.prepare_cached("SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key=?1")?
         .query_row([REVISION], |r| r.get(0))
         .optional()
@@ -112,7 +158,7 @@ impl Cursor {
     }
 
     fn next_page(&self, conn: &Connection, size: usize) -> rusqlite::Result<Page> {
-        let size = crate::store::bind_unsigned(size)?;
+        let size = mc_base::storage_values::bind_unsigned(size)?;
         if self.scanning() {
             let first = self
                 .scan
@@ -263,8 +309,8 @@ fn apply_page(
         Some((version, fences, duplicates))
     };
 
-    #[cfg(test)]
-    tests::before_apply(conn);
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::before_apply(conn);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if cleanup_done(&tx)? || *cursor != Cursor::read(&tx)? {
         return Ok(Some(false));
@@ -385,7 +431,7 @@ fn repair(
         .execute(params![session, ordinal, rowid])?;
         fences.added.record(session, ordinal, mid, rowid);
     } else if state == MoveState::Retired {
-        super::retired_text::delete_retired_text(conn, rowid, &StorageId::stored(session))?;
+        crate::search::retired_text::delete_retired_text(conn, rowid, &StorageId::stored(session))?;
     } else {
         conn.prepare_cached("DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2")?
             .execute(params![rowid, session])?;
@@ -452,7 +498,7 @@ impl Added {
 
 impl MoveFences {
     fn read(conn: &Connection, rowids: &[i64]) -> rusqlite::Result<Self> {
-        use crate::move_in::FENCE_PREFIX;
+        use mc_db::metadata_keys::move_in::FENCE_PREFIX;
 
         let mut keys = BTreeMap::new();
         for &rowid in rowids {
@@ -500,7 +546,7 @@ impl MoveFences {
             if let Some((harness, chat)) =
                 chat_stored_at(conn, &StorageId::stored(session.to_owned()))?
             {
-                let fence = crate::move_in::fence_key(&harness, &chat);
+                let fence = mc_db::metadata_keys::move_in::fence_key(&harness, &chat);
                 state = Self {
                     keys: BTreeMap::from([(chat.clone(), vec![(harness, fence)])]),
                     states: BTreeMap::new(),

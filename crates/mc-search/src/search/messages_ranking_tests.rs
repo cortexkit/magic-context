@@ -223,7 +223,8 @@ fn wide_rows(
         .map(Result::unwrap)
         .filter_map(|mut row| {
             if row.role == "user" {
-                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&row.content)
+                if let Cow::Owned(cleaned) =
+                    mc_base::hint_text::without_normalized_hint(&row.content)
                 {
                     if !matches_without_hint(&mut recheck, &cleaned, fts).unwrap() {
                         return None;
@@ -274,7 +275,7 @@ fn wide_count(conn: &Connection, within: Within, fts: &str, outside_hints: bool)
         if !outside_hints || role != "user" {
             return true;
         }
-        match crate::pre_user::without_normalized_hint(&crate::cjk::original(content)) {
+        match mc_base::hint_text::without_normalized_hint(&crate::cjk::original(content)) {
             Cow::Owned(cleaned) => matches_without_hint(&mut recheck, &cleaned, fts).unwrap(),
             Cow::Borrowed(_) => true,
         }

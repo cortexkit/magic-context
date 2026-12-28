@@ -71,6 +71,7 @@ pub mod causes;
 pub use mc_base::caveman;
 pub(crate) use mc_base::cjk;
 pub use mc_base::content_language;
+#[cfg(test)]
 pub(crate) use mc_db::chunk_embedding;
 pub use mc_db::context_db;
 pub(crate) use mc_db::context_migrations;
@@ -165,17 +166,17 @@ pub mod replica;
 pub mod restore;
 /// Deleting a retired agent's chat data.
 pub(crate) mod retire;
+#[cfg(any(test, feature = "context-db-timing"))]
+pub use mc_base::search_write_timing;
+/// One module process serves a store pair at a time.
+pub use mc_base::serving_lock;
 pub(crate) use mc_ports::role_leases;
 pub use mc_ports::route;
 pub use mc_ports::routing;
 pub use mc_ports::run_ends;
 pub use mc_ports::runner_capabilities;
+pub use mc_search::search;
 pub use retire::fence::settle_retire_fence;
-pub mod search;
-#[cfg(any(test, feature = "context-db-timing"))]
-pub use mc_base::search_write_timing;
-/// One module process serves a store pair at a time.
-pub use mc_base::serving_lock;
 pub mod session;
 pub(crate) use mc_base::spoken;
 pub(crate) use mc_base::sqlite_checkpoint;
@@ -188,7 +189,6 @@ pub mod store;
 mod store_text;
 pub(crate) use mc_base::strict_json;
 pub mod summary;
-pub(crate) use mc_base::synapse_catalog;
 #[cfg(test)]
 mod thalamus_media_samples_tests;
 pub use mc_base::thread_protection;
@@ -199,7 +199,7 @@ pub use mc_base::tokens;
 pub(crate) use mc_base::tool_output;
 pub use mc_base::tool_timing;
 pub mod transport;
-pub mod upkeep;
+pub use mc_search::upkeep;
 mod user_commands;
 pub use mc_ports::vault;
 pub mod view_builder;
@@ -224,12 +224,14 @@ mod log_manifest_tests;
 mod ports_joined_tests;
 #[cfg(test)]
 mod pre_tool_hook_tests;
+#[cfg(test)]
+mod search_joined_tests;
 pub use mc_base::private_permissions;
 #[cfg(test)]
 mod sealed_pairs_tests;
 pub(crate) use mc_base::snapshot_paths;
 #[cfg(test)]
-pub(crate) mod sql_work;
+pub(crate) use mc_db::sql_work;
 #[cfg(test)]
 mod stopped_reply_tests;
 pub use mc_base::storage_name;

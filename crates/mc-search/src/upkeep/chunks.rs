@@ -28,7 +28,7 @@ fn cursor_key(project: &str) -> String {
 /// Move the scan position after the project's chunk rows have reached the
 /// target. The lower position keeps work between the two cursors in the next
 /// sweep; rechecking a chunk with matching hashes does not re-embed it.
-pub(crate) fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+pub fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
     let from = cursor_key(from);
     let to = cursor_key(to);
     if conn.execute(
@@ -255,7 +255,7 @@ fn stored_windows(
     let rows = statement
         .query_map(params![source.id, model, project], |row| {
             Ok((
-                crate::store::read_unsigned::<usize>(row, 0)?,
+                mc_base::storage_values::read_unsigned::<usize>(row, 0)?,
                 row.get::<_, String>(1)?,
             ))
         })?
@@ -264,7 +264,7 @@ fn stored_windows(
 }
 
 #[derive(Debug)]
-pub(super) struct DrainReport {
+pub struct DrainReport {
     pub windows: usize,
     pub summaries: usize,
     pub stop: ChunkStop,
@@ -582,7 +582,7 @@ async fn drain(
                     summaries += usize::from(count > 0);
                 }
                 Err(error) => {
-                    tracing::warn!(
+                    tracing::warn!(target: "mc_module::upkeep::chunks",
                         %project,
                         %error,
                         "ck-mc: upkeep could not save history vectors"
@@ -693,4 +693,7 @@ fn save(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

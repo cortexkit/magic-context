@@ -13,7 +13,7 @@ use rusqlite::Connection;
 const LONGEST_HOLD: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-pub(crate) struct HeldRows {
+pub struct HeldRows {
     read: AtomicU64,
     hold: Mutex<Option<Hold>>,
 }
@@ -34,21 +34,18 @@ impl HeldRows {
         }
     }
 
-    pub(crate) fn read(&self) -> u64 {
+    pub fn read(&self) -> u64 {
         self.read.load(Ordering::SeqCst)
     }
 
     /// Count from 0 again.
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         self.read.store(0, Ordering::SeqCst);
     }
 
     /// Count from 0 again and hold the reader on row `at`: the receiver
     /// says when it is held, a message on the sender lets it go on.
-    pub(crate) fn hold_at(
-        &self,
-        at: u64,
-    ) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
+    pub fn hold_at(&self, at: u64) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (reached, entered) = tokio::sync::oneshot::channel();
         let (go, release) = mpsc::channel();
         self.reset();
@@ -61,7 +58,7 @@ impl HeldRows {
     }
 
     /// Count each row for which a statement on `conn` calls `count_row()`.
-    pub(crate) fn count_calls(self: &Arc<Self>, conn: &Connection) {
+    pub fn count_calls(self: &Arc<Self>, conn: &Connection) {
         let rows = Arc::clone(self);
         conn.create_scalar_function("count_row", 0, FunctionFlags::SQLITE_UTF8, move |_| {
             rows.row();
@@ -72,7 +69,7 @@ impl HeldRows {
 
     /// Count each memory whose visibility a statement on `conn` checks, and
     /// let every memory be visible.
-    pub(crate) fn count_memories(self: &Arc<Self>, conn: &Connection) {
+    pub fn count_memories(self: &Arc<Self>, conn: &Connection) {
         let rows = Arc::clone(self);
         conn.create_scalar_function(
             "mc_memory_visible",
@@ -89,7 +86,7 @@ impl HeldRows {
 
 /// Wait until at most `holders` references to the store are left. A search
 /// drops its own after its connection is back in the pool.
-pub(crate) fn wait_for_readers(db: &Arc<crate::context_db::ContextDb>, holders: usize) {
+pub fn wait_for_readers(db: &Arc<crate::context_db::ContextDb>, holders: usize) {
     for _ in 0..120_000 {
         if Arc::strong_count(db) <= holders {
             return;

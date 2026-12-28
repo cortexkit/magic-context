@@ -226,8 +226,7 @@ impl SearchMemory {
     }
 
     pub(super) fn preview(&self) -> String {
-        crate::dreamer::tasks::keeper::until::append(preview(&self.content), self.until.as_deref())
-            .into_owned()
+        mc_db::memory_until::append(preview(&self.content), self.until.as_deref()).into_owned()
     }
 }
 
@@ -265,7 +264,7 @@ fn searchable_memories_inner(
         None => "memories m",
     };
     let visibility = reader.map_or("", |_| "AND mc_memory_visible(m.category, m.sensitive, ?5)");
-    let condition_sql = crate::dreamer::tasks::keeper::until::condition_sql!();
+    let condition_sql = mc_db::memory_until::condition_sql!();
     let mut statement = conn.prepare_cached(&format!(
         "SELECT m.id, m.origin_category, m.content, m.created_at, m.level, {condition_sql}
            FROM {from}
@@ -308,7 +307,7 @@ fn searchable_memories_inner(
 /// Up to `limit` of the project's current memories matching `query` by
 /// words, best first, with the relaxed query when the strict one finds
 /// nothing (`searchMemoriesFTS`).
-pub(crate) fn memory_words(
+pub fn memory_words(
     conn: &Connection,
     project: &str,
     query: &str,
@@ -341,7 +340,7 @@ pub(crate) fn memory_words(
 }
 
 /// Vectors of the project's current memories under `model_id`.
-pub(crate) fn memory_vectors(
+pub fn memory_vectors(
     conn: &Connection,
     project: &str,
     model_id: &str,
@@ -1283,7 +1282,7 @@ pub struct ChunkHit {
     pub start: i64,
     pub end: i64,
     /// Ordinal bounds of the window whose vector matched, within the summary.
-    pub(crate) window: (i64, i64),
+    pub window: (i64, i64),
     pub score: f64,
     pub match_type: &'static str,
     /// The best message hit in the covered range, or the summary text if

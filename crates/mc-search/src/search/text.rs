@@ -39,13 +39,13 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// Length as JavaScript counts it: UTF-16 code units.
-pub(crate) fn utf16_len(text: &str) -> usize {
+pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
 /// The longest prefix of at most `units` UTF-16 code units that ends on a
 /// character boundary (JavaScript's `slice(0, units)`, minus a split pair).
-pub(crate) fn utf16_prefix(text: &str, units: usize) -> &str {
+pub fn utf16_prefix(text: &str, units: usize) -> &str {
     let mut used = 0;
     for (at, ch) in text.char_indices() {
         used += ch.len_utf16();
@@ -151,7 +151,7 @@ pub fn remove_task_notifications(text: &str) -> String {
 /// Text with injected notifications removed, for scoring and rendering.
 pub fn clean_search_text(text: &str) -> String {
     collapse_whitespace(&remove_nested_blocks(
-        &crate::pre_user::without_normalized_hint(text),
+        &mc_base::hint_text::without_normalized_hint(text),
         &["system-reminder", "task", "task_cohort"],
     ))
 }
@@ -215,7 +215,7 @@ pub(super) fn indexable_fragments<'a>(
                 return None;
             }
             let text = if user && position + 1 == texts.len() {
-                crate::pre_user::without_stored_hint(text)
+                mc_base::hint_text::without_stored_hint(text)
             } else {
                 text
             };
@@ -242,7 +242,7 @@ pub fn sanitize_fts_query(query: &str) -> String {
         .join(" ")
 }
 
-pub(crate) fn quote_fts_term(term: &str) -> String {
+pub fn quote_fts_term(term: &str) -> String {
     format!("\"{}\"", crate::cjk::cjk_split(term).replace('"', "\"\""))
 }
 
@@ -290,12 +290,12 @@ fn terms(text: &str) -> Vec<String> {
 }
 
 /// The words of `query` that [`keyword_relevance`] looks for.
-pub(crate) fn query_terms(query: &str) -> Vec<String> {
+pub fn query_terms(query: &str) -> Vec<String> {
     terms(query)
 }
 
 /// The words of `content` that [`keyword_relevance`] looks among.
-pub(crate) fn content_terms(content: &str) -> Vec<String> {
+pub fn content_terms(content: &str) -> Vec<String> {
     terms(&clean_search_text(content))
 }
 
@@ -311,7 +311,7 @@ pub fn keyword_relevance(query: &str, content: &str) -> f64 {
 }
 
 /// The score of a text that has `matched` of the query's `wanted` words.
-pub(crate) fn keyword_share(matched: usize, wanted: usize) -> f64 {
+pub fn keyword_share(matched: usize, wanted: usize) -> f64 {
     if wanted == 0 {
         return 0.0;
     }

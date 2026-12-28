@@ -1,18 +1,15 @@
-use super::*;
+use crate::context_db::message_index::{cleanup_done, meta, SCANNED};
+use crate::search::messages::{row_map, IndexGeneration};
+use row_map::cleanup::test_support::{
+    batch, before_next_apply, deferred_key, remove_meta, run_round, write_meta, DUPLICATE_NUMBER,
+    FIND_MISSING, FTS_OWNER, PAGE,
+};
+use row_map::cleanup::{run, SCAN};
+use rusqlite::{params, Connection};
+use serde_json::Value;
 
 #[path = "message_row_map_cleanup_measurement.rs"]
 mod measurement;
-
-type BeforeApply = Box<dyn FnOnce(&Connection)>;
-thread_local! {
-    static BEFORE_APPLY: std::cell::RefCell<Option<BeforeApply>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn before_apply(conn: &Connection) {
-    if let Some(hook) = BEFORE_APPLY.with_borrow_mut(Option::take) {
-        hook(conn);
-    }
-}
 
 #[test]
 fn coverage_and_writer_discovery_include_deferred_rows_below_the_cursor() {
@@ -39,12 +36,9 @@ fn coverage_and_writer_discovery_include_deferred_rows_below_the_cursor() {
             [7]
         );
         assert_eq!(
-            &*super::super::session_unmapped(
-                &conn,
-                &crate::storage_name::StorageId::own("deferred")
-            )
-            .unwrap()
-            .unwrap(),
+            &*row_map::session_unmapped(&conn, &crate::storage_name::StorageId::own("deferred"))
+                .unwrap()
+                .unwrap(),
             [7]
         );
     }
@@ -81,7 +75,7 @@ fn search_and_writer_discovery_start_after_the_settled_prefix() {
         [12]
     );
     assert_eq!(
-        &*super::super::session_unmapped(&conn, &crate::storage_name::StorageId::own("chat"))
+        &*row_map::session_unmapped(&conn, &crate::storage_name::StorageId::own("chat"))
             .unwrap()
             .unwrap(),
         [12]
@@ -178,7 +172,7 @@ fn cleanup_restarts_at_its_cursor_then_stops_without_reading_or_writing_again() 
 #[test]
 fn cleanup_finishes_an_incomplete_backfill_before_marking_done() {
     let mut conn = crate::context_db::ContextDb::fresh_in_memory();
-    assert!(super::super::backfill_complete(&conn).unwrap());
+    assert!(row_map::backfill_complete(&conn).unwrap());
     conn.execute(
         "UPDATE message_fts_rowid_map_backfill_state SET completed=0",
         [],
@@ -186,9 +180,9 @@ fn cleanup_finishes_an_incomplete_backfill_before_marking_done() {
     .unwrap();
     text(&conn, 5, "chat", 1, "unmapped");
     assert!(batch(&mut conn, &IndexGeneration::default(), 1).unwrap());
-    assert!(!super::super::backfill_complete(&conn).unwrap());
+    assert!(!row_map::backfill_complete(&conn).unwrap());
     drain(&mut conn);
-    assert!(super::super::backfill_complete(&conn).unwrap());
+    assert!(row_map::backfill_complete(&conn).unwrap());
     assert!(cleanup_done(&conn).unwrap());
     assert_eq!(conn.query_row("SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id='chat' AND message_ordinal=1", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }
@@ -344,11 +338,9 @@ fn cleanup_rechecks_holds_inside_its_writer() {
     text(&conn, 7, "chat", 1, "unmatched");
     // A same-connection change makes the hold check independently testable:
     // SQLite's data_version does not track the connection's own commits.
-    BEFORE_APPLY.with_borrow_mut(|hook| {
-        *hook = Some(Box::new(|conn| {
-            crate::retire::rows::name_plan(conn, &["chat".into()], "test-plan").unwrap();
-        }))
-    });
+    before_next_apply(Box::new(|conn| {
+        crate::retire::rows::name_plan(conn, &["chat".into()], "test-plan").unwrap();
+    }));
     assert!(batch(&mut conn, &IndexGeneration::default(), PAGE).unwrap());
     assert!(meta(&conn, &deferred_key(7)).unwrap().is_some());
 }
@@ -357,11 +349,9 @@ fn cleanup_rechecks_holds_inside_its_writer() {
 fn cleanup_rechecks_the_cursor_before_publishing_a_page() {
     let mut conn = crate::context_db::ContextDb::fresh_in_memory();
     text(&conn, 7, "chat", 1, "unmatched");
-    BEFORE_APPLY.with_borrow_mut(|hook| {
-        *hook = Some(Box::new(|conn| {
-            write_meta(conn, SCAN, "42").unwrap();
-        }))
-    });
+    before_next_apply(Box::new(|conn| {
+        write_meta(conn, SCAN, "42").unwrap();
+    }));
     assert!(!batch(&mut conn, &IndexGeneration::default(), PAGE).unwrap());
     assert_eq!(meta(&conn, SCAN).unwrap().as_deref(), Some("42"));
 }
@@ -375,19 +365,17 @@ fn cleanup_discards_an_invalidated_duplicate_decision() {
     text(&conn, 7, "chat", 1, "mapped");
     conn.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('chat',1,7)", []).unwrap();
     text(&conn, 8, "chat", 1, "must now stay");
-    BEFORE_APPLY.with_borrow_mut(|hook| {
-        *hook = Some(Box::new(move |_| {
-            db.with_connection(|conn| {
-                conn.execute_batch(
-                    "BEGIN IMMEDIATE;
-            DELETE FROM message_history_fts WHERE rowid=7;
-            DELETE FROM message_fts_rowid_map WHERE session_id='chat' AND message_ordinal=1;
-            COMMIT;",
-                )
-                .unwrap()
-            });
-        }))
-    });
+    before_next_apply(Box::new(move |_| {
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+        DELETE FROM message_history_fts WHERE rowid=7;
+        DELETE FROM message_fts_rowid_map WHERE session_id='chat' AND message_ordinal=1;
+        COMMIT;",
+            )
+            .unwrap()
+        });
+    }));
     drain(&mut conn);
     assert_eq!(conn.query_row("SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id='chat' AND message_ordinal=1", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
 }

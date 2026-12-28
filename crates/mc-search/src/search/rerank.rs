@@ -37,8 +37,8 @@ use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCau
 use crate::vault::{Keyed, Sent};
 
 pub use crate::config::rerank::{Remote, Reranker};
-#[cfg(test)]
-pub(crate) use crate::synapse_catalog::module_note;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::synapse_catalog::module_note;
 pub use crate::synapse_catalog::{module_id, SYNAPSE_MODULE};
 /// Order backend diagnostics consistently, independent of lane selection.
 const DIAGNOSTIC_BACKENDS: [&str; 4] = ["metal", "cuda", "vulkan", "ane"];
@@ -48,7 +48,7 @@ pub const LANE_LIMIT: usize = 25;
 pub const POOL: usize = crate::config::rerank::POOL;
 /// How long Synapse may take to score a search, including any budget retry.
 pub const SYNAPSE_DEADLINE: Duration = Duration::from_millis(1500);
-pub(crate) const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
+pub const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
 /// One candidate document's size, so twenty send at most 20 KiB.
 const DOCUMENT_BYTES: usize = 1024;
 const RRF_K: f64 = 60.0;
@@ -319,7 +319,7 @@ pub(super) fn candidate_texts(
                         .flatten();
                     let body = body.map(crate::cjk::restore).unwrap_or_else(|| message.content.clone());
                     let body = if message.role == "user" {
-                        crate::pre_user::without_normalized_hint(&body).into_owned()
+                        mc_base::hint_text::without_normalized_hint(&body).into_owned()
                     } else {
                         body
                     };
@@ -477,7 +477,7 @@ fn positive(value: &Value) -> Option<u64> {
 pub struct Skipped(pub String);
 
 impl Skipped {
-    pub(crate) fn local_line(&self) -> String {
+    pub fn local_line(&self) -> String {
         reranking_skipped(match self.0.as_str() {
             "deadline_exceeded" => "timeout",
             _ => "engine_error",
@@ -486,7 +486,7 @@ impl Skipped {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PinFailure {
+pub enum PinFailure {
     /// An answered listing has no admitted lane to use, or its one-minute
     /// hold is still in effect. `SynapseCatalog` logs the cause of a hold.
     Unadmitted,
@@ -494,13 +494,13 @@ pub(crate) enum PinFailure {
 }
 
 impl PinFailure {
-    pub(crate) fn log(&self, module: &str) {
+    pub fn log(&self, module: &str) {
         if let Self::Failed(Skipped(reason)) = self {
             SYNAPSE_CATALOGS.module(module).fell_back(module, reason);
         }
     }
 
-    pub(crate) fn line(&self) -> String {
+    pub fn line(&self) -> String {
         match self {
             Self::Unadmitted => reranking_skipped("no_model"),
             Self::Failed(skip) => skip.local_line(),
@@ -512,7 +512,7 @@ impl PinFailure {
 /// minute, wait a minute to retry a listing with no admitted lane, and back
 /// off when `models.list` returns `unknown_module`.
 /// `deadline` bounds only the cause lookup; `call` must bound `models.list`.
-pub(crate) async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
+pub async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
     module: &str,
     deadline: Instant,
     call: impl Fn(&'static str) -> F,
@@ -618,7 +618,7 @@ impl SynapseCatalog {
     fn recovered(&self, module: &str) {
         let mut fallback = self.fallback.lock().expect("Synapse state");
         if std::mem::replace(&mut *fallback, Fallback::None) != Fallback::None {
-            tracing::info!(%module, "ck-mc: ctx_search rerank: Synapse module scores again");
+            tracing::info!(target: "mc_module::search::rerank", %module, "ck-mc: ctx_search rerank: Synapse module scores again");
         }
     }
 
@@ -626,7 +626,7 @@ impl SynapseCatalog {
         self.recovered(module);
         let mut logged = self.cut_logged.lock().expect("Synapse cut log");
         if !std::mem::replace(&mut *logged, true) {
-            tracing::info!(
+            tracing::info!(target: "mc_module::search::rerank",
                 %module,
                 kept = cut.kept,
                 total,
@@ -641,7 +641,7 @@ impl SynapseCatalog {
         let mut fallback = self.fallback.lock().expect("Synapse state");
         if *fallback == Fallback::None {
             *fallback = Fallback::Generic;
-            tracing::info!(
+            tracing::info!(target: "mc_module::search::rerank",
                 %reason,
                 %module,
                 "ck-mc: ctx_search rerank fallback from a Synapse module; keeping the original ranking until it scores again"
@@ -768,7 +768,7 @@ impl SynapseCatalog {
             if *fallback != next {
                 match &next {
                     Fallback::NoLane(model, cause) => log_no_lane(module, model, cause),
-                    Fallback::NoDefault => tracing::info!(
+                    Fallback::NoDefault => tracing::info!(target: "mc_module::search::rerank",
                         %module,
                         "ck-mc: the Synapse module lists no default reranker, so search keeps its ordinary ranking"
                     ),
@@ -784,17 +784,17 @@ impl SynapseCatalog {
 
 fn log_no_lane(module: &str, model: &str, cause: &DiagnosticCause) {
     match cause {
-        DiagnosticCause::NoBackend(reasons) => tracing::info!(
+        DiagnosticCause::NoBackend(reasons) => tracing::info!(target: "mc_module::search::rerank",
             %module,
             backends = catalog_diagnostics::log_backends(reasons),
             "ck-mc: reranker is off: the Synapse module has no supported GPU on this machine, so search keeps its ordinary ranking. To rerank without Synapse, set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
         ),
-        DiagnosticCause::NotInstalled => tracing::info!(
+        DiagnosticCause::NotInstalled => tracing::info!(target: "mc_module::search::rerank",
             %module,
             %model,
             "ck-mc: reranker is off: the Synapse module has not downloaded the model, so search keeps its ordinary ranking. Download the model with `ck synapse models download <model>`"
         ),
-        DiagnosticCause::General(state) => tracing::info!(
+        DiagnosticCause::General(state) => tracing::info!(target: "mc_module::search::rerank",
             %module,
             %model,
             self_check = state.as_deref(),
@@ -1008,17 +1008,17 @@ fn scores(reply: Value, pinned: &Pinned, count: usize) -> Result<Vec<f64>, Reply
     }
 }
 
-pub(crate) struct ScoreWindow {
-    pub(crate) deadline: Instant,
-    pub(crate) first_budget: Duration,
-    pub(crate) max_queue: Duration,
-    pub(crate) timeout_reason: &'static str,
+pub struct ScoreWindow {
+    pub deadline: Instant,
+    pub first_budget: Duration,
+    pub max_queue: Duration,
+    pub timeout_reason: &'static str,
 }
 
 /// Score once and, only on an inline size refusal, retry a smaller prefix
 /// within the caller's original deadline. Scores always refer to a prefix
 /// of `texts`; callers keep the rest of their pool in ordinary order.
-pub(crate) async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
+pub async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
     module: &str,
     pin: &Pinned,
     query: &str,
@@ -1236,7 +1236,7 @@ pub fn log_fallback(reason: &str) {
     static LOGGED: Mutex<BTreeMap<String, ()>> = Mutex::new(BTreeMap::new());
     let mut logged = LOGGED.lock().expect("rerank log");
     if logged.insert(reason.to_owned(), ()).is_none() {
-        tracing::info!(
+        tracing::info!(target: "mc_module::search::rerank",
             %reason,
             "ck-mc: ctx_search rerank fallback; keeping the original ranking"
         );
@@ -1247,9 +1247,27 @@ pub fn log_fallback(reason: &str) {
 #[path = "rerank/synapse_tests.rs"]
 mod synapse_tests;
 
-#[cfg(test)]
-#[path = "rerank/module_tests.rs"]
-mod module_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use serde_json::{json, Value};
+
+    pub fn forget_catalog(module: &str) {
+        super::SYNAPSE_CATALOGS.module(module).forget();
+    }
+
+    pub fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
+        json!({
+            "model_id": id,
+            "serving_admission": admission,
+            "fingerprints": [fingerprint.to_string().repeat(64)],
+        })
+    }
+
+    pub fn marked(mut lane: Value) -> Value {
+        lane["default_for_task"] = json!("rerank");
+        lane
+    }
+}
 
 #[cfg(test)]
 #[path = "rerank/budget_tests.rs"]

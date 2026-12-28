@@ -31,9 +31,9 @@ const REUSED_ROWS: i64 = 2_000;
 /// every message it holds again, by its row number, and compares it. That
 /// takes a fraction of making the copy, whose cost is finding the project's
 /// messages in the store and indexing them.
-pub(crate) struct PersonCopy {
+pub struct PersonCopy {
     pub(super) index: Connection,
-    pub(crate) stats: PersonCopyStats,
+    pub stats: PersonCopyStats,
     known: BTreeMap<i64, Known>,
     /// The number of the store's newest row when the copy was last level.
     newest: i64,
@@ -50,7 +50,7 @@ struct Known {
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
-pub(crate) struct PersonCopyStats {
+pub struct PersonCopyStats {
     pub(super) rows: usize,
     bytes: usize,
     build_ms: u128,

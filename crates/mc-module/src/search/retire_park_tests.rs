@@ -93,11 +93,11 @@ async fn index_across_a_delete(ending: Ending) -> i64 {
         move || {
             let mut conn = Connection::open(path).unwrap();
             conn.busy_timeout(Duration::from_secs(5)).unwrap();
-            super::after_next_index_commit(Box::new(move || {
+            crate::search::messages::after_next_index_commit(Box::new(move || {
                 committed.wait();
                 release.wait();
             }));
-            super::index(&mut conn, HARNESS, GONE, &secret_entries(201)).unwrap();
+            crate::search::messages::index(&mut conn, HARNESS, GONE, &secret_entries(201)).unwrap();
         }
     });
 

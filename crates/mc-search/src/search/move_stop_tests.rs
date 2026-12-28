@@ -8,7 +8,7 @@ fn moving(conn: &Connection, key: &SessionRef) {
     conn.execute(
         "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
         params![
-            crate::move_in::fence_key(&key.harness, &key.session),
+            mc_db::metadata_keys::move_in::fence_key(&key.harness, &key.session),
             fence.to_string()
         ],
     )

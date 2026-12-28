@@ -1,0 +1,42 @@
+[package]
+name = "mc-search"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+context-db-timing = ["mc-base/context-db-timing"]
+notice-cost-timing = ["mc-base/notice-cost-timing"]
+test-support = ["dep:tempfile", "mc-base/test-support", "mc-db/test-support", "mc-ports/test-support", "rusqlite/trace", "tokio/test-util"]
+
+[dependencies]
+chrono = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+cortexkit-role-routing = "=0.10.18"
+cortexkit-role-tool-provider = { workspace = true }
+mc-base = { workspace = true }
+mc-db = { workspace = true }
+mc-ports = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["functions", "hooks"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["process"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+mc-base = { workspace = true, features = ["test-support"] }
+mc-db = { workspace = true, features = ["test-support"] }
+mc-ports = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true, features = ["trace"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

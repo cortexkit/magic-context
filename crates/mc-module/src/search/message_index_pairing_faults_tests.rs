@@ -1,10 +1,18 @@
 //! Regression sequences across message indexing, cleanup and chat ownership.
 
-use super::row_map::cleanup;
-use super::row_map_tests::with_commit_noise;
-use super::*;
-use cortexkit_role_compaction::part::Part;
+use cortexkit_role_compaction::part::{Part, PartBody};
+use cortexkit_role_compaction::read::{Entry, Role};
+use rusqlite::{params, Connection, TransactionBehavior};
+
+use crate::context_db::message_index::UNMAPPED_LIMIT;
+use crate::search::messages::row_map::cleanup;
+use crate::search::messages::row_map_tests::{assert_model, with_commit_noise};
+use crate::search::messages::test_support::{
+    delete_mapped, forget_with_generation, index_with_generation, set_watermark,
+};
+use crate::search::messages::*;
 use std::path::PathBuf;
+use std::time::Instant;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -280,9 +288,7 @@ fn deleting_a_mapped_number_checks_both_its_owner_and_number() {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    assert!(
-        row_map::delete_mapped(&tx, &crate::storage_name::StorageId::own("chat"), 1, 2).unwrap()
-    );
+    assert!(delete_mapped(&tx, &crate::storage_name::StorageId::own("chat"), 1, 2).unwrap());
     tx.commit().unwrap();
     assert_eq!(bodies(&conn, "chat"), ["keep ordinal seven"]);
     assert_eq!(bodies(&conn, "other"), ["not ours"]);
@@ -294,7 +300,7 @@ fn an_empty_append_to_an_existing_number_removes_its_old_text() {
     index(&mut conn, "mock", "chat", &[entry(1, "m1", "old body")]).unwrap();
     set_watermark(&conn, "mock", "chat", 0).unwrap();
     index(&mut conn, "mock", "chat", &[entry(1, "m1", "")]).unwrap();
-    super::row_map_tests::assert_model(&conn, "chat", &[]);
+    assert_model(&conn, "chat", &[]);
 }
 
 #[test]
@@ -305,7 +311,7 @@ fn append_preserves_its_new_text_when_a_stale_pointer_names_the_reused_rowid() {
     conn.execute("DELETE FROM message_history_fts WHERE rowid=?1", [rowid])
         .unwrap();
     index(&mut conn, "mock", "chat", &[entry(1, "m1", "new body")]).unwrap();
-    super::row_map_tests::assert_model(&conn, "chat", &[("m1".into(), "new body".into())]);
+    assert_model(&conn, "chat", &[("m1".into(), "new body".into())]);
 }
 
 /// Until the cleanup reaches them, replacing the newest message skips the

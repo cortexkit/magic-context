@@ -2202,6 +2202,7 @@ dependencies = [
  "mc-db",
  "mc-mock-runner",
  "mc-ports",
+ "mc-search",
  "mc-tokenizer",
  "md5",
  "miniz_oxide 0.8.9",
@@ -2272,6 +2273,30 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "mc-search"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cortexkit-role-compaction",
+ "cortexkit-role-llm-runner 0.10.94",
+ "cortexkit-role-routing",
+ "cortexkit-role-tool-provider",
+ "mc-base",
+ "mc-db",
+ "mc-ports",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

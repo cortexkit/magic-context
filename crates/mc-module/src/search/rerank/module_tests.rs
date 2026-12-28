@@ -1,18 +1,22 @@
 //! Which Synapse module a reranked `ctx_search` calls: the local `synapse`
 //! unless the user's file names another, and then that one only.
 
-use super::*;
 use crate::client::{Child, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::pass::Settings;
 use crate::route::{Project, Route};
+pub(super) use crate::search::rerank::test_support::{lane, marked};
+use crate::search::rerank::*;
 use crate::session::Session;
 use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use rusqlite::params;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[path = "default_model_tests.rs"]
 mod default_model_tests;
@@ -118,19 +122,6 @@ pub(super) struct Modules {
 pub(super) enum ScoreStep {
     Reply(u64, Value),
     Late(u64, Value),
-}
-
-pub(super) fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
-    json!({
-        "model_id": id,
-        "serving_admission": admission,
-        "fingerprints": [fingerprint.to_string().repeat(64)],
-    })
-}
-
-pub(super) fn marked(mut lane: Value) -> Value {
-    lane["default_for_task"] = json!("rerank");
-    lane
 }
 
 impl Modules {
@@ -462,7 +453,7 @@ async fn by_default_the_local_synapse_is_called() {
     let client = Modules::serving(SYNAPSE_MODULE, 'a');
     // No other test pins the local module through the process's catalogs,
     // but start from no pin all the same.
-    SYNAPSE_CATALOGS.module(SYNAPSE_MODULE).forget();
+    test_support::forget_catalog(SYNAPSE_MODULE);
     let answer = session
         .tool(&client, &settings, "ctx_search", &query())
         .await
@@ -472,7 +463,7 @@ async fn by_default_the_local_synapse_is_called() {
         client.calls(),
         calls_to(SYNAPSE_MODULE, &["models.list", "rerank.score"])
     );
-    SYNAPSE_CATALOGS.module(SYNAPSE_MODULE).forget();
+    test_support::forget_catalog(SYNAPSE_MODULE);
 }
 
 #[tokio::test]

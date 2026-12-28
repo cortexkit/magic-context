@@ -29,7 +29,7 @@ use super::text::{
 #[path = "message_excerpt.rs"]
 mod excerpt;
 #[path = "message_row_map.rs"]
-pub(crate) mod row_map;
+pub mod row_map;
 use row_map::{delete_mapped, LegacyRows};
 
 /// Messages indexed in one transaction, so a long first catch-up never holds
@@ -40,7 +40,7 @@ const INDEX_BATCH: usize = 200;
 /// at most 32 ms. An oversized message cannot be split. The mover cuts saved
 /// units using the text it sees when planning; a replay transaction can
 /// exceed this cap by what one unit's rows grew before the move took hold.
-pub(crate) const INDEX_TEXT_BYTES: usize = 256 * 1024;
+pub const INDEX_TEXT_BYTES: usize = 256 * 1024;
 const RECONCILE_MAX_ROWS: usize = 100;
 const RECONCILE_TARGET: Duration = Duration::from_millis(25);
 // Leave time for SQLite to commit the work done so far.
@@ -69,7 +69,7 @@ fn role_name(entry: &Entry) -> &str {
 }
 
 /// What `entry` adds to the index, or empty.
-pub(crate) fn content_of(entry: &Entry) -> String {
+pub fn content_of(entry: &Entry) -> String {
     let mut frames = crate::neutral::verified_host_frames(entry).peekable();
     if frames.peek().is_some() {
         let ordinary_user =
@@ -132,25 +132,75 @@ mod reconcile_tests;
 #[path = "messages_statement_tests.rs"]
 mod statement_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "message_row_map_tests.rs"]
-pub(crate) mod row_map_tests;
+pub mod row_map_tests;
 
-#[cfg(test)]
-#[path = "message_index_pairing_faults_tests.rs"]
-mod pairing_faults_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::{Connection, Entry, IndexGeneration, StorageId};
+    use mc_db::local_moves::LocalMoveHold;
+
+    pub fn set_watermark(
+        conn: &Connection,
+        harness: &str,
+        session: &str,
+        number: i64,
+    ) -> rusqlite::Result<()> {
+        super::set_watermark(conn, harness, session, number)
+    }
+
+    pub fn read_hold(
+        conn: &Connection,
+        harness: &str,
+        session: &str,
+    ) -> rusqlite::Result<Option<LocalMoveHold>> {
+        super::read_hold(conn, harness, session)
+    }
+
+    pub fn delete_mapped(
+        conn: &Connection,
+        id: &StorageId,
+        from: i64,
+        through: i64,
+    ) -> rusqlite::Result<bool> {
+        super::row_map::delete_mapped(conn, id, from, through)
+    }
+
+    pub fn index_with_generation(
+        conn: &mut Connection,
+        generation: &IndexGeneration,
+        harness: &str,
+        session: &str,
+        entries: &[Entry],
+    ) -> rusqlite::Result<()> {
+        super::index_with_generation(conn, generation, harness, session, entries).map(|_| ())
+    }
+
+    pub fn reconcile(
+        conn: &mut Connection,
+        generation: &IndexGeneration,
+        harness: &str,
+        session: &str,
+        entries: &[Entry],
+    ) -> rusqlite::Result<()> {
+        super::reconcile(conn, generation, harness, session, entries).map(|_| ())
+    }
+
+    pub fn forget_with_generation(
+        conn: &mut Connection,
+        generation: &IndexGeneration,
+        harness: &str,
+        session: &str,
+        from: u64,
+    ) -> rusqlite::Result<()> {
+        super::forget_with_generation(conn, generation, harness, session, from)
+    }
+}
 
 #[cfg(test)]
 #[path = "text_budget_tests.rs"]
 mod text_budget_tests;
-
-#[cfg(test)]
-#[path = "retire_hold_tests.rs"]
-mod retire_hold_tests;
-
-#[cfg(test)]
-#[path = "retire_park_tests.rs"]
-mod retire_park_tests;
 
 #[cfg(test)]
 mod attribution_tests {
@@ -296,7 +346,7 @@ mod attribution_tests {
     #[test]
     fn omission_does_not_hide_stored_text_from_the_message_index() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
-            "../../testdata/omitted-parts/omitted-parts-born.json"
+            "../../../mc-module/testdata/omitted-parts/omitted-parts-born.json"
         ))
         .unwrap();
         let entry = serde_json::from_value(vector["entries"][1].clone()).unwrap();
@@ -422,13 +472,13 @@ mod attribution_tests {
     }
 }
 
-pub(crate) fn content_hash(content: &str) -> String {
+pub fn content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
 /// The session's index watermark: every message up to it is indexed.
-pub(crate) fn watermark(conn: &Connection, session: &str) -> rusqlite::Result<i64> {
+pub fn watermark(conn: &Connection, session: &str) -> rusqlite::Result<i64> {
     Ok(conn
         .query_row(
             "SELECT last_indexed_ordinal FROM message_history_index WHERE session_id = ?1",
@@ -782,10 +832,10 @@ pub fn index(
 #[derive(Debug)]
 pub(super) enum WriteOutcome {
     Written,
-    Stopped(crate::agent_data::gate::LocalMoveHold),
+    Stopped(mc_db::local_moves::LocalMoveHold),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static LEGACY_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_BATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -795,15 +845,15 @@ thread_local! {
 /// Run `hook` on this thread once, right after the indexer's next write
 /// transaction commits and before it opens the following one, so a test can
 /// put another writer between the two.
-#[cfg(test)]
-pub(crate) fn after_next_index_commit(hook: Box<dyn FnOnce()>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn after_next_index_commit(hook: Box<dyn FnOnce()>) {
     AFTER_BATCH.with_borrow_mut(|slot| *slot = Some(hook));
 }
 
 /// Let cleanup tests simulate the search rows an older indexer could leave
 /// under the original name while the mover holds the chat.
-#[cfg(test)]
-pub(crate) fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
+#[cfg(any(test, feature = "test-support"))]
+pub fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -815,8 +865,8 @@ pub(crate) fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
     index()
 }
 
-#[cfg(test)]
-pub(crate) fn reconcile_for_move_test(
+#[cfg(any(test, feature = "test-support"))]
+pub fn reconcile_for_move_test(
     conn: &mut Connection,
     harness: &str,
     session: &str,
@@ -836,20 +886,20 @@ pub(super) fn write_hold(
     tx: &Connection,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
+) -> rusqlite::Result<Option<mc_db::local_moves::LocalMoveHold>> {
     // Runs no statement unless a retire's fence may stand in this process;
     // a refused write is then counted on the chat's retire row, as the
     // fence's triggers count theirs.
-    if crate::retire::fence::message_text_fenced(tx, session)? {
-        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+    if mc_db::closed_chats::message_text_fenced(tx, session)? {
+        return Ok(Some(mc_db::local_moves::LocalMoveHold::Retired));
     }
     move_hold(tx, harness, session)
 }
 
 /// What a write for a chat's name left behind by a switch answers: its rows
 /// belong to the chat that went on ([`crate::storage_name`]).
-pub(super) const LEFT_BEHIND: crate::agent_data::gate::LocalMoveHold =
-    crate::agent_data::gate::LocalMoveHold::Away;
+pub(super) const LEFT_BEHIND: mc_db::local_moves::LocalMoveHold =
+    mc_db::local_moves::LocalMoveHold::Away;
 
 /// [`write_hold`]'s question, and the name the chat's index rows are stored
 /// under when it may write them. Every transaction that writes the message
@@ -858,7 +908,7 @@ pub(super) fn write_name(
     tx: &Connection,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Result<StorageName, crate::agent_data::gate::LocalMoveHold>> {
+) -> rusqlite::Result<Result<StorageName, mc_db::local_moves::LocalMoveHold>> {
     if let Some(hold) = write_hold(tx, harness, session)? {
         return Ok(Err(hold));
     }
@@ -871,9 +921,9 @@ pub(super) fn write_name(
 /// transaction ends without a write.
 pub(super) fn end_stopped(
     tx: rusqlite::Transaction<'_>,
-    hold: crate::agent_data::gate::LocalMoveHold,
+    hold: mc_db::local_moves::LocalMoveHold,
 ) -> rusqlite::Result<()> {
-    if hold == crate::agent_data::gate::LocalMoveHold::Retired {
+    if hold == mc_db::local_moves::LocalMoveHold::Retired {
         tx.commit()
     } else {
         drop(tx);
@@ -888,9 +938,9 @@ pub(super) fn read_hold(
     conn: &Connection,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
-    if crate::retire::fence::chat_closed_while_fenced(conn, session)? {
-        return Ok(Some(crate::agent_data::gate::LocalMoveHold::Retired));
+) -> rusqlite::Result<Option<mc_db::local_moves::LocalMoveHold>> {
+    if mc_db::closed_chats::chat_closed_while_fenced(conn, session)? {
+        return Ok(Some(mc_db::local_moves::LocalMoveHold::Retired));
     }
     move_hold(conn, harness, session)
 }
@@ -899,9 +949,9 @@ fn move_hold(
     tx: &Connection,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Option<crate::agent_data::gate::LocalMoveHold>> {
-    use crate::agent_data::gate::SetupMoves;
-    #[cfg(test)]
+) -> rusqlite::Result<Option<mc_db::local_moves::LocalMoveHold>> {
+    use mc_db::local_moves::SetupMoves;
+    #[cfg(any(test, feature = "test-support"))]
     if LEGACY_WRITER.get() {
         return Ok(None);
     }
@@ -1021,7 +1071,7 @@ fn index_batches(
             if number > mark + 1 {
                 // The watermark only moves over contiguous messages; ck-mc's
                 // view does not hold the missing ones, so stop here.
-                tracing::debug!(
+                tracing::debug!(target: "mc_module::search::messages",
                     %session,
                     last_indexed = %mark,
                     next_message = %number,
@@ -1065,7 +1115,7 @@ fn index_batches(
         if let Some(clock) = clock {
             clock.stop().save("search/append", rows, text_bytes);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = AFTER_BATCH.with_borrow_mut(Option::take) {
             hook();
         }
@@ -1174,7 +1224,7 @@ fn forget_with_generation(
     generation.commit(tx, changed)
 }
 
-pub(crate) use crate::context_db::message_index::IndexGeneration;
+pub use crate::context_db::message_index::IndexGeneration;
 
 /// One message hit.
 #[derive(Clone, Debug, PartialEq)]
@@ -1374,7 +1424,7 @@ pub fn reach(
     screened_reach(conn, coverage, name.id())
 }
 
-pub(crate) fn screened_reach(conn: &Connection, coverage: &mut Coverage, id: &StorageId) -> Reach {
+pub fn screened_reach(conn: &Connection, coverage: &mut Coverage, id: &StorageId) -> Reach {
     if row_map::stable_pairs(conn, id).unwrap_or(false) {
         return Reach::Paired;
     }
@@ -1571,7 +1621,8 @@ fn query_raw_after(
                 .optional()?;
             let Some(mut row) = row else { continue };
             if row.role == "user" {
-                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&row.content)
+                if let Cow::Owned(cleaned) =
+                    mc_base::hint_text::without_normalized_hint(&row.content)
                 {
                     if !matches_without_hint(&mut recheck, &cleaned, fts)? {
                         continue;
@@ -1653,7 +1704,7 @@ pub fn app_page(
 
 /// The app's internal sort key; the public hit score is still reciprocal rank.
 #[derive(Clone, Copy)]
-pub(crate) struct AppPosition {
+pub struct AppPosition {
     pub bm25: f64,
     pub ordinal: i64,
     pub rowid: i64,
@@ -1661,7 +1712,7 @@ pub(crate) struct AppPosition {
 
 /// A failed read is an error and not an empty page, so that an app doesn't
 /// tell the person that nothing was found.
-pub(crate) fn app_page_with_reach(
+pub fn app_page_with_reach(
     conn: &Connection,
     id: &StorageId,
     text: &str,
@@ -1786,7 +1837,7 @@ pub fn count_live_matches(
         })? {
             if let Some(content) = content? {
                 let content = crate::cjk::original(&content);
-                if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&content) {
+                if let Cow::Owned(cleaned) = mc_base::hint_text::without_normalized_hint(&content) {
                     if !matches_without_hint(&mut recheck, &cleaned, &fts)? {
                         continue;
                     }
@@ -2212,7 +2263,7 @@ fn deal_matches(
         let role: String = found.get(3)?;
         let mut text = crate::cjk::restore(text);
         if role == "user" {
-            if let Cow::Owned(cleaned) = crate::pre_user::without_normalized_hint(&text) {
+            if let Cow::Owned(cleaned) = mc_base::hint_text::without_normalized_hint(&text) {
                 if !matches_without_hint(&mut recheck, &cleaned, fts)? {
                     continue;
                 }

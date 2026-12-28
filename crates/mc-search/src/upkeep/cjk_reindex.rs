@@ -9,10 +9,10 @@ use rusqlite::{params, types::Value, Connection, OptionalExtension, TransactionB
 use crate::{context_db::ContextDb, context_migrations::cjk_117::CURSOR};
 
 pub(super) const SCAN_ROWS: usize = 200;
-pub(crate) const WRITE_HOLD: Duration = Duration::from_millis(25);
+pub const WRITE_HOLD: Duration = Duration::from_millis(25);
 const LOG_ROWS: usize = 100_000;
 
-pub(crate) fn spawn(path: PathBuf) {
+pub fn spawn(path: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(super::BOOT_QUIET).await;
         loop {
@@ -23,14 +23,16 @@ pub(crate) fn spawn(path: PathBuf) {
                 .and_then(|result| result)
             {
                 Ok(()) => break,
-                Err(error) => tracing::warn!(%error, "ck-mc: CJK history reindex will retry"),
+                Err(error) => {
+                    tracing::warn!(target: "mc_module::upkeep::cjk_reindex", %error, "ck-mc: CJK history reindex will retry")
+                }
             }
             tokio::time::sleep(super::INTERVAL).await;
         }
     });
 }
 
-pub(crate) fn run(path: &Path) -> Result<(), String> {
+pub fn run(path: &Path) -> Result<(), String> {
     let db = ContextDb::open_background(path)?;
     if db
         .with_connection(|conn| cursor(conn))
@@ -39,7 +41,7 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    tracing::info!("ck-mc: CJK history reindex started");
+    tracing::info!(target: "mc_module::upkeep::cjk_reindex", "ck-mc: CJK history reindex started");
     let started = Instant::now();
     let (mut rows_read, mut rows_rewritten) = (0, 0);
     let mut next_log = LOG_ROWS;
@@ -51,7 +53,7 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         rows_read += progress.scanned;
         rows_rewritten += progress.rewritten;
         if rows_read >= next_log {
-            tracing::info!(
+            tracing::info!(target: "mc_module::upkeep::cjk_reindex",
                 rows_read,
                 rows_rewritten,
                 "ck-mc: CJK history reindex progress"
@@ -59,7 +61,7 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
             next_log += LOG_ROWS;
         }
         if progress.done {
-            tracing::info!(rows_read, rows_rewritten, elapsed_ms = %started.elapsed().as_millis(), "ck-mc: CJK history reindex finished");
+            tracing::info!(target: "mc_module::upkeep::cjk_reindex", rows_read, rows_rewritten, elapsed_ms = %started.elapsed().as_millis(), "ck-mc: CJK history reindex finished");
             return Ok(());
         }
         // A writer backing off in SQLite can miss a 1 ms gap after a rewrite.

@@ -11,9 +11,9 @@ use super::History;
 
 /// When a step of a search must give up, and what it says then.
 #[derive(Clone, Copy)]
-pub(crate) struct Stop<'a> {
-    pub(crate) deadline: Instant,
-    pub(crate) message: &'a str,
+pub struct Stop<'a> {
+    pub deadline: Instant,
+    pub message: &'a str,
 }
 
 impl Stop<'_> {
@@ -34,7 +34,7 @@ impl Stop<'_> {
 /// that snapshot. So it finds what it would find without the copy: a chat
 /// erased since the last search is gone from this one.
 #[derive(Default)]
-pub(crate) struct HistoryCopy {
+pub struct HistoryCopy {
     people: Option<PersonCopy>,
     words: SummaryWords,
     /// The store never changes, so being level once is enough.
@@ -44,7 +44,7 @@ pub(crate) struct HistoryCopy {
 
 /// A [`HistoryCopy`] that is level, for the search that made it so.
 #[derive(Clone, Copy)]
-pub(crate) struct Prepared<'a> {
+pub struct Prepared<'a> {
     pub(super) people: &'a Connection,
     pub(super) words: &'a SummaryWords,
     /// Search without the copy, for comparing the two.
@@ -53,7 +53,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 impl HistoryCopy {
-    pub(crate) fn of_frozen_store() -> Self {
+    pub fn of_frozen_store() -> Self {
         Self {
             frozen: true,
             ..Self::default()
@@ -62,7 +62,7 @@ impl HistoryCopy {
 
     /// Bring the copy level with what `conn` reads now, and say what it holds
     /// of the person's messages if this was the first time.
-    pub(crate) fn sync(
+    pub fn sync(
         &mut self,
         conn: &Connection,
         history: &History,
@@ -90,7 +90,7 @@ impl HistoryCopy {
     }
 
     /// Run a search on the copy. SQL on it stops at the deadline too.
-    pub(crate) fn search<T>(
+    pub fn search<T>(
         &mut self,
         stop: Stop<'_>,
         work: impl FnOnce(Prepared<'_>) -> Result<T, String>,
@@ -108,7 +108,7 @@ impl HistoryCopy {
     }
 
     /// The bytes the copy holds: the person's messages, the summaries' words.
-    pub(crate) fn bytes(&self) -> (usize, usize) {
+    pub fn bytes(&self) -> (usize, usize) {
         (
             self.people.as_ref().map_or(0, PersonCopy::bytes),
             self.words.bytes(),
@@ -118,7 +118,7 @@ impl HistoryCopy {
     /// How many of the person's messages and of the summaries were read from
     /// the store since the copy began.
     #[cfg(test)]
-    pub(crate) fn rows_read(&self) -> (usize, usize) {
+    pub fn rows_read(&self) -> (usize, usize) {
         (
             self.people.as_ref().map_or(0, |people| people.read),
             self.words.read,
@@ -127,7 +127,7 @@ impl HistoryCopy {
 }
 
 /// The copy of one review. One search uses it at a time.
-pub(crate) struct SharedCopy {
+pub struct SharedCopy {
     state: Mutex<State>,
     returned: Condvar,
 }
@@ -139,7 +139,7 @@ enum State {
 }
 
 impl SharedCopy {
-    pub(crate) fn new(copy: HistoryCopy) -> Self {
+    pub fn new(copy: HistoryCopy) -> Self {
         Self {
             state: Mutex::new(State::Idle(Box::new(copy))),
             returned: Condvar::new(),
@@ -149,7 +149,7 @@ impl SharedCopy {
     /// Run `work` with the copy, waiting for another search to give it back
     /// until `stop`. A search that gives up while it makes the copy gives back
     /// the part it finished.
-    pub(crate) fn with<T>(
+    pub fn with<T>(
         &self,
         stop: Stop<'_>,
         work: impl FnOnce(&mut HistoryCopy) -> Result<T, String>,
@@ -184,14 +184,14 @@ impl SharedCopy {
     }
 
     /// Free the copy: at once, or when the search that uses it ends.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         let closed = std::mem::replace(&mut *self.lock(), State::Closed);
         self.returned.notify_all();
         drop(closed);
     }
 
     #[cfg(test)]
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         matches!(*self.lock(), State::Closed)
     }
 
