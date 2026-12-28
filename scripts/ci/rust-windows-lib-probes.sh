@@ -27,8 +27,8 @@ import sys
 
 with open(sys.argv[1], encoding="utf-8") as inventory:
     suites = json.load(inventory)["rust-suites"]
-if set(suites) != {"mc-base", "mc-db", "mc-module"}:
-    sys.exit("Expected mc-base, mc-db and mc-module library test executables")
+if set(suites) != {"mc-base", "mc-db", "mc-ports", "mc-search", "mc-module"}:
+    sys.exit("Expected mc-base, mc-db, mc-ports, mc-search and mc-module library test executables")
 print(suites[sys.argv[2]]["binary-path"])
 PY
 }

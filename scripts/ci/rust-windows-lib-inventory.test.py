@@ -41,7 +41,7 @@ class InventoryTests(unittest.TestCase):
                 test: {"ignored": ignored, "filter-match": {"status": "matches" if test in selected else "mismatch"}}
                 for test, ignored in self.names.items() if packages[test] == package
             },
-        } for package in ("mc-base", "mc-db", "mc-module")}}))
+        } for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-module")}}))
 
     def test_exact_disjoint_inventory_preserves_ignored_names(self):
         self.write_selection("lib-1", {"a", "probe"})
@@ -342,7 +342,7 @@ def windows_fixture(root, scratch):
     bin_dir.mkdir()
     compiler_dir = scratch / "compiler tools"
     compiler_dir.mkdir()
-    for package in ("mc-base", "mc-db", "mc-module"):
+    for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-module"):
         (checkout / "crates" / package).mkdir(parents=True)
     (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
 
@@ -392,7 +392,7 @@ while (( $# > 0 )); do
     shift
 done
 if [[ $subcommand == list ]]; then
-    printf '{"rust-suites":{"mc-base":{},"mc-module":{"binary-path":"%s"},"mc-db":{"binary-path":"%s"}}}\\n' \
+    printf '{"rust-suites":{"mc-base":{},"mc-ports":{},"mc-search":{},"mc-module":{"binary-path":"%s"},"mc-db":{"binary-path":"%s"}}}\\n' \
         "$(command -v mc-module.exe)" "$(command -v mc-db.exe)"
 fi
 if [[ $subcommand == run ]]; then

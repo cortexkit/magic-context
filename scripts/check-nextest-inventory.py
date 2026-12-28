@@ -9,7 +9,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 
-LIBRARIES = {"mc-base", "mc-db", "mc-module"}
+LIBRARIES = {"mc-base", "mc-db", "mc-ports", "mc-search", "mc-module"}
 
 
 def libtest_names(text):
@@ -95,11 +95,15 @@ class InventoryTests(unittest.TestCase):
                 "ignored": False, "filter-match": {"status": "matches"}}}},
             "mc-db": {"status": "listed", "testcases": {"b": {
                 "ignored": True, "filter-match": {"status": "mismatch"}}}},
+            "mc-ports": {"status": "listed", "testcases": {"d": {
+                "ignored": False, "filter-match": {"status": "matches"}}}},
+            "mc-search": {"status": "listed", "testcases": {"e": {
+                "ignored": False, "filter-match": {"status": "matches"}}}},
             "mc-module": {"status": "listed", "testcases": {"c": {
                 "ignored": False, "filter-match": {"status": "matches"}}}},
         }}
-        self.assertEqual(nextest_names(document), ["a", "b", "c"])
-        self.assertEqual(nextest_names(document, selected_only=True), ["a", "c"])
+        self.assertEqual(nextest_names(document), ["a", "b", "c", "d", "e"])
+        self.assertEqual(nextest_names(document, selected_only=True), ["a", "c", "d", "e"])
         self.assertEqual(nextest_names(document, ignored_only=True), ["b"])
         del document["rust-suites"]["mc-db"]
         with self.assertRaisesRegex(ValueError, "expected lib binaries"):
