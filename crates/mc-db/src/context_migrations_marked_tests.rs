@@ -79,3 +79,29 @@ fn context_124_indexes_and_mark_commit_together() {
         );
     }
 }
+
+#[test]
+fn searches_read_an_ahead_store_beside_its_writer_and_an_offline_move_refuses_it() {
+    use crate::context_db::ContextDb;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(ContextDb::create(&path).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+            [SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+
+    let db = ContextDb::open(&path).unwrap();
+    // A search whose reader is refused falls back to the shared writer, where
+    // it still answers but holds up every chat meanwhile.
+    assert!(db.with_search_reader(|conn, _| conn.is_readonly("main").unwrap()));
+    assert!(ContextDb::diagnostics_reader(&path).is_ok());
+    drop(db);
+
+    let refused = ContextDb::open_for_move(&path).err().unwrap();
+    assert!(refused.contains("schema version"), "{refused}");
+}

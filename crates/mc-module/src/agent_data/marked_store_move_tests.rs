@@ -13,6 +13,14 @@ async fn with_ahead_sessions(machine: Machine) -> Machine {
     machine.restart().await
 }
 
+async fn with_ahead_context(machine: Machine) -> Machine {
+    machine.conn().execute(
+        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+        [crate::context_db::SCHEMA_VERSION + 1],
+    ).unwrap();
+    machine.restart().await
+}
+
 #[tokio::test]
 async fn ahead_sessions_refuse_prepare_but_allow_release_of_an_exported_move() {
     let (a, b) = machines(&["s1", "s2"]);
@@ -54,11 +62,7 @@ async fn ahead_context_still_declares_its_kinds_but_refuses_a_move() {
         .lock()
         .unwrap()
         .push(RUNNER.into());
-    a.conn().execute(
-        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
-        [crate::context_db::SCHEMA_VERSION + 1],
-    ).unwrap();
-    let a = a.restart().await;
+    let a = with_ahead_context(a).await;
     let describe = a.call("agent_data.describe", json!({})).await.unwrap();
     assert!(describe["ref_kinds"]
         .as_array()
@@ -103,4 +107,23 @@ async fn ahead_sessions_refuse_import_and_activation_but_allow_abort_and_receipt
     b.op("abort", SECOND, &["s2"]).await.unwrap();
     assert_eq!(b.moving("s2"), None);
     assert_eq!(b.op("activate", CUT, &["s1"]).await.unwrap(), activated);
+}
+
+#[tokio::test]
+async fn an_ahead_context_store_takes_no_activation_but_the_move_can_be_aborted() {
+    let (a, b) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.send_out(CUT, &["s1"]).await;
+    b.op("import", CUT, &["s1"]).await.unwrap();
+    a.release(CUT, &["s1"], "machine-b").await;
+    let b = with_ahead_context(b).await;
+
+    let refused = b.op("activate", CUT, &["s1"]).await.unwrap_err();
+    assert_eq!(refused.code.as_str(), "unavailable");
+    assert!(refused.message.contains("incompatible_version: mc.db"));
+    assert_eq!(b.status(CUT).await, "imported");
+    assert_eq!(b.moving("s1").unwrap().1, MovingState::Staged);
+
+    b.op("abort", CUT, &["s1"]).await.unwrap();
+    assert_eq!(b.moving("s1"), None);
 }

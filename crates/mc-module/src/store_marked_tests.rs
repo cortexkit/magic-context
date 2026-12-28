@@ -64,3 +64,22 @@ fn session_9_stamps_user_version_and_needed_together() {
         .unwrap();
     assert_eq!(needed, 9);
 }
+
+#[test]
+fn an_ahead_store_serves_chats_but_no_restore_and_no_offline_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    drop(Store::open(&path).unwrap());
+    let ahead = SCHEMA_VERSION + 1;
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", ahead)
+        .unwrap();
+
+    // Both write rows of other stores through this build's columns.
+    for refused in [Store::open_for_restore(&path), Store::open_for_move(&path)] {
+        let error = refused.err().unwrap();
+        assert!(error.contains("store_too_new"), "{error}");
+    }
+    assert_eq!(Store::open(&path).unwrap().found_schema_version, ahead);
+}
