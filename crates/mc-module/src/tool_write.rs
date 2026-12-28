@@ -1,9 +1,8 @@
 //! Waiting for an agent write to acquire the context store's write lock.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::read::SessionRef;
-use tokio::time::{sleep_until, Instant};
 
 use crate::context_db::WriteBeginError;
 
@@ -15,6 +14,22 @@ thread_local! {
     /// A current-thread test can tell when a tool has released the connection
     /// and is about to pause, without guessing how long the first try took.
     pub(crate) static AT_PAUSE: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    /// A shorter [`BUDGET`], for a test that reaches its end.
+    pub(crate) static TEST_BUDGET: std::cell::Cell<Duration> = const { std::cell::Cell::new(BUDGET) };
+}
+
+fn budget() -> Duration {
+    #[cfg(test)]
+    return TEST_BUDGET.get();
+    #[cfg(not(test))]
+    BUDGET
+}
+
+/// Wait in real time, as the store's other writer does. A Tokio timer would
+/// do the same in the program, but a test on a paused clock jumps over it: all
+/// tries would be used up before that writer's thread has finished.
+async fn pause(time: Duration) {
+    let _ = tokio::task::spawn_blocking(move || std::thread::sleep(time)).await;
 }
 
 #[derive(Debug)]
@@ -76,7 +91,7 @@ impl Wait {
         mut attempt: impl FnMut() -> Result<T, Error>,
     ) -> Result<T, String> {
         let start = Instant::now();
-        let deadline = start + BUDGET.saturating_sub(self.waited);
+        let deadline = start + budget().saturating_sub(self.waited);
         let mut pauses = [5, 10, 25].into_iter().chain(std::iter::repeat(50));
         let mut busy = false;
         loop {
@@ -94,8 +109,8 @@ impl Wait {
                     if let Some(reached) = AT_PAUSE.take() {
                         let _ = reached.send(());
                     }
-                    let pause = Duration::from_millis(pauses.next().expect("infinite pauses"));
-                    sleep_until(deadline.min(Instant::now() + pause)).await;
+                    let next = Duration::from_millis(pauses.next().expect("infinite pauses"));
+                    pause(next.min(deadline.saturating_duration_since(Instant::now()))).await;
                 }
                 result => {
                     if busy {

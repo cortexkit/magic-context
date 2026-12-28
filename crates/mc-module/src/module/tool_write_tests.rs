@@ -6,16 +6,14 @@ use std::time::Duration;
 use rusqlite::Connection;
 use serde_json::json;
 use tokio::sync::oneshot;
-use tokio::time::advance;
 
 use super::memory_context_recording::{Fixture, Reply};
 use super::{ModuleError, SessionRef};
 use crate::context_db::WriteBegin;
 use crate::embedding::circuit_tests::without_auto_advance;
-use crate::tool_write::{Error, Wait, AT_PAUSE};
+use crate::tool_write::{Error, Wait, AT_PAUSE, TEST_BUDGET};
 
 /// A separate SQLite connection keeps the lock until the test releases it.
-/// Virtual time can move while this real writer stays put.
 struct HeldLock(Option<mpsc::Sender<()>>, Option<thread::JoinHandle<()>>);
 
 impl HeldLock {
@@ -54,7 +52,7 @@ fn first_pause() -> oneshot::Receiver<()> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn memory_write_survives_a_second_of_contention_without_a_second_save() {
+async fn memory_write_that_met_a_lock_is_saved_once_when_it_is_released() {
     let fixture = Fixture::new(Reply::NoPin);
     let module = fixture.start();
     fixture.setup(&module).await;
@@ -68,9 +66,7 @@ async fn memory_write_survives_a_second_of_contention_without_a_second_save() {
             answer = &mut write => panic!("write finished before the lock was released: {answer:?}"),
             pause = paused => pause.unwrap(),
         }
-        advance(Duration::from_secs(1)).await;
         drop(lock);
-        advance(Duration::from_millis(50)).await;
         assert!(write.await.unwrap().starts_with("Saved memory"));
     })
     .await;
@@ -92,41 +88,22 @@ async fn note_write_reports_the_busy_store_at_its_deadline() {
     let module = fixture.start();
     let db = module.context_store().unwrap();
     let _lock = HeldLock::new(&fixture.dir.path().join("context.db"), "BEGIN IMMEDIATE");
-    without_auto_advance("note write reaches its deadline", async {
-        let paused = first_pause();
-        let write = module.tool(&fixture.route, "ctx_note", json!({"content": "Still waiting."}));
-        tokio::pin!(write);
-        tokio::select! {
-            answer = &mut write => panic!("write finished before the deadline: {answer:?}"),
-            pause = paused => pause.unwrap(),
-        }
-        let start = tokio::time::Instant::now();
-        assert_eq!(advance_with_write(&mut write, Duration::from_millis(2999)).await, None);
-        advance(Duration::from_millis(1)).await;
-        assert_eq!(
-            write.await,
-            Err(ModuleError::Tool("The context store is busy right now; nothing was saved. You can try the same call again shortly.".into()))
-        );
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-    })
-    .await;
+    let budget = Duration::from_millis(200);
+    TEST_BUDGET.set(budget);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        module
+            .tool(&fixture.route, "ctx_note", json!({"content": "Still waiting."}))
+            .await,
+        Err(ModuleError::Tool("The context store is busy right now; nothing was saved. You can try the same call again shortly.".into()))
+    );
+    assert!(start.elapsed() >= budget);
     assert_eq!(
         db.with_connection(|conn| conn
             .query_row("SELECT count(*) FROM notes", [], |row| row.get::<_, i64>(0))
             .unwrap()),
         0
     );
-}
-
-async fn advance_with_write<T>(
-    write: impl std::future::Future<Output = T>,
-    by: Duration,
-) -> Option<T> {
-    tokio::select! {
-        biased;
-        answer = write => Some(answer),
-        () = advance(by) => None,
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -166,7 +143,6 @@ async fn another_chat_can_read_during_a_write_pause() {
             .unwrap();
         assert!(read.contains("The other chat's note."), "{read}");
         drop(lock);
-        advance(Duration::from_millis(5)).await;
         assert!(write.await.unwrap().starts_with("Saved session note"));
     })
     .await;
@@ -242,7 +218,6 @@ async fn a_second_transaction_retries_without_repeating_the_first() {
             again.send(()).unwrap();
             paused.await.unwrap();
             drop(lock);
-            advance(Duration::from_millis(5)).await;
         };
         let (result, ()) = tokio::join!(tool, lock_second);
         result.unwrap();
@@ -327,7 +302,6 @@ async fn every_write_of_the_two_tools_waits_outside_the_store() {
             });
             assert_eq!(wait, 250, "{input}");
             drop(lock);
-            advance(Duration::from_millis(5)).await;
             let answer = write.await;
             assert!(
                 !format!("{answer:?}").contains("busy"),
@@ -337,4 +311,24 @@ async fn every_write_of_the_two_tools_waits_outside_the_store() {
         .await;
     }
     assert!(at_once.is_empty(), "{at_once:#?}");
+}
+
+/// The store's other writer works in real time. On a paused clock, as most
+/// tests have it, a wait on a timer would be over before that writer is.
+#[tokio::test(start_paused = true)]
+async fn a_paused_clock_does_not_use_up_the_tries() {
+    let fixture = Fixture::new(Reply::NoPin);
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    let lock = HeldLock::new(&fixture.dir.path().join("context.db"), "BEGIN IMMEDIATE");
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+    assert!(fixture
+        .write(&module)
+        .await
+        .unwrap()
+        .starts_with("Saved memory"));
+    release.join().unwrap();
 }
