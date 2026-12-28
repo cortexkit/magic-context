@@ -13,10 +13,11 @@
       "mc-agent-data-session/1+context.db/120",
       "mc-agent-data-session/1+context.db/121",
       "mc-agent-data-session/1+context.db/122",
-      "mc-agent-data-session/1+context.db/123"
+      "mc-agent-data-session/1+context.db/123",
+      "mc-agent-data-session/1+context.db/124"
     ],
     "writes": {
-      "broca-session": "mc-agent-data-session/1+context.db/123"
+      "broca-session": "mc-agent-data-session/1+context.db/124"
     }
   },
   "ref_kinds": [
