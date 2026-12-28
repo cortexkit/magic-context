@@ -193,6 +193,8 @@ fn cleanup_waits_for_held_names_without_rescanning_earlier_rowids() {
     text(&conn, 4, "moving", 1, "move text");
     text(&conn, 5, "copy", 1, "import text");
     text(&conn, 6, "unclear", 1, "ambiguous text");
+    // An import holds the name that it reads from as well as its new one.
+    text(&conn, 7, "old", 1, "the import's source");
     fence(&conn, "moving", &serde_json::json!({"state":"moving"}));
     fence(&conn, "unclear", &serde_json::json!({"state":"moved"}));
     conn.execute("INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state)
@@ -211,7 +213,7 @@ fn cleanup_waits_for_held_names_without_rescanning_earlier_rowids() {
     conn.execute("DELETE FROM mc_import_records", []).unwrap();
     remove_meta(&conn, &crate::move_in::fence_key("pi", "moving")).unwrap();
     drain(&mut conn);
-    assert_eq!(maps(&conn), 3);
+    assert_eq!(maps(&conn), 4);
     assert!(cleanup_done(&conn).unwrap());
     assert!(meta(&conn, &deferred_key(6)).unwrap().is_none());
     assert!(meta(&conn, &deferred_key(3)).unwrap().is_none());
@@ -592,4 +594,18 @@ fn cleanup_follows_the_latest_owner_after_a_move_kept_the_chat_id() {
         0
     );
     assert!(cleanup_done(&conn).unwrap());
+}
+
+#[test]
+fn a_late_erase_keeps_the_erasure_of_a_running_retire_switched_on() {
+    use crate::search::retired_text::{
+        delete_retired_text, message_secure_delete, set_message_secure_delete,
+    };
+    let conn = crate::context_db::ContextDb::fresh_in_memory();
+    text(&conn, 4, "retired", 1, "left over");
+    for running in [true, false] {
+        set_message_secure_delete(&conn, running).unwrap();
+        delete_retired_text(&conn, 4, &crate::storage_name::StorageId::own("retired")).unwrap();
+        assert_eq!(message_secure_delete(&conn).unwrap(), running);
+    }
 }
