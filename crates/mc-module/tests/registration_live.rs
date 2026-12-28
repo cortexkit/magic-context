@@ -444,11 +444,19 @@ impl Fixture {
             .with_terminal_journal_path(run.join("terminals.jsonl"))
             .with_live_children_record(run.join("live-children.json"))
             .with_machine_id_path(data.join("cortexkit/machine-id"));
-        let daemon = tokio::spawn(subc_daemon::bootstrap::run_with_config(daemon_config));
+        let mut daemon = tokio::spawn(subc_daemon::bootstrap::run_with_config(daemon_config));
         let connection = timeout(HANG_GUARD, async {
             loop {
                 if let Ok(connection) = connection_file::read(&connection_path) {
                     break connection;
+                }
+                // A daemon that refuses to start never writes the file; its
+                // reason says more than the end of the wait.
+                if daemon.is_finished() {
+                    panic!(
+                        "the daemon ended before it served: {:?}",
+                        (&mut daemon).await
+                    );
                 }
                 sleep(Duration::from_millis(10)).await;
             }
