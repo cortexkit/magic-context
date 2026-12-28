@@ -655,8 +655,10 @@ pub const NOT_MOVED: &[NotMoved] = &[
     },
     NotMoved {
         name: "chat_storage_names",
-        reason: "where this machine's message index of a chat that switched harness is stored; the chat itself is refused before anything of it is read",
-        install: Install::Untouched("a chat with a mapping is refused before an install is planned"),
+        reason: "where this machine's message index of a chat that switched harness is stored; a receiver reads the index again from the runner and stores it under the name the chat has there",
+        install: Install::Untouched(
+            "a copy that comes back goes on with the index this machine kept, under the same name",
+        ),
     },
     NotMoved {
         name: "compartment_chunk_embeddings",

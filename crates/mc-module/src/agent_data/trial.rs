@@ -150,6 +150,7 @@ fn copy_chat(
     let session = incoming.header.session.as_str();
     let harness = incoming.header.harness.as_str();
     let both = &[session, harness];
+    let index = install::index_name(live, harness, session)?;
     for table in MOVED {
         let scope = match table.scope {
             Scope::Publication(_) => format!("publication_id IN ({OWNED_PUBLICATIONS})"),
@@ -162,7 +163,7 @@ fn copy_chat(
         if table.name == "message_history_fts" && discard_lineage {
             // The install plan addresses these rows by rowid. The trial
             // needs those same rowids, not ids allocated by its empty FTS.
-            copy_search(live, trial, session)?;
+            copy_search(live, trial, index.id())?;
             continue;
         }
         match table.install {
@@ -185,7 +186,7 @@ fn copy_chat(
                 trial,
                 table.name,
                 key.predicate(),
-                &install::session_args(key, session, harness),
+                &install::kept_under(table.name, key, &index, session, harness),
             )?,
             _ => {}
         }
@@ -202,9 +203,8 @@ fn copy_chat(
     copy(live, trial, "context_privilege_state", "id = 1", &[])
 }
 
-fn copy_search(live: &Connection, trial: &Connection, session: &str) -> rusqlite::Result<()> {
-    let (rowids, _) =
-        crate::move_batches::message_rowids_for_retire(live, &StorageId::own(session))?;
+fn copy_search(live: &Connection, trial: &Connection, id: &StorageId) -> rusqlite::Result<()> {
+    let (rowids, _) = crate::move_batches::message_rowids_for_retire(live, id)?;
     let mut read = live.prepare(
         "SELECT message_id, message_ordinal, role, content FROM message_history_fts
         WHERE rowid=?1 AND session_id=?2",
@@ -214,14 +214,14 @@ fn copy_search(live: &Connection, trial: &Connection, session: &str) -> rusqlite
         VALUES (?1,?2,?3,?4,?5,?6)",
     )?;
     for rowid in rowids {
-        let payload = read.query_row(params![rowid, session], |row| {
+        let payload = read.query_row(params![rowid, id], |row| {
             (0..4)
                 .map(|column| row.get::<_, rusqlite::types::Value>(column))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         write.execute(params![
             rowid,
-            session,
+            id,
             &payload[0],
             &payload[1],
             &payload[2],
@@ -275,7 +275,7 @@ mod tests {
         live.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES
             (332,'restore','m1',1,'user','old words'),(448,'elsewhere','other',1,'user','other words');
             INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('restore',1,332),('elsewhere',1,448);").unwrap();
-        copy_search(&live, &trial, "restore").unwrap();
+        copy_search(&live, &trial, &StorageId::own("restore")).unwrap();
         assert_eq!(
             trial
                 .query_row(
@@ -295,6 +295,38 @@ mod tests {
         let session = SessionRef::new("thalamus-harness", "pi", "chat");
         let outgoing = super::super::snapshot::read(conn, &session).unwrap();
         super::super::snapshot::decode(&outgoing.bytes).unwrap()
+    }
+
+    /// The trial holds a switched chat's messages under the name where the
+    /// live store keeps them, because the plan addresses them there.
+    #[test]
+    fn the_trial_copies_the_index_under_the_name_a_switch_kept() {
+        use crate::storage_name::{set, StorageName, TABLES};
+        let mut live = crate::context_db::ContextDb::fresh_in_memory();
+        let incoming = snapshot(&mut live);
+        let (harness, session) = (&incoming.header.harness, &incoming.header.session);
+        set(
+            &live,
+            (harness, session),
+            &StorageName::own("codex", "before"),
+        )
+        .unwrap();
+        live.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content) VALUES (7,'before','m1',1,'user','words');
+            INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('before',1,7);
+            INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at) VALUES ('before','codex','m1',1,'v','h','user',1);
+            INSERT INTO tags(session_id,harness,message_id,type,tag_number) VALUES ('before','codex','m1','message',1);").unwrap();
+        let trial = crate::context_db::ContextDb::fresh_in_memory();
+        copy_chat(&live, &trial, &incoming, true).unwrap();
+        for table in TABLES {
+            let rows: i64 = trial
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE session_id = 'before'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 1, "{table}");
+        }
     }
 
     fn verify(store: &Connection, incoming: &Snapshot) -> Result<Option<String>, Failure> {

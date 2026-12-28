@@ -587,8 +587,9 @@ struct Checked {
 enum NotHere {
     /// An unfinished move on this computer is still rewriting the chat.
     Moving,
-    /// The chat's message index is not under its own name.
-    Sealed,
+    /// A harness switch here left this name for the one the chat goes on
+    /// under.
+    Left,
 }
 
 async fn check_local(
@@ -620,10 +621,10 @@ async fn check_local(
         ))? {
             return Ok(Err(NotHere::Moving));
         }
-        if snapshot::sealed_history(&tx, &snapshot.header.harness, &snapshot.header.session)
+        if snapshot::left_by_switch(&tx, &snapshot.header.harness, &snapshot.header.session)
             .map_err(|error| error.to_string())?
         {
-            return Ok(Err(NotHere::Sealed));
+            return Ok(Err(NotHere::Left));
         }
         let baseline = comparison_baseline(&tx, &owner, baseline)?;
         let form = BaselineForm::of_saved(baseline.as_deref());
@@ -646,9 +647,9 @@ async fn check_local(
     let (local, recorded, state, fit) = match outcome {
         Ok(checked) => checked,
         Err(NotHere::Moving) => return Err(held_by_mover(r)),
-        Err(NotHere::Sealed) => {
+        Err(NotHere::Left) => {
             return Err(super::source::sealed_history(format!(
-                "session {} can't be installed over: a harness switch on this computer keeps the earlier history of that chat, or of the chat that went on from it, under this name",
+                "session {} can't be installed over: a harness switch on this computer left that name, and the chat that went on from it still keeps its earlier history under it",
                 label(&session)
             )))
         }

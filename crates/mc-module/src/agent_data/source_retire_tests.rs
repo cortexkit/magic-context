@@ -182,20 +182,22 @@ async fn a_snapshot_of_a_closed_chat_id_is_refused() {
     assert!(refused.contains("retired agent"), "{refused}");
 }
 
-/// A chat whose earlier history is stored under the name it had before a
-/// harness switch is refused before anything of the cut is frozen, with a
-/// code of its own.
+/// A name that a harness switch left is refused before anything of the cut
+/// is frozen: its history belongs to the chat that went on. The chat that
+/// went on is prepared like any other, although its message index is still
+/// stored under the name it had before.
 #[tokio::test]
-async fn a_chat_stored_under_an_earlier_name_is_not_archived_or_moved() {
+async fn only_the_name_a_switch_left_is_not_archived_or_moved() {
+    use crate::storage_name::{set, StorageName};
     let f = Fixture::new();
     for session in ["s1", "s2"] {
         f.bind(session);
         f.settle(session).await;
     }
-    crate::storage_name::set(
+    set(
         &f.conn(),
-        (HARNESS, "s2"),
-        &crate::storage_name::StorageName::own("broca", "before"),
+        ("broca", "went-on"),
+        &StorageName::own(HARNESS, "s2"),
     )
     .unwrap();
     let refused = f.prepare(CUT, &["s1", "s2"]).await.unwrap_err();
@@ -205,10 +207,20 @@ async fn a_chat_stored_under_an_earlier_name_is_not_archived_or_moved() {
         Some(json!({"reason": "sealed_history_not_carried"}))
     );
     assert!(!refused.code.retryable());
-    assert!(!refused.message.contains("before/"), "{}", refused.message);
+    assert!(!refused.message.contains("went-on"), "{}", refused.message);
     assert_eq!((f.moving("s1"), f.moving("s2")), (None, None));
     // The writer asks again: the switch can land after the first look.
     let refused = snapshot::read(&mut f.conn(), &key("s2")).unwrap_err();
-    assert!(refused.contains("switched harness"), "{refused}");
-    f.prepare(CUT, &["s1"]).await.unwrap();
+    assert!(refused.contains("under another name"), "{refused}");
+
+    f.conn()
+        .execute("DELETE FROM chat_storage_names", [])
+        .unwrap();
+    set(
+        &f.conn(),
+        (HARNESS, "s2"),
+        &StorageName::own("broca", "before"),
+    )
+    .unwrap();
+    f.prepare(CUT, &["s1", "s2"]).await.unwrap();
 }

@@ -987,6 +987,89 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     assert_eq!(entry.released, None);
 }
 
+/// The rows of one chat's message index, stored under `stored`, with one old
+/// part number. `chat` is the chat's own name, which the index position has.
+fn seed_index(conn: &Connection, chat: (&str, &str), stored: (&str, &str), rowid: i64) {
+    conn.execute(
+        "INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+         VALUES (?1,?2,'m1',1,'user','words of ' || ?2)",
+        params![rowid, stored.1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,1,?2)",
+        params![stored.1, rowid],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,
+            source_version,normalized_content_hash,role,updated_at)
+         VALUES (?1,?2,'m1',1,'v','hash','user',1)",
+        [stored.1, stored.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tags(session_id,harness,message_id,type,tag_number) VALUES (?1,?2,'m1','message',1)",
+        [stored.1, stored.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at)
+         VALUES (?1,?2,1,1)",
+        [chat.1, chat.0],
+    )
+    .unwrap();
+}
+
+/// How many rows each table of the message index holds under `session`.
+fn index_rows(conn: &Connection, session: &str) -> [i64; 4] {
+    crate::storage_name::TABLES.map(|table| {
+        conn.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
+            [session],
+            |row| row.get(0),
+        )
+        .unwrap()
+    })
+}
+
+/// After a harness switch the chat's message index stays under the name that
+/// the chat had before. Such a chat moves like any other: the index isn't
+/// part of a move, so the other computer knows only the chat's own name.
+/// When the chat comes back, this computer goes on with the index it kept.
+#[tokio::test]
+async fn a_chat_that_switched_harness_moves_and_finds_its_index_again_when_it_returns() {
+    use crate::storage_name::{set, storage_of, StorageName};
+    let (a, b) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = StorageName::own("codex", "before");
+    set(&a.conn(), (HARNESS, "s1"), &before).unwrap();
+    seed_index(&a.conn(), (HARNESS, "s1"), ("codex", "before"), 7);
+    let rows = a.fingerprint("s1");
+
+    move_session(&a, &b, CUT, "machine-b").await;
+    assert_eq!(b.fingerprint("s1"), rows);
+    assert_eq!(
+        storage_of(&b.conn(), HARNESS, "s1").unwrap(),
+        Some(StorageName::own(HARNESS, "s1"))
+    );
+    assert_eq!(index_rows(&b.conn(), "before"), [0; 4]);
+    assert_eq!(index_rows(&b.conn(), "s1"), [0; 4]);
+    seed_index(&b.conn(), (HARNESS, "s1"), (HARNESS, "s1"), 7);
+
+    move_session(&b, &a, BACK, "machine-a").await;
+    assert_eq!(a.gate("s1"), Ok(()));
+    assert_eq!(a.fingerprint("s1"), rows);
+    assert_eq!(
+        storage_of(&a.conn(), HARNESS, "s1")
+            .unwrap()
+            .map(|name| (name.harness().to_owned(), name.session().to_owned())),
+        Some(("codex".to_owned(), "before".to_owned()))
+    );
+    assert_eq!(index_rows(&a.conn(), "before"), [1; 4]);
+    assert_eq!(index_rows(&a.conn(), "s1"), [0; 4]);
+}
+
 /// Once the destination's second turn has decided every waiting fact of a
 /// moved publication, the publication no longer travels: a move back still
 /// answers `at_cut` and leaves the first machine with no row of it.

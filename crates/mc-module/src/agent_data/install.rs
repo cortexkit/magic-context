@@ -26,7 +26,7 @@ use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MO
 use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Rows, Snapshot};
 use crate::move_batches::{self, Plan};
 use crate::moved_numbers;
-use crate::storage_name::StorageId;
+use crate::storage_name::{self, StorageId, StorageName};
 
 /// The key the install's plan and progress are saved under.
 pub(crate) const KEY_PREFIX: &str = "agent_data_install:";
@@ -433,6 +433,7 @@ fn plan_steps(
     // Remove tags and chunks before the host metadata that their delete
     // triggers can touch. Only a restore over another lineage does this.
     if mode.discards_lineage() {
+        let index = index_name(conn, harness, session).map_err(|error| error.to_string())?;
         let derived = |name| matches!(name, "session_meta" | "session_meta_collection_revisions");
         for other in NOT_MOVED.iter().filter(|other| !derived(other.name)) {
             if let Install::DeletedOnOtherLineage(key, _) = other.install {
@@ -441,26 +442,34 @@ fn plan_steps(
                     &mut steps,
                     other.name,
                     key.predicate(),
-                    session_args(key, session, harness).as_slice(),
+                    kept_under(other.name, key, &index, session, harness).as_slice(),
                 )?;
             }
         }
+        // The triggers write the metadata under the name on the deleted row,
+        // which after a harness switch is the one the chat had before it.
+        let mut names = vec![(session, harness)];
+        if index.session() != session {
+            names.push((index.session(), index.harness()));
+        }
         for other in NOT_MOVED.iter().filter(|other| derived(other.name)) {
             if let Install::DeletedOnOtherLineage(key, _) = other.install {
-                // A delete trigger can create the metadata even if there
-                // was no row to count while building the plan.
-                steps.push(Step {
-                    phase: format!("agent_data/delete/{}", other.name),
-                    sql: format!(
-                        "DELETE FROM {} WHERE {}",
-                        quoted(other.name),
-                        key.predicate()
-                    ),
-                    args: session_args(key, session, harness)
-                        .into_iter()
-                        .map(|arg| SqlValue::Text(arg.to_owned()))
-                        .collect(),
-                });
+                for (session, harness) in &names {
+                    // A delete trigger can create the metadata even if there
+                    // was no row to count while building the plan.
+                    steps.push(Step {
+                        phase: format!("agent_data/delete/{}", other.name),
+                        sql: format!(
+                            "DELETE FROM {} WHERE {}",
+                            quoted(other.name),
+                            key.predicate()
+                        ),
+                        args: session_args(key, session, harness)
+                            .into_iter()
+                            .map(|arg| SqlValue::Text(arg.to_owned()))
+                            .collect(),
+                    });
+                }
             }
         }
     }
@@ -583,6 +592,34 @@ pub(super) fn session_args<'a>(
     }
 }
 
+/// Where this computer keeps the chat's message index. After a harness switch
+/// that is under the name the chat had before. A name that a switch left has
+/// none; [`super::snapshot::left_by_switch`] refused it before any plan.
+pub(super) fn index_name(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<StorageName> {
+    Ok(storage_name::storage_of(conn, harness, session)?
+        .expect("a name that a switch left is refused before its install is planned"))
+}
+
+/// The arguments of `key`'s predicate for the rows of `table` that belong to
+/// the chat whose index is `index`.
+pub(super) fn kept_under<'a>(
+    table: &str,
+    key: SessionKey,
+    index: &'a StorageName,
+    session: &'a str,
+    harness: &'a str,
+) -> Vec<&'a str> {
+    if storage_name::TABLES.contains(&table) {
+        session_args(key, index.session(), index.harness())
+    } else {
+        session_args(key, session, harness)
+    }
+}
+
 /// One delete per row in `scope`, each of one row, so a plan unit stays at
 /// most one row write per statement like the inserts.
 fn deletes(
@@ -596,10 +633,9 @@ fn deletes(
         let [session] = args else {
             return Err("search index install deletion requires one chat id".into());
         };
-        // `check_local` refused a chat whose rows are under another name.
-        let (rowids, _) =
-            crate::move_batches::message_rowids_for_retire(conn, &StorageId::own(session))
-                .map_err(|error| error.to_string())?;
+        let stored = StorageId::stored((*session).to_owned());
+        let (rowids, _) = crate::move_batches::message_rowids_for_retire(conn, &stored)
+            .map_err(|error| error.to_string())?;
         // Already-saved pre-upgrade plans still replay their session predicate
         // delete; only newly prepared plans carry explicit rowids.
         for rowid in rowids {

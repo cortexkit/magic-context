@@ -239,9 +239,9 @@ pub(crate) enum ReadError {
         table: &'static str,
         column: &'static str,
     },
-    /// The chat's message index is stored under an earlier name of the chat,
-    /// which a snapshot can't carry yet.
-    SealedHistory {
+    /// A harness switch gave this name's history to the chat that went on from
+    /// it, so nothing under this name can be exported.
+    LeftBySwitch {
         harness: String,
         session: String,
     },
@@ -249,30 +249,35 @@ pub(crate) enum ReadError {
     Sqlite(rusqlite::Error),
 }
 
-/// The refusal code of [`ReadError::SealedHistory`].
+/// The refusal code of [`ReadError::LeftBySwitch`], and of an install over
+/// such a name. The contract's code for a chat whose earlier history a copy
+/// would miss: movers know it and don't try again.
 pub(crate) const SEALED_HISTORY: &str = "sealed_history_not_carried";
 
-/// Whether the message index of `harness`/`session` is not under the chat's
-/// own name: a harness switch left it under an earlier one, or left this
-/// name behind and its rows belong to the chat that went on. An archive or
-/// a restore of such a chat would miss those rows, or delete another chat's.
-pub(super) fn sealed_history(
+/// Whether a harness switch left the name `harness`/`session`: the message
+/// index under it belongs to the chat that went on. An archive of the name
+/// would hold nothing of that chat, and a restore over it would delete the
+/// chat's index.
+///
+/// A chat that only keeps its index under an earlier name is not refused. A
+/// snapshot never carries the index: every receiver reads it again from the
+/// runner, closed messages included, and stores it under the name that the
+/// chat has there.
+pub(super) fn left_by_switch(
     conn: &Connection,
     harness: &str,
     session: &str,
 ) -> rusqlite::Result<bool> {
     use crate::storage_name::{storage_of, store_has_names};
     // A snapshot can also be read from a store of an earlier schema.
-    Ok(store_has_names(conn)?
-        && storage_of(conn, harness, session)?
-            .is_none_or(|name| name.harness() != harness || name.session() != session))
+    Ok(store_has_names(conn)? && storage_of(conn, harness, session)?.is_none())
 }
 
-fn refuse_sealed(conn: &Connection, session: &SessionRef) -> Result<(), ReadError> {
-    if sealed_history(conn, &session.harness, &session.session)
+fn refuse_left(conn: &Connection, session: &SessionRef) -> Result<(), ReadError> {
+    if left_by_switch(conn, &session.harness, &session.session)
         .map_err(|error| error.to_string())?
     {
-        return Err(ReadError::SealedHistory {
+        return Err(ReadError::LeftBySwitch {
             harness: session.harness.clone(),
             session: session.session.clone(),
         });
@@ -310,9 +315,9 @@ impl std::fmt::Display for ReadError {
                     "{table}.{column} holds an integer that cannot be carried exactly"
                 )
             }
-            Self::SealedHistory { harness, session } => write!(
+            Self::LeftBySwitch { harness, session } => write!(
                 out,
-                "chat {harness}/{session} switched harness and its earlier history is still filed under the name it had before; such a chat can't be archived or moved to another computer yet"
+                "chat {harness}/{session} switched harness and goes on under another name; it can't be archived or moved to another computer under this one"
             ),
             Self::Store(error) => out.write_str(error),
             Self::Sqlite(error) => error.fmt(out),
@@ -328,7 +333,7 @@ pub(super) fn check_exportable(
 ) -> Result<(), ReadError> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     for session in sessions {
-        refuse_sealed(&tx, session)?;
+        refuse_left(&tx, session)?;
         visit_rows(
             &tx,
             &session.harness,
@@ -364,7 +369,7 @@ pub(super) fn read_checked(
         )
         .into());
     }
-    refuse_sealed(&tx, session)?;
+    refuse_left(&tx, session)?;
     let numbers = (version >= moved_numbers::SINCE).then_some(owners);
     let rows = checked_rows(&tx, &session.harness, &session.session, numbers)?;
     tx.finish().map_err(|error| error.to_string())?;

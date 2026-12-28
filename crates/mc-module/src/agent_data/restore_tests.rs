@@ -709,59 +709,93 @@ async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
     }
 }
 
-/// An archive is not installed over a chat stored under an earlier name, nor
-/// over a name whose rows belong to the chat that went on from it.
+/// An archive is not installed over a name that a harness switch left: the
+/// rows under it belong to the chat that went on.
 #[tokio::test]
-async fn a_restore_leaves_the_rows_of_a_chat_that_switched_harness() {
+async fn a_restore_leaves_the_rows_of_a_chat_that_went_on_from_the_name() {
     use crate::storage_name::{set, StorageName};
     let (a, c) = machines(&["s1"]);
-    let bytes = {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("context.db");
-        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
-        let mut conn =
-            crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
-        seed(&conn, "s1", PROJECT);
-        snapshot::read(&mut conn, &key("s1")).unwrap().bytes
-    };
-    seal_snapshot(&a.shared, RESTORE, "s1", &bytes);
-    let harness = key("s1").harness;
-    for (current, stored) in [
-        (("broca", "went-on"), (harness.as_str(), "s1")),
-        ((harness.as_str(), "s1"), ("broca", "before")),
-    ] {
-        let conn = c.conn();
-        conn.execute("DELETE FROM chat_storage_names", []).unwrap();
-        set(&conn, current, &StorageName::own(stored.0, stored.1)).unwrap();
-        conn.execute("DELETE FROM message_fts_rowid_map", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,1,1)",
-            [stored.1],
-        )
-        .unwrap();
-        drop(conn);
-        let refused = c
-            .restore("import", RESTORE, None, &["s1"])
-            .await
-            .unwrap_err();
-        assert_eq!(
-            refused.detail,
-            Some(json!({"reason": "sealed_history_not_carried"})),
-            "{current:?}"
-        );
-        let rows: i64 = c
-            .conn()
-            .query_row("SELECT count(*) FROM message_fts_rowid_map", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(rows, 1, "{current:?}");
-    }
+    seal_archived_chat(&a);
+    let went_on = ("broca", "went-on");
+    set(&c.conn(), went_on, &StorageName::own(HARNESS, "s1")).unwrap();
+    super::seed_index(&c.conn(), went_on, (HARNESS, "s1"), 7);
+    let refused = c
+        .restore("import", RESTORE, None, &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "sealed_history_not_carried"}))
+    );
+    assert_eq!(super::index_rows(&c.conn(), "s1"), [1; 4]);
     c.conn()
         .execute("DELETE FROM chat_storage_names", [])
         .unwrap();
     c.restore("import", RESTORE, None, &["s1"]).await.unwrap();
+}
+
+/// A chat that switched harness is archived and comes back, and goes on with
+/// the message index that this computer kept under the chat's earlier name.
+/// An older archive over a newer copy replaces that chat's messages, so the
+/// restore removes this index where it is, and nothing of another chat.
+#[tokio::test]
+async fn a_restore_over_a_switched_chat_finds_the_index_under_its_earlier_name() {
+    use crate::storage_name::{set, storage_of, StorageName};
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = StorageName::own("codex", "before");
+    set(&a.conn(), (HARNESS, "s1"), &before).unwrap();
+    super::seed_index(&a.conn(), (HARNESS, "s1"), ("codex", "before"), 7);
+    super::seed_index(&a.conn(), ("codex", "other"), ("codex", "other"), 8);
+
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    for op in ["import", "activate"] {
+        a.restore(op, RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap();
+    }
+    assert_eq!(super::index_rows(&a.conn(), "before"), [1; 4]);
+
+    a.archive(ARCHIVED_AGAIN, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE_AGAIN, "s1");
+    a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(super::index_rows(&a.conn(), "before"), [1; 4]);
+    a.restore("activate", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(super::index_rows(&a.conn(), "before"), [0; 4]);
+    assert_eq!(super::index_rows(&a.conn(), "other"), [1; 4]);
+    let left: i64 = a
+        .conn()
+        .query_row(
+            "SELECT (SELECT count(*) FROM session_meta WHERE session_id IN ('s1','before'))
+                  + (SELECT count(*) FROM message_history_index WHERE session_id IN ('s1','before'))",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(
+        storage_of(&a.conn(), HARNESS, "s1")
+            .unwrap()
+            .map(|name| name.session().to_owned()),
+        Some("before".to_owned())
+    );
+}
+
+/// Seal an archive of the chat `s1`, read from a store of its own.
+fn seal_archived_chat(from: &Machine) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+    let mut conn =
+        crate::sqlite_checkpoint::open_context(&path, rusqlite::OpenFlags::default()).unwrap();
+    seed(&conn, "s1", PROJECT);
+    let bytes = snapshot::read(&mut conn, &key("s1")).unwrap().bytes;
+    seal_snapshot(&from.shared, RESTORE, "s1", &bytes);
 }
 
 #[test]

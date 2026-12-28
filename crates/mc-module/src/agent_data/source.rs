@@ -237,7 +237,7 @@ fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
         error @ snapshot::ReadError::InexactInteger { .. } => {
             ErrorBody::new(RefusalCode::NotExportable, error.to_string())
         }
-        error @ snapshot::ReadError::SealedHistory { .. } => sealed_history(error.to_string()),
+        error @ snapshot::ReadError::LeftBySwitch { .. } => sealed_history(error.to_string()),
         snapshot::ReadError::Store(error) => unavailable(format!("mc.db: {error}")),
         snapshot::ReadError::Sqlite(error) => unavailable(format!("mc.db: {error}")),
     }
