@@ -45,6 +45,10 @@ impl Drop for HeldLock {
     }
 }
 
+thread_local! {
+    static WAITED_IN_SQLITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn first_pause() -> oneshot::Receiver<()> {
     let (at_pause, paused) = oneshot::channel();
     assert!(AT_PAUSE.replace(Some(at_pause)).is_none());
@@ -282,6 +286,15 @@ async fn every_write_of_the_two_tools_waits_outside_the_store() {
         ),
         ("ctx_note", json!({"action": "dismiss", "note_ids": [1]})),
     ] {
+        // SQLite asks this handler only when it would wait itself, with the
+        // connection taken from every other chat.
+        db.with_connection(|conn| {
+            conn.busy_handler(Some(|_| {
+                WAITED_IN_SQLITE.set(true);
+                false
+            }))
+            .unwrap()
+        });
         let lock = HeldLock::new(&fixture.dir.path().join("context.db"), "BEGIN IMMEDIATE");
         without_auto_advance("one write of the two tools", async {
             let paused = first_pause();
@@ -301,6 +314,7 @@ async fn every_write_of_the_two_tools_waits_outside_the_store() {
                     .unwrap()
             });
             assert_eq!(wait, 250, "{input}");
+            assert!(!WAITED_IN_SQLITE.take(), "{input} waited in SQLite");
             drop(lock);
             let answer = write.await;
             assert!(
@@ -331,4 +345,23 @@ async fn a_paused_clock_does_not_use_up_the_tries() {
         .unwrap()
         .starts_with("Saved memory"));
     release.join().unwrap();
+}
+
+/// Every pause lasts at least as long as it asks for, so a slow machine tries
+/// less often, never more: 5, 10, 25, 50, 50, 50 and the last 10 of 200 ms.
+#[tokio::test]
+async fn a_write_stops_trying_when_its_time_is_up() {
+    TEST_BUDGET.set(Duration::from_millis(200));
+    let mut tries = 0;
+    let answer = Wait::default()
+        .transaction(|| {
+            tries += 1;
+            Err::<(), _>(Error::BeginBusy(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )))
+        })
+        .await;
+    assert!(answer.unwrap_err().contains("busy right now"));
+    assert!((2..=7).contains(&tries), "{tries} tries");
 }
