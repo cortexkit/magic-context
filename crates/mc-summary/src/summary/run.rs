@@ -832,7 +832,9 @@ pub enum SummaryError {
     /// The messages before `until` were read, but none has a line that a
     /// summarizer sees, such as an answer that only says "sent". No model was
     /// asked, and asking again changes nothing until there are new messages.
-    NothingToShow { until: u64 },
+    NothingToShow {
+        until: u64,
+    },
 }
 
 impl std::fmt::Display for SummaryError {
