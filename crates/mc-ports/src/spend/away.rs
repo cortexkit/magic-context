@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 use super::{RETRY_FIRST, RETRY_MAX};
 
 const KEY: &str = "ck_mc_spending_limits";
+pub(super) const EMBEDDING: &str = "embedding";
 
 /// What a paid call does while the tracker gives no readable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,19 @@ impl Known {
     fn event(&mut self) -> u64 {
         self.events += 1;
         self.events
+    }
+
+    fn merge_legacy_retrieval(&mut self) -> bool {
+        let Some(rerank) = self.limits.remove("rerank") else {
+            return false;
+        };
+        let embedding = self.limits.entry(EMBEDDING.into()).or_default();
+        // The tracker was asked about embedding for both calls. An old answer
+        // that limits exist wins until the tracker next answers for that kind.
+        if embedding.word().is_none() || rerank.word() == Some(&Limits::Set) {
+            *embedding = rerank;
+        }
+        true
     }
 }
 
@@ -123,7 +137,10 @@ impl Away {
 
     /// Take over what the program knew before its restart, except for what
     /// this run of it has heard already.
-    fn remember(&self, saved: Known) {
+    fn remember(&self, mut saved: Known) {
+        if saved.merge_legacy_retrieval() {
+            self.changed.notify_one();
+        }
         let mut known = self.known();
         known.events = known.events.max(saved.events);
         for (kind, last) in saved.limits {
@@ -207,7 +224,7 @@ fn write(db: &Path, known: &str) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
 
-    const KIND: &str = "embedding";
+    const KIND: &str = EMBEDDING;
     const INSTALLED: Option<CatalogAnswer> = Some(CatalogAnswer::LimitsKnown);
     const MISSING: Option<CatalogAnswer> = Some(CatalogAnswer::CompleteWithoutProvider);
 
@@ -231,7 +248,7 @@ mod tests {
         let question = away.asks();
         no_limit(&away, KIND, question);
         assert_eq!(away.rule(KIND, INSTALLED), Rule::NoLimit);
-        assert_eq!(away.rule("rerank", INSTALLED), Rule::Hold);
+        assert_eq!(away.rule("summary", INSTALLED), Rule::Hold);
         assert_eq!(away.rule(KIND, MISSING), Rule::Unguarded);
         // The service doesn't answer: what it said last counts.
         assert_eq!(away.rule(KIND, None), Rule::Unguarded);
@@ -254,6 +271,34 @@ mod tests {
         let third = away.asks();
         no_limit(&away, KIND, third);
         assert_eq!(away.rule(KIND, INSTALLED), Rule::NoLimit);
+    }
+
+    #[test]
+    fn conflicting_saved_retrieval_answers_hold_until_a_fresh_verdict() {
+        for (first, second) in [("rerank", KIND), (KIND, "rerank")] {
+            for (set, none) in [(first, second), (second, first)] {
+                let old = Away::default();
+                for kind in [first, second] {
+                    let limits = if kind == set {
+                        Limits::Set
+                    } else {
+                        Limits::None
+                    };
+                    old.heard(kind, old.asks(), &allow(), Some(limits));
+                }
+                let saved = serde_json::to_string(&*old.known()).unwrap();
+                let away = Away::default();
+                away.remember(serde_json::from_str(&saved).unwrap());
+                assert_eq!(
+                    away.rule(KIND, INSTALLED),
+                    Rule::Hold,
+                    "{set} set, {none} none"
+                );
+                no_limit(&away, KIND, away.asks());
+                assert_eq!(away.rule(KIND, INSTALLED), Rule::NoLimit);
+                assert!(!away.known().limits.contains_key("rerank"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -282,7 +327,7 @@ mod tests {
         };
 
         let before = std::sync::Arc::new(Away::default());
-        for kind in [KIND, "rerank", "later"] {
+        for kind in [KIND, "summary", "later"] {
             let question = before.asks();
             no_limit(&before, kind, question);
         }
@@ -300,11 +345,11 @@ mod tests {
         // The first answer after the restart came before the store was read.
         let after = std::sync::Arc::new(Away::default());
         let question = after.asks();
-        after.heard("rerank", question, &allow(), Some(Limits::Set));
+        after.heard("summary", question, &allow(), Some(Limits::Set));
         let task = kept(after.clone());
         until(&|| rule(&after, KIND) == Rule::NoLimit).await;
-        assert_eq!(rule(&after, "rerank"), Rule::Hold);
-        until(&|| saved("rerank", Limits::Set)).await;
+        assert_eq!(rule(&after, "summary"), Rule::Hold);
+        until(&|| saved("summary", Limits::Set)).await;
         // The count of questions goes on, so a new answer isn't taken for an old one.
         assert_eq!(rule(&after, "later"), Rule::Hold);
         let question = after.asks();

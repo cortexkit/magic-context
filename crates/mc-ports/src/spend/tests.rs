@@ -11,6 +11,70 @@ const ACCOUNT: &str = "apikey:voyage";
 
 use cortexkit_role_budget as contract;
 
+#[tokio::test]
+async fn rerank_limit_still_blocks_embedding_when_the_tracker_is_away() {
+    use super::test_support::{tracker_that, Answer};
+    use contract::CatalogAnswer;
+    let reporter = Reporter::default();
+    let mut budget = tracker_that(
+        &reporter,
+        Some(CatalogAnswer::LimitsKnown),
+        [
+            Answer::Reply(r#"{"result":{"decision":"allow","limits":"none"}}"#),
+            Answer::Reply(
+                r#"{"result":{"decision":"refuse","limits":"set","limit":{"scope":"overall","period":"month","limit_nanos":1000,"spent_nanos":1000,"resets_at_ms":18446744073709551615}}}"#,
+            ),
+            Answer::Down,
+        ],
+    );
+    let endpoint = Endpoint::hanging().await;
+    endpoint.respond(200, "{}", false);
+    let ctx = Context {
+        reporter: Some(reporter),
+        owner: Owner::new(Some("pj-example"), None),
+    };
+    let key = ApiKey::Vault(Vault::none().key(ACCOUNT));
+    let send = async |work| {
+        let request = crate::embedding::client_for(&endpoint.url)
+            .unwrap()
+            .post(&endpoint.url);
+        let model = if matches!(work, Retrieval::Embedding { .. }) {
+            "embed"
+        } else {
+            "rerank"
+        };
+        ctx.send(&endpoint.url, Some(model), Some(&key), work, request)
+            .await
+    };
+    let texts = ["test".into()];
+    let embed = || Retrieval::Embedding {
+        inputs: &texts,
+        background: false,
+    };
+    assert_eq!(send(embed()).await.unwrap().status(), 200);
+    for next in [
+        Retrieval::Rerank {
+            query: "test",
+            documents: &texts,
+        },
+        embed(),
+    ] {
+        assert!(matches!(
+            send(next).await,
+            Err(SendError::Budget(Blocked::Refused(Limit::Overall)))
+        ));
+    }
+    for _ in 0..3 {
+        assert_eq!(budget.try_recv().unwrap()["params"]["kind"], "embedding");
+    }
+    assert_eq!(
+        endpoint
+            .connections
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
 #[test]
 fn all_tracker_samples_decode_with_the_wire_types() {
     use contract::{CardPolicy, Verdict};

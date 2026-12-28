@@ -11,7 +11,7 @@ use cortexkit_role_budget::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::away::{Away, Rule};
+use super::away::{Away, Rule, EMBEDDING as LIMITS_KIND};
 use super::{catalog::Catalog, Report, PUSH_TIMEOUT, RETRY_FIRST, RETRY_MAX};
 
 const VERDICT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -403,7 +403,7 @@ impl Budget {
             Ok(Ok(bytes)) => {
                 let decoded = decode(&bytes).inspect(|verdict| log_verdict(&request_id, verdict));
                 if let Ok((verdict, limits)) = wire::decode_verdict_reply_with_limits(&bytes) {
-                    self.away.heard(question.kind, number, &verdict, limits);
+                    self.away.heard(LIMITS_KIND, number, &verdict, limits);
                 }
                 match decoded {
                     Ok(Verdict::Allow { hold_id, .. }) => {
@@ -514,7 +514,7 @@ impl Budget {
         why: NoAnswer,
     ) -> Result<Option<Allow>, Blocked> {
         let tracker = tokio::time::timeout(VERDICT_TIMEOUT, self.route.tracker()).await;
-        let rule = self.away.rule(question.kind, tracker.ok().flatten());
+        let rule = self.away.rule(LIMITS_KIND, tracker.ok().flatten());
         let goes_ahead = match rule {
             Rule::NoLimit => true,
             // As before trackers said whether limits exist: background work
