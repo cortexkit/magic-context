@@ -1700,7 +1700,7 @@ async fn the_end_of_a_run_waits_for_a_busy_store() {
 
     let writer = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let finish = engine.finish_due(&db, &due, Some(run_id), &end);
+    let finish = engine.finish_due(&db, &due, Some(run_id), &end, false);
     tokio::pin!(finish);
     let waits = std::future::poll_fn(|context| {
         std::task::Poll::Ready(finish.as_mut().poll(context).is_pending())
@@ -1777,7 +1777,9 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 &RootProgress::default(),
             )
             .await;
-        engine.finish_due(&db, &due, Some(run_id), &end).await;
+        engine
+            .finish_due(&db, &due, Some(run_id), &end, false)
+            .await;
         let (outcome, class, error): (String, String, String) = db
             .with_connection(|conn| {
                 conn.query_row(

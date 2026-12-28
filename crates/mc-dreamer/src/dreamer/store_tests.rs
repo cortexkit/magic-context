@@ -6,6 +6,47 @@ use crate::context_db::ContextDb;
 
 const HOUR: i64 = 3_600_000;
 
+#[test]
+fn finishing_after_a_clock_setback_does_not_repeat_the_scheduled_slot() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    let task = "swe:curate";
+    ensure_schedule(&conn, &owner, task, "0 4 * * *", local(10, 3)).unwrap();
+    let start = local(10, 4);
+    let slot = due(&conn, start).unwrap().pop().unwrap();
+    assert!(lock(&mut conn, &owner, "a", task, start, start + HOUR).unwrap());
+    let id = start_run(&conn, &owner, task, "curate", "test", start).unwrap();
+    let end = RunEnd {
+        outcome: "applied".into(),
+        input_tokens: 1000,
+        ..RunEnd::default()
+    };
+    let settled = Settled::Ran { status: "applied" };
+    let next = finish_slot(&mut conn, &slot, id, &end, &settled, start - 60_000, "a").unwrap();
+    unlock(&conn, &owner, "a").unwrap();
+    assert_eq!(next, Some(local(11, 4)));
+    assert!(due(&conn, start).unwrap().is_empty());
+}
+
+#[test]
+fn an_early_manual_run_keeps_the_upcoming_slot() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("pj-a");
+    let task = "swe:curate";
+    let early = local(10, 3);
+    ensure_schedule(&conn, &owner, task, "0 4 * * *", early).unwrap();
+    let slot = schedule_of(&conn, &owner, task).unwrap().unwrap();
+    let run = start_run(&conn, &owner, task, "curate", "test", early).unwrap();
+    let end = RunEnd {
+        outcome: "applied".into(),
+        ..RunEnd::default()
+    };
+    let settled = Settled::Ran { status: "applied" };
+    let next =
+        finish_early_slot(&mut conn, &slot, run, &end, &settled, early + 60_000, "a").unwrap();
+    assert_eq!(next, Some(local(10, 4)));
+}
+
 fn local(day: u32, hour: u32) -> i64 {
     Local
         .with_ymd_and_hms(2026, 6, day, hour, 0, 0)

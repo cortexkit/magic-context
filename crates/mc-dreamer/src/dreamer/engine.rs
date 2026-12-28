@@ -1908,7 +1908,7 @@ impl Engine {
             ),
         };
         close(leases).await;
-        let next_due = self.finish_due(db, &due, run, &end).await;
+        let next_due = self.finish_due(db, &due, run, &end, false).await;
         if end.pre_admission_route_wait
             && end.outcome == "waiting"
             && end.error.as_deref() == Some(run::NO_AVAILABLE_MODEL)
@@ -2012,6 +2012,7 @@ impl Engine {
         due: &store::Due,
         run: Option<i64>,
         end: &RunEnd,
+        early_manual: bool,
     ) -> Option<i64> {
         self.route_retries
             .lock()
@@ -2063,6 +2064,9 @@ impl Engine {
         let next_due = loop {
             let now = now_ms();
             let settling = db.with_connection(|conn| match run {
+                Some(run) if early_manual => {
+                    store::finish_early_slot(conn, due, run, end, &settled, now, &self.holder)
+                }
                 Some(run) => store::finish_slot(conn, due, run, end, &settled, now, &self.holder),
                 None => store::settle_slot(conn, due, &settled, None, now).map(|_| None),
             });
@@ -2345,7 +2349,9 @@ impl Engine {
                 }
             })
             .await;
-            engine.finish_due(&db, &due, Some(run_id), &end).await;
+            engine
+                .finish_due(&db, &due, Some(run_id), &end, now < due.next_due_at)
+                .await;
             engine.release(std::slice::from_ref(&due.owner));
         });
         Ok((task, run_id))

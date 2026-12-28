@@ -329,12 +329,58 @@ pub fn finish_slot(
     now: i64,
     holder: &str,
 ) -> rusqlite::Result<Option<i64>> {
+    // The clock can move back during a run. Look past the occurrence the
+    // run served, while keeping the actual finish time in the journal.
+    let after = match settled {
+        Settled::Ran { .. } | Settled::Failed { .. } => now.max(due.next_due_at),
+        _ => now,
+    };
+    finish_run_slot(
+        conn,
+        due,
+        run,
+        end,
+        Settlement::of(&due.schedule, settled, after),
+        now,
+        holder,
+    )
+}
+
+/// A manual run started before its slot does not consume that occurrence.
+pub(super) fn finish_early_slot(
+    conn: &mut Connection,
+    due: &Due,
+    run: i64,
+    end: &RunEnd,
+    settled: &Settled,
+    now: i64,
+    holder: &str,
+) -> rusqlite::Result<Option<i64>> {
+    finish_run_slot(
+        conn,
+        due,
+        run,
+        end,
+        Settlement::of(&due.schedule, settled, now),
+        now,
+        holder,
+    )
+}
+
+fn finish_run_slot(
+    conn: &mut Connection,
+    due: &Due,
+    run: i64,
+    end: &RunEnd,
+    settlement: Settlement<'_>,
+    now: i64,
+    holder: &str,
+) -> rusqlite::Result<Option<i64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(due) = restart::finish_claim(&tx, due, run, holder, now)? else {
         return Ok(None);
     };
     finish_run(&tx, run, end, now)?;
-    let settlement = Settlement::of(&due.schedule, settled, now);
     let next_due = settlement.next_due;
     let changed = settle_slot_with(&tx, &due, settlement, None, now)?;
     tx.commit()?;
