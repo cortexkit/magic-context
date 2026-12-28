@@ -81,7 +81,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -92,7 +92,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -659,9 +659,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bd41e5ae8a4b475c66df2839f5d51b53727f5e088ebe620c1914f592f50d986"
+checksum = "15b9212c76366fc1bd2ac7d46cfa418dbf151321cf485c501320793b1fd20652"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -694,15 +694,15 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.34"
+version = "0.5.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bd26524078d1d5fcb5e34701ef8cb8f20317a87c53e1d38f9b1d185838d5a1e"
+checksum = "933a31bfb7686ad8f446258519a7a4ddff50795862e4ec9e00e3f23a79b2f983"
 
 [[package]]
 name = "cortexkit-bus-nats"
-version = "0.5.11"
+version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8617bc2ef7416a136b4397e1f5a2d3b31fd03db001d3338e18e1d191eaf1e2f2"
+checksum = "1e31d6ff1287c0a147f96cf89927b5c2de3e0300ee00a5a76845672e6cbe3440"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -736,9 +736,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.22.3"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c2bcadcd112488d97a7d438ac4ef55128282ece11ee842dd96af3cbf0a169a"
+checksum = "118f58f595790deb277b69d2fd1dda91cf3329b8b40e7db7fa1d0e607769c6db"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1106,9 +1106,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f120f225761112b189b616823d85485dff44e656cc5f16f4a45b9ab70a61f8ae"
+checksum = "faf6ccaf72f6c12aa884f233826e0aeac7ba9523df91f47e237ffaca96bd22e5"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -1123,12 +1123,11 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tokens"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc89c0d027306d2588e7fc7d8722034941c094809a7fb2929d68bc9aefb787e"
+checksum = "5f74b46f74c67f6862f63e0b69b1943267356f38a67f90c6525bfcc31740d930"
 dependencies = [
  "ruzstd",
- "serde",
  "unicode-normalization",
  "unicode-properties",
  "unicode-script",
@@ -1397,7 +1396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2500,7 +2499,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3105,7 +3104,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3442,7 +3441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3754,7 +3753,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4109,7 +4108,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

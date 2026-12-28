@@ -17,7 +17,7 @@ cortexkit-role-compaction = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 # Asks the computer's own certificate list when the built-in one doesn't know
 # an issuer, and finds the proxy in the computer's network settings (`tls.rs`).
-cortexkit-tls = "=0.1.4"
+cortexkit-tls = "=0.1.5"
 cortexkit-tokens = { workspace = true }
 mc-tokenizer = { workspace = true }
 regex = { workspace = true }
