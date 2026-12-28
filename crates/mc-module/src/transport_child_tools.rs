@@ -41,6 +41,44 @@ async fn the_unscoped_observer_cannot_dispatch_a_send() {
 }
 
 impl SubcRunnerClient {
+    pub(super) async fn scoped_child_send_status(
+        &self,
+        child: &Child,
+        request: &SendStatusRequest,
+    ) -> Option<Result<SendStatusReply, ClientError>> {
+        let receipt = self.child_call(
+            child,
+            cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
+            request,
+        );
+        if self.child_is_linked(child).await {
+            // A linked chat may be readable only on an already-open route.
+            // Do not hide its scope refusal behind a separate describe probe.
+            let reply = receipt.await;
+            if let Ok(receipt) = &reply {
+                self.note_child_receipt(child, receipt).await;
+            }
+            return Some(reply);
+        }
+        let epoch = match self.consumer().await {
+            Ok(consumer) => consumer.current_epoch(),
+            Err(_) => 0,
+        };
+        let declared = self
+            .child_capabilities()
+            .send_status(
+                &declarer(&child.session),
+                epoch,
+                self.child_call(child, "role.describe", &json!({})),
+            )
+            .await;
+        match declared {
+            Some(false) => None,
+            None => Some(Err(ClientError::new("send status capability is unknown"))),
+            Some(true) => Some(receipt.await),
+        }
+    }
+
     pub(super) async fn note_child_receipt(&self, child: &Child, receipt: &SendStatusReply) {
         if receipt.state == cortexkit_role_llm_runner::send::states::NOT_DELIVERED {
             self.child_scopes
