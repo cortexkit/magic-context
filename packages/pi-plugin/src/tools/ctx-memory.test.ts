@@ -5,13 +5,18 @@ import {
 } from "@magic-context/core/features/magic-context/dreamer/curate-memory-safety";
 import { writeTaskStateJson } from "@magic-context/core/features/magic-context/dreamer/storage-task-schedule";
 import { V2_MEMORY_CATEGORIES } from "@magic-context/core/features/magic-context/memory/constants";
-import { _resetProjectEmbeddingRegistryForTests } from "@magic-context/core/features/magic-context/memory/embedding";
+import {
+	_resetProjectEmbeddingRegistryForTests,
+	registerProjectEmbedding,
+} from "@magic-context/core/features/magic-context/memory/embedding";
 import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	getMemoriesByProject,
 	getMemoryById,
 	insertMemory,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
+import { loadAllEmbeddings } from "@magic-context/core/features/magic-context/memory/storage-memory-embeddings";
+import { _setTestProviderFactoryForProject } from "@magic-context/core/features/magic-context/project-embedding-registry";
 import { getMemoryMutationsForRender } from "@magic-context/core/features/magic-context/storage";
 import { handleUntrustedLoad } from "@magic-context/core/plugin/embedding-bootstrap-helpers";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
@@ -36,6 +41,75 @@ function insertShareable(
 }
 
 describe("createCtxMemoryTool", () => {
+	it("does not replace a corrected memory's vector with a late embedding of its old text", async () => {
+		const db = createTestDb();
+		const ctx = fakeContext("ses-pi-late");
+		const projectIdentity = "git:pi-delayed";
+		const old = "Run the linter before review.";
+		const corrected = "Run the processor benchmark instead.";
+		const pending = Promise.withResolvers<Float32Array>();
+		const calls: string[] = [];
+		try {
+			_setTestProviderFactoryForProject(() => ({
+				modelId: "test",
+				initialize: async () => true,
+				isLoaded: () => true,
+				embed: async (text) => {
+					calls.push(text);
+					return text === old ? pending.promise : new Float32Array([0, 1]);
+				},
+				embedBatch: async () => [],
+				async dispose() {},
+			}));
+			const { modelId } = registerProjectEmbedding(
+				db,
+				projectIdentity,
+				{ provider: "local", model: "fake-embedding-model" },
+				{ memoryEnabled: true, gitCommitEnabled: false },
+				ctx.cwd,
+			);
+			const tool = createCtxMemoryTool({
+				db,
+				memoryEnabled: true,
+				embeddingEnabled: true,
+				resolveProjectIdentity: () => projectIdentity,
+			});
+			const signal = new AbortController().signal;
+			const written = await tool.execute(
+				"write",
+				{ action: "write", category: "ARCHITECTURE", content: old },
+				signal,
+				undefined,
+				ctx as never,
+			);
+			const id = Number(written.content[0]?.text?.match(/ID:\s*(\d+)/)?.[1]);
+			expect(Number.isInteger(id)).toBe(true);
+			const vector = () =>
+				Array.from(
+					loadAllEmbeddings(db, projectIdentity, modelId).get(id)?.embedding ??
+						[],
+				);
+			await tool.execute(
+				"update",
+				{ action: "update", ids: [id], content: corrected },
+				signal,
+				undefined,
+				ctx as never,
+			);
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(calls).toEqual([old, corrected]);
+			expect(vector()).toEqual([0, 1]);
+			pending.resolve(new Float32Array([1, 0]));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(getMemoryById(db, id)?.content).toBe(corrected);
+			expect(vector()).toEqual([0, 1]);
+		} finally {
+			_resetProjectEmbeddingRegistryForTests();
+			_setTestProviderFactoryForProject(null);
+			closeQuietly(db);
+		}
+	});
+
 	it("names the invalid embedding field when an untrusted first load disables memory", async () => {
 		const db = createTestDb();
 		_resetProjectEmbeddingRegistryForTests();

@@ -30,7 +30,7 @@ import {
     registerProjectShadowEmbedding,
 } from "../src/features/magic-context/memory/embedding";
 import { resolveProjectIdentity } from "../src/features/magic-context/memory/project-identity";
-import { saveEmbedding } from "../src/features/magic-context/memory/storage-memory-embeddings";
+import { saveEmbeddingIfHashMatches } from "../src/features/magic-context/memory/storage-memory-embeddings";
 import { isConfigLoadUntrusted } from "../src/plugin/embedding-bootstrap-helpers";
 import { resolveEmbeddingRouting } from "../src/plugin/embedding-routing";
 
@@ -173,18 +173,18 @@ async function main() {
     // Find memories without embeddings for the current model (optionally filtered to one project).
     const effectiveProject = projectFilter ?? projectIdentity;
     const query = effectiveProject
-        ? `SELECT m.id, m.content, m.category, m.project_path
+        ? `SELECT m.id, m.content, m.normalized_hash
            FROM memories m
            LEFT JOIN memory_embeddings me ON me.memory_id = m.id AND me.model_id = ?
            WHERE m.status != 'deleted' AND me.memory_id IS NULL AND m.project_path = ?`
-        : `SELECT m.id, m.content, m.category, m.project_path
+        : `SELECT m.id, m.content, m.normalized_hash
            FROM memories m
            LEFT JOIN memory_embeddings me ON me.memory_id = m.id AND me.model_id = ?
            WHERE m.status != 'deleted' AND me.memory_id IS NULL`;
     const stmt = db.prepare(query);
     const allMemories = (
         effectiveProject ? stmt.all(snapshot.modelId, effectiveProject) : stmt.all(snapshot.modelId)
-    ) as Array<{ id: number; content: string; category: string; project_path: string }>;
+    ) as Array<{ id: number; content: string; normalized_hash: string }>;
 
     console.log(
         `Found ${allMemories.length} memories without embeddings${effectiveProject ? ` in project ${effectiveProject}` : ""}`,
@@ -216,8 +216,20 @@ async function main() {
                 const memory = batch[j]!;
                 const embedding = result.vectors[j];
                 if (embedding) {
-                    saveEmbedding(db, memory.id, embedding, result.modelId);
-                    embedded++;
+                    if (
+                        saveEmbeddingIfHashMatches(
+                            db,
+                            memory.id,
+                            embedding,
+                            result.modelId,
+                            memory.normalized_hash,
+                        )
+                    ) {
+                        embedded++;
+                    } else {
+                        console.warn(`  Skipped memory ${memory.id}: content changed while embedding`);
+                        failed++;
+                    }
                 } else {
                     console.warn(`  Failed to embed memory ${memory.id}: null result`);
                     failed++;

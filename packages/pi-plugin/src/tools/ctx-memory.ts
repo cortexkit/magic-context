@@ -58,7 +58,6 @@ import {
 	type MemoryCategory,
 	mergeMemoryStats,
 	resolveMergedExpiresAt,
-	saveEmbedding,
 	supersededMemory,
 	updateMemoryContent,
 	updateMemorySeenCount,
@@ -75,6 +74,7 @@ import {
 	normalizeStoredProjectPath,
 	resolveProjectIdentityForSession,
 } from "@magic-context/core/features/magic-context/memory/project-identity";
+import { saveEmbeddingIfHashMatches } from "@magic-context/core/features/magic-context/memory/storage-memory-embeddings";
 import {
 	type ContextDatabase,
 	queueMemoryMutation,
@@ -364,6 +364,7 @@ function queueEmbedding(args: {
 }) {
 	const snapshot = getProjectEmbeddingSnapshot(args.projectIdentity);
 	if (!snapshot?.enabled) return;
+	const normalizedHash = computeNormalizedHash(args.content);
 	void (async () => {
 		try {
 			const result = await embedTextForProject(
@@ -376,7 +377,14 @@ function queueEmbedding(args: {
 				);
 				return;
 			}
-			saveEmbedding(args.deps.db, args.memoryId, result.vector, result.modelId);
+			const saved = saveEmbeddingIfHashMatches(
+				args.deps.db,
+				args.memoryId,
+				result.vector,
+				result.modelId,
+				normalizedHash,
+			);
+			if (!saved) return;
 			log(`[magic-context-pi] proactively embedded memory ${args.memoryId}.`);
 		} catch (error) {
 			log(
