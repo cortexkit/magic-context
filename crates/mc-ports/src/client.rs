@@ -423,6 +423,10 @@ pub trait RunnerClient: Send + Sync + 'static {
             ))
         }
     }
+    /// Whether this child's stored scope bills the parent chat.
+    fn child_is_linked(&self, _child: &Child) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// Whether the child's runner advertises per-run tool outcomes.
     fn child_tool_calls_available(&self, _child: &Child) -> impl Future<Output = bool> + Send {
         async { false }
