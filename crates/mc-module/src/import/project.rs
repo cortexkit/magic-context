@@ -446,7 +446,11 @@ const CHILDREN: &[Child] = &[
         table: "memory_embeddings", parent: "memory_id", other_parent: None,
         source_key: "json_array(c.memory_id, c.model_id)",
         insert: "INSERT INTO memory_embeddings (memory_id, model_id, embedding)
-                 SELECT ?1, model_id, embedding FROM import_source.memory_embeddings WHERE rowid = ?3
+                  SELECT ?1, e.model_id, e.embedding FROM import_source.memory_embeddings AS e
+                    JOIN import_source.memories AS old ON old.id = e.memory_id
+                    JOIN main.memories AS local ON local.id = ?1 AND local.content = old.content
+                   WHERE e.rowid = ?3
+                  ON CONFLICT(memory_id, model_id) DO NOTHING
                  RETURNING json_array(memory_id, model_id)",
     },
     Child {
@@ -580,6 +584,84 @@ mod tests {
             folders: vec![folder.display().to_string()],
             old_projects: Vec::new(),
         }
+    }
+
+    fn reimport_vectors(local_vector: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let old = legacy(&path);
+        old.execute_batch(
+            "INSERT INTO memories(id,project_path,category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at) VALUES
+              (1,'legacy','CONSTRAINTS','Use cache','cache',1,1,1,1),
+              (2,'legacy','CONSTRAINTS','Leave alone','alone',1,1,1,1)",
+        )
+        .unwrap();
+        let module = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        let import = |name: &str| {
+            let request = ProjectParams {
+                project_id: "pj-project".into(),
+                import_id: name.into(),
+                folders: vec![],
+                old_projects: vec!["legacy".into()],
+            };
+            project_blocking(
+                &request,
+                &path,
+                &module,
+                &Copies::default(),
+                |_| unreachable!(),
+            )
+        };
+        import("first").unwrap();
+        module.with_connection(|db| {
+            let tx = db.transaction().unwrap();
+            crate::memory_writes::update_content(&tx, 1, "Use disk", "disk").unwrap();
+            if local_vector {
+                tx.execute(
+                    "INSERT INTO memory_embeddings VALUES (2,x'000000000000803f','model')",
+                    [],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        });
+        old.execute_batch(
+            "INSERT INTO memory_embeddings VALUES
+              (1,x'0000803f00000000','model'), (2,x'0000803f00000000','model');
+            INSERT INTO notes(type,status,content,harness,project_path,created_at,updated_at)
+            VALUES ('smart','active','New note','pi','legacy',2,2);",
+        )
+        .unwrap();
+        assert_eq!(import("second").unwrap().notes, 1);
+        import("third").unwrap();
+        module.with_connection(|db| {
+            let vectors = db
+                .prepare(
+                    "SELECT memory_id, hex(embedding) FROM memory_embeddings ORDER BY memory_id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let expected = if local_vector {
+                "000000000000803F"
+            } else {
+                "0000803F00000000"
+            };
+            assert_eq!(vectors, [(2, expected.to_owned())]);
+        });
+    }
+
+    #[test]
+    fn reimport_keeps_the_local_vector_and_copies_new_notes() {
+        reimport_vectors(true);
+    }
+
+    #[test]
+    fn reimport_copies_vectors_only_for_unchanged_text() {
+        reimport_vectors(false);
     }
 
     #[test]
