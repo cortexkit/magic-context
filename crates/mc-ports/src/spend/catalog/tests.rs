@@ -227,7 +227,6 @@ async fn voyage_send(reporter: &Reporter, work: Retrieval<'_>) {
     let context = Context {
         reporter: Some(reporter.clone()),
         owner: crate::spend::Owner::new(Some("pj-example"), Some("agent-example")),
-        ..Context::default()
     };
     let request = crate::embedding::client_for(&endpoint.url)
         .unwrap()

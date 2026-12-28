@@ -992,10 +992,8 @@ impl State {
                             payer: Payer::Project(id),
                             ..
                         },
-                        purpose,
-                    )) if matches!(purpose, ChildUse::Preflight | ChildUse::FirstSend) => {
-                        Kind::Project(id.clone())
-                    }
+                        ChildUse::Preflight | ChildUse::FirstSend,
+                    )) => Kind::Project(id.clone()),
                     _ => Kind::Folder,
                 };
                 (project_root.into(), kind)
