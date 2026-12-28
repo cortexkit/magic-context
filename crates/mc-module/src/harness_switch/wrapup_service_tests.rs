@@ -69,7 +69,20 @@ pub(super) async fn cold_chat_with(
     fixture
 }
 
+/// Setup reads and saves on real threads. A paused clock would jump to the
+/// end of a quiet chat meanwhile, and the chat's worker would be gone.
 async fn setup_chat_with(
+    page: ReadPage,
+    setup: cortexkit_role_compaction::setup::SetupRequest,
+) -> Fixture {
+    crate::embedding::circuit_tests::without_auto_advance(
+        "the chat's Setup",
+        set_up_chat(page, setup),
+    )
+    .await
+}
+
+async fn set_up_chat(
     page: ReadPage,
     mut setup: cortexkit_role_compaction::setup::SetupRequest,
 ) -> Fixture {
