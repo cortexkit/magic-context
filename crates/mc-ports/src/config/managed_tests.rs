@@ -339,7 +339,7 @@ fn workspace_then_project_applies_the_same_rules_at_each_tier() {
 #[test]
 fn an_old_project_file_still_switches_reranking_off() {
     let old = r#"{"rerank":{"provider":"off"}}"#;
-    let schema = subc_config::Schema::new(crate::config::review::catalog_value().clone()).unwrap();
+    let schema = subc_config::Schema::new(crate::config::settings_catalog().clone()).unwrap();
     for (layer, taken) in [
         (Layer::User, false),
         (Layer::Workspace, false),

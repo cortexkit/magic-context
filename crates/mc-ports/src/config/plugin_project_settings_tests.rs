@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use subc_config::{Layer, LayerValue, Refusal, RefusalRule, Schema, ValidationContext};
 
-use super::review::catalog_value;
+use super::settings_catalog as catalog_value;
 
 /// The module takes every value the plugin does, at project level.
 const SAME: &str = "same";
