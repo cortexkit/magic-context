@@ -140,7 +140,7 @@ If the restore says an update is needed, update Magic Context and try the restor
 | `settings-view.json` | The settings currently applied. |
 | `settings-project-views.json` | The settings last applied for each project. |
 
-The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
+The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read. `ck doctor --fix` tightens permissions only after you approve the change in your system's verification prompt. If the prompt is unavailable, no fix is applied.
 
 A newer version upgrades the stores when it starts. An older one refuses a store that a newer one has upgraded, so nothing is lost by a mix-up; see "Going back to an older version" below.
 
@@ -792,7 +792,7 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | A part of Magic Context's stores on this disk is damaged. | Some pages of a store file can no longer be read. This usually happens because of a disk problem or a power loss. The rest of the store still works. | With the service stopped, restore the file from a backup, such as Time Machine. If you have no backup, send a report with `ck doctor --issue`. Check the disk with your system's own disk tool. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
 | Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Do not delete the journal: it says which computer holds each moved chat. If you have a backup of your computer, for example from Time Machine, restore the data folder from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
-| Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix`, which asks before each change. Where it says a change by hand is needed, remove group and other permissions yourself. |
+| Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix` and approve each change in your system's verification prompt. If it cannot ask, or says a change by hand is needed, remove group and other permissions yourself. |
 | Magic Context's backups and specimens take up more than 2 GB. | Backups, and copies of the stores kept for diagnosis ("specimens"), have piled up in the data folder. | Delete the ones you no longer need. |
 | Magic Context could not finish checking some of its files. | A file could not be read, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
 | A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | The chat's Context pane names the reason. Trust the pack or choose another one. |

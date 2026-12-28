@@ -765,10 +765,13 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.4.1"
+version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf650d456dc0d130d9775cca37cada059e76fec4e637bad1eb8775d38ccbf46"
+checksum = "2718ac3025b2fce0997ad3eeb1c2f57a6406cfe6e84f5756027680d54640aac7"
 dependencies = [
+ "chrono",
+ "cortexkit-causes",
+ "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-store-types",
  "hmac",
@@ -784,9 +787,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.4.1"
+version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d35d32cd6742598135cf8ccca8909edb52fed26dad572fd8ee6e862f276288d"
+checksum = "deaab14d8269562ac47673d4a2c45cc5684517d2c7ae86490db63b33e7256840"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -813,9 +816,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.7"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91db4e388cf51e4eecfd7826422be154289438213a910d35dd2d71c5e5e23d7b"
+checksum = "7995aefd2a636a1b3edd7b63fd26695754f84cf2dfc2bde682deea6ae131677f"
 dependencies = [
  "fs2",
  "libc",
@@ -838,9 +841,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log-manifest"
-version = "0.3.1"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ab45cab2bdedb6674465f525b5f8e977a64bf20322390cc3231759fbf9fbc6c"
+checksum = "fa4c28495615044f3259db331b79de6d0c98f5b486dd9c4f163e738e4aed2157"
 dependencies = [
  "clap",
  "cortexkit-doctor",
@@ -2381,12 +2384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "md5"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
-
-[[package]]
 name = "mc-view"
 version = "0.1.0"
 dependencies = [
@@ -2410,6 +2407,12 @@ dependencies = [
  "unicode-normalization",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "md5"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "memchr"

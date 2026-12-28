@@ -70,8 +70,14 @@ mod test_program {
             id: "files.not_private".parse().unwrap(),
         };
         let results = conformance::run(&mut adapter);
-        assert_eq!(results.len(), 11);
+        assert_eq!(results.len(), 12);
         assert!(results.iter().any(|rule| rule.name == "cli.help"));
+        assert!(results
+            .iter()
+            .any(|rule| rule.name == "fix.no_presence_prompt"));
+        assert!(results
+            .iter()
+            .any(|rule| rule.name == "check.unasked_members"));
         for rule in results {
             println!("{}: {:?}", rule.name, rule.outcome);
             if matches!(rule.name, "fix.module_running" | "fix.full_recheck") {
