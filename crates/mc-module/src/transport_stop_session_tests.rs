@@ -738,6 +738,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             scope::SCOPE_WORKDIR_CAPABILITY,
             scope::FLOW_SCOPES_CAPABILITY,
             scope::SCOPE_ON_BEHALF_OF_CAPABILITY,
+            scope::SCOPE_BILLED_TO_PARENT_CAPABILITY,
         ];
         expected.push("stop-session/v1");
         if enabled {
