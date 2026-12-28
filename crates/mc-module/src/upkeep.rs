@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
-use crate::dreamer::checkout::keep_output;
 use crate::embedding::{encode, DocumentsFailure, Provider};
+use crate::git_command::keep_output;
 
 pub(crate) mod cjk_reindex;
 pub(crate) mod summary_fts;

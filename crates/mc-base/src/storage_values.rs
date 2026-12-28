@@ -43,6 +43,16 @@ pub fn store_failed(error: &rusqlite::Error) -> bool {
     )
 }
 
+// SQLite INTEGER is signed; reject out-of-range values rather than changing
+// their representation on disk.
+pub fn bind_unsigned(
+    value: impl TryInto<i64, Error = std::num::TryFromIntError>,
+) -> rusqlite::Result<i64> {
+    value
+        .try_into()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 fn unsigned_column<T: TryFrom<i64>>(value: i64, index: usize) -> rusqlite::Result<T> {
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }

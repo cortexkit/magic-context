@@ -12,6 +12,7 @@ pub mod count;
 pub mod cron;
 pub mod engram_catalog;
 pub mod git_command;
+pub mod hint_text;
 /// What a panic in work on a task of its own leaves behind.
 pub mod job_panic;
 pub mod js_text;

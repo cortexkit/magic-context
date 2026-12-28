@@ -32,7 +32,9 @@ pub(crate) mod chat_rows;
 pub(crate) mod saved_state;
 
 pub use crate::storage_values::StoreFault;
-pub(crate) use crate::storage_values::{read_optional_unsigned, read_unsigned, store_failed};
+pub(crate) use crate::storage_values::{
+    bind_unsigned, read_optional_unsigned, read_unsigned, store_failed,
+};
 pub use saved_state::LoadError;
 
 /// A person's run answer, saved with the view decision it reports.
@@ -325,16 +327,6 @@ struct SavedState {
     owns_row: bool,
     /// Whether the view decisions handed along are written too.
     decisions: Result<(), String>,
-}
-
-// SQLite INTEGER is signed; reject out-of-range values rather than changing
-// their representation on disk.
-pub(crate) fn bind_unsigned(
-    value: impl TryInto<i64, Error = std::num::TryFromIntError>,
-) -> rusqlite::Result<i64> {
-    value
-        .try_into()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 /// Discover every per-session state table so auxiliary state and future
