@@ -650,6 +650,24 @@ fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
         .get("params")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
+    // The shared decoder accepts fields for features ck-mc doesn't advertise.
+    // Refuse them before dispatch can start a move that ignores those fields.
+    let unsupported = match Op::from_method(method) {
+        Some(Op::Prepare) if params.get("others").is_some() => Some("others"),
+        Some(Op::Diverged | Op::Import | Op::Activate) if params.get("carried").is_some() => {
+            Some("carried")
+        }
+        _ => None,
+    };
+    if let Some(field) = unsupported {
+        // Keep the unknown-field refusal that earlier versions sent, including
+        // the message a caller can display.
+        let error = <serde_json::Error as serde::de::Error>::unknown_field(
+            field,
+            &["refs", "cutId", "sourceCutId"],
+        );
+        return Err(invalid(&error.to_string()));
+    }
     Request::decode(method, &params)
 }
 

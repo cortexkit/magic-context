@@ -345,6 +345,55 @@ async fn a_request_that_does_not_decode_is_invalid_request_before_any_state_is_r
     assert_eq!(host.reads(), 0);
 }
 
+async fn assert_unadvertised_member_is_refused(op: Op, member: &str, value: Value, expected: &str) {
+    let (_dir, journal) = unreadable_journal();
+    let host = Stand::new(journal);
+    let service = Service::new(true);
+    let mut params = cut_params(CUT, &["r1"]);
+    params[member] = value;
+    let refusal = call(&service, &host, op.method(), params)
+        .await
+        .unwrap_err();
+    assert_eq!(serde_json::to_string(&refusal).unwrap(), expected);
+    assert_eq!(host.reads(), 0);
+}
+
+#[tokio::test]
+async fn prepare_refuses_unadvertised_others_before_reading_state() {
+    assert_unadvertised_member_is_refused(
+        Op::Prepare,
+        "others",
+        json!([]),
+        r#"{"code":"invalid_request","message":"unknown field `others`, expected one of `refs`, `cutId`, `sourceCutId`"}"#,
+    )
+    .await;
+}
+
+async fn assert_carried_is_refused(op: Op) {
+    assert_unadvertised_member_is_refused(
+        op,
+        "carried",
+        json!({"kind": "move", "agent_id": "ag_fixture", "streams": []}),
+        r#"{"code":"invalid_request","message":"unknown field `carried`, expected one of `refs`, `cutId`, `sourceCutId`"}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn diverged_refuses_unadvertised_carried_before_reading_state() {
+    assert_carried_is_refused(Op::Diverged).await;
+}
+
+#[tokio::test]
+async fn import_refuses_unadvertised_carried_before_reading_state() {
+    assert_carried_is_refused(Op::Import).await;
+}
+
+#[tokio::test]
+async fn activate_refuses_unadvertised_carried_before_reading_state() {
+    assert_carried_is_refused(Op::Activate).await;
+}
+
 #[tokio::test]
 async fn malformed_archive_targets_are_refused_by_the_contract_decoder() {
     let (_dir, journal) = unreadable_journal();
