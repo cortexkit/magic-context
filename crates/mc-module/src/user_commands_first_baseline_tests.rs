@@ -122,6 +122,27 @@ async fn flush_with_nothing_to_show_still_makes_no_baseline() {
 }
 
 #[tokio::test]
+async fn a_worker_gets_no_head_from_a_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, settings) = ready();
+    project_store(&mut session, dir.path());
+    let first = session.index.entries()[0].clone();
+    session.index = Default::default();
+    session.index.extend([first]);
+    execute(&session, PROJECT_MEMORY);
+
+    session.features.summarizer = false;
+    let worker = preview(&mut session, &client, &settings, "flush").await;
+    assert_eq!(worker.reason.as_deref(), Some("nothing_to_land"));
+    session.features.summarizer = true;
+    assert!(
+        preview(&mut session, &client, &settings, "flush")
+            .await
+            .available
+    );
+}
+
+#[tokio::test]
 async fn flush_after_an_empty_review_makes_the_first_head_for_memory_profile_docs_or_categories() {
     for (source, expected) in [
         ("memory", "Run the old gate."),
@@ -154,7 +175,11 @@ async fn flush_after_an_empty_review_makes_the_first_head_for_memory_profile_doc
         }
 
         let shown = preview(&mut session, &client, &settings, "flush").await;
-        assert_eq!(shown.effect.as_deref(), Some("Shows this chat its project's memories and documents, and lands queued drops and cleanup in one rebuild"), "{source}: {shown:?}");
+        assert_eq!(
+            shown.effect.as_deref(),
+            Some("Shows this chat its project's memories and documents in one rebuild"),
+            "{source}: {shown:?}"
+        );
         assert!(
             session.baseline.is_none(),
             "the review must not build the live head"

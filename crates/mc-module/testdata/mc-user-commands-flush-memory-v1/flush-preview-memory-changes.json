@@ -3,6 +3,12 @@
   "effect": "Shows the changed memories in one rebuild",
   "facts": [
     {
+      "label": "Memory changes",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
       "label": "Queued drops",
       "noun": "parts",
       "unit": "count",
@@ -13,11 +19,6 @@
       "label": "Drops remove",
       "unit": "tokens",
       "value": 0.0
-    },
-    {
-      "label": "Memory changes",
-      "unit": "count",
-      "value": 1.0
     },
     {
       "approx": true,

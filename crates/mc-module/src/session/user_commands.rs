@@ -40,6 +40,16 @@ pub(super) fn number(
     Fact::new(label, data)
 }
 
+/// What a flush removes, in words: nothing that its facts count as 0.
+pub(super) fn landing(drops: bool, cleanup: bool) -> Option<&'static str> {
+    match (drops, cleanup) {
+        (true, true) => Some("queued drops and cleanup"),
+        (true, false) => Some("queued drops"),
+        (false, true) => Some("cleanup"),
+        (false, false) => None,
+    }
+}
+
 struct Plan {
     preview: Preview,
     built: Option<(View, Box<Session>)>,
@@ -309,23 +319,47 @@ impl Session {
             let memory_changes = built.as_ref().map_or(0, |(view, planned)| {
                 self.flush_memory_changes(view, planned)
             });
+            let lands = landing(!queued.is_empty(), removed > queued_tokens);
             preview.effect = Some(
-                if self.features.summarizer && self.baseline.is_none() && self.summaries_await_view() {
-                    "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"
-                } else if self.baseline.is_none()
-                    && built.as_ref().is_some_and(|(_, planned)| planned.next_baseline.is_some())
+                if self.features.summarizer
+                    && self.baseline.is_none()
+                    && self.summaries_await_view()
                 {
-                    "Shows this chat its project's memories and documents, and lands queued drops and cleanup in one rebuild"
-                } else if memory_changes > 0 && (!queued.is_empty() || removed > 0) {
-                    "Shows the changed memories and lands queued drops and cleanup in one rebuild"
+                    "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild".into()
+                } else if self.baseline.is_none()
+                    && built
+                        .as_ref()
+                        .is_some_and(|(_, planned)| planned.next_baseline.is_some())
+                {
+                    format!(
+                        "Shows this chat its project's memories and documents{} in one rebuild",
+                        lands.map_or_else(String::new, |what| format!(", and lands {what}"))
+                    )
                 } else if memory_changes > 0 {
-                    "Shows the changed memories in one rebuild"
+                    format!(
+                        "Shows the changed memories{} in one rebuild",
+                        lands.map_or_else(String::new, |what| format!(" and lands {what}"))
+                    )
                 } else {
-                    "Lands queued drops and cleanup in one rebuild"
-                }
-                .into(),
+                    "Lands queued drops and cleanup in one rebuild".into()
+                },
             );
-            let mut facts = vec![
+            let mut facts = Vec::new();
+            // A list of commands shows only the first fact beside the effect.
+            if memory_changes > 0 {
+                facts.push(number(
+                    "Memory changes",
+                    memory_changes,
+                    "count",
+                    Some(if memory_changes == 1 {
+                        "memory"
+                    } else {
+                        "memories"
+                    }),
+                    false,
+                ));
+            }
+            facts.extend([
                 number(
                     "Queued drops",
                     queued.len() as u64,
@@ -334,17 +368,6 @@ impl Session {
                     false,
                 ),
                 number("Drops remove", queued_tokens, "tokens", None, true),
-            ];
-            if memory_changes > 0 {
-                facts.push(number(
-                    "Memory changes",
-                    memory_changes,
-                    "count",
-                    None,
-                    false,
-                ));
-            }
-            facts.extend([
                 number(
                     "Cleanup removes",
                     removed.saturating_sub(queued_tokens),

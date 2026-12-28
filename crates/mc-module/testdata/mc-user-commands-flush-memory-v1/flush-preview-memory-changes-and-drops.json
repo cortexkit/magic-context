@@ -1,7 +1,13 @@
 {
   "available": true,
-  "effect": "Shows the changed memories and lands queued drops and cleanup in one rebuild",
+  "effect": "Shows the changed memories and lands queued drops in one rebuild",
   "facts": [
+    {
+      "label": "Memory changes",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    },
     {
       "label": "Queued drops",
       "noun": "parts",
@@ -13,11 +19,6 @@
       "label": "Drops remove",
       "unit": "tokens",
       "value": 1194.0
-    },
-    {
-      "label": "Memory changes",
-      "unit": "count",
-      "value": 1.0
     },
     {
       "approx": true,

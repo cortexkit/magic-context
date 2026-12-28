@@ -1,7 +1,13 @@
 {
   "available": true,
-  "effect": "Shows this chat its project's memories and documents, and lands queued drops and cleanup in one rebuild",
+  "effect": "Shows this chat its project's memories and documents in one rebuild",
   "facts": [
+    {
+      "label": "Memory changes",
+      "noun": "memories",
+      "unit": "count",
+      "value": 2.0
+    },
     {
       "label": "Queued drops",
       "noun": "parts",
@@ -15,11 +21,6 @@
       "value": 0.0
     },
     {
-      "label": "Memory changes",
-      "unit": "count",
-      "value": 1.0
-    },
-    {
       "approx": true,
       "label": "Cleanup removes",
       "unit": "tokens",
@@ -29,14 +30,14 @@
       "approx": true,
       "label": "Rewrites once",
       "unit": "tokens",
-      "value": 2400.0
+      "value": 1203.0
     }
   ],
   "figure": {
     "label": "Context after",
     "unit": "ratio",
-    "value": 0.0016767676767676769,
-    "was": 0.00101010101010101
+    "value": 0.10176767676767677,
+    "was": 0.10101010101010101
   },
-  "version": "ce01b45914cc84ff88f8254a7dce1693a06342c0b092e5dab4f23ddd76ddf5d6"
+  "version": "570f88daf6de8103571471a54210852e37c76abb33601845ee4a921d750053da"
 }

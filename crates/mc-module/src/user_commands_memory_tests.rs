@@ -31,16 +31,16 @@ fn assert_one_memory_change(shown: &wire::Preview) {
     assert_eq!(
         fact_labels(shown),
         [
+            "Memory changes",
             "Queued drops",
             "Drops remove",
-            "Memory changes",
             "Cleanup removes",
             "Rewrites once",
         ]
     );
     assert_eq!(
-        serde_json::to_value(&shown.facts.as_ref().unwrap()[2]).unwrap(),
-        json!({"label": "Memory changes", "value": 1.0, "unit": "count"}),
+        serde_json::to_value(&shown.facts.as_ref().unwrap()[0]).unwrap(),
+        json!({"label": "Memory changes", "value": 1.0, "unit": "count", "noun": "memory"}),
     );
 }
 
@@ -63,6 +63,15 @@ async fn run(
         .command_run(client, settings, &request)
         .await
         .unwrap()
+}
+
+#[test]
+fn flush_names_only_what_it_removes() {
+    use crate::session::user_commands::landing;
+    assert_eq!(landing(true, true), Some("queued drops and cleanup"));
+    assert_eq!(landing(true, false), Some("queued drops"));
+    assert_eq!(landing(false, true), Some("cleanup"));
+    assert_eq!(landing(false, false), None);
 }
 
 #[tokio::test]
@@ -113,7 +122,7 @@ async fn flush_counts_each_corrected_new_or_archived_memory_until_its_view_is_ap
         assert_one_memory_change(&pending);
         assert_eq!(
             pending.effect.as_deref(),
-            Some("Shows the changed memories and lands queued drops and cleanup in one rebuild")
+            Some("Shows the changed memories and lands queued drops in one rebuild")
         );
         confirm(&mut session, &landed);
         let already_shown = preview(&mut session, &client, &settings, "flush").await;
@@ -232,20 +241,36 @@ async fn flush_with_memories_records_its_samples() {
         samples.insert(name, serde_json::to_value(shown).unwrap());
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let (mut session, client, settings) = wrapup::ready();
-    project_store(&mut session, dir.path());
-    execute(&session, PROJECT_MEMORY);
-    let shown = preview(&mut session, &client, &settings, "flush").await;
-    assert!(shown
-        .effect
-        .as_ref()
-        .unwrap()
-        .starts_with("Shows this chat"));
-    samples.insert(
-        "flush-preview-first-head.json",
-        serde_json::to_value(shown).unwrap(),
-    );
+    for (name, queued, effect) in [
+        (
+            "flush-preview-first-head.json",
+            false,
+            "Shows this chat its project's memories and documents in one rebuild",
+        ),
+        (
+            "flush-preview-first-head-and-drops.json",
+            true,
+            "Shows this chat its project's memories and documents, and lands queued drops in one rebuild",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, client, settings) = ready();
+        project_store(&mut session, dir.path());
+        session.features.summarizer = true;
+        if !queued {
+            session.queued.clear();
+        }
+        execute(&session, PROJECT_MEMORY);
+        let second = PROJECT_MEMORY.replace("(1,", "(2,").replace("'h1'", "'h2'");
+        execute(&session, &second);
+        let shown = preview(&mut session, &client, &settings, "flush").await;
+        assert_eq!(shown.effect.as_deref(), Some(effect));
+        assert_eq!(
+            serde_json::to_value(&shown.facts.as_ref().unwrap()[0]).unwrap(),
+            json!({"label": "Memory changes", "value": 2.0, "unit": "count", "noun": "memories"}),
+        );
+        samples.insert(name, serde_json::to_value(shown).unwrap());
+    }
 
     // Its preview, made from the saved state of a chat that isn't in memory,
     // could still say `available`.
