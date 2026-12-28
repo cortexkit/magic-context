@@ -749,7 +749,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 | Command | What it does |
 | --- | --- |
 | Context status (`/ctx-status`) | Shows context usage, queued drops and summary progress. |
-| Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. |
+| Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. Flush also brings changed memories into the chat, and its preview tells you how many. |
 | Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable; summaries appear on the next rebuild. |
 
 **On memories** (in the Alfonso app; the same five at each level: yours, a workspace's, a project's, an agent's):

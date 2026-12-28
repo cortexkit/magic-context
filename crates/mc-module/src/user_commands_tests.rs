@@ -33,6 +33,9 @@ mod owner;
 #[path = "user_commands_first_baseline_tests.rs"]
 mod first_baseline;
 
+#[path = "user_commands_memory_tests.rs"]
+mod memory_changes;
+
 impl crate::routing::Router for Client {
     async fn select(
         &self,
@@ -977,8 +980,18 @@ async fn user_commands_removal_facts_do_not_subtract_new_delta_tokens() {
     )).unwrap();
     let p = preview(&mut session, &client, &settings, "flush").await;
     assert!(p.available);
-    assert_eq!(p.facts.as_ref().unwrap()[1].data.value, Some(6.0));
-    assert_eq!(p.facts.as_ref().unwrap()[2].data.value, Some(0.0));
+    let value = |label| {
+        p.facts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|fact| fact.label == label)
+            .unwrap()
+            .data
+            .value
+    };
+    assert_eq!(value("Drops remove"), Some(6.0));
+    assert_eq!(value("Cleanup removes"), Some(0.0));
     assert!(p.figure.as_ref().unwrap().value > p.figure.as_ref().unwrap().was.unwrap());
     let request =
         wire::ModuleRunRequest::new(preview_request(&session, "flush"), p.version, "net-growth");

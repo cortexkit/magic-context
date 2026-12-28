@@ -190,6 +190,35 @@ impl Session {
         view.map(|view| (view, Box::new(planned)))
     }
 
+    fn flush_memory_changes(&self, view: &View, planned: &Self) -> u64 {
+        if !view.edits.iter().any(|edit| head::is_head(&edit.op)) {
+            return 0;
+        }
+        let Some(after) = planned
+            .next_baseline
+            .as_deref()
+            .or(planned.baseline.as_deref())
+        else {
+            return 0;
+        };
+        // A later offer may already carry changes the runner hasn't applied.
+        // Its rollback snapshot holds the baseline of the view before it.
+        let before = self
+            .unconfirmed
+            .iter()
+            .find(|pending| {
+                pending
+                    .before
+                    .latest
+                    .as_ref()
+                    .is_some_and(|view| view.version == self.newest_applied)
+            })
+            .map_or(self.baseline.as_deref(), |pending| {
+                pending.before.baseline.as_deref()
+            });
+        after.memory_changes_since(before)
+    }
+
     fn flush_plan(&mut self, settings: &Settings) -> Plan {
         let reason = self.flush_reason(settings);
         let built = if reason.is_none() {
@@ -277,15 +306,22 @@ impl Session {
         let mut preview = Preview::new(version, reason.is_none());
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
+            let memory_changes = built.as_ref().map_or(0, |(view, planned)| {
+                self.flush_memory_changes(view, planned)
+            });
             preview.effect = Some(
-                if self.flush_makes_first_baseline() {
+                if self.features.summarizer && self.baseline.is_none() && self.summaries_await_view() {
                     "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"
+                } else if memory_changes > 0 && (!queued.is_empty() || removed > 0) {
+                    "Shows the changed memories and lands queued drops and cleanup in one rebuild"
+                } else if memory_changes > 0 {
+                    "Shows the changed memories in one rebuild"
                 } else {
                     "Lands queued drops and cleanup in one rebuild"
                 }
                 .into(),
             );
-            preview.facts = Some(vec![
+            let mut facts = vec![
                 number(
                     "Queued drops",
                     queued.len() as u64,
@@ -294,6 +330,17 @@ impl Session {
                     false,
                 ),
                 number("Drops remove", queued_tokens, "tokens", None, true),
+            ];
+            if memory_changes > 0 {
+                facts.push(number(
+                    "Memory changes",
+                    memory_changes,
+                    "count",
+                    None,
+                    false,
+                ));
+            }
+            facts.extend([
                 number(
                     "Cleanup removes",
                     removed.saturating_sub(queued_tokens),
@@ -303,6 +350,7 @@ impl Session {
                 ),
                 number("Rewrites once", rewrites, "tokens", None, true),
             ]);
+            preview.facts = Some(facts);
             let usable = pass::usable_window(&self.conditions).max(1) as f64;
             let mut figure = Figure::new("Context after", after as f64 / usable, "ratio");
             figure.was = Some(now as f64 / usable);

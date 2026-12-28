@@ -474,6 +474,25 @@ impl Shape {
 }
 
 impl Baseline {
+    /// Count memory IDs newly shown by this head, including removals and
+    /// changes represented by a marker or the aggregate line. A marker
+    /// records what changed in `shown`, but doesn't put the text in `seen`.
+    pub(crate) fn memory_changes_since(&self, before: Option<&Self>) -> u64 {
+        self.shown
+            .iter()
+            .filter(|&(id, after)| {
+                let old = before.and_then(|head| head.shown.get(id));
+                match after {
+                    Shown::Text { text, .. } => {
+                        let seen = before.and_then(|head| head.seen.get(id));
+                        seen != Some(text) && (old != Some(after) || self.seen.contains_key(id))
+                    }
+                    Shown::Removed => old != Some(after),
+                }
+            })
+            .count() as u64
+    }
+
     /// Whether the baseline must fold because its memory blocks and records
     /// are in an older format. With memory off its m[0] has no memory
     /// blocks, so the format changes none of its bytes.
