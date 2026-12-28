@@ -1,0 +1,1 @@
+{"code":"account_limit_exhausted","message":"the routing module refused to choose a provider account for this send (account_quota_unknown)","detail":{"routing_code":"account_quota_unknown","class":"transient","provider_code":"account_limit_exhausted","routing_detail":{}}}

@@ -1,0 +1,1 @@
+{"code":"account_limit_exhausted","message":"the routing module refused to choose a provider account for this send (account_pool_reserve_limited); retry after 150 s","detail":{"routing_code":"account_pool_reserve_limited","class":"transient","retry_after_s":150,"retry_after_secs":150.0,"provider_code":"account_limit_exhausted","routing_detail":{"retry_after_s":150}}}

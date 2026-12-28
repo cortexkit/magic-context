@@ -1,7 +1,9 @@
 //! Broca's capacity refusal bodies as seen by the shared child-run reader.
 
 use super::*;
-use crate::summary::account_wait::{MAX_WAIT_MS, MIN_WAIT_MS};
+use crate::summary::account_wait::{
+    AccountWait, SendKind, DEFAULT_WAIT_MS, MAX_WAIT_MS, MIN_WAIT_MS,
+};
 use cortexkit_role_llm_runner::errors::MediaLimit;
 use cortexkit_role_llm_runner::run::RunReason;
 use cortexkit_role_llm_runner::wire::{read_reply, reply_body};
@@ -342,6 +344,53 @@ async fn a_renamed_account_refusal_waits() {
             } else {
                 assert_eq!(waits[0], None, "{case} queued={queued}");
             }
+        }
+    }
+}
+
+/// Routing's own time for asking again and a delay can both arrive. The runner
+/// turns them into one delay, and a summary waits exactly that long, on a send
+/// refused at once and on one that waited behind a running turn. A time to ask
+/// again isn't a date on which the account's quota comes back.
+#[test]
+fn a_summary_waits_the_one_delay_that_the_runner_names() {
+    let read = |set: &str, case: &str, name: &str| {
+        let path = format!(
+            "{}/testdata/broca-clocked-rechecks-v1/{set}/{case}/{name}.json",
+            env!("CARGO_MANIFEST_DIR"),
+        );
+        std::fs::read(&path).expect(&path)
+    };
+    // When the runner received routing's answer, by the set's README.
+    let now = 1_784_721_600_000_i64;
+    for (case, seconds) in [
+        ("exhausted", Some(120)),
+        ("round-up", Some(120)),
+        ("reserve", Some(90)),
+        ("later", Some(121)),
+        ("hold", Some(90)),
+        // Five seconds, raised to the shortest wait of a summary.
+        ("capacity", Some(MIN_WAIT_MS / 1000)),
+        ("delay", Some(150)),
+        ("unknown", None),
+    ] {
+        let expected = seconds.map_or(DEFAULT_WAIT_MS, |seconds| seconds * 1000);
+        for direct in ["direct-true", "direct-false"] {
+            let refusal: Value = serde_json::from_slice(&read("new", case, direct)).unwrap();
+            let wait = AccountWait::of_refusal(
+                refusal["code"].as_str().unwrap(),
+                Some(&refusal["detail"]),
+                SendKind::TurnOne,
+                now,
+            )
+            .expect(case);
+            assert_eq!(wait.until_ms - now, expected, "{case} {direct}");
+        }
+        for queued in ["run.status", "run.result"] {
+            let answer: Value = serde_json::from_slice(&read("new", case, queued)).unwrap();
+            let error = serde_json::from_value(answer["result"]["error"].clone()).expect(case);
+            let wait = AccountWait::of_run_error(&error, SendKind::TurnOne, now).expect(case);
+            assert_eq!(wait.until_ms - now, expected, "{case} {queued}");
         }
     }
 }
