@@ -49,7 +49,9 @@ use serde_json::Value;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use super::load::{merge_chain, parent_matches, validate_manifest, validate_members, Role};
+use super::load::{
+    merge_chain, parent_matches, validate_manifest, validate_members, Role, CHANGELOG,
+};
 use super::{bundled, compile_regex, load_chain, render, sha256, text, Package, Profile, FRAMES};
 
 /// Most bytes a pack's `ck.json` may have, the cap the compiled packs'
@@ -1414,6 +1416,8 @@ fn check_texts(id: &PackId, package: &Package) -> Result<(), Failure> {
         package
             .files
             .iter()
+            // Its text goes nowhere, so its line ends don't matter.
+            .filter(|(path, _)| *path != CHANGELOG)
             .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
     );
     for (path, bytes) in files {

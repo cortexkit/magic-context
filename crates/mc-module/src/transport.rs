@@ -346,6 +346,7 @@ fn build_manifest(
         // and prefetch, and admits its reads of pack bytes, by this claim.
         crate::memory_profile::consumer::CAPABILITY.to_owned(),
         crate::memory_profile::consumer::REPLACES_CAPABILITY.to_owned(),
+        crate::memory_profile::consumer::CHANGELOG_CAPABILITY.to_owned(),
         COMPACTION_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.to_owned(),
@@ -6449,6 +6450,7 @@ mod manifest_tests {
             "step-transform-provider/v2",
             "memory-pack/v1",
             "ck-catalog-consumer-check-replaces/v1",
+            "cap-memory-changelog/v1",
         ] {
             assert!(provides.contains(&claim), "{claim} missing: {provides:?}");
         }

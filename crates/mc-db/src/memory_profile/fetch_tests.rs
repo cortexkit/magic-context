@@ -63,6 +63,32 @@ async fn another_publishers_pack_loads_whole_from_its_bytes() {
     assert!(loader.held(pack.id()).is_some());
 }
 
+/// Only the file with exactly this name, at the root, may be listed without
+/// the body naming it, and it changes nothing about the pack.
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_pack_may_carry_a_changelog_that_changes_nothing() {
+    let with = |path: &str| {
+        let (env, mut files) = legal_parts();
+        files.insert(path.into(), b"1.0.1\r\n- caf\xe9\r\n".to_vec());
+        build(env, files)
+    };
+    let (plain, noted) = (legal(|_| {}), with("CHANGELOG.md"));
+    let fake = Fake::serving(&[&plain]);
+    let expected = load(&loader(), &fake, &plain, &[]).await.unwrap();
+    let fake = Fake::serving(&[&noted]);
+    let held = load(&loader(), &fake, &noted, &[]).await.unwrap();
+    let body = |held: &Held| held.profile.as_ref().unwrap().body.clone();
+    assert_eq!(body(&held), body(&expected));
+
+    for path in ["changelog.md", "docs/CHANGELOG.md", "README.md"] {
+        let pack = with(path);
+        let fake = Fake::serving(&[&pack]);
+        let refused = load(&loader(), &fake, &pack, &[]).await.err().unwrap();
+        assert_eq!(refused.code, "body_ref_missing", "{path}");
+    }
+}
+
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_compiled_pack_is_never_read() {

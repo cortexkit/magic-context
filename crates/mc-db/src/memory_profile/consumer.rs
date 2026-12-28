@@ -36,6 +36,12 @@ use super::{list, text};
 /// every memory-pack install.
 pub const CAPABILITY: &str = "ck-catalog-consumer-memory-profile/v1";
 pub const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
+
+/// A pack may carry its author's `CHANGELOG.md`. Older versions of this module
+/// refuse such a pack, so it asks for this capability in its
+/// `requires.capabilities` (written there as `cap/memory.changelog@1`), and
+/// Entorhinal then says that the module is too old instead of asking it.
+pub const CHANGELOG_CAPABILITY: &str = "cap-memory-changelog/v1";
 /// The internal service Entorhinal calls the two operations on.
 pub const SERVICE_ID: &str = "catalog-consumer";
 pub const CHECK: &str = "catalog_consumer.check";

@@ -355,6 +355,10 @@ pub fn validate_preview_size(manifest: &Value) -> Result<usize> {
     Ok(manifest_bytes)
 }
 
+/// An author's notes on each version of a pack, written for people. A pack may
+/// list this one file without using it in its body; nothing reads what it says.
+pub(super) const CHANGELOG: &str = "CHANGELOG.md";
+
 /// Check the declared inventory against the archive when supplied, or
 /// against the size cap using the declared byte lengths when it was not.
 pub fn validate_members(
@@ -418,7 +422,11 @@ pub fn validate_members(
     } else {
         validate_size(manifest_bytes, member_bytes, declared.len())?;
     }
-    if referenced_files(&manifest["body"]) != declared {
+    let referenced = referenced_files(&manifest["body"]);
+    if !referenced.contains(CHANGELOG) {
+        declared.remove(CHANGELOG);
+    }
+    if referenced != declared {
         return Err(refuse(
             "body_ref_missing",
             "body references differ from archive members",
