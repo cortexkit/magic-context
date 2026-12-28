@@ -137,7 +137,6 @@ fn app_read_lazy_startup_and_reload_match_eager_answers() {
     let other = saved(&store, "untouched");
     let mut lazy = cold(&store);
     assert!(lazy.snapshots.is_empty());
-    assert!(lazy.boundaries.is_empty());
     assert_eq!(lazy.cache.checkpoints.len(), 2);
     let mut eager = eager(&store);
     same_reads(&mut eager, &mut lazy, &snapshot.key);
@@ -261,11 +260,12 @@ fn app_read_lazy_eviction_bounds_idle_payloads_and_pins_live_updates() {
     assert!(lazy.snapshots.is_empty());
 }
 
-/// A chat's first load finds when each summary's first and last message were
-/// written with one query to each store that knows some of them, and an added
-/// summary asks only for its own two messages.
+/// The dates of a long chat's summaries take a second to look up, and one
+/// thread answers every app read and starts every quiet chat's next job. So a
+/// load and an added summary ask for none, and the read that shows a summary
+/// asks for that one's two.
 #[test]
-fn app_read_lazy_summary_times_take_one_query_for_all_and_later_only_the_new_ones() {
+fn app_read_lazy_summary_times_are_read_only_for_the_summary_that_is_shown() {
     use crate::sql_work::SqlWork;
     use cortexkit_role_compaction::{
         part::{Part, PartBody},
@@ -336,25 +336,33 @@ fn app_read_lazy_summary_times_take_one_query_for_all_and_later_only_the_new_one
     let mut replica = cold(&store);
     let saved_reads = SqlWork::watch(replica.store.as_mut().unwrap());
     let indexed_reads = SqlWork::watch(replica.context.as_mut().unwrap());
-    let assert_times = |replica: &Replica, count: usize| {
-        let summaries = &replica.snapshots[&key].compartments;
-        assert_eq!(summaries.len(), count);
-        for summary in &summaries[1..] {
-            let at = |ordinal: i64| Some(u64::try_from(ordinal).unwrap() * 10);
-            assert_eq!(
-                summary.at_ms,
-                [
-                    at(summary.first_message_ordinal),
-                    at(summary.last_message_ordinal)
-                ],
-                "{summary:?}"
-            );
-        }
+    let show = |replica: &mut Replica, sequence: u64| {
+        let asked = json!({"session": key, "compartment_id": sequence.to_string()});
+        let read = replica.read("context.compartment", &asked).unwrap();
+        assert_eq!(
+            [
+                &read["compartment"]["first_at_ms"],
+                &read["compartment"]["last_at_ms"]
+            ],
+            [sequence * 20, sequence * 20 + 10],
+            "{read}"
+        );
     };
     replica.ensure_loaded(&key).unwrap();
-    assert_times(&replica, 41);
+    assert_eq!(replica.snapshots[&key].compartments.len(), 41);
+    let (loaded, looked_up) = (saved_reads.take(), indexed_reads.take());
+    assert_eq!(loaded.running(SAVED_TIMES), 0, "{:?}", loaded.statements);
+    assert_eq!(looked_up.running(INDEXED_TIMES), 0);
+
+    // The saved index knows both messages of the first, the search index
+    // alone those of the second.
+    show(&mut replica, 2);
     let (loaded, looked_up) = (saved_reads.take(), indexed_reads.take());
     assert_eq!(loaded.running(SAVED_TIMES), 1, "{:?}", loaded.statements);
+    assert_eq!(looked_up.running(INDEXED_TIMES), 0);
+    show(&mut replica, 41);
+    assert_eq!(saved_reads.take().running(SAVED_TIMES), 1);
+    let looked_up = indexed_reads.take();
     assert_eq!(
         looked_up.running(INDEXED_TIMES),
         1,
@@ -369,11 +377,10 @@ fn app_read_lazy_summary_times_take_one_query_for_all_and_later_only_the_new_one
         summaries_changed: true,
         ..delta(&snapshot)
     });
-    assert_times(&replica, 42);
-    let (loaded, looked_up) = (saved_reads.take(), indexed_reads.take());
-    assert_eq!(loaded.running(SAVED_TIMES), 1, "{:?}", loaded.statements);
-    assert_eq!(loaded.rows, 2, "times of summaries it had were read again");
-    assert_eq!(looked_up.running(INDEXED_TIMES), 0);
+    assert_eq!(replica.snapshots[&key].compartments.len(), 42);
+    assert_eq!(saved_reads.take().running(SAVED_TIMES), 0);
+    assert_eq!(indexed_reads.take().running(INDEXED_TIMES), 0);
+    show(&mut replica, 42);
 }
 
 async fn stats(app: &AppRead) -> (usize, usize) {
@@ -564,7 +571,6 @@ fn app_read_lazy_a_whole_update_replaces_rows_loaded_meanwhile() {
     let mut lazy = cold(&store);
     lazy.ensure_loaded(&snapshot.key).unwrap();
     assert!(lazy.snapshots.contains_key(&snapshot.key));
-    assert!(lazy.boundaries.contains_key(&snapshot.key));
 
     let mut whole = delta(&snapshot);
     whole
@@ -578,19 +584,10 @@ fn app_read_lazy_a_whole_update_replaces_rows_loaded_meanwhile() {
     let held = &lazy.snapshots[&snapshot.key];
     assert!(!held.messages.contains_key("m3"), "a saved row stayed");
     assert_eq!(held.compartments.len(), 1, "the summaries were lost");
-    assert_eq!(held.compartments[0].at_ms, [Some(10); 2]);
     let summary = json!({"session":snapshot.key,"compartment_id":"1"});
-    lazy.read("context.compartment", &summary).unwrap();
-}
-
-/// An index used with a shorter list than its own finds nothing there.
-#[test]
-fn a_boundary_index_of_another_summary_list_finds_no_message() {
-    let summaries = super::tests::fixture().compartments;
-    let index = BoundaryIndex::new(&summaries);
-    assert_eq!(index.find(&summaries, "m1").count(), 2);
-    assert_eq!(index.find(&[], "m1").count(), 0);
-    assert_eq!(index.find(&[], "").count(), 0);
+    let read = lazy.read("context.compartment", &summary).unwrap();
+    assert_eq!(read["compartment"]["first_at_ms"], 10);
+    assert_eq!(read["compartment"]["last_at_ms"], 10);
 }
 
 /// The sample set `mc-app-read-waiting-v1`: a chat that was imported or moved

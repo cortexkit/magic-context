@@ -1,10 +1,10 @@
 //! A session's summaries, as the app reads need them.
 //!
 //! The replica holds only an index of a session's summaries: their ids and
-//! ordinals, read from `mc.db`, and the times it found for their first
-//! and last message. A read that shows a summary's body reads that one row
-//! from `mc.db` and renders its JSON on the spot. The bodies are most of
-//! a long session's memory, and no prompt is made from these reads.
+//! ordinals, read from `mc.db`. A read that shows a summary's body reads that
+//! one row from `mc.db`, looks up when its first and last message were written,
+//! and renders its JSON on the spot. The bodies are most of a long session's
+//! memory, and no prompt is made from these reads.
 
 use std::collections::HashMap;
 
@@ -16,10 +16,7 @@ use cortexkit_role_compaction::read::SessionRef;
 
 use crate::storage_name::{rows_through, StorageName};
 
-/// One summary of a session: what places it among the session's messages,
-/// and when its first and last message were written, as far as the replica
-/// knows. Those times are the `first_at_ms` and `last_at_ms` of the
-/// summary's JSON; the replica fills them in, `mc.db` doesn't hold them.
+/// One summary of a session: what places it among the session's messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub sequence: i64,
@@ -27,8 +24,6 @@ pub(crate) struct Summary {
     pub last_message_id: Box<str>,
     pub first_message_ordinal: i64,
     pub last_message_ordinal: i64,
-    /// The first message's time, then the last message's.
-    pub at_ms: [Option<u64>; 2],
 }
 
 impl Summary {
@@ -70,50 +65,9 @@ pub(crate) fn read_index(conn: &Connection, key: &SessionRef) -> rusqlite::Resul
             last_message_ordinal: row.get(2)?,
             first_message_id: row.get::<_, String>(3)?.into(),
             last_message_id: row.get::<_, String>(4)?.into(),
-            at_ms: [None; 2],
         })
     })?
     .collect()
-}
-
-/// Take over the times of the summaries in `held` that `index` still has with
-/// the same messages: when a message was written doesn't change.
-pub(crate) fn keep_times(held: &[Summary], index: &mut [Summary]) {
-    for summary in index {
-        let known = held
-            .binary_search_by_key(&summary.sequence, |held| held.sequence)
-            .map(|at| &held[at]);
-        if let Ok(known) = known {
-            if known.boundaries() == summary.boundaries() {
-                summary.at_ms = known.at_ms;
-            }
-        }
-    }
-}
-
-/// Set each time still missing to what `find` answers for the message, by its
-/// id and ordinal.
-pub(crate) fn fill_times(summaries: &mut [Summary], find: impl Fn(&str, i64) -> Option<u64>) {
-    for summary in summaries {
-        let mut at_ms = summary.at_ms;
-        for (time, (mid, ordinal)) in at_ms.iter_mut().zip(summary.boundaries()) {
-            if time.is_none() && !mid.is_empty() {
-                *time = find(mid, ordinal);
-            }
-        }
-        summary.at_ms = at_ms;
-    }
-}
-
-/// The first and last messages of `summaries` whose time is still missing, by
-/// id and ordinal.
-pub(crate) fn without_time(summaries: &[Summary]) -> Vec<(String, i64)> {
-    summaries
-        .iter()
-        .flat_map(|summary| summary.at_ms.iter().zip(summary.boundaries()))
-        .filter(|(time, (mid, _))| time.is_none() && !mid.is_empty())
-        .map(|(_, (mid, ordinal))| (mid.to_owned(), ordinal))
-        .collect()
 }
 
 /// When each of `messages`, given by id and ordinal, was written, as the

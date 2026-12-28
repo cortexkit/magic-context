@@ -1164,7 +1164,6 @@ impl Session {
                     last_message_id: c.end_message_id.as_str().into(),
                     first_message_ordinal: c.start_message,
                     last_message_ordinal: c.end_message,
-                    at_ms: [None; 2],
                 })
                 .collect(),
             messages: p

@@ -2908,6 +2908,7 @@ const TEMPLATE_DATA = [
 "[magic-context] registered dreamer (manual-only)",
 "channel2 host-checkpoint reset failed (ignored):",
 "ck-mc move-in: discarded stale history stretches",
+"ck-mc: app reads: a long step held up the others",
 "ck-mc: dreamer: pruned expired primer candidates",
 "ck-mc: MC_BUILD_SHA rejected, build not declared",
 "ck-mc: session: saving its memory context failed",

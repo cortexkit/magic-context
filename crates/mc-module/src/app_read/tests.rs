@@ -30,7 +30,6 @@ pub(super) fn fixture() -> Snapshot {
             last_message_id: "m1".into(),
             first_message_ordinal: 1,
             last_message_ordinal: 1,
-            at_ms: [Some(10), Some(10)],
         }],
         messages,
         decisions: vec![],
@@ -79,7 +78,6 @@ pub(super) fn replica(context: Option<Connection>) -> Replica {
 fn replica_of(s: Snapshot, context: Option<Connection>) -> Replica {
     Replica {
         cache: Default::default(),
-        boundaries: HashMap::new(),
         summaries_unread: Default::default(),
         known: HashSet::new(),
         load_failed: false,
@@ -291,7 +289,6 @@ fn states_list_every_summary_that_covers_a_message() {
         last_message_id: format!("m{end}").into(),
         first_message_ordinal: start,
         last_message_ordinal: end,
-        at_ms: [None; 2],
     };
     for (ranges, asked) in [([(1, 1), (1, 1)], "m1"), ([(1, 2), (1, 2)], "m2")] {
         let mut snapshot = fixture();
@@ -2061,7 +2058,6 @@ fn incremental_boundary_timestamps_fill_when_the_message_arrives_later() {
     replica.snapshots.clear();
     let mut first = fixture();
     let boundary = first.messages.remove("m1").unwrap();
-    first.compartments[0].at_ms = [None, None];
     let header = Arc::new(Header {
         base: first.base,
         newest: first.newest,
@@ -2070,9 +2066,17 @@ fn incremental_boundary_timestamps_fill_when_the_message_arrives_later() {
         breakdown: first.breakdown.clone(),
     });
     replica.publish(first);
+    let show = |replica: &mut Replica| {
+        let asked = request(json!({"compartment_id":"1"}));
+        let read = replica.read("context.compartment", &asked).unwrap();
+        [
+            read["compartment"]["first_at_ms"].clone(),
+            read["compartment"]["last_at_ms"].clone(),
+        ]
+    };
     assert_eq!(
-        replica.snapshots[&key()].compartments[0].at_ms,
-        [None, None],
+        show(&mut replica),
+        [Value::Null, Value::Null],
         "no time is known before the message arrives"
     );
     replica.update(Update {
@@ -2087,14 +2091,7 @@ fn incremental_boundary_timestamps_fill_when_the_message_arrives_later() {
         reverted: false,
         whole: false,
     });
-    let compartment = replica
-        .read(
-            "context.compartment",
-            &request(json!({"compartment_id":"1"})),
-        )
-        .unwrap();
-    assert_eq!(compartment["compartment"]["first_at_ms"], 10);
-    assert_eq!(compartment["compartment"]["last_at_ms"], 10);
+    assert_eq!(show(&mut replica), [10, 10]);
 }
 
 /// A snapshot as versions before 5 saved it, whole, as JSON, with the

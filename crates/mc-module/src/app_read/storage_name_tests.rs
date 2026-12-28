@@ -42,12 +42,9 @@ fn the_apps_read_a_chat_that_switched_harness_as_its_twin() {
         replica.enrich(&mut snapshot);
         assert_eq!(snapshot.compartments.len(), 2);
         for summary in &snapshot.compartments {
-            assert!(
-                summary.at_ms.iter().all(Option::is_some),
-                "{:?}",
-                summary.at_ms
-            );
-            out.push(json!(summary.at_ms));
+            let times = replica.times_of(&key(), &snapshot.messages, summary);
+            assert!(times.iter().all(Option::is_some), "{times:?}");
+            out.push(json!(times));
         }
         out
     };
@@ -63,7 +60,11 @@ pub(crate) fn app_answers(db: &crate::context_db::ContextDb, asked: &[String]) -
     let mut snapshot = fixture();
     snapshot.messages.clear();
     replica.enrich(&mut snapshot);
-    let times: Vec<_> = snapshot.compartments.iter().map(|c| c.at_ms).collect();
+    let times: Vec<_> = snapshot
+        .compartments
+        .iter()
+        .map(|summary| replica.times_of(&key(), &snapshot.messages, summary))
+        .collect();
     // The states name the summary that covers a message.
     replica.snapshots.get_mut(&key()).unwrap().compartments = snapshot.compartments;
     let read = |replica: &mut Replica, op: &str, p: Value| {

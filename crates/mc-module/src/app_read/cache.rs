@@ -144,8 +144,6 @@ impl Replica {
                     let mut snapshot = snapshot;
                     self.enrich(&mut snapshot);
                     self.upgrade_breakdown(&mut snapshot);
-                    self.boundaries
-                        .insert(key.clone(), boundary_index(&snapshot));
                     self.snapshots.insert(key.clone(), snapshot);
                 }
             }
@@ -171,7 +169,6 @@ impl Replica {
         for (i, (key, used)) in idle.into_iter().enumerate() {
             if i < excess || now.duration_since(used) >= KEEP_FOR {
                 self.snapshots.remove(&key);
-                self.boundaries.remove(&key);
                 self.cache.used.remove(&key);
                 self.forget_head(&key);
             }

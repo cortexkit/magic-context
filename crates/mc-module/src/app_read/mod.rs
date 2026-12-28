@@ -49,6 +49,10 @@ const APP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3)
 /// A chat's worker that waited this long for the reader is worth a log line.
 const LONG_ACTIVATION: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// A step of the app-read thread that takes this long is logged by its name:
+/// every other read, and a quiet chat's next job, waited for it.
+const LONG_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(crate) fn reply_bytes(method: &str, value: Value) -> Result<Vec<u8>, Refusal> {
     let bytes = result_bytes(value);
     if bytes.len() > REPLY_BUDGET {
@@ -484,6 +488,20 @@ enum Command {
 }
 
 impl Command {
+    /// What the log calls this step ([`LONG_STEP`]): a read by its method.
+    fn step(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Read(method, ..) | Self::RunnerHead(method, ..) => return method.clone().into(),
+            Self::Activate(..) => "activate",
+            Self::Update(..) => "update",
+            Self::Fit(..) => "memories.fit",
+            Self::PackChangePreview(..) => "pack_change_preview",
+            Self::Watch(..) => "watch",
+            _ => "other",
+        }
+        .into()
+    }
+
     /// Whether a caller waits for an answer from the stores.
     fn reads(&self) -> bool {
         self.is_read() || matches!(self, Self::KnowsProject(..))
@@ -501,59 +519,9 @@ impl Notifier {
     }
 }
 
-/// Where a session's summaries name a message as their first or last one, so
-/// a late transcript entry can fill those summaries' times without a scan
-/// of every summary. Each entry is a summary's position times two, plus one
-/// for its last message; entries are sorted by the message id they name,
-/// which they find in the summary list they were made from.
-#[derive(Default)]
-struct BoundaryIndex(Vec<u32>);
-
-impl BoundaryIndex {
-    fn new(summaries: &[summaries::Summary]) -> Self {
-        let mut entries: Vec<u32> = (0..summaries.len())
-            .flat_map(|position| [position * 2, position * 2 + 1])
-            .filter(|entry| Self::mid(summaries, *entry).is_some_and(|mid| !mid.is_empty()))
-            .map(|entry| u32::try_from(entry).expect("summary count fits u32"))
-            .collect();
-        entries.sort_by(|a, b| {
-            Self::mid(summaries, *a as usize)
-                .cmp(&Self::mid(summaries, *b as usize))
-                .then(a.cmp(b))
-        });
-        Self(entries)
-    }
-
-    /// The message `entry` names. `None` when `summaries` is shorter than the
-    /// list the index was made from: such an entry then matches no message,
-    /// and the thread that answers every app read goes on.
-    fn mid(summaries: &[summaries::Summary], entry: usize) -> Option<&str> {
-        let summary = summaries.get(entry / 2)?;
-        Some(summary.boundaries()[entry % 2].0)
-    }
-
-    /// Each summary that names `mid` as its first (0) or last (1) message,
-    /// by position in `summaries`, the list the index was made from.
-    fn find<'a>(
-        &'a self,
-        summaries: &'a [summaries::Summary],
-        mid: &'a str,
-    ) -> impl Iterator<Item = (usize, usize)> + 'a {
-        let start = self
-            .0
-            .partition_point(|entry| Self::mid(summaries, *entry as usize) < Some(mid));
-        self.0[start..]
-            .iter()
-            .map(|entry| *entry as usize)
-            .take_while(move |entry| Self::mid(summaries, *entry) == Some(mid))
-            .map(|entry| (entry / 2, entry % 2))
-    }
-}
-
 struct Replica {
     cache: cache::Cache,
     snapshots: HashMap<SessionRef, Snapshot>,
-    boundaries: HashMap<SessionRef, BoundaryIndex>,
     /// Sessions whose summary index `mc.db` refused to give at the last
     /// try: their reads try again.
     summaries_unread: std::cell::RefCell<HashSet<SessionRef>>,
@@ -603,7 +571,6 @@ impl AppRead {
                         ..Default::default()
                     },
                     snapshots: HashMap::new(),
-                    boundaries: HashMap::new(),
                     summaries_unread: Default::default(),
                     known: HashSet::new(),
                     load_failed: false,
@@ -643,6 +610,7 @@ impl AppRead {
                     if command.caller_left() {
                         continue;
                     }
+                    let (began, step) = (std::time::Instant::now(), command.step());
                     if command.reads() {
                         replica.open_stores(std::time::Instant::now());
                     }
@@ -751,6 +719,14 @@ impl AppRead {
                             }
                         }
                         Command::Attach(attachment) => replica.apps.attached = Some(attachment),
+                    }
+                    let took = began.elapsed();
+                    if took >= LONG_STEP {
+                        tracing::info!(
+                            %step,
+                            elapsed_ms = %took.as_millis(),
+                            "ck-mc: app reads: a long step held up the others"
+                        );
                     }
                 }
                 drop(replica);
@@ -1022,7 +998,7 @@ impl Replica {
             .retain(|(session, _)| session != key);
     }
 
-    /// Drop the session's projection, its message boundaries, the heads
+    /// Drop the session's projection, the heads
     /// captured for it, and the note that this process knows it. Any later
     /// read that passes the gate must not use that projection. Watchers are
     /// told it changed so they read it again.
@@ -1040,7 +1016,6 @@ impl Replica {
             .chain(self.snapshots.keys())
             .chain(self.cache.checkpoints.iter())
             .chain(self.cache.active.iter())
-            .chain(self.boundaries.keys())
             .chain(self.heads.keys())
             .filter(|other| matches(other))
             .cloned()
@@ -1062,7 +1037,6 @@ impl Replica {
         );
         for session in sessions {
             self.forget_head(&session);
-            self.boundaries.remove(&session);
             self.summaries_unread.borrow_mut().remove(&session);
             self.known.remove(&session);
             self.summarizers.remove(&session);
@@ -1160,35 +1134,24 @@ impl Replica {
                 }
             }
         }
-        // A test hands in a whole snapshot, whose summaries can differ from
-        // the ones held before in more than their number.
-        for summary in &mut snapshot.compartments {
-            summary.at_ms = [None; 2];
-        }
         self.enrich(&mut snapshot);
         if self.snapshots.get(&snapshot.key) == Some(&snapshot) {
             return;
         }
         let key = snapshot.key.clone();
-        self.boundaries
-            .insert(key.clone(), boundary_index(&snapshot));
         self.snapshots.insert(key.clone(), snapshot);
         self.watches.changed(key);
     }
 
-    /// Read the session's summary index from `mc.db`, and find when
-    /// each summary's first and last message were written
-    /// ([`Replica::find_times`]). A summary the snapshot held already keeps
-    /// the times it has, so one that was added is all that is looked up. If
-    /// `mc.db` refuses the read, the summaries the snapshot held stay, and
-    /// the session's next read tries again. With no `mc.db` (a fixture), the
-    /// snapshot's own list is kept.
+    /// Read the session's summary index from `mc.db`. If `mc.db` refuses the
+    /// read, the summaries the snapshot held stay, and the session's next read
+    /// tries again. With no `mc.db` (a fixture), the snapshot's own list is
+    /// kept.
     fn enrich(&self, snapshot: &mut Snapshot) {
         if let Some(conn) = &self.context {
             match summaries::read_index(conn, &snapshot.key) {
                 Ok(index) => {
-                    let held = std::mem::replace(&mut snapshot.compartments, index);
-                    summaries::keep_times(&held, &mut snapshot.compartments);
+                    snapshot.compartments = index;
                     self.summaries_unread.borrow_mut().remove(&snapshot.key);
                 }
                 Err(error) => {
@@ -1203,46 +1166,47 @@ impl Replica {
                 }
             }
         }
-        self.find_times(
-            &snapshot.key,
-            &snapshot.messages,
-            &mut snapshot.compartments,
-        );
     }
 
-    /// Find when the first and last message of each of `summaries` were
-    /// written, where that is not known yet: from the rows the replica holds,
-    /// then the saved message index, then the message search index. A long
-    /// session has thousands of summaries, so each store is asked once for
-    /// all of them.
-    fn find_times(
+    /// When the summary's first and last message were written: from the rows
+    /// the replica holds, then the saved message index, then the message
+    /// search index. Asked only by the read that shows this one summary. For
+    /// all summaries of a long chat the same lookups take a second, and every
+    /// app read and the chat's next job would wait for them.
+    fn times_of(
         &self,
         key: &SessionRef,
         messages: &BTreeMap<String, Arc<Message>>,
-        summaries: &mut [summaries::Summary],
-    ) {
-        summaries::fill_times(summaries, |mid, _| {
-            messages.get(mid).map(|message| message.at_ms)
-        });
-        let unknown = summaries::without_time(summaries);
-        if unknown.is_empty() {
-            return;
-        }
-        if let Some(conn) = &self.store {
-            let mids: Vec<&str> = unknown.iter().map(|(mid, _)| mid.as_str()).collect();
+        summary: &summaries::Summary,
+    ) -> [Option<u64>; 2] {
+        let ends = summary.boundaries();
+        let mut at_ms = ends.map(|(mid, _)| messages.get(mid).map(|message| message.at_ms));
+        let unknown = |at_ms: &[Option<u64>; 2]| -> Vec<(String, i64)> {
+            ends.iter()
+                .zip(at_ms)
+                .filter(|((mid, _), time)| time.is_none() && !mid.is_empty())
+                .map(|((mid, ordinal), _)| ((*mid).to_owned(), *ordinal))
+                .collect()
+        };
+        let missing = unknown(&at_ms);
+        if let Some(conn) = self.store.as_ref().filter(|_| !missing.is_empty()) {
+            let mids: Vec<&str> = missing.iter().map(|(mid, _)| mid.as_str()).collect();
             let saved = crate::store::saved_message_times(conn, key, &mids).unwrap_or_default();
-            summaries::fill_times(summaries, |mid, _| saved.get(mid).copied());
+            for (time, (mid, _)) in at_ms.iter_mut().zip(ends) {
+                *time = time.or_else(|| saved.get(mid).copied());
+            }
         }
-        let unknown = summaries::without_time(summaries);
-        if unknown.is_empty() {
-            return;
+        let missing = unknown(&at_ms);
+        if missing.is_empty() {
+            return at_ms;
         }
         if let Some((conn, name)) = self.stored(key) {
-            let indexed = summaries::indexed_times(conn, &name, &unknown).unwrap_or_default();
-            summaries::fill_times(summaries, |mid, ordinal| {
-                indexed.get(&(mid.to_owned(), ordinal)).copied()
-            });
+            let indexed = summaries::indexed_times(conn, &name, &missing).unwrap_or_default();
+            for (time, (mid, ordinal)) in at_ms.iter_mut().zip(ends) {
+                *time = time.or_else(|| indexed.get(&(mid.to_owned(), ordinal)).copied());
+            }
         }
+        at_ms
     }
 
     /// The connection to `mc.db` with the name the chat's message index is
@@ -1259,8 +1223,7 @@ impl Replica {
     /// of its summaries: their index, read from `mc.db` for this read only
     /// and not kept, so the session's first projection is loaded or built
     /// as before. It holds no message rows, view decisions or token counts,
-    /// which only a Setup makes. The summaries' message times are left
-    /// unread; the read that shows one summary reads that one's.
+    /// which only a Setup makes.
     fn stored_summaries(&self, key: &SessionRef) -> Result<Snapshot, Refusal> {
         let compartments = match &self.context {
             Some(conn) => summaries::read_index(conn, key).map_err(|_| {
@@ -1293,8 +1256,6 @@ impl Replica {
         }
         if let Some(mut snapshot) = self.snapshots.remove(key) {
             self.enrich(&mut snapshot);
-            self.boundaries
-                .insert(key.clone(), boundary_index(&snapshot));
             self.snapshots.insert(key.clone(), snapshot);
         }
     }
@@ -1309,11 +1270,9 @@ impl Replica {
             summarizer.is_some_and(|projection| self.update_summarizer(&update.key, projection));
         if update.whole {
             // Nothing of the saved rows is needed any more. A read may have
-            // loaded them after the worker took the request for this update,
-            // so the index made from their summaries goes with them.
+            // loaded them after the worker took the request for this update.
             self.cache.anew.take(&update.key);
             self.snapshots.remove(&update.key);
-            self.boundaries.remove(&update.key);
             self.cache
                 .used
                 .insert(update.key.clone(), std::time::Instant::now());
@@ -1373,15 +1332,6 @@ impl Replica {
             }
         }
         for (mid, row) in update.rows {
-            if let Some(index) = self.boundaries.get(&key) {
-                for (position, field) in
-                    index.find(&snapshot.compartments, &mid).collect::<Vec<_>>()
-                {
-                    let time = &mut snapshot.compartments[position].at_ms[field];
-                    changed |= *time != Some(row.at_ms);
-                    *time = Some(row.at_ms);
-                }
-            }
             // The replica keeps the worker's own row, never a copy: an
             // equal row it held before is replaced too, so the two don't
             // both stay in memory.
@@ -1392,8 +1342,6 @@ impl Replica {
         // not the worker saw them change.
         if update.summaries_changed || update.whole {
             self.enrich(&mut snapshot);
-            self.boundaries
-                .insert(key.clone(), boundary_index(&snapshot));
             changed = true;
         }
         if let Some(decisions) = update.decisions {
@@ -1725,13 +1673,7 @@ impl Replica {
                         })
                     })?
                     .ok_or_else(not_found)?;
-                let at_ms = if stored_only {
-                    let mut alone = [summary.clone()];
-                    self.find_times(&key, &snapshot.messages, &mut alone);
-                    alone[0].at_ms
-                } else {
-                    summary.at_ms
-                };
+                let at_ms = self.times_of(&key, &snapshot.messages, summary);
                 let row = summaries::render(&body, at_ms);
                 json!({"state":"ready", "version":version(&row), "compartment":row})
             }
@@ -1786,12 +1728,6 @@ impl Replica {
         envelope(method, &mut fields);
         Ok(fields)
     }
-}
-
-fn boundary_index(snapshot: &Snapshot) -> BoundaryIndex {
-    // Late transcript entries can fill summary boundary dates. Index those
-    // references once instead of rescanning every summary on each append.
-    BoundaryIndex::new(&snapshot.compartments)
 }
 
 fn conditional(p: &Map<String, Value>, row: &Value) -> Result<Value, Refusal> {

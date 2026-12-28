@@ -159,6 +159,25 @@ fn a_summary_read_shows_its_row_in_context_db_now() {
     );
 }
 
+/// The refused read may be the one that a new summary asked for. The older
+/// ones are still true, so the chat keeps showing them.
+#[test]
+fn a_refused_read_keeps_the_summaries_that_were_held() {
+    let (_dir, path, conn) = summary_db(1);
+    let mut replica = replica(Some(conn));
+    replica.publish(fixture());
+    let writer = crate::context_db::open_connection(&path, Default::default()).unwrap();
+    writer.execute_batch("DROP TABLE compartments").unwrap();
+    let mut changed = update(&fixture());
+    changed.summaries_changed = true;
+    replica.update(changed);
+    assert!(replica.summaries_unread.borrow().contains(&key()));
+    assert_eq!(
+        states(&mut replica, json!(["m1"])),
+        [("summarized".to_owned(), json!("1"))]
+    );
+}
+
 #[test]
 fn summaries_context_db_refused_are_read_again_on_the_next_read() {
     let (_dir, path, conn) = summary_db(1);
@@ -187,63 +206,34 @@ fn summaries_context_db_refused_are_read_again_on_the_next_read() {
     assert!(!replica.summaries_unread.borrow().contains(&key()));
 }
 
-/// A summary written anew after a revert has the number of the one it
-/// replaced, but not its messages.
-#[test]
-fn a_summary_keeps_no_times_of_another_with_its_number() {
-    let summary = |last: &str, ordinal, at_ms| summaries::Summary {
-        sequence: 1,
-        first_message_id: "m1".into(),
-        last_message_id: last.into(),
-        first_message_ordinal: 1,
-        last_message_ordinal: ordinal,
-        at_ms,
-    };
-    let held = [summary("m2", 2, [Some(10), Some(20)])];
-    let mut read = [summary("m2", 2, [None; 2])];
-    summaries::keep_times(&held, &mut read);
-    assert_eq!(read[0].at_ms, [Some(10), Some(20)]);
-    let mut read = [summary("m3", 3, [None; 2])];
-    summaries::keep_times(&held, &mut read);
-    assert_eq!(read[0].at_ms, [None; 2]);
-}
-
 #[test]
 fn a_message_that_ends_one_summary_and_starts_the_next_times_both() {
     let mut replica = replica(None);
     replica.snapshots.clear();
     let mut snapshot = fixture();
-    let boundary = snapshot.messages.remove("m2").unwrap();
-    snapshot.compartments = vec![
-        summaries::Summary {
-            sequence: 1,
-            first_message_id: "m1".into(),
-            last_message_id: "m2".into(),
-            first_message_ordinal: 1,
-            last_message_ordinal: 2,
-            at_ms: [None; 2],
-        },
-        summaries::Summary {
-            sequence: 2,
-            first_message_id: "m2".into(),
-            last_message_id: "m3".into(),
-            first_message_ordinal: 2,
-            last_message_ordinal: 3,
-            at_ms: [None; 2],
-        },
-    ];
+    let shared = snapshot.messages.remove("m2").unwrap();
+    let summary = |sequence, first: i64, last: i64| summaries::Summary {
+        sequence,
+        first_message_id: format!("m{first}").into(),
+        last_message_id: format!("m{last}").into(),
+        first_message_ordinal: first,
+        last_message_ordinal: last,
+    };
+    snapshot.compartments = vec![summary(1, 1, 2), summary(2, 2, 3)];
     replica.publish(snapshot.clone());
-    let held = &replica.snapshots[&key()].compartments;
-    assert_eq!(
-        held.iter().map(|summary| summary.at_ms).collect::<Vec<_>>(),
-        [[Some(10), None], [None, Some(30)]]
-    );
+    let times = |replica: &Replica| -> Vec<_> {
+        let held = &replica.snapshots[&key()];
+        held.compartments
+            .iter()
+            .map(|summary| replica.times_of(&key(), &held.messages, summary))
+            .collect()
+    };
+    assert_eq!(times(&replica), [[Some(10), None], [None, Some(30)]]);
     let mut arrived = update(&snapshot);
-    arrived.rows = vec![("m2".into(), boundary)];
+    arrived.rows = vec![("m2".into(), shared)];
     replica.update(arrived);
-    let held = &replica.snapshots[&key()].compartments;
     assert_eq!(
-        held.iter().map(|summary| summary.at_ms).collect::<Vec<_>>(),
+        times(&replica),
         [[Some(10), Some(20)], [Some(20), Some(30)]]
     );
 }
