@@ -320,7 +320,7 @@ const NOTE_COLUMNS: &str =
     "id, type, CASE WHEN status IN ('surfacing', 'surfaced') THEN 'ready' ELSE status END,
     content, created_at, updated_at, anchor_ordinal, surface_condition, ready_reason, check_status";
 
-/// [`ContextDb::note_in_scope`] on a connection the caller already has.
+/// [`ContextDb::add_session_note`] on a connection the caller already has.
 pub fn add_session_note_on(
     conn: &Connection,
     scope: &NoteScope,
@@ -344,6 +344,7 @@ pub fn add_session_note_on(
     Ok(conn.last_insert_rowid())
 }
 
+/// [`ContextDb::note_in_scope`] on a connection the caller already has.
 pub fn note_in_scope_on(
     conn: &Connection,
     id: i64,
