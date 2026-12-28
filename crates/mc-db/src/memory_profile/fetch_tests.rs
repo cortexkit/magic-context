@@ -89,6 +89,50 @@ async fn a_pack_may_carry_a_changelog_that_changes_nothing() {
     }
 }
 
+/// Entorhinal's shared samples of one pack without and with a changelog, read
+/// from the exact bytes of its two archives. The second one also asks for the
+/// changelog capability, as a published pack has to.
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn the_catalogs_sample_pack_loads_without_and_with_its_changelog() {
+    macro_rules! sample {
+        ($path:literal) => {
+            include_bytes!(concat!(
+                "../../../mc-module/testdata/ck-catalog-changelog-v1/memory-profile-1.0.",
+                $path
+            ))
+            .to_vec()
+        };
+    }
+    let sample = |files: Vec<(&str, Vec<u8>)>| {
+        let env = serde_json::from_slice(&files[0].1).unwrap();
+        let mut built = built_as_is(env, Default::default());
+        built.pack.id.manifest_sha256 = sha256(&files[0].1);
+        for (path, bytes) in files {
+            built.files.insert(path.to_owned(), bytes);
+        }
+        built
+    };
+    let plain = sample(vec![("ck.json", sample!("0/ck.json"))]);
+    let noted = sample(vec![
+        ("ck.json", sample!("1/ck.json")),
+        ("CHANGELOG.md", sample!("1/CHANGELOG.md")),
+    ]);
+    let mut bodies = Vec::new();
+    for pack in [&plain, &noted] {
+        let fake = Fake::serving(&[pack]);
+        let held = load(&loader(), &fake, pack, &[]).await.unwrap();
+        assert_eq!(fake.read_count(), pack.files.len());
+        bodies.push(held.profile.as_ref().unwrap().body.clone());
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(
+        plain.files["ck.json"],
+        sample!("0/ck.json"),
+        "the manifest is served as published"
+    );
+}
+
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn a_compiled_pack_is_never_read() {
