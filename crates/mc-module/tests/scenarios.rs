@@ -2877,6 +2877,68 @@ async fn an_expired_cache_keeps_the_head_and_a_model_switch_folds_the_newer_summ
     assert!(m0.contains("<session-history>\n"), "{m0}");
 }
 
+/// A person can change the model in the middle of a turn. The runner then
+/// rides `model_change` inside the open tool loop, and the last request may be
+/// longer than the new model's window.
+#[tokio::test]
+async fn a_model_with_a_smaller_window_takes_over_inside_a_turn() {
+    const TASK: &str = "Compare the files.";
+    for (preset, window) in [("worker", 20_000), ("head", 30_000)] {
+        let mut runner = start(config(preset, Kind::OpenAi, free())).await;
+        let mut steps = Vec::new();
+        if preset == "head" {
+            steps.extend(turn("Look at a.rs."));
+            steps.extend([user(TASK), large_read(), large_read()]);
+        } else {
+            steps.push(user(TASK));
+            steps.extend((0..4).map(|_| read_file(0)));
+        }
+        runner.play(&steps).await;
+        assert_clean(&runner);
+        let limit = window - 1_000;
+        let before = runner.report.requests.last().unwrap().usage.prompt_tokens;
+        assert!(before.unwrap() > limit, "{preset}: {before:?}");
+        let sent = runner.report.requests.len();
+
+        runner
+            .play(&[
+                Step::ChangeModel {
+                    model: ModelRef::new("test", "smaller-model"),
+                    context_window: window,
+                    output_reserve: 1_000,
+                    rules: free(),
+                },
+                read_file(0),
+                answer(),
+            ])
+            .await;
+        // Every call still has its result, or the runner had refused the view.
+        assert_clean(&runner);
+        assert_eq!(runner.report.requests.len(), sent + 2, "{preset}");
+        assert!(runner
+            .report
+            .rides
+            .iter()
+            .any(|ride| ride.causes.contains(&RideCause::ModelChange) && ride.got_view));
+        for request in &runner.report.requests[sent..] {
+            assert!(
+                request.usage.prompt_tokens.unwrap() <= limit,
+                "{preset}: {:?}",
+                request.usage
+            );
+        }
+        let host = runner.host();
+        assert!(
+            host.rendered().iter().any(|message| message
+                .parts
+                .iter()
+                .filter_map(|part| message.wire_text(part))
+                .any(|text| text.contains(TASK))),
+            "{preset}: the turn's own prompt has to stay"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_revert_into_summarized_history_forgets_those_summaries() {
     let mut runner = start(config("head", Kind::OpenAi, free())).await;
