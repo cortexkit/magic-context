@@ -6,6 +6,8 @@ A monorepo of TypeScript packages (`packages/`) and Rust crates (`crates/`). Thi
 
 ```text
 crates/
+  mc-base/        what the module's other crates stand on: text, tokens, clocks, names and paths of the stores, logging helpers
+  mc-db/          `mc.db`: opening and migrations, memories and their profiles, writes
   mc-module/      the subc module (ck-mc): compaction provider for llm-runners, summarizer, tools, app reads, move-in
   mc-mock-runner/ a scriptable llm-runner stand-in for ck-mc's scenario and wire tests
   mc-tokenizer/   fallback token estimator for models the shared tokenizer crate doesn't know
@@ -39,7 +41,7 @@ docs/             public documentation (internal references: ignored .cortexkit/
 - `packages/pi-plugin/src`: the Pi context handler (`context-handler.ts`), Pi-specific commands, dreamer and subagent runners, Pi pressure and LKG handling. Parity with OpenCode is tracked in `PARITY.md`.
 - `packages/cli/src`: `commands/` (setup, doctor, migrate) and `adapters/` per host.
 - `packages/dashboard`: `src/` (Solid frontend) and `src-tauri/src/` (Rust backend: database readers, commands, log parser).
-- `crates/mc-module/src`: `lib.rs` (crate overview and terms), `module.rs` (one worker per session, in order), `session.rs` (Setup, notices, rides, views), `pass.rs` and `lanes.rs` (the pass decision and reduction lanes), `view_builder.rs`, `summary/head.rs` (the history head, `m[0]`/`m[1]`), `summary/` (summarizer trigger, runs and two-pass turn two), `injection.rs` (the injected-text strip lane), `index.rs` (the transcript index), `store.rs` (`sessions.db`), `context_db.rs` (the shared `context.db`), `move_in/` and `rekey/` (offline moves), `app_read/` and `context_read/` (reads for the apps and Colliculus). Tests: `crates/mc-module/tests/` (scenarios against `mc-mock-runner`, real-wire tests through `scripts/wire-gate.sh`).
+- `crates/mc-module/src`: `lib.rs` (crate overview and terms), `module.rs` (one worker per session, in order), `session.rs` (Setup, notices, rides, views), `pass.rs` and `lanes.rs` (the pass decision and reduction lanes), `view_builder.rs`, `summary/head.rs` (the history head, `m[0]`/`m[1]`), `summary/` (summarizer trigger, runs and two-pass turn two), `injection.rs` (the injected-text strip lane), `index.rs` (the transcript index), `store.rs` (`sessions.db`), `move_in/` and `rekey/` (offline moves), `app_read/` and `context_read/` (reads for the apps and Colliculus). The two lower crates are built and tested on their own; their modules keep their old paths (`crate::context_db`) in `mc-module`. Tests: `crates/mc-module/tests/` (scenarios against `mc-mock-runner`, real-wire tests through `scripts/wire-gate.sh`).
 
 ## Where to add new code
 

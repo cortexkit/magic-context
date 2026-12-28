@@ -96,7 +96,7 @@ pub fn immutable(path: &Path) -> rusqlite::Result<Connection> {
 
 /// Open a database that may have a log beside it for reading. A link in the
 /// file's place is refused.
-pub(crate) fn read_only(path: &Path) -> rusqlite::Result<Connection> {
+pub fn read_only(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         in_real_folder(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,

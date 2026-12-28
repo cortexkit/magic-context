@@ -82,7 +82,10 @@ fn readers_open_a_store_in_a_linked_folder_but_no_link_in_its_place() {
     drop(ContextDb::create(&folder.join("mc.db")).unwrap());
     symlink(folder.join("mc.db"), folder.join("link.db")).unwrap();
 
-    for open in [super::immutable, super::read_only] {
+    for open in [
+        crate::sqlite_checkpoint::immutable,
+        crate::sqlite_checkpoint::read_only,
+    ] {
         let conn = open(&linked.join("mc.db")).unwrap();
         let tables: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
