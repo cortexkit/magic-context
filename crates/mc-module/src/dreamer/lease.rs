@@ -629,7 +629,9 @@ async fn take(
             // Measure from issue, not receipt: the provider's deadline also
             // counts time spent waiting for this reader to run.
             let ack_latency_ms = monotonic_ms().saturating_sub(issued_at_ms);
-            tracing::info!(
+            // Debug, because a held role gets a notice every 20 seconds; the
+            // slow, failed and late ones below warn.
+            tracing::debug!(
                 role,
                 seq,
                 issued_at_ms,
