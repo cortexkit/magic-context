@@ -10,7 +10,7 @@ use crate::memory_profile::MemoryContext;
 /// Keep a first turn over the messages of `chunk` whose run the runner named,
 /// for a run that was (`wrapup`) a "Summarize history" attempt and that spent
 /// `floor_lift` to start.
-pub(crate) fn keep_dispatched(
+pub fn keep_dispatched(
     db: &ContextDb,
     level: &str,
     key: &SessionRef,
@@ -69,7 +69,7 @@ pub(crate) fn keep_dispatched(
 }
 
 /// How many processes have begun to follow the one record of `db`.
-pub(crate) fn visits(db: &ContextDb) -> Option<i64> {
+pub fn visits(db: &ContextDb) -> Option<i64> {
     db.with_connection(|conn| {
         conn.query_row(
             "SELECT json_extract(request_json, '$.recoveryVisits') FROM memory_stage_attempts",

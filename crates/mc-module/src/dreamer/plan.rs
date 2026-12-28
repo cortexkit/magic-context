@@ -205,8 +205,6 @@ const WRITING_TOOLS: &[&str] = &[
     "apply_patch",
     "ast_replace",
 ];
-/// Capability tags that say a tool changes files or runs commands.
-
 /// One tool the reader serves, as the composition lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderTool {

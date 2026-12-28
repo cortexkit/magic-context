@@ -21,7 +21,7 @@ use crate::summary::telemetry::{Pass, Record};
 use super::super::HistoryStretch;
 use super::reply::{self, Forms};
 
-pub(crate) struct Request<'a> {
+pub struct Request<'a> {
     pub owner: &'a SessionRef,
     pub child_harness: Option<&'a str>,
     pub project_root: Option<&'a str>,
@@ -34,14 +34,14 @@ pub(crate) struct Request<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Text {
+pub struct Text {
     pub forms: Forms,
     pub form_tokens: [Option<u64>; 4],
     pub model: String,
 }
 
 #[derive(Debug)]
-pub(crate) enum WriteOutcome {
+pub enum WriteOutcome {
     Written(Text),
     /// Charge one attempt for the full fallback sequence, not one per model.
     /// A prompt over the window of every route offered is charged too.
@@ -67,7 +67,7 @@ impl WriteOutcome {
         )
     }
 
-    pub(crate) fn undelivered(&self) -> bool {
+    pub fn undelivered(&self) -> bool {
         matches!(
             self,
             Self::NotAnAttempt | Self::Stopped { attempted: false }
@@ -75,9 +75,9 @@ impl WriteOutcome {
     }
 }
 
-pub(crate) struct FinishedWrite {
-    pub(crate) outcome: WriteOutcome,
-    pub(crate) record: Option<Record>,
+pub struct FinishedWrite {
+    pub outcome: WriteOutcome,
+    pub record: Option<Record>,
 }
 
 const INVALID_REPLY: &str = "invalid_stretch_reply";
@@ -104,7 +104,7 @@ impl Ending {
 /// function picks the model and falls back to others. No send record is
 /// kept, so a write that a restart interrupts is not resumed: the caller
 /// starts it again.
-pub(crate) async fn run<C: RunnerClient + Router>(
+pub async fn run<C: RunnerClient + Router>(
     client: &C,
     db: &ContextDb,
     job: &Request<'_>,
@@ -486,7 +486,7 @@ fn log_failure(
     cause: &'static str,
     over_form_chars: [Option<usize>; 4],
 ) {
-    tracing::info!(
+    tracing::info!(target: "mc_module::summary::stretch::write::child",
         session = %job.owner.session,
         stretch_index = job.stretch.stretch_index,
         model,

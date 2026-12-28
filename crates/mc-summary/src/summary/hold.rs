@@ -13,7 +13,7 @@ const MODEL_LIST_REFRESH_FAILED: &str = "model_list_refresh_failed";
 const MODEL_LIST_REPLACED: &str = "model_list_replaced";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Hold {
+pub enum Hold {
     /// The model list can't be trusted at the moment.
     Catalog,
     /// The person set a spending limit, and for a minute nobody could check
@@ -25,7 +25,7 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
-    pub(crate) fn of(code: &str) -> Option<Self> {
+    pub fn of(code: &str) -> Option<Self> {
         match code {
             CATALOG_WITHDRAWN => Some(Self::Catalog),
             SPEND_CHECK_UNAVAILABLE => Some(Self::SpendCheck),

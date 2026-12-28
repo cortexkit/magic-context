@@ -45,7 +45,7 @@ macro_rules! recorded {
     };
     ($set:literal, $name:literal) => {
         serde_json::from_str(include_str!(concat!(
-            "../../testdata/",
+            "../../../mc-module/testdata/",
             $set,
             "/",
             $name,

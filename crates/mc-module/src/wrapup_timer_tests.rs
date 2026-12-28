@@ -67,10 +67,7 @@ impl Script {
     /// `run.result` of a run that a spending limit holds back.
     pub(super) fn spend_limited(&self) -> Option<RunResult> {
         (self.mode() == Mode::SpendLimit).then(|| {
-            crate::summary::run::run_awaits_tests::spend_limit_tests::paused(
-                EPOCH + 9 * 60 * MS_PER_MINUTE,
-                None,
-            )
+            crate::summary::spend_limit_fixture::paused(EPOCH + 9 * 60 * MS_PER_MINUTE, None)
         })
     }
 

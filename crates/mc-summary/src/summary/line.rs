@@ -41,7 +41,7 @@ pub(crate) const FULL: u8 = 1;
 /// The heading line alone, with no body.
 pub(crate) const TITLE: u8 = 5;
 /// Left out of the history block.
-pub(crate) const NOT_SHOWN: u8 = 6;
+pub const NOT_SHOWN: u8 = 6;
 
 /// The budget a fold uses when it is given none (zero or less). That happens
 /// when the model's window is unknown, so it is not "no limit": the history
@@ -171,7 +171,7 @@ impl Options {
 /// tests and the replay harness.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Plan {
+pub struct Plan {
     /// The stretch factor, or `None` when every summary fits in full and the
     /// line was not used.
     pub stretch: Option<f64>,
@@ -193,7 +193,7 @@ pub(crate) struct Plan {
 }
 
 /// The budget a fold works with: `budget`, or the fallback when there is none.
-pub(crate) fn effective_budget(budget: f64) -> f64 {
+pub fn effective_budget(budget: f64) -> f64 {
     if budget > 0.0 {
         budget
     } else {

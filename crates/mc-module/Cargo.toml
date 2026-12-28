@@ -41,6 +41,7 @@ mc-base = { workspace = true }
 mc-db = { workspace = true }
 mc-ports = { workspace = true }
 mc-search = { workspace = true }
+mc-summary = { workspace = true }
 mc-view = { workspace = true }
 # The heap profiler behind `heap-profile`.
 dhat = { version = "0.3.3", optional = true }
@@ -135,6 +136,7 @@ mc-base = { workspace = true, features = ["test-support"] }
 mc-db = { workspace = true, features = ["test-support"] }
 mc-ports = { workspace = true, features = ["test-support"] }
 mc-search = { workspace = true, features = ["test-support"] }
+mc-summary = { workspace = true, features = ["test-support"] }
 mc-view = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-tool-provider-conformance = "=0.15.50"

@@ -6,7 +6,7 @@ use super::store::{Anchor, Cut};
 
 /// Append only newly closed stretches. The built-in count is independent of
 /// the session's model, so a model change cannot move a border.
-pub(crate) fn cut_history_stretches(
+pub fn cut_history_stretches(
     db: &ContextDb,
     harness: &str,
     session: &str,
@@ -22,7 +22,7 @@ pub(crate) fn cut_history_stretches(
     )
 }
 
-pub(super) fn cut_with(
+pub fn cut_with(
     db: &ContextDb,
     harness: &str,
     session: &str,

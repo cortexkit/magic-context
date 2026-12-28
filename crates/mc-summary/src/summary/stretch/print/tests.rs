@@ -67,7 +67,7 @@ fn picker_matches_all_four_reviewed_shares() {
         expected: std::collections::BTreeMap<usize, Expected>,
     }
     let shapes: Shapes = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        env!("MC_MODULE_MANIFEST_DIR"),
         "/testdata/stretch-shapes.json"
     )))
     .unwrap();

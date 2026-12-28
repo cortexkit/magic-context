@@ -28,7 +28,7 @@ pub struct NoModel {
     /// turn that is still running can replace that wait with one of its own,
     /// for an account or a full runner, which this refusal doesn't explain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) waits: bool,
+    pub waits: bool,
     /// Routing's reasons as codes, which an app says in the person's language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     causes: Vec<Value>,
@@ -52,7 +52,7 @@ impl NoModel {
     /// withdrawn model list, a request routing calls invalid, and the codes
     /// this module makes up when routing can't be reached, whose messages are
     /// internal error texts.
-    pub(crate) fn of_refusal(error: &RouteError) -> Option<Self> {
+    pub fn of_refusal(error: &RouteError) -> Option<Self> {
         if RefusalCode::parse(&error.code) != RefusalCode::NoRoute {
             return None;
         }
@@ -76,7 +76,7 @@ impl NoModel {
     }
 
     /// The `cause` member of the summarizer's row.
-    pub(crate) fn cause(&self) -> Value {
+    pub fn cause(&self) -> Value {
         let mut cause = json!({"code": "no_model"});
         if let Some(message) = &self.message {
             cause["message"] = json!(message);

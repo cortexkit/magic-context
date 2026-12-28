@@ -28,12 +28,12 @@ use crate::head_memories::{self, Row};
 use crate::memory;
 use crate::memory_render::Level;
 
-pub(crate) const M0_ID: &str = "magic-context:m0";
-pub(crate) const M1_ID: &str = "magic-context:m1";
+pub const M0_ID: &str = "magic-context:m0";
+pub const M1_ID: &str = "magic-context:m1";
 /// The renderer's empty history block. Readers of stored baselines also use
 /// these exact bytes to recognise history with no rendered summaries.
-pub(crate) const HISTORY_EMPTY: &str = "<session-history></session-history>";
-pub(crate) const M1_EMPTY: &str =
+pub const HISTORY_EMPTY: &str = "<session-history></session-history>";
+pub const M1_EMPTY: &str =
     "<session-history-since>(no new content since last materialization)</session-history-since>";
 /// What the head shows, read fresh for each pass that builds a view.
 pub struct Inputs<'a> {
@@ -353,8 +353,8 @@ impl SummaryItems {
 
     /// A list whose saved JSON is `json` whatever the items say, to show
     /// that a store save writes the JSON made with the list.
-    #[cfg(test)]
-    pub(crate) fn with_json(items: Vec<SummaryItem>, json: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_json(items: Vec<SummaryItem>, json: &str) -> Self {
         let json = serde_json::value::RawValue::from_string(json.to_owned()).expect("JSON");
         Self(Arc::new(SummaryItemList { items, json }))
     }
@@ -507,8 +507,8 @@ impl Baseline {
 }
 
 /// The history block without attempt metadata.
-#[cfg(test)]
-pub(super) fn fit_history(
+#[cfg(any(test, feature = "test-support"))]
+pub fn fit_history(
     budget: f64,
     render: impl Fn(f64) -> String,
     estimate: impl Fn(&str) -> usize,
@@ -567,7 +567,7 @@ pub fn fold_with(inputs: &Inputs, shown: &HashSet<i64>, mural: Option<&str>) -> 
 
 /// [`fold_with`], counting only the history pieces `counts` does not yet
 /// know and keeping what it counted there for the session's next fold.
-pub(crate) fn fold_with_counts(
+pub fn fold_with_counts(
     inputs: &Inputs,
     shown: &HashSet<i64>,
     mural: Option<&str>,
@@ -577,7 +577,7 @@ pub(crate) fn fold_with_counts(
     fold_with_run(inputs, shown, mural, counts, run)
 }
 
-pub(crate) fn fold_with_run(
+pub fn fold_with_run(
     inputs: &Inputs,
     shown: &HashSet<i64>,
     mural: Option<&str>,
@@ -720,7 +720,7 @@ const CORRECTION_ALLOWANCE_RATIO: f64 = 0.25;
 
 /// New and changed memories of every level share one allowance: a fixed share
 /// of the token pool the three levels' memories are chosen from.
-pub(crate) fn updates_allowance_tokens(pool_tokens: u64) -> u64 {
+pub fn updates_allowance_tokens(pool_tokens: u64) -> u64 {
     (pool_tokens as f64 * CORRECTION_ALLOWANCE_RATIO) as u64
 }
 
@@ -1090,7 +1090,7 @@ pub fn delta_with(
     delta_with_visibility(baseline, inputs, newer, &BTreeSet::new())
 }
 
-pub(crate) fn delta_with_visibility(
+pub fn delta_with_visibility(
     baseline: &Baseline,
     inputs: &Inputs,
     newer: &NewerSummaries,
@@ -1273,7 +1273,7 @@ pub fn head_ops(m0: &str, m1: &str, mural: Option<InsertedImage>) -> Vec<EditOp>
 }
 
 /// Whether `ops` are a history head that shows nothing at all.
-pub(crate) fn is_empty_head(ops: &[EditOp]) -> bool {
+pub fn is_empty_head(ops: &[EditOp]) -> bool {
     ops == head_ops(HISTORY_EMPTY, M1_EMPTY, None)
 }
 

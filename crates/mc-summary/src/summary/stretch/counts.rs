@@ -36,7 +36,7 @@ impl CountedAs {
 /// Unlike a full rebuild of history, selecting stretches ignores days.
 /// Keep its counts separate so it cannot evict the rebuild's dated counts.
 #[derive(Debug, Default)]
-pub(crate) struct UndatedHistoryCounts {
+pub struct UndatedHistoryCounts {
     history: HistoryCounts,
     day_allowances: std::sync::Mutex<Vec<(Option<cortexkit_tokens::Family>, u64)>>,
     stretches: KeptCounts<(i64, StretchText)>,

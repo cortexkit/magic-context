@@ -5,7 +5,7 @@ const MARKERS: [&str; 4] = ["=== P1 ===", "=== P2 ===", "=== P3 ===", "=== P4 ==
 pub(crate) type Forms = [Option<String>; 4];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReplyError {
+pub enum ReplyError {
     Markers,
     Citation,
     RequiredForms,
@@ -22,7 +22,7 @@ impl std::fmt::Display for ReplyError {
 }
 
 #[derive(Debug)]
-pub(crate) struct InitialReply<'a> {
+pub struct InitialReply<'a> {
     forms: [&'a str; 4],
     lengths: [usize; 4],
     first: i64,
@@ -31,7 +31,7 @@ pub(crate) struct InitialReply<'a> {
 
 /// This check precedes length handling: even a body that won't be stored may
 /// not cite a message outside the stretch.
-pub(crate) fn parse(text: &str, first: i64, last: i64) -> Result<InitialReply<'_>, ReplyError> {
+pub fn parse(text: &str, first: i64, last: i64) -> Result<InitialReply<'_>, ReplyError> {
     let sections = sections(text);
     if sections.len() != 4
         || sections
@@ -81,7 +81,7 @@ impl InitialReply<'_> {
 
     /// The offline history lab passes no rewrite. The background writer
     /// passes at most one; a failed rewrite leaves the in-limit forms untouched.
-    pub(crate) fn finish(self, rewritten: Option<&str>) -> Result<Forms, ReplyError> {
+    pub fn finish(self, rewritten: Option<&str>) -> Result<Forms, ReplyError> {
         let over = self.over_lengths();
         let limits = history_settings().accepted;
         let mut replacements = [None; 4];

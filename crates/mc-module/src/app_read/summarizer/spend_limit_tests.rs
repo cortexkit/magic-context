@@ -4,7 +4,7 @@
 use super::super::tests::{check_samples, key, replica};
 use super::*;
 use crate::summary::account_wait::{AccountWait, SendKind, TEST_NOW_MS};
-use crate::summary::run::run_awaits_tests::spend_limit_tests::paused;
+use crate::summary::spend_limit_fixture::paused;
 use cortexkit_role_budget::RefuseReason;
 use cortexkit_role_llm_runner::run::RunResult;
 

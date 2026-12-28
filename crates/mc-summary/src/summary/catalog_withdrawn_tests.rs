@@ -1,17 +1,25 @@
+#[cfg(test)]
 use super::never_ran_tests::{child, direct_model, Client};
+#[cfg(test)]
 use super::*;
+use crate::client::ClientError;
+#[cfg(test)]
 use crate::summary::account_wait::{Waiting, TEST_CLOCK};
+use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 const FIXTURE: &str =
-    include_str!("../../testdata/llm-runner-catalog-withdrawn/catalog-withdrawn.json");
-const SUMS: &str = include_str!("../../testdata/llm-runner-catalog-withdrawn/SHA256SUMS");
+    include_str!("../../../mc-module/testdata/llm-runner-catalog-withdrawn/catalog-withdrawn.json");
+#[cfg(test)]
+const SUMS: &str =
+    include_str!("../../../mc-module/testdata/llm-runner-catalog-withdrawn/SHA256SUMS");
 
-pub(crate) fn vectors() -> Value {
+pub fn vectors() -> Value {
     serde_json::from_str(FIXTURE).unwrap()
 }
 
-pub(crate) fn refusal(index: usize) -> ClientError {
+pub fn refusal(index: usize) -> ClientError {
     let vectors = vectors();
     let vector = &vectors["refused_sends"][index];
     let mut error = ClientError::refused(vector["code"].as_str().unwrap(), "list unavailable");
@@ -27,6 +35,7 @@ fn catalog_withdrawn_vectors_match_their_sum() {
     );
 }
 
+#[cfg(test)]
 async fn send(client: &Client, usage: &mut Option<StepUsage>) -> SummaryError {
     send_and_wait(
         client,
@@ -41,6 +50,7 @@ async fn send(client: &Client, usage: &mut Option<StepUsage>) -> SummaryError {
     .expect("the withdrawn catalog stops this send")
 }
 
+#[cfg(test)]
 async fn assert_delay(wait: &AccountWait, short: bool) {
     assert_eq!(wait.code, "catalog_withdrawn");
     assert!(wait.refusal.is_none());

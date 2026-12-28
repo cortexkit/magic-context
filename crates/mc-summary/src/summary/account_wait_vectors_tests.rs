@@ -10,7 +10,7 @@ const NOW: i64 = 1_800_000_000_000;
 fn body(name: &str) -> Value {
     let path = format!(
         "{}/testdata/account-wait-1201/{name}",
-        env!("CARGO_MANIFEST_DIR")
+        env!("MC_MODULE_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path)
 }
@@ -217,7 +217,7 @@ fn account_wait_vectors_a_run_error_reads_retry_after_secs() {
 fn account_move(name: &str) -> RunError {
     let path = format!(
         "{}/testdata/account-move-1112-r2/{name}.run.result.json",
-        env!("CARGO_MANIFEST_DIR")
+        env!("MC_MODULE_MANIFEST_DIR")
     );
     let answer: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path);

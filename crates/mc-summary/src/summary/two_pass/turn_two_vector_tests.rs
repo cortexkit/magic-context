@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
-use super::tests::store_with_candidates;
+use super::test_support::store_with_candidates;
 use super::*;
 
 const WORDS: [&str; 8] = [

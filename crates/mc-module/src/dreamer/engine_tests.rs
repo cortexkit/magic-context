@@ -1293,7 +1293,7 @@ async fn a_spending_limit_ends_the_night_as_a_wait_that_names_it() {
     let (_dir, db) = store();
     let engine = engine(1);
     let reset = now_ms() + 9 * 60 * 60_000;
-    let paused = crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None);
+    let paused = crate::summary::spend_limit_fixture::paused(reset, None);
     let mut client = Client::new(&["p/a"], &[Ends::Result(Box::new(paused))]);
     client.status = Some(RunStatus::new(states::PAUSED));
     let client = Arc::new(client);

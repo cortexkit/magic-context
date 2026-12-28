@@ -117,7 +117,7 @@ fn at_start() -> &'static Mutex<HashMap<PathBuf, HashMap<Chat, String>>> {
 /// shrinks: a chat leaves it the first time its Setup looks it up, and this
 /// process follows its record at most once. A record whose outcome stays
 /// unknown is left for the next process.
-pub(crate) fn read_at_start(db: &ContextDb) {
+pub fn read_at_start(db: &ContextDb) {
     match db.with_connection(|conn| turn_one::open_at_start(conn)) {
         Ok(rows) => {
             // Oldest first: a chat's newest record is the one kept.
@@ -130,7 +130,7 @@ pub(crate) fn read_at_start(db: &ContextDb) {
                 .expect("first turns at start")
                 .insert(db.path.clone(), chats);
         }
-        Err(error) => tracing::warn!(
+        Err(error) => tracing::warn!(target: "mc_module::summary::follow",
             %error,
             "ck-mc: historian: reading first turns sent before a restart failed"
         ),
@@ -162,7 +162,7 @@ use crate::context_db::first_turn::validated;
 /// A first turn an earlier module process sent for this session, which this
 /// process's run follows.
 #[derive(Clone, Debug)]
-pub(crate) struct Follow {
+pub struct Follow {
     record: Dispatched,
     shape: Shape,
     sent: Sent,
@@ -173,11 +173,11 @@ pub(crate) struct Follow {
 
 impl Follow {
     /// The first and last ordinal of the chunk the record names.
-    pub(crate) fn chunk(&self) -> (u64, u64) {
+    pub fn chunk(&self) -> (u64, u64) {
         self.record.send.chunk
     }
 
-    pub(crate) fn matches_memory_scope(&self, scope: &str, agent: Option<&str>) -> bool {
+    pub fn matches_memory_scope(&self, scope: &str, agent: Option<&str>) -> bool {
         let stage: Value = serde_json::from_str(&self.record.send.stage_key).unwrap_or_default();
         let stored = stage[0].as_str();
         if crate::memory_levels::is_agent_staging_key(scope)
@@ -191,28 +191,28 @@ impl Follow {
     }
 
     /// The validation options the reply was asked under.
-    pub(crate) fn emergency(&self) -> bool {
+    pub fn emergency(&self) -> bool {
         self.shape.emergency
     }
 
-    pub(crate) fn force_keep_last_compartment(&self) -> bool {
+    pub fn force_keep_last_compartment(&self) -> bool {
         self.shape.force_keep_last_compartment
     }
 
     /// The run was a "Summarize history" attempt.
-    pub(crate) fn wrapup(&self) -> bool {
+    pub fn wrapup(&self) -> bool {
         self.shape.wrapup
     }
 
     /// The floor lift the earlier process spent to start the run.
-    pub(crate) fn floor_lift(&self) -> Option<&FloorLift> {
+    pub fn floor_lift(&self) -> Option<&FloorLift> {
         self.shape.floor_lift.as_ref()
     }
 }
 
 /// What Setup finds for a session that had an open first turn of an
 /// earlier module process when this process started.
-pub(crate) enum Inherited {
+pub enum Inherited {
     /// A run this process follows.
     Follow(Box<Follow>),
     /// The record was given up without a run: the floor lift the earlier
@@ -232,7 +232,7 @@ pub(crate) enum Inherited {
 /// here. A visit is counted for the record that is followed. A stop of the
 /// chat admitted in `stops` and not yet run by its worker leaves the record
 /// as it is, for the chat's next Setup.
-pub(crate) fn inherited(
+pub fn inherited(
     db: &ContextDb,
     session: &SessionRef,
     from: u64,
@@ -248,7 +248,7 @@ pub(crate) fn inherited(
         // Published, superseded or sent again since: nothing to follow.
         Ok(None) => return None,
         Err(error) => {
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::summary::follow",
                 session = %session.session,
                 %error,
                 "ck-mc: historian: reading first turns sent before a restart failed"
@@ -338,7 +338,7 @@ pub(crate) fn inherited(
     };
     counted
         .inspect_err(|error| {
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::summary::follow",
                 session = %session.session,
                 %error,
                 "ck-mc: historian: counting a visit of a first turn failed"
@@ -404,7 +404,7 @@ fn supersede(
     tests::gate::pause(tests::gate::At::AfterTheEnding);
     match written {
         Ok(_) => ended(session, stage, "given_up", reason),
-        Err(error) => tracing::warn!(
+        Err(error) => tracing::warn!(target: "mc_module::summary::follow",
             session = %session.session,
             %stage,
             %reason,
@@ -494,7 +494,7 @@ fn store_error_class(error: &rusqlite::Error) -> &'static str {
 /// (the outcome is still unknown; a later module process may read it).
 /// `reason` is one of the fixed labels the callers pass.
 fn ended(session: &SessionRef, stage: &str, outcome: &'static str, reason: &'static str) {
-    tracing::info!(
+    tracing::info!(target: "mc_module::summary::follow",
         session = %session.session,
         %stage,
         %outcome,
@@ -636,7 +636,7 @@ async fn report<C: Router>(
             "unknown_decision" => "unknown_decision",
             _ => "other",
         };
-        tracing::info!(
+        tracing::info!(target: "mc_module::summary::follow",
             session = %session.session,
             %stage,
             %refusal,
@@ -772,7 +772,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
         None => None,
     };
-    tracing::info!(
+    tracing::info!(target: "mc_module::summary::follow",
         session = %session.session,
         %stage,
         age_ms = %(run::now_ms() - record.started_at).max(0),
@@ -1002,6 +1002,6 @@ fn stopped(error: CallError) -> Option<SummaryError> {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "follow_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

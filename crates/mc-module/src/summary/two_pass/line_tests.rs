@@ -4,11 +4,17 @@
 
 use serde_json::json;
 
-use super::workspace_tests::{client, fact, job, reply, store, PROJECT};
-use super::*;
 use crate::dreamer::checkout::tests::{git_at, Repo};
 use crate::memory_line::{of_memory, stamp, Line};
 use crate::memory_writes;
+use crate::summary::two_pass::turn_two::workspace_tests::{
+    client, fact, job, reply, store, PROJECT,
+};
+use crate::summary::two_pass::{
+    applier,
+    gates::{self, Revision},
+    turn_two::*,
+};
 
 fn line(branch: &str, commit: &str) -> Line {
     Line {

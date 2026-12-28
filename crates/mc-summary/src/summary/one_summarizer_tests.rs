@@ -249,7 +249,7 @@ async fn a_two_turn_first_turn_sends_the_recorded_bytes() {
     }))
     .unwrap()
         + "\n";
-    let path = format!("{}/{RECORDING}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/{RECORDING}", env!("MC_MODULE_MANIFEST_DIR"));
     if std::env::var_os("MC_RECORD_TURN_ONE_REQUEST").is_some() {
         std::fs::write(&path, &actual).expect(&path);
     }

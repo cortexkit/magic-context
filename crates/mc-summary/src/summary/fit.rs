@@ -45,7 +45,7 @@ pub struct Window {
     pub context_window: u64,
 }
 
-pub(crate) struct RoutedWindow {
+pub struct RoutedWindow {
     pub window: Window,
     pub output_tokens: u64,
     pub output_limit: u64,
@@ -53,7 +53,7 @@ pub(crate) struct RoutedWindow {
 
 /// Size and log the budget for one routed attempt. Older answers carry only
 /// the top-level limits, and either resolved field can be absent on its own.
-pub(crate) fn routed_window(answer: &SelectAnswer, output_ceiling: u64) -> RoutedWindow {
+pub fn routed_window(answer: &SelectAnswer, output_ceiling: u64) -> RoutedWindow {
     let route = answer.route.route_key();
     let context = answer
         .limits
@@ -76,7 +76,7 @@ pub(crate) fn routed_window(answer: &SelectAnswer, output_ceiling: u64) -> Route
             "fallback"
         }
     };
-    tracing::info!(
+    tracing::info!(target: "mc_module::summary::fit",
         decision_id = %answer.decision_id,
         model = %route,
         context_window = window.context_window,
@@ -238,7 +238,7 @@ pub fn references(
     let chosen = chosen_references(summaries, prompts, session_id, chunk_start);
     let read = summaries.rows(chosen, store)?;
     if !read.missing.is_empty() {
-        tracing::warn!(
+        tracing::warn!(target: "mc_module::summary::fit",
             session = %session_id,
             missing_ids = ?read.missing,
             "ck-mc: session: summaries chosen as references are no longer in mc.db; the run leaves them out"

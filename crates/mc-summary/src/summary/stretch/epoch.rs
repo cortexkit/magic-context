@@ -36,7 +36,7 @@ pub fn mark_stretch_rewrites(db: &ContextDb, now: i64) -> rusqlite::Result<usize
     });
     match result? {
         StartupMark::Marked(count) => {
-            tracing::info!(count, "ck-mc: marked history stretches for prompt rewrite");
+            tracing::info!(target: "mc_module::summary::stretch::epoch", count, "ck-mc: marked history stretches for prompt rewrite");
             Ok(count)
         }
         StartupMark::Current | StartupMark::FirstWritesOnly => Ok(0),
@@ -55,7 +55,7 @@ fn mark(conn: &mut Connection, now: i64) -> rusqlite::Result<StartupMark> {
     let stored = stored.as_deref().unwrap_or("1");
     let Ok(epoch) = stored.parse::<u64>() else {
         let preview: String = stored.chars().take(64).collect();
-        tracing::warn!(
+        tracing::warn!(target: "mc_module::summary::stretch::epoch",
             key = "stretch_prompt_epoch",
             value = ?preview,
             "ck-mc: invalid history stretch prompt epoch; rewriting is off"

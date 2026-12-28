@@ -11,15 +11,13 @@ use serde_json::{json, Map, Value};
 
 use crate::client::ClientError;
 
-pub(crate) const WRITING_TAGS: &[&str] = &["code.edit/v1", "shell.exec/v1"];
+/// Capability tags that say a tool changes files or runs commands.
+pub const WRITING_TAGS: &[&str] = &["code.edit/v1", "shell.exec/v1"];
 
 /// `plan` with the tags that the runner got, when its refusal names no other
 /// difference. `None` when anything else differs, or when a tag says that the
 /// tool changes files or runs commands: a task's child only reads.
-pub(crate) fn adopted(
-    plan: &Map<String, Value>,
-    refusal: &ClientError,
-) -> Option<Map<String, Value>> {
+pub fn adopted(plan: &Map<String, Value>, refusal: &ClientError) -> Option<Map<String, Value>> {
     if refusal.outcome_unknown || refusal.code.as_deref() != Some("plan_stale") {
         return None;
     }

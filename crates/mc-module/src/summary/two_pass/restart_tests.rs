@@ -3,10 +3,21 @@
 //! back and keeps one whose reply was saved ([`release_at_restart`]). The
 //! chat applies that reply when it is live again ([`take_up`]).
 
-use super::tests::store_with_candidates;
-use super::*;
+use crate::context_db::ContextDb;
+use crate::memory_profile::visibility;
 use crate::summary::reply_object::tests::Shape as ReplyShape;
+use crate::summary::run;
 use crate::summary::run::never_ran_tests::{active, completed, Client};
+use crate::summary::two_pass::constants::MAX_STAGE2_ATTEMPTS;
+use crate::summary::two_pass::pack_authority::{Live, PACK_DIGEST, READER_DIGEST};
+use crate::summary::two_pass::turn_two::{
+    test_support::{coding_choice, store_with_candidates},
+    *,
+};
+use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
 
 /// Both candidate facts become new memories.
 fn reply() -> cortexkit_role_llm_runner::run::RunResult {
@@ -809,7 +820,7 @@ async fn upkeep_does_not_release_a_stage_of_this_process() {
 #[tokio::test]
 async fn a_saved_reply_waits_until_its_chats_pack_is_known() {
     let (_dir, db, mut job) = store_with_candidates();
-    let context = super::tests::coding_choice();
+    let context = coding_choice();
     job.authority = crate::memory_levels::Authority::from_context(&context);
     let known = Live::default();
     known.update(&context, job.authority.as_ref());
@@ -1038,7 +1049,7 @@ async fn a_reattached_turn_two_releases_on_reader_change_before_journaling_the_r
         () = client.read_started.notified() => {},
         result = &mut reattach => panic!("the reattached send must be waiting for its reply: {result:?}"),
     }
-    let context = super::tests::coding_choice();
+    let context = coding_choice();
     live.update(
         &context,
         crate::memory_levels::Authority::from_context(&context).as_ref(),

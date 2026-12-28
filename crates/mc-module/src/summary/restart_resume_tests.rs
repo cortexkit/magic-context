@@ -579,7 +579,7 @@ async fn broca_restart_loop_is_a_provider_failure_without_a_same_route_retry() {
         );
         assert_eq!(error.to_string(), "the run ended interrupted: restart_loop");
         assert_eq!(
-            super::super::super::telemetry::summary_error_class(&error),
+            crate::summary::telemetry::summary_error_class(&error),
             "provider_error"
         );
         assert!(error.run_policy_error().is_none());

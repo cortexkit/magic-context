@@ -386,7 +386,7 @@ fn parse_compartment_output_counted(
             }
             dropped_fact_blocks += 1;
             dropped_facts += count;
-            tracing::info!(
+            tracing::info!(target: "mc_module::summary::validate",
                 category,
                 fact_count = count,
                 "ck-mc: [historian] Dropped a <facts> category"
@@ -550,7 +550,7 @@ pub fn validate_historian_output(
     )
 }
 
-pub(super) fn validate_historian_output_for_run(
+pub fn validate_historian_output_for_run(
     text: &str,
     chunk: &HistorianChunk,
     prior_compartments: &[StoredCompartmentRange],
@@ -733,7 +733,7 @@ pub(super) fn validate_historian_output_for_run(
             keep
         })
         .collect();
-    tracing::info!(
+    tracing::info!(target: "mc_module::summary::validate",
         publication_id = send.map(|send| send.publication_id.as_str()),
         run_attempt = send.map(|send| send.run_attempt),
         facts_in_reply = fact_counts.in_reply,
@@ -1981,7 +1981,7 @@ mod tests {
 
     #[test]
     fn validate_golden_matches_typescript_oracle() {
-        let raw = include_str!("../../testdata/validate-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/validate-golden.json");
         let cases: Vec<GoldenCase> = typescript_golden(raw, "parse validate golden");
         assert!(!cases.is_empty(), "empty validate golden");
 
@@ -2029,7 +2029,7 @@ mod tests {
     /// (regenerate with `bun crates/mc-module/gen/gen-historian-parse-golden.ts`).
     #[test]
     fn parse_golden_matches_typescript_parser() {
-        let raw = include_str!("../../testdata/historian-parse-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/historian-parse-golden.json");
         let cases: Vec<ParseGoldenCase> = typescript_golden(raw, "parse historian parse golden");
         assert!(!cases.is_empty(), "empty historian parse golden");
         // Collect every mismatching case so one run names all diverging labels.
@@ -2926,7 +2926,7 @@ full narrative
     #[test]
     fn published_fact_policy_matches_the_typescript_runners() {
         let golden: AnchorGolden = serde_json::from_str(include_str!(
-            "../../tests/fixtures/turn-one-anchor-goldens.json"
+            "../../../mc-module/tests/fixtures/turn-one-anchor-goldens.json"
         ))
         .expect("parse turn-one anchor goldens");
         assert!(golden.keep.len() >= 10);
@@ -3028,7 +3028,7 @@ full narrative
     #[test]
     fn turn_one_anchor_goldens_match_the_typescript_publisher() {
         let golden: AnchorGolden = serde_json::from_str(include_str!(
-            "../../tests/fixtures/turn-one-anchor-goldens.json"
+            "../../../mc-module/tests/fixtures/turn-one-anchor-goldens.json"
         ))
         .expect("parse turn-one anchor goldens");
         assert!(!golden.cases.is_empty());
@@ -3106,9 +3106,10 @@ full narrative
     /// do (gen/gen-turn-one-anchor-ranges.ts).
     #[test]
     fn multi_range_anchors_match_the_typescript_publisher() {
-        let golden: RangeGoldens =
-            serde_json::from_str(include_str!("../../testdata/turn-one-anchor-ranges.json"))
-                .expect("parse turn-one anchor range goldens");
+        let golden: RangeGoldens = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/turn-one-anchor-ranges.json"
+        ))
+        .expect("parse turn-one anchor range goldens");
         assert!(golden.cases.len() >= 10);
         for case in &golden.cases {
             let (compartment, ranges, content) = split_fact_anchor_prefix(&case.line);
@@ -3223,9 +3224,10 @@ full narrative
     fn anchor_fuzz_mismatches(
         portable_only: bool,
     ) -> (Vec<String>, Vec<String>, Vec<String>, usize) {
-        let corpus: AnchorFuzzCorpus =
-            serde_json::from_str(include_str!("../../testdata/turn-one-anchor-fuzz.json"))
-                .expect("parse turn-one anchor fuzz corpus");
+        let corpus: AnchorFuzzCorpus = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/turn-one-anchor-fuzz.json"
+        ))
+        .expect("parse turn-one anchor fuzz corpus");
         assert!(corpus.lines.len() >= 400 && corpus.documents.len() >= 80);
         let mut parsed_mismatches = Vec::new();
         let mut resolved_mismatches = Vec::new();

@@ -311,6 +311,8 @@ mod tests {
             root.join("../mc-db/src"),
             root.join("../mc-ports/src"),
             root.join("../mc-search/src"),
+            root.join("../mc-view/src"),
+            root.join("../mc-summary/src"),
             module.join("src"),
             module.join("tests"),
         ];

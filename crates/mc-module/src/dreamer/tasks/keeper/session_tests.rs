@@ -814,8 +814,7 @@ async fn a_spending_limit_releases_the_plan_only_before_the_first_step() {
             .unwrap()
             .remove(0);
         let reset = crate::memory_writes::now_ms() + 3_600_000;
-        let mut paused =
-            crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None);
+        let mut paused = crate::summary::spend_limit_fixture::paused(reset, None);
         let mut usage = cortexkit_role_llm_runner::usage::RunUsage::default();
         usage.steps = steps;
         paused.usage = Some(usage);

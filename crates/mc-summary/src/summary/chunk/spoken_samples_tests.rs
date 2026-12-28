@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 
 use super::{build_with, render_entry, Entry, Lines, PartBody, Role};
 
-const SUMS: &str = include_str!("../../../testdata/say-transcript-v1/SHA256SUMS");
-const BROCA: &str = include_str!("../../../testdata/say-transcript-v1/broca-head.json");
-const OPENCODE2: &str = include_str!("../../../testdata/say-transcript-v1/opencode2-head.json");
+const SUMS: &str = include_str!("../../../../mc-module/testdata/say-transcript-v1/SHA256SUMS");
+const BROCA: &str =
+    include_str!("../../../../mc-module/testdata/say-transcript-v1/broca-head.json");
+const OPENCODE2: &str =
+    include_str!("../../../../mc-module/testdata/say-transcript-v1/opencode2-head.json");
 
 #[test]
 fn say_transcript_sample_hashes_match_the_upstream_manifest() {

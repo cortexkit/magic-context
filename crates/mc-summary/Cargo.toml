@@ -1,0 +1,46 @@
+[package]
+name = "mc-summary"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+test-support = ["dep:mc-mock-runner", "dep:tempfile"]
+
+[dependencies]
+chrono = { workspace = true }
+cortexkit-compaction-view = { workspace = true }
+cortexkit-role-budget = "=0.1.23"
+cortexkit-role-compaction = { workspace = true }
+cortexkit-role-llm-runner = { workspace = true }
+cortexkit-role-routing = "=0.10.18"
+cortexkit-role-tool-provider = { workspace = true }
+cortexkit-tokens = { workspace = true }
+mc-base = { workspace = true }
+mc-db = { workspace = true }
+mc-mock-runner = { workspace = true, optional = true }
+mc-ports = { workspace = true }
+mc-search = { workspace = true }
+mc-tokenizer = { workspace = true }
+mc-view = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+cortexkit-project-identity = { workspace = true }
+mc-base = { workspace = true, features = ["test-support"] }
+mc-db = { workspace = true, features = ["test-support"] }
+mc-mock-runner = { workspace = true }
+mc-ports = { workspace = true, features = ["test-support"] }
+mc-search = { workspace = true, features = ["test-support"] }
+mc-view = { workspace = true, features = ["test-support"] }
+subc-protocol = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

@@ -4,10 +4,22 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use cortexkit_role_routing::report::Outcome;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+pub(crate) use super::lab_store::Case;
 use super::{lab_store, *};
+use crate::client::{Child, RunnerClient};
+use crate::context_db::ContextDb;
+use crate::routing::{self, Router};
+use crate::summary::account_wait::SendKind;
+use crate::summary::prompts::SummaryPrompts;
+use crate::summary::two_pass::turn_one;
 use crate::summary::two_pass::turn_two;
+use crate::summary::validate::validate_historian_output_for_run;
+use crate::summary::{chunk, fit};
+use cortexkit_role_compaction::read::{SessionRef, StepUsage};
+use serde_json::{json, Value};
+use std::time::Duration;
 
 const BENCH: &str = "mc-ladder-bench";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -15,15 +27,6 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 #[path = "lab_tests.rs"]
 mod tests;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Case {
-    pub(crate) session: String,
-    pub(crate) harness: String,
-    pub(crate) from: u64,
-    pub(crate) until: u64,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

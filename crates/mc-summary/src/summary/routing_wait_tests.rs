@@ -21,7 +21,7 @@ fn wait(detail: Value) -> Option<AccountWait> {
 
 #[tokio::test]
 async fn routing_account_wait_timed_all_inadequate_starts_no_run_or_attempt() {
-    let reset = super::super::super::account_wait::now_ms() + 20 * 60_000;
+    let reset = crate::summary::account_wait::now_ms() + 20 * 60_000;
     let mut client = Client::new(Answer::RefuseSendFinal);
     client.route_refusal = Some(refusal(json!({
         "reason": "all_inadequate", "reset_at_ms": reset

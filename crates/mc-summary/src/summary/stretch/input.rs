@@ -5,7 +5,7 @@ use crate::summary::render::SummaryBody;
 
 /// The exact text counted at cut, hashed in the store, and sent to the writer.
 /// The caller passes the summaries of the stretch in sequence order.
-pub(crate) fn writer_input(summaries: &[StoredCompartment]) -> String {
+pub fn writer_input(summaries: &[StoredCompartment]) -> String {
     let mut text = String::new();
     for piece in summaries.iter().filter_map(input_piece) {
         join_piece(&mut text, &piece);
@@ -43,6 +43,6 @@ pub(super) fn join_piece(text: &mut String, piece: &str) {
     text.push_str(piece);
 }
 
-pub(crate) fn fingerprint(input: &str) -> String {
+pub fn fingerprint(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }

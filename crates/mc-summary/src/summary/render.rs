@@ -25,7 +25,7 @@ use crate::context_db::StoredCompartment;
 
 #[path = "stretch/counts.rs"]
 mod undated;
-pub(crate) use undated::UndatedHistoryCounts;
+pub use undated::UndatedHistoryCounts;
 pub(super) use undated::{StretchText, UndatedSummary};
 
 /// Default history budget when a caller doesn't supply one.
@@ -188,7 +188,7 @@ pub(super) fn history_body(body: &str) -> String {
 
 /// Borrow the stored or renderer-owned text under the same body rules.
 #[derive(Clone, Copy)]
-pub(super) struct SummaryBody<'a> {
+pub struct SummaryBody<'a> {
     content: &'a str,
     tiers: [Option<&'a str>; 4],
     legacy: bool,
@@ -210,7 +210,7 @@ impl<'a> From<&'a StoredCompartment> for SummaryBody<'a> {
 }
 
 impl<'a> SummaryBody<'a> {
-    pub(super) fn is_no_content(self, title: &str) -> bool {
+    pub fn is_no_content(self, title: &str) -> bool {
         title.is_empty()
             && self.content.is_empty()
             && self.tiers.iter().all(|p| p.unwrap_or("").is_empty())
@@ -304,7 +304,7 @@ fn legacy_body_for_tier(content: &str, tier: u8) -> String {
 }
 
 /// Legacy compartments start at P3 if the body has a `U:` line, else P4.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn legacy_tier(c: &DecayRenderCompartment) -> u8 {
     legacy_tier_in(&c.content)
 }
@@ -433,7 +433,7 @@ struct CountsBySummary {
 /// differently (its days, or another summary at the same sequence after a
 /// revert) starts with no counts.
 #[derive(Debug, Default)]
-pub(crate) struct HistoryCounts(std::sync::Mutex<CountsBySummary>);
+pub struct HistoryCounts(std::sync::Mutex<CountsBySummary>);
 
 impl HistoryCounts {
     fn lock(&self) -> std::sync::MutexGuard<'_, CountsBySummary> {
@@ -488,14 +488,15 @@ impl HistoryCounts {
     }
 
     /// How many summaries have counts.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
         self.lock().entries.len()
     }
 }
 
 /// A rendered history block, with what it shows of each summary.
-pub(crate) struct RenderedHistory {
+pub struct RenderedHistory {
     pub text: String,
     /// For each shown summary: its index in the input, the tier it renders
     /// at (5 for a title, alone or under a day heading) and its tokens. A
@@ -533,7 +534,7 @@ pub(crate) const BODY_PLANS: usize = 6;
 /// counts, at most [`BODY_PLANS`] times; after that the oldest shown summary
 /// gives up one form at a time. The body therefore fits the budget, or is
 /// empty.
-pub(crate) fn render_history(
+pub fn render_history(
     compartments: &[DecayRenderCompartment],
     history_budget_tokens: f64,
     estimate_tokens: impl Fn(&str) -> usize,
@@ -1112,7 +1113,7 @@ pub(crate) mod tests {
         // fits. They exercise the v2 paraphrase path, legacy truncation and XML
         // escaping. The cases with several summaries pin the retired decay curve
         // and run against its test copy (`render_before_line.rs`).
-        let raw = include_str!("../../testdata/render-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/render-golden.json");
         let golden: RenderGolden = serde_json::from_str(raw).expect("parse render-golden.json");
         let mut checked = 0;
         for (n, case) in golden.cases.iter().enumerate() {

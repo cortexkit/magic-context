@@ -22,7 +22,10 @@ const SAMPLES: &str = "broca-send-awaits-v1";
 /// The `result` member of one captured body: what the runner answered inside
 /// the reply envelope, which the transport strips before `SendReply` sees it.
 fn answer(name: &str) -> Value {
-    let path = format!("{}/testdata/{SAMPLES}/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/testdata/{SAMPLES}/{name}",
+        env!("MC_MODULE_MANIFEST_DIR")
+    );
     let body: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path);
     body.get("result").cloned().unwrap_or(Value::Null)
@@ -216,7 +219,7 @@ fn send_awaits_started_active_follows_the_run_like_before() {
 #[test]
 fn send_awaits_bodies_match_their_published_hashes() {
     use sha2::{Digest, Sha256};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = std::path::Path::new(env!("MC_MODULE_MANIFEST_DIR"))
         .join("testdata")
         .join(SAMPLES);
     for line in std::fs::read_to_string(root.join("SHA256SUMS"))

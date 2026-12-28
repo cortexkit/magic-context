@@ -11,7 +11,7 @@ use cortexkit_role_llm_runner::send_status::SendStatusReply;
 fn answer(name: &str) -> Value {
     let path = format!(
         "{}/testdata/broca-vault-wait-v1/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
+        env!("MC_MODULE_MANIFEST_DIR")
     );
     let body: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path);

@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::memory_levels::Authority;
 use crate::memory_profile::{visibility::Reader, MemoryContext};
 
-pub(super) const PACK_DIGEST: &str = "memoryPackDigest";
+pub const PACK_DIGEST: &str = "memoryPackDigest";
 pub(super) const PACK_NAME: &str = "memoryPack";
-pub(super) const READER_DIGEST: &str = "memoryReaderDigest";
+pub const READER_DIGEST: &str = "memoryReaderDigest";
 pub(super) const REFUSED: &str = "memory_pack_refused";
 pub(super) const CHANGED: &str = "memory_pack_changed";
 
@@ -20,10 +20,10 @@ static CODING: LazyLock<(String, String)> = LazyLock::new(|| {
 });
 
 #[derive(Clone, Default)]
-pub(crate) struct Live(Arc<RwLock<Current>>);
+pub struct Live(Arc<RwLock<Current>>);
 
 impl Live {
-    pub(crate) fn update(&self, context: &MemoryContext, authority: Option<&Authority>) {
+    pub fn update(&self, context: &MemoryContext, authority: Option<&Authority>) {
         let next = Current::of_context(context, authority);
         let mut current = self.0.write().expect("live memory authority");
         *current = Current {
@@ -114,7 +114,7 @@ impl Current {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Expected {
+pub struct Expected {
     pub name: Option<String>,
     pub digest: Option<String>,
 }

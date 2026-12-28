@@ -120,9 +120,7 @@ impl RunnerClient for Client {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         let Some(text) = self.result.lock().unwrap().take() else {
             let reset = crate::summary::account_wait::now_ms() + 60 * 60_000;
-            return Ok(
-                crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None),
-            );
+            return Ok(crate::summary::spend_limit_fixture::paused(reset, None));
         };
         let mut result = RunResult::new("run", states::COMPLETED);
         // No usage: an accepted terminal reply alone is enough to count a

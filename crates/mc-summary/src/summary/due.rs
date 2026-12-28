@@ -284,7 +284,7 @@ struct Block {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Window {
+pub struct Window {
     identity: u64,
     base: u64,
     facts: Vec<Fact>,
@@ -299,7 +299,7 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn sync(
+    pub fn sync(
         &mut self,
         entries: &[Entry],
         identity: u64,
@@ -455,18 +455,11 @@ impl Window {
         index.checked_sub(1).map_or(0, |i| select(&self.facts[i]))
     }
 
-    pub(crate) fn prompt<'a>(&self, entries: &'a [Entry]) -> Option<&'a Entry> {
+    pub fn prompt<'a>(&self, entries: &'a [Entry]) -> Option<&'a Entry> {
         self.facts.last()?.prompt.map(|i| &entries[i])
     }
 
-    pub(crate) fn bounded(
-        &self,
-        entries: &[Entry],
-        from: u64,
-        tail: u64,
-        lift: bool,
-        cap: u64,
-    ) -> u64 {
+    pub fn bounded(&self, entries: &[Entry], from: u64, tail: u64, lift: bool, cap: u64) -> u64 {
         let raw_low = entries.partition_point(|entry| entry.ordinal < from);
         let mut present = entries[raw_low..]
             .iter()
@@ -584,7 +577,7 @@ impl Window {
             + members.saturating_sub(1) * counts.separator(counter)
     }
 
-    pub(crate) fn scan(
+    pub fn scan(
         &mut self,
         entries: &[Entry],
         from: u64,

@@ -14,7 +14,7 @@ mod store;
 pub use epoch::mark_stretch_rewrites;
 
 #[allow(unused_imports)]
-pub(crate) use {
+pub use {
     cut::cut_history_stretches,
     input::{fingerprint, writer_input},
     run::history_run,
@@ -24,9 +24,14 @@ pub(crate) use {
     },
 };
 
-pub mod lab;
-pub(crate) mod print;
-pub(crate) mod write;
+pub mod print;
+pub mod write;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use cut::cut_with;
+#[cfg(any(test, feature = "test-support"))]
+#[path = "cut_fixture_tests.rs"]
+pub mod cut_fixture;
 
 #[cfg(test)]
 mod cut_tests;

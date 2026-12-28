@@ -9,7 +9,7 @@ const CONCURRENT_WRITES: usize = 2;
 type Key = (String, String);
 
 #[derive(Default)]
-pub(crate) struct Queue(Mutex<State>);
+pub struct Queue(Mutex<State>);
 
 #[derive(Default)]
 struct State {
@@ -18,13 +18,13 @@ struct State {
     waiters: VecDeque<oneshot::Sender<Permit>>,
 }
 
-pub(crate) enum Admission<T, W> {
+pub enum Admission<T, W> {
     Ready(T),
     Wait(oneshot::Receiver<W>),
 }
 
 impl Queue {
-    pub(crate) fn key(self: &Arc<Self>, owner: &SessionRef) -> Admission<Lease, ()> {
+    pub fn key(self: &Arc<Self>, owner: &SessionRef) -> Admission<Lease, ()> {
         use std::collections::hash_map::Entry;
         let mut state = self.0.lock().unwrap();
         let key = (owner.harness.clone(), owner.session.clone());
@@ -45,8 +45,8 @@ impl Queue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn holds(&self, owner: &SessionRef) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holds(&self, owner: &SessionRef) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -54,8 +54,8 @@ impl Queue {
             .contains_key(&(owner.harness.clone(), owner.session.clone()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn key_waiters(&self, owner: &SessionRef) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_waiters(&self, owner: &SessionRef) -> usize {
         self.0
             .lock()
             .unwrap()
@@ -66,7 +66,7 @@ impl Queue {
             })
     }
 
-    pub(crate) fn permit(self: &Arc<Self>) -> Admission<Permit, Permit> {
+    pub fn permit(self: &Arc<Self>) -> Admission<Permit, Permit> {
         let mut state = self.0.lock().unwrap();
         if state.permits < CONCURRENT_WRITES {
             state.permits += 1;
@@ -94,7 +94,7 @@ impl Queue {
     }
 }
 
-pub(crate) struct Lease {
+pub struct Lease {
     queue: Arc<Queue>,
     key: Key,
 }
@@ -115,7 +115,7 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) struct Permit(Option<Arc<Queue>>);
+pub struct Permit(Option<Arc<Queue>>);
 
 impl Drop for Permit {
     fn drop(&mut self) {

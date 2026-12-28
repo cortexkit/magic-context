@@ -750,7 +750,7 @@ pub fn commit_revision(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn commit_revision_as(
+pub fn commit_revision_as(
     tx: &Transaction<'_>,
     decision: &Revision,
     plan: &Plan,
@@ -1085,3 +1085,7 @@ mod expiry_tests;
 #[cfg(test)]
 #[path = "applier_tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "applier_fixture_tests.rs"]
+pub mod test_support;

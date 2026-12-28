@@ -29,7 +29,7 @@ impl ReplyObject {
             .into_iter()
             .filter_map(|(used, name)| used.then_some(name))
             .collect();
-            tracing::info!(%model, rules = ?rules, "ck-mc: historian: recovered JSON reply framing");
+            tracing::info!(target: "mc_module::summary::reply_object", %model, rules = ?rules, "ck-mc: historian: recovered JSON reply framing");
         }
     }
 }
@@ -126,13 +126,15 @@ fn complete(body: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(&completed).ok()
 }
 
-#[cfg(test)]
-pub(super) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
+    #[cfg(test)]
     use super::*;
+    #[cfg(test)]
     use serde_json::json;
 
     #[derive(Debug, Clone, Copy)]
-    pub(crate) enum Shape {
+    pub enum Shape {
         TrailingText,
         JsonFrame,
         OpenFrame,
@@ -141,7 +143,7 @@ pub(super) mod tests {
     }
 
     impl Shape {
-        pub(crate) const ALL: [Self; 5] = [
+        pub const ALL: [Self; 5] = [
             Self::TrailingText,
             Self::JsonFrame,
             Self::OpenFrame,
@@ -149,7 +151,7 @@ pub(super) mod tests {
             Self::MissingBothBraces,
         ];
 
-        pub(crate) fn apply(self, reply: &str) -> String {
+        pub fn apply(self, reply: &str) -> String {
             match self {
                 Self::TrailingText => format!("{reply}</final"),
                 Self::JsonFrame => format!("\n```json\n{reply}\n```\n"),

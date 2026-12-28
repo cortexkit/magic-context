@@ -6,9 +6,6 @@ use sha2::{Digest, Sha256};
 use super::{attempt_on, states, AwaitParty, RunResult, RunStatus, Runner, SummaryError};
 use crate::summary::persistent_reasoning_corpus::{corpus, reply, sample};
 
-#[path = "persistent_reasoning_compaction_tests.rs"]
-mod compaction;
-
 const API_STATUS: &str = "api_deadline.run_status.json";
 const CHATGPT_STATUS: &str = "chatgpt.run_status.json";
 

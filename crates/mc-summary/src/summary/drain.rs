@@ -96,7 +96,7 @@ impl Drain {
         }
     }
 
-    pub(crate) fn in_failure_backoff(&self, now: i64) -> bool {
+    pub fn in_failure_backoff(&self, now: i64) -> bool {
         self.failure_at > 0 && self.failure_at <= now && now - self.failure_at < FAILURE_BACKOFF_MS
     }
 
@@ -161,7 +161,7 @@ impl Drain {
 
     /// The retry timer paid for waiting on a quiet chat whose transcript
     /// clock cannot advance. The reservation accounting and cap still apply.
-    pub(crate) fn reserve_wrapup_retry(&mut self, usage: &Usage, requested: u64) -> Reservation {
+    pub fn reserve_wrapup_retry(&mut self, usage: &Usage, requested: u64) -> Reservation {
         if !self.window_open(usage.now) {
             self.window_started_at = usage.now;
             self.spent = 0;
@@ -189,7 +189,7 @@ impl Drain {
         self.failure_at = now;
     }
 
-    pub(crate) fn clear_live_failure(&mut self, now: i64) {
+    pub fn clear_live_failure(&mut self, now: i64) {
         if self.in_failure_backoff(now) {
             self.failure_at = 0;
         }

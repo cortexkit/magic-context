@@ -392,9 +392,9 @@ pub struct CountCache {
     headers: std::collections::HashMap<String, u64>,
     separator: Option<u64>,
     recent_headers: std::collections::VecDeque<(String, u64)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub misses: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub header_misses: usize,
 }
 
@@ -441,7 +441,7 @@ impl CountCache {
                 let mut members = 0u64;
                 let header = block.header();
                 let mut tokens = self.headers.remove(&header).unwrap_or_else(|| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     {
                         self.header_misses += 1;
                     }
@@ -452,7 +452,7 @@ impl CountCache {
                     let key = (entry.ordinal, count_identity(entry));
                     let count = self.entry_counts.remove(&key).unwrap_or_else(|| {
                         render_entry(entry).map(|(_, parts, _, _)| {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             {
                                 self.misses += 1;
                             }
@@ -473,7 +473,7 @@ impl CountCache {
                 entries[low..high].iter().map(count_identity).collect(),
             );
             let count = self.counts.remove(&key).unwrap_or_else(|| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 {
                     self.misses += 1;
                 }
@@ -1033,7 +1033,7 @@ fn render_ordinary_entry(entry: &Entry) -> Option<(char, Vec<String>, Vec<String
 
 /// A reminder's transcript lines, including an empty list for notices the
 /// transcript omits. `None` leaves ordinary user text to the caller.
-pub(crate) fn notice_lines(entry: &Entry) -> Option<Vec<String>> {
+pub fn notice_lines(entry: &Entry) -> Option<Vec<String>> {
     if entry.role != Role::User || crate::neutral::has_verified_host_frames(entry) {
         return None;
     }
@@ -1142,7 +1142,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
 /// key argument or the key argument repeats it. Every one-line rendering of a
 /// tool call (the summarizer's lines, which plain `ctx_expand` shares, and
 /// the verbose `ctx_expand` preview) joins the two this way.
-pub(crate) fn with_description(description: &str, key: Option<String>) -> String {
+pub fn with_description(description: &str, key: Option<String>) -> String {
     match key {
         Some(key) if key != description => format!("{description} — {key}"),
         _ => description.to_owned(),
@@ -1151,7 +1151,7 @@ pub(crate) fn with_description(description: &str, key: Option<String>) -> String
 
 /// A shell call's command as a key argument: on one line, cut at
 /// [`COMMAND_ARG_MAX_UNITS`]. `None` when the call has no command or a blank one.
-pub(crate) fn command_arg(input: &Value) -> Option<String> {
+pub fn command_arg(input: &Value) -> Option<String> {
     input
         .get("command")
         .and_then(Value::as_str)
@@ -1585,8 +1585,10 @@ mod tests {
 
     #[test]
     fn speaks_for_vectors_label_one_bounded_line_never_user_evidence() {
-        let vectors: Value =
-            serde_json::from_str(include_str!("../../testdata/agent-relays.json")).unwrap();
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/agent-relays.json"
+        ))
+        .unwrap();
         for vector in vectors.as_array().unwrap() {
             for notice in [false, true] {
                 let mut relay = entry(
@@ -1625,8 +1627,10 @@ mod tests {
 
     #[test]
     fn relayed_wake_vectors_retain_attribution_without_creating_user_evidence() {
-        let vectors: Value =
-            serde_json::from_str(include_str!("../../testdata/relayed-wakes.json")).unwrap();
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/relayed-wakes.json"
+        ))
+        .unwrap();
         let expand = |value: &str| {
             let mut value = value.to_owned();
             for (key, replacement) in vectors["replacements"].as_object().unwrap() {

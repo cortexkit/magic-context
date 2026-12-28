@@ -20,29 +20,29 @@ const CLOCK_CHECK: Duration = Duration::from_secs(60);
 /// stand still while the computer sleeps, so after some nights it would be
 /// days behind.
 #[derive(Clone)]
-pub(crate) struct Clock(Arc<dyn Fn() -> i64 + Send + Sync>);
+pub struct Clock(Arc<dyn Fn() -> i64 + Send + Sync>);
 
 impl Clock {
-    pub(crate) fn new(wall: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+    pub fn new(wall: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         Self(Arc::new(wall))
     }
 
     /// A clock that starts at `epoch_ms` and passes as tokio's does, so a test
     /// that moves tokio's paused clock moves stored times with it.
-    #[cfg(test)]
-    pub(crate) fn with_tokio(epoch_ms: i64) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_tokio(epoch_ms: i64) -> Self {
         let start = tokio::time::Instant::now();
         Self::new(move || epoch_ms.saturating_add(start.elapsed().as_millis() as i64))
     }
 
-    pub(crate) fn now(&self) -> i64 {
+    pub fn now(&self) -> i64 {
         (self.0)()
     }
 
     /// Wait until the clock reads `epoch_ms`. Tokio's clock stands still while
     /// the computer sleeps, so one sleep over the whole wait would end late by
     /// as long as the computer slept.
-    pub(crate) async fn reach(&self, epoch_ms: i64) {
+    pub async fn reach(&self, epoch_ms: i64) {
         loop {
             let left = epoch_ms.saturating_sub(self.now());
             if left <= 0 {
@@ -53,13 +53,13 @@ impl Clock {
     }
 }
 
-pub(crate) struct Plan {
-    pub(crate) model: String,
-    pub(crate) budget: u64,
-    pub(crate) summaries: Summaries,
+pub struct Plan {
+    pub model: String,
+    pub budget: u64,
+    pub summaries: Summaries,
 }
 
-pub(crate) enum Checked {
+pub enum Checked {
     Empty,
     Wait(i64),
     Due {
@@ -68,12 +68,7 @@ pub(crate) enum Checked {
     },
 }
 
-pub(crate) fn check(
-    db: &ContextDb,
-    owner: &SessionRef,
-    plan: &Plan,
-    now: i64,
-) -> Result<Checked, String> {
+pub fn check(db: &ContextDb, owner: &SessionRef, plan: &Plan, now: i64) -> Result<Checked, String> {
     let (harness, session) = (&owner.harness, &owner.session);
     crate::summary::stretch::guard_history_stretch_fingerprints(db, harness, session)?;
     cut_history_stretches(db, harness, session, now)?;
@@ -122,12 +117,12 @@ fn current_input(stretch: &HistoryStretch, summaries: &[StoredCompartment]) -> O
     (fingerprint(&input) == stretch.input_fingerprint).then_some(input)
 }
 
-pub(crate) struct ChildOptions {
-    pub(crate) harness: Option<String>,
-    pub(crate) project_root: Option<String>,
-    pub(crate) project: Option<String>,
-    pub(crate) agent_id: Option<String>,
-    pub(crate) keep_subagents: bool,
+pub struct ChildOptions {
+    pub harness: Option<String>,
+    pub project_root: Option<String>,
+    pub project: Option<String>,
+    pub agent_id: Option<String>,
+    pub keep_subagents: bool,
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 //! Produce and validate a stretch text without publishing a history view.
 
-pub(crate) mod child;
-pub(crate) mod queue;
-pub(crate) mod reply;
-pub(crate) mod schedule;
-pub(crate) mod store;
+pub mod child;
+pub mod queue;
+pub mod reply;
+pub mod schedule;
+pub mod store;
 
 #[cfg(test)]
 mod child_tests;

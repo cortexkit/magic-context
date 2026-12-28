@@ -12,7 +12,7 @@ use super::HistoryStretch;
 
 /// The gapless prefix due for stretch texts. Both inputs are in sequence order;
 /// the summaries include the uncut tail, which also affects what the line shows.
-pub(crate) fn history_run<'a>(
+pub fn history_run<'a>(
     stretches: &'a [HistoryStretch],
     summaries: &[StoredCompartment],
     budget: f64,

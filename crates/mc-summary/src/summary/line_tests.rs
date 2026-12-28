@@ -25,26 +25,7 @@ impl Costs for Table {
     }
 }
 
-/// A small deterministic generator (splitmix64), so every run sees the same
-/// sessions.
-pub(super) struct Random(u64);
-
-impl Random {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    /// A number in `low..=high`.
-    pub fn between(&mut self, low: u64, high: u64) -> u64 {
-        low + self.next() % (high - low + 1)
-    }
-}
+pub(super) use super::line_fixture_tests::Random;
 
 /// A generated session: scores, days and costs shaped like real ones (the
 /// sizes of the forms in testdata/history-line-shape.json, a few summaries scored 90 or more, about
@@ -157,8 +138,10 @@ fn the_line_matches_the_lab_on_a_real_sessions_shape() {
     // token cost of each form) and what the reference calculation
     // (`export-shape.mjs`) chose for six budgets, with the floor on, scores as
     // stored and no day headings.
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("../../testdata/history-line-shape.json")).unwrap();
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/history-line-shape.json"
+    ))
+    .unwrap();
     assert_eq!(fixture.rows.len(), 3782);
     assert_eq!(fixture.expected.len(), 6);
     let summaries: Vec<Summary> = fixture
@@ -672,8 +655,10 @@ fn stopping_the_sums_early_changes_nothing_on_the_lab_session() {
     struct Fixture {
         rows: Vec<Row>,
     }
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("../../testdata/history-line-shape.json")).unwrap();
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/history-line-shape.json"
+    ))
+    .unwrap();
     let summaries: Vec<Summary> = fixture
         .rows
         .iter()
@@ -800,8 +785,10 @@ fn the_lab_sessions_floor_on_the_reference_scale_is_pinned() {
     struct Fixture {
         rows: Vec<Row>,
     }
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("../../testdata/history-line-shape.json")).unwrap();
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/history-line-shape.json"
+    ))
+    .unwrap();
     let summaries: Vec<Summary> = fixture
         .rows
         .iter()
@@ -930,8 +917,10 @@ fn filling_on_the_lab_session_adds_only_the_newest_hidden_titles() {
     struct Fixture {
         rows: Vec<Row>,
     }
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("../../testdata/history-line-shape.json")).unwrap();
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../mc-module/testdata/history-line-shape.json"
+    ))
+    .unwrap();
     let summaries: Vec<Summary> = fixture
         .rows
         .iter()

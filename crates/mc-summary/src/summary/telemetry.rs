@@ -17,7 +17,7 @@ use super::validate::ValidatedChunk;
 use crate::search::background::HistorianWriter;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Record(Arc<Mutex<Pending>>);
+pub struct Record(Arc<Mutex<Pending>>);
 
 #[derive(Debug)]
 struct Pending {
@@ -129,7 +129,7 @@ impl Pass {
 }
 
 impl Record {
-    pub(crate) fn start(
+    pub fn start(
         writer: HistorianWriter,
         owner: SessionRef,
         trigger: Option<&'static str>,
@@ -313,7 +313,7 @@ impl Record {
         });
     }
 
-    pub(crate) fn stretch_stopped(&self) {
+    pub fn stretch_stopped(&self) {
         self.update(|run| {
             run.status = "stopped";
             run.reason = None;
@@ -322,18 +322,18 @@ impl Record {
 
     /// A stretch may wait for SQLite after its model work is done. Its run
     /// record keeps the model's timing, not the time spent retrying the save.
-    pub(crate) fn seal_stretch_timing(&self) {
+    pub fn seal_stretch_timing(&self) {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .seal_timing();
     }
 
-    pub(crate) fn stretch_rewrite_stored(&self) {
+    pub fn stretch_rewrite_stored(&self) {
         self.update(|run| run.stretch_rewrite = true);
     }
 
-    pub(crate) fn ended_early(&self, error: Option<&SummaryError>) {
+    pub fn ended_early(&self, error: Option<&SummaryError>) {
         self.update(|run| {
             (run.status, run.reason) = match error {
                 None => ("noop", None),
@@ -390,11 +390,11 @@ impl Record {
         });
     }
 
-    pub(crate) fn stale(&self) {
+    pub fn stale(&self) {
         self.update(|run| run.reason = Some("transcript_changed"));
     }
 
-    pub(crate) fn published(
+    pub fn published(
         &self,
         validated: &ValidatedChunk,
         ids: &[i64],
@@ -487,7 +487,7 @@ fn chars(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
+pub fn summary_error_class(error: &SummaryError) -> &'static str {
     match error {
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
@@ -611,8 +611,8 @@ impl Finished {
 }
 
 /// Keep all invocation fields except the row's own id and its clocks.
-#[cfg(test)]
-pub(crate) fn first_invocation(
+#[cfg(any(test, feature = "test-support"))]
+pub fn first_invocation(
     db: &crate::context_db::ContextDb,
     owner: &SessionRef,
 ) -> serde_json::Value {

@@ -1402,8 +1402,7 @@ async fn a_run_ended_for_full_capacity_is_a_wait_not_a_failed_model() {
 /// starts while its cancel is unanswered.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_cancel_of_a_spend_limited_run_ends_the_task_run() {
-    let paused =
-        crate::summary::run::run_awaits_tests::spend_limit_tests::paused(now_ms() + 60_000, None);
+    let paused = crate::summary::spend_limit_fixture::paused(now_ms() + 60_000, None);
     let mut client = Client::new(&["p/a", "p/b"], &[Ends::Result(Box::new(paused))]);
     client.status = Some(RunStatus::new(states::PAUSED));
     client.cancel_delay = Some(Duration::from_secs(10));
@@ -1415,9 +1414,9 @@ async fn an_unanswered_cancel_of_a_spend_limited_run_ends_the_task_run() {
 }
 
 fn spend_limited(reset: i64) -> Ends {
-    Ends::Result(Box::new(
-        crate::summary::run::run_awaits_tests::spend_limit_tests::paused(reset, None),
-    ))
+    Ends::Result(Box::new(crate::summary::spend_limit_fixture::paused(
+        reset, None,
+    )))
 }
 
 #[tokio::test(start_paused = true)]
@@ -1485,9 +1484,13 @@ async fn a_task_run_waits_when_all_routes_it_may_try_are_spend_limited() {
 #[tokio::test(start_paused = true)]
 async fn a_send_refused_at_a_spending_limit_goes_to_another_route() {
     let mut client = Client::new(&["metered/m", "subscription/m"], &[Ends::Reply("ok")]);
-    client.send_errors.get_mut().unwrap().push_back(
-        crate::summary::run::run_awaits_tests::spend_limit_tests::refused(now_ms() + 60_000),
-    );
+    client
+        .send_errors
+        .get_mut()
+        .unwrap()
+        .push_back(crate::summary::spend_limit_fixture::refused(
+            now_ms() + 60_000,
+        ));
     let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
     assert_eq!(reply.model.provider, "subscription");
     assert!(client.cancels.lock().unwrap().is_empty());

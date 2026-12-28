@@ -7,7 +7,7 @@ use cortexkit_role_llm_runner::send::SendReply;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub(crate) struct Client {
+pub struct Client {
     pub declares: bool,
     pub temperature: bool,
     pub refuse_temperature: bool,
@@ -109,6 +109,7 @@ impl RunnerClient for Client {
     }
 }
 
+#[cfg(test)]
 fn child() -> Child {
     Child {
         session: SessionRef::new("session-class-test", "mock", "summary-child"),
@@ -148,7 +149,8 @@ async fn creating_summary_send_is_labelled_only_for_a_declaring_runner() {
             // Pin the legacy bytes independently of the new request builder.
             assert_eq!(
                 serde_json::to_string(request).unwrap(),
-                include_str!("../../testdata/summary-creating-send-0.8.36.json").trim_end()
+                include_str!("../../../mc-module/testdata/summary-creating-send-0.8.36.json")
+                    .trim_end()
             );
         }
     }

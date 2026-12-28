@@ -662,9 +662,10 @@ mod tests {
     /// check, operand for operand (gen/gen-revision-gates.ts).
     #[test]
     fn gates_match_the_plugin() {
-        let vectors: Vectors =
-            serde_json::from_str(include_str!("../../../testdata/revision-gates.json"))
-                .expect("parse the gate vectors");
+        let vectors: Vectors = serde_json::from_str(include_str!(
+            "../../../../mc-module/testdata/revision-gates.json"
+        ))
+        .expect("parse the gate vectors");
         assert!(vectors.cases.len() >= 15);
         for case in &vectors.cases {
             let sources: Vec<Source> = case

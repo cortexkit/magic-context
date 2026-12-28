@@ -31,8 +31,8 @@ pub struct PrintedStretch {
 
 /// Decide which stretches are due without dates, once per fold. The wrapper
 /// can tighten the budget on retry, changing only the printed prefix and forms.
-pub(crate) struct Run<'a> {
-    pub(crate) due: &'a [HistoryStretch],
+pub struct Run<'a> {
+    pub due: &'a [HistoryStretch],
     budget: f64,
     printed_once: bool,
     /// Where the counts of the stretches' texts are kept between folds.
@@ -40,7 +40,7 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub(crate) fn new(
+    pub fn new(
         stretches: &'a [HistoryStretch],
         summaries: &[StoredCompartment],
         local_budget: f64,
@@ -57,7 +57,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    pub(crate) fn without_stretches(local_budget: f64) -> Self {
+    pub fn without_stretches(local_budget: f64) -> Self {
         Self {
             due: &[],
             budget: line::effective_budget(local_budget),
@@ -66,8 +66,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_due_stretches_for_test(due: &'a [HistoryStretch], budget: f64) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_due_stretches_for_test(due: &'a [HistoryStretch], budget: f64) -> Self {
         Self {
             due,
             budget,
@@ -76,7 +76,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    pub(crate) fn checked(mut self, summaries: &[StoredCompartment]) -> Self {
+    pub fn checked(mut self, summaries: &[StoredCompartment]) -> Self {
         let matching = self
             .due
             .iter()
@@ -99,22 +99,22 @@ impl<'a> Run<'a> {
     }
 }
 
-pub(crate) struct FoldedHistory {
-    pub(crate) block: String,
+pub struct FoldedHistory {
+    pub block: String,
     /// Indices into the full input, including summaries with no content.
-    pub(crate) summary_items: Vec<(usize, u8, u64)>,
-    pub(crate) printed_stretches: Vec<PrintedStretch>,
+    pub summary_items: Vec<(usize, u8, u64)>,
+    pub printed_stretches: Vec<PrintedStretch>,
     pub(crate) printed_once: bool,
     /// The joined stretch text's count, for the offline history replay.
     #[allow(dead_code)]
-    pub(crate) printed_tokens: usize,
+    pub printed_tokens: usize,
     /// The offline history replay flags a fold with no budget for the rest.
     #[allow(dead_code)]
-    pub(crate) no_rest_budget: bool,
+    pub no_rest_budget: bool,
 }
 
 /// Render with the same effective local budget used to compute `run`.
-pub(crate) fn render_fold(
+pub fn render_fold(
     rows: &[StoredCompartment],
     counter: Counter,
     counts: &HistoryCounts,

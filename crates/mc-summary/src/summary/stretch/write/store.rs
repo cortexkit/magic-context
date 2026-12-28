@@ -16,16 +16,16 @@ const REWRITE_ATTEMPT_LIMIT: i64 = 6;
 /// this long at first and doubles while the writer keeps failing to deliver,
 /// up to [`MAX_UNDELIVERED_RETRY_MS`], so an outage does not cost a
 /// selection and a send every five minutes for hours.
-pub(crate) const FIRST_UNDELIVERED_RETRY_MS: i64 = FIRST_RETRY_MS;
-pub(crate) const MAX_UNDELIVERED_RETRY_MS: i64 = 60 * 60 * 1_000;
+pub const FIRST_UNDELIVERED_RETRY_MS: i64 = FIRST_RETRY_MS;
+pub const MAX_UNDELIVERED_RETRY_MS: i64 = 60 * 60 * 1_000;
 
-pub(super) enum Selection<'a> {
+pub enum Selection<'a> {
     Empty,
     Wait(i64),
     Due(&'a HistoryStretch),
 }
 
-pub(super) fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Selection<'_> {
+pub fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Selection<'_> {
     // First writes fill gaps in the printable history. Even a first write
     // in backoff takes priority over replacing a text the session can read.
     if let Some(stretch) = run.iter().find(|stretch| !stretch.has_text()) {
@@ -52,7 +52,7 @@ pub(super) fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Saved {
+pub enum Saved {
     Refused,
     FirstWrite,
     Rewrite,
@@ -63,7 +63,7 @@ pub(crate) enum Saved {
 /// gone, now covers different summaries (its input fingerprint changed), or
 /// no longer owes a text.
 #[cfg(any(unix, test))]
-pub(crate) fn commit(
+pub fn commit(
     db: &ContextDb,
     harness: &str,
     session: &str,
@@ -85,7 +85,7 @@ pub(crate) fn commit(
 
 /// Store a write's result, with `undelivered_retry_ms` as the wait before retrying a
 /// write that never reached a model ([`WriteOutcome::NotAnAttempt`]).
-pub(crate) fn save(
+pub fn save(
     db: &ContextDb,
     harness: &str,
     session: &str,
@@ -200,7 +200,7 @@ pub(crate) fn save(
     if let Some((stretch_index, attempts)) =
         exhausted.filter(|_| !matches!(outcome, WriteOutcome::Stopped { .. }))
     {
-        tracing::warn!(
+        tracing::warn!(target: "mc_module::summary::stretch::write::store",
             session = %session,
             harness = %harness,
             stretch_index,

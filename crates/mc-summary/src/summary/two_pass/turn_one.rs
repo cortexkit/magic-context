@@ -21,7 +21,7 @@ pub fn parse_reply(text: &str) -> Option<String> {
     parse_reply_for_model(text, None)
 }
 
-pub(in crate::summary) fn parse_reply_for_model(text: &str, model: Option<&str>) -> Option<String> {
+pub fn parse_reply_for_model(text: &str, model: Option<&str>) -> Option<String> {
     let reply = reply_object::read(text).ok()?;
     let result = reply.fields.get("result")?;
     if result.get("step")?.as_str()? != "turn_one" {
@@ -347,7 +347,7 @@ pub(in crate::summary) fn allocate_for_owner(
 /// Where a first turn's send record is kept, so the run's id is written
 /// into it as soon as the runner names the run.
 #[derive(Clone, Copy)]
-pub(crate) struct Dispatch<'a> {
+pub struct Dispatch<'a> {
     pub db: &'a crate::context_db::ContextDb,
     pub stage_key: &'a str,
     /// The options the reply will be validated with: part of the identity
@@ -378,7 +378,7 @@ impl Dispatch<'_> {
         if let Err(error) = self.db.with_connection(|conn| {
             dispatched(conn, self.stage_key, child, run_id, send_digest, sent)
         }) {
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::summary::two_pass::turn_one",
                 stage = %self.stage_key,
                 %error,
                 "ck-mc: historian: recording a first turn's run id failed"
@@ -545,7 +545,7 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
 }
 
 /// A random UUID v4 in its canonical text form.
-pub(in crate::summary) fn uuid() -> String {
+pub fn uuid() -> String {
     let bytes: [u8; 16] = rand_bytes();
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     format!(
@@ -575,9 +575,9 @@ fn rand_bytes() -> [u8; 16] {
     bytes
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "turn_one_fixture.rs"]
-pub(crate) mod fixture;
+pub mod fixture;
 
 #[cfg(test)]
 mod tests {

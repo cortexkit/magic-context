@@ -23,5 +23,7 @@ use mc_base::{
 };
 #[cfg(test)]
 use mc_db::memory_writes;
-use mc_db::{context_db, memory_categories, memory_profile, workspace};
+#[cfg(any(test, feature = "test-support"))]
+use mc_db::workspace;
+use mc_db::{context_db, memory_categories, memory_profile};
 use mc_ports::{clock_note, config};

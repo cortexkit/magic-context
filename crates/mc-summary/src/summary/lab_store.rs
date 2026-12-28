@@ -4,13 +4,21 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::lab::Case;
 use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub session: String,
+    pub harness: String,
+    pub from: u64,
+    pub until: u64,
+}
+
 #[derive(Serialize)]
-pub(super) struct Recorded {
+pub struct Recorded {
     id: i64,
     provider: Option<String>,
     model: Option<String>,
@@ -19,7 +27,7 @@ pub(super) struct Recorded {
     last_summary: Option<i64>,
 }
 
-pub(in crate::summary) fn open(path: &Path) -> Result<Connection, String> {
+pub fn open(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| error.to_string())?;
     conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
@@ -54,11 +62,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Case, Recorded)> {
     ))
 }
 
-pub(super) fn cases(
-    conn: &Connection,
-    count: usize,
-    per_session: usize,
-) -> rusqlite::Result<Vec<Case>> {
+pub fn cases(conn: &Connection, count: usize, per_session: usize) -> rusqlite::Result<Vec<Case>> {
     let mut statement = conn.prepare(&format!("{RUNS} ORDER BY h.created_at DESC, h.id DESC"))?;
     let mut rows = statement.query_map([], row)?;
     let mut counts = BTreeMap::new();
@@ -78,7 +82,7 @@ pub(super) fn cases(
     Ok(selected)
 }
 
-pub(super) fn recorded(conn: &Connection, case: &Case) -> rusqlite::Result<Option<Recorded>> {
+pub fn recorded(conn: &Connection, case: &Case) -> rusqlite::Result<Option<Recorded>> {
     conn.query_row(
         &format!(
             "{RUNS} AND h.session_id=?1 AND h.harness=?2 AND h.chunk_start_ordinal=?3
@@ -96,7 +100,7 @@ pub(super) fn recorded(conn: &Connection, case: &Case) -> rusqlite::Result<Optio
     .map(|value| value.map(|(_, run)| run))
 }
 
-pub(super) fn published(
+pub fn published(
     conn: &Connection,
     case: &Case,
     run: Option<&Recorded>,
@@ -111,11 +115,11 @@ pub(super) fn published(
         })?.collect()
 }
 
-pub(in crate::summary) const SNAPSHOT_MAX: u64 = 256 << 20;
+pub const SNAPSHOT_MAX: u64 = 256 << 20;
 
 /// Copy a project's runnable backlog, classification inputs and memory rows.
 /// The SQLite page cap includes indexes and full-text search shadow tables.
-pub(in crate::summary) fn snapshot(
+pub fn snapshot(
     path: &Path,
     project: &str,
     workspace: Option<&str>,
@@ -160,7 +164,7 @@ pub(in crate::summary) fn snapshot(
 }
 
 /// Add only the workspace the second turn will show, once there are facts.
-pub(super) fn add_workspace(db: &ContextDb, path: &Path, workspace: &str) -> Result<u64, String> {
+pub fn add_workspace(db: &ContextDb, path: &Path, workspace: &str) -> Result<u64, String> {
     with_source(db, path, SNAPSHOT_MAX, |tx| copy_workspace(tx, workspace))
 }
 

@@ -528,6 +528,8 @@ pub struct Reading {
 }
 
 impl Reading {
+    // A stopped scope has no error details; callers already use the stop reply.
+    #[allow(clippy::result_unit_err)]
     pub fn start() -> Result<Option<Self>, ()> {
         WORK.try_with(|work| {
             let mut state = work.sessions.0.lock().unwrap();

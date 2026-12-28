@@ -161,7 +161,7 @@ fn text_at(c: &DecayRenderCompartment, tier: u8) -> String {
 /// budget of zero or less renders the curve at pressure 1 with no guard.
 /// Returns the body and, for each shown summary, its input index, tier and
 /// tokens.
-pub(crate) fn render(
+pub fn render(
     compartments: &[DecayRenderCompartment],
     history_budget_tokens: f64,
     estimate_tokens: impl Fn(&str) -> usize,
@@ -278,7 +278,7 @@ mod tests {
         // The curve's tiers and pressure against the TypeScript reference grid
         // (`crates/mc-core/testdata/gen-golden.ts` in the 0.49 module at tag
         // v0.49.163).
-        let raw = include_str!("../../testdata/decay-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/decay-golden.json");
         let golden: Golden = serde_json::from_str(raw).expect("parse decay-golden.json");
         assert!(!golden.tier_cases.is_empty(), "empty tier grid");
         for c in &golden.tier_cases {
@@ -312,7 +312,7 @@ mod tests {
         // The render golden's cases with more than one summary, which the
         // curve decides. The single-summary cases run against the live
         // renderer in `render.rs`.
-        let raw = include_str!("../../testdata/render-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/render-golden.json");
         let golden: RenderGolden = serde_json::from_str(raw).expect("parse render-golden.json");
         let mut checked = 0;
         for (n, case) in golden.cases.iter().enumerate() {
@@ -351,14 +351,16 @@ mod tests {
             cases: Vec<DifferentialCase>,
         }
 
-        let shape: ShapeFixture =
-            serde_json::from_str(include_str!("../../testdata/decay-store-shape.json"))
-                .expect("parse redacted store shape");
+        let shape: ShapeFixture = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/decay-store-shape.json"
+        ))
+        .expect("parse redacted store shape");
         assert_eq!(shape.compartments.len(), 388);
         let compartments: Vec<_> = shape.compartments.iter().map(RawComp::to_render).collect();
-        let differential: DifferentialFixture =
-            serde_json::from_str(include_str!("../../testdata/decay-store-differential.json"))
-                .expect("parse TS differential table");
+        let differential: DifferentialFixture = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/decay-store-differential.json"
+        ))
+        .expect("parse TS differential table");
         assert_eq!(differential.cases.len(), 4);
 
         for case in &differential.cases {
@@ -415,7 +417,7 @@ mod tests {
     fn render_tight_golden_matches_reference_with_real_estimator() {
         // Budgets tight enough that the TypeScript renderer demoted
         // summaries oldest-first, counted with the real estimator.
-        let raw = include_str!("../../testdata/render-tight-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/render-tight-golden.json");
         let golden: RenderGolden = serde_json::from_str(raw).expect("parse render-tight-golden");
         assert!(!golden.cases.is_empty(), "empty tight render golden");
         for (n, case) in golden.cases.iter().enumerate() {

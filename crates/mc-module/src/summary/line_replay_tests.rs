@@ -534,8 +534,8 @@ const NON_LATIN: [&str; 24] = [
 ];
 
 fn realistic_in(count: usize, seed: u64, vocabulary: &[&str; 24]) -> Vec<StoredCompartment> {
-    let mut random = super::line_tests::Random::new(seed);
-    let text = |random: &mut super::line_tests::Random, tokens: u64| {
+    let mut random = super::line_fixture_tests::Random::new(seed);
+    let text = |random: &mut super::line_fixture_tests::Random, tokens: u64| {
         let words = random.between(tokens * 6 / 10, tokens * 14 / 10);
         (0..words)
             .map(|_| vocabulary[random.between(0, 23) as usize])
@@ -642,7 +642,7 @@ fn line_fold_time() {
         };
         for count in [500, 3_800] {
             for script in ["latin", "cjk", "newest 400 cjk", "sample rows latin"] {
-                let rows = super::render_line_tests::scripted_session(script, count, 1127);
+                let rows = super::render_line_fixture_tests::scripted_session(script, count, 1127);
                 let summaries = stored(&rows);
                 for budget in [30_000u64, 98_000] {
                     let first = best_of_3(&mut || {

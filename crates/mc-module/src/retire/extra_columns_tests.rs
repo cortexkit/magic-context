@@ -349,7 +349,7 @@ fn a_table_the_scrub_edits_is_never_declared_every_row_goes() {
     // With LF line ends whatever the checkout wrote.
     let source = concat!(
         include_str!("scrub.rs"),
-        include_str!("../summary/two_pass/closed_material.rs"),
+        include_str!("../../../mc-summary/src/summary/two_pass/closed_material.rs"),
     )
     .replace("\r\n", "\n");
     // The scrub's record of the chat's saved fact ids, keyed by the chat

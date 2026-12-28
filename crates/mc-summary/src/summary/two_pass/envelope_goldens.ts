@@ -5,7 +5,7 @@
  * reference the Rust port (`envelope.rs`) must match: how each reply parses,
  * and the exact prompt and fit for fixed facts.
  *
- *   bun crates/mc-module/src/summary/two_pass/envelope_goldens.ts [plugin root] > crates/mc-module/src/summary/two_pass/envelope_goldens.json
+ *   bun crates/mc-summary/src/summary/two_pass/envelope_goldens.ts [plugin root] > crates/mc-summary/src/summary/two_pass/envelope_goldens.json
  *
  * The plugin root defaults to this repository's `packages/plugin`; pass the
  * root of a checkout that carries the two-pass historian when this one does

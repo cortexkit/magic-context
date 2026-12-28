@@ -1,11 +1,13 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use cortexkit_role_llm_runner::wire::read_reply;
+#[cfg(test)]
 use serde::de::DeserializeOwned;
 
-pub(super) fn corpus(version: &str) -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+pub fn corpus(version: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("MC_MODULE_MANIFEST_DIR")).join(format!(
         "../../corpus-readonly/broca-persistent-reasoning-v{version}"
     ));
     match std::fs::metadata(&path) {
@@ -21,11 +23,12 @@ pub(super) fn corpus(version: &str) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn sample(dir: &Path, name: &str) -> Vec<u8> {
+pub fn sample(dir: &Path, name: &str) -> Vec<u8> {
     let path = dir.join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+#[cfg(test)]
 pub(super) fn reply<T: DeserializeOwned>(dir: &Path, name: &str) -> T {
     read_reply(&sample(dir, name))
         .unwrap_or_else(|error| panic!("{}: {error:?}", dir.join(name).display()))

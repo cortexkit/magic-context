@@ -164,8 +164,10 @@ pub fn reference_seeds() -> &'static [ReferenceSeed] {
     static SEEDS: std::sync::OnceLock<Vec<ReferenceSeed>> = std::sync::OnceLock::new();
     SEEDS
         .get_or_init(|| {
-            serde_json::from_str(include_str!("../../testdata/reference-seeds.json"))
-                .expect("parse reference-seeds.json")
+            serde_json::from_str(include_str!(
+                "../../../mc-module/testdata/reference-seeds.json"
+            ))
+            .expect("parse reference-seeds.json")
         })
         .as_slice()
 }
@@ -891,7 +893,7 @@ mod tests {
     #[test]
     fn content_language_directive_golden_matches_typescript_reference() {
         let golden: ContentLanguageGoldenFile = serde_json::from_str(include_str!(
-            "../../testdata/content-language-directive-golden.json"
+            "../../../mc-module/testdata/content-language-directive-golden.json"
         ))
         .expect("parse content-language-directive-golden.json");
         assert!(
@@ -972,7 +974,7 @@ mod tests {
         }
         assert_eq!(removed, 123, "TypeScript example fact anchors");
 
-        let raw = include_str!("../../testdata/historian-prompt-golden.json");
+        let raw = include_str!("../../../mc-module/testdata/historian-prompt-golden.json");
         let golden: GoldenFile =
             serde_json::from_str(raw).expect("parse historian-prompt-golden.json");
         assert!(!golden.seed_cases.is_empty(), "empty seed golden");

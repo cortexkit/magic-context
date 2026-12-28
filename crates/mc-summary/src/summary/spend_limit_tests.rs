@@ -3,39 +3,13 @@
 use super::super::never_ran_tests::{child, completed, direct_model};
 use super::*;
 use crate::summary::account_wait::{SpendHold, TEST_NOW_MS};
-use cortexkit_role_budget::{Period, RefuseReason, Scope, SpendLimit, SpendLimitReached};
-use cortexkit_role_llm_runner::run::{RunReason, RunStatus};
+use crate::summary::spend_limit_fixture::{paused, refused};
+use cortexkit_role_budget::RefuseReason;
+use cortexkit_role_llm_runner::run::RunStatus;
 
 const NOW: i64 = SAME_SEND_WAIT_NOW;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
-
-/// The limit that starts anew at `resets_at_ms`, as every answer names it.
-fn reached(resets_at_ms: i64, reason: Option<RefuseReason>) -> SpendLimitReached {
-    let mut limit = SpendLimit::new(
-        Scope::Overall,
-        Period::Day,
-        1_000_000_000,
-        1_000_000_000,
-        resets_at_ms as u64,
-    );
-    limit.reason = reason;
-    SpendLimitReached::new(limit)
-}
-
-/// `run.result` while the limit, which starts anew at `resets_at_ms`, holds.
-pub(crate) fn paused(resets_at_ms: i64, reason: Option<RefuseReason>) -> RunResult {
-    let mut paused = RunResult::new("r1", states::PAUSED);
-    paused.reason = Some(RunReason::SpendLimit.into());
-    paused.with_spend_limit(reached(resets_at_ms, reason).with_card_id("example-card"))
-}
-
-/// The refusal of a send that asked not to wait.
-pub(crate) fn refused(resets_at_ms: i64) -> ClientError {
-    let mut error = ClientError::refused(SPEND_LIMIT_REACHED, "the limit is reached");
-    error.detail = Some(serde_json::to_value(reached(resets_at_ms, None)).unwrap());
-    error
-}
 
 /// The end of a run whose send asked not to wait.
 fn ended_at(resets_at_ms: i64) -> RunResult {
@@ -395,7 +369,7 @@ async fn recorded_refusals_at_the_limit_hold_the_summary() {
     fn recorded<T: serde::de::DeserializeOwned>(name: &str) -> T {
         let path = format!(
             "{}/testdata/thalamus-refused-spend-limit-v1/{name}.reply.json",
-            env!("CARGO_MANIFEST_DIR")
+            env!("MC_MODULE_MANIFEST_DIR")
         );
         let body = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
         serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{path}: {error}"))
@@ -432,7 +406,7 @@ async fn model_runners_recorded_refusals_at_the_limit_hold_the_summary() {
     fn recorded(name: &str) -> Value {
         let path = format!(
             "{}/testdata/broca-refused-spend-limit-v1/{name}.json",
-            env!("CARGO_MANIFEST_DIR")
+            env!("MC_MODULE_MANIFEST_DIR")
         );
         let body = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
         serde_json::from_slice(&body).unwrap()

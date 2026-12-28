@@ -63,7 +63,7 @@ pub const MAX_ROUTING_WAIT_MS: i64 = 60 * 60 * 1000;
 const SPEND_LIMIT_RETRY_MS: i64 = 60 * 60 * 1000;
 const MAX_RESELECT_WAIT_MS: i64 = 15 * 60 * 1000;
 pub(super) const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
-pub(crate) const ROUTING_NOT_READY: &str = "routing_not_ready";
+pub const ROUTING_NOT_READY: &str = "routing_not_ready";
 /// How long to wait for a trusted model list when nothing says that a new
 /// one is already there. It can stay untrusted for hours.
 pub(super) const UNTRUSTED_LIST_WAIT: Duration = Duration::from_secs(60);
@@ -124,7 +124,7 @@ impl SendKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Party {
+pub enum Party {
     /// Also a spending limit ([`SpendHold`]): it holds runs back the same
     /// way. The party is saved with a wrap-up, and an older build can't read
     /// a saved state that names a party it doesn't know.
@@ -135,18 +135,18 @@ pub(crate) enum Party {
 
 /// A spending limit the person set holds the work back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SpendHold {
+pub struct SpendHold {
     /// When the limit starts anew, as the apps show it: later than the next
     /// try when that is more than an hour away.
-    pub(crate) ends_ms: i64,
+    pub ends_ms: i64,
     /// What the other computers spent could not be read, so the limit may
     /// not be reached at all.
-    pub(crate) totals_unsynced: bool,
+    pub totals_unsynced: bool,
 }
 
 /// What put the send on hold, independent of how the scheduler retries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause {
+pub enum Cause {
     AccountLimit,
     SpendLimit,
     SignIn,
@@ -183,21 +183,21 @@ pub struct AccountWait {
     /// run: the accounts had room again by then.
     pub at_ms: i64,
     pub send: SendKind,
-    pub(crate) cause: Cause,
+    pub cause: Cause,
     /// Present only when a runner refused an account, not when routing or a person is waiting.
     /// Boxed, as `no_model` is, to keep the errors that carry a wait small.
-    pub(crate) refusal: Option<Box<RunnerAccountRefusal>>,
+    pub refusal: Option<Box<RunnerAccountRefusal>>,
     /// An error ending that needs a person, with the runner's message.
-    pub(crate) person_ending: Option<String>,
+    pub person_ending: Option<String>,
     /// Routing waits because it has no model for the summary, with what it
     /// told the person. Only the run that asked routing first sets it.
-    pub(crate) no_model: Option<Box<NoModel>>,
+    pub no_model: Option<Box<NoModel>>,
     /// What the runner said about the spending limit that is the cause.
-    pub(crate) spend_limit: Option<Box<SpendHold>>,
+    pub spend_limit: Option<Box<SpendHold>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RunnerAccountRefusal {
+pub struct RunnerAccountRefusal {
     credential_id: Option<String>,
 }
 
@@ -223,7 +223,7 @@ fn awaits_person(run: &RunResult) -> bool {
 }
 
 impl AccountWait {
-    pub(crate) fn party(&self) -> Party {
+    pub fn party(&self) -> Party {
         match self.cause {
             Cause::AccountLimit | Cause::SpendLimit | Cause::PlacementChanged => Party::Account,
             Cause::SignIn => Party::Person,
@@ -237,12 +237,12 @@ impl AccountWait {
 
     /// The refusal came from an earlier spending approval no longer covering
     /// the request, not from an account limit or a model failure.
-    pub(crate) fn is_placement_changed(&self) -> bool {
+    pub fn is_placement_changed(&self) -> bool {
         self.cause == Cause::PlacementChanged
     }
 
     /// The spending limit that holds the work back, when that is the cause.
-    pub(crate) fn spend_limit(&self) -> Option<SpendHold> {
+    pub fn spend_limit(&self) -> Option<SpendHold> {
         self.spend_limit.as_deref().copied()
     }
 
@@ -250,7 +250,7 @@ impl AccountWait {
     /// the cause to show, because the person can lift it; of two limits, the
     /// one that ends first. The next try comes as soon as any of the routes
     /// may be ready.
-    pub(crate) fn or_sooner(mut self, other: Option<Self>) -> Self {
+    pub fn or_sooner(mut self, other: Option<Self>) -> Self {
         let Some(mut other) = other else {
             return self;
         };
@@ -273,7 +273,7 @@ impl AccountWait {
         self
     }
 
-    pub(crate) fn disable_route_change_retry(&mut self) {
+    pub fn disable_route_change_retry(&mut self) {
         if self.cause == Cause::InitialRouteUnavailable {
             self.cause = Cause::NoRoute;
         }
@@ -283,7 +283,7 @@ impl AccountWait {
     /// still starting, or the model list it chooses from is withdrawn. The
     /// caller can wait without counting a failure for the send that was never
     /// made.
-    pub(crate) fn of_routing_unready(
+    pub fn of_routing_unready(
         error: &routing::RouteError,
         send: SendKind,
         now_ms: i64,
@@ -319,7 +319,7 @@ impl AccountWait {
         })
     }
 
-    pub(crate) fn back_off_routing_retry(&mut self, prior_refusals: u8) {
+    pub fn back_off_routing_retry(&mut self, prior_refusals: u8) {
         let delay = self.until_ms.saturating_sub(self.at_ms);
         let backed_off = delay
             .saturating_mul(2_i64.saturating_pow(u32::from(prior_refusals)))
@@ -588,7 +588,7 @@ impl AccountWait {
 /// Account recovery for one summary or task batch, independent of ordinary
 /// model fallbacks. A new invocation after a wait starts with no refusals.
 #[derive(Default)]
-pub(crate) struct Reselect {
+pub struct Reselect {
     refused: Vec<RefusedRoute>,
     excluded: Option<String>,
 }
@@ -607,7 +607,7 @@ impl Reselect {
         })
     }
 
-    pub(crate) fn exclusions(&self, mut request: SelectRequest) -> SelectRequest {
+    pub fn exclusions(&self, mut request: SelectRequest) -> SelectRequest {
         if let Some(model) = &self.excluded {
             let exclude = request.exclude.get_or_insert_with(Vec::new);
             if !exclude.contains(model) {
@@ -619,7 +619,7 @@ impl Reselect {
 
     /// The caller has settled `refused`. An answer discarded without a send
     /// also needs settling; otherwise its decision can hold routing capacity.
-    pub(crate) async fn after_refusal<C: Router>(
+    pub async fn after_refusal<C: Router>(
         &mut self,
         client: &C,
         request: SelectRequest,
@@ -767,7 +767,7 @@ pub struct Waiting {
     pub refusal: AccountWait,
     /// An admitted run supersedes the sign-in indication. The scheduler may
     /// still need the old refusal to bound further emergency attempts.
-    pub(crate) retried: bool,
+    pub retried: bool,
     /// A run skipped because of this wait has been logged.
     pub skip_logged: bool,
     /// The newest message when a run last started inside this wait at
@@ -791,20 +791,20 @@ impl Waiting {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
-    pub(crate) static TEST_NOW_MS: i64;
-    pub(crate) static TEST_CLOCK: (i64, tokio::time::Instant);
+    pub static TEST_NOW_MS: i64;
+    pub static TEST_CLOCK: (i64, tokio::time::Instant);
 }
 
 /// The wall clock in milliseconds since the Unix epoch, the clock the
 /// runner's reset times use.
 pub fn now_ms() -> i64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok(now) = TEST_NOW_MS.try_with(|now| *now) {
         return now;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok(now) =
         TEST_CLOCK.try_with(|(epoch, start)| epoch + start.elapsed().as_millis() as i64)
     {

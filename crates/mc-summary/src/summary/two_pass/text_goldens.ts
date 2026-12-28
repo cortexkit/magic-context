@@ -4,7 +4,7 @@
  * Regenerate `text_goldens.json` from the TypeScript text rules, which are the reference
  * implementation the Rust port must match byte for byte:
  *
- *   bun crates/mc-module/src/summary/two_pass/text_goldens.ts > crates/mc-module/src/summary/two_pass/text_goldens.json
+ *   bun crates/mc-summary/src/summary/two_pass/text_goldens.ts > crates/mc-summary/src/summary/two_pass/text_goldens.json
  *
  * Run with `--check` to compare the committed file against the TypeScript output without
  * writing anything; it exits non-zero on any difference. The Rust test

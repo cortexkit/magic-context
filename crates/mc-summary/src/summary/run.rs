@@ -56,16 +56,16 @@ const TEMPERATURE: f64 = 0.1;
 /// of it thinking: Gemini 3.8 Flash on high used 36,111 tokens reasoning and
 /// 5,797 writing for a 180-message chunk, so a 32,000 cap cut the summary off
 /// before it began.
-pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
+pub const MAX_OUTPUT_TOKENS: u64 = 65_536;
 /// How long a run may take before it counts as failed.
-pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const CLEANUP_GRACE: Duration = Duration::from_secs(5);
-const TIMED_OUT: &str = "the run did not finish in time";
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub const CLEANUP_GRACE: Duration = Duration::from_secs(5);
+pub const TIMED_OUT: &str = "the run did not finish in time";
 const LIMITED_RUN_LEFT: &str =
     "a spending limit paused the run, and its cancellation was not confirmed";
 /// The model list is no longer trusted: the runner sent nothing, or routing
 /// chose nothing.
-pub(crate) const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
+pub const CATALOG_WITHDRAWN: &str = "catalog_withdrawn";
 /// In the runner contract since 0.10.56.
 const CREDENTIAL_VAULT_UNAVAILABLE: &str = "credential_vault_unavailable";
 /// What a child session's id adds to its parent's: each summarizer attempt
@@ -83,9 +83,9 @@ pub const KEPT_CHILD_DAYS: u32 = 7;
 #[derive(Clone, Debug)]
 pub struct Request {
     pub limits: crate::reads::Limits,
-    pub(crate) read_wait: crate::reads::ReadWaitHandle,
+    pub read_wait: crate::reads::ReadWaitHandle,
     pub session: SessionRef,
-    pub(crate) trigger: Option<&'static str>,
+    pub trigger: Option<&'static str>,
     /// Snapshot the child's route when the run starts. Later Setup updates
     /// affect the next run, never a child or continuation already in flight.
     pub child_harness: Option<String>,
@@ -126,11 +126,11 @@ pub struct Request {
     /// Set for a run that sends nothing: it follows the first turn an
     /// earlier module process sent for this session, by its run's id, and
     /// uses the answer as an ordinary run would ([`super::follow`]).
-    pub(crate) follow: Option<super::follow::Follow>,
+    pub follow: Option<super::follow::Follow>,
     /// The floor lift the session spent to start this run, if it spent one:
     /// kept with the run's send record, so a later process that gives the
     /// run up gives the lift back.
-    pub(crate) floor_lift: Option<super::two_pass::turn_one::FloorLift>,
+    pub floor_lift: Option<super::two_pass::turn_one::FloorLift>,
 }
 
 impl Request {
@@ -156,9 +156,9 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct Summarized {
     pub validated: ValidatedChunk,
-    pub(crate) telemetry: Option<super::telemetry::Record>,
+    pub telemetry: Option<super::telemetry::Record>,
     /// The raw messages this publication covers, before any change to a view.
-    pub(crate) source: PublicationSource,
+    pub source: PublicationSource,
     /// The first turn's send and publication record, stored with the
     /// summaries. `None` without a project or store.
     pub publication: Option<turn_one::Publication>,
@@ -168,18 +168,14 @@ pub struct Summarized {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PublicationSource {
-    pub(crate) from: u64,
-    pub(crate) until: u64,
+pub struct PublicationSource {
+    pub from: u64,
+    pub until: u64,
     entries: Vec<cortexkit_role_compaction::read::Cursor>,
 }
 
 impl PublicationSource {
-    pub(crate) fn new(
-        from: u64,
-        until: u64,
-        entries: &[cortexkit_role_compaction::read::Entry],
-    ) -> Self {
+    pub fn new(from: u64, until: u64, entries: &[cortexkit_role_compaction::read::Entry]) -> Self {
         Self {
             from,
             until,
@@ -197,7 +193,7 @@ impl PublicationSource {
         }
     }
 
-    pub(crate) fn matches(&self, entries: &[cortexkit_role_compaction::read::Entry]) -> bool {
+    pub fn matches(&self, entries: &[cortexkit_role_compaction::read::Entry]) -> bool {
         self.entries
             .iter()
             .map(|cursor| (cursor.ordinal, &cursor.mid, &cursor.digest))
@@ -212,7 +208,7 @@ impl PublicationSource {
 #[derive(Clone, Debug)]
 pub struct Continuation {
     pub child: Child,
-    pub(crate) telemetry: Option<super::telemetry::Record>,
+    pub telemetry: Option<super::telemetry::Record>,
     pub model: ModelRef,
     pub decision_id: String,
     pub output_tokens: u64,
@@ -231,7 +227,7 @@ pub struct Continuation {
 
 /// The summarizer's system prompt with `language`'s directive, which keeps
 /// the session's fact category tags (`categories`) in English.
-pub(crate) fn two_pass_system(
+pub fn two_pass_system(
     system: &str,
     language: Option<&str>,
     categories: &crate::memory_categories::Categories,
@@ -246,7 +242,7 @@ pub(crate) fn two_pass_system(
 }
 
 /// Transient provider errors retry this many times on the same model.
-pub(crate) const MAX_RETRIES: usize = 2;
+pub const MAX_RETRIES: usize = 2;
 /// A run reads at most this share of the summarizer's window of messages,
 /// within these bounds (`HISTORIAN_CHUNK_PERCENTAGE` in the plugin's
 /// `derive-budgets.ts`), before the prompt is fitted to the window.
@@ -255,19 +251,19 @@ const CHUNK_MIN_TOKENS: u64 = 8_000;
 const CHUNK_MAX_TOKENS: u64 = 50_000;
 /// After the first model routing picks fails, this many others are tried,
 /// each excluding the ones before it (the plugin's fallback models).
-pub(super) const MAX_FALLBACKS: usize = 2;
+pub const MAX_FALLBACKS: usize = 2;
 
 /// The model a summary runs on, as routing picked it.
-struct Target {
-    model: ModelRef,
-    decision_id: String,
-    output_tokens: u64,
+pub struct Target {
+    pub model: ModelRef,
+    pub decision_id: String,
+    pub output_tokens: u64,
     /// The route routing picked, which names the token counter.
-    route_key: String,
+    pub route_key: String,
 }
 
 impl Target {
-    fn model_json(&self) -> Value {
+    pub fn model_json(&self) -> Value {
         json!({
             "provider": self.model.provider,
             "model": self.model.model,
@@ -298,7 +294,7 @@ pub async fn run<C: RunnerClient + Router>(
     run_tracked(client, db, job, None).await
 }
 
-pub(crate) async fn run_tracked<C: RunnerClient + Router>(
+pub async fn run_tracked<C: RunnerClient + Router>(
     client: &C,
     db: Option<&ContextDb>,
     job: &Request,
@@ -510,7 +506,7 @@ async fn run_inner<C: RunnerClient + Router>(
             }
         };
         // Include the decision here so the runner's own route log can be matched.
-        tracing::info!(
+        tracing::info!(target: "mc_module::summary::run",
             session = %job.session.session,
             model = %answer.route.route_key(),
             runner = %job.session.runner,
@@ -862,7 +858,7 @@ impl SummaryError {
         Self::SessionStopped(Box::new(self))
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         matches!(self, Self::StoppedBeforeSend | Self::SessionStopped(_))
     }
 
@@ -882,7 +878,7 @@ impl SummaryError {
 
     /// Set when the run ended because routing had no model for it. A run that
     /// asked a model and then found no other ended because of that model.
-    pub(crate) fn no_model(&self) -> Option<&NoModel> {
+    pub fn no_model(&self) -> Option<&NoModel> {
         match self.bookkeeping() {
             Self::AccountWait(wait) => wait.no_model.as_deref(),
             Self::NoModel { refusal, .. } => Some(refusal),
@@ -899,7 +895,7 @@ impl SummaryError {
         }
     }
 
-    pub(crate) fn retry_delay(&self, retry: usize) -> Option<Duration> {
+    pub fn retry_delay(&self, retry: usize) -> Option<Duration> {
         if retry >= MAX_RETRIES {
             return None;
         }
@@ -917,7 +913,7 @@ impl SummaryError {
         Some(backoff(retry).max(floor))
     }
 
-    pub(crate) fn run_policy_error(&self) -> Option<&RunError> {
+    pub fn run_policy_error(&self) -> Option<&RunError> {
         match self {
             Self::RunFailed(failure) => failure.policy_error(),
             _ => None,
@@ -927,7 +923,7 @@ impl SummaryError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunFailure {
-    state: String,
+    pub state: String,
     error: Option<Box<RunError>>,
     reason: Option<String>,
 }
@@ -973,7 +969,7 @@ impl From<&str> for SummaryError {
 }
 
 /// Why one model did not produce a summary.
-pub(super) enum Failure {
+pub enum Failure {
     /// Nothing was sent to the model.
     NotSent(String),
     /// The model was asked and did not give a valid summary.
@@ -992,7 +988,7 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    pub(super) fn routing_outcome(&self, has_usage: bool) -> Outcome {
+    pub fn routing_outcome(&self, has_usage: bool) -> Outcome {
         match self {
             // An unavailable account, a person-owned wait or a prompt that
             // never reached its host says nothing against the route.
@@ -1007,7 +1003,7 @@ impl Failure {
     }
 }
 
-pub(super) async fn settle_route<C: Router>(
+pub async fn settle_route<C: Router>(
     client: &C,
     decision_id: &str,
     deadline: tokio::time::Instant,
@@ -1069,25 +1065,25 @@ impl From<SummaryError> for Failure {
 }
 
 /// How one model is asked.
-struct Call<'a> {
-    target: &'a Target,
-    child_harness: &'a str,
-    window: fit::Window,
-    deadline: tokio::time::Instant,
+pub struct Call<'a> {
+    pub target: &'a Target,
+    pub child_harness: &'a str,
+    pub window: fit::Window,
+    pub deadline: tokio::time::Instant,
     /// The system prompt, language directive included.
-    system: &'a str,
+    pub system: &'a str,
     /// The profile texts the system prompt came from.
-    prompts: &'a Arc<SummaryPrompts>,
+    pub prompts: &'a Arc<SummaryPrompts>,
     /// The earlier summaries the prompt shows as references.
-    references: &'a [ReferenceCompartment],
+    pub references: &'a [ReferenceCompartment],
     /// Keep the children this model is asked in ([`Model::keep_child`]).
-    keep_child: bool,
+    pub keep_child: bool,
     /// Where the children this model is asked in are attributed.
-    attribution: Option<crate::attribution::Attribution<'a>>,
+    pub attribution: Option<crate::attribution::Attribution<'a>>,
 }
 
 impl Call<'_> {
-    fn first_model(&self) -> Model<'_> {
+    pub fn first_model(&self) -> Model<'_> {
         Model {
             model: &self.target.model,
             decision_id: &self.target.decision_id,
@@ -1146,10 +1142,10 @@ pub(super) fn truncate_to(text: &str, budget: u64, counter: crate::count::Counte
     format!("{}{TRUNCATION_MARKER}", &text[..boundaries[best]])
 }
 
-struct BuiltTurnOne {
-    chunk: chunk::Chunk,
-    input: String,
-    prompt: String,
+pub struct BuiltTurnOne {
+    pub chunk: chunk::Chunk,
+    pub input: String,
+    pub prompt: String,
     /// The token budget the chunk's text was cut to.
     chunk_tokens: u64,
 }
@@ -1286,7 +1282,7 @@ pub(super) fn rebuild_turn_one(
 }
 
 /// Build the first turn before any send or publication can take place.
-fn build_turn_one(
+pub fn build_turn_one(
     job: &Request,
     entries: &[cortexkit_role_compaction::read::Entry],
     call: &Call<'_>,
@@ -1300,7 +1296,7 @@ fn build_turn_one(
     build_turn_one_with_budget(job, entries, call, requested)
 }
 
-fn build_turn_one_with_budget(
+pub fn build_turn_one_with_budget(
     job: &Request,
     entries: &[cortexkit_role_compaction::read::Entry],
     call: &Call<'_>,
@@ -1481,7 +1477,7 @@ async fn summarize_on<C: RunnerClient>(
                 .db
                 .with_connection(|conn| turn_one::supersede(conn, dispatch.stage_key))
             {
-                tracing::warn!(
+                tracing::warn!(target: "mc_module::summary::run",
                     stage = %dispatch.stage_key,
                     %error,
                     "ck-mc: historian: giving up a first turn's send record failed"
@@ -1665,7 +1661,7 @@ pub(super) fn use_reply(
     })
 }
 
-fn validation_inputs(
+pub fn validation_inputs(
     job: &Request,
     chunk: &chunk::Chunk,
 ) -> (Vec<StoredCompartmentRange>, ValidateOptions) {
@@ -1707,7 +1703,7 @@ pub(super) fn summary_run_id(child: &str) -> &str {
         .map_or(child, |(root, _)| root)
 }
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     super::account_wait::now_ms()
 }
 
@@ -2008,7 +2004,7 @@ async fn call<C: RunnerClient>(
 
 /// How a call in a summarizer child is made: the model routing picked and
 /// its decision, the output cap, the system prompt and the run's deadline.
-pub(crate) struct Model<'a> {
+pub struct Model<'a> {
     pub model: &'a ModelRef,
     pub decision_id: &'a str,
     pub output_tokens: u64,
@@ -2046,13 +2042,13 @@ pub(crate) struct Model<'a> {
 
 /// A fetch plan a child is created with, and how many model steps its run
 /// may take: each tool call needs a step after it.
-pub(crate) struct PlanRun {
+pub struct PlanRun {
     pub plan: Map<String, Value>,
     pub max_steps: u64,
 }
 
 /// A completed call's reply.
-pub(crate) struct Reply {
+pub struct Reply {
     pub text: String,
     /// The reply stopped at its output limit.
     pub length_capped: bool,
@@ -2064,7 +2060,7 @@ pub(crate) struct Reply {
 
 /// The run a send started, as it ended: completed with its reply, or
 /// stopped at its step limit.
-pub(crate) struct Ended {
+pub struct Ended {
     /// The runner's id for the send, usable for another read on this child.
     run_id: String,
     /// The completed run's reply. For a run stopped at its step limit, the
@@ -2082,11 +2078,11 @@ pub(crate) struct Ended {
 impl Ended {
     /// The reply of a run that completed. A run stopped at its step limit
     /// is the failure every caller saw before such runs were told apart.
-    pub(crate) fn completed(self) -> Result<Reply, SummaryError> {
+    pub fn completed(self) -> Result<Reply, SummaryError> {
         self.completed_with_id().map(|(reply, _)| reply)
     }
 
-    pub(crate) fn completed_with_id(self) -> Result<(Reply, String), SummaryError> {
+    pub fn completed_with_id(self) -> Result<(Reply, String), SummaryError> {
         self.failure.map_or(Ok((self.reply, self.run_id)), |error| {
             Err(SummaryError::RunFailed(error))
         })
@@ -2096,7 +2092,7 @@ impl Ended {
 /// Retry timing stays typed until the first-turn retry loop consumes it.
 /// Direct sends (turn two and fact checks) have no transient retry loop.
 #[derive(Debug)]
-pub(super) enum CallError {
+pub enum CallError {
     Summary(SummaryError),
     HostRefused(SummaryError),
     RetryAt { next_ms: u64, error: String },
@@ -2112,7 +2108,7 @@ impl CallError {
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         matches!(self, Self::Summary(error) if error.is_stopped())
     }
 
@@ -2141,8 +2137,8 @@ impl From<String> for CallError {
 /// run that ends other than `completed` is an error naming its state. A
 /// wait for an account or a person is [`SummaryError::AccountWait`], as is
 /// a caller-owned retry floor when this direct send cannot retry itself.
-#[cfg(test)]
-pub(crate) async fn send_and_wait<C: RunnerClient>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn send_and_wait<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2163,8 +2159,8 @@ pub(crate) async fn send_and_wait<C: RunnerClient>(
 /// [`send_and_wait`], with a run stopped at its step limit returned as
 /// such ([`Ended::step_capped`]) instead of as a failure, for a dreamer
 /// child with tools that is asked to answer once more when stopped.
-#[cfg(test)]
-pub(crate) async fn send_and_wait_stepped<C: RunnerClient>(
+#[cfg(any(test, feature = "test-support"))]
+pub async fn send_and_wait_stepped<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2178,9 +2174,9 @@ pub(crate) async fn send_and_wait_stepped<C: RunnerClient>(
 /// What an experiment can prove about its send, independently of whether it
 /// received a terminal result. Aggregate usage may have come from an earlier poll.
 #[derive(Default)]
-pub(crate) struct ObservedSend {
-    pub(super) bench_request: Option<Value>,
-    pub(super) bench_terminal: Option<Value>,
+pub struct ObservedSend {
+    pub bench_request: Option<Value>,
+    pub bench_terminal: Option<Value>,
     pub accepted: bool,
     pub run_id: Option<String>,
     pub submission_id: Option<String>,
@@ -2206,9 +2202,7 @@ struct LabSend {
 }
 
 impl ObservedSend {
-    pub(crate) fn for_keeper(
-        tier: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
-    ) -> Self {
+    pub fn for_keeper(tier: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>) -> Self {
         let mut send = if tier.is_some() {
             Self::for_dreamer_lab(tier)
         } else {
@@ -2218,7 +2212,7 @@ impl ObservedSend {
         send
     }
 
-    pub(crate) fn for_dreamer_lab(
+    pub fn for_dreamer_lab(
         requested: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
     ) -> Self {
         Self {
@@ -2230,17 +2224,17 @@ impl ObservedSend {
         }
     }
 
-    pub(crate) fn lab_service_tier_applied(&self) -> Option<&str> {
+    pub fn lab_service_tier_applied(&self) -> Option<&str> {
         self.lab.as_ref()?.applied.as_deref()
     }
 
-    pub(crate) fn lab_refusal(&self) -> Option<&Value> {
+    pub fn lab_refusal(&self) -> Option<&Value> {
         self.lab.as_ref()?.refusal.as_ref()
     }
 
     /// Dreamer cleanup may outlive the wait that built the original request.
     /// Only a still-queued request is eligible for withdrawal or lookup here.
-    pub(crate) async fn withdraw_queued<C: RunnerClient>(
+    pub async fn withdraw_queued<C: RunnerClient>(
         &mut self,
         client: &C,
         child: &Child,
@@ -2294,7 +2288,7 @@ impl ObservedSend {
 }
 
 /// The same send, retaining the runner's receipt and exact aggregate usage.
-pub(crate) async fn send_and_wait_recorded<C: RunnerClient>(
+pub async fn send_and_wait_recorded<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2317,14 +2311,14 @@ pub(crate) async fn send_and_wait_recorded<C: RunnerClient>(
 }
 
 #[derive(Clone)]
-pub(crate) struct SendFence<'a> {
+pub struct SendFence<'a> {
     authorize: crate::client::DispatchCheck,
     pub(crate) record: Option<SendRecord<'a>>,
 }
 type SendRecord<'a> = &'a (dyn Fn(&str, Option<&str>) -> bool + Sync);
 
 impl<'a> SendFence<'a> {
-    pub(crate) fn new(authorize: crate::client::DispatchCheck) -> Self {
+    pub fn new(authorize: crate::client::DispatchCheck) -> Self {
         Self {
             authorize,
             record: None,
@@ -2351,7 +2345,7 @@ enum QueuedExit {
 /// A checked input's authority can change while the runner's capabilities
 /// are being read. Admit the input only after those reads finish.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_and_wait_guarded<C: RunnerClient>(
+pub async fn send_and_wait_guarded<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2369,7 +2363,7 @@ pub(crate) async fn send_and_wait_guarded<C: RunnerClient>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_and_wait_inner<C: RunnerClient>(
+pub async fn send_and_wait_inner<C: RunnerClient>(
     client: &C,
     child: &Child,
     send_id: &str,
@@ -2536,7 +2530,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         // come again, once, with the tool tags that the runner got.
         if let (Ok(Err(error)), Some(plan), false) = (&sent, &request.plan, pending || retagged) {
             if let Some(plan) = runner_tags::adopted(plan, error) {
-                tracing::warn!(
+                tracing::warn!(target: "mc_module::summary::run",
                     session = %child.session.session,
                     "ck-mc: dreamer: a tool provider told the runner other tags than Magic Context; sending the plan again with the runner's"
                 );
@@ -2943,7 +2937,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                 .as_ref()
                 .and_then(|error| error.cause.as_deref())
                 .unwrap_or("unknown");
-            tracing::info!(
+            tracing::info!(target: "mc_module::summary::run",
                 session = %child.session.session,
                 operation = %send.name(),
                 class,
@@ -3022,7 +3016,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             .as_deref()
             .or_else(|| failure.message().is_empty().then_some("no reason given"))
         {
-            tracing::info!(
+            tracing::info!(target: "mc_module::summary::run",
                 session = %child.session.session,
                 %run_id,
                 state = %failure.state,
@@ -3162,7 +3156,7 @@ async fn queued_timeout<C: RunnerClient>(
             Retraction::Unconfirmed => {}
         }
         if stop.is_none() && !refused {
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::summary::run",
                 %submission,
                 session = %child.session.session,
                 "ck-mc: queued summarizer submission timed out without confirmed withdrawal"
@@ -3231,7 +3225,7 @@ async fn retract_queued<C: RunnerClient>(
                     return Retraction::Started(run_id.to_owned());
                 }
             }
-            tracing::warn!(
+            tracing::warn!(target: "mc_module::summary::run",
                 %submission,
                 session = %child.session.session,
                 "ck-mc: queued send started before withdrawal; could not identify its run"
@@ -3267,7 +3261,7 @@ async fn follow_after_withdrawal<C: RunnerClient>(
             }
         }
     }
-    tracing::warn!(
+    tracing::warn!(target: "mc_module::summary::run",
         %run_id,
         session = %child.session.session,
         "ck-mc: queued send started before withdrawal; its run result did not arrive in time"
@@ -3337,7 +3331,7 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
     how: &Model<'_>,
 ) -> Result<String, SummaryError> {
     let detail = error.detail.as_ref().unwrap_or(&Value::Null);
-    tracing::warn!(
+    tracing::warn!(target: "mc_module::summary::run",
         %send_id,
         session = %child.session.session,
         code = error.code.as_deref(),
@@ -3384,7 +3378,7 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
 /// The class of a run that ended before any model was asked: the host never
 /// took its prompt, or the runner couldn't reach the credential vault for five
 /// minutes. Such a run is no failed attempt.
-fn never_started(run: &RunResult) -> Option<&'static str> {
+pub fn never_started(run: &RunResult) -> Option<&'static str> {
     use cortexkit_role_llm_runner::errors::run_error_classes::HANDOVER_FAILED;
 
     let class = &run.error.as_ref()?.class;
@@ -3407,7 +3401,7 @@ fn never_ran(code: &str, send: SendKind) -> SummaryError {
 /// The wait of a dreamer run whose send the runner kept refusing with `code`
 /// although it calls that passing. It says nothing about the model, and as a
 /// failure of the model it would end the run and drop its remaining batches.
-pub(crate) fn unsent_wait(code: &str, floor: Duration) -> AccountWait {
+pub fn unsent_wait(code: &str, floor: Duration) -> AccountWait {
     let delay = backoff(MAX_RETRIES - 1).max(floor);
     runner_wait(code, SendKind::Dream, delay)
 }
@@ -3484,15 +3478,12 @@ impl NotDelivered {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "session_class_tests.rs"]
-pub(crate) mod session_class_tests;
-
-#[path = "lab.rs"]
-pub(crate) mod lab;
+pub mod session_class_tests;
 
 #[path = "lab_store.rs"]
-pub(super) mod lab_store;
+pub mod lab_store;
 
 #[cfg(test)]
 #[path = "pending_send_tests.rs"]
@@ -3502,13 +3493,13 @@ mod pending_send_tests;
 #[path = "run_wake_tests.rs"]
 mod run_wake_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "never_ran_tests.rs"]
-pub(crate) mod never_ran_tests;
+pub mod never_ran_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "catalog_withdrawn_tests.rs"]
-pub(crate) mod catalog_withdrawn_tests;
+pub mod catalog_withdrawn_tests;
 
 #[cfg(test)]
 #[path = "hold_tests.rs"]
@@ -3518,21 +3509,22 @@ mod hold_tests;
 #[path = "harness_tests.rs"]
 mod harness_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "account_wait_send_tests.rs"]
-pub(crate) mod account_wait_send_tests;
+pub mod account_wait_send_tests;
 
 #[cfg(test)]
 #[path = "run_awaits_tests.rs"]
 pub(crate) mod run_awaits_tests;
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "run_awaits_fixture_tests.rs"]
+pub mod run_awaits_fixture;
+
 #[cfg(test)]
 #[path = "send_awaits_tests.rs"]
 mod send_awaits_tests;
 
-#[cfg(test)]
-#[path = "model_refused_tests.rs"]
-mod model_refused_tests;
 #[cfg(test)]
 #[path = "vault_wait_tests.rs"]
 mod vault_wait_tests;
@@ -3651,7 +3643,7 @@ mod step_usage_tests {
 
 /// The usage of several calls on one decision, added up. A count either
 /// call left out stays as the other reported it.
-pub(crate) fn add_usage(total: Option<StepUsage>, more: &StepUsage) -> StepUsage {
+pub fn add_usage(total: Option<StepUsage>, more: &StepUsage) -> StepUsage {
     let Some(total) = total else {
         return *more;
     };
@@ -3759,7 +3751,7 @@ pub(crate) fn backoff(retry: usize) -> Duration {
 }
 
 /// The messages from `job.from` up to `job.until`, in full.
-pub(super) async fn read_range<C: crate::reads::EntryReader>(
+pub async fn read_range<C: crate::reads::EntryReader>(
     client: &C,
     job: &Request,
 ) -> Result<Vec<cortexkit_role_compaction::read::Entry>, String> {
@@ -4106,12 +4098,12 @@ async fn cancel_waiting<C: RunnerClient>(
         return Outcome::Unconfirmed;
     };
     match (stop_deadline, &cancelled) {
-        (None, Ok(ChildCancel::Accepted)) => tracing::info!(
+        (None, Ok(ChildCancel::Accepted)) => tracing::info!(target: "mc_module::summary::run",
             %run_id,
             session = %child.session.session,
             "ck-mc: a child run no longer has a reader; cancelled it"
         ),
-        (None, Err(error)) => tracing::warn!(
+        (None, Err(error)) => tracing::warn!(target: "mc_module::summary::run",
             %run_id,
             session = %child.session.session,
             %error,

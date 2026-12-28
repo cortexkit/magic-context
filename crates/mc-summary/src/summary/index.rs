@@ -76,23 +76,23 @@ pub struct Summaries {
 }
 
 impl Summaries {
-    pub(crate) fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.revision
     }
 
     /// What the session's folds have counted of the history pieces.
-    pub(crate) fn counts(&self) -> &HistoryCounts {
+    pub fn counts(&self) -> &HistoryCounts {
         &self.counts
     }
 
     /// Undated piece counts shared by the fold and the background stretch check.
     #[allow(dead_code)] // Used when stretch printing and writing are enabled.
-    pub(crate) fn undated_counts(&self) -> &UndatedHistoryCounts {
+    pub fn undated_counts(&self) -> &UndatedHistoryCounts {
         &self.undated_counts
     }
 
     /// Every summary's row, all held until [`Summaries::release_through`].
-    pub(crate) fn replace(&mut self, list: Vec<StoredCompartment>) {
+    pub fn replace(&mut self, list: Vec<StoredCompartment>) {
         self.index = Arc::new(list.iter().map(SummaryIndex::from).collect());
         self.held = list
             .into_iter()
@@ -109,7 +109,7 @@ impl Summaries {
         self.revision += 1;
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, len: usize) {
         if len < self.index.len() {
             for removed in &self.index[len..] {
                 self.held.remove(&removed.sequence);
@@ -125,7 +125,7 @@ impl Summaries {
     }
 
     /// Newly published summaries: newer than any baseline, so held.
-    pub(crate) fn extend(&mut self, summaries: impl IntoIterator<Item = StoredCompartment>) {
+    pub fn extend(&mut self, summaries: impl IntoIterator<Item = StoredCompartment>) {
         let index = Arc::make_mut(&mut self.index);
         for row in summaries {
             index.push(SummaryIndex::from(&row));
@@ -134,15 +134,15 @@ impl Summaries {
         self.revision += 1;
     }
 
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, summary: StoredCompartment) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn push(&mut self, summary: StoredCompartment) {
         self.extend([summary]);
     }
 
     /// Edit the summaries' rows in place; the index follows the edit when
     /// the returned rows are dropped. Every row must be held.
-    #[cfg(test)]
-    pub(crate) fn edit(&mut self) -> EditRows<'_> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn edit(&mut self) -> EditRows<'_> {
         let rows = self
             .index
             .iter()
@@ -158,13 +158,13 @@ impl Summaries {
     /// baseline the head may still render `m[1]` against shows them there,
     /// and a fold reads them back from `mc.db`. The index is unchanged,
     /// so the revision is too.
-    pub(crate) fn release_through(&mut self, sequence: i64) {
+    pub fn release_through(&mut self, sequence: i64) {
         self.held = self.held.split_off(&(sequence + 1));
     }
 
     /// How many summaries' full rows are held in memory.
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn held(&self) -> usize {
         self.held.len()
     }
 
@@ -172,7 +172,7 @@ impl Summaries {
     /// order: held rows as they are in memory, the others read from
     /// `mc.db` in one read. A summary `mc.db` no longer holds is
     /// left out and named in [`Rows::missing`]. `Err` when the read fails.
-    pub(crate) fn rows(
+    pub fn rows(
         &self,
         positions: impl IntoIterator<Item = usize>,
         store: Option<(&ContextDb, &str, &str)>,
@@ -210,7 +210,7 @@ impl Summaries {
     }
 
     /// The full rows of the summaries newer than `sequence`, oldest first.
-    pub(crate) fn rows_after(
+    pub fn rows_after(
         &self,
         sequence: i64,
         store: Option<(&ContextDb, &str, &str)>,
@@ -251,13 +251,13 @@ impl std::ops::Deref for Summaries {
 
 /// The summaries' rows open for a test to edit ([`Summaries::edit`]). When
 /// it is dropped, the summaries become these rows, all held.
-#[cfg(test)]
-pub(crate) struct EditRows<'a> {
+#[cfg(any(test, feature = "test-support"))]
+pub struct EditRows<'a> {
     summaries: &'a mut Summaries,
     rows: Vec<StoredCompartment>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl std::ops::Deref for EditRows<'_> {
     type Target = Vec<StoredCompartment>;
     fn deref(&self) -> &Vec<StoredCompartment> {
@@ -265,14 +265,14 @@ impl std::ops::Deref for EditRows<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl std::ops::DerefMut for EditRows<'_> {
     fn deref_mut(&mut self) -> &mut Vec<StoredCompartment> {
         &mut self.rows
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for EditRows<'_> {
     fn drop(&mut self) {
         self.summaries.replace(std::mem::take(&mut self.rows));

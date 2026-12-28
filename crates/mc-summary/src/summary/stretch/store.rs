@@ -9,7 +9,7 @@ use super::input::{fingerprint, input_piece, join_piece, writer_input};
 
 /// A closed stretch and any text the writer has committed to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HistoryStretch {
+pub struct HistoryStretch {
     pub stretch_index: i64,
     pub first_sequence: i64,
     pub last_sequence: i64,
@@ -28,7 +28,7 @@ pub(crate) struct HistoryStretch {
 }
 
 impl HistoryStretch {
-    pub(crate) fn matches_input(&self, summaries: &[StoredCompartment]) -> bool {
+    pub fn matches_input(&self, summaries: &[StoredCompartment]) -> bool {
         let start = summaries.partition_point(|row| row.sequence < self.first_sequence);
         let end = summaries.partition_point(|row| row.sequence <= self.last_sequence);
         summaries
@@ -36,18 +36,18 @@ impl HistoryStretch {
             .is_some_and(|rows| fingerprint(&writer_input(rows)) == self.input_fingerprint)
     }
 
-    pub(crate) fn has_text(&self) -> bool {
+    pub fn has_text(&self) -> bool {
         self.forms[3].is_some() && self.forms[..3].iter().any(Option::is_some)
     }
 
     /// A retry time on a printable text belongs to its pending replacement,
     /// not to the text the session can already read.
-    pub(crate) fn rewrite_pending(&self) -> bool {
+    pub fn rewrite_pending(&self) -> bool {
         self.has_text() && self.next_attempt_at.is_some()
     }
 }
 
-pub(crate) fn stale_suffix<'a>(
+pub fn stale_suffix<'a>(
     stretches: &'a [HistoryStretch],
     summaries: &[StoredCompartment],
 ) -> &'a [HistoryStretch] {
@@ -57,7 +57,7 @@ pub(crate) fn stale_suffix<'a>(
     &stretches[first.unwrap_or(stretches.len())..]
 }
 
-pub(crate) const DELETE_STRETCH_SUFFIX: &str =
+pub const DELETE_STRETCH_SUFFIX: &str =
     "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND stretch_index >= ?3";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub(super) struct Cut {
 }
 
 /// Read a session's closed stretches, oldest first.
-pub(crate) fn history_stretches(
+pub fn history_stretches(
     db: &ContextDb,
     harness: &str,
     session: &str,
@@ -178,7 +178,7 @@ pub(super) fn insert_history_cut(
 /// Delete the suffix starting at the first stretch with stale input.
 /// A failed snapshot read causes no deletion, including when the failure
 /// is later than a mismatch. The writer can cut from there again.
-pub(crate) fn guard_history_stretch_fingerprints(
+pub fn guard_history_stretch_fingerprints(
     db: &ContextDb,
     harness: &str,
     session: &str,
@@ -285,7 +285,7 @@ fn last_anchor(
     .optional()
 }
 
-pub(crate) fn stretches(
+pub fn stretches(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -330,7 +330,7 @@ fn summary_range(conn: &Connection) -> rusqlite::Result<rusqlite::CachedStatemen
     ))
 }
 
-pub(crate) fn summaries(
+pub fn summaries(
     conn: &Connection,
     harness: &str,
     session: &str,

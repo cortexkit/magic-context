@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 /// The states of a second-turn stage that may still be sent or consumed.
-pub(crate) const OPEN: &str = "('reserved', 'sending', 'replied')";
+pub const OPEN: &str = "('reserved', 'sending', 'replied')";
 
 const SCRUB_STAGE: &str = "UPDATE memory_stage_attempts
     SET request_json = CASE WHEN json_valid(request_json)
@@ -13,7 +13,7 @@ const SCRUB_STAGE: &str = "UPDATE memory_stage_attempts
                           THEN json_replace(reply_json, '$.text', NULL) ELSE reply_json END";
 
 /// The fact ids and classification item ids a stage's request carried.
-pub(crate) fn carried(
+pub fn carried(
     fact_attempts: Option<&str>,
     items: Option<&str>,
     held: Option<&str>,
@@ -38,7 +38,7 @@ pub(crate) fn carried(
 
 /// Clear one closed stage's prompt and reply text. Returns whether it
 /// changed; a stage that opened again in between is left alone.
-pub(crate) fn scrub_stage(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+pub fn scrub_stage(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
     conn.prepare_cached(&format!(
         "{SCRUB_STAGE} WHERE rowid = ?1 AND state NOT IN {OPEN}"
     ))?
@@ -49,7 +49,7 @@ pub(crate) fn scrub_stage(conn: &Connection, rowid: i64) -> rusqlite::Result<usi
 /// every member of its reply's verdicts but the two the decision reads (the
 /// id judged and the verdict). The check stays a valid cached decision.
 /// Returns whether it changed; an open check is left alone.
-pub(crate) fn scrub_check(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+pub fn scrub_check(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
     let row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT request_json, reply_json FROM memory_check_attempts
@@ -111,7 +111,7 @@ fn scrubbed_reply(reply: Option<String>) -> Option<String> {
 /// when the fact it decides was deleted with a retired chat while the
 /// check was open, clear its copies of that chat's text as a closed check's
 /// are cleared ([`scrub_check`]).
-pub(crate) fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Result<bool> {
+pub fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Result<bool> {
     // Any closed chat counts, parked ones too: a parked delete may already
     // have removed the fact while its chat's text is still quoted here.
     let rowid: Option<i64> = conn
@@ -140,7 +140,7 @@ pub(crate) fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Resu
 /// clear its prompt and reply text, which hold copies of that material.
 /// Nothing else clears a fact or an excerpt, so a stage that lost neither
 /// is left as it is.
-pub(crate) fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
+pub fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.factAttempts') END,

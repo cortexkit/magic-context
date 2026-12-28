@@ -85,7 +85,8 @@ async fn a_runner_without_session_retention_gets_the_same_summary_send_bytes_as_
         // Pinned independently of the request builder under test.
         assert_eq!(
             serde_json::to_string(&sends[0]).unwrap(),
-            include_str!("../../testdata/summary-creating-send-0.8.36.json").trim_end()
+            include_str!("../../../mc-module/testdata/summary-creating-send-0.8.36.json")
+                .trim_end()
         );
         assert!(sends.iter().all(|request| !serde_json::to_string(request)
             .unwrap()

@@ -106,8 +106,7 @@ pub mod harness_switch;
 pub use mc_view::head_memories;
 mod health;
 #[cfg(test)]
-#[path = "../../../packages/dashboard/src-tauri/src/historian_telemetry.rs"]
-mod historian_telemetry_reader;
+use mc_summary::historian_telemetry_reader;
 pub mod import;
 /// What a panic in work on a task of its own leaves behind.
 pub(crate) use mc_base::job_panic;
@@ -179,7 +178,6 @@ pub use mc_ports::runner_capabilities;
 pub use mc_search::search;
 pub use retire::fence::settle_retire_fence;
 pub mod session;
-pub(crate) use mc_base::spoken;
 pub(crate) use mc_base::sqlite_checkpoint;
 #[doc(hidden)]
 pub use mc_ports::spend;
@@ -189,6 +187,7 @@ pub(crate) use mc_ports::stop_session;
 pub mod store;
 pub(crate) use mc_base::strict_json;
 pub(crate) use mc_db::store_text;
+#[path = "summary_wiring.rs"]
 pub mod summary;
 #[cfg(test)]
 mod thalamus_media_samples_tests;

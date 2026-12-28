@@ -114,7 +114,7 @@ const NEIGHBOUR_LIMIT: usize = 3;
 tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
     static STOP_JOB: Arc<MemoryJob>;
-    static LIVE_PACK: Live;
+    pub static LIVE_PACK: Live;
 }
 
 /// Run `apply` in one immediate transaction and commit it, handing it the
@@ -204,7 +204,7 @@ fn dispatch_check(
     })
 }
 
-fn record_transport(db: &ContextDb, stage: &str, send: &str, submission: Option<&str>) -> bool {
+pub fn record_transport(db: &ContextDb, stage: &str, send: &str, submission: Option<&str>) -> bool {
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE memory_stage_attempts SET request_json = json_set(request_json,
@@ -264,11 +264,11 @@ pub struct Job {
 }
 
 impl Job {
-    pub(crate) fn own_agent(&self) -> Option<&str> {
+    pub fn own_agent(&self) -> Option<&str> {
         self.authority.as_ref()?.staged_agent(&self.project)
     }
 
-    pub(crate) fn actual_project(&self) -> Option<String> {
+    pub fn actual_project(&self) -> Option<String> {
         (!crate::memory_levels::is_agent_staging_key(&self.project)).then(|| self.project.clone())
     }
 }
@@ -347,7 +347,7 @@ impl Drop for Working {
 
 /// Where a send goes and how it is made: the first turn's child and model.
 #[derive(Clone, Debug)]
-struct Carrier {
+pub struct Carrier {
     runner: String,
     /// Stage and check-attempt rows belong to the owning session's harness.
     harness: String,
@@ -377,7 +377,7 @@ impl Carrier {
         )
     }
 
-    fn of(job: &Job) -> Self {
+    pub fn of(job: &Job) -> Self {
         Self {
             runner: job.owner.runner.clone(),
             harness: job.owner.harness.clone(),
@@ -632,8 +632,8 @@ impl<'a> From<&'a str> for FollowUp<'a> {
 
 /// A candidate fact as the second turn reads it.
 #[derive(Clone, Debug)]
-struct FactRow {
-    id: i64,
+pub struct FactRow {
+    pub id: i64,
     project: String,
     publication: String,
     category: String,
@@ -745,10 +745,7 @@ fn select_facts(
 }
 
 /// A fact's stored evidence blocks with their source session, oldest first.
-pub(crate) fn fact_blocks(
-    conn: &Connection,
-    fact: i64,
-) -> rusqlite::Result<Vec<(String, EvidenceBlock)>> {
+pub fn fact_blocks(conn: &Connection, fact: i64) -> rusqlite::Result<Vec<(String, EvidenceBlock)>> {
     conn.prepare_cached(
         "SELECT b.source_session_id, b.start_ordinal, b.end_ordinal, b.role, b.parts_json, b.joined_text
          FROM memory_fact_block_links l JOIN memory_fact_blocks b ON b.id = l.block_id
@@ -1119,7 +1116,7 @@ fn prompt_items(
 /// untouched. A recorded score copies the importance onto the memory (keeping
 /// a safety-critical memory at 80 or more) and keeps the class as a proposal
 /// on the item.
-fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite::Result<usize> {
+pub fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite::Result<usize> {
     let safety: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'safety_critical')",
         [],
@@ -1168,19 +1165,19 @@ fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite:
 
 /// A stage row as recovery and resolution read it.
 #[derive(Clone, Debug)]
-struct StageRow {
+pub struct StageRow {
     project: String,
     session: String,
     harness: String,
     carrier: String,
     child: Option<String>,
     started_at: i64,
-    request: Value,
-    reply: Option<Value>,
-    state: String,
+    pub request: Value,
+    pub reply: Option<Value>,
+    pub state: String,
 }
 
-fn stage_row(conn: &Connection, key: &str) -> rusqlite::Result<Option<StageRow>> {
+pub fn stage_row(conn: &Connection, key: &str) -> rusqlite::Result<Option<StageRow>> {
     conn.query_row(
         "SELECT project_path, session_id, harness, carrier, child_session_id, started_at, request_json, reply_json, state
          FROM memory_stage_attempts WHERE stage_key = ?1",
@@ -1340,11 +1337,8 @@ fn close_stage(
 /// The checks a reply goes through before it is consumed, and the revoke
 /// it leads to, for the retire's tests: a stage that lost a retired
 /// session's fact is revoked uncharged.
-#[cfg(test)]
-pub(crate) fn consume_check_for_tests(
-    conn: &mut Connection,
-    stage: &str,
-) -> rusqlite::Result<bool> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn consume_check_for_tests(conn: &mut Connection, stage: &str) -> rusqlite::Result<bool> {
     let request: Value = conn
         .query_row(
             "SELECT request_json FROM memory_stage_attempts WHERE stage_key = ?1",
@@ -1492,7 +1486,7 @@ fn decision_key(
 }
 
 /// What resolving a stage needs besides the store.
-struct Resolver<'a, C> {
+pub struct Resolver<'a, C> {
     client: &'a C,
     db: &'a ContextDb,
     carrier: Carrier,
@@ -1506,7 +1500,7 @@ struct Resolver<'a, C> {
 }
 
 /// Why resolving a stage stopped before every fact was resolved.
-enum Stopped {
+pub enum Stopped {
     Session,
     /// A check's outcome could not be known: the stage keeps the rest of its
     /// facts reserved for recovery.
@@ -1724,7 +1718,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             .copied()
             .collect();
         if !extra.is_empty() {
-            tracing::info!(extra_ids = ?extra, "ck-mc: turn two: ignored extra fact ids");
+            tracing::info!(target: "mc_module::summary::two_pass::turn_two", extra_ids = ?extra, "ck-mc: turn two: ignored extra fact ids");
         }
         let mut stopped = None;
         for fact in &facts {
@@ -1826,7 +1820,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .pending(fact, reservation, &key, "abstain", None, None)
                 .map(Ok),
             "retire" | "promote_rule" => {
-                tracing::info!(
+                tracing::info!(target: "mc_module::summary::two_pass::turn_two",
                     action = %decision.action,
                     fact_id = %fact.id,
                     "ck-mc: turn two: dropped an action for a fact"
@@ -1927,9 +1921,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 .and_then(|authority| authority.staged_agent(&fact.project))
                 .is_some()
             {
-                tracing::info!(fact_id = %fact.id, reason = %why, "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its Fonso");
+                tracing::info!(target: "mc_module::summary::two_pass::turn_two", fact_id = %fact.id, reason = %why, "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its Fonso");
             } else {
-                tracing::info!(
+                tracing::info!(target: "mc_module::summary::two_pass::turn_two",
                     fact_id = %fact.id,
                     reason = %why,
                     "ck-mc: turn two: a fact asked to be stored for the workspace, but it is stored for its project"
@@ -2283,7 +2277,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
     /// out, in a fresh child of its own, under its key as the send id, so an
     /// interrupted check is reattached rather than sent twice.
     /// `Ok(Err((reason, retryable)))` when it sank the revision.
-    async fn check(
+    pub async fn check(
         &self,
         decision_key: &str,
         check: &Check,
@@ -2408,7 +2402,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     }
                     Err((error, by_stop)) => {
                         if !by_stop {
-                            tracing::warn!(%error, "ck-mc: turn two: check failed to send");
+                            tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %error, "ck-mc: turn two: check failed to send");
                         }
                         self.db
                             .with_connection(|conn| {
@@ -2467,10 +2461,10 @@ fn person_wrote(block: &EvidenceBlock) -> bool {
 }
 
 /// What a send reserved.
-pub(in crate::summary) struct Reserved {
-    pub(in crate::summary) stage: String,
+pub struct Reserved {
+    pub stage: String,
     facts: Vec<i64>,
-    pub(in crate::summary) prompt: String,
+    pub prompt: String,
     scoring_only: bool,
     reader_digest: Option<String>,
     generation: u64,
@@ -2480,7 +2474,7 @@ pub(in crate::summary) struct Reserved {
 /// its request in one transaction before anything is sent; a fact another
 /// send reserved meanwhile is left out. `None` when nothing is left to send.
 #[allow(clippy::too_many_arguments)]
-fn reserve(
+pub fn reserve(
     conn: &mut Connection,
     job: &Job,
     carrier: &Carrier,
@@ -2586,7 +2580,7 @@ fn reserve(
         return Ok(None);
     }
     if fitted.deferred != (0, 0) {
-        tracing::info!(
+        tracing::info!(target: "mc_module::summary::two_pass::turn_two",
             fact_count = %fitted.deferred.0,
             item_count = %fitted.deferred.1,
             "ck-mc: turn two: the prompt size bound left out facts and items; they wait for a later run"
@@ -2639,7 +2633,7 @@ fn reserve(
 
 /// Journal a stage's reply. A reply for a stage that is no longer open, such
 /// as one released at a module restart, changes nothing.
-fn record_reply(
+pub fn record_reply(
     conn: &Connection,
     stage: &str,
     carrier: &Carrier,
@@ -2733,7 +2727,7 @@ fn release_changed_pack(tx: &Transaction<'_>, stage: &str) -> rusqlite::Result<O
 
 fn log_release(session: &str, facts: Released, reason: &str) {
     if facts.retryable != 0 || facts.capped != 0 {
-        tracing::info!(%session, retryable_facts = facts.retryable, capped_facts = facts.capped, %reason, "ck-mc: turn two: released held facts");
+        tracing::info!(target: "mc_module::summary::two_pass::turn_two", %session, retryable_facts = facts.retryable, capped_facts = facts.capped, %reason, "ck-mc: turn two: released held facts");
     }
 }
 
@@ -2747,7 +2741,7 @@ fn log_pack_release(carrier: &Carrier, refusal: &str, facts: Released) {
 /// An outcome whose project equals the stamp its read was made with can close
 /// that project's stale stages, even if their owners are quiet. Older project
 /// reads cannot release stages.
-pub(crate) fn release_on_project_pack(
+pub fn release_on_project_pack(
     db: &ContextDb,
     project: &str,
     read: u64,
@@ -2854,7 +2848,7 @@ fn release_on_pack_change(
 /// an unanswered one back to the backlog, and keep one whose reply was saved.
 /// No reply is applied here: only a live chat can establish its settings and
 /// memory authority ([`take_up`]).
-pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
+pub fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let released = release_at_restart_in(&tx)?;
     tx.commit()?;
@@ -2867,7 +2861,7 @@ pub(crate) fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> 
 /// Hand back the facts of the replies an earlier process saved whose chats
 /// did not come back in time. The module's upkeep asks for it, since the chat
 /// may never do so itself and its project's other chats wait for the facts.
-pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
+pub fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
     let released = write(db, |tx, _| -> rusqlite::Result<_> {
         let cutoff = unclaimed_before();
         // A younger reply was settled at the start and waits for its chat.
@@ -2889,7 +2883,7 @@ pub(crate) fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
 /// earlier module process and not taken up by this one ([`take_up`]). Nobody
 /// works on such a stage, so the facts it holds must keep no chat busy.
 /// Outside the serving module every saved reply counts as an earlier one's.
-pub(crate) fn unclaimed_reply(alias: &str) -> String {
+pub fn unclaimed_reply(alias: &str) -> String {
     format!(
         "({alias}.stage = '{STAGE}' AND {alias}.state = 'replied' AND {alias}.carrier LIKE 'ck-mc:%'
           AND CASE WHEN json_valid({alias}.request_json)
@@ -2899,10 +2893,10 @@ pub(crate) fn unclaimed_reply(alias: &str) -> String {
 }
 
 /// The saved replies given up, to log after the transaction commits.
-pub(crate) struct GivenUp(Vec<EarlierRelease>);
+pub struct GivenUp(Vec<EarlierRelease>);
 
 impl GivenUp {
-    pub(crate) fn log(self) {
+    pub fn log(self) {
         for facts in self.0 {
             log_release(&facts.session, facts.facts, facts.reason);
         }
@@ -2913,7 +2907,7 @@ impl GivenUp {
 /// ([`unclaimed_reply`]) that holds a fact and that `which` selects: a
 /// condition on the held fact `memory_pending_facts f` and its stage
 /// `memory_stage_attempts s`, with `params`.
-pub(crate) fn unclaimed_stages(
+pub fn unclaimed_stages(
     conn: &Connection,
     which: &str,
     params: &[&dyn rusqlite::ToSql],
@@ -2931,7 +2925,7 @@ pub(crate) fn unclaimed_stages(
 /// Give up the saved replies `which` selects ([`unclaimed_stages`]), in the
 /// transaction of the move or before the deletion that takes a chat away. All
 /// facts of such a stage go back to the backlog and none spends an attempt.
-pub(crate) fn give_up_unclaimed(
+pub fn give_up_unclaimed(
     tx: &Transaction<'_>,
     which: &str,
     params: &[&dyn rusqlite::ToSql],
@@ -2942,7 +2936,7 @@ pub(crate) fn give_up_unclaimed(
 
 /// [`give_up_unclaimed`] for stages named by key. One that was taken up or
 /// closed since it was found is left alone.
-pub(crate) fn give_up_saved(tx: &Transaction<'_>, stages: &[String]) -> rusqlite::Result<GivenUp> {
+pub fn give_up_saved(tx: &Transaction<'_>, stages: &[String]) -> rusqlite::Result<GivenUp> {
     let mut find = tx.prepare(&format!(
         "SELECT s.stage_key, s.session_id, s.project_path FROM memory_stage_attempts s
           WHERE s.stage_key = ?1 AND {}",
@@ -2984,8 +2978,8 @@ fn give_up(
 }
 
 /// Let the startup rehearsal read the results before rolling back its trial.
-#[cfg(test)]
-pub(crate) fn predict_restart_release(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn predict_restart_release(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     release_at_restart_in(tx).map(drop)
 }
 
@@ -3162,7 +3156,7 @@ fn release_earlier(
 }
 
 /// What a chat's replies saved before a restart are waiting for.
-pub(crate) enum SavedReply {
+pub enum SavedReply {
     /// There is none.
     Nothing,
     /// The chat's memory pack is not known yet.
@@ -3173,7 +3167,7 @@ pub(crate) enum SavedReply {
 
 /// Whether `owner`, a chat that is live in this process, can now take up a
 /// reply an earlier process saved for it.
-pub(crate) fn saved_reply(
+pub fn saved_reply(
     db: &ContextDb,
     owner: &SessionRef,
     project: &str,
@@ -3234,7 +3228,7 @@ pub(crate) fn saved_reply(
 /// process's; the pack and the reader it was sent under are recorded by digest
 /// and are still compared. False when the chat can't judge the stage yet, or
 /// it was released meanwhile.
-fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, String> {
+pub fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, String> {
     if LIVE_PACK
         .try_with(|live| !live.read().can_judge(row.request[READER_DIGEST].as_str()))
         .unwrap_or(false)
@@ -3258,7 +3252,7 @@ fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, String> 
     })
     .map_err(|error| error.to_string())?;
     if taken == 1 {
-        tracing::info!(session = %row.session, %stage, "ck-mc: turn two: taking up a reply saved before a restart");
+        tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %row.session, %stage, "ck-mc: turn two: taking up a reply saved before a restart");
     }
     Ok(taken == 1)
 }
@@ -3276,7 +3270,7 @@ fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, String> 
 /// A send that meets an account wait revokes its stage and stops the
 /// recovery: every other stage would ask the same runner for the same
 /// accounts. The wait is returned.
-async fn recover<C: RunnerClient>(
+pub async fn recover<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -3302,10 +3296,10 @@ async fn recover<C: RunnerClient>(
             Ok(None) => continue,
             Ok(Some(wait)) => return Ok(Some(wait)),
             Err(Unrecovered::Unverified(error)) => {
-                tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
+                tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, %error, "ck-mc: turn two: recovering a stage failed");
             }
             Err(Unrecovered::Failed(error)) => {
-                tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
+                tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, %error, "ck-mc: turn two: recovering a stage failed");
                 let given_up = write(db, |tx, _| -> rusqlite::Result<bool> {
                     if count_visit(tx, &stage)? >= UNKNOWN_MAX_VISITS {
                         return charge_stage_in(tx, &stage, "recovery_error", "expired");
@@ -3314,7 +3308,7 @@ async fn recover<C: RunnerClient>(
                 })
                 .unwrap_or(false);
                 if given_up {
-                    tracing::warn!(%stage, "ck-mc: turn two: gave up a stage (recovery_error)");
+                    tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, "ck-mc: turn two: gave up a stage (recovery_error)");
                 }
             }
         }
@@ -3432,7 +3426,7 @@ async fn recover_one<C: RunnerClient>(
         charge_stage(db, stage, reason, state)
             .map(|given_up| {
                 if given_up && reason != "stopped" {
-                    tracing::warn!(%stage, %reason, "ck-mc: turn two: gave up a stage");
+                    tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, %reason, "ck-mc: turn two: gave up a stage");
                 }
             })
             .map_err(|error| error.to_string())
@@ -3571,7 +3565,7 @@ async fn reattach<C: RunnerClient>(
             }
             Err((SummaryError::Uncertain(error), by_stop)) => {
                 if !by_stop {
-                    tracing::warn!(%stage, %error, "ck-mc: turn two: reattaching a stage failed");
+                    tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, %error, "ck-mc: turn two: reattaching a stage failed");
                 }
                 let visits =
                     write(db, |tx, _| count_visit(tx, stage)).map_err(|error| error.to_string())?;
@@ -3692,12 +3686,14 @@ async fn run_recovery<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) ->
         Ok(None) => {}
         // This publication's own send would ask for the same accounts.
         Ok(Some(wait)) => return Some(Outcome::after_wait(wait)),
-        Err(error) => tracing::warn!(%error, "ck-mc: turn two: recovery failed"),
+        Err(error) => {
+            tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %error, "ck-mc: turn two: recovery failed")
+        }
     }
     None
 }
 
-pub(crate) async fn run_tracked<C: RunnerClient>(
+pub async fn run_tracked<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -3709,7 +3705,7 @@ pub(crate) async fn run_tracked<C: RunnerClient>(
         .await
 }
 
-pub(crate) async fn run_live<C: RunnerClient>(
+pub async fn run_live<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -3723,7 +3719,7 @@ pub(crate) async fn run_live<C: RunnerClient>(
 
 /// Settle what the chat's second turns left open, a reply saved before a
 /// restart included, and send nothing new.
-pub(crate) async fn recover_live<C: RunnerClient>(
+pub async fn recover_live<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -3746,8 +3742,8 @@ pub(crate) async fn recover_live<C: RunnerClient>(
 
 /// The workspace rule a send carries, and the workspace it names.
 #[derive(Clone, Debug)]
-pub(in crate::summary) struct Rule {
-    pub(in crate::summary) workspace: String,
+pub struct Rule {
+    pub workspace: String,
     text: WorkspaceRule,
 }
 
@@ -3756,17 +3752,11 @@ pub(in crate::summary) struct Rule {
 /// memory context's workspace and Entorhinal's list of that workspace's
 /// projects. Without an answer from Entorhinal no rule is sent, so every
 /// new memory stays with its project; that is logged once per workspace.
-pub(in crate::summary) async fn workspace_rule<C: RunnerClient>(
-    client: &C,
-    job: &Job,
-) -> Option<Rule> {
+pub async fn workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> {
     workspace_rule_for(client, job, true).await
 }
 
-pub(in crate::summary) async fn lab_workspace_rule<C: RunnerClient>(
-    client: &C,
-    job: &Job,
-) -> Option<Rule> {
+pub async fn lab_workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> {
     workspace_rule_for(client, job, false).await
 }
 
@@ -3797,9 +3787,9 @@ async fn workspace_rule_for<C: RunnerClient>(
                 .insert(workspace.clone());
             if first {
                 if job.own_agent().is_some() {
-                    tracing::warn!(%workspace, "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their Fonso");
+                    tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %workspace, "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their Fonso");
                 } else {
-                    tracing::warn!(
+                    tracing::warn!(target: "mc_module::summary::two_pass::turn_two",
                         %workspace,
                         "ck-mc: turn two: Entorhinal did not say which projects the workspace holds; the second turn offers no workspace level, so new memories stay with their project"
                     );
@@ -3811,7 +3801,7 @@ async fn workspace_rule_for<C: RunnerClient>(
     }
 }
 
-fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
+pub fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
     let compiled = LIVE_PACK.try_with(|live| live.read().compiled.clone());
     let required = compiled
         .is_ok()
@@ -3830,11 +3820,11 @@ fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
     .map_err(|error| error.to_string())
 }
 
-pub(in crate::summary) fn lab_has_facts(db: &ContextDb, job: &Job) -> Result<bool, String> {
+pub fn lab_has_facts(db: &ContextDb, job: &Job) -> Result<bool, String> {
     Ok(!turn_facts(db, job)?.is_empty())
 }
 
-pub(in crate::summary) async fn prepare_lab(
+pub async fn prepare_lab(
     db: &ContextDb,
     job: &Job,
     rule: Option<&Rule>,
@@ -3848,7 +3838,7 @@ pub(in crate::summary) async fn prepare_lab(
     prepare(db, job, &Carrier::of(job), &facts, rule, lexical_source).await
 }
 
-pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
+pub fn lab_verdict<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -4011,7 +4001,7 @@ fn prompt_facts(
     Ok(Some((prompt_facts, lexical_only)))
 }
 
-async fn prepare(
+pub async fn prepare(
     db: &ContextDb,
     job: &Job,
     carrier: &Carrier,
@@ -4133,7 +4123,7 @@ async fn send_preparing_once<C: RunnerClient>(
     send_reserved(client, db, job, &reserved, carrier).await
 }
 
-async fn send_reserved<C: RunnerClient>(
+pub async fn send_reserved<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
@@ -4296,17 +4286,21 @@ async fn send_claimed<C: RunnerClient>(
 #[path = "turn_two_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "restart_tests.rs"]
-mod restart_tests;
+#[cfg(any(test, feature = "test-support"))]
+#[path = "turn_two_fixture_tests.rs"]
+pub mod test_support;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "turn_two_stop_fixture_tests.rs"]
+pub mod stop_fixture;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "workspace_fixture_tests.rs"]
+pub mod workspace_tests;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
-pub(in crate::summary) mod workspace_tests;
-
-#[cfg(test)]
-#[path = "line_tests.rs"]
-mod line_tests;
+mod workspace_cases;
 
 #[cfg(test)]
 #[path = "profile_tests.rs"]
