@@ -54,7 +54,7 @@ use crate::client::{Child, RunnerClient};
 /// tools only. Providers name the canonical roles alike, so it is Magic
 /// Context's own.
 pub fn reader_preset() -> &'static str {
-    crate::catalog::Preset::Reader.as_str()
+    mc_ports::catalog_definition::Preset::Reader.as_str()
 }
 
 pub(super) const SIDEKICK_PROVIDER: &str = "prefrontal";
@@ -385,9 +385,9 @@ pub fn plan(
         "composition_digest": digest,
         "step_transform_items": [],
         "system_text_items": [{
-            "params": {crate::catalog::DREAMER_TEXT_PARAM: system},
+            "params": {mc_ports::catalog_definition::DREAMER_TEXT_PARAM: system},
             // Magic Context's text-only role for a dreamer child.
-            "preset": crate::catalog::Preset::Dreamer.as_str(),
+            "preset": mc_ports::catalog_definition::Preset::Dreamer.as_str(),
             "provider": module_id,
         }],
         "tool_items": [reader.item()],

@@ -15,7 +15,7 @@ use crate::log_findings::{
 use crate::log_findings::{INDEX_FAILURES, MAX_RESPONSE_BYTES, VIEW_REFUSED};
 pub(crate) use events::Events;
 
-pub(crate) const OP: &str = "diagnostics.findings";
+pub(crate) use mc_ports::causes::DIAGNOSTICS_FINDINGS_OP as OP;
 const SUMMARY_FAILURES: &str = "summary_failures";
 const NIGHTLY_FAILURES: &str = "nightly_task_failures";
 

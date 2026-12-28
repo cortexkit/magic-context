@@ -6,6 +6,9 @@ use cortexkit_causes::{
 };
 use cortexkit_role_compaction::wire::Refusal;
 
+/// The app read that serves recorded diagnostic findings.
+pub const DIAGNOSTICS_FINDINGS_OP: &str = "diagnostics.findings";
+
 /// A cause with the code and values chosen by one of the constructors below.
 pub struct Entry(Cause);
 

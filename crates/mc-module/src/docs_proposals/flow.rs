@@ -41,7 +41,7 @@ pub(crate) const STATE: &str = "docs_proposals.state";
 /// The only methods a flow-scoped route may call. A new flow op joins this
 /// list deliberately.
 pub(crate) const FLOW_ROUTE_METHODS: &[&str] =
-    &[EVENTS_GET, STATE, crate::diagnostics_findings::OP];
+    &[EVENTS_GET, STATE, mc_ports::causes::DIAGNOSTICS_FINDINGS_OP];
 /// The module that carries every flow's calls to other modules.
 const FLOW_CARRIER: &str = "basal";
 /// Basal registers and approves flows, so it owns their scopes and sets their attributes.
@@ -201,6 +201,7 @@ pub(crate) async fn handle(
     request: &Value,
     agent_id: Option<&str>,
     heads: impl Future<Output = Result<ProjectHeads, String>>,
+    is_project_alias: impl Fn(&rusqlite::Connection, &str, &str) -> rusqlite::Result<bool>,
 ) -> Result<Value, ReadRefusal> {
     let method = request
         .get("method")
@@ -208,7 +209,7 @@ pub(crate) async fn handle(
         .ok_or_else(|| invalid("method"))?;
     let params = request.get("params").unwrap_or(&Value::Null);
     let result = match method {
-        EVENTS_GET => events_get(db, params, agent_id, heads).await?,
+        EVENTS_GET => events_get(db, params, agent_id, heads, is_project_alias).await?,
         STATE => state(db, params, agent_id, heads).await?,
         other => {
             return Err(
@@ -225,6 +226,7 @@ async fn events_get(
     params: &Value,
     agent_id: Option<&str>,
     heads: impl Future<Output = Result<ProjectHeads, String>>,
+    is_project_alias: impl Fn(&rusqlite::Connection, &str, &str) -> rusqlite::Result<bool>,
 ) -> Result<Value, ReadRefusal> {
     let p = object(params, &["event_key", "event_name", "version"])?;
     let key = p
@@ -277,12 +279,8 @@ async fn events_get(
             };
             // A flow may still hold the original key of a notice that went
             // out before a join. Serve the same bytes and digest under it.
-            let visible = proposal.project == project
-                || crate::legacy_projects::joins::is_project_alias(
-                    conn,
-                    project,
-                    &proposal.project,
-                )?;
+            let visible =
+                proposal.project == project || is_project_alias(conn, project, &proposal.project)?;
             Ok(visible.then_some(proposal))
         })
         .map_err(|error| {

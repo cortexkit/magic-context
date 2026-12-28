@@ -3259,6 +3259,7 @@ impl Handler {
             &request,
             agent_id,
             crate::docs_proposals::heads::lookup(self.module.runner_client()),
+            crate::legacy_projects::joins::is_project_alias,
         )
         .await;
         if let Err(flow::ReadRefusal::NotAddressed(reason)) = result {

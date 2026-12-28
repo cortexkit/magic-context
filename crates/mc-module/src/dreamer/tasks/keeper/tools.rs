@@ -14,7 +14,6 @@ use tokio::time::Instant;
 use super::bench::Settings as BenchSettings;
 use super::lines::Lines;
 use super::session::{display, record_revision, Key, Pass, Session};
-use crate::catalog::{self, Preset};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::dreamer::lab::{self, facts, frozen, git, verdicts};
@@ -27,6 +26,7 @@ use crate::search::lab::{
 };
 use crate::search::messages::Coverage;
 use crate::summary::run::PlanRun;
+use mc_ports::catalog_definition::{Preset, DREAMER_TEXT_PARAM};
 
 pub(super) struct Handoff<'a> {
     reader: &'a Reader,
@@ -94,7 +94,7 @@ impl Handoff<'_> {
         let preset = Preset::Dreamer.as_str();
         let plan = json!({
             "composition":composition,"composition_digest":digest,"step_transform_items":[],
-            "system_text_items":[{"provider":crate::MODULE_ID,"preset":preset,"params":{catalog::DREAMER_TEXT_PARAM:system}}],
+            "system_text_items":[{"provider":crate::MODULE_ID,"preset":preset,"params":{DREAMER_TEXT_PARAM:system}}],
             "tool_items":[self.reader.item(),
                           {"provider":crate::MODULE_ID,"preset":preset,"params":{}}]
         });

@@ -74,71 +74,7 @@ const LEGACY_TOOL_PARAMS: [&str; 6] = [
 ];
 /// The params a system-text item may carry.
 const TEXT_PARAMS: [&str; 3] = ["surface", "model", "compacting"];
-/// The one param a `dreamer` text item carries: the task's whole system
-/// prompt, which the answer serves back unchanged.
-pub(crate) const DREAMER_TEXT_PARAM: &str = "text";
-
-/// Fleet roles. Compaction is selected separately by the frozen composition,
-/// never inferred from a preset name (including a transitional alias).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Preset {
-    Head,
-    Worker,
-    Reader,
-    Session,
-    /// A dreamer task's child session: no tools from Magic Context, and the
-    /// system prompt the task rendered from the memory profile, carried in
-    /// the item's own params. The child's tools come from other providers.
-    Dreamer,
-}
-
-impl Preset {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Head => "head",
-            Self::Worker => "worker",
-            Self::Reader => "reader",
-            Self::Session => "session",
-            Self::Dreamer => "dreamer",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        let name = definition()
-            .preset_aliases
-            .get(value)
-            .map_or(value, String::as_str);
-        match name {
-            "head" => Some(Self::Head),
-            "worker" => Some(Self::Worker),
-            "reader" => Some(Self::Reader),
-            "session" => Some(Self::Session),
-            "dreamer" => Some(Self::Dreamer),
-            _ => None,
-        }
-    }
-
-    fn tools(self, compacting: bool) -> &'static [String] {
-        // The shared definition has no dreamer role: it lists only what the
-        // host plugins serve too.
-        if self == Self::Dreamer {
-            return &[];
-        }
-        &definition().preset_tools[if compacting {
-            "compacting"
-        } else {
-            "not_compacting"
-        }][self.as_str()]
-    }
-
-    pub(crate) fn serves(self, name: &str, compacting: bool) -> bool {
-        self.tools(compacting).iter().any(|tool| tool == name)
-    }
-
-    pub(crate) fn clean_slate(self) -> bool {
-        self == Self::Session
-    }
-}
+pub(crate) use crate::catalog_definition::{Preset, DREAMER_TEXT_PARAM};
 
 /// A preflight has no composition, so its compacting param previews the tools
 /// the eventual composition will request. Once a composition exists, its

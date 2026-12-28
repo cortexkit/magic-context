@@ -744,7 +744,7 @@ impl Lab {
             });
         }
         providers.insert(crate::MODULE_ID, composition_tools(own));
-        let preset = crate::catalog::Preset::Dreamer.as_str();
+        let preset = mc_ports::catalog_definition::Preset::Dreamer.as_str();
         if !self.tools.is_empty() {
             tool_items.push(json!({"provider": crate::MODULE_ID, "preset": preset, "params":{}}));
         }
@@ -809,7 +809,7 @@ impl Lab {
         let digest = composition_digest(&composition).map_err(|e| e.to_string())?;
         let plan = json!({
             "composition":composition, "composition_digest":digest, "step_transform_items":[],
-            "system_text_items":[{"provider":crate::MODULE_ID,"preset":preset,"params":{crate::catalog::DREAMER_TEXT_PARAM:system}}],
+            "system_text_items":[{"provider":crate::MODULE_ID,"preset":preset,"params":{mc_ports::catalog_definition::DREAMER_TEXT_PARAM:system}}],
             "tool_items":tool_items
         });
         Ok(Prepared {

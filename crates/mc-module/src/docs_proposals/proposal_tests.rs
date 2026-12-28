@@ -107,6 +107,7 @@ pub(crate) async fn flow_read(
         std::future::ready(heads::decode_answer(Some(Ok(
             serde_json::to_vec(&reply).unwrap()
         )))),
+        crate::legacy_projects::joins::is_project_alias,
     )
     .await
     .map_err(Into::into)
