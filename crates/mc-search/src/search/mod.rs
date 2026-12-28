@@ -26,6 +26,7 @@ pub mod held_rows;
 #[cfg(test)]
 mod hint_tests;
 #[cfg(any(test, feature = "test-support"))]
+#[path = "memory_level_tests/test_support.rs"]
 pub mod memory_level_test_support;
 #[cfg(test)]
 mod memory_level_tests;

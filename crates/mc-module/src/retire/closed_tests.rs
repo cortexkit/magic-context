@@ -37,8 +37,8 @@ fn sources() -> Vec<(String, String)> {
 
 /// A query that lists the closed states itself can drift from the others
 /// (one once left `parked` out, and a parked chat's rows reached a model).
-/// Every query builds the list from `rows::CLOSED_STATES` or
-/// `rows::closed_sql`; the schema's CHECK of every state is not a query.
+/// Every query builds the list from `mc_db::closed_chats` or the migration
+/// that defines the states; the schema's CHECK of every state is not a query.
 #[test]
 fn no_query_spells_its_own_list_of_closed_states() {
     let listing =
@@ -51,8 +51,7 @@ fn no_query_spells_its_own_list_of_closed_states() {
                 continue;
             }
             if (path == "context_migrations_114.rs" && line.contains("const CLOSED_STATES"))
-                || (path == "retire/rows.rs"
-                    && line.contains("pub(crate) const UNFINISHED_DELETE_STATES"))
+                || (path == "closed_chats.rs" && line.contains("const UNFINISHED_DELETE_STATES"))
             {
                 continue;
             }
