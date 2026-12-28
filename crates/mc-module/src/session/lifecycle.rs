@@ -933,7 +933,7 @@ impl Session {
         route: &Route,
         request: &SetupRequest,
         features: Features,
-        mut done: Option<oneshot::Sender<()>>,
+        done: Option<oneshot::Sender<()>>,
     ) {
         let started = std::time::Instant::now();
         self.app_memory_packs
@@ -942,7 +942,7 @@ impl Session {
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
         self.read_wait.begin_setup();
-        self.set_up(client, settings, route, request, features, &mut done)
+        self.set_up(client, settings, route, request, features, done)
             .await;
         self.check_media_texts();
         self.read_ahead_for_media(client).await;
@@ -994,11 +994,11 @@ impl Session {
         route: &Route,
         request: &SetupRequest,
         features: Features,
-        done: &mut Option<oneshot::Sender<()>>,
+        // The runner's Setup call waits for this. It is let go as soon as
+        // there is no first view to offer, or when that view is offered, so
+        // the call never waits for the media reads after it.
+        mut waiting: Option<oneshot::Sender<()>>,
     ) {
-        // Early returns release `ready` before Setup's trailing media reads.
-        // A Setup that actually offers a first view keeps it until Setup ends.
-        let mut waiting = done.take();
         let statement_epoch = request
             .statement_epoch
             .as_deref()
@@ -1160,13 +1160,14 @@ impl Session {
             }
             return;
         }
+        // A chat with summaries never gets here as unanswered: its history
+        // holds an answer, or its index starts behind the summaries.
         let first_view = request.newest.is_some()
             && request.view_in_setup == Some(true)
             && request.applied_view.is_none()
             && lost.is_none()
             && self.features.summarizer
             && !pack_loading
-            && self.summaries.is_empty()
             && self.may_try_first_view()
             && self.unanswered()
             && self.has_head_to_show(settings);
@@ -1228,7 +1229,6 @@ impl Session {
             let (view, _) = self.build_now(client, settings).await;
             if let Some(view) = view {
                 self.publish(client, view).await;
-                *done = waiting;
             }
         } else if let Some(current) = lost {
             self.offer_at_setup(client, settings, request.applied_view.as_ref(), current)

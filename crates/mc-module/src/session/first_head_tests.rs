@@ -236,6 +236,31 @@ async fn first_view_in_setup_skips_a_loading_pack_but_the_first_reply_can_offer_
     assert!(shown.contains("The layers."), "{shown}");
 }
 
+/// The messages before the index may hold an answer, so a chat that is read
+/// from the middle isn't taken for a new one.
+#[tokio::test]
+async fn first_view_in_setup_is_not_offered_to_a_chat_read_from_the_middle() {
+    for (start, offered) in [(3, 0), (1, 1)] {
+        let dir = scratch_dir("first-head-partial-index");
+        let (mut session, client, settings) = replied(dir.path());
+        with_docs(&mut session, dir.path());
+        let questions = vec![text(1, "one"), text(2, "two"), text(3, "three")];
+        *client.entries.lock().unwrap() = questions;
+        session.index = Index::starting_at(start);
+        let (_, _, mut route, mut setup, _) = fixture();
+        route.project = session.project.clone();
+        setup.newest = client.entries.lock().unwrap().last().map(cursor);
+        setup.view_in_setup = Some(true);
+        let features = session.features;
+        session
+            .setup(&client, &settings, &route, &setup, features)
+            .await;
+        assert!(session.index_ready);
+        assert_eq!(session.index.start(), start);
+        assert_eq!(client.offered.lock().unwrap().len(), offered, "{start}");
+    }
+}
+
 /// Work that lands before there is anything to show goes out without a head,
 /// and the head's first fold then holds what came first.
 #[tokio::test]
