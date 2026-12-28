@@ -1403,6 +1403,19 @@ impl ContextDb {
         })
     }
 
+    /// Run `read` on a spare read-only connection, or on the shared one when
+    /// none is free or it can't be opened. For a read that can take long on
+    /// cold pages, such as thousands of lookups across a large store: it then
+    /// doesn't keep every other chat's writes and tools waiting, and it never
+    /// waits for a place itself.
+    pub fn with_spare_reader<T>(self: &Arc<Self>, read: impl FnOnce(&Connection) -> T) -> T {
+        let mut read = Some(read);
+        let mut run = |conn: &Connection| (read.take().expect("one connection reads"))(conn);
+        self.try_spare_search_reader()
+            .and_then(|reader| reader.read(|conn, _| run(conn)))
+            .unwrap_or_else(|| self.with_connection(|conn| run(conn)))
+    }
+
     /// [`Self::with_search_reader`] for a search that `stop` can end. Its SQL
     /// is interrupted as soon as `stop` says so, and the connection is free
     /// again; while it still waits for a connection, it gives up its place.

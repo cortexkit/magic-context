@@ -427,6 +427,50 @@ fn days_from_the_nearest_message_wait_for_a_fold() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Dating a long chat reads thousands of rows across the store. A writer that
+/// has the shared connection doesn't hold it up, and so it can't hold up the
+/// writer either.
+#[test]
+fn dating_leaves_the_shared_connection_alone() {
+    let dir = scratch("head-dates-spare-reader");
+    let (mut session, _) = timed_head(&dir, |_| 0);
+    lose_times(&mut session);
+    // One summary with both boundaries in the search index, one that only
+    // the nearest message can date.
+    search_rows(
+        &session,
+        &[(1, time_of(1)), (4, time_of(4)), (6, time_of(6))],
+    );
+    let mut rows: Vec<_> = [(1, 4), (5, 8)]
+        .into_iter()
+        .map(|(start, end)| crate::context_db::StoredCompartment {
+            start_message: start,
+            end_message: end,
+            start_message_id: format!("m{start}"),
+            end_message_id: format!("m{end}"),
+            ..Default::default()
+        })
+        .collect();
+    let db = session.db.clone().unwrap();
+    let (held, holds) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        db.with_connection(|_| {
+            held.send(()).unwrap();
+            released
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok()
+        })
+    });
+    holds.recv().unwrap();
+    session.date_summaries(&mut rows);
+    let _ = release.send(());
+    assert!(writer.join().unwrap(), "the dates waited for the writer");
+    assert!(rows.iter().all(|row| row.start_date.is_some()), "{rows:?}");
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// What dating costs a fold of 3,800 summaries when half of them have no
 /// time at either boundary message (only messages inside them do): the
 /// first fold after a start and a later one. Both look those days up by

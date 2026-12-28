@@ -694,7 +694,7 @@ impl Session {
             .copied()
             .collect();
         let searched: HashMap<(i64, String), u64> = match &self.db {
-            Some(db) if !unsaved.is_empty() => db.with_connection(|conn| {
+            Some(db) if !unsaved.is_empty() => db.with_spare_reader(|conn| {
                 self.stored_name(conn)
                     .map(|name| crate::summary::dates::search_times(conn, &name, &unsaved))
                     .unwrap_or_default()
@@ -756,7 +756,7 @@ impl Session {
                 }
             };
             match &self.db {
-                Some(db) => db.with_connection(|conn| resolve(Some(conn))),
+                Some(db) => db.with_spare_reader(|conn| resolve(Some(conn))),
                 None => resolve(None),
             }
         }
