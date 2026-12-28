@@ -335,7 +335,7 @@ fn no_category_name_is_written_in_the_modules_code() {
         .flat_map(|src| test_only_files(src))
         .collect();
     assert!(
-        test_only.contains(&root.join("src/memory_legacy.rs")),
+        test_only.contains(&root.join("../mc-view/src/memory_legacy.rs")),
         "the scan knows the modules compiled for tests only"
     );
     let mut found = Vec::new();

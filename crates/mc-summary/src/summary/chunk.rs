@@ -515,7 +515,7 @@ pub(super) fn count_header(
     {
         return *count;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         counts.header_misses += 1;
     }

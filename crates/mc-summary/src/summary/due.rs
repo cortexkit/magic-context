@@ -337,7 +337,7 @@ impl Window {
                 .as_ref()
                 .filter(|_| !framed && counter.family().is_some())
                 .map_or(0, |(_, parts, _, _)| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     {
                         counts.misses += 1;
                     }

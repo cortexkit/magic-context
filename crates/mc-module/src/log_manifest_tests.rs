@@ -35,7 +35,14 @@ fn copy_sources(src: &Path, dst: &Path, crate_root: bool) {
 pub(crate) fn generate_module_manifest(metadata: &ManifestMetadata) -> (Manifest, Vec<Diagnostic>) {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let view = tempfile::tempdir().unwrap();
-    let src = view.path().join("src");
+    let module = view.path().join("crates/mc-module");
+    let src = module.join("src");
+    // The test-support telemetry reader uses a path to the dashboard's
+    // source. Keep that path valid in the generator's synthetic checkout.
+    let reader = Path::new("packages/dashboard/src-tauri/src/historian_telemetry.rs");
+    let reader_in_view = view.path().join(reader);
+    fs::create_dir_all(reader_in_view.parent().unwrap()).unwrap();
+    fs::copy(crates.parent().unwrap().join(reader), reader_in_view).unwrap();
     let mut lib = String::new();
     // The pinned generator scans one package. The manifest's targets name
     // stable IDs, not runtime tracing targets, so scan the real module trees
@@ -52,11 +59,11 @@ pub(crate) fn generate_module_manifest(metadata: &ManifestMetadata) -> (Manifest
     }
     fs::write(src.join("lib.rs"), lib).unwrap();
     fs::write(
-        view.path().join("Cargo.toml"),
+        module.join("Cargo.toml"),
         "[package]\nname = \"mc-module\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"ck-mc\"\npath = \"src/main.rs\"\n",
     )
     .unwrap();
-    generate(view.path(), metadata).unwrap_or_else(|error| panic!("could not scan ck-mc: {error}"))
+    generate(&module, metadata).unwrap_or_else(|error| panic!("could not scan ck-mc: {error}"))
 }
 
 fn template_texts(manifest: &Manifest) -> BTreeSet<String> {

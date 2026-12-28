@@ -145,5 +145,5 @@ pub fn attach(mut refusal: Refusal, Entry(cause): Entry) -> Refusal {
 }
 
 #[cfg(test)]
-#[path = "causes_tests.rs"]
+#[path = "causes/ledger_tests.rs"]
 mod tests;
