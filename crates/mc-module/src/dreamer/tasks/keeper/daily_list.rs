@@ -67,7 +67,7 @@ pub(crate) fn unpublished(
 ) -> rusqlite::Result<Vec<Event>> {
     // Lists record the day, not the time they were made ready to send. A new
     // list on the restore day also waits, but remains readable meanwhile.
-    let cutoff = crate::restore::held_before(conn, now)?;
+    let cutoff = mc_db::restored_notices::held_before(conn, now)?;
     conn.prepare_cached(&format!(
         "SELECT {EVENT_COLUMNS} FROM keeper_daily_lists
         WHERE publication_state='pending'

@@ -361,7 +361,7 @@ pub(super) fn history(
         params![prior, owner.level, owner.owner_id, task],
         |row| {
             Ok(History {
-                tokens: crate::store::read_unsigned(row, 0)?,
+                tokens: mc_base::storage_values::read_unsigned(row, 0)?,
                 interruptions: row.get(1)?,
                 last_waited: row.get(2)?,
                 first_claimed_at: row.get(3)?,

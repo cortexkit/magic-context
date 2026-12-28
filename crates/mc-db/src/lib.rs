@@ -37,6 +37,7 @@ pub mod memory_writes;
 pub mod metadata_keys;
 pub mod moved_numbers;
 pub mod preset;
+pub mod restored_notices;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_work;
 pub mod store_text;

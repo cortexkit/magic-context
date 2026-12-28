@@ -144,7 +144,7 @@ pub(crate) fn candidates_for_promotion(
           WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed} AND NOT {clean_slate}
           ORDER BY project_path, harness, session_id, source_start_message_id,
                    source_end_message_id, id",
-        closed = crate::retire::rows::closed_sql("primer_candidates.session_id"),
+        closed = mc_db::closed_chats::closed_sql("primer_candidates.session_id"),
         clean_slate = crate::preset::HistorySource::is_clean_slate("primer_candidates"),
     ))?
     .query_map(params![project, now - CANDIDATE_TTL_MS], candidate)?

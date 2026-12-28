@@ -8,91 +8,12 @@
 //! from chats' rows read before a retire and which are keyed to the task,
 //! not to the chat.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
-use rusqlite::Connection;
-
 #[cfg(test)]
 pub(crate) use crate::context_migrations::retire_114::retire_seen;
 #[allow(unused_imports)]
-pub(crate) use mc_db::closed_chats::{chat_closed_while_fenced, message_text_fenced};
-
-/// What each nightly run saw of the retire when it started, by run id. A
-/// run's ids only grow, so the oldest are dropped past a bound.
-static RUN_MARKS: Mutex<BTreeMap<i64, Mark>> = Mutex::new(BTreeMap::new());
-const RUN_MARKS_KEPT: usize = 1024;
-
-/// What a nightly run saw of the retire when it started.
-#[derive(Clone, Copy, Debug)]
-struct Mark {
-    /// How many chats were deleted or had their delete parked. Those rows
-    /// are never removed while the module runs, so the count only grows.
-    closed: i64,
-    /// Whether a chat is being deleted.
-    deleting: bool,
-}
-
-fn mark(conn: &Connection) -> rusqlite::Result<Mark> {
-    conn.query_row(
-        &format!(
-            "SELECT (SELECT count(*) FROM retire_chats WHERE state IN {} AND state <> 'deleting'),
-                    EXISTS (SELECT 1 FROM retire_chats WHERE state = 'deleting')",
-            super::rows::CLOSED_STATES
-        ),
-        [],
-        |row| {
-            Ok(Mark {
-                closed: row.get(0)?,
-                deleting: row.get(1)?,
-            })
-        },
-    )
-}
-
-/// Remember, when nightly run `run_id` starts and before it reads anything,
-/// what the retire had decided.
-pub(crate) fn mark_run(conn: &Connection, run_id: i64) -> rusqlite::Result<()> {
-    let seen = mark(conn)?;
-    let mut marks = RUN_MARKS.lock().expect("retire run marks");
-    marks.insert(run_id, seen);
-    while marks.len() > RUN_MARKS_KEPT {
-        marks.pop_first();
-    }
-    Ok(())
-}
-
-/// Why nightly run `run_id`'s result must be discarded, whole: a chat is
-/// being deleted now, or more chats are deleted or parked than when the run
-/// started. A chat that was being deleted when the run started still had
-/// rows the run could read; by the commit it is still being deleted, or
-/// deleted, or parked, and each of those is caught. In each case what the
-/// run showed a model may come from that chat. Any chat counts, not only
-/// the ones the run read: retires are rare, and a discarded run is planned
-/// again from where it left off. A parked delete counts once, when it is
-/// parked; it would otherwise discard every run for good. Checked in the
-/// write gate's transaction.
-pub(crate) fn chat_closed_since(
-    conn: &Connection,
-    run_id: i64,
-) -> rusqlite::Result<Option<String>> {
-    let Some(started) = RUN_MARKS
-        .lock()
-        .expect("retire run marks")
-        .get(&run_id)
-        .copied()
-    else {
-        return Ok(None);
-    };
-    let now = mark(conn)?;
-    Ok(if now.deleting {
-        Some("a chat was being deleted by a retire of its agent while this run ran".into())
-    } else if now.closed > started.closed {
-        Some("a chat was deleted by a retire of its agent since this run started".into())
-    } else {
-        None
-    })
-}
+pub(crate) use mc_db::closed_chats::{
+    chat_closed_since, chat_closed_while_fenced, mark_run, message_text_fenced,
+};
 
 /// At module start, before anything writes: drop the retire's fence
 /// when no delete is unfinished, or make it complete when one is

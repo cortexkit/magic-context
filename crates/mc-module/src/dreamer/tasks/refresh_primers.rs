@@ -134,7 +134,7 @@ pub(crate) fn orientation(conn: &Connection, primer: &Primer) -> rusqlite::Resul
                 "SELECT title, p1, content FROM compartments
                   WHERE session_id = ?1 AND harness = ?2 AND start_message = ?3 AND NOT {} AND NOT {}
                   ORDER BY sequence LIMIT 1",
-                crate::retire::rows::closed_sql("compartments.session_id"),
+                mc_db::closed_chats::closed_sql("compartments.session_id"),
                 crate::preset::HistorySource::is_clean_slate("compartments"),
             ),
             params![candidate.session, candidate.harness, start],

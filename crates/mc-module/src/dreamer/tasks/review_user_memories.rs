@@ -228,7 +228,7 @@ fn pending_candidates_as(
         "SELECT id, content, proposed_category, session_id FROM memory_observations
           WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {} {visibility}
           ORDER BY created_at, id",
-        crate::retire::rows::closed_sql("memory_observations.session_id")
+        mc_db::closed_chats::closed_sql("memory_observations.session_id")
     ))?
     .query_map(&binds[..if chain.is_some() { 2 } else { 1 }], |row| {
         Ok(Candidate {

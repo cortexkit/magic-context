@@ -15,7 +15,6 @@ pub(crate) use keep::Notice as CarryNotice;
 
 pub use here::cli;
 pub use keep::run::{ask, Answer, Confirmed};
-pub(crate) use notices::held_before;
 pub(crate) use routes::HereRoutes;
 pub use stand_in::StandIn;
 #[cfg(feature = "managed-settings")]

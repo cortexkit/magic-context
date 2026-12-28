@@ -772,7 +772,7 @@ impl Engine {
             // discarded, updates of existing memories included.
             let stop = match stop {
                 Some(stop) => Some(stop),
-                None => crate::retire::fence::chat_closed_since(tx, gate.run_id)
+                None => mc_db::closed_chats::chat_closed_since(tx, gate.run_id)
                     .map_err(|error| error.to_string())?
                     .map(|why| Gated::Refused(SkipReason::new(SkipKind::ChatDeleted, why))),
             };
@@ -1603,7 +1603,7 @@ impl Engine {
         };
         close(leases).await;
         if end.applied > 0 {
-            db.changed(crate::app_read::Change::Memories {
+            db.changed(mc_db::context_db::Change::Memories {
                 level: "workspace".into(),
                 owner: workspace.to_owned(),
             });
@@ -2246,7 +2246,7 @@ impl Engine {
             // chats a retire had already closed, so its write gate can tell
             // one closed while it ran.
             if let Some(run_id) = run_id {
-                crate::retire::fence::mark_run(conn, run_id)?;
+                mc_db::closed_chats::mark_run(conn, run_id)?;
             }
             Ok::<_, rusqlite::Error>(run_id)
         });
@@ -3176,7 +3176,7 @@ impl Engine {
                     }
                     batch.after_commit(db);
                     if applied.applied > 0 && batch.changes_memories() {
-                        use crate::app_read::Change;
+                        use mc_db::context_db::Change;
                         let change = match due.owner.level.as_str() {
                             "project" => Some(Change::project_memories(&due.owner.owner_id)),
                             "global" => Some(Change::global_memories()),
@@ -3386,7 +3386,7 @@ fn begin_run(
         };
         // Before the run reads anything: which chats a retire had already
         // closed, so its write gate can tell one closed while it ran.
-        crate::retire::fence::mark_run(conn, run_id)?;
+        mc_db::closed_chats::mark_run(conn, run_id)?;
         Ok::<_, rusqlite::Error>(run_id)
     }) {
         Ok(id) => {
@@ -3498,7 +3498,7 @@ fn record_usage(
 /// projects have a dreamer page.
 fn tell(db: &ContextDb, owner: &OwnerKey) {
     if owner.level == "project" {
-        db.changed(crate::app_read::Change::Dreamer {
+        db.changed(mc_db::context_db::Change::Dreamer {
             project: owner.owner_id.clone(),
         });
     }

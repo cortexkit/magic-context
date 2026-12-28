@@ -242,7 +242,7 @@ pub(crate) fn read_events(
           WHERE p.project_path = ?1 AND e.kind IN (SELECT value FROM json_each(?2))
             AND e.created_at >= ?3 AND NOT {} AND NOT {}
           ORDER BY e.id DESC",
-        crate::retire::rows::closed_sql("e.session_id"),
+        mc_db::closed_chats::closed_sql("e.session_id"),
         crate::preset::HistorySource::is_clean_slate("e"),
     ))?
     .query_map(

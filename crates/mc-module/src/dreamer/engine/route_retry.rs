@@ -141,7 +141,7 @@ impl Engine {
                 now,
                 (&self.holder, self.pid),
             )?;
-            crate::retire::fence::mark_run(&tx, run)?;
+            mc_db::closed_chats::mark_run(&tx, run)?;
             tx.commit()?;
             Ok::<_, rusqlite::Error>(Some((slot, run)))
         })?;

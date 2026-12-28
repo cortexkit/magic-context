@@ -199,7 +199,7 @@ pub(crate) fn unpublished(
     limit: usize,
     now: i64,
 ) -> rusqlite::Result<Vec<Proposal>> {
-    let held_before = crate::restore::held_before(conn, now)?;
+    let held_before = mc_db::restored_notices::held_before(conn, now)?;
     conn.prepare(&format!(
         "SELECT {COLUMNS} FROM docs_proposals
           WHERE published_at IS NULL AND status = 'pending'
@@ -458,7 +458,7 @@ pub(crate) fn ended(db: &ContextDb, project: &str, proposals: &[(i64, String)]) 
     for (id, checkout) in proposals {
         file::remove(Path::new(checkout), *id);
     }
-    db.changed(crate::app_read::Change::Dreamer {
+    db.changed(mc_db::context_db::Change::Dreamer {
         project: project.to_owned(),
     });
 }
