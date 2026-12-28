@@ -1265,6 +1265,42 @@ fn apply_body(
             .and_then(|found| Some((found.revision?, found.seq.unwrap_or(0))))
             // A message read again late may be older than the deciding one.
             .is_none_or(|deciding| (body.revision, seq as i64) > deciding);
+    if winner && table.kind == MEMORIES.kind {
+        // Decode already checked that the subject names the snapshot's owner.
+        // The chat id can differ from the agent that owns its private memories.
+        let (level, owner) = subject_owner(subject);
+        if level.as_deref() == Some("agent")
+            && tx
+                .prepare_cached(&format!(
+                    "SELECT 1 FROM retire_chats WHERE agent_id = ?1
+                       AND state IN {} LIMIT 1",
+                    mc_db::closed_chats::CLOSED_STATES,
+                ))?
+                .exists([&owner])?
+        {
+            if own {
+                settle_own(tx, body)?;
+            }
+            let changes = tombstone(tx, table, body, subject, local)?;
+            // The sender already shared this id, even if this store never had
+            // a local row. Queue its tombstone without inserting its text.
+            tx.execute(
+                "INSERT INTO replica_outbox
+                     (kind, local_id, revision, base_revision, change, created_at,
+                      actor, global_id, level, owner, frozen)
+                 VALUES ('memory', ?1, ?2, ?3, 'delete', ?4, 'ck-mc', ?5, 'agent', ?6, 'null')",
+                params![
+                    local.unwrap_or(0),
+                    body.revision.saturating_add(1),
+                    body.revision,
+                    now_ms(),
+                    body.global_id,
+                    owner
+                ],
+            )?;
+            return Ok(Applied::Changed(changes));
+        }
+    }
     if own {
         // This computer's own change is in the stream now. If it doesn't
         // decide its row (fenced, or a later revision is in the stream), its

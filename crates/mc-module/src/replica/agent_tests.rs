@@ -24,6 +24,40 @@ fn own_memory(conn: &Connection, agent: &str, content: &str) -> i64 {
     conn.last_insert_rowid()
 }
 
+#[tokio::test]
+async fn late_private_memory_of_a_retired_agent_is_deleted_on_both_computers() {
+    use crate::retire::delete::{delete_session, Target};
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    a.sync().await;
+    b.sync().await;
+    a.db.with_connection(|db| {
+        own_memory(db, AGENT, "Visible first");
+    });
+    a.sync().await;
+    b.sync().await;
+    a.db.with_connection(|db| {
+        own_memory(db, AGENT, "Already sent, read later");
+        let project = own_memory(db, AGENT, "Project fact");
+        db.execute("UPDATE memories SET level='project', owner_id='pj-a', source_session_id='ses_old' WHERE id=?1", [project]).unwrap();
+        let workspace = own_memory(db, AGENT, "Workspace fact");
+        db.execute("UPDATE memories SET level='workspace', owner_id='ws-a', source_session_id='ses_old' WHERE id=?1", [workspace]).unwrap();
+    });
+    a.sync().await;
+    assert_eq!(b.live(), ["Visible first"]);
+    b.db.with_connection(|db| {
+        db.execute("INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES ('ses_old',?1,'deleting',1)",[AGENT]).unwrap();
+        delete_session(db, Target{agent: AGENT,session:"ses_old"}).unwrap();
+        crate::retire::rows::finish_delete(db,"ses_old",2).unwrap();
+    });
+    assert!(b.live().is_empty());
+    b.sync().await;
+    assert_eq!(b.live(), ["Project fact", "Workspace fact"]);
+    b.sync().await;
+    a.sync().await;
+    assert_eq!(a.live(), ["Project fact", "Workspace fact"]);
+}
+
 #[test]
 fn agent_write_and_child_changes_are_captured() {
     let hub = InMemoryHub::new();
