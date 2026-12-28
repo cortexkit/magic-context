@@ -1,6 +1,8 @@
-//! A person's flush in a chat that never had a view: it makes the first
-//! baseline when summaries wait for one, and only then.
+//! A person's flush in a chat without a baseline makes one if it has
+//! something to show, but does not bypass the holds on a rebuild.
 
+use super::super::{head_bytes_tests::execute, pack_follow_head_tests::coding_context};
+use super::memory_changes::{project_store, PROJECT_MEMORY};
 use super::*;
 
 fn fact(facts: &[wire::Fact], label: &str) -> f64 {
@@ -98,8 +100,10 @@ async fn flush_shows_the_summaries_of_a_chat_that_never_had_a_view() {
 }
 
 #[tokio::test]
-async fn flush_without_waiting_summaries_still_makes_no_baseline() {
+async fn flush_with_nothing_to_show_still_makes_no_baseline() {
     let (mut session, client, settings) = ready();
+    let dir = tempfile::tempdir().unwrap();
+    project_store(&mut session, dir.path());
     let shown = preview(&mut session, &client, &settings, "flush").await;
     assert_eq!(shown.reason.as_deref(), Some("nothing_to_land"));
 
@@ -117,11 +121,116 @@ async fn flush_without_waiting_summaries_still_makes_no_baseline() {
     assert!(!offered[0].edits.iter().any(|edit| head::is_head(&edit.op)));
 }
 
+#[tokio::test]
+async fn flush_after_an_empty_review_makes_the_first_head_for_memory_profile_docs_or_categories() {
+    for (source, expected) in [
+        ("memory", "Run the old gate."),
+        ("profile", "Prefers short answers."),
+        ("docs", "The layers."),
+        ("categories", "</project-memory>"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, client, settings) = ready();
+        project_store(&mut session, dir.path());
+        let first = session.index.entries()[0].clone();
+        session.index = Default::default();
+        session.index.extend([first]);
+
+        let empty = preview(&mut session, &client, &settings, "flush").await;
+        assert_eq!(empty.reason.as_deref(), Some("nothing_to_land"));
+        assert!(
+            session.empty_head.is_none(),
+            "the review must not cache an empty answer in the live chat"
+        );
+        match source {
+            "memory" => execute(&session, PROJECT_MEMORY),
+            "profile" => execute(&session, "INSERT INTO memories(id, level, owner_id, category,
+                origin_category, content, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+                VALUES (1, 'global', 'self', 'mc:user-unsorted', 'USER_MEMORY',
+                'Prefers short answers.', 'h1', 1, 1, 1, 1);"),
+            "docs" => with_docs(&mut session, dir.path()),
+            "categories" => session.set_memory_context(coding_context()),
+            _ => unreachable!(),
+        }
+
+        let shown = preview(&mut session, &client, &settings, "flush").await;
+        assert_eq!(shown.effect.as_deref(), Some("Shows this chat its project's memories and documents, and lands queued drops and cleanup in one rebuild"), "{source}: {shown:?}");
+        assert!(
+            session.baseline.is_none(),
+            "the review must not build the live head"
+        );
+        assert_eq!(
+            flush(&mut session, &client, &settings, &shown)
+                .await
+                .outcome,
+            "scheduled",
+            "{source}"
+        );
+        let offered = client.offered.lock().unwrap();
+        assert_eq!(offered.len(), 1, "{source}");
+        let text = offered[0]
+            .edits
+            .iter()
+            .find_map(|edit| match &edit.op {
+                EditOp::Insert { message, .. } if message.id == head::M0_ID => {
+                    Some(message.texts.join("\n"))
+                }
+                _ => None,
+            })
+            .expect("flush should insert the first baseline");
+        assert!(text.contains(expected), "{source}: {text}");
+        if source == "categories" {
+            assert!(
+                text.contains(&session.memory_categories().guide().unwrap()),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flush_with_a_document_still_holds_below_the_move_or_numbers_floor_and_in_unmanaged_chats(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, settings) = ready();
+    with_docs(&mut session, dir.path());
+    let actionable = preview(&mut session, &client, &settings, "flush").await;
+    assert!(actionable.available);
+
+    session.set_move_floor(Some((3, "m3")));
+    session.numbers_refused = Some(MoveFloor {
+        ordinal: 4,
+        mid: "m4".into(),
+    });
+    for (reason, outcome) in [
+        ("not_managed", "not_ready"),
+        ("waiting_for_numbers_summary", "waiting_for_numbers_summary"),
+        ("not_managed", "not_managed"),
+    ] {
+        let held = preview(&mut session, &client, &settings, "flush").await;
+        assert_eq!(held.reason.as_deref(), Some(reason));
+        assert_eq!(
+            flush(&mut session, &client, &settings, &held).await.outcome,
+            outcome
+        );
+        assert!(session.baseline.is_none());
+        assert!(client.offered.lock().unwrap().is_empty());
+        if session.move_floor.is_some() {
+            session.set_move_floor(None);
+        } else {
+            session.numbers_refused = None;
+            session.tools_only = true;
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn worker_flush_does_not_promise_a_first_baseline_for_old_summaries() {
     let (mut session, client, settings) = ready();
     wrapup::schedule(&mut session, &client, &settings, 4).await;
     wrapup::publish(&mut session, &client, &settings, 1, 21).await;
+    let dir = tempfile::tempdir().unwrap();
+    with_docs(&mut session, dir.path());
     // The chat has summaries from its previous preset, but now runs as a worker.
     session.preset = crate::catalog::Preset::Worker;
     session.features.summarizer = false;

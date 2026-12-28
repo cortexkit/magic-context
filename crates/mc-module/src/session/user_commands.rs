@@ -312,6 +312,10 @@ impl Session {
             preview.effect = Some(
                 if self.features.summarizer && self.baseline.is_none() && self.summaries_await_view() {
                     "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"
+                } else if self.baseline.is_none()
+                    && built.as_ref().is_some_and(|(_, planned)| planned.next_baseline.is_some())
+                {
+                    "Shows this chat its project's memories and documents, and lands queued drops and cleanup in one rebuild"
                 } else if memory_changes > 0 && (!queued.is_empty() || removed > 0) {
                     "Shows the changed memories and lands queued drops and cleanup in one rebuild"
                 } else if memory_changes > 0 {

@@ -116,7 +116,7 @@ impl Session {
     /// show stays without a view for as long as it is small, so this runs at
     /// each of its notices: it renders nothing, and looks at the memories and
     /// documents again only after they changed.
-    fn has_head_to_show(&mut self, settings: &Settings) -> bool {
+    pub(super) fn has_head_to_show(&mut self, settings: &Settings) -> bool {
         if !self.summaries.is_empty() {
             return true;
         }

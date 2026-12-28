@@ -219,8 +219,10 @@ impl Session {
     }
 
     /// Whether a person's flush makes the chat's first baseline now.
-    pub(super) fn flush_makes_first_baseline(&self) -> bool {
-        self.features.summarizer && self.baseline.is_none() && self.summaries_await_view()
+    pub(super) fn flush_makes_first_baseline(&mut self, settings: &Settings) -> bool {
+        self.features.summarizer
+            && self.baseline.is_none()
+            && (self.summaries_await_view() || self.has_head_to_show(settings))
     }
 
     /// The history head's edits: `m[0]` (kept unless a fold is due) and
@@ -258,11 +260,10 @@ impl Session {
     ) -> Vec<EditOp> {
         let _timing = crate::build_timing::stage("head.render");
         self.release_summary_bodies();
-        // A manual flush refreshes only the delta. A missing baseline waits
-        // for the normal first render, which is the path allowed to create it
-        // (a flush that finds summaries waiting for it renders that way).
+        // A manual flush refreshes only the delta. When a flush can make a
+        // missing baseline, it takes the normal first-render path instead.
         if flush && self.baseline.is_none() {
-            return self.head_as_shown("a flush cannot create a baseline");
+            return self.head_as_shown("no first baseline to show on flush");
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
