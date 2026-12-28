@@ -14,6 +14,7 @@ async-trait = { workspace = true }
 cortexkit-agent-identity = { workspace = true }
 cortexkit-bus-naming = "=0.5.34"
 cortexkit-bus-trait = "=0.3.2"
+cortexkit-causes = "=0.1.3"
 cortexkit-paths = { workspace = true }
 cortexkit-project-identity = { workspace = true }
 cortexkit-role-budget = "=0.1.23"

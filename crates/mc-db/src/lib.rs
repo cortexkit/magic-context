@@ -39,5 +39,6 @@ pub mod moved_numbers;
 pub mod preset;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_work;
+pub mod store_text;
 pub mod summary_dates;
 pub mod workspace;

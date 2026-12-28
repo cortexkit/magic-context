@@ -17,7 +17,7 @@ const REPLY_WINDOW: Duration = Duration::from_secs(10 * 60);
 const REMEMBERED: usize = 256;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Kind {
+pub enum Kind {
     Summary,
     MemoryStep,
     SuperSummary,
@@ -48,7 +48,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Stopped,
     Finished,
     Refused,
@@ -66,7 +66,7 @@ impl Outcome {
 }
 
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<State>);
+pub struct Sessions(Mutex<State>);
 
 type Answer = watch::Receiver<Option<Arc<StopSessionReply>>>;
 
@@ -130,13 +130,13 @@ tokio::task_local! {
     static WORK: Work;
 }
 
-pub(crate) struct Work {
+pub struct Work {
     sessions: Arc<Sessions>,
     id: u64,
 }
 
 impl Work {
-    pub(crate) async fn run<T>(self, work: impl Future<Output = T>) -> T {
+    pub async fn run<T>(self, work: impl Future<Output = T>) -> T {
         WORK.scope(self, work).await
     }
 }
@@ -144,7 +144,7 @@ impl Work {
 /// Keeps timer launches out between stop admission and the worker recording
 /// the stop. If the stop's job is discarded before it runs, dropping it
 /// clears the mark as well.
-pub(crate) struct WrapupStop {
+pub struct WrapupStop {
     sessions: Weak<Sessions>,
     owner: SessionRef,
     ticket: u64,
@@ -170,7 +170,7 @@ impl Drop for Work {
 /// A memory filing job can recover stages for several chats. It skips work
 /// for any chat stopped while the job was registered. The job itself is not
 /// a stop item; only the work it has already started is.
-pub(crate) struct MemoryJob {
+pub struct MemoryJob {
     sessions: Arc<Sessions>,
     id: u64,
 }
@@ -182,11 +182,11 @@ impl Drop for MemoryJob {
 }
 
 impl MemoryJob {
-    pub(crate) fn suppresses(&self, owner: &SessionRef) -> bool {
+    pub fn suppresses(&self, owner: &SessionRef) -> bool {
         self.sessions.0.lock().unwrap().memory_jobs[&self.id].contains(owner)
     }
 
-    pub(crate) async fn track<T>(
+    pub async fn track<T>(
         &self,
         owner: &SessionRef,
         stage: Option<(String, Vec<i64>)>,
@@ -200,7 +200,7 @@ impl MemoryJob {
 }
 
 impl Sessions {
-    pub(crate) async fn track<T>(
+    pub async fn track<T>(
         self: &Arc<Self>,
         owner: &SessionRef,
         kind: Kind,
@@ -227,7 +227,7 @@ impl Sessions {
         Some(self.register_locked(&mut state, owner, kind, stage))
     }
 
-    pub(crate) fn register_wrapup_retry(self: &Arc<Self>, owner: &SessionRef) -> Option<Work> {
+    pub fn register_wrapup_retry(self: &Arc<Self>, owner: &SessionRef) -> Option<Work> {
         let mut state = self.0.lock().unwrap();
         if state.wrapup_stops.contains_key(owner) {
             return None;
@@ -245,11 +245,7 @@ impl Sessions {
     /// store write at most; a caller that writes the store takes the store's
     /// connection before calling this, as stage recovery reads the stops
     /// while holding that connection.
-    pub(crate) fn unless_stop_pending<T>(
-        &self,
-        owner: &SessionRef,
-        end: impl FnOnce() -> T,
-    ) -> Option<T> {
+    pub fn unless_stop_pending<T>(&self, owner: &SessionRef, end: impl FnOnce() -> T) -> Option<T> {
         let state = self.0.lock().unwrap();
         if state.wrapup_stops.contains_key(owner) {
             return None;
@@ -285,7 +281,7 @@ impl Sessions {
         }
     }
 
-    pub(crate) fn memory_job(self: &Arc<Self>) -> MemoryJob {
+    pub fn memory_job(self: &Arc<Self>) -> MemoryJob {
         let mut state = self.0.lock().unwrap();
         let id = state.next;
         state.next += 1;
@@ -296,13 +292,13 @@ impl Sessions {
         }
     }
 
-    pub(crate) fn stage_resting(&self, stage: &str) -> bool {
+    pub fn stage_resting(&self, stage: &str) -> bool {
         let mut state = self.0.lock().unwrap();
         state.expire_rests(Instant::now());
         state.resting.contains_key(stage)
     }
 
-    pub(crate) fn resting_facts(&self) -> HashSet<i64> {
+    pub fn resting_facts(&self) -> HashSet<i64> {
         let mut state = self.0.lock().unwrap();
         state.expire_rests(Instant::now());
         state
@@ -312,8 +308,8 @@ impl Sessions {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn stop(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn stop(
         self: &Arc<Self>,
         owner: SessionRef,
         request_id: String,
@@ -321,7 +317,7 @@ impl Sessions {
         self.stop_with(owner, request_id, |_| None).await
     }
 
-    pub(crate) async fn stop_with(
+    pub async fn stop_with(
         self: &Arc<Self>,
         owner: SessionRef,
         request_id: String,
@@ -361,7 +357,7 @@ impl Sessions {
         });
         if replies.len() > REMEMBERED {
             replies.pop_front();
-            tracing::warn!(runner = %owner.runner, harness = %owner.harness, session = %owner.session,
+            tracing::warn!(target: "mc_module::stop_session", runner = %owner.runner, harness = %owner.harness, session = %owner.session,
                 "ck-mc: session stop reply history reached its safety limit");
         }
 
@@ -445,7 +441,7 @@ impl Sessions {
                             "unconfirmed"
                         };
                         let submission = run.submission.lock().unwrap().clone();
-                        tracing::warn!(%request_id, runner = %owner.runner, harness = %owner.harness,
+                        tracing::warn!(target: "mc_module::stop_session", %request_id, runner = %owner.runner, harness = %owner.harness,
                             session = %owner.session, run_id = id.as_deref(), submission_id = submission.as_deref(),
                             outcome = outcome.name(), cancellation,
                             "ck-mc: session stop could not confirm cancellation");
@@ -460,7 +456,7 @@ impl Sessions {
             if let Some(checkpoint) = checkpoint {
                 let _ = timeout_at(deadline, checkpoint).await;
             }
-            tracing::info!(%request_id, summary = counts[0], memory_step = counts[1],
+            tracing::info!(target: "mc_module::stop_session", %request_id, summary = counts[0], memory_step = counts[1],
                 super_summary = counts[2], outcomes = ?results.iter().map(|item| item.outcome.as_str()).collect::<Vec<_>>(),
                 "ck-mc: session stop answered");
             let more = results.len().saturating_sub(MAX_ITEMS);
@@ -525,14 +521,14 @@ struct Run {
 /// A send stays visible until its reader observes the end or completes
 /// deadline cleanup. Only the live summary, stretch and stored-stage workers
 /// install the scope; a lab can run the same code without exposing any work.
-pub(crate) struct Reading {
+pub struct Reading {
     sessions: Arc<Sessions>,
     work_id: u64,
     run: Arc<Run>,
 }
 
 impl Reading {
-    pub(crate) fn start() -> Result<Option<Self>, ()> {
+    pub fn start() -> Result<Option<Self>, ()> {
         WORK.try_with(|work| {
             let mut state = work.sessions.0.lock().unwrap();
             let entry = state.active.get_mut(&work.id).expect("tracked worker");
@@ -555,7 +551,7 @@ impl Reading {
         .unwrap_or(Ok(None))
     }
 
-    pub(crate) fn named(&self, id: &str) {
+    pub fn named(&self, id: &str) {
         let _state = self.sessions.0.lock().unwrap();
         // A send may take longer to name its run than we can hold a stop
         // request. Let an expired stop answer unconfirmed rather than act on
@@ -569,15 +565,15 @@ impl Reading {
         *self.run.id.lock().unwrap() = Some(id.to_owned());
     }
 
-    pub(crate) fn queued(&self, submission: &str) {
+    pub fn queued(&self, submission: &str) {
         *self.run.submission.lock().unwrap() = Some(submission.to_owned());
     }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         *self.run.deadline.borrow()
     }
 
-    pub(crate) async fn requested(reading: Option<&Self>) {
+    pub async fn requested(reading: Option<&Self>) {
         if let Some(reading) = reading {
             let _ = reading
                 .run
@@ -590,7 +586,7 @@ impl Reading {
         }
     }
 
-    pub(crate) fn completed(&self, outcome: Outcome) {
+    pub fn completed(&self, outcome: Outcome) {
         self.run.outcome.send_replace(Some(outcome));
     }
 }
@@ -618,7 +614,7 @@ impl Drop for Reading {
     }
 }
 
-pub(crate) fn stopping() -> bool {
+pub fn stopping() -> bool {
     WORK.try_with(|work| {
         work.sessions.0.lock().unwrap().active[&work.id]
             .stop
@@ -637,7 +633,7 @@ pub(crate) fn stopping() -> bool {
 /// the store takes the store's connection before calling this, as stage
 /// recovery reads the stops while holding that connection. Outside tracked
 /// work no stop can come, and `end` simply runs.
-pub(crate) fn end_unless_stopped<T>(run_id: &str, end: impl FnOnce() -> T) -> Option<T> {
+pub fn end_unless_stopped<T>(run_id: &str, end: impl FnOnce() -> T) -> Option<T> {
     let mut end = Some(end);
     let tracked = WORK.try_with(|work| {
         let mut state = work.sessions.0.lock().unwrap();
@@ -663,7 +659,7 @@ pub(crate) fn end_unless_stopped<T>(run_id: &str, end: impl FnOnce() -> T) -> Op
 /// Fresh preparation starts before there is a stage key. Once the store
 /// reserves its facts, keep the same stop item and cover those facts if the
 /// preparation was stopped while the reservation was being made.
-pub(crate) fn prepared_stage(stage: String, facts: Vec<i64>) {
+pub fn prepared_stage(stage: String, facts: Vec<i64>) {
     let _ = WORK.try_with(|work| {
         let mut state = work.sessions.0.lock().unwrap();
         let entry = state.active.get_mut(&work.id).expect("tracked worker");

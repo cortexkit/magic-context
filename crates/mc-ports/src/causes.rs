@@ -7,7 +7,7 @@ use cortexkit_causes::{
 use cortexkit_role_compaction::wire::Refusal;
 
 /// A cause with the code and values chosen by one of the constructors below.
-pub(crate) struct Entry(Cause);
+pub struct Entry(Cause);
 
 fn entry(definition: Definition) -> Entry {
     Entry(Cause::new(definition.code, definition.group))
@@ -23,7 +23,7 @@ macro_rules! without_values {
             RESTORED_FONSO_NOT_MADE_HERE,
         ]);
 
-        $(pub(crate) fn $code() -> Entry {
+        $(pub fn $code() -> Entry {
             entry(Definition::new(stringify!($code), $group, $about))
         })*
     };
@@ -53,25 +53,29 @@ const PROJECT_WITHOUT_CHATS: Definition = Definition::new(
     "The module has not set up a chat for this project. If needed, run a chat in this project once.",
 ).with_values(&[StaticValueSpec::thing("project", "project").optional()]);
 
+pub const STORE_UNREADABLE: &str = "store_unreadable";
+pub const KEPT_NOT_WRITTEN: &str = "kept_not_written";
+pub const FONSO_NOT_MADE_HERE: &str = "fonso_not_made_here";
+
 const RESTORED_STORE_UNREADABLE: Definition = Definition::new(
-    crate::restore::STORE_UNREADABLE,
+    STORE_UNREADABLE,
     "disk",
     "The restored stores could not be opened or taken over. The restore did not start using them.",
 );
 
 const RESTORED_KEPT_NOT_WRITTEN: Definition = Definition::new(
-    crate::restore::KEPT_NOT_WRITTEN,
+    KEPT_NOT_WRITTEN,
     "disk",
     "The backup couldn’t be restored without losing work you made on this computer. Your previous data is kept.",
 );
 
 const RESTORED_FONSO_NOT_MADE_HERE: Definition = Definition::new(
-    crate::restore::FONSO_NOT_MADE_HERE,
+    FONSO_NOT_MADE_HERE,
     "disk",
     "A Fonso on this computer came from the computer of the backup, so that backup can’t be brought back here.",
 );
 
-pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {
+pub fn project_without_chats(project: Option<&str>) -> Entry {
     let Entry(mut cause) = entry(PROJECT_WITHOUT_CHATS);
     // A caller can supply any text here. Only a project id belongs in the
     // value: the app can supply its own name for that id.
@@ -90,7 +94,7 @@ pub(crate) fn project_without_chats(project: Option<&str>) -> Entry {
 
 /// The `causes` of a row that waits or is paused: our own entry, then those of
 /// the part that refused, as [`passed_on`] keeps them.
-pub(crate) fn of_row(Entry(own): Entry, origin: &[serde_json::Value]) -> serde_json::Value {
+pub fn of_row(Entry(own): Entry, origin: &[serde_json::Value]) -> serde_json::Value {
     let own = std::iter::once(own.to_json_value());
     own.chain(origin.iter().cloned()).collect()
 }
@@ -98,7 +102,7 @@ pub(crate) fn of_row(Entry(own): Entry, origin: &[serde_json::Value]) -> serde_j
 /// The causes in `detail` as they may be stored and passed on: each complete,
 /// with the id of the module that gave it, and all of them within what an
 /// answer can hold.
-pub(crate) fn passed_on(detail: &serde_json::Value, module: &str) -> Vec<serde_json::Value> {
+pub fn passed_on(detail: &serde_json::Value, module: &str) -> Vec<serde_json::Value> {
     const MAX_ENTRIES: usize = 7;
     const MAX_BYTES: usize = 4 * 1024;
     let mut room = MAX_BYTES;
@@ -127,7 +131,7 @@ pub fn published_list() -> CauseList {
     LIST.to_list()
 }
 
-pub(crate) fn attach(mut refusal: Refusal, Entry(cause): Entry) -> Refusal {
+pub fn attach(mut refusal: Refusal, Entry(cause): Entry) -> Refusal {
     // Do not discard an older wire detail, even if it has no slot for causes.
     if refusal
         .detail

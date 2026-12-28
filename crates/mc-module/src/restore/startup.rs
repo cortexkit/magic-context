@@ -7,12 +7,11 @@ use cortexkit_restore::answer::codes;
 use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
 use cortexkit_restore::What;
 
+use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
 
 use super::{dreams, keep, read_only};
 
-pub(crate) const STORE_UNREADABLE: &str = "store_unreadable";
-pub(crate) const FONSO_NOT_MADE_HERE: &str = "fonso_not_made_here";
 type Stores = (context_db::ContextDb, store::Store);
 
 /// A checked handoff. Reading it does not open either store.
@@ -212,7 +211,7 @@ fn finish_at(
             return Err("the context and session stores resolve to the same file".into());
         }
         if let Some(undo) = restored.handoff.undo.as_deref().map(Path::new) {
-            code = keep::KEPT_NOT_WRITTEN;
+            code = KEPT_NOT_WRITTEN;
             if !undo.is_absolute() {
                 return Err("the previous stores are not in an absolute undo folder".into());
             }
@@ -322,7 +321,7 @@ fn finish_at(
         reached(Boundary::BackupMovesSettled);
         check_stop()?;
         if restored.handoff.undo.is_some() {
-            code = keep::KEPT_NOT_WRITTEN;
+            code = KEPT_NOT_WRITTEN;
         }
         keep::carry(
             &db,

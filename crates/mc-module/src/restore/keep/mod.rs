@@ -31,7 +31,6 @@ use crate::agent_data::journal::SessionEntry;
 use crate::sqlite_checkpoint::durable_commits;
 use crate::{context_db::ContextDb, storage_paths, store::Store};
 
-pub(crate) const KEPT_NOT_WRITTEN: &str = "kept_not_written";
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 pub(super) type Result<T> = std::result::Result<T, Fault>;
 

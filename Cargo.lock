@@ -2243,6 +2243,7 @@ dependencies = [
  "cortexkit-agent-identity",
  "cortexkit-bus-naming",
  "cortexkit-bus-trait",
+ "cortexkit-causes",
  "cortexkit-paths",
  "cortexkit-project-identity",
  "cortexkit-role-budget",

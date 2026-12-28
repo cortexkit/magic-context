@@ -67,7 +67,12 @@ pub mod catalog;
 pub(crate) use mc_ports::catalog_definition;
 #[cfg(test)]
 mod category_names_tests;
-pub mod causes;
+pub mod causes {
+    pub use mc_ports::causes::published_list;
+    pub(crate) use mc_ports::causes::*;
+}
+#[cfg(test)]
+mod causes_tests;
 pub use mc_base::caveman;
 pub(crate) use mc_base::cjk;
 pub use mc_base::content_language;
@@ -184,10 +189,10 @@ pub(crate) use mc_base::sqlite_checkpoint;
 pub use mc_ports::spend;
 /// What a module process does, in order, before it serves.
 pub mod start;
-mod stop_session;
+pub(crate) use mc_ports::stop_session;
 pub mod store;
-mod store_text;
 pub(crate) use mc_base::strict_json;
+pub(crate) use mc_db::store_text;
 pub mod summary;
 #[cfg(test)]
 mod thalamus_media_samples_tests;

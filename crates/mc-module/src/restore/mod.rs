@@ -15,7 +15,6 @@ pub(crate) use keep::Notice as CarryNotice;
 
 pub use here::cli;
 pub use keep::run::{ask, Answer, Confirmed};
-pub(crate) use keep::KEPT_NOT_WRITTEN;
 pub(crate) use notices::held_before;
 pub(crate) use routes::HereRoutes;
 pub use stand_in::StandIn;
@@ -23,7 +22,6 @@ pub use stand_in::StandIn;
 pub use startup::installed_task_kinds;
 pub(crate) use startup::Stopped;
 pub use startup::{open, pending, Pending};
-pub(crate) use startup::{FONSO_NOT_MADE_HERE, STORE_UNREADABLE};
 pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASON};
 
 #[cfg(test)]

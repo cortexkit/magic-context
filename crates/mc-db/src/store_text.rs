@@ -14,7 +14,7 @@ use std::sync::Arc;
 const MIN_BYTES: usize = 4_096;
 
 #[derive(Clone, Default)]
-pub(crate) struct Cache(Vec<(Arc<str>, String)>);
+pub struct Cache(Vec<(Arc<str>, String)>);
 
 thread_local! {
     static ENCODER: RefCell<Option<Encoding>> = const { RefCell::new(None) };
@@ -68,7 +68,7 @@ impl Drop for EmptiesSlot {
     }
 }
 
-pub(crate) fn encode<T: Serialize>(
+pub fn encode<T: Serialize>(
     state: &T,
     cache: &mut Cache,
 ) -> (String, Vec<(String, String)>, BTreeSet<String>) {
@@ -91,11 +91,11 @@ pub(crate) fn encode<T: Serialize>(
 /// Whether a store save is serializing on this thread ([`encode`]). Only
 /// then may a value write JSON it cached earlier instead of serializing
 /// itself: that writer is serde_json's, which copies such JSON verbatim.
-pub(crate) fn encoding() -> bool {
+pub fn encoding() -> bool {
     ENCODER.with(|encoder| encoder.borrow().is_some())
 }
 
-pub(crate) fn text<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+pub fn text<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
     match reference(text) {
         Some(value) => value.serialize(serializer),
         None => text.serialize(serializer),
@@ -144,7 +144,7 @@ impl Serialize for StoredEdit<'_> {
     }
 }
 
-pub(crate) fn view<S: Serializer>(view: &View, serializer: S) -> Result<S::Ok, S::Error> {
+pub fn view<S: Serializer>(view: &View, serializer: S) -> Result<S::Ok, S::Error> {
     if ENCODER.with(|s| s.borrow().is_none()) {
         return view.serialize(serializer);
     }
@@ -172,7 +172,7 @@ pub(crate) fn view<S: Serializer>(view: &View, serializer: S) -> Result<S::Ok, S
     state.end()
 }
 
-pub(crate) fn optional_view<S: Serializer>(
+pub fn optional_view<S: Serializer>(
     value: &Option<View>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -184,7 +184,7 @@ pub(crate) fn optional_view<S: Serializer>(
 
 /// Why a stored text could not be put back into its state.
 #[derive(Debug)]
-pub(crate) enum TextError {
+pub enum TextError {
     /// The store could not answer, so the text may still be there.
     Unread(rusqlite::Error),
     /// The store answered, and it has no such text, or not as text.
@@ -222,7 +222,7 @@ fn transform_text(
                 r.get(0)
             })
             .map_err(|error| {
-                if crate::store::store_failed(&error) {
+                if mc_base::storage_values::store_failed(&error) {
                     TextError::Unread(error)
                 } else {
                     TextError::Gone(format!("state_text_unavailable: {id}: {error}"))
@@ -269,7 +269,7 @@ fn transform_view(
 
 /// Only typed baseline and inserted-text locations are references. A tool's
 /// arbitrary JSON value that happens to use the same keys is never rewritten.
-pub(crate) fn transform(
+pub fn transform(
     value: &mut Value,
     connection: &Connection,
     importing: bool,
@@ -295,7 +295,7 @@ pub(crate) fn transform(
     Ok(())
 }
 
-pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
+pub fn migrate(connection: &Connection) -> Result<(), String> {
     let rows = {
         let mut statement = connection
             .prepare("SELECT runner,harness,session,state FROM sessions")
@@ -320,7 +320,7 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
                 // Leave its bytes untouched, so one damaged session cannot
                 // prevent all others from opening or migrating their valid
                 // state. The chat's next start sets the row aside.
-                tracing::warn!(
+                tracing::warn!(target: "mc_module::store_text",
                     %session,
                     %error,
                     "ck-mc: session: skipping undecodable state during migration"
