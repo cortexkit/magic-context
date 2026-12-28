@@ -9,10 +9,12 @@ use crate::store::Store;
 use crate::transport::SubcRunnerClient;
 
 fn store_descriptors(dir: &Path) -> Vec<PathBuf> {
+    // The system names open files by their real paths.
+    let dir = dir.canonicalize().unwrap();
     std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|path| path.starts_with(dir))
+        .filter(|path| path.starts_with(&dir))
         .collect()
 }
 

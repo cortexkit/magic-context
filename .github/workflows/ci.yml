@@ -710,6 +710,13 @@ jobs:
           sudo swapon /swap-build
           free -h
           df -h /
+      # macOS has its temporary folder behind a link, and so can be a person's
+      # data folder. This job finds what breaks there long before macOS does.
+      - name: Put the temporary folder behind a link
+        run: |
+          mkdir "$RUNNER_TEMP/real-tmp"
+          ln -s real-tmp "$RUNNER_TEMP/linked-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/linked-tmp" >> "$GITHUB_ENV"
       - name: Test release features natively
         env:
           MC_REQUIRE_NATS_SERVER: "1"
