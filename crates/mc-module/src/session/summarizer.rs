@@ -99,7 +99,7 @@ impl Session {
     /// A summarizer run to start now, if one is due: the session has a
     /// summarizer, none is running, and the history it may read is worth a
     /// run at this usage.
-    pub(super) fn summary_due(&mut self, settings: &Settings) -> Option<run::Request> {
+    pub(crate) fn summary_due(&mut self, settings: &Settings) -> Option<run::Request> {
         self.summary_due_after(settings, false)
     }
 
@@ -113,6 +113,9 @@ impl Session {
     ) -> Option<run::Request> {
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
         if self.has_pending_publication() {
+            return None;
+        }
+        if self.payer_blocks(crate::summary::account_wait::now_ms()) {
             return None;
         }
         // No view may cut before history the runner serves without part
@@ -646,6 +649,8 @@ impl Session {
         let memory_enabled =
             self.memory_admissions(settings) && self.writable_memory_level().is_some();
         run::Request {
+            payer_replacement: false,
+            newest_at_send: self.index.entries().last().map_or(0, |entry| entry.ordinal),
             read_wait: self.read_wait.handle(),
             limits: self.limits,
             session: self.key.clone(),
@@ -684,6 +689,108 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
+        if self.payer_gate() == Some(crate::summary::payer::Gate::Setup) {
+            if let Some(db) = &self.db {
+                crate::summary::follow::clear_payer_gate(db, &self.key);
+            }
+        }
+        self.restart_follow_for(settings, stops)
+    }
+
+    pub(crate) async fn setup_follow(
+        &mut self,
+        settings: &Settings,
+        stops: &Arc<crate::stop_session::Sessions>,
+    ) -> Option<run::Request> {
+        if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
+            self.wake_payer_follow(settings, stops, false).await
+        } else {
+            self.restart_follow(settings, stops)
+        }
+    }
+
+    /// Resuming a saved wrap-up is not a new Setup or a new person's request.
+    pub(crate) fn resume_wrapup_follow(
+        &mut self,
+        settings: &Settings,
+        stops: &crate::stop_session::Sessions,
+    ) -> Option<run::Request> {
+        if matches!(
+            self.payer_gate(),
+            Some(crate::summary::payer::Gate::Resting | crate::summary::payer::Gate::Setup)
+        ) {
+            return None;
+        }
+        self.restart_follow_for(settings, stops)
+    }
+
+    pub(crate) async fn payer_person_follow(
+        &mut self,
+        settings: &Settings,
+        stops: &Arc<crate::stop_session::Sessions>,
+    ) -> Option<run::Request> {
+        use crate::summary::payer::Gate;
+        match self.payer_gate()? {
+            Gate::Resting => self.wake_payer_follow(settings, stops, true).await,
+            Gate::Lost { .. } => {
+                if let Some(db) = &self.db {
+                    crate::summary::follow::clear_payer_gate(db, &self.key);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn wake_payer_follow(
+        &mut self,
+        settings: &Settings,
+        stops: &Arc<crate::stop_session::Sessions>,
+        person: bool,
+    ) -> Option<run::Request> {
+        use crate::summary::follow::{inherited, Inherited};
+        if !self.features.summarizer || self.summarizing || self.has_pending_publication() {
+            return None;
+        }
+        let db = self.db.clone()?;
+        let prompts =
+            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
+                .ok()?;
+        let key = self.key.clone();
+        let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
+        let cut = self.cut_ordinal();
+        let live = self.live_pack_authority.clone();
+        let stops = Arc::clone(stops);
+        let found = tokio::task::spawn_blocking(move || {
+            inherited(
+                &db,
+                &key,
+                from,
+                cut,
+                prompts.categories.pack(),
+                Some(&live),
+                &stops,
+            )
+        })
+        .await
+        .ok()??;
+        let Inherited::Follow(follow) = found else {
+            return None;
+        };
+        let follow = if person {
+            follow.from_person()
+        } else {
+            *follow
+        };
+        let scope = self.writable_memory_level().unwrap_or_default();
+        self.finish_follow(settings, &scope, follow)
+    }
+
+    fn restart_follow_for(
+        &mut self,
+        settings: &Settings,
+        stops: &crate::stop_session::Sessions,
+    ) -> Option<run::Request> {
         if !self.features.summarizer || self.summarizing || self.has_pending_publication() {
             return None;
         }
@@ -709,12 +816,17 @@ impl Session {
                 return None;
             }
         };
-        if !follow.matches_memory_scope(
-            &scope,
-            self.workspace_head().map(|head| head.agent.as_str()),
-        ) {
-            return None;
-        }
+        self.finish_follow(settings, &scope, follow)
+    }
+
+    fn finish_follow(
+        &mut self,
+        settings: &Settings,
+        scope: &str,
+        follow: crate::summary::follow::Follow,
+    ) -> Option<run::Request> {
+        let follow = follow
+            .admit_memory_scope(scope, self.workspace_head().map(|head| head.agent.as_str()))?;
         let (first, last) = follow.chunk();
         let emergency = follow.emergency();
         // The run is in flight and nothing else changes yet: what starting a
@@ -880,6 +992,9 @@ impl Session {
     }
 
     pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
+        if self.payer_blocks(now) {
+            return None;
+        }
         let placement_hold = self.placement_hold_until(now);
         let newest =
             crate::neutral::last_request_entry(self.index.entries()).map(|entry| entry.mid.clone());
@@ -1023,11 +1138,25 @@ impl Session {
     /// The session's summaries wait for an account right now.
     pub(super) fn summaries_wait_for_account(&self) -> bool {
         let now = crate::summary::account_wait::now_ms();
-        self.placement_hold_until(now).is_some()
+        self.payer_blocks(now)
+            || self.placement_hold_until(now).is_some()
             || self
                 .account_wait
                 .as_ref()
                 .is_some_and(|waiting| waiting.holds(now))
+    }
+
+    pub(crate) fn payer_gate(&self) -> Option<crate::summary::payer::Gate> {
+        crate::summary::follow::payer_gate(self.db.as_ref()?, &self.key)
+    }
+
+    pub(super) fn payer_blocks(&self, now: i64) -> bool {
+        self.payer_gate().is_some_and(|gate| {
+            gate.blocks(
+                now,
+                self.index.entries().last().map_or(0, |entry| entry.ordinal),
+            )
+        })
     }
 
     fn restore_floor_lift(&mut self, lift: Option<SpentLift>) {
@@ -1125,6 +1254,9 @@ impl Session {
                 // an earlier send met is over, and an older one that arrives
                 // late is stale.
                 self.account_wait = None;
+                if let Some(db) = &self.db {
+                    crate::summary::follow::clear_payer_gate(db, &self.key);
+                }
                 self.drain.placement_hold_until_ms = None;
                 self.last_served_ms = crate::summary::account_wait::now_ms();
                 summarized
@@ -1160,6 +1292,17 @@ impl Session {
                     .map(|entry| entry.mid.clone());
                 self.account_refused_at(wait, emergency_at);
                 self.wrapup_without_publication(now_ms, Cause::Waiting(party));
+                return None;
+            }
+            Err(run::SummaryError::Payer(_)) => {
+                if let Some(reservation) = reservation {
+                    self.drain.release(reservation);
+                }
+                self.restore_floor_lift(lift);
+                self.wrapup_without_publication(
+                    now_ms,
+                    Cause::Waiting(crate::summary::account_wait::Party::Capacity),
+                );
                 return None;
             }
             // The summarizer failed: the reservation stays spent, so a broken
@@ -1635,12 +1778,13 @@ impl Session {
     /// for this chat and did not apply, if there are any. Asked after each
     /// Setup and notice, because the chat's memory pack can arrive later than
     /// its Setup; once the pack is known, the store is read once.
-    pub(crate) fn saved_turn_two(
+    pub(crate) async fn saved_turn_two(
         &mut self,
         settings: &Settings,
+        payer_wake: bool,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
-        use crate::summary::two_pass::turn_two::{saved_reply, SavedReply};
-        if self.saved_turn_two_asked || !self.features.summarizer {
+        use crate::summary::two_pass::turn_two::{saved_reply_or_payer, SavedReply};
+        if (self.saved_turn_two_asked && !payer_wake) || !self.features.summarizer {
             return None;
         }
         let db = self.db.clone()?;
@@ -1648,15 +1792,17 @@ impl Session {
         let prompts =
             crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
                 .ok()?;
-        let saved = saved_reply(
-            &db,
-            &self.key,
-            &project,
-            self.workdir.clone(),
-            &self.live_pack_authority,
-            prompts,
-            settings.keep_subagents,
-        );
+        let owner = self.key.clone();
+        let root = self.workdir.clone();
+        let live = self.live_pack_authority.clone();
+        let keep = settings.keep_subagents;
+        let saved = tokio::task::spawn_blocking(move || {
+            saved_reply_or_payer(
+                &db, &owner, &project, root, &live, prompts, keep, payer_wake,
+            )
+        })
+        .await
+        .ok()?;
         let continuation = match saved {
             Ok(SavedReply::Waiting) => return None,
             Ok(SavedReply::Nothing) => None,

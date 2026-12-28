@@ -352,6 +352,8 @@ impl Router for Client {
 
 pub fn job() -> Request {
     Request {
+        newest_at_send: 0,
+        payer_replacement: false,
         read_wait: Default::default(),
         trigger: None,
         limits: crate::reads::Limits::default(),

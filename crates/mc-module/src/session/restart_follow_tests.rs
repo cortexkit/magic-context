@@ -48,6 +48,127 @@ fn visits(session: &Session) -> Option<i64> {
     turn_one::fixture::visits(session.db.as_ref().unwrap())
 }
 
+fn keep_payer_gate(session: &Session, gate: crate::summary::payer::Gate) {
+    let db = session.db.as_ref().unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET state = ?1,
+           request_json = json_set(request_json, '$.payerGate', json(?2)) WHERE stage = 'turn_one'",
+            rusqlite::params![
+                if gate == crate::summary::payer::Gate::Resting {
+                    "dispatched"
+                } else {
+                    "superseded"
+                },
+                serde_json::to_string(&gate).unwrap(),
+            ],
+        )
+    })
+    .unwrap();
+    crate::summary::follow::read_at_start(db);
+}
+
+#[test]
+fn payer_ended_hold_blocks_emergency_until_next_setup() {
+    use crate::summary::payer::Gate;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    keep_dispatched(&chat);
+    keep_payer_gate(&chat, Gate::Setup);
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    assert_eq!(
+        chat.summarizer_wait(),
+        Some((crate::summary::account_wait::Party::Capacity, i64::MAX))
+    );
+    assert!(chat
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_some());
+}
+
+#[test]
+fn payer_lost_send_admits_only_history_with_a_newer_message() {
+    use cortexkit_role_compaction::read::{Entry, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    let newest = chat.index.entries().last().unwrap().ordinal;
+    keep_dispatched(&chat);
+    keep_payer_gate(
+        &chat,
+        crate::summary::payer::Gate::Lost {
+            newest,
+            by_person: false,
+        },
+    );
+    assert!(chat
+        .restart_follow(&settings, &crate::stop_session::Sessions::default())
+        .is_none());
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    chat.index
+        .extend([Entry::new(newest + 1, "new-work", Role::User, 0, vec![])]);
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_some());
+    assert_eq!(
+        chat.summarized_through(),
+        None,
+        "no summary skipped the lost chunk"
+    );
+}
+
+#[tokio::test]
+async fn payer_switch_wrapup_reads_then_closes_a_resting_run_without_waiting_for_new_history() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use crate::summary::follow::tests::{End, Runner};
+    use crate::summary::payer::{self, Gate};
+    TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            keep_dispatched(&chat);
+            keep_payer_gate(&chat, Gate::Resting);
+            with_wrapup(&mut chat);
+            assert!(chat.wrapup_retry_deadline().is_none());
+            assert!(chat.wrapup_summary_due(&settings).is_none());
+            chat.wrapup_target.as_mut().unwrap().switch = true;
+
+            let runner = Runner::new(End::Completed);
+            *runner.payer_scope_refusal.lock().unwrap() = Some(payer::ENDED);
+            *runner.payer_unscoped_refusal.lock().unwrap() = Some("scope_owner_mismatch");
+            let wake = chat
+                .payer_person_follow(
+                    &settings,
+                    &Arc::new(crate::stop_session::Sessions::default()),
+                )
+                .await
+                .unwrap();
+            let result = run::run(&runner, chat.db.as_deref(), &wake).await;
+            assert_eq!(runner.unscoped_queries.lock().unwrap().len(), 1);
+            assert!(matches!(
+                result,
+                Err(run::SummaryError::Payer(payer::Exit::Unreachable {
+                    by_person: true,
+                    ..
+                }))
+            ));
+            chat.summary_finished(&runner, &settings, result, NOW).await;
+            assert_eq!(runner.sends(), 0, "waking the resting summary is read-only");
+            assert!(chat.payer_gate().is_none());
+            crate::summary::follow::read_at_start(chat.db.as_deref().unwrap());
+            assert!(matches!(
+                chat.payer_gate(),
+                Some(Gate::Lost {
+                    by_person: true,
+                    ..
+                })
+            ));
+            let replacement = chat.wrapup_summary_due(&settings).unwrap();
+            assert!(
+                replacement.follow.is_none(),
+                "the accepted switch can start a new side chat"
+            );
+        })
+        .await;
+}
+
 #[test]
 fn a_digestless_noncompiled_run_is_left_for_review_instead_of_followed() {
     let dir = tempfile::tempdir().unwrap();

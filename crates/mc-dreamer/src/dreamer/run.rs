@@ -1321,6 +1321,14 @@ async fn run_inner<C: RunnerClient + Router>(
                         request_specific: false,
                     });
                 }
+                Err(SummaryError::Payer(exit)) => {
+                    return Err(TaskError::Failed {
+                        error: exit.to_string(),
+                        usage: batch_usage(usage),
+                        unusable_reply,
+                        request_specific: false,
+                    });
+                }
                 Err(
                     error @ (SummaryError::Failed(_)
                     | SummaryError::NoModel { .. }

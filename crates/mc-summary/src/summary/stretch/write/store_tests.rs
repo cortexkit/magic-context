@@ -37,6 +37,38 @@ fn written() -> WriteOutcome {
     })
 }
 
+#[tokio::test]
+async fn payer_stretch_waits_for_setup_or_stays_abandoned_after_restart() {
+    for (outcome, resumes) in [
+        (WriteOutcome::PayerSetup, true),
+        (WriteOutcome::PayerAbandoned, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let db = ContextDb::create_for_tests(&path).unwrap();
+        let stretch = seed(&db, "unchanged");
+        assert_eq!(
+            save(&db, "harness", "session", &stretch, &outcome, 10, 10).unwrap(),
+            Saved::FirstWrite
+        );
+        drop(db);
+
+        let db = std::sync::Arc::new(ContextDb::open(&path).unwrap());
+        super::store::read_setup_holds(&db).unwrap();
+        assert!(matches!(
+            oldest_owed(&[row(&db)], 20, true),
+            Selection::Empty
+        ));
+        super::store::release_payer_setup(&db, "harness", "session", 30).await;
+        let stored = [row(&db)];
+        assert_eq!(stored[0].attempts, 0);
+        assert_eq!(
+            matches!(oldest_owed(&stored, 30, true), Selection::Due(_)),
+            resumes
+        );
+    }
+}
+
 #[test]
 fn first_failure_and_first_text_update_pristine_rows_but_a_late_failure_cannot() {
     let dir = tempfile::tempdir().unwrap();

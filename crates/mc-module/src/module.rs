@@ -1479,7 +1479,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     &job,
                     Job::Setup(..) | Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..)
                 );
-                let may_take_up_replies = matches!(&job, Job::Setup(..) | Job::Notice(_));
+                let payer_wake = matches!(&job, Job::Setup(..));
+                let may_take_up_replies = payer_wake || matches!(&job, Job::Notice(_));
+                if payer_wake {
+                    if let Some(db) = &inner.db {
+                        crate::summary::follow::release_payer_setup(db, &held_key).await;
+                        crate::summary::stretch::write::store::release_payer_setup(
+                            db,
+                            &held_key.harness,
+                            &held_key.session,
+                            crate::summary::account_wait::now_ms(),
+                        )
+                        .await;
+                    }
+                }
                 let mut retract_reply = None;
                 match job {
                     Job::Stretch(event) => {
@@ -1543,8 +1556,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             // The caller asks nothing more after this answer.
                                             switch_view::hand_over(&inner, &own, session, settings)
                                                 .await;
-                                        } else if let Some(request) =
-                                            session.pending_wrapup_summary(settings)
+                                        } else if let Some(request) = session
+                                            .payer_person_follow(settings, &inner.stop_sessions)
+                                            .await
+                                            .or_else(|| session.pending_wrapup_summary(settings))
                                         {
                                             start_summary(&inner, own.clone(), request, &held_key);
                                         }
@@ -1607,7 +1622,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 if session.bring_up_pending_wrapup(inner.client.as_ref()).await
                                     && inner.journal.gate().check(&held_key).is_ok()
                                 {
-                                    if let Some(request) = session.pending_wrapup_summary(settings)
+                                    if let Some(request) = session
+                                        .payer_person_follow(settings, &inner.stop_sessions)
+                                        .await
+                                        .or_else(|| session.pending_wrapup_summary(settings))
                                     {
                                         start_summary(&inner, own.clone(), request, &held_key);
                                     }
@@ -1644,7 +1662,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     // try is due later. No Setup comes for a
                                     // quiet chat, so it is taken up here.
                                     let request = session
-                                        .restart_follow(settings, &inner.stop_sessions)
+                                        .resume_wrapup_follow(settings, &inner.stop_sessions)
                                         .or_else(|| session.resumed_wrapup_summary(settings, now));
                                     if let Some(request) = request {
                                         start_registered_summary(
@@ -1804,10 +1822,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // A session a tool call or app read restored before
                             // its first Setup in this process follows an earlier
                             // process's first turn too. One this process set up
-                            // before finds none: its own records are never
-                            // followed.
+                            // before finds none unless a payer rest is waiting.
                             if let Some(request) =
-                                existing.restart_follow(settings, &inner.stop_sessions)
+                                existing.setup_follow(settings, &inner.stop_sessions).await
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
@@ -1863,7 +1880,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // this session is followed now, before any pass
                             // could send its chunk again.
                             if let Some(request) =
-                                fresh.restart_follow(settings, &inner.stop_sessions)
+                                fresh.setup_follow(settings, &inner.stop_sessions).await
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
@@ -1883,6 +1900,24 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::SummaryFinished(result, counted) => {
                         let progressed = matches!(&*result, Ok(Some(_)));
                         if let Some(session) = &mut session {
+                            let payer_override = matches!(
+                                &*result,
+                                Err(crate::summary::run::SummaryError::Payer(
+                                    crate::summary::payer::Exit::Unreachable {
+                                        by_person: true,
+                                        ..
+                                    }
+                                ))
+                            );
+                            let payer_retry_now = matches!(
+                                &*result,
+                                Err(crate::summary::run::SummaryError::Payer(
+                                    crate::summary::payer::Exit::Held {
+                                        retry_now: true,
+                                        ..
+                                    }
+                                ))
+                            );
                             let continuation = session
                                 .summary_finished(
                                     inner.client.as_ref(),
@@ -1903,7 +1938,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
                             // needs, not by the session's next notice.
-                            if progressed && !session.has_pending_publication() {
+                            if payer_retry_now && !session.has_pending_publication() {
+                                if let Some(mut request) = session.summary_due(settings) {
+                                    request.payer_replacement = true;
+                                    start_summary(&inner, own.clone(), request, &held_key);
+                                }
+                            } else if (progressed || payer_override)
+                                && !session.has_pending_publication()
+                            {
                                 if let Some(request) = session
                                     .pending_numbers_summary(settings)
                                     .or_else(|| session.pending_wrapup_summary(settings))
@@ -2150,8 +2192,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 if may_take_up_replies && inner.journal.gate().check(&held_key).is_ok() {
                     if let Some(session) = &mut session {
-                        if let Some(job) = session.saved_turn_two(settings) {
-                            start_second_turn(&inner, own.clone(), job, session, SecondTurn::Saved);
+                        if let Some(job) = session.saved_turn_two(settings, payer_wake).await {
+                            start_second_turn(
+                                &inner,
+                                own.clone(),
+                                job,
+                                session,
+                                SecondTurn::Saved { payer_wake },
+                            );
                         }
                     }
                 }
@@ -2869,7 +2917,7 @@ enum SecondTurn {
     /// Settle the chat's open second turns, then send a new one.
     New,
     /// Only settle the open ones, a reply saved before a restart included.
-    Saved,
+    Saved { payer_wake: bool },
 }
 
 fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
@@ -2888,11 +2936,16 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
         let run = async {
-            use crate::summary::two_pass::turn_two::{recover_live, run_live};
+            use crate::summary::two_pass::turn_two::{recover_at_setup, recover_live, run_live};
             let (client, stops) = (inner.client.as_ref(), inner.stop_sessions.clone());
             match kind {
                 SecondTurn::New => run_live(client, &db, &job, stops, authority).await,
-                SecondTurn::Saved => recover_live(client, &db, &job, stops, authority).await,
+                SecondTurn::Saved { payer_wake: false } => {
+                    recover_live(client, &db, &job, stops, authority).await
+                }
+                SecondTurn::Saved { payer_wake: true } => {
+                    recover_at_setup(client, &db, &job, stops, authority).await
+                }
             }
         };
         let outcome = crate::job_panic::caught("turn_two", &job.owner.session, run).await;

@@ -648,6 +648,12 @@ impl Session {
         if self.following_restart.is_some() {
             return None;
         }
+        use crate::summary::payer::Gate;
+        match self.payer_gate() {
+            Some(Gate::Setup | Gate::Resting) => return Some((Party::Capacity, i64::MAX)),
+            Some(Gate::Timed { until_ms }) => return Some((Party::Capacity, until_ms)),
+            _ => {}
+        }
         if let Some(until) = self.placement_hold_until(crate::summary::account_wait::now_ms()) {
             return Some((Party::Account, until));
         }

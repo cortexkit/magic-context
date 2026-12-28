@@ -599,7 +599,7 @@ impl Carrier {
         };
         if let Some(usage) = usage
             .as_ref()
-            .filter(|_| !matches!(&result, Err(error) if matches!(error.bookkeeping(), SummaryError::Uncertain(_))))
+            .filter(|_| !matches!(&result, Err(error) if matches!(error.bookkeeping(), SummaryError::Uncertain(_) | SummaryError::Payer(_))))
         {
             let root = run::summary_run_id(&self.child);
             let id = if how.send == SendKind::FactCheck {
@@ -2306,6 +2306,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
             )
             .optional()
         })?;
+        let reattach = stored.is_some();
         let reply: Value = match stored {
             Some((Some(json), _)) => serde_json::from_str(&json).unwrap_or(Value::Null),
             _ => {
@@ -2359,6 +2360,8 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 let generation = visibility::generation();
                 let authorize =
                     dispatch_check(self.expected_pack.clone(), reader_digest, generation);
+                let mut fence = run::SendFence::new(authorize);
+                fence.reattach = reattach;
                 // The model can take minutes. A restart meanwhile finds the
                 // check under its send id and is not the fact's doing.
                 self.note_work(&reservation.stage_key, None)?;
@@ -2371,7 +2374,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         &key,
                         gates::render_input(check).as_str(),
                         &system,
-                        Some(run::SendFence::new(authorize)),
+                        Some(fence),
                     )
                     .await
                     .map_err(SummaryError::split_stop);
@@ -3059,6 +3062,7 @@ fn earlier_stages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierStage>> {
          WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
            AND CASE WHEN json_valid(request_json)
                     THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
+           AND CASE WHEN json_valid(request_json) THEN json_type(request_json, '$.payerRest') END IS NULL
          ORDER BY started_at, stage_key",
     )?
     .query_map(
@@ -3203,13 +3207,37 @@ pub fn saved_reply(
     prompts: Arc<crate::summary::prompts::SummaryPrompts>,
     keep_child: bool,
 ) -> rusqlite::Result<SavedReply> {
+    saved_reply_or_payer(
+        db,
+        owner,
+        project,
+        project_root,
+        live,
+        prompts,
+        keep_child,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn saved_reply_or_payer(
+    db: &ContextDb,
+    owner: &SessionRef,
+    project: &str,
+    project_root: Option<String>,
+    live: &Live,
+    prompts: Arc<crate::summary::prompts::SummaryPrompts>,
+    keep_child: bool,
+    payer_wake: bool,
+) -> rusqlite::Result<SavedReply> {
     let found: Option<(String, String)> = db.with_connection(|conn| {
         conn.query_row(
             "SELECT stage_key, publication_id FROM memory_stage_attempts
-             WHERE project_path = ?1 AND stage = ?2 AND state = 'replied'
+             WHERE project_path = ?1 AND stage = ?2
                AND carrier = ?3 AND harness = ?4 AND session_id = ?5
-               AND CASE WHEN json_valid(request_json)
-                        THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?6
+                AND ((state = 'replied' AND CASE WHEN json_valid(request_json)
+                         THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?6)
+                     OR (?7 AND state = 'sending' AND json_type(request_json, '$.payerRest') IS NOT NULL))
              ORDER BY started_at, stage_key LIMIT 1",
             params![
                 project,
@@ -3217,7 +3245,7 @@ pub fn saved_reply(
                 format!("ck-mc:{}", owner.runner),
                 owner.harness,
                 owner.session,
-                visibility::process_token()
+                visibility::process_token(), payer_wake,
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -3271,7 +3299,8 @@ pub fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, Stri
              SET request_json = json_set(request_json, '$.visibilityProcess', ?2,
                                          '$.visibilityGeneration', ?3,
                                          ?4, COALESCE(json_extract(request_json, ?4), 0) + 1)
-             WHERE stage_key = ?1 AND state = 'replied'",
+              WHERE stage_key = ?1 AND (state = 'replied' OR
+                 (state = 'sending' AND json_type(request_json, '$.payerRest') IS NOT NULL))",
             params![
                 stage,
                 visibility::process_token(),
@@ -3286,6 +3315,8 @@ pub fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, Stri
     }
     Ok(taken == 1)
 }
+
+tokio::task_local! { static PAYER_WAKE: (); }
 
 /// Recover this chat's open second turns that no job is working on. Module
 /// start released what an earlier process left unanswered
@@ -3312,9 +3343,10 @@ pub async fn recover<C: RunnerClient>(
                  WHERE project_path = ?1 AND stage = ?2 AND state IN ('reserved', 'sending', 'replied')
                    AND carrier = ?3 AND harness = ?4 AND session_id = ?5
                    AND (?6 IS NULL OR json_extract(request_json, '$.agentMemoryOwner') = ?6)
+                    AND (?7 OR state <> 'sending' OR json_type(request_json, '$.payerRest') IS NULL)
                  ORDER BY started_at, stage_key",
             )?
-            .query_map(params![job.project, STAGE, format!("ck-mc:{}", job.owner.runner), job.owner.harness, job.owner.session, job.own_agent()], |row| row.get(0))?
+             .query_map(params![job.project, STAGE, format!("ck-mc:{}", job.owner.runner), job.owner.harness, job.owner.session, job.own_agent(), PAYER_WAKE.try_with(|_| ()).is_ok()], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
         })
         .map_err(|error| error.to_string())?;
@@ -3359,6 +3391,59 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
     })
     .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+fn mark_payer_rest(
+    db: &ContextDb,
+    stage: &str,
+    ids: &crate::summary::payer::SendIds,
+) -> Result<(), String> {
+    write(db, |tx, _| {
+        tx.execute(
+            "UPDATE memory_stage_attempts
+         SET request_json = json_set(request_json, '$.payerRest', json('true'),
+             '$.payerRunId', ?2, '$.transportSendId', ?3)
+         WHERE stage_key = ?1 AND state = 'sending'",
+            params![stage, ids.run, ids.send],
+        )
+    })
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn payer_exit(
+    db: &ContextDb,
+    stage: &str,
+    owner: &SessionRef,
+    exit: &crate::summary::payer::Exit,
+) -> Result<Option<AccountWait>, String> {
+    use crate::summary::payer::Exit;
+    let ids = exit.ids();
+    match exit {
+        Exit::Held { code, .. } => {
+            tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %owner.session,
+                run_id = ids.run.as_deref().unwrap_or(""), "ck-mc: turn two: held for its payer");
+            revoke_for_account(db, stage)?;
+            Ok((*code == crate::summary::payer::PENDING).then(|| {
+                run::runner_wait(
+                    code,
+                    SendKind::TurnTwo,
+                    crate::summary::account_wait::UNTRUSTED_LIST_WAIT,
+                )
+            }))
+        }
+        Exit::Unreachable { changed, .. } => {
+            mark_payer_rest(db, stage, ids)?;
+            if *changed {
+                charge_stage(db, stage, "payer_changed", "expired")
+                    .map_err(|error| error.to_string())?;
+            }
+            tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %owner.session,
+                run_id = ids.run.as_deref().unwrap_or(""), state = if *changed { "lost" } else { "resting" },
+                "ck-mc: turn two: summary payer state changed");
+            Ok(None)
+        }
+    }
 }
 
 fn stage_open(row: &StageRow) -> bool {
@@ -3411,7 +3496,10 @@ async fn recover_one<C: RunnerClient>(
     // or is released at the next module start. So is a reply that names no
     // pack to check it against.
     let earlier = row.request["visibilityProcess"].as_str() != Some(visibility::process_token());
-    if earlier && (row.state != "replied" || row.request.get(PACK_DIGEST).is_none()) {
+    let payer_rest = row.state == "sending" && row.request["payerRest"].as_bool() == Some(true);
+    if earlier
+        && ((!payer_rest && row.state != "replied") || row.request.get(PACK_DIGEST).is_none())
+    {
         return Ok(None);
     }
     if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
@@ -3539,7 +3627,12 @@ async fn reattach<C: RunnerClient>(
     }
     let expected = Expected::from_request(&row.request);
     if row.reply.is_none() {
-        if let Some(reason) = child_reattach_refusal(db, stage)? {
+        let payer_rest = row.request["payerRest"].as_bool() == Some(true);
+        if let Some(reason) = (!payer_rest)
+            .then(|| child_reattach_refusal(db, stage))
+            .transpose()?
+            .flatten()
+        {
             give_up(reason, "expired")?;
             return Ok(None);
         }
@@ -3559,24 +3652,40 @@ async fn reattach<C: RunnerClient>(
             |send: &str, submission: Option<&str>| record_transport(db, stage, send, submission);
         let mut fence = run::SendFence::new(authorize);
         fence.record = Some(&record);
-        match carrier
-            .send_guarded(
-                client,
-                db,
-                carrier.child(&carrier.child),
-                row.request["transportSendId"].as_str().unwrap_or(stage),
-                FollowUp {
-                    text: &prompt,
-                    scoring_only: row.request["factAttempts"]
-                        .as_object()
-                        .is_some_and(|facts| facts.is_empty()),
-                },
-                &system,
-                Some(fence),
-            )
-            .await
-            .map_err(SummaryError::split_stop)
-        {
+        fence.reattach = true;
+        let send_id = row.request["transportSendId"].as_str().unwrap_or(stage);
+        let result = if payer_rest {
+            let child = carrier.child(&carrier.child);
+            let ids = crate::summary::payer::SendIds::new(
+                &child,
+                send_id,
+                row.request["payerRunId"].as_str(),
+            );
+            tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %carrier.owner,
+                run_id = ids.run.as_deref().unwrap_or(""), "ck-mc: turn two: waking a run waiting for its payer");
+            let recovered = crate::summary::payer::wake(client, &child, ids, None).await;
+            run::payer_reply(recovered, &mut None)
+                .and_then(|ended| ended.completed().map_err(run::CallError::from))
+                .map_err(|error| error.into_summary(SendKind::TurnTwo))
+        } else {
+            carrier
+                .send_guarded(
+                    client,
+                    db,
+                    carrier.child(&carrier.child),
+                    send_id,
+                    FollowUp {
+                        text: &prompt,
+                        scoring_only: row.request["factAttempts"]
+                            .as_object()
+                            .is_some_and(|facts| facts.is_empty()),
+                    },
+                    &system,
+                    Some(fence),
+                )
+                .await
+        };
+        match result.map_err(SummaryError::split_stop) {
             Ok(reply) => {
                 if accept_reply(db, stage, &carrier, &reply, &expected, digest, generation)?
                     .is_some()
@@ -3610,6 +3719,9 @@ async fn reattach<C: RunnerClient>(
                     )?;
                 }
                 return Ok(None);
+            }
+            Err((SummaryError::Payer(exit), _)) => {
+                return Ok(payer_exit(db, stage, &job.owner, &exit)?)
             }
             Err((SummaryError::StoppedBeforeSend, _)) => return Ok(None),
             Err((SummaryError::PackChanged, _)) => {
@@ -3767,6 +3879,18 @@ pub async fn recover_live<C: RunnerClient>(
             authority,
             SESSION_STOPS.scope(sessions, STOP_JOB.scope(marker, recovery)),
         )
+        .await
+}
+
+pub async fn recover_at_setup<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    sessions: Arc<Sessions>,
+    authority: Live,
+) -> Outcome {
+    PAYER_WAKE
+        .scope((), recover_live(client, db, job, sessions, authority))
         .await
 }
 
@@ -4235,6 +4359,10 @@ async fn send_claimed<C: RunnerClient>(
         }
         Err((SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend, _)) => {
             return Ok(Outcome::InFlight)
+        }
+        Err((SummaryError::Payer(exit), _)) => {
+            return Ok(payer_exit(db, &reserved.stage, &job.owner, &exit)?
+                .map_or(Outcome::InFlight, Outcome::after_wait));
         }
         Err((
             SummaryError::AccountWait(wait)

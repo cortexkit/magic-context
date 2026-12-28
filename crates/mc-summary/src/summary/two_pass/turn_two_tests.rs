@@ -1514,11 +1514,76 @@ async fn send_reply_contract_recovered_turn_two_applies_the_paused_runs_reply_on
 
 #[tokio::test(start_paused = true)]
 async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdict_once() {
+    fact_check_survives_restart(crate::client::Payer::Unnamed, None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn payer_fact_check_recovery_uses_the_payer_saved_before_restart() {
+    use crate::client::Payer;
+    fact_check_survives_restart(
+        Payer::project(Some("first")),
+        Some(Payer::project(Some("next"))),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn payer_second_turn_rests_on_its_ids_and_only_setup_reads_it_after_restart() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    use cortexkit_role_llm_runner::run::{RunError, RunResult};
+
+    let (_dir, db, job) = store_with_candidates();
+    let ended = RunResult::new("run", "error").with_error(RunError::new(
+        "permanent",
+        "the parent scope ended",
+        crate::summary::payer::ENDED,
+    ));
+    let before = Client::new(vec![active()], vec![ended]);
+    assert_eq!(run(&before, &db, &job).await, Outcome::InFlight);
+    let send_id = before.sends.lock().unwrap()[0].1.send_id.clone();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.visibilityProcess', 'before restart') WHERE state='sending'",
+            [],
+        ).unwrap();
+        release_at_restart(conn).unwrap();
+        let ids: (String, String) = conn.query_row(
+            "SELECT json_extract(request_json, '$.transportSendId'), json_extract(request_json, '$.payerRunId')
+             FROM memory_stage_attempts WHERE state='sending'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(ids, (send_id, "run".into()));
+    });
+    let reply = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "new", "check": "new fact"},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    let after = Client::new(vec![], vec![completed(reply)]);
+    assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    assert!(after.reads.lock().unwrap().is_empty());
+    assert_eq!(
+        PAYER_WAKE
+            .scope((), recover(&after, &db, &job))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(*after.reads.lock().unwrap(), ["run"]);
+    assert!(after.sends.lock().unwrap().is_empty());
+    assert_recovery_applied_once(&db);
+}
+
+async fn fact_check_survives_restart(
+    payer: crate::client::Payer,
+    next: Option<crate::client::Payer>,
+) {
     use crate::summary::run::never_ran_tests::{
         active, completed, restart_reply, restart_result, Client,
     };
     use cortexkit_role_llm_runner::send::SendReply;
-    let (_dir, db, job) = store_with_candidates();
+    let (_dir, db, mut job) = store_with_candidates();
+    job.continuation.child.payer = payer.clone();
     let evidence = "Releases do not need one reviewer any more.";
     let kept = "Release notes go in the changelog.";
     db.with_connection(|conn| {
@@ -1570,7 +1635,21 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
         })
     };
     assert!(request()["prompt"].is_string());
+    if !payer.is_unnamed() {
+        assert_eq!(request()["payer"], json!(payer));
+    }
     assert_eq!(before.sends.lock().unwrap()[1].1.send_id, open_check.0);
+    if let Some(next) = next {
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.visibilityProcess', 'before restart')
+                 WHERE state = 'replied'",
+                [],
+            ).unwrap();
+            release_at_restart(conn).unwrap();
+        });
+        job.continuation.child.payer = next;
+    }
 
     let disproof = r#"{"verdicts":[{"id":"[42,1,1]","verdict":"yes"}]}"#;
     let kept_clause = r#"{"verdicts":[{"id":"[42,1,2]","verdict":"no"}]}"#;
@@ -1620,6 +1699,7 @@ async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdic
         "only the reattached disproof and the next required check"
     );
     assert_same_send(&before.sends.lock().unwrap()[1], &sends[0]);
+    assert_eq!(sends[0].0.payer, payer);
     assert_eq!(*after.reads.lock().unwrap(), ["run", "run", "kept-run"]);
 }
 

@@ -181,6 +181,7 @@ pub enum End {
     HostRefused,
     /// Ended because the account had no room.
     AccountWait,
+    ScopeEnded,
     /// Ended transient, with the runner's next try past the run's deadline.
     RetryLater,
     /// Ended transient, with a retry allowed at once: the sender retries in
@@ -230,6 +231,11 @@ pub struct Runner {
     /// `None` reports none.
     usage_by_run: Mutex<HashMap<String, Option<Value>>>,
     pub catalog_result: Mutex<Option<RunResult>>,
+    pub payer_scope_refusal: Mutex<Option<&'static str>>,
+    pub payer_unscoped_refusal: Mutex<Option<&'static str>>,
+    pub unscoped_queries: Mutex<Vec<(String, String)>>,
+    payer_reads: Mutex<Vec<crate::client::Payer>>,
+    linked: bool,
     send_receipt: Mutex<Option<(String, SendReply)>>,
     receipt_queries: Mutex<Vec<String>>,
     /// Whether the runner declares sampling temperature.
@@ -238,6 +244,7 @@ pub struct Runner {
     temperature_reads: Mutex<usize>,
     /// Answer the first send `not_delivered`, so the module resends it.
     not_delivered_first: Mutex<bool>,
+    payer_non_delivery: Mutex<Option<&'static str>>,
     /// How many transcript reads the runner answered.
     transcript_reads: Mutex<usize>,
     /// Refuse transcript reads.
@@ -280,11 +287,17 @@ impl Runner {
             later_end: Mutex::new(None),
             usage_by_run: Mutex::default(),
             catalog_result: Mutex::default(),
+            payer_scope_refusal: Mutex::default(),
+            payer_unscoped_refusal: Mutex::default(),
+            unscoped_queries: Mutex::default(),
+            payer_reads: Mutex::default(),
+            linked: false,
             send_receipt: Mutex::default(),
             receipt_queries: Mutex::default(),
             temperature: Mutex::new(false),
             temperature_reads: Mutex::new(0),
             not_delivered_first: Mutex::new(false),
+            payer_non_delivery: Mutex::default(),
             transcript_reads: Mutex::new(0),
             transcript_fails: Mutex::new(false),
             transcript_pause: Mutex::new(false),
@@ -424,6 +437,11 @@ impl RunnerClient for Runner {
         }
         let mut sends = self.sends.lock().unwrap();
         sends.push((child.session.session.clone(), request));
+        if let Some(reason) = self.payer_non_delivery.lock().unwrap().take() {
+            let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED);
+            reply.reason = Some(reason.into());
+            return Ok(reply);
+        }
         if sends.len() == 1 && std::mem::take(&mut *self.not_delivered_first.lock().unwrap()) {
             return Ok(SendReply::new(
                 cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
@@ -439,6 +457,12 @@ impl RunnerClient for Runner {
         Ok(reply)
     }
     async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if let Some(code) = *self.payer_scope_refusal.lock().unwrap() {
+            return Err(ClientError::refused(
+                code,
+                "the mock scoped route refused the read",
+            ));
+        }
         let pause = std::mem::take(&mut *self.status_pause.lock().unwrap());
         if pause {
             self.status_started.notify_one();
@@ -480,6 +504,13 @@ impl RunnerClient for Runner {
         child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
+        self.payer_reads.lock().unwrap().push(child.payer.clone());
+        if let Some(code) = *self.payer_scope_refusal.lock().unwrap() {
+            return Err(ClientError::refused(
+                code,
+                "the mock scoped route refused the result",
+            ));
+        }
         self.result(child, request).await
     }
     async fn child_result_unscoped(
@@ -487,6 +518,16 @@ impl RunnerClient for Runner {
         child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
+        self.unscoped_queries
+            .lock()
+            .unwrap()
+            .push((child.session.session.clone(), request.run_id.clone()));
+        if let Some(code) = *self.payer_unscoped_refusal.lock().unwrap() {
+            return Err(ClientError::refused(
+                code,
+                "the mock unscoped route refused the result",
+            ));
+        }
         self.result(child, request).await
     }
     async fn child_send_status_unscoped(
@@ -497,6 +538,9 @@ impl RunnerClient for Runner {
         self.child_send_status(child, request)
             .await
             .unwrap_or_else(|| Err(ClientError::refused("unsupported", "no receipt")))
+    }
+    async fn child_is_linked(&self, _: &Child) -> bool {
+        self.linked
     }
     async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
         self.cancels.lock().unwrap().push(run_id.to_owned());
@@ -554,6 +598,7 @@ impl Runner {
             End::Failed => failed("provider", "mock"),
             End::HostRefused => failed("host_refused", "host_refused"),
             End::AccountWait => failed("permanent", "account_limit_exhausted"),
+            End::ScopeEnded => failed("permanent", "scope_ended"),
             End::RetryNow => {
                 let mut result = failed("transient", "transient");
                 result.error = result.error.map(|error| error.with_retry_after_secs(0.0));
@@ -953,3 +998,7 @@ pub async fn given_up_results() -> Vec<(String, Result<Option<Summarized>, Summa
 #[cfg(test)]
 #[path = "follow_case_tests.rs"]
 mod cases;
+
+#[path = "payer_follow_tests.rs"]
+#[cfg(test)]
+mod payer_follow_tests;

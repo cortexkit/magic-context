@@ -361,6 +361,7 @@ pub struct Dispatch<'a> {
     /// The options the reply will be validated with: part of the identity
     /// of the question that is recorded beside the run's id.
     pub options: crate::summary::validate::ValidateOptions,
+    pub newest_at_send: u64,
 }
 
 /// What a first turn's send carried that a later process cannot build again
@@ -382,9 +383,31 @@ impl Dispatch<'_> {
     /// (`sent`). One single-row update; a failure is logged and leaves the
     /// record as it was, so a later module process sends the chunk again as
     /// before.
-    pub(crate) fn record(&self, child: &str, run_id: &str, send_digest: &str, sent: &Sent) {
+    pub(crate) fn record(
+        &self,
+        child: &str,
+        send_id: &str,
+        run_id: Option<&str>,
+        send_digest: &str,
+        sent: &Sent,
+    ) {
         if let Err(error) = self.db.with_connection(|conn| {
-            dispatched(conn, self.stage_key, child, run_id, send_digest, sent)
+            let tx = conn.unchecked_transaction()?;
+            dispatched(
+                &tx,
+                self.stage_key,
+                child,
+                run_id.unwrap_or_default(),
+                send_digest,
+                sent,
+            )?;
+            tx.execute(
+                "UPDATE memory_stage_attempts
+                 SET request_json = json_set(request_json, '$.sendId', ?2, '$.newestAtSend', json(?3))
+                 WHERE stage_key = ?1 AND state = 'dispatched'",
+                params![self.stage_key, send_id, self.newest_at_send.to_string()],
+            )?;
+            tx.commit()
         }) {
             tracing::warn!(target: "mc_module::summary::two_pass::turn_one",
                 stage = %self.stage_key,
@@ -443,6 +466,8 @@ pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
 pub struct Dispatched {
     pub send: Send,
     pub run_id: String,
+    pub send_id: Option<String>,
+    pub newest_at_send: u64,
     /// The identity of what was sent, written with the run's id; `None` in a
     /// record that lacks it.
     pub send_digest: Option<String>,
@@ -502,7 +527,9 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
         return Ok(None);
     };
     let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
-    if request["moduleRun"].as_str() == Some(module_run()) {
+    if request["moduleRun"].as_str() == Some(module_run())
+        && request["payerGate"]["state"] != "resting"
+    {
         return Ok(None);
     }
     let (Some(run_id), Some(child), Some(start), Some(end)) = (
@@ -522,6 +549,8 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
             chunk: (start, end),
         },
         run_id: run_id.to_owned(),
+        send_id: request["sendId"].as_str().map(str::to_owned),
+        newest_at_send: request["newestAtSend"].as_u64().unwrap_or(end),
         send_digest: request
             .get("sendDigest")
             .and_then(Value::as_str)

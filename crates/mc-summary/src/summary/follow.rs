@@ -16,7 +16,9 @@
 //! Only a finished, usable answer is taken. A run that completed with a
 //! reply that validates, to the question this build would ask, is published
 //! and reported to routing as the process that sent it would have reported
-//! it. Every other end gives the record up: a run that failed, met an
+//! it. Billing-scope refusals keep the original dispatch until its result
+//! can be read, non-delivery is proved, or the dispatch is closed as lost.
+//! An ordinary end without a usable answer gives the record up: a run that failed, met an
 //! account wait or a runner-scheduled retry time, was cut off at its
 //! output limit, or answered with a reply that does not validate; a
 //! result, status or transcript that cannot be read; a changed question.
@@ -96,6 +98,132 @@ use crate::stop_session::{Reading, Sessions};
 /// carrier, as its send records name them.
 type Chat = (String, String, String);
 
+type Gates = HashMap<PathBuf, HashMap<Chat, (String, super::payer::Gate)>>;
+
+fn gates() -> &'static Mutex<Gates> {
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// Summary admission from the saved dispatch, without a store read on a chat's worker.
+pub fn payer_gate(db: &ContextDb, session: &SessionRef) -> Option<super::payer::Gate> {
+    payer_gate_for_path(&db.path, session)
+}
+
+/// A cold Context-pane read can use the gates loaded at module start.
+pub fn payer_gate_for_path(
+    path: &std::path::Path,
+    session: &SessionRef,
+) -> Option<super::payer::Gate> {
+    let gates = gates().lock().expect("summary payer gates");
+    let chats = gates.get(path)?;
+    if chats.is_empty() {
+        return None;
+    }
+    Some(chats.get(&chat_of(session))?.1.clone())
+}
+
+pub fn clear_payer_gate(db: &ContextDb, session: &SessionRef) {
+    if let Some(chats) = gates()
+        .lock()
+        .expect("summary payer gates")
+        .get_mut(&db.path)
+    {
+        chats.remove(&chat_of(session));
+    }
+}
+
+/// A Setup ends only holds that proved the old request was not sent.
+pub async fn release_payer_setup(db: &Arc<ContextDb>, session: &SessionRef) {
+    let chat = chat_of(session);
+    let stage = gates()
+        .lock()
+        .expect("summary payer gates")
+        .get(&db.path)
+        .and_then(|chats| chats.get(&chat))
+        .and_then(|(stage, gate)| (*gate == super::payer::Gate::Setup).then(|| stage.clone()));
+    let Some(stage) = stage else { return };
+    let db_for_write = Arc::clone(db);
+    let updating = stage.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        db_for_write.with_connection(|conn| {
+            conn.execute(
+        "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, '$.payerGate')
+         WHERE stage_key = ?1 AND json_extract(request_json, '$.payerGate.state') = 'setup'",
+        [updating],
+    )
+        })
+    })
+    .await;
+    if matches!(result, Ok(Ok(_))) {
+        if let Some(chats) = gates()
+            .lock()
+            .expect("summary payer gates")
+            .get_mut(&db.path)
+        {
+            if matches!(chats.get(&chat), Some((current, super::payer::Gate::Setup)) if *current == stage)
+            {
+                chats.remove(&chat);
+            }
+        }
+    }
+}
+
+pub(super) async fn save_payer_exit(
+    db: Option<&ContextDb>,
+    stage: Option<&str>,
+    session: &SessionRef,
+    exit: &super::payer::Exit,
+    newest: u64,
+) {
+    use super::payer::Gate;
+    let gate = Gate::from_exit(exit, newest);
+    let ids = exit.ids();
+    let previous = db.and_then(|db| payer_gate(db, session));
+    if previous != Some(gate.clone()) || gate != Gate::Resting {
+        tracing::info!(target: "mc_module::summary::follow",
+            session = %session.session, run_id = ids.run.as_deref().unwrap_or(""), state = gate.event(),
+            "ck-mc: historian: summary payer state changed"
+        );
+    }
+    let Some(db) = db else { return };
+    let stage = stage.unwrap_or_default().to_owned();
+    gates()
+        .lock()
+        .expect("summary payer gates")
+        .entry(db.path.clone())
+        .or_default()
+        .insert(chat_of(session), (stage.clone(), gate.clone()));
+    if stage.is_empty() {
+        return;
+    }
+    if gate == Gate::Resting {
+        relist(db, chat_of(session), stage.clone());
+    }
+    let path = db.path.clone();
+    let ids = ids.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        use rusqlite::OpenFlags;
+        let conn = crate::context_db::open_connection(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
+        let state = if gate == Gate::Resting { "dispatched" } else { "superseded" };
+        let json = serde_json::to_string(&gate).expect("summary payer gate serializes");
+        conn.execute(
+            "UPDATE memory_stage_attempts SET state = ?2, child_session_id = ?3,
+                request_json = json_set(request_json, '$.payerGate', json(?4), '$.sendId', ?5, '$.runId', ?6)
+             WHERE stage_key = ?1 AND state IN ('sending', 'dispatched')",
+            rusqlite::params![stage, state, ids.child, json, ids.send, ids.run.unwrap_or_default()],
+        )
+    }).await;
+    if !matches!(result, Ok(Ok(1))) {
+        tracing::warn!(target: "mc_module::summary::follow", session = %session.session,
+            "ck-mc: historian: saving the summary payer state failed");
+    }
+}
+
 fn chat_of(session: &SessionRef) -> Chat {
     (
         session.session.clone(),
@@ -112,12 +240,45 @@ fn at_start() -> &'static Mutex<HashMap<PathBuf, HashMap<Chat, String>>> {
 }
 
 /// Read which chats of `db` have an open first turn, once, when the module
-/// process starts and before it sets any session up. A record written later
-/// is this process's own and is never followed by it, so the list only
-/// shrinks: a chat leaves it the first time its Setup looks it up, and this
-/// process follows its record at most once. A record whose outcome stays
-/// unknown is left for the next process.
+/// process starts and before it sets any session up. Ordinary inherited
+/// records are followed at most once. A payer rest can be visited again on
+/// Setup, even in the same process, without arming a timer.
 pub fn read_at_start(db: &ContextDb) {
+    if let Err(error) = super::stretch::write::store::read_setup_holds(db) {
+        tracing::warn!(target: "mc_module::summary::follow", %error,
+            "ck-mc: history stretch: reading payer holds after restart failed");
+    }
+    let stored = db.with_connection(|conn| -> rusqlite::Result<_> {
+        let mut query = conn.prepare(
+            "SELECT a.session_id, a.harness, a.carrier, a.stage_key, a.state, json_extract(a.request_json, '$.payerGate')
+             FROM memory_stage_attempts a WHERE a.stage = 'turn_one' AND a.carrier LIKE 'ck-mc:%'
+               AND CASE WHEN json_valid(a.request_json) THEN json_type(a.request_json, '$.payerGate') END IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM memory_stage_attempts newer
+                   WHERE newer.stage = a.stage AND newer.session_id = a.session_id
+                     AND newer.carrier = a.carrier AND newer.harness = a.harness
+                     AND (newer.started_at, newer.rowid) > (a.started_at, a.rowid))",
+        )?;
+        let rows = query.query_map([], |row| Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
+        )))?;
+        let mut latest = HashMap::new();
+        for row in rows {
+            let (chat, stage, state, gate) = row?;
+            match gate.and_then(|json| serde_json::from_str::<super::payer::Gate>(&json).ok()) {
+                Some(super::payer::Gate::Resting) if state != "dispatched" => { latest.remove(&chat); }
+                Some(gate) => { latest.insert(chat, (stage, gate)); }
+                None => { latest.remove(&chat); }
+            }
+        }
+        Ok(latest)
+    });
+    if let Ok(stored) = stored {
+        gates()
+            .lock()
+            .expect("summary payer gates")
+            .insert(db.path.clone(), stored);
+    }
     match db.with_connection(|conn| turn_one::open_at_start(conn)) {
         Ok(rows) => {
             // Oldest first: a chat's newest record is the one kept.
@@ -166,12 +327,19 @@ pub struct Follow {
     record: Dispatched,
     shape: Shape,
     sent: Sent,
+    resting: bool,
+    person: bool,
+    publication_admitted: bool,
     /// Held while a run of this process follows the record, so no other run
     /// of it follows the same one.
     _claim: Arc<Working>,
 }
 
 impl Follow {
+    pub fn from_person(mut self) -> Self {
+        self.person = true;
+        self
+    }
     /// The first and last ordinal of the chunk the record names.
     pub fn chunk(&self) -> (u64, u64) {
         self.record.send.chunk
@@ -188,6 +356,19 @@ impl Follow {
                 && self.record.agent_memory_owner.as_deref() == agent;
         }
         true
+    }
+
+    /// A resting run still gets its read when its old memory scope can no
+    /// longer publish here. A person's wrap-up can then close that dispatch.
+    pub fn admit_memory_scope(mut self, scope: &str, agent: Option<&str>) -> Option<Self> {
+        if self.matches_memory_scope(scope, agent) {
+            Some(self)
+        } else if self.resting {
+            self.publication_admitted = false;
+            Some(self)
+        } else {
+            None
+        }
     }
 
     /// The validation options the reply was asked under.
@@ -243,6 +424,7 @@ pub fn inherited(
 ) -> Option<Inherited> {
     let chat = chat_of(session);
     let stage = take_listed(db, &chat)?;
+    let resting = payer_gate(db, session) == Some(super::payer::Gate::Resting);
     let record = match db.with_connection(|conn| turn_one::inherited(conn, &stage)) {
         Ok(Some(record)) => record,
         // Published, superseded or sent again since: nothing to follow.
@@ -266,12 +448,17 @@ pub fn inherited(
                 .and_then(|shape| shape.memory_pack_digest.as_deref()),
         )
     });
-    if !matches {
+    if !matches && !resting {
         // The chat's pack can still be on its way after a start.
         relist(db, chat, stage);
         return None;
     }
-    let claim = Working::claim(db, &record.send.stage_key)?;
+    let Some(claim) = Working::claim(db, &record.send.stage_key) else {
+        if resting {
+            relist(db, chat, stage);
+        }
+        return None;
+    };
     let floor_lift = record
         .shape
         .as_ref()
@@ -287,6 +474,10 @@ pub fn inherited(
         None
     };
     let give_up = |reason: &'static str| {
+        if resting {
+            relist(db, chat.clone(), stage.clone());
+            return None;
+        }
         if supersede(
             db,
             session,
@@ -304,13 +495,14 @@ pub fn inherited(
     // earlier runs cannot be reported as the sender would have, so a retry
     // is never followed: its usage goes unreported, as for any run a
     // restart interrupts, and the next pass sends again.
-    if retry_of(&record.child) > 0 {
+    // A replacement for a proved unsent request has no earlier usage to report.
+    if !resting && !payer_retry(&record.child) && retry_of(&record.child) > 0 {
         return give_up("retry_run");
     }
-    if record.visits >= turn_two::UNKNOWN_MAX_VISITS {
+    if !resting && record.visits >= turn_two::UNKNOWN_MAX_VISITS {
         return give_up("too_many_visits");
     }
-    if run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
+    if !resting && run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
         return give_up("too_old");
     }
     // A record that does not say what was sent, or what the send carried
@@ -323,7 +515,8 @@ pub fn inherited(
     ) else {
         return give_up("record_incomplete");
     };
-    if record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from) {
+    let chunk_moved = record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from);
+    if chunk_moved && !resting {
         return give_up("chunk_moved");
     }
     // The visit is counted under the lock that admits stops too, so a stop
@@ -349,6 +542,9 @@ pub fn inherited(
         record,
         shape,
         sent,
+        resting,
+        person: false,
+        publication_admitted: matches && !chunk_moved,
         _claim: Arc::new(claim),
     })))
 }
@@ -538,6 +734,10 @@ fn retry_of(child: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn payer_retry(child: &str) -> bool {
+    run::summary_run_id(child).ends_with(":payer")
+}
+
 /// The run's state, read first: a child or run the runner no longer knows,
 /// or a state that cannot be read, gives the run up at once instead of
 /// polling it until the deadline.
@@ -556,6 +756,9 @@ async fn run_state<C: RunnerClient>(
         Ok(Ok(status)) if placement::in_status(&status) => Err(placement::CODE),
         Ok(Ok(status)) if status.state == "unknown" => Err("run_unknown"),
         Ok(Ok(status)) => Ok(status.state.to_string()),
+        Ok(Err(error)) if super::payer::refusal(error.code.as_deref()).is_some() => {
+            Ok(error.code.expect("payer refusal"))
+        }
         Ok(Err(error)) => match unknown(&error) {
             Some(reason) => Err(reason),
             // A runner that serves no status still answers the result read.
@@ -567,7 +770,10 @@ async fn run_state<C: RunnerClient>(
             {
                 Ok(Ok(result)) if placement::in_result(&result) => Err(placement::CODE),
                 Ok(Ok(result)) => Ok(result.state.to_string()),
-                Ok(Err(error)) => Err(unknown(&error).unwrap_or("unread")),
+                Ok(Err(error)) => match super::payer::refusal(error.code.as_deref()) {
+                    Some(code) => Err(code),
+                    None => Err(unknown(&error).unwrap_or("unread")),
+                },
                 Err(_) => Err("unread"),
             },
         },
@@ -676,25 +882,106 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let session = &job.session;
     let stage = record.send.stage_key.as_str();
     let deadline = tokio::time::Instant::now() + run::RUN_TIMEOUT;
+    let child = Child {
+        session: SessionRef::new(session.runner.clone(), &shape.child_harness, &record.child),
+        project_root: job.project_root.clone(),
+        payer: shape.payer.clone(),
+    };
+    let send_id = record.send_id.clone().unwrap_or_else(|| {
+        if sent.tools_removed {
+            format!("{}:not-delivered:1", record.child)
+        } else {
+            record.child.clone()
+        }
+    });
+    let ids = super::payer::SendIds::new(
+        &child,
+        &send_id,
+        (!record.run_id.is_empty()).then_some(record.run_id.as_str()),
+    );
+    let Ok(reading) = Reading::start() else {
+        if follow.resting {
+            relist(db, chat_of(session), stage.to_owned());
+        }
+        return Err(stopped_before_read(session, stage));
+    };
+    if let Some((reading, run_id)) = reading.as_ref().zip(ids.run.as_deref()) {
+        reading.named(run_id);
+    }
+    let save_payer = |mut exit| async move {
+        match &mut exit {
+            super::payer::Exit::Unreachable { by_person, .. } => *by_person = follow.person,
+            super::payer::Exit::Held {
+                code: super::payer::OWNER_CHANGED,
+                retry_now,
+                ..
+            } => {
+                *retry_now = !payer_retry(&record.child);
+            }
+            _ => {}
+        }
+        save_payer_exit(Some(db), Some(stage), session, &exit, record.newest_at_send).await;
+        if follow.person && matches!(exit, super::payer::Exit::Unreachable { .. }) {
+            clear_payer_gate(db, session);
+        }
+        Err(SummaryError::Payer(exit))
+    };
+    let mut recovered = None;
+    if follow.resting {
+        tracing::info!(target: "mc_module::summary::follow", session = %session.session,
+            run_id = %record.run_id, "ck-mc: historian: waking a summary waiting for its payer");
+        let answer = tokio::select! {
+            biased;
+            () = Reading::requested(reading.as_ref()) => {
+                relist(db, chat_of(session), stage.to_owned());
+                return Err(stopped_before_read(session, stage));
+            }
+            result = super::payer::wake(client, &child, ids.clone(), None) => result,
+        };
+        match answer {
+            result @ super::payer::Read::Finished(_) => recovered = Some(result),
+            super::payer::Read::Exit(exit) => return save_payer(exit).await,
+        }
+    }
     // Before the run is read, a stop the give-up sees ends the follow as a
     // stop before an ordinary run's send.
     let give_up = |reason| {
+        if follow.resting {
+            relist(db, chat_of(session), stage.to_owned());
+            return Ok(None);
+        }
         if supersede(db, session, stage, reason, Ending::Follow(&record.run_id)) {
             Ok(None)
         } else {
             Err(stopped_before_read(session, stage))
         }
     };
+    let ids_ref = &ids;
+    let early_unusable = |reason| async move {
+        if follow.resting {
+            save_payer(super::payer::Exit::Unreachable {
+                changed: false,
+                by_person: false,
+                ids: ids_ref.clone(),
+            })
+            .await
+        } else {
+            give_up(reason)
+        }
+    };
+    if !follow.publication_admitted {
+        return early_unusable("publication_authority_changed").await;
+    }
     let Some((model, decision_id)) = recorded_model(&record.model, shape) else {
-        return give_up("record_incomplete");
+        return early_unusable("record_incomplete").await;
     };
     if job.memory_enabled != shape.memory_enabled {
         // The reply was asked for facts, or for none, under the other
         // setting; the next pass asks again under this one.
-        return give_up("memory_changed");
+        return early_unusable("memory_changed").await;
     }
     let Ok(prompts) = SummaryPrompts::for_context(job.memory_context.as_ref()) else {
-        return give_up("prompts_unavailable");
+        return early_unusable("prompts_unavailable").await;
     };
     // The reply is checked with the options it was asked under, and the
     // send is rebuilt from the same messages it was built from.
@@ -703,15 +990,6 @@ pub(super) async fn run<C: RunnerClient + Router>(
     asked_job.force_keep_last_compartment = shape.force_keep_last_compartment;
     asked_job.auto_promote = shape.auto_promote;
     asked_job.until = shape.until;
-    let child = Child {
-        session: SessionRef::new(
-            session.runner.clone(),
-            shape.child_harness.clone(),
-            record.child.clone(),
-        ),
-        project_root: job.project_root.clone(),
-        payer: crate::client::Payer::Unnamed,
-    };
     let window = fit::Window {
         counter: crate::count::Counter::for_model(Some(&shape.route_key)),
         context_window: shape.context_window,
@@ -730,23 +1008,28 @@ pub(super) async fn run<C: RunnerClient + Router>(
     // the follow as it ends an ordinary run: a stop before the run is read
     // is a stop before its send, and a stop while it is read is handled by
     // the same wait.
-    let Ok(reading) = Reading::start() else {
-        return Err(stopped_before_read(session, stage));
-    };
-    if let Some(reading) = &reading {
-        reading.named(&run_id);
-    }
     if let Some(telemetry) = telemetry {
         telemetry.followed();
     }
     // While the run's state and messages are read, a stop admitted before a
     // give-up is written is met as these reads meet a stop: the give-up is
     // not written, and the result wait below ends the run as a stop.
-    let given_up = |reason| supersede(db, session, stage, reason, Ending::Follow(&run_id));
-    let state = tokio::select! {
-        biased;
-        () = Reading::requested(reading.as_ref()) => None,
-        state = run_state(client, &child, &run_id, deadline) => Some(state),
+    let given_up = |reason| {
+        if follow.resting {
+            relist(db, chat_of(session), stage.to_owned());
+            true
+        } else {
+            supersede(db, session, stage, reason, Ending::Follow(&run_id))
+        }
+    };
+    let state = if recovered.is_some() {
+        Some(Ok("completed".into()))
+    } else {
+        tokio::select! {
+            biased;
+            () = Reading::requested(reading.as_ref()) => None,
+            state = run_state(client, &child, &run_id, deadline) => Some(state),
+        }
     };
     let state = match state {
         Some(Ok(state)) => Some(state),
@@ -765,6 +1048,17 @@ pub(super) async fn run<C: RunnerClient + Router>(
             }
             return Err(stopped_before_read(session, stage));
         }
+        Some(Err(reason)) if super::payer::refusal(Some(reason)).is_some() => {
+            if reason == super::payer::PENDING {
+                Some("pending".into())
+            } else {
+                match super::payer::unscoped(client, &child, ids.clone(), reason).await {
+                    result @ super::payer::Read::Finished(_) => recovered = Some(result),
+                    super::payer::Read::Exit(exit) => return save_payer(exit).await,
+                }
+                Some("completed".into())
+            }
+        }
         Some(Err(reason)) => {
             if given_up(reason) {
                 return Ok(None);
@@ -773,6 +1067,16 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
         None => None,
     };
+    if recovered.is_none() {
+        if let Some(code) =
+            super::payer::refusal(state.as_deref()).filter(|code| *code != super::payer::PENDING)
+        {
+            match super::payer::wake(client, &child, ids.clone(), Some(code)).await {
+                result @ super::payer::Read::Finished(_) => recovered = Some(result),
+                super::payer::Read::Exit(exit) => return save_payer(exit).await,
+            }
+        }
+    }
     tracing::info!(target: "mc_module::summary::follow",
         session = %session.session,
         %stage,
@@ -805,8 +1109,18 @@ pub(super) async fn run<C: RunnerClient + Router>(
             Some(_) => Some("unread"),
             None => None,
         };
-        if unusable.is_some_and(given_up) {
-            return Ok(None);
+        if let Some(reason) = unusable {
+            if recovered.is_some() {
+                return save_payer(super::payer::Exit::Unreachable {
+                    changed: false,
+                    by_person: false,
+                    ids,
+                })
+                .await;
+            }
+            if given_up(reason) {
+                return Ok(None);
+            }
         }
     }
     if let (Some(telemetry), Some(rebuilt)) = (telemetry, &rebuilt) {
@@ -822,25 +1136,25 @@ pub(super) async fn run<C: RunnerClient + Router>(
     observed.accepted = true;
     observed.run_id = Some(run_id.clone());
     observed.sent_at = Some(record.started_at);
-    let send_id = if sent.tools_removed {
-        format!("{}:not-delivered:1", record.child)
+    let payer_recovered = recovered.is_some();
+    let result = if let Some(recovered) = recovered {
+        run::payer_reply(recovered, &mut spent)
     } else {
-        record.child.clone()
+        run::follow_named_run(
+            client,
+            &child,
+            run_id,
+            RunWait {
+                deadline,
+                send: SendKind::TurnOne,
+                send_id: &send_id,
+                reading: reading.as_ref(),
+            },
+            &mut spent,
+            Some(&mut observed),
+        )
+        .await
     };
-    let result = run::follow_named_run(
-        client,
-        &child,
-        run_id,
-        RunWait {
-            deadline,
-            send: SendKind::TurnOne,
-            send_id: &send_id,
-            reading: reading.as_ref(),
-        },
-        &mut spent,
-        Some(&mut observed),
-    )
-    .await;
     let usage: Vec<(String, StepUsage)> = spent
         .map(|spent| vec![(usage_id(&record.child), spent)])
         .unwrap_or_default();
@@ -866,6 +1180,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
+        Err(CallError::Summary(SummaryError::Payer(exit))) => return save_payer(exit).await,
         Err(CallError::Summary(error)) if error.hold().is_some() => {
             if supersede(
                 db,
@@ -921,13 +1236,27 @@ pub(super) async fn run<C: RunnerClient + Router>(
             };
         }
     };
+    let child_ref = &child;
+    let send_ref = &send_id;
+    let give_up_reply = |reason| async move {
+        if follow.resting || payer_recovered {
+            save_payer(super::payer::Exit::Unreachable {
+                changed: false,
+                by_person: false,
+                ids: super::payer::SendIds::new(child_ref, send_ref, Some(&record.run_id)),
+            })
+            .await
+        } else {
+            after.give_up(client, reason).await
+        }
+    };
     if reply.length_capped {
-        return after.give_up(client, "reply_cut_off").await;
+        return give_up_reply("reply_cut_off").await;
     }
     // Named apart from an invalid reply: the model may have answered, and the
     // runner lost the answer over the restart.
     if reply.text.trim().is_empty() {
-        return after.give_up(client, "reply_empty").await;
+        return give_up_reply("reply_empty").await;
     }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
@@ -937,10 +1266,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 Ok(Ok(entries)) => {
                     match rebuild(db, entries, follow, &asked_job, recorded, &prompts) {
                         Ok(rebuilt) => rebuilt,
-                        Err(reason) => return after.give_up(client, reason).await,
+                        Err(reason) => return give_up_reply(reason).await,
                     }
                 }
-                _ => return after.give_up(client, "unread").await,
+                _ => return give_up_reply("unread").await,
             }
         }
     };
@@ -971,7 +1300,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         job.fact_scope().as_deref(),
         telemetry,
     ) else {
-        return after.give_up(client, "reply_invalid").await;
+        return give_up_reply("reply_invalid").await;
     };
     // The report the process that sent the run would have sent for it.
     report(
@@ -989,6 +1318,9 @@ pub(super) async fn run<C: RunnerClient + Router>(
         .expect("validated follows")
         .insert((db.path.clone(), stage.to_owned()));
     ended(session, stage, "validated", "answered");
+    if follow.resting {
+        clear_payer_gate(db, session);
+    }
     Ok(Some(summarized))
 }
 

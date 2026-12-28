@@ -82,6 +82,10 @@ pub const KEPT_CHILD_DAYS: u32 = 7;
 /// What a run reads and writes.
 #[derive(Clone, Debug)]
 pub struct Request {
+    /// The newest transcript message when this run was admitted.
+    pub newest_at_send: u64,
+    /// This job uses the one immediate replacement for a proved unsent request.
+    pub payer_replacement: bool,
     pub limits: crate::reads::Limits,
     pub read_wait: crate::reads::ReadWaitHandle,
     pub session: SessionRef,
@@ -562,7 +566,9 @@ async fn run_inner<C: RunnerClient + Router>(
             .map_or(Outcome::Completed, |failure| {
                 failure.routing_outcome(!usage.is_empty())
             });
-        settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
+        if !matches!(&outcome, Err(Failure::Payer(_))) {
+            settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
+        }
         accounting
             .recorded_usage
             .extend(usage.into_iter().map(|(_, counts)| counts));
@@ -575,6 +581,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 break;
             }
             Ok(result) => return Ok(result),
+            Err(Failure::Payer(exit)) => return Err(SummaryError::Payer(exit)),
             // Sign-in on one provider does not prevent another route from
             // serving the summary. Walk the ordinary fallback ladder first.
             Err(Failure::AccountWait(wait)) if wait.person_ending.is_some() => {
@@ -781,6 +788,7 @@ pub(super) fn stopped_before_summary_send(
 /// Why a summarizer send, or a whole run, produced no reply.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SummaryError {
+    Payer(super::payer::Exit),
     /// An account is unavailable or the run needs a person. Neither wait
     /// spends a summary attempt or counts against the route.
     AccountWait(AccountWait),
@@ -798,10 +806,16 @@ pub enum SummaryError {
     /// not a failure read from the runner.
     SessionStopped(Box<SummaryError>),
     /// The run reached a wait after a send used the model.
-    PaidThenWait { error: String, wait: AccountWait },
+    PaidThenWait {
+        error: String,
+        wait: AccountWait,
+    },
     /// Routing had no model for the summary before any was asked, and named
     /// no time to wait for. It counts as any other failure.
-    NoModel { error: String, refusal: NoModel },
+    NoModel {
+        error: String,
+        refusal: NoModel,
+    },
     /// Any other failure, as text.
     Failed(String),
     /// The transcript read failed with a retry time. The wait is already logged.
@@ -824,6 +838,7 @@ pub enum SummaryError {
 impl std::fmt::Display for SummaryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Payer(exit) => exit.fmt(f),
             Self::NeverRan(wait) => write!(f, "{}: the {} never ran", wait.code, wait.send.name()),
             Self::AccountWait(wait) if wait.person_ending.is_some() => write!(
                 f,
@@ -981,6 +996,7 @@ impl From<&str> for SummaryError {
 
 /// Why one model did not produce a summary.
 pub enum Failure {
+    Payer(super::payer::Exit),
     /// Nothing was sent to the model.
     NotSent(String),
     /// The model was asked and did not give a valid summary.
@@ -1003,7 +1019,8 @@ impl Failure {
         match self {
             // An unavailable account, a person-owned wait or a prompt that
             // never reached its host says nothing against the route.
-            Self::NotSent(_)
+            Self::Payer(_)
+            | Self::NotSent(_)
             | Self::AccountWait(_)
             | Self::NeverRan(_)
             | Self::HostRefused(_)
@@ -1058,6 +1075,7 @@ pub(super) async fn settle_route_answered<C: Router>(
 impl From<SummaryError> for Failure {
     fn from(error: SummaryError) -> Self {
         match error {
+            SummaryError::Payer(exit) => Self::Payer(exit),
             SummaryError::AccountWait(wait) => Self::AccountWait(wait),
             SummaryError::NeverRan(wait) => Self::NeverRan(wait),
             SummaryError::Failed(error)
@@ -1482,6 +1500,7 @@ async fn summarize_on<C: RunnerClient>(
             db: records.db,
             stage_key: &send.stage_key,
             options: validation_inputs(job, &chunk).1,
+            newest_at_send: job.newest_at_send,
         });
     // A run this process waited for and could not use is given up here, so
     // no later module process follows it again.
@@ -1512,6 +1531,17 @@ async fn summarize_on<C: RunnerClient>(
     .await
     {
         Ok(answered) => answered,
+        Err(Failure::Payer(exit)) => {
+            super::follow::save_payer_exit(
+                records.map(|records| records.db),
+                dispatch.as_ref().map(|dispatch| dispatch.stage_key),
+                &job.session,
+                &exit,
+                job.newest_at_send,
+            )
+            .await;
+            return Err(Failure::Payer(exit));
+        }
         Err(failure) => {
             release();
             return Err(failure);
@@ -1726,6 +1756,7 @@ pub(super) struct FirstTurn<'a> {
     pub child_harness: &'a str,
     pub project_root: Option<&'a str>,
     pub payer: &'a crate::client::Payer,
+    pub payer_replacement: bool,
     pub label: &'a str,
     pub how: Model<'a>,
 }
@@ -1746,6 +1777,7 @@ async fn attempt<C: RunnerClient>(
         child_harness: call.child_harness,
         project_root: job.project_root.as_deref(),
         payer: &job.payer,
+        payer_replacement: job.payer_replacement,
         label,
         how: call.first_model(),
     };
@@ -1778,6 +1810,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
     let mut paid_failure = None;
     let mut retry_error = None;
     let mut ended_failure = None;
+    let mut payer_retry = first.payer_replacement;
     let wait_after_retry = |paid: Option<String>, wait, never_ran| match paid {
         Some(error) => Failure::PaidThenWait { error, wait },
         None if never_ran => Failure::NeverRan(wait),
@@ -1795,11 +1828,18 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 paid_failure.unwrap_or_else(|| TIMED_OUT.into()),
             ));
         }
+        let payer_label;
+        let label = if payer_retry {
+            payer_label = format!("{}:payer", first.label);
+            payer_label.as_str()
+        } else {
+            first.label
+        };
         let child = Child {
             session: SessionRef::new(
                 first.owner.runner.clone(),
                 first.child_harness,
-                child_name(&first.owner.session, first.label, retry),
+                child_name(&first.owner.session, label, retry),
             ),
             project_root: first.project_root.map(str::to_owned),
             payer: first.payer.clone(),
@@ -1832,6 +1872,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                     SummaryError::AccountWait(_)
                         | SummaryError::NeverRan(_)
                         | SummaryError::Uncertain(_)
+                        | SummaryError::Payer(_)
                 ),
                 _ => true,
             };
@@ -1878,6 +1919,15 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
         }
         match result {
             Ok(text) => return Ok((text, child)),
+            Err(CallError::Summary(SummaryError::Payer(super::payer::Exit::Held {
+                code: super::payer::OWNER_CHANGED,
+                ..
+            }))) if !payer_retry && !paid && paid_failure.is_none() => {
+                // A receipt proved non-delivery. Never reuse this child's scope,
+                // even if the scope later names the first payer again.
+                payer_retry = true;
+                retry += 1;
+            }
             Err(CallError::RetryAt { next_ms, error }) => {
                 let remaining = how
                     .deadline
@@ -2116,7 +2166,7 @@ pub enum CallError {
 }
 
 impl CallError {
-    fn into_summary(self, send: SendKind) -> SummaryError {
+    pub(super) fn into_summary(self, send: SendKind) -> SummaryError {
         match self {
             Self::Summary(error) | Self::HostRefused(error) => error,
             Self::RetryAt { next_ms, .. } => {
@@ -2329,6 +2379,8 @@ pub async fn send_and_wait_recorded<C: RunnerClient>(
 
 #[derive(Clone)]
 pub struct SendFence<'a> {
+    /// The caller is reattaching a dispatch already sent in an earlier job.
+    pub reattach: bool,
     authorize: crate::client::DispatchCheck,
     pub(crate) record: Option<SendRecord<'a>>,
 }
@@ -2337,6 +2389,7 @@ type SendRecord<'a> = &'a (dyn Fn(&str, Option<&str>) -> bool + Sync);
 impl<'a> SendFence<'a> {
     pub fn new(authorize: crate::client::DispatchCheck) -> Self {
         Self {
+            reattach: false,
             authorize,
             record: None,
         }
@@ -2558,6 +2611,26 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
         }
         let reply = match sent {
             Ok(Ok(reply)) => reply,
+            Ok(Err(error)) if super::payer::refusal(error.code.as_deref()).is_some() => {
+                let code = super::payer::refusal(error.code.as_deref()).expect("payer refusal");
+                let ids = super::payer::SendIds::new(child, &request.send_id, None);
+                let recovery = if pending
+                    || error.outcome_unknown
+                    || fence.as_ref().is_some_and(|fence| fence.reattach)
+                {
+                    super::payer::unscoped(client, child, ids, code).await
+                } else {
+                    super::payer::Read::Exit(super::payer::Exit::held(code, ids))
+                };
+                if let Some(dispatch) = dispatch {
+                    let run = match &recovery {
+                        super::payer::Read::Finished(result) => Some(result.run_id.as_str()),
+                        super::payer::Read::Exit(exit) => exit.ids().run.as_deref(),
+                    };
+                    record_named_send(dispatch, child, &request, prompt, run, resent);
+                }
+                return payer_reply(recovery, usage);
+            }
             Ok(Err(error)) if error.code.as_deref() == Some(crate::client::INPUT_NOT_ADMITTED) => {
                 if pending {
                     break Err(QueuedExit::PackChanged);
@@ -2671,6 +2744,15 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             if let Some(observed) = reported.as_deref_mut() {
                 observed.not_sent += 1;
                 observed.sent_at = None;
+            }
+            if let Some(code) = super::payer::refusal(reply.reason.as_deref()) {
+                return Err(SummaryError::Payer(super::payer::unsent(
+                    child,
+                    &request.send_id,
+                    reply.run_id.as_deref(),
+                    code,
+                ))
+                .into());
             }
             if let Some(why) = NotDelivered::of(&reply) {
                 if let Some(observed) = reported.as_deref_mut() {
@@ -2855,28 +2937,39 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
     // this one stops can follow the run instead of sending again, with the
     // identity of what this send asked.
     if let Some(dispatch) = dispatch {
-        let identity = send_identity(prompt, &request.runner_params, dispatch.options);
-        // What the send carried that a follower cannot build again without
-        // asking the runner: the temperature it was sent with, and whether
-        // it was the resend that leaves the tool list out.
-        let sent = turn_one::Sent {
-            temperature: match &request
-                .runner_params
-                .get("generation")
-                .map(|g| &g["temperature"])
-            {
-                Some(Value::Number(temperature)) => Some(temperature.clone()),
-                _ => None,
-            },
-            tools_removed: resent,
-        };
-        dispatch.record(&child.session.session, &run_id, &identity, &sent);
+        record_named_send(dispatch, child, &request, prompt, Some(&run_id), resent);
     }
     if after_withdrawal {
         follow_after_withdrawal(client, child, run_id, wait, usage, reported).await
     } else {
         follow_named_run(client, child, run_id, wait, usage, reported).await
     }
+}
+
+fn record_named_send(
+    dispatch: &turn_one::Dispatch<'_>,
+    child: &Child,
+    request: &SendRequest,
+    prompt: &str,
+    run_id: Option<&str>,
+    tools_removed: bool,
+) {
+    let identity = send_identity(prompt, &request.runner_params, dispatch.options);
+    let sent = turn_one::Sent {
+        temperature: request
+            .runner_params
+            .get("generation")
+            .and_then(|g| g["temperature"].as_number())
+            .cloned(),
+        tools_removed,
+    };
+    dispatch.record(
+        &child.session.session,
+        &request.send_id,
+        run_id,
+        &identity,
+        &sent,
+    );
 }
 
 /// Wait for the run the runner named and read how it ended: the same for a
@@ -2930,6 +3023,36 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             Some(serde_json::to_value(&result).expect("run status serializes"));
     }
     if result.state != states::COMPLETED {
+        if let Some(code) = super::payer::terminal(client, child, &result).await {
+            let ids = super::payer::SendIds::new(child, send_id, Some(&run_id));
+            let receipt = timeout_at(
+                deadline.min(Instant::now() + CLEANUP_GRACE),
+                client.child_send_status(child, SendStatusRequest::new(send_id)),
+            )
+            .await;
+            if matches!(&receipt, Ok(Some(Ok(reply))) if super::payer::not_delivered(reply, Some(&run_id)))
+            {
+                return Err(SummaryError::Payer(super::payer::Exit::held(code, ids)).into());
+            }
+            if code == super::payer::PENDING
+                && !result.usage.as_ref().is_some_and(|usage| usage.steps != 0)
+                && run_usage.is_none()
+            {
+                return Err(SummaryError::Payer(super::payer::Exit::held(code, ids)).into());
+            }
+            let code = match receipt {
+                Ok(Some(Err(error)))
+                    if error.code.as_deref() == Some(super::payer::IDENTITY_CHANGED) =>
+                {
+                    super::payer::IDENTITY_CHANGED
+                }
+                _ => code,
+            };
+            return payer_reply(
+                super::payer::unscoped(client, child, ids, code).await,
+                usage,
+            );
+        }
         if placement::in_result(&result) {
             // A finished send may have been delivered without a model step.
             // Refund the attempt without rewriting its delivery observation.
@@ -3075,8 +3198,12 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         }
         return Err(SummaryError::RunFailed(failure).into());
     }
-    Ok(Ended {
-        run_id,
+    Ok(completed_result(result))
+}
+
+fn completed_result(result: RunResult) -> Ended {
+    Ended {
+        run_id: result.run_id,
         reply: Reply {
             length_capped: result.finish == Some(Finish::Length),
             steps: result.usage.as_ref().map(|usage| usage.steps),
@@ -3087,7 +3214,24 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         },
         step_capped: false,
         failure: None,
-    })
+    }
+}
+
+pub(super) fn payer_reply(
+    recovery: super::payer::Read,
+    usage: &mut Option<StepUsage>,
+) -> Result<Ended, CallError> {
+    match recovery {
+        super::payer::Read::Finished(result) => {
+            let mut reported = None;
+            remember_usage(&result, None, &mut reported);
+            if let Some(reported) = reported {
+                *usage = Some(reported);
+            }
+            Ok(completed_result(*result))
+        }
+        super::payer::Read::Exit(exit) => Err(SummaryError::Payer(exit).into()),
+    }
 }
 
 async fn before_resend(
@@ -3813,8 +3957,8 @@ async fn wait_for<C: RunnerClient>(
     RunWait {
         deadline,
         send,
+        send_id,
         reading,
-        ..
     }: RunWait<'_>,
     usage: &mut Option<StepUsage>,
     mut observed: Option<&mut ObservedSend>,
@@ -3827,6 +3971,7 @@ async fn wait_for<C: RunnerClient>(
     let watch = client.run_ends().map(|ends| ends.watch(&child.session));
     let mut last: Option<RunResult> = None;
     let mut reported = None;
+    let mut payer_pending_until = None;
     loop {
         let answer = tokio::select! {
             biased;
@@ -3834,7 +3979,36 @@ async fn wait_for<C: RunnerClient>(
             _ = Reading::requested(reading) => break,
         };
         let result = match answer {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                payer_pending_until = None;
+                result
+            }
+            Ok(Err(error)) if super::payer::refusal(error.code.as_deref()).is_some() => {
+                let code = super::payer::refusal(error.code.as_deref()).expect("payer refusal");
+                if code == super::payer::PENDING {
+                    let now = Instant::now();
+                    let until = *payer_pending_until.get_or_insert_with(|| {
+                        deadline.min(now + super::account_wait::UNTRUSTED_LIST_WAIT)
+                    });
+                    if now < until {
+                        tokio::select! {
+                            _ = Reading::requested(reading) => break,
+                            () = crate::run_ends::pause(watch.as_ref(), until) => {},
+                        }
+                        continue;
+                    }
+                }
+                let ids = super::payer::SendIds::new(child, send_id, Some(run_id));
+                match super::payer::unscoped(client, child, ids, code).await {
+                    super::payer::Read::Finished(result) => *result,
+                    super::payer::Read::Exit(exit) => {
+                        if let Some(reported) = reported {
+                            *usage = Some(add_usage(usage.take(), &reported));
+                        }
+                        return Err(SummaryError::Payer(exit));
+                    }
+                }
+            }
             // A lost read does not end a named run. Retry the same run on
             // the next poll rather than abandoning it for another child.
             Ok(Err(_)) if tokio::time::Instant::now() < deadline => {
@@ -3876,7 +4050,28 @@ async fn wait_for<C: RunnerClient>(
             () = crate::run_ends::pause(watch.as_ref(), deadline) => {},
         }
     }
-    let result = stop_waiting(client, child, run_id, last, send, reading).await;
+    let result = if payer_pending_until.is_some() {
+        // The service could not yet identify the payer for this child. A
+        // timeout or stop now does not prove that the original send stayed home.
+        let ids = super::payer::SendIds::new(child, send_id, Some(run_id));
+        if reading.is_some_and(|reading| reading.deadline().is_some()) {
+            if let Some(reading) = reading {
+                reading.completed(Outcome::Stopped);
+            }
+            Err(SummaryError::Payer(super::payer::Exit::Unreachable {
+                changed: false,
+                by_person: false,
+                ids,
+            }))
+        } else {
+            match super::payer::unscoped(client, child, ids, super::payer::PENDING).await {
+                super::payer::Read::Finished(result) => Ok(*result),
+                super::payer::Read::Exit(exit) => Err(SummaryError::Payer(exit)),
+            }
+        }
+    } else {
+        stop_waiting(client, child, run_id, last, send, reading).await
+    };
     if let Ok(result) = &result {
         remember_usage(result, observed.as_deref_mut(), &mut reported);
         if let Some(observed) = observed {

@@ -18,6 +18,15 @@ const REWRITE_ATTEMPT_LIMIT: i64 = 6;
 /// selection and a send every five minutes for hours.
 pub const FIRST_UNDELIVERED_RETRY_MS: i64 = FIRST_RETRY_MS;
 pub const MAX_UNDELIVERED_RETRY_MS: i64 = 60 * 60 * 1_000;
+const PAYER_ABANDONED: i64 = i64::MAX;
+const PAYER_SETUP: i64 = i64::MAX - 1;
+
+type SetupHolds = std::collections::HashSet<(std::path::PathBuf, String, String)>;
+
+fn setup_holds() -> &'static std::sync::Mutex<SetupHolds> {
+    static HOLDS: std::sync::OnceLock<std::sync::Mutex<SetupHolds>> = std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
+}
 
 pub enum Selection<'a> {
     Empty,
@@ -28,8 +37,12 @@ pub enum Selection<'a> {
 pub fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Selection<'_> {
     // First writes fill gaps in the printable history. Even a first write
     // in backoff takes priority over replacing a text the session can read.
-    if let Some(stretch) = run.iter().find(|stretch| !stretch.has_text()) {
+    if let Some(stretch) = run
+        .iter()
+        .find(|stretch| !stretch.has_text() && stretch.next_attempt_at != Some(PAYER_ABANDONED))
+    {
         return match stretch.next_attempt_at {
+            Some(PAYER_SETUP) => Selection::Empty,
             Some(at) if at > now => Selection::Wait(at),
             _ => Selection::Due(stretch),
         };
@@ -42,6 +55,9 @@ pub fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Se
     let mut next = None;
     for stretch in run {
         if let Some(at) = stretch.next_attempt_at {
+            if matches!(at, PAYER_ABANDONED | PAYER_SETUP) {
+                continue;
+            }
             if at <= now {
                 return Selection::Due(stretch);
             }
@@ -173,6 +189,10 @@ pub fn save(
                     ":rowid": rowid, ":until": until_ms,
                 },
             )?,
+            WriteOutcome::PayerAbandoned | WriteOutcome::PayerSetup => tx.execute(
+                "UPDATE history_stretches SET next_attempt_at = ?2 WHERE rowid = ?1",
+                rusqlite::params![rowid, if matches!(outcome, WriteOutcome::PayerSetup) { PAYER_SETUP } else { PAYER_ABANDONED }],
+            )?,
             outcome => {
                 let failed = outcome.charge_attempt();
                 // Use the stored attempt count, not the count at send time: an
@@ -208,5 +228,63 @@ pub fn save(
             "ck-mc: history stretch rewrite gave up; keeping the old text"
         );
     }
+    if saved != Saved::Refused && matches!(outcome, WriteOutcome::PayerSetup) {
+        setup_holds().lock().expect("stretch payer holds").insert((
+            db.path.clone(),
+            harness.to_owned(),
+            session.to_owned(),
+        ));
+    }
     Ok(saved)
+}
+
+pub(in crate::summary) fn read_setup_holds(db: &ContextDb) -> rusqlite::Result<()> {
+    let rows = db.with_connection(|conn| {
+        let mut query = conn.prepare(
+            "SELECT DISTINCT harness, session_id FROM history_stretches WHERE next_attempt_at = ?1",
+        )?;
+        let rows = query.query_map([PAYER_SETUP], |row| {
+            Ok((db.path.clone(), row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let mut holds = setup_holds().lock().expect("stretch payer holds");
+    holds.retain(|(path, _, _)| *path != db.path);
+    holds.extend(rows);
+    Ok(())
+}
+
+/// A new Setup may authorize a previously unsent stretch write.
+pub async fn release_payer_setup(
+    db: &std::sync::Arc<ContextDb>,
+    harness: &str,
+    session: &str,
+    now: i64,
+) {
+    let key = (db.path.clone(), harness.to_owned(), session.to_owned());
+    if !setup_holds()
+        .lock()
+        .expect("stretch payer holds")
+        .remove(&key)
+    {
+        return;
+    }
+    let db = db.clone();
+    let releasing = key.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE history_stretches SET next_attempt_at = ?1
+         WHERE harness = ?2 AND session_id = ?3 AND next_attempt_at = ?4",
+                rusqlite::params![now, releasing.1, releasing.2, PAYER_SETUP],
+            )
+        })
+    })
+    .await;
+    if !matches!(done, Ok(Ok(_))) {
+        setup_holds()
+            .lock()
+            .expect("stretch payer holds")
+            .insert(key);
+    }
 }

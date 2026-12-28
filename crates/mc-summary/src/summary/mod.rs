@@ -19,6 +19,7 @@ pub mod line;
 #[cfg(any(test, feature = "test-support"))]
 pub mod line_fixture_tests;
 pub mod no_model;
+pub mod payer;
 pub mod placement;
 
 #[cfg(any(test, feature = "test-support"))]

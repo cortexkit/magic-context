@@ -489,6 +489,7 @@ fn chars(text: &str) -> usize {
 
 pub fn summary_error_class(error: &SummaryError) -> &'static str {
     match error {
+        SummaryError::Payer(_) => "payer_wait",
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) => "unconfirmed",

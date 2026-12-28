@@ -144,6 +144,8 @@ impl Retry {
     }
 
     fn set_wait(&mut self, wait: Option<(Party, i64)>, spend_limit: Option<SpendHold>) {
+        // A payer gate, not a wrap-up deadline, owns an indefinite wait.
+        let wait = wait.filter(|(_, until)| *until != i64::MAX);
         self.wait = wait;
         self.spend_limit = spend_limit;
     }
@@ -363,10 +365,11 @@ impl Session {
         let spend_limit = self.spend_limit_hold();
         // Once every summary is written, only the view is left to hand over.
         let summary_missing = !self.switch_view_pending();
+        let payer_paused = self.payer_pauses_wrapup(now);
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
-        if !retry.open(now) {
+        if payer_paused || !retry.open(now) {
             retry.next = None;
         } else if retry.next.is_none() {
             if publication {
@@ -394,6 +397,7 @@ impl Session {
         }
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
+        let payer_paused = self.payer_pauses_wrapup(now);
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -414,9 +418,16 @@ impl Session {
             retry.waits = 0;
         }
         retry.set_wait(wait, spend_limit);
-        if !retry.spent() || charged {
+        if !payer_paused && (!retry.spent() || charged) {
             retry.arm_model(now, cause);
         }
+    }
+
+    fn payer_pauses_wrapup(&self, now: i64) -> bool {
+        !matches!(
+            self.payer_gate(),
+            Some(crate::summary::payer::Gate::Timed { .. })
+        ) && self.payer_blocks(now)
     }
 
     pub(super) fn move_wrapup_deadline_to_wait(&mut self) {

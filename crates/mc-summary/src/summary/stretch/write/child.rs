@@ -49,6 +49,8 @@ pub enum WriteOutcome {
     FailedAttempt,
     /// No first send was confirmed delivered or showed model usage.
     NotAnAttempt,
+    PayerSetup,
+    PayerAbandoned,
     /// Pace the next write as after a deadline, without recording a failure.
     Stopped {
         attempted: bool,
@@ -186,6 +188,7 @@ async fn write<C: RunnerClient + Router>(
             job.stretch.stretch_index, answer.decision_id
         );
         let first = FirstTurn {
+            payer_replacement: false,
             payer: job.payer,
             owner: job.owner,
             child_harness,
@@ -228,6 +231,7 @@ async fn write<C: RunnerClient + Router>(
         };
         let (raw, child) = match initial {
             Ok(reply) => reply,
+            Err(Failure::Payer(exit)) => return payer_outcome(job, &exit, false),
             Err(failure) => {
                 let placement_hold = placement::failure_wait(&failure).map(|wait| wait.until_ms);
                 let route_outcome = if placement_hold.is_some() {
@@ -291,6 +295,7 @@ async fn write<C: RunnerClient + Router>(
                         }
                     }
                     Failure::NeverRan(_) | Failure::HostRefused(_) | Failure::Uncertain(_) => break,
+                    Failure::Payer(_) => unreachable!("handled above"),
                     Failure::Stopped(_) => unreachable!("handled above"),
                 }
                 continue;
@@ -338,6 +343,24 @@ async fn write<C: RunnerClient + Router>(
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .map(String::as_str);
+                let forms = initial.finish(text).map_err(|_| {
+                    if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
+                        Ending::Stopped
+                    } else {
+                        Ending::Failed(UNUSABLE_FORMS)
+                    }
+                });
+                if let Some(Err(CallError::Summary(crate::summary::run::SummaryError::Payer(
+                    exit,
+                )))) = &rewritten
+                {
+                    // The initial turn already ran, so never start a fresh first
+                    // turn because the shortening answer could not be read.
+                    if forms.is_err() {
+                        return payer_outcome(job, exit, true);
+                    }
+                    // The first reply can still be written without shortening.
+                }
                 placement_hold = rewritten
                     .as_ref()
                     .and_then(|result| result.as_ref().err())
@@ -347,13 +370,6 @@ async fn write<C: RunnerClient + Router>(
                     })
                     .map(|wait| wait.until_ms);
                 held = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.hold().is_some());
-                let forms = initial.finish(text).map_err(|_| {
-                    if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
-                        Ending::Stopped
-                    } else {
-                        Ending::Failed(UNUSABLE_FORMS)
-                    }
-                });
                 (forms, over)
             }
         };
@@ -472,6 +488,7 @@ async fn shorten<C: RunnerClient>(
 
 fn failure_class(failure: &Failure) -> &'static str {
     match failure {
+        Failure::Payer(_) => "payer_wait",
         Failure::NotSent(_) => "prompt_over_window",
         Failure::Failed(_) | Failure::PaidThenWait { .. } => "send_failed",
         Failure::AccountWait(_) => "account_wait",
@@ -479,6 +496,26 @@ fn failure_class(failure: &Failure) -> &'static str {
         Failure::HostRefused(_) => "host_refused",
         Failure::Uncertain(_) => "unconfirmed",
         Failure::Stopped(_) => "stopped",
+    }
+}
+
+fn payer_outcome(
+    job: &Request<'_>,
+    exit: &crate::summary::payer::Exit,
+    had_first_turn: bool,
+) -> WriteOutcome {
+    let ids = exit.ids();
+    let abandoned =
+        had_first_turn || matches!(exit, crate::summary::payer::Exit::Unreachable { .. });
+    tracing::info!(target: "mc_module::summary::stretch::write::child", session = %job.owner.session,
+        run_id = ids.run.as_deref().unwrap_or(""), state = if abandoned { "lost" } else { "held" },
+        "ck-mc: history stretch: summary payer state changed");
+    if abandoned {
+        WriteOutcome::PayerAbandoned
+    } else if exit.waits_for_setup() {
+        WriteOutcome::PayerSetup
+    } else {
+        WriteOutcome::NotAnAttempt
     }
 }
 

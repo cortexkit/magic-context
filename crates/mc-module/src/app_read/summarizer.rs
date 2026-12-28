@@ -160,7 +160,7 @@ impl Projection {
         wait
             // The time of the next scheduled retry says nothing about whether
             // a person has signed in, so a person wait gets no end time.
-            .filter(|(party, _)| *party != Party::Person)
+            .filter(|(party, until)| *party != Party::Person && *until != i64::MAX)
             .map(|(_, until)| until)
             .into_iter()
             .chain(
@@ -213,6 +213,7 @@ impl Projection {
                 }
                 Party::Account => json!({"state":"waiting","on":"account","until_ms":until}),
                 Party::Person => json!({"state":"waiting","on":"person"}),
+                Party::Capacity if until == i64::MAX => json!({"state":"waiting","on":"capacity"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
             };
             // The limit may not be reached at all, so an app must not say so.
@@ -514,7 +515,21 @@ impl Replica {
                     causes::chats_unreadable(),
                 )
             })?;
-        Ok(projection.unwrap_or_default())
+        let mut projection = projection.unwrap_or_default();
+        if let Some(gate) = self
+            .stores
+            .context
+            .as_deref()
+            .and_then(|path| crate::summary::follow::payer_gate_for_path(path, key))
+        {
+            use crate::summary::payer::Gate;
+            match gate {
+                Gate::Setup | Gate::Resting => projection.wait = Some((Party::Capacity, i64::MAX)),
+                Gate::Timed { until_ms } => projection.wait = Some((Party::Capacity, until_ms)),
+                Gate::Lost { .. } => {}
+            }
+        }
+        Ok(projection)
     }
 
     pub(super) fn seed_summarizer(&mut self, key: &SessionRef, active: bool) {
