@@ -757,6 +757,92 @@ fn the_source_of_an_abandoned_move_goes_on_and_finds_everything() {
     assert_eq!(progress(&chat.conn(), FIRST), Some((15, 0)));
 }
 
+/// A chat whose summaries reach its newest message, as they do after the
+/// summary a switch asks for. Its runner applied a cut through `border`.
+fn summarized_to_the_end(border: u64) -> Chat {
+    let mut chat = Chat::new();
+    let conn = chat.conn();
+    conn.execute_batch("DELETE FROM compartment_chunk_embeddings; DELETE FROM compartments;")
+        .unwrap();
+    twins::summaries(
+        &conn,
+        FIRST,
+        &[
+            (1, "m1", 3, "m3"),
+            (4, "m4", 6, "m6"),
+            (7, "m7", 8, "m8"),
+            (9, "m9", 12, "m12"),
+        ],
+    );
+    let mut state = chat.fixture.store.load(&chat.key()).unwrap();
+    state.cut = Some(border);
+    chat.fixture.store.save(&chat.key(), &state).unwrap();
+    chat.view = source_view(border, 7);
+    chat
+}
+
+fn cuts(view: &View) -> Vec<&str> {
+    view.edits
+        .iter()
+        .filter_map(|edit| match &edit.op {
+            EditOp::Cut { through } => Some(through.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One message is left after the closed ones, an assistant's, and the newest
+/// summary covers it. The first view cuts at the border: the message stays in
+/// full behind the summary, and the chat goes on in the new harness.
+#[test]
+fn a_single_message_after_the_border_stays_when_a_summary_covers_it() {
+    let mut chat = summarized_to_the_end(11);
+    let moved = chat.switch(SECOND, 11, "b", None);
+    assert_eq!(cuts(&moved.view), ["m11"]);
+    let covered: i64 = chat
+        .conn()
+        .query_row(
+            "SELECT MAX(end_message) FROM compartments WHERE session_id=?1 AND harness=?2",
+            [SECOND.1, SECOND.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(covered, 12);
+    chat.index();
+    chat.grow("m", 2);
+    chat.finds_all("after two more messages");
+}
+
+/// The message the next request ends on isn't always the newest row: a system
+/// note, or a row that shows nothing, can stand after it. A runner refuses a
+/// view that cuts it, so the cut stays before it.
+#[test]
+fn a_first_cut_leaves_the_last_message_that_is_not_a_note() {
+    use cortexkit_role_compaction::read::Role;
+    for (last, role, omitted) in [
+        ("a system note", Role::System, false),
+        ("nothing shown", Role::Assistant, true),
+    ] {
+        let chat = summarized_to_the_end(8);
+        let (mut list, _) = chat.list(SECOND, 8, "b", None);
+        let mut newest: Entry =
+            serde_json::from_value(list["messages"][3]["entry"].clone()).unwrap();
+        newest.parts[0].omitted = omitted;
+        list["messages"][3]["entry"] = json!(Entry::new(
+            newest.ordinal,
+            &newest.mid,
+            role,
+            newest.written_at,
+            newest.parts.clone(),
+        ));
+        let list = parse(&list);
+        let checked = chat.fixture.check(&list, RUNNER);
+        assert!(checked.details.is_empty(), "{last}: {:?}", checked.details);
+        let moved = chat.fixture.run(&list, RUNNER).unwrap();
+        assert_eq!(cuts(&moved.view), ["b10"], "{last}");
+    }
+}
+
 /// The indexer was behind the list, or ahead of it.
 #[test]
 fn the_progress_of_an_index_that_is_behind_or_ahead() {

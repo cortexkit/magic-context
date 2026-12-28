@@ -1,6 +1,6 @@
 use super::*;
 use crate::move_in::closed::{sources, Closed, QueuedDrops, SealedThrough};
-use cortexkit_role_compaction::{part::PartBody, view::EditOp};
+use cortexkit_role_compaction::{part::PartBody, read::Role, view::EditOp};
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct SourceView {
@@ -270,12 +270,24 @@ pub(super) fn first_cut<'a>(
         }
         covered = covered.max(end);
     }
-    // The newest message stays visible even when a summary covers it.
     Ok(last_whole_entry(
         closed,
         covered,
-        closed.kept.len().saturating_sub(1),
+        before_the_last_turn(closed),
     ))
+}
+
+/// How many rows a first cut may take at most. The message the next request
+/// ends on stays visible even when a summary covers it, because the runner
+/// refuses a view without it (compaction contract, PR6). A system note or a
+/// row that shows nothing can stand after that message and doesn't replace it.
+fn before_the_last_turn(closed: &Closed) -> usize {
+    use crate::neutral::has_carried_parts;
+    let rows = &closed.kept;
+    rows.iter()
+        .rposition(|row| row.entry.role != Role::System && has_carried_parts(&row.entry))
+        .or_else(|| rows.iter().rposition(|row| has_carried_parts(&row.entry)))
+        .unwrap_or(rows.len().saturating_sub(1))
 }
 
 fn avoid_split_tool(closed: &Closed, mut cut: usize) -> usize {
