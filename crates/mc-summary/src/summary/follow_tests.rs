@@ -8,6 +8,7 @@
 
 #[cfg(test)]
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::part::{Part, PartBody};
@@ -244,7 +245,7 @@ pub struct Runner {
     temperature_reads: Mutex<usize>,
     /// Answer the first send `not_delivered`, so the module resends it.
     not_delivered_first: Mutex<bool>,
-    payer_non_delivery: Mutex<Option<&'static str>>,
+    payer_non_delivery: Mutex<VecDeque<&'static str>>,
     /// How many transcript reads the runner answered.
     transcript_reads: Mutex<usize>,
     /// Refuse transcript reads.
@@ -437,7 +438,7 @@ impl RunnerClient for Runner {
         }
         let mut sends = self.sends.lock().unwrap();
         sends.push((child.session.session.clone(), request));
-        if let Some(reason) = self.payer_non_delivery.lock().unwrap().take() {
+        if let Some(reason) = self.payer_non_delivery.lock().unwrap().pop_front() {
             let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED);
             reply.reason = Some(reason.into());
             return Ok(reply);

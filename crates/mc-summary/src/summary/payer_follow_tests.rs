@@ -1,5 +1,6 @@
 use super::*;
 use crate::summary::payer::{self, Exit, Gate};
+use cortexkit_role_llm_runner::send::states as send_states;
 
 #[tokio::test]
 async fn payer_holds_survive_restart_without_a_send_or_model_failure() {
@@ -142,7 +143,7 @@ async fn payer_rest_then_lost_across_restarts_keeps_the_ids_and_requires_new_his
 async fn payer_owner_change_retries_proved_non_delivery_in_a_new_child() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);
-    *runner.payer_non_delivery.lock().unwrap() = Some(payer::OWNER_CHANGED);
+    *runner.payer_non_delivery.lock().unwrap() = [payer::OWNER_CHANGED].into();
     let result = run::run(&runner, Some(&db), &job()).await.unwrap();
     assert!(result.is_some());
     assert_eq!(*runner.selects.lock().unwrap(), 1);
@@ -165,7 +166,7 @@ async fn payer_owner_change_after_restart_uses_the_original_receipt_before_a_rep
     let send_id = runner.sends.lock().unwrap()[0].1.send_id.clone();
     *runner.payer_scope_refusal.lock().unwrap() = Some(payer::OWNER_CHANGED);
     *runner.payer_unscoped_refusal.lock().unwrap() = Some("scope_owner_mismatch");
-    let mut receipt = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED);
+    let mut receipt = SendReply::new(send_states::NOT_DELIVERED);
     receipt.reason = Some(payer::OWNER_CHANGED.into());
     *runner.send_receipt.lock().unwrap() = Some((send_id.clone(), receipt));
 
@@ -190,6 +191,133 @@ async fn payer_owner_change_after_restart_uses_the_original_receipt_before_a_rep
     assert_eq!(sends.len(), 2);
     assert_ne!(sends[0].0, sends[1].0);
     assert_ne!(sends[0].1.send_id, sends[1].1.send_id);
+}
+
+fn receipt_for_original_send(runner: &Runner, state: &str, run_id: &str) {
+    let send_id = runner.sends.lock().unwrap()[0].1.send_id.clone();
+    let mut receipt = SendReply::new(state);
+    receipt.run_id = Some(run_id.into());
+    *runner.send_receipt.lock().unwrap() = Some((send_id, receipt));
+}
+
+fn assert_payer_rest_preserves_dispatch(
+    db: &ContextDb,
+    job: &Request,
+    runner: &Runner,
+    result: Result<Option<Summarized>, SummaryError>,
+) {
+    let sent = runner.sends.lock().unwrap();
+    let [(child, send)] = sent.as_slice() else {
+        panic!("expected one send, got {}", sent.len())
+    };
+    let Err(SummaryError::Payer(Exit::Unreachable {
+        changed: false,
+        ids,
+        ..
+    })) = result
+    else {
+        panic!("expected the dispatched run to rest, got {result:?}");
+    };
+    assert_eq!(
+        (&ids.child, &ids.send, ids.run.as_deref()),
+        (child, &send.send_id, Some(RUN))
+    );
+    as_earlier_process(db);
+    assert_eq!(
+        super::super::payer_gate(db, &job.session),
+        Some(Gate::Resting)
+    );
+    let rows = records(db);
+    let [(state, Some(saved_child), request)] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(state, "dispatched");
+    assert_eq!(saved_child, child);
+    assert_eq!(request["sendId"], send.send_id.as_str());
+    assert_eq!(request["runId"], RUN);
+}
+
+#[tokio::test]
+async fn payer_wake_keeps_dispatch_when_receipt_says_the_send_was_delivered() {
+    for (receipt_state, active_reads) in [(states::ACTIVE, None), (send_states::FINISHED, Some(0))]
+    {
+        let (_dir, db) = store();
+        let job = job();
+        let runner = Runner::new(End::ScopeEnded);
+        send_and_stop(&runner, &db, &job).await;
+        *runner.payer_scope_refusal.lock().unwrap() = Some(payer::ENDED);
+        *runner.payer_unscoped_refusal.lock().unwrap() = Some("scope_owner_mismatch");
+        let follow = following(&db, &job).unwrap();
+        let result = run::run(&runner, Some(&db), &follow).await;
+        drop(follow);
+        assert_payer_rest_preserves_dispatch(&db, &job, &runner, result);
+
+        *runner.payer_scope_refusal.lock().unwrap() = None;
+        *runner.active_reads.lock().unwrap() = active_reads;
+        receipt_for_original_send(&runner, receipt_state, RUN);
+        let wake = following(&db, &job).unwrap();
+        let result = run::run(&runner, Some(&db), &wake).await;
+        assert_payer_rest_preserves_dispatch(&db, &job, &runner, result);
+    }
+}
+
+async fn named_run_with_receipt_remains_resting(receipt_state: &str, receipt_run_id: &str) {
+    let (_dir, db) = store();
+    let job = job();
+    let mut runner = Runner::new(End::ScopeEnded);
+    runner.linked = true;
+    send_and_stop(&runner, &db, &job).await;
+    *runner.status_state.lock().unwrap() = Some(states::ERROR);
+    *runner.payer_unscoped_refusal.lock().unwrap() = Some("scope_owner_mismatch");
+    receipt_for_original_send(&runner, receipt_state, receipt_run_id);
+    let follow = following(&db, &job).unwrap();
+    let result = run::run(&runner, Some(&db), &follow).await;
+    assert_payer_rest_preserves_dispatch(&db, &job, &runner, result);
+}
+
+#[tokio::test]
+async fn payer_named_run_end_keeps_dispatch_when_receipt_says_the_send_was_delivered() {
+    named_run_with_receipt_remains_resting(send_states::FINISHED, RUN).await;
+}
+
+#[tokio::test]
+async fn payer_non_delivery_receipt_for_another_run_cannot_release_dispatch() {
+    named_run_with_receipt_remains_resting(send_states::NOT_DELIVERED, "run-2").await;
+}
+
+async fn repeated_owner_changes_hold_after_sends(payer_replacement: bool, expected_sends: usize) {
+    let (_dir, db) = store();
+    let mut job = job();
+    job.payer_replacement = payer_replacement;
+    let runner = Runner::new(End::Completed);
+    *runner.payer_non_delivery.lock().unwrap() = [payer::OWNER_CHANGED; 3].into();
+
+    let result = run::run(&runner, Some(&db), &job).await;
+    assert_eq!(runner.sends(), expected_sends, "{result:?}");
+    let Err(SummaryError::Payer(Exit::Held {
+        code: payer::OWNER_CHANGED,
+        retry_now: false,
+        ids,
+    })) = result
+    else {
+        panic!("expected a payer hold, got {result:?}");
+    };
+    let sent = runner.sends.lock().unwrap();
+    let (child, request) = sent.last().unwrap();
+    assert_eq!((&ids.child, &ids.send), (child, &request.send_id));
+    let distinct = sent.iter().map(|(child, _)| child).collect::<BTreeSet<_>>();
+    assert_eq!(distinct.len(), expected_sends);
+    assert!(runner.reports().is_empty());
+}
+
+#[tokio::test]
+async fn payer_owner_change_allows_at_most_one_immediate_replacement_per_job() {
+    repeated_owner_changes_hold_after_sends(false, 2).await;
+}
+
+#[tokio::test]
+async fn payer_replacement_job_cannot_start_another_replacement() {
+    repeated_owner_changes_hold_after_sends(true, 1).await;
 }
 
 #[tokio::test]
