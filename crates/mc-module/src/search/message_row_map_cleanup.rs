@@ -519,7 +519,7 @@ impl MoveFences {
             .get(session)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let importing = crate::import::search_import_holds(conn, session, true)?;
+        let importing = mc_db::import_holds::search_import_holds(conn, session, true)?;
         let deleting: bool = conn
             .prepare_cached(
                 "SELECT

@@ -14,9 +14,8 @@ pub mod project;
 mod project_tables;
 pub mod projects;
 mod records;
-pub(crate) use records::{
-    search_import_claims_destination, search_import_holds, DELETED_CHAT_PREFIX,
-};
+pub(crate) use mc_db::import_holds::search_import_claims_destination;
+pub(crate) use records::DELETED_CHAT_PREFIX;
 pub mod run;
 pub mod scan;
 pub mod service;

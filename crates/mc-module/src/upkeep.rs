@@ -108,7 +108,7 @@ pub struct GitIndexing {
 }
 
 impl Plan {
-    pub fn from_settings(settings: &crate::pass::Settings) -> Self {
+    pub fn from_settings(settings: &crate::config::pass_settings::Settings) -> Self {
         Self {
             memory: settings.memory_enabled,
             embedding: settings.embedding.clone(),
@@ -244,7 +244,10 @@ fn missing_root(project: &str, root: &Path) -> bool {
 /// workspace head keeps as its own (the agent level). It takes settings
 /// without a project overlay, so the user's provider is the only one that
 /// receives them, as it is the one a chat without a project searches with.
-pub(crate) async fn run_workspace(db: &ContextDb, user: &crate::pass::Settings) -> usize {
+pub(crate) async fn run_workspace(
+    db: &ContextDb,
+    user: &crate::config::pass_settings::Settings,
+) -> usize {
     let Some(provider) = user.embedding.as_ref().filter(|_| user.memory_enabled) else {
         return 0;
     };

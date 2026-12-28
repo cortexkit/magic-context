@@ -3,6 +3,10 @@
 pub mod move_in {
     pub const FENCE_PREFIX: &str = "mode3_move:";
     pub const REKEY_PROGRESS_PREFIX: &str = "mode3_rekey:";
+
+    pub fn fence_key(harness: &str, session: &str) -> String {
+        format!("{FENCE_PREFIX}{harness}:{session}")
+    }
 }
 
 pub mod runner_move {

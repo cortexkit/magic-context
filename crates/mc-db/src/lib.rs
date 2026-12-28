@@ -22,6 +22,7 @@ pub mod chunk_embedding;
 pub mod context_db;
 pub mod context_migrations;
 pub mod context_store_startup;
+pub mod import_holds;
 pub mod keeper_protect;
 /// The memory categories a session's profile declares.
 pub mod memory_categories;

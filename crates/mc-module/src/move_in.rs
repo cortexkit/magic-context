@@ -321,15 +321,12 @@ fn not_summarized(session: &str, reaches: Option<&str>, request: &MoveRequest) -
     )
 }
 
+pub use crate::metadata_keys::move_in::fence_key;
 pub(crate) use crate::metadata_keys::move_in::FENCE_PREFIX;
 pub(crate) use crate::metadata_keys::move_in::REKEY_PROGRESS_PREFIX;
 pub(crate) use runner::{
     progress_key as runner_progress_key, PROGRESS_PREFIX as RUNNER_PROGRESS_PREFIX,
 };
-
-pub fn fence_key(harness: &str, session: &str) -> String {
-    format!("{FENCE_PREFIX}{harness}:{session}")
-}
 
 pub(crate) fn rekey_progress_key(session: &str) -> String {
     format!("{REKEY_PROGRESS_PREFIX}{session}")

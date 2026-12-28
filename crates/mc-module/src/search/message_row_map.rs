@@ -33,7 +33,7 @@ pub(crate) fn active_import_destination(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<bool> {
-    crate::import::search_import_holds(conn, session, false)
+    mc_db::import_holds::search_import_holds(conn, session, false)
 }
 
 /// The rowids of the full-text rows stored under `id` that the map lacks, or
