@@ -47,11 +47,15 @@ async fn imports_and_installs_the_published_v4_move_from_schema_123() {
         .call("agent_data.activate", params.clone())
         .await
         .unwrap();
-    let (summaries, text): (i64, String) = receiver.conn().query_row(
-        "SELECT count(*), min(content) FROM compartments WHERE session_id = ?1 AND harness = ?2",
-        [SESSION, HARNESS], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
-    assert_eq!((summaries, text.as_str()), (2, "content"));
+    let restored = snapshot::read_rows(&receiver.conn(), HARNESS, SESSION).unwrap();
+    let recorded = snapshot::decode(&old.bytes).unwrap();
+    assert!(recorded.rows.count() > 0);
+    // Machine-local number reservations are mapped during install, not
+    // returned by read_rows. Check the contents of the carried data tables.
+    for table in ["compartments", "notes", "memory_pending_facts"] {
+        assert_eq!(restored.table(table), recorded.rows.table(table), "{table}");
+    }
+    assert!(!restored.table("notes").is_empty());
     assert_eq!(receiver.status(cut).await, "activated");
 }
 
