@@ -251,8 +251,14 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
             // covered by the retirement test before it can store chat text.
             let allowed = match (name.as_str(), table) {
                 ("import/tables.rs", _) => 3,
-                ("import/records.rs", "mc_import_records") => 12,
+                ("import/records.rs", "mc_import_records") => 11,
                 ("import/records.rs", "mc_import_replies") => 2,
+                ("import_holds.rs", "mc_import_records") => {
+                    assert!(text.contains(
+                        "SELECT 1 FROM mc_import_records WHERE state IN ('finishing','in_progress')"
+                    ));
+                    1
+                }
                 ("retire/tables.rs", _) => 1,
                 ("retire/delete.rs", _) => {
                     assert!(text.contains("scrub_import(conn, session, &mut removed)?;"));
@@ -346,7 +352,10 @@ fn chat_import_rows_are_written_only_by_the_engine_and_retirement() {
             };
             if matches!(
                 name.as_str(),
-                "import/scan.rs" | "import/check.rs" | "app_read/project_removal/inventory.rs"
+                "import/scan.rs"
+                    | "import/check.rs"
+                    | "import_holds.rs"
+                    | "app_read/project_removal/inventory.rs"
             ) && allowed == 1
             {
                 for verb in write_verb.find_iter(&text) {
