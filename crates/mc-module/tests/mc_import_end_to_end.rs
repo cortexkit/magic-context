@@ -643,7 +643,7 @@ async fn both_legacy_schemas_drive_all_four_ops_without_writes() {
                     memory_reader: Default::default(),
                     cutoff: i64::MAX,
                     visible_messages: None,
-                    visible_summaries: None,
+                    visible_summaries: Vec::new(),
                     seen: &Default::default(),
                     memory_enabled: false,
                     git_commits_enabled: false,

@@ -632,7 +632,7 @@ fn scope<'a>(
         memory_reader: Default::default(),
         cutoff: case.cutoff,
         visible_messages: case.visible.clone(),
-        visible_summaries: None,
+        visible_summaries: Vec::new(),
         seen,
         memory_enabled: true,
         git_commits_enabled: true,
