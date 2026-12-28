@@ -18,7 +18,6 @@ const REFUSED_USAGE_PERCENTAGE: f64 = 95.0;
 
 const PUBLICATION_BACKOFF_MS: [u64; 2] = [50, 150];
 
-#[path = "../summary/stretch/write/owner.rs"]
 mod stretch_owner;
 
 struct AutomaticPlan {
