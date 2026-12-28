@@ -923,6 +923,11 @@ pub(super) async fn run<C: RunnerClient + Router>(
     if reply.length_capped {
         return after.give_up(client, "reply_cut_off").await;
     }
+    // Named apart from an invalid reply: the model may have answered, and the
+    // runner lost the answer over the restart.
+    if reply.text.trim().is_empty() {
+        return after.give_up(client, "reply_empty").await;
+    }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
         // Stopped before the messages were read, and the run had ended.

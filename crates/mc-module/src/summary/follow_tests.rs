@@ -171,6 +171,8 @@ enum End {
     WithFact,
     /// Completed with text that is no first-turn reply.
     Invalid,
+    /// Completed without any text.
+    Empty,
     /// Completed with a reply cut off at its output limit.
     CutOff,
     /// Ended with a provider error.
@@ -546,6 +548,8 @@ impl RunnerClient for Runner {
                 let summary = mc_mock_runner::child::summarize(&prompt);
                 let text = if end == End::Invalid {
                     "not a summary".into()
+                } else if end == End::Empty {
+                    String::new()
                 } else if !facts.is_empty() {
                     // The second turn: no memory matches any fact.
                     let decisions: Vec<String> = facts
@@ -1030,20 +1034,25 @@ async fn a_chunk_whose_messages_changed_is_given_up() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_invalid_reply_is_given_up_unreported() {
-    let (_dir, db) = store();
-    let runner = Runner::new(End::Invalid);
-    let job = job();
-    send_and_stop(&runner, &db, &job).await;
-    let request = following(&db, &job).unwrap();
-    let log = crate::test_log::capture();
-    assert!(run::run(&runner, Some(&db), &request)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(log.text().contains("reason=reply_invalid"));
-    assert_eq!(states_of(&db), ["superseded"]);
-    assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
+async fn an_unusable_reply_is_given_up_unreported() {
+    for (end, reason) in [
+        (End::Invalid, "reason=reply_invalid"),
+        (End::Empty, "reason=reply_empty"),
+    ] {
+        let (_dir, db) = store();
+        let runner = Runner::new(end);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        let request = following(&db, &job).unwrap();
+        let log = crate::test_log::capture();
+        assert!(run::run(&runner, Some(&db), &request)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(log.text().contains(reason), "{}", log.text());
+        assert_eq!(states_of(&db), ["superseded"]);
+        assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
+    }
 }
 
 #[tokio::test(start_paused = true)]
