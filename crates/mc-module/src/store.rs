@@ -1645,13 +1645,13 @@ impl Store {
     }
 
     /// The timed message `near` asks for among the times this session saved
-    /// for the messages its index let go ([`crate::summary::dates::saved_time_near`]).
+    /// for the messages its index let go ([`saved_time_near`]).
     pub(crate) fn message_time_near(
         &self,
         key: &SessionRef,
         near: crate::summary::dates::Near,
     ) -> Option<(i64, u64)> {
-        crate::summary::dates::saved_time_near(
+        saved_time_near(
             &self.lock(),
             (&key.runner, &key.harness, &key.session),
             near,
@@ -2663,6 +2663,43 @@ mod view_decisions_tests;
 #[cfg(test)]
 #[path = "store_save_tests.rs"]
 mod save_tests;
+
+/// The timed message `near` asks for among the times a session saved for the
+/// messages its transcript index let go (`app_read_message_index` in
+/// `sessions.db`), as its number and time, in one indexed query.
+fn saved_time_near(
+    conn: &Connection,
+    (runner, harness, session): (&str, &str, &str),
+    near: mc_db::summary_dates::Near,
+) -> Option<(i64, u64)> {
+    let sql = if near.newest {
+        "SELECT ordinal, at_ms FROM app_read_message_index
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3
+            AND ordinal BETWEEN ?4 AND ?5 AND at_ms > 0
+          ORDER BY ordinal DESC LIMIT 1"
+    } else {
+        "SELECT ordinal, at_ms FROM app_read_message_index
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3
+            AND ordinal BETWEEN ?4 AND ?5 AND at_ms > 0
+          ORDER BY ordinal ASC LIMIT 1"
+    };
+    conn.prepare_cached(sql)
+        .and_then(|mut statement| {
+            statement
+                .query_row(
+                    params![runner, harness, session, near.low, near.high],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+        })
+        .ok()
+        .flatten()
+        .and_then(|(number, at)| Some((number, u64::try_from(at).ok()?)))
+}
+
+#[cfg(test)]
+#[path = "store/saved_times_tests.rs"]
+mod saved_times_tests;
 
 /// Remove the retire feature's mark (`agent_gone`) from every stored memory
 /// context in the `sessions.db` at `path`, as part of rolling `mc.db`

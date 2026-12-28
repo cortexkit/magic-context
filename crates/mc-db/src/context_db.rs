@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
-pub use summary_rows::{ParsedEvent, ValidatedCompartment};
+pub use summary_rows::{detached_summary, ParsedEvent, ValidatedCompartment};
 
 #[path = "context_db_first_turn.rs"]
 pub mod first_turn;

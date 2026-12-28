@@ -38,3 +38,10 @@ pub struct ValidatedCompartment {
     #[serde(default)]
     pub episode_type: Option<String>,
 }
+/// A detached summary covers no native entries: its range is `0..0` and
+/// both endpoint ids are empty. Import writes this for history before an Oh
+/// My Pi reset, in sequence before any summary that covers runner messages.
+/// Moves carry it unchanged; it contributes text but no coverage or cut.
+pub fn detached_summary(start: i64, end: i64, start_id: &str, end_id: &str) -> bool {
+    start == 0 && end == 0 && start_id.is_empty() && end_id.is_empty()
+}

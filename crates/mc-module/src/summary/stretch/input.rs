@@ -14,7 +14,7 @@ pub(crate) fn writer_input(summaries: &[StoredCompartment]) -> String {
 }
 
 pub(super) fn input_piece(summary: &StoredCompartment) -> Option<String> {
-    if crate::move_renumber::detached_summary(
+    if mc_db::context_db::detached_summary(
         summary.start_message,
         summary.end_message,
         &summary.start_message_id,
