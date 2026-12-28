@@ -1,10 +1,10 @@
 use super::*;
 
-use crate::child_scopes::ChildScopes;
+use crate::child_scopes::{scope_record_outcome, ChildScopes};
 use crate::route::ChatScope;
 use std::sync::atomic::AtomicBool;
 use subc_client_rs::async_trait;
-use subc_protocol::scope::ScopeAttributes;
+use subc_protocol::scope::{ScopeAttributes, ScopeRecordOutcome, ScopeRecordResult};
 
 struct EndedFeed(Vec<ScopeWatchState>);
 
@@ -159,6 +159,216 @@ fn child(folder: &Path, parent: &ScopeStamp, name: &str) -> Child {
         project_root: folder.to_str().map(str::to_owned),
         payer: Payer::Chat(chat),
     }
+}
+
+fn billing_daemon(parent: Option<ScopeStamp>) -> Arc<Daemon> {
+    Arc::new(Daemon {
+        billing: AtomicBool::new(true),
+        parent: Mutex::new(parent),
+        ..Daemon::default()
+    })
+}
+
+fn open_scopes(path: &Path, daemon: &Arc<Daemon>) -> ChildScopes {
+    let scopes = ChildScopes::open("mc-test", path).unwrap();
+    scopes.set_publisher(daemon.clone());
+    scopes
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_send_cannot_bind_an_older_parent_epoch_than_setup_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(old.clone()));
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+
+    let mut setup = old;
+    setup.scope_epoch = 2;
+    let side_chat = child(dir.path(), &setup, "summary");
+    let error = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .expect_err("an older parent cannot pay for this side chat");
+    assert_eq!(error.code, PENDING);
+    assert!(daemon.sent.lock().unwrap().is_empty());
+}
+
+async fn assert_a_link_cannot_change_payer(mut other: ScopeStamp) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let mut original = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(original.clone()));
+    let side_chat = child(dir.path(), &original, "summary");
+    let scopes = open_scopes(&path, &daemon);
+    let initial = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+
+    other.scope_epoch = 2;
+    *daemon.parent.lock().unwrap() = Some(other);
+    let error = scopes
+        .for_session_with_billing(&side_chat, ChildUse::ContinueSend, true)
+        .await
+        .expect_err("the existing side chat cannot continue with a different payer");
+    assert_eq!(error.code, IDENTITY_CHANGED);
+    let sent = daemon.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].scope_ref, initial.scope_ref);
+    assert_eq!(sent[0].parent.as_ref().unwrap().scope_epoch, 1);
+
+    // Even the original payer returning cannot make this ref usable again.
+    original.scope_epoch = 3;
+    *daemon.parent.lock().unwrap() = Some(original);
+    let error = scopes
+        .for_session(&side_chat, ChildUse::Resume)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, IDENTITY_CHANGED);
+    drop(scopes);
+
+    let reopened = open_scopes(&path, &daemon);
+    assert!(reopened.is_linked(&side_chat.session).await.unwrap());
+    let error = reopened
+        .for_session_with_billing(&side_chat, ChildUse::ContinueSend, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, IDENTITY_CHANGED);
+    assert_eq!(*daemon.sent.lock().unwrap(), sent);
+}
+
+#[tokio::test]
+async fn a_link_cannot_continue_under_a_different_agent() {
+    assert_a_link_cannot_change_payer(parent(Some("agent-b"), true)).await;
+}
+
+#[tokio::test]
+async fn a_link_cannot_continue_under_the_same_agent_in_a_different_project() {
+    assert_a_link_cannot_change_payer(
+        parent(Some("agent-a"), true).with_project_id(Some("project-b".into())),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_closed_link_cannot_be_used_even_with_its_original_live_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(original.clone()));
+    let side_chat = child(dir.path(), &original, "summary");
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+    let initial = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    scopes
+        .serial
+        .run(move |mut state| async move {
+            let saved = state
+                .chats
+                .iter()
+                .find(|saved| saved.scope_ref == initial.scope_ref)
+                .unwrap()
+                .clone();
+            let key = state
+                .records
+                .iter()
+                .find(|(_, record)| record.wire.scope_ref == initial.scope_ref)
+                .unwrap()
+                .0
+                .clone();
+            state.close_link(key, saved).await.unwrap();
+            (state, ())
+        })
+        .await
+        .unwrap();
+
+    let error = scopes
+        .for_session(&side_chat, ChildUse::Resume)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, IDENTITY_CHANGED);
+}
+
+#[tokio::test]
+async fn a_link_admitted_for_a_send_never_falls_back_to_an_ordinary_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let original = parent(None, true);
+    let daemon = billing_daemon(Some(original.clone()));
+    let side_chat = child(dir.path(), &original, "summary");
+    let scopes = open_scopes(&path, &daemon);
+    let initial = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+
+    daemon.refuse.store(true, Ordering::Release);
+    scopes.forget_sync().await;
+    let reopened = open_scopes(&path, &daemon);
+    for registry in [&scopes, &reopened] {
+        let error = registry
+            .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+            .await
+            .expect_err("a later refusal cannot change an admitted side chat's scope");
+        assert_eq!(error.code, NOT_PERMITTED);
+        assert!(registry.is_linked(&side_chat.session).await.unwrap());
+        let sent = daemon.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].billed_to_parent);
+        assert_eq!(sent[0].scope_ref, initial.scope_ref);
+    }
+}
+
+#[test]
+fn a_billed_sync_acknowledgment_must_explicitly_say_the_parent_is_linked() {
+    for (parent_state, expected_error) in [
+        (None, Some(PENDING)),
+        (Some(ParentState::Pending), Some(PENDING)),
+        (Some(ParentState::Ended), Some(ENDED)),
+        (Some(ParentState::Linked), None),
+    ] {
+        let answer = ScopeRecordResult {
+            scope_ref: "summary".into(),
+            scope_epoch: 1,
+            outcome: ScopeRecordOutcome::Created,
+            code: None,
+            message: None,
+            version: Some(1),
+            parent_state,
+        };
+        assert_eq!(
+            scope_record_outcome(answer, true)
+                .err()
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            expected_error,
+            "scope.sync reported {parent_state:?} for the billed record"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_chat_with_no_setup_fact_waits_instead_of_using_an_ordinary_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = billing_daemon(None);
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+    let side_chat = Child {
+        session: SessionRef::new("broca", "test", "summary"),
+        project_root: dir.path().to_str().map(str::to_owned),
+        payer: Payer::UnknownChat("head-session".into()),
+    };
+    let error = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .expect_err("the payer of an unobserved chat is not known to be unnamed");
+    assert_eq!(error.code, PENDING);
+    assert!(daemon.sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

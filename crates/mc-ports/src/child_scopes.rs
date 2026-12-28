@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use subc_client_rs::{async_trait, ModuleHandle, ScopeCallError};
 use subc_protocol::scope::{
     ParentState, ScopeCarrier, ScopeKind, ScopeParent, ScopeRecord, ScopeRecordOutcome,
-    ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_BILLED_TO_PARENT_CAPABILITY,
+    ScopeRecordResult, ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_BILLED_TO_PARENT_CAPABILITY,
 };
 use subc_protocol::Principal;
 
@@ -232,27 +232,31 @@ impl ScopePublisher for ModulePublisher {
                     message: "scope.sync answered for another scope".into(),
                 });
             }
-            outcomes.push(if result.outcome == ScopeRecordOutcome::Refused {
-                let error = ScopeError {
-                    code: result.code.unwrap_or_else(|| "child_scope_refused".into()),
-                    message: result
-                        .message
-                        .unwrap_or_else(|| "the daemon refused the child scope".into()),
-                };
-                Err(if billed {
-                    linked::as_link_wait(error)
-                } else {
-                    error
-                })
-            } else if billed && result.parent_state == Some(ParentState::Ended) {
-                Err(linked::ended())
-            } else if billed && result.parent_state != Some(ParentState::Linked) {
-                Err(linked::pending())
-            } else {
-                Ok(())
-            });
+            outcomes.push(scope_record_outcome(result, billed));
         }
         Ok(outcomes)
+    }
+}
+
+fn scope_record_outcome(result: ScopeRecordResult, billed: bool) -> Result<(), ScopeError> {
+    if result.outcome == ScopeRecordOutcome::Refused {
+        let error = ScopeError {
+            code: result.code.unwrap_or_else(|| "child_scope_refused".into()),
+            message: result
+                .message
+                .unwrap_or_else(|| "the daemon refused the child scope".into()),
+        };
+        Err(if billed {
+            linked::as_link_wait(error)
+        } else {
+            error
+        })
+    } else if billed && result.parent_state == Some(ParentState::Ended) {
+        Err(linked::ended())
+    } else if billed && result.parent_state != Some(ParentState::Linked) {
+        Err(linked::pending())
+    } else {
+        Ok(())
     }
 }
 
