@@ -2117,6 +2117,7 @@ name = "mc-db"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "cortexkit-agent-identity",
  "cortexkit-project-identity",
  "cortexkit-role-compaction",

@@ -46,11 +46,12 @@ impl ImportScrub {
     }
 }
 
-pub(crate) use crate::context_migrations::retire_114::{closed_sql, CLOSED_STATES};
-
-/// The closed states in which a part of the chat can still be stored: its
-/// deletion runs, or failed and waits to be taken up again.
-pub(crate) const UNFINISHED_DELETE_STATES: &str = "('deleting', 'parked')";
+#[cfg(test)]
+pub(crate) use mc_db::closed_chats::UNFINISHED_PLAN_QUERY;
+pub(crate) use mc_db::closed_chats::{
+    closed_chat, closed_sql, plan_key, unfinished_plans, CLOSED_STATES, PLAN_PREFIX,
+    UNFINISHED_DELETE_STATES,
+};
 
 use cortexkit_role_compaction::read::SessionRef;
 
@@ -585,31 +586,6 @@ pub(crate) fn finish_delete(
     Ok(counts)
 }
 
-/// Whether chat id `session` is closed by a retire or a started project removal.
-/// A store from before either fence was added has no holds of that kind.
-pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
-    let (retire, removal): (bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats'),
-                EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'project_removal_chats')",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if !retire && !removal {
-        return Ok(false);
-    }
-    // The setup hold is in memory. Move-in can run in another process, so
-    // it must refuse again from the durable decision, including after a crash.
-    let removal_sql =
-        "EXISTS (SELECT 1 FROM project_removal_chats WHERE session = ?1 AND state = 'started')";
-    let check = match (retire, removal) {
-        (true, true) => format!("{} OR {removal_sql}", closed_sql("?1")),
-        (true, false) => closed_sql("?1"),
-        _ => removal_sql.to_owned(),
-    };
-    conn.prepare_cached(&format!("SELECT {check}"))?
-        .query_row([session], |row| row.get(0))
-}
-
 /// The `schema_migrations_meta` key that records the last unknown read of
 /// Entorhinal's list caused by a member this build does not know. Local
 /// state of this computer's store: nothing shares, moves or deletes it with
@@ -699,24 +675,6 @@ pub(crate) fn plan_epoch(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-pub(crate) const PLAN_PREFIX: &str = "retire_plan:";
-
-pub(crate) fn plan_key(session: &str) -> String {
-    format!("{PLAN_PREFIX}{session}")
-}
-
-pub(crate) const UNFINISHED_PLAN_QUERY: &str =
-    "SELECT value FROM schema_migrations_meta WHERE key = ?1";
-
-fn named_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
-    let value: Option<String> = conn
-        .query_row(UNFINISHED_PLAN_QUERY, [plan_key(session)], |row| row.get(0))
-        .optional()?;
-    Ok(value
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default())
-}
-
 fn store_plans(conn: &Connection, session: &str, plans: &[String]) -> rusqlite::Result<()> {
     if plans.is_empty() {
         conn.execute(
@@ -746,7 +704,7 @@ pub(crate) fn name_plan(
     plan: &str,
 ) -> rusqlite::Result<()> {
     for session in sessions {
-        let mut plans = named_plans(conn, session)?;
+        let mut plans = unfinished_plans(conn, session)?;
         if !plans.iter().any(|known| known == plan) {
             plans.push(plan.to_owned());
             store_plans(conn, session, &plans)?;
@@ -773,7 +731,7 @@ pub(crate) fn unname_plan_if_present(
 ) -> rusqlite::Result<bool> {
     let mut changed = false;
     for session in sessions {
-        let mut plans = named_plans(conn, session)?;
+        let mut plans = unfinished_plans(conn, session)?;
         let before = plans.len();
         plans.retain(|known| known != plan);
         if plans.len() != before {
@@ -782,13 +740,6 @@ pub(crate) fn unname_plan_if_present(
         }
     }
     Ok(changed)
-}
-
-/// The unfinished re-keying plans that name chat id `session`, by their
-/// progress key. A plan whose mover died stays named until a mover resumes
-/// it to its end; `ck doctor` names it with the chats it keeps stored.
-pub(crate) fn unfinished_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
-    named_plans(conn, session)
 }
 
 /// Index names whose record is absent. A restore can hold a chat before

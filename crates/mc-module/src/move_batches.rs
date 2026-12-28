@@ -1221,25 +1221,8 @@ pub(crate) fn replace_saved_unit_json(conn: &Connection, key: &str, index: usize
     save(conn, &batch_key(key, index), unit).unwrap();
 }
 
-pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
-    raw_record(conn, key)?
-        .map(|text| parse_record(key, &text))
-        .transpose()
-}
-
-fn parse_record(key: &str, text: &str) -> Result<Value, String> {
-    serde_json::from_str(text).map_err(|error| format!("move_progress_invalid: {key}: {error}"))
-}
-
-fn raw_record(conn: &Connection, key: &str) -> Result<Option<String>, String> {
-    conn.query_row(
-        "SELECT value FROM schema_migrations_meta WHERE key=?1",
-        params![key],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(|e| e.to_string())
-}
+pub(crate) use mc_db::local_moves::record;
+use mc_db::local_moves::{parse_record, raw_record};
 
 fn save(conn: &Connection, key: &str, record: &Value) -> Result<(), String> {
     conn.execute(

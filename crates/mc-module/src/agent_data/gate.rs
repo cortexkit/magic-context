@@ -34,12 +34,8 @@ fn end_of_fence_range() -> String {
     format!("{};", FENCE_PREFIX.trim_end_matches(':'))
 }
 
-/// The refusal for a session a move holds on this machine: frozen at the
-/// source, staged or being installed at the receiver. Every session also
-/// gets it while the journal cannot be read.
-pub const SESSION_MOVING: &str = "session_moving";
-/// The refusal for a session moved away or archived.
-pub const SESSION_MOVED: &str = "session_moved";
+use mc_db::local_moves::destination;
+pub(crate) use mc_db::local_moves::{LocalMoveHold, SetupMoves, SESSION_MOVED, SESSION_MOVING};
 
 /// Why a session is not served.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,95 +107,6 @@ fn chat_name(key: &str) -> Option<(&str, &str)> {
 /// A chat's key in the gate's map of harness-switch holds.
 fn switch_key(harness: &str, session: &str) -> (String, String) {
     (harness.to_owned(), session.to_owned())
-}
-
-fn destination(record: &Value) -> Option<SessionRef> {
-    if !matches!(record["state"].as_str(), Some("moving" | "moved")) {
-        return None;
-    }
-    Some(SessionRef::new(
-        record["runner"].as_str()?,
-        record["harness"].as_str()?,
-        record["session"].as_str()?,
-    ))
-}
-
-pub(crate) struct SetupMoves(Vec<(SessionRef, Value)>);
-
-/// Why the search indexer writes nothing for a chat: a same-computer move
-/// holds its name while it runs or has moved the chat to another name, or a
-/// retire is deleting the chat. The indexer also writes nothing for a
-/// retired chat whose delete has ended or was parked (no longer retried)
-/// while the retire's store fence, the triggers that drop new rows for the
-/// chat, still stands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LocalMoveHold {
-    Moving,
-    Away,
-    Retired,
-}
-
-impl LocalMoveHold {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Moving => SESSION_MOVING,
-            Self::Away => SESSION_MOVED,
-            Self::Retired => "session_retired",
-        }
-    }
-}
-
-impl SetupMoves {
-    /// An ordinary or incoming Setup reads exactly one key. An outgoing
-    /// Setup follows the chain in the same SQLite snapshot, so a second
-    /// move cannot land halfway through the lookup.
-    pub(crate) fn read(conn: &mut rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
-        Self::read_in(&tx, at)
-    }
-
-    pub(crate) fn read_in(conn: &rusqlite::Connection, at: &SessionRef) -> Result<Self, String> {
-        Self::lookup(at, |key| crate::move_batches::record(conn, key))
-    }
-
-    /// The local fence owns a harness/session pair, not a runner. A finished
-    /// incoming record lets the destination index under its own name.
-    pub(crate) fn local_hold(&self) -> Option<LocalMoveHold> {
-        let (at, record) = self.0.first()?;
-        let to = destination(record)?;
-        if record["state"] == "moving" {
-            Some(LocalMoveHold::Moving)
-        } else if at.harness != to.harness || at.session != to.session {
-            Some(LocalMoveHold::Away)
-        } else {
-            None
-        }
-    }
-
-    fn lookup(
-        at: &SessionRef,
-        mut read: impl FnMut(&str) -> Result<Option<Value>, String>,
-    ) -> Result<Self, String> {
-        let mut records = Vec::new();
-        let mut at = at.clone();
-        for _ in 0..=16 {
-            let record = match read(&fence_key(&at.harness, &at.session)) {
-                Ok(Some(record)) => record,
-                Ok(None) => break,
-                Err(error) if records.is_empty() => return Err(error),
-                // A failed later read must not undo the outgoing hold we
-                // already found. Its chain is broken at the unreadable row.
-                Err(_) => break,
-            };
-            let next = destination(&record)
-                .filter(|_| record["state"] == "moved")
-                .filter(|to| at.harness != to.harness || at.session != to.session);
-            records.push((at, record));
-            let Some(next) = next else { break };
-            at = next;
-        }
-        Ok(Self(records))
-    }
 }
 
 /// What a harness switch (the `mc-harness-switch/v1` service) is doing
@@ -972,12 +879,13 @@ impl Gate {
     /// under both names at once, so an incoming record can teach us its
     /// source without another database read. Return the newly held name.
     pub(crate) fn learn_setup_moves(&self, moves: SetupMoves) -> Vec<SessionRef> {
-        if moves.0.is_empty() {
+        let records = moves.into_records();
+        if records.is_empty() {
             return Vec::new();
         }
         let mut index = self.index.write().expect("agent-data gate");
         let mut held = Vec::new();
-        for (at, record) in moves.0 {
+        for (at, record) in records {
             let Some(to) = destination(&record) else {
                 continue;
             };

@@ -19,11 +19,13 @@ pub(crate) use mc_base::tool_output;
 pub(crate) use mc_base::wall_clock;
 
 pub mod chunk_embedding;
+pub mod closed_chats;
 pub mod context_db;
 pub mod context_migrations;
 pub mod context_store_startup;
 pub mod import_holds;
 pub mod keeper_protect;
+pub mod local_moves;
 /// The memory categories a session's profile declares.
 pub mod memory_categories;
 pub mod memory_dates;
@@ -35,4 +37,5 @@ pub mod memory_writes;
 pub mod metadata_keys;
 pub mod moved_numbers;
 pub mod preset;
+pub mod summary_dates;
 pub mod workspace;
