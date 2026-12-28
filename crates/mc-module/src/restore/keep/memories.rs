@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -7,6 +7,10 @@ use crate::legacy_projects::memories::{merged_ids, ImportMemoryTable};
 
 use super::records::{self, NumbersReceipt};
 use super::{plan, Progress, Result};
+
+#[cfg(test)]
+#[path = "memory_lookup_tests.rs"]
+mod lookup_tests;
 
 pub(super) type Numbers = BTreeMap<i64, i64>;
 
@@ -41,13 +45,11 @@ pub(super) fn restore(
     }
     if !plan.memories.is_empty() {
         let writer = ImportMemoryTable::load(&tx)?;
-        // A newly allocated id can be another source memory's id. Only ids
-        // already in the backup can identify a memory by its creation time.
-        let backup_max = tx.query_row("SELECT max(id) FROM memories", [], |row| row.get(0))?;
+        let mut lookup = Lookup::load(&tx)?;
         for (index, &old) in plan.memories.iter().enumerate() {
             let row = tx.savepoint()?;
             let result = (|| -> Result<Option<(i64, bool)>> {
-                if let Some(local) = existing(&row, old, backup_max)? {
+                if let Some(local) = lookup.existing(&row, old)? {
                     super::context::origins(&row, "memories", old, local)?;
                     return Ok(Some((local, false)));
                 }
@@ -67,6 +69,7 @@ pub(super) fn restore(
                     if let Some((local, fresh)) = result {
                         numbers.map.insert(old, local);
                         if fresh {
+                            lookup.add(&tx, local)?;
                             copied.insert(old, local);
                         }
                     }
@@ -103,27 +106,92 @@ pub(super) fn restore(
     Ok(numbers)
 }
 
-fn existing(conn: &Connection, old: i64, backup_max: Option<i64>) -> rusqlite::Result<Option<i64>> {
-    let same = conn
-        .prepare_cached(
-            "SELECT m.id FROM main.memories m JOIN import_source.memories s
-              ON m.global_id = s.global_id OR (m.global_id IS NULL AND s.global_id IS NULL
-                 AND m.id = s.id AND m.id <= ?2 AND (m.level, m.owner_id) = (s.level, s.owner_id)
-                 AND (m.level = 'project' OR m.source_project_id IS s.source_project_id)
-                 AND m.created_at = s.created_at)
-             WHERE s.id = ?1",
-        )?
-        .query_row(params![old, backup_max], |row| row.get(0))
-        .optional()?;
-    if same.is_some() {
-        return Ok(same);
-    }
-    conn.prepare_cached(&format!(
+fn same_identity(
+    conn: &Connection,
+    old: i64,
+    backup_max: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(
         "SELECT m.id FROM main.memories m JOIN import_source.memories s
-           ON (m.level, m.owner_id, m.category) = (s.level, s.owner_id, s.category)
-          WHERE s.id = ?1 AND (m.content = s.content OR m.normalized_hash = s.normalized_hash)
-            AND m.id IN (SELECT id FROM main.memories WHERE {LIVE})
-         ORDER BY m.content <> s.content, m.id LIMIT 1",
+          ON m.global_id = s.global_id OR (m.global_id IS NULL AND s.global_id IS NULL
+             AND m.id = s.id AND m.id <= ?2 AND (m.level, m.owner_id) = (s.level, s.owner_id)
+             AND (m.level = 'project' OR m.source_project_id IS s.source_project_id)
+             AND m.created_at = s.created_at)
+         WHERE s.id = ?1",
+    )?
+    .query_row(params![old, backup_max], |row| row.get(0))
+    .optional()
+}
+
+type TextKey = [String; 4];
+const TEXT_KEY: &str = "level, owner_id, category, content";
+
+fn text_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<TextKey> {
+    Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+}
+
+struct Lookup {
+    backup_max: Option<i64>,
+    exact: HashMap<TextKey, i64>,
+}
+
+impl Lookup {
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        // A newly allocated id can be another source memory's id. Only ids
+        // already in the backup can identify a memory by its creation time.
+        let backup_max = conn.query_row("SELECT max(id) FROM memories", [], |row| row.get(0))?;
+        let mut exact = HashMap::new();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {TEXT_KEY}, id FROM main.memories WHERE {LIVE} ORDER BY id"
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            // Ill-typed backup text cannot match a valid incoming memory.
+            match text_key(row) {
+                Ok(key) => {
+                    exact.entry(key).or_insert(row.get(4)?);
+                }
+                Err(rusqlite::Error::InvalidColumnType(..)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self { backup_max, exact })
+    }
+
+    fn add(&mut self, conn: &Connection, id: i64) -> rusqlite::Result<()> {
+        let key = conn
+            .prepare_cached(&format!(
+                "SELECT {TEXT_KEY} FROM main.memories WHERE id = ?1 AND {LIVE}"
+            ))?
+            .query_row([id], text_key)
+            .optional()?;
+        if let Some(key) = key {
+            self.exact.entry(key).or_insert(id);
+        }
+        Ok(())
+    }
+
+    fn existing(&self, conn: &Connection, old: i64) -> rusqlite::Result<Option<i64>> {
+        if let Some(id) = same_identity(conn, old, self.backup_max)? {
+            return Ok(Some(id));
+        }
+        let key = conn
+            .prepare_cached(&format!(
+                "SELECT {TEXT_KEY} FROM import_source.memories WHERE id = ?1"
+            ))?
+            .query_row([old], text_key)?;
+        if let Some(&id) = self.exact.get(&key) {
+            return Ok(Some(id));
+        }
+        same_live_hash(conn, old)
+    }
+}
+
+fn same_live_hash(conn: &Connection, old: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(&format!(
+        "SELECT id FROM main.memories WHERE {LIVE}
+           AND (level, owner_id, category, normalized_hash) =
+               (SELECT level, owner_id, category, normalized_hash FROM import_source.memories WHERE id = ?1)",
     ))?
     .query_row([old], |row| row.get(0))
     .optional()

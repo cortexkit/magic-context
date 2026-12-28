@@ -225,6 +225,46 @@ fn distinct_memories_created_together_are_both_carried() {
 }
 
 #[test]
+fn the_carry_pass_updates_its_exact_lookup_only_for_live_copies() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    let scope = ("project", PROJECT);
+    memory(&old, 1, scope, "Repeated local text", 2);
+    old.execute(
+        "UPDATE memories SET normalized_hash='older hash' WHERE id=1",
+        [],
+    )
+    .unwrap();
+    memory(&old, 2, scope, "Repeated local text", 2);
+    memory(&old, 3, scope, "Archived then written again", 2);
+    old.execute(
+        "UPDATE memories SET status='archived', normalized_hash='archived hash' WHERE id=3",
+        [],
+    )
+    .unwrap();
+    memory(&old, 4, scope, "Archived then written again", 2);
+    drop(old);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT content, status FROM memories ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("Repeated local text".into(), "active".into()),
+                ("Archived then written again".into(), "archived".into()),
+                ("Archived then written again".into(), "active".into()),
+            ]
+        );
+    });
+}
+
+#[test]
 fn observations_still_claimed_for_removal_are_not_carried() {
     check_observation_claims(false);
 }
