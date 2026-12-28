@@ -73,8 +73,8 @@ fn degraded_health_reports_pick_the_highest_priority_reason() {
     }
 
     let healthy = || Health {
-        context_open: true,
-        sessions_open: true,
+        context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+        sessions_found_version: Some(crate::store::SCHEMA_VERSION),
         session_count: 0,
         refused_reads: None,
         dreamer_enabled: false,
@@ -100,11 +100,29 @@ fn degraded_health_reports_pick_the_highest_priority_reason() {
         .report();
         assert_eq!(report.status, HealthStatus::Ok);
         assert_eq!(report.summary, None);
+        let metrics = report.metrics.as_ref().unwrap();
+        assert!(metrics.get("context_db_found_version").is_none());
+        assert!(metrics.get("sessions_db_found_version").is_none());
         assert!(serde_json::to_value(report)
             .unwrap()
             .get("summary")
             .is_none());
     }
+
+    let context = crate::context_db::SCHEMA_VERSION;
+    let sessions = crate::store::SCHEMA_VERSION;
+    let ahead = Health {
+        context_found_version: Some(i64::from(context) + 1),
+        sessions_found_version: Some(sessions + 1),
+        ..healthy()
+    }
+    .report();
+    assert_eq!(ahead.status, HealthStatus::Ok);
+    let metrics = ahead.metrics.unwrap();
+    assert_eq!(metrics["context_db_schema_version"], context);
+    assert_eq!(metrics["sessions_db_schema_version"], sessions);
+    assert_eq!(metrics["context_db_found_version"], context + 1);
+    assert_eq!(metrics["sessions_db_found_version"], sessions + 1);
 
     let report = Health {
         bus_unreachable: true,

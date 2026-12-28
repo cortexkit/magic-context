@@ -42,6 +42,7 @@ fn upgrade_113_to_114(conn: &mut Connection) {
 
 /// Keep the seeded data while preparing a schema-114 rollback fixture.
 pub fn discard_empty_import_tables(path: &Path) {
+    crate::context_db::rollback_context_124(path).unwrap();
     crate::context_db::rollback_context_123(path).unwrap();
     crate::context_db::rollback_context_122(path).unwrap();
     crate::context_db::rollback_context_121(path).unwrap();

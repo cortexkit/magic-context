@@ -24,6 +24,7 @@ fn compare_summary_search_and_time_the_backfill() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create(&path).unwrap());
+    crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();
     let conn = crate::context_db::open_connection(&path, Default::default()).unwrap();
     conn.execute_batch(

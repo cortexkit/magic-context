@@ -209,11 +209,20 @@ def cause_list(text):
     return text.encode("utf-8")
 
 
-def parse_fences(fences):
+def parse_fences(fences, flag="--print-fences"):
     match = re.fullmatch(r"mc\.db=([1-9][0-9]*) sessions\.db=([1-9][0-9]*)", fences)
     if not match:
-        raise ValueError(f"unexpected --print-fences: {fences!r}")
+        raise ValueError(f"unexpected {flag}: {fences!r}")
     return {"mc.db": int(match[1]), "sessions.db": int(match[2])}
+
+
+def check_store_versions(fences, needs):
+    supported = parse_fences(fences)
+    required = parse_fences(needs, "--print-store-needs")
+    for store, version in required.items():
+        if version > supported[store]:
+            raise ValueError(f"{store}: needed schema {version} exceeds supported schema {supported[store]}")
+    return supported, required
 
 
 def check_windows_program(program, arch):
@@ -293,13 +302,14 @@ def verify_target(directory, target, version, revision):
         if reports != expected:
             raise ValueError(f"{path}: --version reported {reports!r}, expected {expected!r}")
         fences = probe_line(program, "--print-fences")
-        parse_fences(fences)
+        needs = probe_line(program, "--print-store-needs")
+        check_store_versions(fences, needs)
         causes = subprocess.check_output([str(program), "--causes"], timeout=15).decode("utf-8")
         cause_list(causes)
     sha = digest(path)
     path.with_suffix(".zip.sha256").write_bytes(sidecar(path, sha))
     (directory / probe_name(target)).write_text(json.dumps({
-        "sha256": sha, "reports": reports, "fences": fences, "causes": causes,
+        "sha256": sha, "reports": reports, "fences": fences, "needs": needs, "causes": causes,
     }) + "\n", encoding="utf-8")
     print(f"{path.name}: {reports}; {fences}")
 
@@ -308,7 +318,7 @@ def assemble(directory, output, version, revision):
     expected = version_line(version, revision)
     require_names((path.name for path in directory.iterdir()),
                   archive_names() | {probe_name(target) for target in TARGETS})
-    reports = stores = causes = None
+    reports = stores = fences = causes = None
     for target in TARGETS:
         path = directory / filename(target)
         sha = digest(path)
@@ -318,10 +328,12 @@ def assemble(directory, output, version, revision):
             raise ValueError(f"{path}: ZIP does not match its checksum and probe record")
         if probe["reports"] != expected:
             raise ValueError(f"{path}: probe version does not match {expected!r}")
-        fences = parse_fences(probe["fences"])
-        if stores is not None and stores != fences:
+        supported, required = check_store_versions(probe["fences"], probe["needs"])
+        if fences is not None and supported != fences:
             raise ValueError(f"{path}: store fences disagree across targets")
-        reports, stores = probe["reports"], fences
+        if stores is not None and required != stores:
+            raise ValueError(f"{path}: store needs disagree across targets")
+        reports, fences, stores = probe["reports"], supported, required
         probed_causes = cause_list(probe.get("causes"))
         if causes is not None and causes != probed_causes:
             raise ValueError(f"{path}: published causes disagree across targets")

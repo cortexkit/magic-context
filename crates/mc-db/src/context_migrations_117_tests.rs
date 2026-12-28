@@ -237,6 +237,7 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
         assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
     });
     drop(migrated);
+    crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();
     crate::context_db::rollback_context_122(&path).unwrap();
     crate::context_db::rollback_context_121(&path).unwrap();

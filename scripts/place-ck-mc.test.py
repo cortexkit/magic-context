@@ -242,6 +242,40 @@ printf '0000000100000000 T _main\\n'
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("mc.db: live=114 staged=114", result.stdout)
 
+    def test_ahead_stores_require_readable_marks_and_a_build_that_honors_them(self):
+        self.versions(125, 10)
+        context = self.store / "mc.db"
+        sessions = self.store / "sessions.db"
+        (self.store / "context.db").rename(context)
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=124 sessions.db=9"
+        for path, namespace, needed in ((context, "context", 124), (sessions, "sessions", 9)):
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE cortexkit_schema_needed (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL)")
+                conn.execute("INSERT INTO cortexkit_schema_needed VALUES (?, ?)", (namespace, needed))
+            conn.close()
+        before = {path: path.read_bytes() for path in (context, sessions)}
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("the staged build can use it"), 2)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        # A pre-mark build cannot use a future store even if the mark says so.
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=123 sessions.db=8"
+        for path, needed in ((context, 123), (sessions, 8)):
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE cortexkit_schema_needed SET version = ?", (needed,))
+            conn.close()
+        self.assertIn("rollback refused:", self.run_script().stderr)
+        self.env["FAKE_STAGED_FENCES"] = "mc.db=124 sessions.db=9"
+        for sql in ("UPDATE cortexkit_schema_needed SET version = 10",
+                    "UPDATE cortexkit_schema_needed SET version = 'invalid'",
+                    "DELETE FROM cortexkit_schema_needed", "DROP TABLE cortexkit_schema_needed"):
+            with sqlite3.connect(sessions) as conn:
+                conn.execute(sql)
+            conn.close()
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("rollback refused:", result.stderr)
+
     def test_new_build_creates_its_own_store_next_to_a_plugin_store(self):
         self.versions(105, 49)
         self.env["FAKE_STAGED_FENCES"] = "mc.db=114 sessions.db=50"

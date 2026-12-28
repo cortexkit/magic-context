@@ -294,8 +294,8 @@ impl Readers {
     }
 }
 
-/// A read-only connection to the store, refused unless the store is at the
-/// schema version this build reads and in WAL mode, where readers and
+/// A read-only connection to the store, refused unless this build can read
+/// its schema and the store is in WAL mode, where readers and
 /// writers never wait for each other.
 pub(super) fn open(path: &Path, busy_timeout: std::time::Duration) -> Result<Connection, String> {
     let conn = crate::sqlite_checkpoint::open_context(
@@ -305,8 +305,8 @@ pub(super) fn open(path: &Path, busy_timeout: std::time::Duration) -> Result<Con
     .map_err(|error| error.to_string())?;
     conn.busy_timeout(busy_timeout)
         .map_err(|error| error.to_string())?;
-    let found = super::live_schema_version(&conn).map_err(|error| error.to_string())?;
-    if found != i64::from(super::SCHEMA_VERSION) {
+    let (found, status) = super::schema_compatibility(&conn).map_err(|error| error.to_string())?;
+    if !status.can_serve() {
         return Err(format!(
             "the store is at schema version {found}; this ck-mc reads version {}",
             super::SCHEMA_VERSION

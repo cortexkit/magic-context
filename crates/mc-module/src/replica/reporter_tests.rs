@@ -243,8 +243,8 @@ fn health_report(
 ) -> subc_client_rs::HealthReport {
     report.health.refresh(db);
     crate::health::Health {
-        context_open: true,
-        sessions_open: true,
+        context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+        sessions_found_version: Some(crate::store::SCHEMA_VERSION),
         session_count: 0,
         refused_reads: None,
         dreamer_enabled: false,

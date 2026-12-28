@@ -867,8 +867,8 @@ async fn a_hub_hold_rechecks_on_idle_without_a_marker_and_adds_no_steady_timer()
 #[cfg(feature = "memory-replica")]
 fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthReport {
     crate::health::Health {
-        context_open: true,
-        sessions_open: true,
+        context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+        sessions_found_version: Some(crate::store::SCHEMA_VERSION),
         session_count: 0,
         refused_reads: None,
         dreamer_enabled: false,
@@ -1138,8 +1138,8 @@ fn memory_sharing_health_words_match_each_state_and_only_bus_loss_degrades() {
     ] {
         for bus_unreachable in [false, true] {
             let report = crate::health::Health {
-                context_open: true,
-                sessions_open: true,
+                context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+                sessions_found_version: Some(crate::store::SCHEMA_VERSION),
                 session_count: 0,
                 refused_reads: None,
                 dreamer_enabled: false,

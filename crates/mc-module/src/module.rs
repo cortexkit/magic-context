@@ -678,8 +678,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub(crate) fn health(&self, bus: Option<&crate::bus::Bus>) -> subc_client_rs::HealthReport {
         let (bus_connected, bus_unreachable) = bus.map(crate::bus::Bus::health).unwrap_or_default();
         crate::health::Health {
-            context_open: self.inner.db.is_some(),
-            sessions_open: self.inner.store.is_some(),
+            context_found_version: self.inner.db.as_ref().map(|db| db.found_schema_version),
+            sessions_found_version: self
+                .inner
+                .store
+                .as_ref()
+                .map(|store| store.found_schema_version),
             session_count: self.inner.setup_count.load(Ordering::Relaxed),
             refused_reads: self
                 .inner

@@ -934,8 +934,8 @@ async fn the_health_report_counts_chats_whose_reads_are_refused_for_over_ten_min
     tokio::time::advance(std::time::Duration::from_secs(601)).await;
     assert_eq!(reads.over(ten_minutes).map(|(count, _)| count), Some(1));
     let report = crate::health::Health {
-        context_open: true,
-        sessions_open: true,
+        context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+        sessions_found_version: Some(crate::store::SCHEMA_VERSION),
         session_count: 1,
         refused_reads: reads.over(ten_minutes),
         dreamer_enabled: false,

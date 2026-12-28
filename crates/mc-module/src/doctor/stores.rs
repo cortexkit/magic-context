@@ -8,10 +8,11 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::agent_data::journal;
-use crate::context_db::{self, live_schema_version};
+use crate::context_db;
 use crate::replica::local_only_outbox_count;
 pub(super) use crate::sqlite_checkpoint::immutable;
 use crate::storage_paths::{CONTEXT_DB, SESSION_DB};
+use mc_db::schema_compat::Compatibility;
 
 use super::damage::{self, StoreDamage};
 #[cfg(unix)]
@@ -87,23 +88,10 @@ pub(super) fn check_with_open(
     let mut context_damage = StoreDamage::default();
     let mut missing_plans = std::collections::BTreeSet::new();
     let sessions_header = header(data, SESSION_DB);
-    let sessions_current =
-        matches!(&sessions_header, Ok(Some(found)) if *found == crate::store::SCHEMA_VERSION);
-    let inspect_sessions =
-        sessions_current || (budget.is_full() && matches!(&sessions_header, Ok(Some(_))));
+    let supported = crate::store::SCHEMA_VERSION;
+    let inspect_sessions = matches!(&sessions_header, Ok(Some(found)) if *found >= supported)
+        || (budget.is_full() && matches!(&sessions_header, Ok(Some(_))));
     match sessions_header {
-        Ok(Some(found)) if found > crate::store::SCHEMA_VERSION => {
-            findings.push(finding(
-                "store.sessions.too_new",
-                Severity::Error,
-                "The session-state store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release.",
-                versions(
-                    i64::from(found),
-                    "supported_version",
-                    i64::from(crate::store::SCHEMA_VERSION),
-                ),
-            ));
-        }
         #[cfg(windows)]
         Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
         Err(_) => record_unreadable(data, &mut unreadable, "sessions", SESSION_DB),
@@ -121,7 +109,23 @@ pub(super) fn check_with_open(
                 &mut scan,
                 immutable,
                 |mut conn| {
-                    let normal = if sessions_current {
+                    let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                    let status = crate::store::serving_compatibility(&conn, found);
+                    match status {
+                        Compatibility::AheadUsable => findings.push(ahead_usable(
+                            "store.sessions.ahead_usable",
+                            i64::from(found),
+                            supported,
+                        )),
+                        Compatibility::TooNew => findings.push(finding(
+                            "store.sessions.too_new",
+                            Severity::Error,
+                            "The session-state store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release.",
+                            versions(i64::from(found), "supported_version", i64::from(supported)),
+                        )),
+                        _ => (),
+                    }
+                    let normal = if status.can_serve() {
                         // Name unrecognized session tables that prevent cleanup of retired chats.
                         sessions_unknown =
                             crate::retire::decide::unknown_tables_in(&conn, "sessions")
@@ -298,10 +302,11 @@ fn read_context(
     findings: &mut Vec<Finding>,
 ) -> rusqlite::Result<std::collections::BTreeSet<(String, String)>> {
     attach_progress_handler(conn, budget)?;
-    let found = live_schema_version(conn)?;
-    if let Some(finding) = context_version(found) {
+    let (found, status) = context_db::schema_compatibility(conn)?;
+    if let Some(finding) = context_version(found, status) {
         findings.push(finding);
-    } else if sessions_closed && !budget.expired() {
+    }
+    if status.can_serve() && sessions_closed && !budget.expired() {
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
@@ -826,13 +831,19 @@ fn read_header(file: &mut File) -> io::Result<Option<u32>> {
     )))
 }
 
-fn context_version(found: i64) -> Option<Finding> {
+fn context_version(found: i64, status: Compatibility) -> Option<Finding> {
     // This store tracks versions in the migration ledger, not user_version.
     // Use the same query as the serving opener, and the same oldest and
     // newest versions it accepts.
     let supported = i64::from(context_db::SCHEMA_VERSION);
     let oldest = i64::from(context_db::PLUGIN_SCHEMA_VERSION);
-    let (id, severity, summary, name, fence) = if found > supported {
+    let (id, severity, summary, name, fence) = if status == Compatibility::AheadUsable {
+        return Some(ahead_usable(
+            "store.context.ahead_usable",
+            found,
+            context_db::SCHEMA_VERSION,
+        ));
+    } else if status == Compatibility::TooNew {
         (
             "store.context.too_new",
             Severity::Error,
@@ -860,6 +871,15 @@ fn context_version(found: i64) -> Option<Finding> {
         return None;
     };
     Some(finding(id, severity, summary, versions(found, name, fence)))
+}
+
+fn ahead_usable(id: &str, found: i64, supported: u32) -> Finding {
+    finding(
+        id,
+        Severity::Info,
+        "A newer version migrated this store; this version of Magic Context can still use it.",
+        versions(found, "supported_version", i64::from(supported)),
+    )
 }
 
 fn versions(found: i64, name: &str, fence: i64) -> Vec<Evidence> {

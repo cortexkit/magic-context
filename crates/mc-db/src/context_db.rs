@@ -2,8 +2,9 @@
 //!
 //! The module's migrations build on schema 105, the last schema defined by
 //! the TypeScript plugin. The foreground owner upgrades from that base or a
-//! later module version to [`SCHEMA_VERSION`]; stores outside that range are
-//! refused. The standalone plugin's `context.db` is a different file.
+//! later module version to [`SCHEMA_VERSION`]. An ahead store is served only
+//! when its compatibility mark allows it. The standalone plugin's `context.db`
+//! is a different file.
 //!
 //! A runner-hosted session's rows are keyed by its host (`harness`) and the host's own
 //! session id, the same key a standalone plugin uses for that session. Writes
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
+
+use crate::schema_compat::{self, Compatibility};
 
 pub use summary_rows::{detached_summary, ParsedEvent, ValidatedCompartment};
 
@@ -35,6 +38,9 @@ mod summary_rows;
 
 pub use crate::context_migrations::agent_replica_118::{
     check_rollback_context_118, rollback_context_118,
+};
+pub use crate::context_migrations::attempt_indexes_124::{
+    check_rollback_context_124, rollback_context_124,
 };
 pub use crate::context_migrations::cjk_117::{check_rollback_context_117, rollback_context_117};
 pub use crate::context_migrations::moved_numbers_122::{
@@ -57,7 +63,7 @@ pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
     check_rollback_context_115, check_rollback_context_115_with, check_rollback_context_116,
     rollback_context_113, rollback_context_114, rollback_context_114_with, rollback_context_115,
-    rollback_context_115_with, rollback_context_116,
+    rollback_context_115_with, rollback_context_116, store_needed_version,
 };
 pub use crate::sqlite_checkpoint::open_context as open_connection;
 
@@ -515,6 +521,7 @@ type MemoryWake = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct ContextDb {
     pub path: std::path::PathBuf,
+    pub found_schema_version: i64,
     connection: Mutex<Connection>,
     /// Project pack reads can finish out of order across different chats.
     /// Order only the project's turn-two releases, not each chat's pack adoption.
@@ -599,12 +606,12 @@ pub struct SearchPause {
 }
 
 /// Start a read transaction and take its snapshot with a first read, which
-/// also checks the store is still at the version this build reads.
+/// also checks the store is still readable by this build.
 fn begin_read(conn: &Connection) -> bool {
     if conn.execute_batch("BEGIN DEFERRED").is_err() {
         return false;
     }
-    let current = live_schema_version(conn).is_ok_and(|found| found == i64::from(SCHEMA_VERSION));
+    let current = schema_compatibility(conn).is_ok_and(|(_, status)| status.can_serve());
     if !current {
         let _ = conn.execute_batch("ROLLBACK");
     }
@@ -669,6 +676,15 @@ pub fn live_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
+/// Check whether this build can serve the store without changing it.
+pub fn schema_compatibility(conn: &Connection) -> rusqlite::Result<(i64, Compatibility)> {
+    let found = live_schema_version(conn)?;
+    Ok((
+        found,
+        schema_compat::compare(conn, schema_compat::CONTEXT, found, SCHEMA_VERSION),
+    ))
+}
+
 pub(crate) fn read_version(path: &Path) -> io::Result<i64> {
     let wal = sidecar(path, "-wal");
     // A plain read-only connection can create an otherwise absent WAL. Read
@@ -696,7 +712,7 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 impl ContextDb {
     /// Open an existing module store, applying any pending module migrations.
-    /// Refuses a missing file or a schema outside the supported range.
+    /// Refuses a missing file or a schema this version cannot serve.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_writable(path, true, false, &|_| ())
     }
@@ -746,13 +762,16 @@ impl ContextDb {
         }
         let mut found = live_schema_version(&connection)
             .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+        let ahead_usable = !offline_move
+            && schema_compat::compare(&connection, schema_compat::CONTEXT, found, SCHEMA_VERSION)
+                == Compatibility::AheadUsable;
         // Only the foreground owner migrates; the background indexer waits
         // for it and retries.
-        if establish_wal && found != i64::from(SCHEMA_VERSION) {
+        if establish_wal && !ahead_usable && found != i64::from(SCHEMA_VERSION) {
             found = crate::context_migrations::upgrade_reporting(&mut connection, found, progress)
                 .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
         }
-        if found != i64::from(SCHEMA_VERSION) {
+        if !ahead_usable && found != i64::from(SCHEMA_VERSION) {
             if offline_move && found < i64::from(SCHEMA_VERSION) {
                 return Err(format!("move_store_version_mismatch: mc.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
             }
@@ -821,10 +840,18 @@ impl ContextDb {
                 .execute_batch("PRAGMA synchronous=NORMAL;")
                 .map_err(|error| error.to_string())?;
         }
-        Self::from_connection(path, connection)
+        let db = Self::from_connection(path, connection, found)?;
+        if establish_wal && ahead_usable {
+            schema_compat::log_ahead("mc.db", SCHEMA_VERSION, found);
+        }
+        Ok(db)
     }
 
-    fn from_connection(path: &Path, connection: Connection) -> Result<Self, String> {
+    fn from_connection(
+        path: &Path,
+        connection: Connection,
+        found_schema_version: i64,
+    ) -> Result<Self, String> {
         crate::memory_profile::visibility::install_sql(&connection)
             .map_err(|error| error.to_string())?;
         #[cfg(feature = "context-db-timing")]
@@ -838,6 +865,7 @@ impl ContextDb {
         crate::metadata_keys::test_guard::install(&connection);
         Ok(Self {
             path: path.to_owned(),
+            found_schema_version,
             connection: Mutex::new(connection),
             turn_two_pack_reads: Mutex::default(),
             notifier: std::sync::OnceLock::new(),
@@ -878,7 +906,11 @@ impl ContextDb {
 
     /// A disposable store for bench publications, with no app or bus writers.
     pub fn in_memory_lab() -> Result<Self, String> {
-        Self::from_connection(Path::new(":memory:"), Self::in_memory_connection()?)
+        Self::from_connection(
+            Path::new(":memory:"),
+            Self::in_memory_connection()?,
+            i64::from(SCHEMA_VERSION),
+        )
     }
 
     /// Create the store on a machine that has none, then open it. The schema

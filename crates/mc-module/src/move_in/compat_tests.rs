@@ -95,6 +95,7 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
         .unwrap()
         .execute("VACUUM INTO ?1", [restored.to_str().unwrap()])
         .unwrap();
+    crate::context_db::rollback_context_124(&restored).unwrap();
     crate::context_db::rollback_context_123(&restored).unwrap();
     crate::context_db::rollback_context_122(&restored).unwrap();
     crate::context_db::rollback_context_121(&restored).unwrap();

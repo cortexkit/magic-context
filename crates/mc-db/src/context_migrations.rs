@@ -20,6 +20,8 @@ use crate::memory_writes::normalized_hash;
 
 #[path = "context_migrations_118.rs"]
 pub mod agent_replica_118;
+#[path = "context_migrations_124.rs"]
+pub mod attempt_indexes_124;
 #[path = "context_catch_up.rs"]
 mod catch_up;
 #[path = "context_migrations_117.rs"]
@@ -59,7 +61,9 @@ pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = summary_search_123::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = attempt_indexes_124::VERSION as u32;
+
+use crate::schema_compat::{self, Step};
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
 const SESSION_AGENT_VERSION: i64 = 114;
@@ -88,7 +92,7 @@ pub const KEEPER_TABLES: [&str; 12] = [
 ];
 
 struct Migration {
-    version: u32,
+    step: Step,
     description: &'static str,
     /// The migration rebuilds a table that other tables reference with
     /// `ON DELETE CASCADE`. Foreign keys are switched off around it, because
@@ -100,114 +104,129 @@ struct Migration {
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
-        version: FIRST_MODULE_VERSION,
+        step: Step::needed(FIRST_MODULE_VERSION),
         description: "memory levels, owners and profile categories",
         rebuilds_referenced_table: true,
         up: memory_levels_106,
     },
     Migration {
-        version: 107,
+        step: Step::needed(107),
         description: "the module's dreamer schedules, locks and runs",
         rebuilds_referenced_table: false,
         up: dreamer_107,
     },
     Migration {
-        version: 108,
+        step: Step::needed(108),
         description: "indexed git commits keyed by project and sha",
         rebuilds_referenced_table: true,
         up: git_commits_per_project_108,
     },
     Migration {
-        version: 109,
+        step: Step::needed(109),
         description: "the git line each memory was learned on",
         rebuilds_referenced_table: false,
         up: memory_lines_109,
     },
     Migration {
-        version: 110,
+        step: Step::needed(110),
         description: "the docs-upkeep task's proposals",
         rebuilds_referenced_table: false,
         up: docs_proposals_110,
     },
     Migration {
-        version: 111,
+        step: Step::needed(111),
         description: "attribution facts for the child sessions ck-mc starts",
         rebuilds_referenced_table: false,
         up: attribution_facts_111,
     },
     Migration {
-        version: 112,
+        step: Step::needed(112),
         description: "memories shared across the user's computers; the Engram memory sync's tables dropped; message search rows found by full-text row",
         rebuilds_referenced_table: false,
         up: shared_memories_112,
     },
     Migration {
-        version: HISTORY_STRETCHES_VERSION as u32,
+        step: Step::needed(HISTORY_STRETCHES_VERSION as u32),
         description: "stretch texts for older session history",
         rebuilds_referenced_table: false,
         up: history_stretches_113,
     },
     Migration {
-        version: SESSION_AGENT_VERSION as u32,
+        step: Step::needed(SESSION_AGENT_VERSION as u32),
         description: "which agent each session belongs to",
         rebuilds_referenced_table: false,
         up: session_agent_114,
     },
     Migration {
-        version: IMPORT_BOOKKEEPING_VERSION as u32,
+        step: Step::needed(IMPORT_BOOKKEEPING_VERSION as u32),
         description: "local legacy import bookkeeping",
         rebuilds_referenced_table: false,
         up: import_tables::create,
     },
     Migration {
-        version: KEEPER_VERSION as u32,
+        step: Step::needed(KEEPER_VERSION as u32),
         description: "local memory keeper state",
         rebuilds_referenced_table: false,
         up: keeper_116,
     },
     Migration {
-        version: cjk_117::VERSION as u32,
+        step: Step::needed(cjk_117::VERSION as u32),
         description: "CJK token boundaries in word search",
         rebuilds_referenced_table: false,
         up: cjk_117::upgrade,
     },
     Migration {
-        version: agent_replica_118::VERSION as u32,
+        step: Step::needed(agent_replica_118::VERSION as u32),
         description: "capture agent-owned memories for sharing",
         rebuilds_referenced_table: false,
         up: agent_replica_118::upgrade,
     },
     Migration {
-        version: removal_119::VERSION as u32,
+        step: Step::needed(removal_119::VERSION as u32),
         description: "local project removal reviews with fixed expiry",
         rebuilds_referenced_table: false,
         up: removal_119::upgrade,
     },
     Migration {
-        version: removal_120::VERSION as u32,
+        step: Step::needed(removal_120::VERSION as u32),
         description: "local progress for verified project removals",
         rebuilds_referenced_table: false,
         up: removal_120::upgrade,
     },
     Migration {
-        version: storage_names_121::VERSION as u32,
+        step: Step::needed(storage_names_121::VERSION as u32),
         description: "the name each chat's message index is stored under",
         rebuilds_referenced_table: false,
         up: storage_names_121::upgrade,
     },
     Migration {
-        version: moved_numbers_122::VERSION as u32,
+        step: Step::needed(moved_numbers_122::VERSION as u32),
         description: "what memory and note numbers meant to a chat before it moved here",
         rebuilds_referenced_table: false,
         up: moved_numbers_122::upgrade,
     },
     Migration {
-        version: summary_search_123::VERSION as u32,
+        step: Step::needed(summary_search_123::VERSION as u32),
         description: "word search over history summaries",
         rebuilds_referenced_table: false,
         up: summary_search_123::upgrade,
     },
+    Migration {
+        step: Step::needed(attempt_indexes_124::VERSION as u32),
+        description: "summarizer attempts found by their chat",
+        rebuilds_referenced_table: false,
+        up: attempt_indexes_124::upgrade,
+    },
 ];
+
+/// Highest step a program must know to serve the current context store.
+pub fn store_needed_version() -> u32 {
+    MIGRATIONS
+        .iter()
+        .rev()
+        .find(|migration| migration.step.harmless.is_none())
+        .map_or(PLUGIN_SCHEMA_VERSION, |migration| migration.step.version)
+}
 
 /// Verify that the offline downgrade to schema 115 can run without dropping
 /// keeper records, unless `give_up_keeper` explicitly permits that loss.
@@ -649,11 +668,11 @@ fn upgrade_through_reporting(
 ) -> Result<i64, String> {
     migrate(connection, found, last, |migration| {
         tracing::info!(
-            version = %migration.version,
+            version = %migration.step.version,
             migration = %migration.description,
             "ck-mc: mc.db migrated to a new schema version"
         );
-        progress(migration.version);
+        progress(migration.step.version);
     })
 }
 
@@ -679,14 +698,13 @@ fn migrate(
         ));
     }
     let mut at = found;
-    for migration in MIGRATIONS
-        .iter()
-        .filter(|migration| i64::from(migration.version) > found && migration.version <= last)
-    {
+    for migration in MIGRATIONS.iter().filter(|migration| {
+        i64::from(migration.step.version) > found && migration.step.version <= last
+    }) {
         apply(connection, migration)
-            .map_err(|error| format!("migration {}: {error}", migration.version))?;
+            .map_err(|error| format!("migration {}: {error}", migration.step.version))?;
         applied(migration);
-        at = i64::from(migration.version);
+        at = i64::from(migration.step.version);
     }
     Ok(at)
 }
@@ -702,7 +720,7 @@ fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result
         let done: Option<i64> = tx
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = ?1",
-                [migration.version],
+                [migration.step.version],
                 |row| row.get(0),
             )
             .optional()?;
@@ -712,8 +730,13 @@ fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result
         (migration.up)(&tx)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, ?2, ?3)",
-            params![migration.version, migration.description, now_ms()],
+            params![migration.step.version, migration.description, now_ms()],
         )?;
+        if migration.step.version >= attempt_indexes_124::VERSION as u32
+            && migration.step.harmless.is_none()
+        {
+            schema_compat::record_needed(&tx, schema_compat::CONTEXT, migration.step.version)?;
+        }
         tx.commit()
     })();
     if migration.rebuilds_referenced_table && foreign_keys {
@@ -1387,6 +1410,10 @@ pub mod tests;
 mod tests_109;
 
 #[cfg(test)]
+#[path = "context_migrations_marked_tests.rs"]
+mod marked_tests;
+
+#[cfg(test)]
 #[path = "context_migrations_110_tests.rs"]
 mod tests_110;
 
@@ -1814,7 +1841,7 @@ mod tests_113 {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
         static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let migration = MIGRATIONS.iter().find(|m| m.version == 113).unwrap();
+        let migration = MIGRATIONS.iter().find(|m| m.step.version == 113).unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,

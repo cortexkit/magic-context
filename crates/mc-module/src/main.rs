@@ -415,6 +415,28 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
+        Command::Rollback124 => {
+            let (path, check) = match rollback_args(args.iter().cloned()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            use mc_module::context_db;
+            let result = if check {
+                context_db::check_rollback_context_124(&path)
+            } else {
+                context_db::rollback_context_124(&path)
+            };
+            match result {
+                Ok(()) if check => {
+                    println!("{}: would downgrade schema 124 to 123", path.display())
+                }
+                Ok(()) => println!("{}: downgraded schema 124 to 123", path.display()),
+                Err(error) => {
+                    eprintln!("ck-mc rollback-context-124: {}: {error}", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
         Command::Doctor | Command::DoctorManifest | Command::DoctorCheck | Command::DoctorFix => {
             return Ok(mc_module::doctor::run(&original_args[1..]))
         }
@@ -472,6 +494,12 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             mc_module::storage_paths::CONTEXT_DB,
             mc_module::context_db::SCHEMA_VERSION,
             mc_module::store::SCHEMA_VERSION
+        ),
+        Command::PrintStoreNeeds => println!(
+            "{}={} sessions.db={}",
+            mc_module::storage_paths::CONTEXT_DB,
+            mc_module::context_db::store_needed_version(),
+            mc_module::store::store_needed_version()
         ),
         Command::PrintToolPins => {
             for line in mc_module::catalog::pin_report() {
@@ -1248,6 +1276,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_124(&path).unwrap();
         mc_module::context_db::rollback_context_123(&path).unwrap();
         mc_module::context_db::rollback_context_122(&path).unwrap();
         mc_module::context_db::rollback_context_121(&path).unwrap();
@@ -1374,6 +1403,7 @@ mod tests {
             "rollback-context-121",
             "rollback-context-122",
             "rollback-context-123",
+            "rollback-context-124",
             "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",
@@ -1390,6 +1420,7 @@ mod tests {
             "--print-templates",
             "--version",
             "--print-fences",
+            "--print-store-needs",
             "--print-tool-pins",
             "--causes",
             "--manifest",

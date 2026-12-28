@@ -1059,6 +1059,7 @@ mod migration_117 {
             .contains(&2))
         });
         drop(migrated);
+        crate::context_db::rollback_context_124(&copy).unwrap();
         crate::context_db::rollback_context_123(&copy).unwrap();
         crate::context_db::rollback_context_122(&copy).unwrap();
         crate::context_db::rollback_context_121(&copy).unwrap();
@@ -1254,6 +1255,7 @@ mod migration_117 {
         drop(db);
         later_writes(&pristine, false);
 
+        crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();
         crate::context_db::rollback_context_122(&path).unwrap();
         crate::context_db::rollback_context_121(&path).unwrap();
@@ -1967,6 +1969,7 @@ mod migration_121 {
                     && sql.contains("chat_storage_names")));
         });
         drop(db);
+        crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();
         rollback_context_122(&path).unwrap();
         check_rollback_context_121(&path).unwrap();
@@ -2032,6 +2035,7 @@ mod migration_122 {
             damaged_summaries: 1,
             discards: 1,
         };
+        crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();
         assert_eq!(check_rollback_context_122(&path), Ok(given_up));
         assert_eq!(rollback_context_122(&path), Ok(given_up));

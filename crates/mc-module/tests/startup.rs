@@ -4,7 +4,11 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
+    command_with_binary(root, env!("CARGO_BIN_EXE_ck-mc"))
+}
+
+fn command_with_binary(root: &Path, binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(binary);
     for name in [
         "MAGIC_CONTEXT_DB",
         "MAGIC_CONTEXT_SESSIONS_STORE",
@@ -146,12 +150,14 @@ fn startup_logs(path: &Path) -> String {
 #[test]
 fn probes_need_no_connection_and_create_no_files() {
     let root = tempfile::tempdir().unwrap();
-    for probe in ["--version", "--print-fences"] {
+    for probe in ["--version", "--print-fences", "--print-store-needs"] {
         let output = command(root.path()).arg(probe).output().unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
         let line = String::from_utf8(output.stdout).unwrap();
         if probe == "--version" {
             assert_eq!(line, format!("{}\n", mc_module::version_line()));
+        } else if probe == "--print-store-needs" {
+            assert_eq!(line, "mc.db=124 sessions.db=9\n");
         } else {
             assert_eq!(
                 line,
@@ -419,6 +425,120 @@ fn start_through_store_open(root: &Path) {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn needed_missing_or_unreadable_marks_leave_ahead_stores_untouched() {
+    use mc_module::{context_db::ContextDb, store::Store};
+    use rusqlite::Connection;
+
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    let sessions = root.path().join("sessions.db");
+    drop(ContextDb::create(&context).unwrap());
+    drop(Store::open(&sessions).unwrap());
+    Connection::open(&context).unwrap().execute(
+        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+        [mc_module::context_db::SCHEMA_VERSION + 1],
+    ).unwrap();
+    Connection::open(&sessions)
+        .unwrap()
+        .pragma_update(None, "user_version", mc_module::store::SCHEMA_VERSION + 1)
+        .unwrap();
+
+    assert!(ContextDb::open_for_move(&context)
+        .err()
+        .unwrap()
+        .contains("this ck-mc reads version"));
+    assert!(Store::open_for_move(&sessions)
+        .err()
+        .unwrap()
+        .contains("store_too_new:"));
+
+    for sql in [
+        "UPDATE cortexkit_schema_needed SET version = version + 1",
+        "UPDATE cortexkit_schema_needed SET version = 'unknown'",
+        "DELETE FROM cortexkit_schema_needed",
+        "DROP TABLE cortexkit_schema_needed",
+    ] {
+        for path in [&context, &sessions] {
+            Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        }
+        let before = [&context, &sessions].map(|path| std::fs::read(path).unwrap());
+        let error = ContextDb::open(&context).err().unwrap();
+        assert!(error.contains("this ck-mc reads version"), "{error}");
+        let error = Store::open(&sessions).err().unwrap();
+        assert!(error.contains("store_too_new:"), "{error}");
+        assert_eq!(
+            [&context, &sessions].map(|path| std::fs::read(path).unwrap()),
+            before
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires MC_PRE_MARK_CK_MC_BIN, a released ck-mc with mc.db 123 and sessions.db 8"]
+fn a_released_pre_mark_binary_creates_stores_and_refuses_them_after_migration() {
+    use rusqlite::Connection;
+
+    let root = tempfile::tempdir().unwrap();
+    let binary = std::env::var_os("MC_PRE_MARK_CK_MC_BIN").unwrap();
+    let old = || command_with_binary(root.path(), &binary);
+    let fences = old().arg("--print-fences").output().unwrap();
+    assert!(fences.status.success(), "{fences:?}");
+    assert_eq!(fences.stdout, b"mc.db=123 sessions.db=8\n");
+
+    let start_old = || {
+        old()
+            .args(["--subc", "missing-connection.json"])
+            .output()
+            .unwrap()
+    };
+    let output = start_old();
+    assert!(stderr(&output).contains("ConnectionFile"), "{output:?}");
+    let data = root.path().join("data/cortexkit/magic-context");
+    let context = data.join("mc.db");
+    let sessions = data.join("sessions.db");
+    start_through_store_open(root.path());
+
+    for (path, found, namespace, needed) in [
+        (
+            &context,
+            "SELECT MAX(version) FROM schema_migrations",
+            "context",
+            124,
+        ),
+        (&sessions, "PRAGMA user_version", "sessions", 9),
+    ] {
+        let conn = Connection::open(path).unwrap();
+        assert_eq!(
+            conn.query_row(found, [], |row| row.get::<_, u32>(0))
+                .unwrap(),
+            needed
+        );
+        let mark = conn
+            .query_row(
+                "SELECT version FROM cortexkit_schema_needed WHERE namespace = ?1",
+                [namespace],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap();
+        assert_eq!(mark, needed);
+    }
+
+    let unchanged = |expected: &str| {
+        let before = [&context, &sessions].map(|path| std::fs::read(path).unwrap());
+        let output = start_old();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(stderr(&output).contains(expected), "{output:?}");
+        assert_eq!(
+            [&context, &sessions].map(|path| std::fs::read(path).unwrap()),
+            before
+        );
+    };
+    unchanged("schema version 124; this ck-mc reads version 123");
+    mc_module::context_db::rollback_context_124(&context).unwrap();
+    unchanged("has schema version 9; this ck-mc supports 8");
 }
 
 #[test]

@@ -61,3 +61,8 @@ current store.
   `fa086a0a852baf597b47ce1fa5eee7d5440dc1ba8aed1f5578ae10fbd04f830d`.
   Migration 123 adds only the local summary word index; restoring the chat
   builds postings from the carried summary rows.
+- `context-db-123.snapshot`: the same seeded chat in a schema 123 database,
+  recorded on Linux using `record_context_123_snapshot` with
+  `MC_RECORD_CONTEXT_123` set to the output path. Migration 124 adds two
+  local retirement indexes and the compatibility mark, none carried by the
+  snapshot.

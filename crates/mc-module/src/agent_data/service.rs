@@ -74,6 +74,10 @@ pub trait Host: Send + Sync {
     fn probe(&self, session: &SessionRef, budget: Duration) -> impl Future<Output = Probe> + Send;
     /// Where `mc.db` is, when the module has one.
     fn context_db(&self) -> Option<PathBuf>;
+    /// Schema found when opening this host's session store, if present.
+    fn sessions_version(&self) -> Option<u32> {
+        None
+    }
     /// The ids of the modules that would answer a route for `capability`
     /// now: listed in the daemon's catalog with the claim, ready, and
     /// verified by their launch nonce ([`ready_participants`]).
@@ -736,19 +740,21 @@ async fn describe<H: Host>(host: &H, unreadable: &AtomicBool) -> Result<Vec<u8>,
         .map(|(kind, _)| (*kind).to_owned())
         .collect();
     if !ref_kinds.is_empty() {
-        let version = if let Some(db) = host.context_db() {
+        let compatibility = if let Some(db) = host.context_db() {
             super::source::blocking(&db, |conn| {
-                crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
+                crate::context_db::schema_compatibility(conn).map_err(|error| error.to_string())
             })
             .await
             .map_err(|error| error.message)
         } else {
             Err("mc.db is not open".into())
         };
-        let ready = match version {
-            Ok(version) => {
+        let ready = match compatibility {
+            Ok((_, status)) => {
                 unreadable.store(false, Ordering::Relaxed);
-                version == i64::from(crate::context_db::SCHEMA_VERSION)
+                // Still declare the kinds we own. Otherwise a move could
+                // succeed without this module and silently miss its history.
+                status.can_serve()
             }
             Err(reason) => {
                 if !unreadable.swap(true, Ordering::Relaxed) {

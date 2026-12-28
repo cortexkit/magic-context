@@ -1,0 +1,83 @@
+//! Compatibility with newer stores, using the shared cortexkit-store mark.
+
+use rusqlite::{params, Connection};
+
+pub const CONTEXT: &str = "context";
+pub const SESSIONS: &str = "sessions";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Compatibility {
+    Current,
+    Older,
+    AheadUsable,
+    TooNew,
+}
+
+impl Compatibility {
+    /// Readers cannot migrate, so only these two states can serve them.
+    pub fn can_serve(self) -> bool {
+        matches!(self, Self::Current | Self::AheadUsable)
+    }
+}
+
+pub fn compare(conn: &Connection, namespace: &str, found: i64, current: u32) -> Compatibility {
+    match found.cmp(&i64::from(current)) {
+        std::cmp::Ordering::Equal => Compatibility::Current,
+        std::cmp::Ordering::Less => Compatibility::Older,
+        std::cmp::Ordering::Greater => {
+            let needed = conn.query_row(
+                "SELECT version FROM cortexkit_schema_needed WHERE namespace = ?1",
+                [namespace],
+                |row| row.get::<_, u32>(0),
+            );
+            if needed.is_ok_and(|needed| needed <= current) {
+                Compatibility::AheadUsable
+            } else {
+                // Without a readable mark the store is too new to serve.
+                Compatibility::TooNew
+            }
+        }
+    }
+}
+
+/// A versioned step. Harmless is opt-in: old statements must still work and
+/// understand new rows, ignoring the change must be safe, and newer code must
+/// handle rows the older program writes without rerunning the step.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub version: u32,
+    pub harmless: Option<&'static str>,
+}
+
+impl Step {
+    pub const fn needed(version: u32) -> Self {
+        Self {
+            version,
+            harmless: None,
+        }
+    }
+}
+
+pub fn log_ahead(store: &str, current: u32, found: i64) {
+    tracing::info!("{store} was migrated by a newer version ({current} to {found}); this version can go on with it.");
+}
+
+/// Write the mark inside the same transaction as the step and schema version.
+pub fn record_needed(
+    tx: &rusqlite::Transaction<'_>,
+    namespace: &str,
+    version: u32,
+) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cortexkit_schema_needed (
+            namespace TEXT PRIMARY KEY,
+            version INTEGER NOT NULL
+         );",
+    )?;
+    tx.execute(
+        "INSERT INTO cortexkit_schema_needed (namespace, version) VALUES (?1, ?2)
+         ON CONFLICT (namespace) DO UPDATE SET version = excluded.version",
+        params![namespace, version],
+    )?;
+    Ok(())
+}

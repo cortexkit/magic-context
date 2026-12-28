@@ -1,0 +1,66 @@
+use super::*;
+
+#[test]
+fn released_session_steps_keep_their_classifications() {
+    let released = include_str!("../testdata/released-session-steps.txt");
+    let mut actual: String = (1..=8)
+        .map(|version| format!("{version} needed\n"))
+        .collect();
+    for migration in MIGRATIONS {
+        let word = match migration.step.harmless {
+            None => "needed",
+            Some(reason) => {
+                assert!(!reason.trim().is_empty(), "harmless steps need a reason");
+                "harmless"
+            }
+        };
+        actual.push_str(&format!("{} {word}\n", migration.step.version));
+    }
+    assert!(
+        actual.starts_with(released),
+        "released steps changed:\n{actual}"
+    );
+    assert!(MIGRATIONS
+        .windows(2)
+        .all(|pair| pair[0].step.version < pair[1].step.version));
+}
+
+#[test]
+fn session_9_stamps_user_version_and_needed_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    drop(Store::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version=8;
+         DELETE FROM cortexkit_schema_needed;
+         CREATE TRIGGER reject_mark BEFORE INSERT ON cortexkit_schema_needed BEGIN
+             SELECT RAISE(ABORT, 'cannot write mark');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+    let err = Store::open(&path).err().unwrap();
+    assert!(err.contains("cannot write mark"), "{err}");
+    let conn = Connection::open(&path).unwrap();
+    let version = |conn: &Connection| {
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(&conn), 8);
+    conn.execute_batch("DROP TRIGGER reject_mark; DROP TABLE cortexkit_schema_needed;")
+        .unwrap();
+    drop(conn);
+
+    drop(Store::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+    let needed: u32 = conn
+        .query_row(
+            "SELECT version FROM cortexkit_schema_needed WHERE namespace = 'sessions'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(needed, 9);
+}

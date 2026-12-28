@@ -157,6 +157,7 @@ context retire_chats own agent_id,attempts,clause_evidence_rows,discards,fenced_
 context retire_refs own found,ref,ref_kind,seen_at moved chats a retired agent's list names that hold nothing here; refs only
 context retrospective_processed_windows unrelated processed_at,project_path,window_key holds nothing of a chat
 context schema_migrations unrelated applied_at,description,version holds nothing of a chat
+context cortexkit_schema_needed unrelated namespace,version holds only the minimum usable schema version
 context schema_migrations_meta cleared key,value key families are classified in retire::metadata; chat-owned metadata goes, cross-computer install receipts stay, and unknown families are reported
 context session_agent own agent_id,first_seen_at,harness,role,runner,session the agent each chat was stamped for at its Setup; ids only
 context session_facts deleted category,content,created_at,harness,id,session_id,updated_at the session's facts that wait for the summarizer
@@ -187,6 +188,7 @@ sessions app_read_messages deleted at_ms,harness,message_id,ordinal,row,runner,s
 sessions head_murals deleted content_hash,harness,png,runner,session the chat's state, cleared with it
 sessions memory_contexts deleted context,harness,runner,session the chat's state, cleared with it
 sessions owner_command_answers unrelated answer,caller,principal,request_digest,request_id,stored_at,subject answers to owner commands, not keyed by a chat
+sessions cortexkit_schema_needed unrelated namespace,version holds only the minimum usable schema version
 sessions sessions deleted harness,runner,session,state the chat's state, cleared with it
 sessions state_text_refs deleted harness,id,runner,session the chat's state, cleared with it
 sessions state_texts deleted id,text a text no remaining chat refers to goes with the chat

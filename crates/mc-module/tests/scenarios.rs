@@ -3952,9 +3952,34 @@ async fn a_refused_first_head_is_offered_again() {
 #[tokio::test]
 async fn ctx_search_finds_summarized_messages_notes_and_hidden_memories_but_not_what_the_model_sees(
 ) {
-    let dir = scratch("search-tool");
+    search_chat(false).await;
+}
+
+#[tokio::test]
+async fn a_chat_saves_summaries_and_memories_and_searches_ahead_stores() {
+    search_chat(true).await;
+}
+
+async fn search_chat(ahead: bool) {
+    let dir = scratch(if ahead {
+        "search-ahead-stores"
+    } else {
+        "search-tool"
+    });
     ContextDb::create_for_tests(&dir.join(CONTEXT_DB)).unwrap();
     insert_memory(&dir, 1, "Crates use kebab-case naming.");
+    let sessions_path = dir.join("sessions.db");
+    if ahead {
+        drop(Store::open(&sessions_path).unwrap());
+        rusqlite::Connection::open(&sessions_path).unwrap().execute_batch(
+            "ALTER TABLE sessions ADD COLUMN future_data TEXT NOT NULL DEFAULT 'future session';
+             PRAGMA user_version=10;",
+        ).unwrap();
+        ContextDb::open(&dir.join(CONTEXT_DB)).unwrap().with_connection(|conn| conn.execute_batch(
+            "ALTER TABLE compartments ADD COLUMN future_data TEXT NOT NULL DEFAULT 'future summary';
+             INSERT INTO schema_migrations(version, description, applied_at) VALUES (125, 'future column', 0);",
+        ).unwrap());
+    }
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
         id: "pj-test".into(),
@@ -3990,6 +4015,10 @@ async fn ctx_search_finds_summarized_messages_notes_and_hidden_memories_but_not_
         call("ctx_search", json!({"query": "zebra", "from": "2020-02-30"})),
         answer(),
     ]);
+    if ahead {
+        steps.push(call("ctx_memory", json!({"action":"write", "category":"NAMING", "content":"Choose a durable unique name.", "ids":[]})));
+        steps.push(answer());
+    }
     runner.play(&steps).await;
     assert_clean(&runner);
     let outputs = tool_outputs(runner.host(), "ctx_search");
@@ -4053,6 +4082,37 @@ async fn ctx_search_finds_summarized_messages_notes_and_hidden_memories_but_not_
         )
         .unwrap();
     assert_eq!(indexed, 1);
+    if ahead {
+        assert_eq!(
+            tool_outputs(runner.host(), "ctx_memory"),
+            ["Saved memory [ID: 2] in NAMING."]
+        );
+        assert_eq!(
+            mc_module::context_db::live_schema_version(&db).unwrap(),
+            125
+        );
+        let summary: String = db
+            .query_row(
+                "SELECT future_data FROM compartments WHERE session_id='s1' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary, "future summary");
+        let sessions = rusqlite::Connection::open(&sessions_path).unwrap();
+        let version: u32 = sessions
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        let session: String = sessions
+            .query_row(
+                "SELECT future_data FROM sessions WHERE session='s1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(session, "future session");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

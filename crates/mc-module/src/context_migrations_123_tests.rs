@@ -1,4 +1,4 @@
-use crate::context_db::{live_schema_version, ContextDb};
+use crate::context_db::{live_schema_version, rollback_context_124, ContextDb, SCHEMA_VERSION};
 use crate::context_migrations::summary_search_123::*;
 use rusqlite::{Connection, OpenFlags};
 
@@ -16,6 +16,7 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create(&path).unwrap());
+    rollback_context_124(&path).unwrap();
     rollback_context_123(&path).unwrap();
     let old = crate::context_db::open_connection(&path, OpenFlags::default()).unwrap();
     assert_eq!(live_schema_version(&old).unwrap(), 122);
@@ -27,7 +28,7 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
     drop(old);
     let db = ContextDb::open(&path).unwrap();
     db.with_connection(|conn| {
-        assert_eq!(live_schema_version(conn).unwrap(), VERSION);
+        assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
         assert_eq!(matches(conn, "olderterm"), 0, "opening did not index old text");
         conn.execute_batch(
             "UPDATE compartments SET p1='changedterm' WHERE id=2;
@@ -79,6 +80,7 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
         );
     });
     drop(db);
+    rollback_context_124(&path).unwrap();
     check_rollback_context_123(&path).unwrap();
     rollback_context_123(&path).unwrap();
     let old = crate::context_db::open_connection(&path, OpenFlags::default()).unwrap();

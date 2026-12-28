@@ -123,8 +123,8 @@ impl fmt::Display for Reason {
 }
 
 pub(crate) struct Health {
-    pub(crate) context_open: bool,
-    pub(crate) sessions_open: bool,
+    pub(crate) context_found_version: Option<i64>,
+    pub(crate) sessions_found_version: Option<u32>,
     pub(crate) session_count: usize,
     /// Chats in memory whose runner reads have been refused for over ten
     /// minutes: how many, and the wall time in ms the oldest refusal began.
@@ -142,10 +142,12 @@ pub(crate) struct Health {
 impl Health {
     pub(crate) fn report(self) -> HealthReport {
         let mut reasons = Vec::new();
-        if !self.context_open {
+        let context_open = self.context_found_version.is_some();
+        let sessions_open = self.sessions_found_version.is_some();
+        if !context_open {
             reasons.push(Reason::ContextDb);
         }
-        if !self.sessions_open {
+        if !sessions_open {
             reasons.push(Reason::SessionsDb);
         }
         if self.bus_unreachable {
@@ -159,26 +161,38 @@ impl Health {
             reasons.push(Reason::DefaultSettings);
         }
 
-        // Store constructors check or set the exact schema versions before
-        // returning a handle. The schema cannot change while ck-mc serves it.
+        let context_supported = crate::context_db::SCHEMA_VERSION;
+        let sessions_supported = crate::store::SCHEMA_VERSION;
         let mut metrics = json!({
             "headline": ["session_count", "bus_connected", "context_db_schema_version", "sessions_db_schema_version", "dreamer_enabled", "settings_source"],
             "session_count": self.session_count,
             "bus_connected": self.bus_connected,
-            "context_db_schema_version": self.context_open.then_some(crate::context_db::SCHEMA_VERSION),
-            "sessions_db_schema_version": self.sessions_open.then_some(crate::store::SCHEMA_VERSION),
+            "context_db_schema_version": context_open.then_some(context_supported),
+            "sessions_db_schema_version": sessions_open.then_some(sessions_supported),
             "dreamer_enabled": self.dreamer_enabled,
             "settings_source": self.settings_source.as_str(),
             "replica_hub_join_divergence": self.join_history_conflict,
             "store": {
-                "opened": self.context_open && self.sessions_open,
-                "context_db_schema_version": self.context_open.then_some(crate::context_db::SCHEMA_VERSION),
-                "sessions_db_schema_version": self.sessions_open.then_some(crate::store::SCHEMA_VERSION),
+                "opened": context_open && sessions_open,
+                "context_db_schema_version": context_open.then_some(context_supported),
+                "sessions_db_schema_version": sessions_open.then_some(sessions_supported),
             },
             "sessions": {"count": self.session_count},
             "dreamer": {"enabled": self.dreamer_enabled},
             "bus": {"connected": self.bus_connected},
         });
+        if let Some(found) = self
+            .context_found_version
+            .filter(|v| *v != i64::from(context_supported))
+        {
+            metrics["context_db_found_version"] = json!(found);
+        }
+        if let Some(found) = self
+            .sessions_found_version
+            .filter(|v| *v != sessions_supported)
+        {
+            metrics["sessions_db_found_version"] = json!(found);
+        }
         #[cfg(feature = "memory-replica")]
         {
             let health = self.replica.as_deref();

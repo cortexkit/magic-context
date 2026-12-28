@@ -99,6 +99,17 @@ pub use crate::run_ends::session_ref;
 /// `prepare {refs, cutId}`.
 pub(crate) async fn prepare<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
+    if let Some(found) = session_schema_mismatch(host) {
+        return Err(prepare_version_mismatch(
+            "sessions.db",
+            i64::from(found),
+            crate::store::SCHEMA_VERSION,
+        ));
+    }
+    let found = context_schema(&db).await?;
+    if found != i64::from(SCHEMA_VERSION) {
+        return Err(prepare_version_mismatch("mc.db", found, SCHEMA_VERSION));
+    }
     let prepared = match cut_each(host, &db, cut, refs).await {
         Ok(prepared) => prepared,
         Err(refusal) => return Err(unfreeze(host, &db, cut, refusal).await),
@@ -133,6 +144,26 @@ pub(crate) async fn prepare<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result
         }),
         after: Vec::new(),
     })
+}
+
+pub(super) fn session_schema_mismatch(host: &impl Host) -> Option<u32> {
+    host.sessions_version()
+        .filter(|found| *found != crate::store::SCHEMA_VERSION)
+}
+
+pub(super) async fn context_schema(db: &Path) -> Result<i64, ErrorBody> {
+    blocking(db, |conn| {
+        crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+fn prepare_version_mismatch(store: &str, found: i64, current: u32) -> ErrorBody {
+    // Prepare may not answer incompatible_version. A retry on a matching
+    // build can go ahead.
+    unavailable(format!(
+        "incompatible_version: {store} is at schema version {found} and this ck-mc reads version {current}; run the ck-mc built for this {store}, then prepare again"
+    ))
 }
 
 /// Resolve every ref and refuse the ones that cannot be cut before
@@ -320,11 +351,7 @@ async fn prepare_one<H: Host>(
     .map_err(snapshot_refusal)?;
     let version = encoded.header.schema_version;
     if version != i64::from(SCHEMA_VERSION) {
-        // `prepare` may not answer incompatible_version; the move can go on
-        // once this machine runs a ck-mc built for its mc.db.
-        return Err(unavailable(format!(
-            "incompatible_version: mc.db is at schema version {version} and this ck-mc reads version {SCHEMA_VERSION}; run the ck-mc built for this mc.db, then prepare again"
-        )));
+        return Err(prepare_version_mismatch("mc.db", version, SCHEMA_VERSION));
     }
     let session_ref = session_ref(session);
     let file = snapshot_file(db, cut, &session_ref);

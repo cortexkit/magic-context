@@ -287,7 +287,38 @@ if present "$store_path"; then
     store_live=$(read_version "$store_path" 'PRAGMA user_version;')
 fi
 echo "$context_name: live=$context_live staged=$context_supported; $store_name: live=$store_live staged=$store_supported"
-((10#$context_supported >= 10#$context_live && 10#$store_supported >= 10#$store_live)) || die "rollback refused: $context_name live=$context_live staged=$context_supported; $store_name live=$store_live staged=$store_supported"
+refuse_rollback() {
+    die "rollback refused: $context_name live=$context_live staged=$context_supported; $store_name live=$store_live staged=$store_supported"
+}
+# Earlier binaries refuse every ahead store even if it carries a mark.
+staged_knows_marks() {
+    [[ "$context_name" == mc.db && "$store_name" == sessions.db ]] &&
+        ((10#$context_supported >= 124 && 10#$store_supported >= 9))
+}
+check_live_need() {
+    local path=$1 namespace=$2 fence=$3 force_copy=${4:-0} usable
+    usable=$(read_version "$path" "SELECT CASE WHEN typeof(version) = 'integer' AND version BETWEEN 0 AND 4294967295 AND version <= $((10#$fence)) THEN 1 ELSE 0 END FROM cortexkit_schema_needed WHERE namespace = '$namespace' LIMIT 1;" "$force_copy" 2>/dev/null) || return 1
+    [[ "$usable" == 1 ]]
+}
+if ((10#$context_supported < 10#$context_live || 10#$store_supported < 10#$store_live)); then
+    staged_knows_marks || refuse_rollback
+    if ((10#$context_live > 10#$context_supported)); then
+        if [[ -n "$adopt_from" ]]; then
+            check_live_need "$adopt_from" context "$context_supported" 1 || refuse_rollback
+        else
+            check_live_need "$context_path" context "$context_supported" || refuse_rollback
+        fi
+    fi
+    if ((10#$store_live > 10#$store_supported)); then
+        check_live_need "$store_path" sessions "$store_supported" || refuse_rollback
+    fi
+    if ((10#$context_live > 10#$context_supported)); then
+        echo "$context_name: live schema $context_live is ahead of staged $context_supported, but the staged build can use it"
+    fi
+    if ((10#$store_live > 10#$store_supported)); then
+        echo "$store_name: live schema $store_live is ahead of staged $store_supported, but the staged build can use it"
+    fi
+fi
 if [[ "$context_name" == mc.db ]]; then
     if [[ -n "$adopt_from" ]]; then
         ((no_restart == 0)) || die "--no-restart would leave adoption of $adopt_from pending; place and restart together"
@@ -593,7 +624,8 @@ place_with_rename() {
         die "the session store or deployed binary changed during placement; nothing was renamed"
     fi
     if ! store_live=$(read_version "$rename_from" 'PRAGMA user_version;') ||
-        ((10#$store_supported < 10#$store_live)); then
+        { ((10#$store_supported < 10#$store_live)) &&
+            ! { staged_knows_marks && check_live_need "$rename_from" sessions "$store_supported"; }; }; then
         start_original
         die "cannot confirm the stopped session store at $rename_from is compatible with fence $store_supported; nothing was renamed"
     fi

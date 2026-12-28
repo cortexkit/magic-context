@@ -85,6 +85,11 @@ fn windows_doctor_reads_the_context_ledger_without_offering_or_applying_a_fix() 
         [SCHEMA_VERSION + 1],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'context'",
+        [SCHEMA_VERSION + 1],
+    )
+    .unwrap();
     drop(conn);
     let before = fs::read(&path).unwrap();
     for mode in [Mode::Quick, Mode::Full] {

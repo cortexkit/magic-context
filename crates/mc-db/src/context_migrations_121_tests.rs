@@ -86,9 +86,7 @@ fn migration_121_changes_nothing_for_the_chats_a_store_holds() {
     });
 }
 
-/// The check that refuses a newer store compares its version with the one the
-/// build was made for, so each older build refuses this store as this one
-/// refuses the next version.
+/// A step that requires a newer build still prevents an older one serving it.
 #[cfg(test)]
 #[test]
 fn an_older_build_refuses_the_store_and_leaves_it_alone() {
@@ -102,6 +100,11 @@ fn an_older_build_refuses_the_store_and_leaves_it_alone() {
         [later],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'context'",
+        [later],
+    )
+    .unwrap();
     drop(conn);
     let refused = ContextDb::open(&path).err().expect("a newer store");
     assert!(refused.contains(&later.to_string()), "{refused}");
@@ -111,6 +114,7 @@ fn an_older_build_refuses_the_store_and_leaves_it_alone() {
         .unwrap();
     set(&conn, ("broca", "new"), &StorageName::own("pi", "chat")).unwrap();
     drop(conn);
+    crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();
     rollback_context_122(&path).unwrap();
     for rollback in [check_rollback_context_121, rollback_context_121] {

@@ -32,7 +32,7 @@ fn migration_122_adds_the_table_a_fresh_store_has() {
     db.with_connection(|conn| {
         assert_eq!(
             live_schema_version(conn).unwrap(),
-            super::super::summary_search_123::VERSION
+            i64::from(super::super::SCHEMA_VERSION)
         );
         assert_eq!(schema(conn), schema(&ContextDb::fresh_in_memory()));
         let rows: i64 = conn

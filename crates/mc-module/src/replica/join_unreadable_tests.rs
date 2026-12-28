@@ -83,8 +83,8 @@ mod health {
         let replica = super::super::health::Health::new(Arc::new(gate));
         replica.refresh(&computer.db);
         crate::health::Health {
-            context_open: true,
-            sessions_open: true,
+            context_found_version: Some(i64::from(crate::context_db::SCHEMA_VERSION)),
+            sessions_found_version: Some(crate::store::SCHEMA_VERSION),
             session_count: 0,
             refused_reads: None,
             dreamer_enabled: false,

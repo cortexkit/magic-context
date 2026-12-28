@@ -238,6 +238,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-123", Command::Root, "Prepare a context store for a build without summary word search.")
     },
+    Rollback124 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 124 to 123. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Removes two indexes and the compatibility mark, but no chat data. Run it before rollback-context-123 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-124", Command::Root, "Prepare a context store for a build without the indexes on the summarizer's attempts.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[
@@ -311,6 +322,7 @@ commands! {
     PrintTemplates => Spec::probe(PRINT_TEMPLATES, "Print reminder template IDs and digests."),
     Version => Spec::probe("--version", "Print the binary version and build commit."),
     PrintFences => Spec::probe("--print-fences", "Print the supported mc.db and sessions.db schema versions."),
+    PrintStoreNeeds => Spec::probe("--print-store-needs", "Print the highest migration each store needs a program to know."),
     PrintToolPins => Spec::probe("--print-tool-pins", "Print supported tool schema pins."),
     Causes => Spec::probe("--causes", "Print the published list of causes for apps."),
     Manifest => Spec::probe("--manifest", "Print the daemon registration manifest as JSON, without the launch-bound nonce source."),

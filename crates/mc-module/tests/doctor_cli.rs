@@ -188,6 +188,11 @@ fn startup_schema_refusals_leave_no_sidecars_for_the_next_doctor_check() {
         let conn = open_connection(&h.context(), Default::default()).unwrap();
         if too_new {
             conn.execute("INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future schema', 0)", [mc_module::context_db::SCHEMA_VERSION + 1]).unwrap();
+            conn.execute(
+                "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'context'",
+                [mc_module::context_db::SCHEMA_VERSION + 1],
+            )
+            .unwrap();
         } else {
             // The serving opener rejects a ledger with no migrations, which
             // reports version zero regardless of the rest of the fixture.
@@ -265,6 +270,11 @@ fn an_immutable_check_reads_the_ledger_without_creating_or_changing_files() {
         [mc_module::context_db::SCHEMA_VERSION + 1],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'context'",
+        [mc_module::context_db::SCHEMA_VERSION + 1],
+    )
+    .unwrap();
     drop(conn);
     let before = snapshot(h.root.path());
     let findings = h.check();
@@ -317,6 +327,12 @@ fn a_live_session_wal_warns_that_the_header_version_may_be_stale() {
     let new_version = mc_module::store::SCHEMA_VERSION + 1;
     writer
         .pragma_update(None, "user_version", new_version)
+        .unwrap();
+    writer
+        .execute(
+            "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'sessions'",
+            [new_version],
+        )
         .unwrap();
     let findings = h.check();
     let items = findings.findings();

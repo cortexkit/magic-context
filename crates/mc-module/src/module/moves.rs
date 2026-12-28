@@ -365,6 +365,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
         self.inner.db.as_ref().map(|db| db.path.clone())
     }
 
+    fn sessions_version(&self) -> Option<u32> {
+        self.inner
+            .store
+            .as_ref()
+            .map(|store| store.found_schema_version)
+    }
+
     async fn ready_participants(&self, capability: &str) -> Result<Vec<String>, String> {
         self.inner.client.ready_participants(capability).await
     }

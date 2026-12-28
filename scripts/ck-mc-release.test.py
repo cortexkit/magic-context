@@ -28,6 +28,7 @@ VERSION = "1.0.0-alpha3"
 TAG = "ck-mc-v1.0.0-alpha3"
 REPORT = f"ck-mc 1.0.0-alpha3 ({SHA})"
 FENCES = "mc.db=401 sessions.db=23"
+NEEDS = "mc.db=399 sessions.db=22"
 DOC_NAMES = ("module-magic-context.md", "module-magic-context.md.sha256")
 CAUSE_NAMES = ("causes-magic-context.json", "causes-magic-context.json.sha256")
 CAUSES = '{\n  "owner": "magic-context",\n  "codes": [],\n  "about": "Can’t read."\n}\n'
@@ -105,6 +106,7 @@ class ReleaseTests(unittest.TestCase):
 case "$1" in
   --version) printf '%s\\n' '{REPORT}' ;;
   --print-fences) printf '%s\\n' '{FENCES}' ;;
+  --print-store-needs) printf '%s\\n' '{NEEDS}' ;;
   --causes) printf '%s' '{CAUSES}' ;;
   *) exit 99 ;;
 esac
@@ -126,6 +128,7 @@ esac
         probe = json.loads((built / "ck-mc-linux-x64.probe.json").read_text(encoding="utf-8"))
         self.assertEqual(probe["reports"], REPORT)
         self.assertEqual(probe["fences"], FENCES)
+        self.assertEqual(probe["needs"], NEEDS)
         self.assertEqual(probe["causes"], CAUSES)
         self.assertTrue(sidecar.is_file())
 
@@ -153,7 +156,7 @@ esac
             sha = release.digest(path)
             path.with_suffix(".zip.sha256").write_bytes(f"{sha}  {name}\n".encode("ascii"))
             path.with_suffix(".probe.json").write_text(json.dumps({
-                "sha256": sha, "reports": REPORT, "fences": FENCES, "causes": CAUSES,
+                "sha256": sha, "reports": REPORT, "fences": FENCES, "needs": NEEDS, "causes": CAUSES,
             }), encoding="utf-8")
         return built
 
@@ -165,7 +168,7 @@ esac
         self.assertEqual(json.loads((output / "release-manifest.json").read_text(encoding="utf-8")), {
             "requires_core": "0.25.47",
             "binaries": {"ck-mc": {"reports": REPORT}},
-            "stores": {"mc.db": 401, "sessions.db": 23},
+            "stores": {"mc.db": 399, "sessions.db": 22},
             "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
         })
 
@@ -187,6 +190,8 @@ esac
         path = built / "ck-mc-windows-arm64.probe.json"
         probe = json.loads(path.read_text(encoding="utf-8"))
         for field, value, message in (("fences", "mc.db=401 sessions.db=24", "store fences disagree"),
+                                      ("needs", "mc.db=399 sessions.db=23", "store needs disagree"),
+                                      ("needs", "mc.db=402 sessions.db=22", "exceeds supported schema"),
                                       ("sha256", "a" * 64, "does not match"),
                                       ("reports", REPORT.replace(SHA, "b" * 40), "probe version does not match")):
             with self.subTest(field=field):
@@ -479,18 +484,20 @@ class MacOSReleaseTests(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(program.stat().st_mode), 0o755)
                     calls.append((command[1], app))
                     return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n",
+                            "--print-store-needs": NEEDS + "\n",
                             "--causes": CAUSES.encode("utf-8")}[command[1]]
 
                 with patch.object(release.subprocess, "run", side_effect=signcheck), patch.object(
                     release.subprocess, "check_output", side_effect=probe
                 ):
                     self.verify()
-                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences", "--causes"])
+                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences", "--print-store-needs", "--causes"])
                 self.assertEqual(len({app for _, app in calls}), 1)
                 self.assertTrue(self.archive.with_suffix(".zip.sha256").is_file())
                 record = json.loads(self.archive.with_suffix(".probe.json").read_text(encoding="utf-8"))
                 self.assertEqual(record["reports"], REPORT)
                 self.assertEqual(record["fences"], FENCES)
+                self.assertEqual(record["needs"], NEEDS)
                 self.assertEqual(record["causes"], CAUSES)
 
     def assert_zip_rejected(self, reason):
@@ -590,7 +597,7 @@ class WindowsReleaseTests(unittest.TestCase):
 
                 def probe(program, flag):
                     events.append((flag, program))
-                    return {"--version": REPORT, "--print-fences": FENCES}[flag]
+                    return {"--version": REPORT, "--print-fences": FENCES, "--print-store-needs": NEEDS}[flag]
 
                 def causes(command, **_kwargs):
                     self.assertEqual(command[1:], ["--causes"])
@@ -603,7 +610,7 @@ class WindowsReleaseTests(unittest.TestCase):
                     release.subprocess, "check_output", side_effect=causes
                 ):
                     self.verify(arch)
-                self.assertEqual([flag for flag, _ in events], ["imports", "--version", "--print-fences", "--causes"])
+                self.assertEqual([flag for flag, _ in events], ["imports", "--version", "--print-fences", "--print-store-needs", "--causes"])
                 self.assertEqual(len({program for _, program in events}), 1)
                 self.assertTrue((self.assets / f"ck-mc-windows-{arch}.zip.sha256").is_file())
                 self.assertTrue((self.assets / f"ck-mc-windows-{arch}.probe.json").is_file())

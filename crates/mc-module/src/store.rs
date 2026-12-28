@@ -268,6 +268,7 @@ pub(crate) type SaveFence = Box<dyn Fn(&SessionRef) -> bool + Send + Sync>;
 pub(crate) const SAVE_FENCED: &str = "save_fenced";
 
 pub struct Store {
+    pub(crate) found_schema_version: u32,
     /// Saving before a view is handed to the runner and after the notice job
     /// often writes identical state. Keep one successful value, not an unbounded
     /// per-session cache, so the second call need not encode or write it again.
@@ -402,8 +403,39 @@ fn clear_rows(connection: &mut Connection, key: &SessionRef) -> Result<u64, Stri
 /// keeps each view decision in its own `view_decisions` row, replacing the
 /// one list per session in `app_read_decisions`. Version 8 saves app message
 /// rows in a compact binary form and drops `app_read_summaries`: the app
-/// reads take a session's summaries from `mc.db`.
-pub const SCHEMA_VERSION: u32 = 8;
+/// reads take a session's summaries from `mc.db`. Version 9 introduces the
+/// compatibility mark; it changes no session rows.
+pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].step.version;
+
+use mc_db::schema_compat::{self, Compatibility, Step};
+
+struct Migration {
+    step: Step,
+    sql: &'static str,
+}
+
+// Schemas through 8 are always needed and are built by the legacy initializer.
+const MIGRATIONS: &[Migration] = &[Migration {
+    step: Step::needed(9),
+    sql: "SELECT 1;",
+}];
+
+pub fn store_needed_version() -> u32 {
+    MIGRATIONS
+        .iter()
+        .rev()
+        .find(|migration| migration.step.harmless.is_none())
+        .map_or(8, |migration| migration.step.version)
+}
+
+pub(crate) fn serving_compatibility(conn: &Connection, found: u32) -> Compatibility {
+    schema_compat::compare(
+        conn,
+        schema_compat::SESSIONS,
+        i64::from(found),
+        SCHEMA_VERSION,
+    )
+}
 
 /// How long the record of a view ck-mc built is kept: the apps explain a
 /// prompt rewrite from it for this long after the view was offered.
@@ -779,17 +811,20 @@ impl Store {
         Self::open_with_maintenance(path, false)
     }
 
-    fn open_with_maintenance(path: &Path, prune: bool) -> Result<Self, String> {
+    fn open_with_maintenance(path: &Path, serving: bool) -> Result<Self, String> {
         let lease = lock_store(path, false)?;
         let connection = open_sessions_file(path)
             .map_err(|error| format!("store {}: {error}", path.display()))?;
         #[cfg(test)]
         let connection =
             crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
+        let mut connection = connection;
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("store {}: {error}", path.display()))?;
-        if version > SCHEMA_VERSION {
+        let ahead_usable =
+            serving && serving_compatibility(&connection, version) == Compatibility::AheadUsable;
+        if version > SCHEMA_VERSION && !ahead_usable {
             return Err(format!(
                 "store_too_new: {} has schema version {version}; this ck-mc supports {SCHEMA_VERSION}",
                 path.display()
@@ -808,10 +843,20 @@ impl Store {
             .busy_timeout(Duration::ZERO)
             .map_err(|error| error.to_string())?;
         connection
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        if ahead_usable {
+            prune_view_decisions(&connection, crate::app_read::now_ms())
+                .map_err(|error| format!("store {}: {error}", path.display()))?;
+            schema_compat::log_ahead("sessions.db", SCHEMA_VERSION, i64::from(version));
+            return Ok(Self::from_connection(path, connection, lease, version));
+        }
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        tx
             .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 BEGIN IMMEDIATE;
-                 CREATE TABLE IF NOT EXISTS sessions (
+                "CREATE TABLE IF NOT EXISTS sessions (
                      runner TEXT NOT NULL,
                      harness TEXT NOT NULL,
                      session TEXT NOT NULL,
@@ -845,7 +890,7 @@ impl Store {
                  );",
             )
             .map_err(|error| format!("store {}: {error}", path.display()))?;
-        connection
+        tx
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS state_texts (id TEXT PRIMARY KEY, text TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS state_text_refs (runner TEXT,harness TEXT,session TEXT,id TEXT,PRIMARY KEY(runner,harness,session,id));
@@ -853,41 +898,53 @@ impl Store {
             )
             .map_err(|error| error.to_string())?;
         if version < 4 {
-            crate::store_text::migrate(&connection)?;
+            crate::store_text::migrate(&tx)?;
         }
-        connection
-            .execute_batch(crate::app_read::persistence::SCHEMA)
+        tx.execute_batch(crate::app_read::persistence::SCHEMA)
             .map_err(|error| error.to_string())?;
         if version < 7 {
-            connection
-                .execute_batch(LEGACY_DECISIONS_SCHEMA)
+            tx.execute_batch(LEGACY_DECISIONS_SCHEMA)
                 .map_err(|error| error.to_string())?;
         }
-        connection
-            .execute_batch(VIEW_DECISIONS_SCHEMA)
+        tx.execute_batch(VIEW_DECISIONS_SCHEMA)
             .map_err(|error| error.to_string())?;
         if version < 5 {
-            connection.execute_batch("CREATE TABLE IF NOT EXISTS app_read_snapshots (runner TEXT NOT NULL,harness TEXT NOT NULL,session TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(runner,harness,session));").map_err(|error|error.to_string())?;
-            crate::app_read::persistence::migrate(&connection)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS app_read_snapshots (runner TEXT NOT NULL,harness TEXT NOT NULL,session TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(runner,harness,session));").map_err(|error|error.to_string())?;
+            crate::app_read::persistence::migrate(&tx)?;
         }
         if version < 7 {
-            migrate_view_decisions(&connection)?;
+            migrate_view_decisions(&tx)?;
         }
         if version < 8 {
-            crate::app_read::persistence::migrate_compact_rows(&connection)?;
+            crate::app_read::persistence::migrate_compact_rows(&tx)?;
         }
-        if prune {
-            prune_view_decisions(&connection, crate::app_read::now_ms())
+        if serving {
+            prune_view_decisions(&tx, crate::app_read::now_ms())
                 .map_err(|error| format!("store {}: {error}", path.display()))?;
         }
-        connection
-            .execute_batch(OWNER_ANSWERS_SCHEMA)
+        tx.execute_batch(OWNER_ANSWERS_SCHEMA)
             .map_err(|error| error.to_string())?;
-        connection
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
-            .and_then(|()| connection.execute_batch("COMMIT;"))
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
-        Ok(Self::from_connection(path, connection, lease))
+        let migrate = || -> rusqlite::Result<()> {
+            for migration in MIGRATIONS.iter().filter(|m| m.step.version > version) {
+                tx.execute_batch(migration.sql)?;
+                if migration.step.harmless.is_none() {
+                    schema_compat::record_needed(
+                        &tx,
+                        schema_compat::SESSIONS,
+                        migration.step.version,
+                    )?;
+                }
+                tx.pragma_update(None, "user_version", migration.step.version)?;
+            }
+            tx.commit()
+        };
+        migrate().map_err(|error| format!("store {}: {error}", path.display()))?;
+        Ok(Self::from_connection(
+            path,
+            connection,
+            lease,
+            SCHEMA_VERSION,
+        ))
     }
 
     /// Open an already initialized store for an offline translated move.
@@ -912,11 +969,17 @@ impl Store {
         if version != SCHEMA_VERSION {
             return Err(format!("move_store_version_mismatch: {} has schema version {version}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
         }
-        Ok(Self::from_connection(path, connection, lease))
+        Ok(Self::from_connection(path, connection, lease, version))
     }
 
-    fn from_connection(path: &Path, connection: Connection, lease: std::fs::File) -> Self {
+    fn from_connection(
+        path: &Path,
+        connection: Connection,
+        lease: std::fs::File,
+        found_schema_version: u32,
+    ) -> Self {
         Self {
+            found_schema_version,
             last_saved: Mutex::new(None),
             app_read: None,
             text_cache: Mutex::new(Default::default()),
@@ -2665,6 +2728,10 @@ mod view_decisions_tests;
 #[cfg(test)]
 #[path = "store_save_tests.rs"]
 mod save_tests;
+
+#[cfg(test)]
+#[path = "store_marked_tests.rs"]
+mod marked_tests;
 
 /// The timed message `near` asks for among the times a session saved for the
 /// messages its transcript index let go (`app_read_message_index` in

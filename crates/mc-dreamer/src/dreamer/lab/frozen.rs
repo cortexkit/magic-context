@@ -27,9 +27,9 @@ pub(super) fn open(path: &Path) -> Result<Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(|e| format!("opening the frozen store read-only: {e}"))?;
-    let version = crate::context_db::live_schema_version(&conn)
+    let (version, status) = crate::context_db::schema_compatibility(&conn)
         .map_err(|e| format!("frozen store schema: {e}"))?;
-    if version != i64::from(crate::context_db::SCHEMA_VERSION) {
+    if !status.can_serve() {
         return Err(format!(
             "frozen store schema is {version}; this build reads {}",
             crate::context_db::SCHEMA_VERSION
@@ -629,4 +629,27 @@ fn lab_search_interrupts_sql_and_keeps_the_connection_usable() {
         .query_row("SELECT 7", [], |row| row.get::<_, i64>(0))
         .unwrap();
     assert_eq!(value, 7);
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_reader_accepts_ahead_store_only_with_a_readable_mark() {
+    use crate::context_db::{ContextDb, SCHEMA_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    let db = ContextDb::create(&path).unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+            [SCHEMA_VERSION + 1],
+        ).unwrap();
+    });
+    drop(db);
+    assert!(open(&path).is_ok());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM cortexkit_schema_needed", [])
+        .unwrap();
+    drop(conn);
+    assert!(open(&path).err().unwrap().contains("frozen store schema"));
 }

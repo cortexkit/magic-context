@@ -2011,6 +2011,9 @@ mod moved_numbers_move_tests;
 #[path = "moved_surfaces_tests.rs"]
 mod moved_surfaces_tests;
 
+#[path = "marked_store_move_tests.rs"]
+mod marked_store_move_tests;
+
 #[path = "receiver_app_read_tests.rs"]
 mod app_read_tests;
 

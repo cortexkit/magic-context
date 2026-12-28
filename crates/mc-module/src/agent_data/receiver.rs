@@ -260,6 +260,18 @@ pub(crate) async fn import<H: Host>(
     source_cut: Option<&str>,
 ) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
+    if let Some(found) = super::source::session_schema_mismatch(host) {
+        let current = crate::store::SCHEMA_VERSION;
+        return Err(ErrorBody::with_typed_detail(
+            Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
+                format!("sessions.db/{found}"),
+                format!("sessions.db/{current}"),
+            )),
+            format!(
+                "sessions.db is at schema version {found}; this ck-mc writes version {current}."
+            ),
+        ));
+    }
     let result = stage_each(host, &db, cut, refs, source_cut).await;
     if result.is_err() {
         // Nothing is recorded for a refused import, so its files are
@@ -1020,6 +1032,17 @@ pub(crate) async fn activate<H: Host>(
     request: String,
 ) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
+    if let Some(found) = super::source::session_schema_mismatch(host) {
+        return Err(activation_version_mismatch(
+            "sessions.db",
+            i64::from(found),
+            crate::store::SCHEMA_VERSION,
+        ));
+    }
+    let found = super::source::context_schema(&db).await?;
+    if found != i64::from(SCHEMA_VERSION) {
+        return Err(activation_version_mismatch("mc.db", found, SCHEMA_VERSION));
+    }
     let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
     let mut staged = Vec::new();
     let mut activating = Vec::new();
@@ -1157,6 +1180,12 @@ pub(crate) async fn activate<H: Host>(
         after,
         ..Done::reply(&EmptyReply::new())
     })
+}
+
+fn activation_version_mismatch(store: &str, found: i64, current: u32) -> ErrorBody {
+    unavailable(format!(
+        "incompatible_version: {store} is at schema version {found}; this ck-mc writes version {current}."
+    ))
 }
 
 async fn compare_finished(

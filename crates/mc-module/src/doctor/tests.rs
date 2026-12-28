@@ -223,6 +223,11 @@ fn context_too_new_uses_the_ledger_not_the_header() {
         [SCHEMA_VERSION + 1],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'context'",
+        [SCHEMA_VERSION + 1],
+    )
+    .unwrap();
     drop(conn);
     assert_eq!(stores::header(&f.data(), CONTEXT_DB).unwrap(), Some(0));
     let evidence = expect(&f.findings(), "store.context.too_new", Severity::Error);
@@ -279,6 +284,11 @@ fn session_headers_before_and_after_migration_and_above_the_fence() {
     let conn = Connection::open(path).unwrap();
     let newer = crate::store::SCHEMA_VERSION + 1;
     conn.pragma_update(None, "user_version", newer).unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'sessions'",
+        [newer],
+    )
+    .unwrap();
     drop(conn);
     assert_eq!(stores::header(&f.data(), SESSION_DB).unwrap(), Some(newer));
     let findings = f.findings();
@@ -295,6 +305,30 @@ fn session_headers_before_and_after_migration_and_above_the_fence() {
     assert!(!serde_json::to_string(session_finding)
         .unwrap()
         .contains(SESSION_DB));
+}
+
+#[test]
+fn ahead_usable_stores_are_fine_and_doctor_names_both_versions() {
+    let f = Fixture::healthy();
+    f.context().execute(
+        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future column', 0)",
+        [SCHEMA_VERSION + 1],
+    ).unwrap();
+    let session_next = crate::store::SCHEMA_VERSION + 1;
+    Connection::open(f.data.join(SESSION_DB))
+        .unwrap()
+        .pragma_update(None, "user_version", session_next)
+        .unwrap();
+    let findings = f.findings();
+    for (id, current) in [
+        ("store.context.ahead_usable", SCHEMA_VERSION),
+        ("store.sessions.ahead_usable", crate::store::SCHEMA_VERSION),
+    ] {
+        let evidence = expect(&findings, id, Severity::Info);
+        assert_eq!(evidence["found_version"], (current + 1).to_string());
+        assert_eq!(evidence["supported_version"], current.to_string());
+    }
+    assert_eq!(findings.len(), 2, "{findings:?}");
 }
 
 #[test]
