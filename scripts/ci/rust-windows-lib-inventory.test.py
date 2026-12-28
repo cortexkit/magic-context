@@ -371,8 +371,8 @@ def downloaded_archive_fixture(checkout, env, stub):
     archive = checkout / "ci-windows-rust-lib"
     archive.mkdir()
     target = env["MC_WINDOWS_TARGET"]
-    stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
-    stub("mc-db.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-db"\nprintf "running 1 test\\n"\n')
+    stub("mc_module-0a1b2c3d4e5f6071.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
+    stub("mc_db-0a1b2c3d4e5f6071.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-db"\nprintf "running 1 test\\n"\n')
     (archive / "cargo-nextest.exe").write_text('''#!/usr/bin/env bash
 set -euo pipefail
 test "$1" = nextest
@@ -393,7 +393,7 @@ while (( $# > 0 )); do
 done
 if [[ $subcommand == list ]]; then
     printf '{"rust-suites":{"mc-base":{},"mc-ports":{},"mc-search":{},"mc-module":{"binary-path":"%s"},"mc-db":{"binary-path":"%s"}}}\\n' \
-        "$(command -v mc-module.exe)" "$(command -v mc-db.exe)"
+        "$(command -v mc_module-0a1b2c3d4e5f6071.exe)" "$(command -v mc_db-0a1b2c3d4e5f6071.exe)"
 fi
 if [[ $subcommand == run ]]; then
     test -z "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-}"
@@ -405,7 +405,7 @@ if [[ $subcommand == run ]]; then
     test "$LOCALAPPDATA" = "$HOME/local"
     test "$APPDATA" = "$HOME/roaming"
     cd "$GITHUB_WORKSPACE/crates/mc-module"
-    mc-module.exe
+    mc_module-0a1b2c3d4e5f6071.exe
 fi
 ''')
     (archive / "archive.tar.zst").write_bytes(b"mock archive")
@@ -419,6 +419,26 @@ fi
 
 
 class FreshCheckoutTests(unittest.TestCase):
+    def test_each_library_runs_only_in_the_folder_of_its_own_crate(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout, env, stub = windows_fixture(root, Path(scratch))
+            crates = (checkout / "crates").resolve()
+            env |= {"MC_WINDOWS_TEST_CRATES": str(crates), "MC_WINDOWS_TEST_HOME": scratch}
+            for package in ("mc-base", "mc-db", "mc-ports", "mc-search", "mc-module"):
+                program = package.replace("-", "_") + "-0123456789abcdef.exe"
+                stub(program, 'printf "ran\\n"\n')
+                for folder in ("mc-base", "mc-module"):
+                    with self.subTest(package=package, folder=folder):
+                        result = subprocess.run(
+                            ["bash", str(root / "scripts/ci/rust-windows-home.sh"), "run-test",
+                             str(Path(scratch) / "bin" / program), "--list"],
+                            cwd=crates / folder, env=env, capture_output=True, text=True)
+                        own = folder == package
+                        self.assertEqual((result.returncode, result.stdout), (0, "ran\n") if own else (2, ""), result.stderr)
+                        if not own:
+                            self.assertIn(f"Expected the test working directory {crates / package}", result.stderr)
+
     def test_both_consumers_use_the_archive_without_the_image_compiler(self):
         root = Path(__file__).resolve().parents[2]
         for lane, args in [("part", ["default", "1"]), ("probes", [])]:
