@@ -7,7 +7,7 @@
 /**
  * Built-in keep counts the runtime merges user entries over. Mirrors
  * DEFAULT_PROTECTED_TOOLS in packages/plugin/src/shared/protected-tools-policy.ts
- * and default_protected_tools() in crates/mc-module/src/selection.rs; a parity
+ * and the default settings in crates/mc-ports/src/config/pass_settings.rs; a parity
  * test reads both so the dashboard cannot drift from what the runtime does.
  */
 export const DEFAULT_PROTECTED_TOOLS: Readonly<Record<string, number>> = {

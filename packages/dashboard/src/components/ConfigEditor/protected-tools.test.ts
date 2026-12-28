@@ -65,7 +65,7 @@ describe("protected tools editor", () => {
     expect(DEFAULT_PROTECTED_TOOLS).toEqual({ todowrite: 1, ctx_reduce: 3 });
     expect(DEFAULT_PROTECTED_TOOLS).toEqual({ ...PLUGIN_DEFAULTS });
     const rust = readFileSync(
-      resolve(import.meta.dir, "../../../../../crates/mc-module/src/pass.rs"),
+      resolve(import.meta.dir, "../../../../../crates/mc-ports/src/config/pass_settings.rs"),
       "utf8",
     );
     const body = /protected_tools:\s*BTreeMap::from\(\[([\s\S]*?)\]\)/.exec(rust)?.[1] ?? "";
