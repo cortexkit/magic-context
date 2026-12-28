@@ -70,7 +70,7 @@ use super::gates::{self, AddedClause, ChangedClause, Check, Revision, Verdict};
 use super::text::{
     lifecycle_text_hash, normalize_lifecycle_text, split_memory_clauses, EvidenceBlock,
 };
-use super::{closed_material, stored_text};
+use super::{closed_material, stored_text_sql as stored_text};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::{self, Reader};

@@ -1,17 +1,4 @@
-//! When the texts in the summarizer's send records go.
-//!
-//! A row of `memory_stage_attempts` or `memory_check_attempts` keeps the
-//! whole request, because a second turn whose answer never came is sent again
-//! from it ([`super::turn_two`]). Once the row is settled nothing reads the
-//! request's or the reply's text again, only the small members beside them:
-//! the facts and items a stage carried, the pack and owner it ran for, the
-//! verdicts of a check. So the statement that settles a row also removes its
-//! texts ([`clear_stage`], [`CHECK_REQUEST`]).
-//!
-//! Two kinds of row are cleared later, by a walk in the background
-//! ([`run`]): a failed attempt, whose texts are what explains the failure and
-//! stay [`KEEP_FAILED_MS`], and a row settled by an older build or by the
-//! plugin, whose first turns kept the chunk and the prompt as well.
+//! Background cleanup of texts left in summarizer send records.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,9 +10,7 @@ use serde_json::json;
 use crate::agent_data::{busy::MOVE_RESERVATION, moved::waiting, Journal};
 use crate::context_db::ContextDb;
 
-/// How long the texts of a failed attempt stay readable, counted from the
-/// send: no column says when a row was settled.
-pub(super) const KEEP_FAILED_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+use super::stored_text_sql::{CHECK_REPLY, CHECK_REQUEST, KEEP_FAILED_MS};
 
 /// The metadata keys of the walk's position, one for each table: the last row
 /// it passed.
@@ -35,36 +20,8 @@ const SCAN_ROWS: usize = 200;
 const WRITE_HOLD: Duration = Duration::from_millis(25);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub(super) use crate::context_db::first_turn::clear_stage;
 use crate::context_db::first_turn::{STAGE_REPLY, STAGE_REQUEST};
 
-/// A JSON column without the named members. Anything but JSON text is left as
-/// it is.
-macro_rules! without {
-    ($column:literal, $members:literal) => {
-        concat!(
-            "CASE WHEN typeof(",
-            $column,
-            ") = 'text' AND json_valid(",
-            $column,
-            ") THEN json_remove(",
-            $column,
-            ", ",
-            $members,
-            ") ELSE ",
-            $column,
-            " END"
-        )
-    };
-}
-
-pub(super) const CHECK_REQUEST: &str = without!(
-    "request_json",
-    "'$.prompt', '$.system', '$.input', '$.operands', '$.pairs'"
-);
-/// The verdicts stay: a decision asked for again reads them instead of
-/// sending the check once more.
-const CHECK_REPLY: &str = without!("reply_json", "'$.text', '$.reasoning', '$.messages'");
 /// One table the walk goes through.
 struct Walk {
     table: &'static str,

@@ -7,7 +7,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::stored_text::clear_stage;
+use super::stored_text_sql::clear_stage;
 use crate::summary::reply_object;
 
 /// Appended to the first turn's prompt; the second turn sees it in the

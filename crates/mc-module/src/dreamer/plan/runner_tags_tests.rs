@@ -1,6 +1,6 @@
 use serde_json::{json, Map, Value};
 
-use super::adopted;
+use super::runner_tags::adopted;
 use crate::client::ClientError;
 use crate::dreamer::plan::{plan, Reader, ReaderTool};
 

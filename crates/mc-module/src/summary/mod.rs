@@ -30,6 +30,7 @@ pub mod render;
 pub(crate) mod render_before_line;
 mod reply_object;
 pub mod run;
+pub(crate) mod runner_tags;
 pub(crate) mod stretch;
 pub use stretch::lab as history_lab;
 pub use stretch::mark_stretch_rewrites;

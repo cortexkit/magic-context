@@ -9,8 +9,9 @@
 use cortexkit_role_tool_provider::catalog::composition_digest;
 use serde_json::{json, Map, Value};
 
-use super::WRITING_TAGS;
 use crate::client::ClientError;
+
+pub(crate) const WRITING_TAGS: &[&str] = &["code.edit/v1", "shell.exec/v1"];
 
 /// `plan` with the tags that the runner got, when its refusal names no other
 /// difference. `None` when anything else differs, or when a tag says that the
@@ -54,7 +55,3 @@ pub(crate) fn adopted(
     plan.insert("composition_digest".into(), json!(digest));
     Some(plan)
 }
-
-#[cfg(test)]
-#[path = "runner_tags_tests.rs"]
-mod tests;

@@ -31,7 +31,11 @@
 
 mod provider_wait;
 mod reader;
-pub(crate) mod runner_tags;
+pub(crate) use crate::summary::runner_tags;
+pub(crate) use runner_tags::WRITING_TAGS;
+#[cfg(test)]
+#[path = "plan/runner_tags_tests.rs"]
+mod runner_tags_tests;
 
 pub use reader::Reader;
 
@@ -202,7 +206,6 @@ const WRITING_TOOLS: &[&str] = &[
     "ast_replace",
 ];
 /// Capability tags that say a tool changes files or runs commands.
-const WRITING_TAGS: &[&str] = &["code.edit/v1", "shell.exec/v1"];
 
 /// One tool the reader serves, as the composition lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
