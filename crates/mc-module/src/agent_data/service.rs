@@ -757,32 +757,7 @@ async fn describe<H: Host>(host: &H, unreadable: &AtomicBool) -> Result<Vec<u8>,
     Ok(canonical(&reply))
 }
 
-/// The ids of the modules in `catalog` that claim `capability` and would
-/// answer a route now: `ready`, which is the condition the daemon checks
-/// before it opens a route to a module, and `nonce_verified`, so the module
-/// is the one the daemon launched under that id and not another process
-/// using its name. A module that is stopped or not yet reconnected is not
-/// in the catalog at all.
-pub fn ready_participants(
-    catalog: &[subc_client_rs::CatalogEntry],
-    capability: &str,
-) -> Vec<String> {
-    let mut ids: Vec<String> = catalog
-        .iter()
-        .filter(|entry| {
-            entry.ready
-                && entry.nonce_verified
-                && entry
-                    .capabilities
-                    .as_ref()
-                    .is_some_and(|claims| claims.provides.iter().any(|claim| claim == capability))
-        })
-        .map(|entry| entry.module_id.clone())
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
-}
+pub use mc_ports::runner_capabilities::ready_participants;
 
 /// `status`: the step the cut has reached here, `none` for a cut never seen.
 fn status_reply(journal: &Journal, cut: &str) -> Result<Vec<u8>, ErrorBody> {
