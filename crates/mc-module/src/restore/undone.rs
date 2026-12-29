@@ -5,7 +5,6 @@
 //! can then have been worked, and paid for, on stores that are gone.
 
 use std::fs;
-use std::path::Path;
 
 use cortexkit_restore::folder::{Undone, UNDONE_NAME};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -13,12 +12,13 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use crate::context_db::ContextDb;
 use crate::dreamer::cron;
 
-/// Moves the nightly tasks on and then deletes the file. If the change can't be
-/// saved, the file stays for the next start.
-pub(super) fn settle(folder: &Path, db: &ContextDb, now: impl FnOnce() -> i64) {
+/// Moves the nightly tasks on and then deletes the file. Returns false only
+/// if the tasks are still held back because the new schedule wasn't saved.
+pub(crate) fn settle(db: &ContextDb, now: impl FnOnce() -> i64) -> bool {
+    let folder = super::startup::folder_of(&db.path);
     let undone = Undone::take(folder);
     let (from, until) = match &undone {
-        Ok(None) => return,
+        Ok(None) => return true,
         Ok(Some(undone)) => (time(undone.restored_at_ms), time(undone.undone_at_ms)),
         Err(error) => {
             failed(error);
@@ -29,7 +29,8 @@ pub(super) fn settle(folder: &Path, db: &ContextDb, now: impl FnOnce() -> i64) {
     if let Err(error) = db.with_connection(|conn| {
         crate::sqlite_checkpoint::durable_commits(conn, |conn| skip_worked(conn, from, until))
     }) {
-        return failed(&error);
+        failed(&error);
+        return false;
     }
     let deleted = match undone {
         Ok(Some(undone)) => undone.done().map_err(|error| error.to_string()),
@@ -38,6 +39,7 @@ pub(super) fn settle(folder: &Path, db: &ContextDb, now: impl FnOnce() -> i64) {
     if let Err(error) = deleted {
         failed(&error);
     }
+    true
 }
 
 fn time(ms: u64) -> i64 {

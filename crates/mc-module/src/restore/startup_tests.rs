@@ -692,6 +692,60 @@ fn a_restored_chat_never_names_a_new_reminder_like_an_old_one() {
 }
 
 #[test]
+fn the_reminder_floor_stays_above_the_previous_stores_highest_counter() {
+    let f = Fixture::new();
+    let undo = Fixture::new();
+    let key = SessionRef::new("runner", "opencode2", "already-restored-once");
+    let old_max = i64::MAX as u64 + 100;
+    let other = SessionRef::new("runner", "opencode2", "another-restored-chat");
+    for (path, chat, reminder_counter) in
+        [(f.sessions(), &key, 7), (undo.sessions(), &other, old_max)]
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .save(
+                chat,
+                &Durable {
+                    version: 44,
+                    reminder_counter,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    Restored::write(
+        f.dir(),
+        &Handoff::new(MODULE, vec![])
+            .with_restore_run("rr_counter")
+            .with_undo(undo.dir().to_str().unwrap()),
+        NOW as u64,
+    )
+    .unwrap();
+    let cut = std::panic::catch_unwind(|| {
+        let _ = f.start(NOW, |reached| {
+            if reached == Boundary::SessionsTakenOver {
+                std::panic::panic_any(reached);
+            }
+        });
+    })
+    .unwrap_err();
+    assert_eq!(
+        cut.downcast_ref::<Boundary>(),
+        Some(&Boundary::SessionsTakenOver)
+    );
+    let restored = Store::open(&f.sessions()).unwrap();
+    assert_eq!(restored.load(&key).unwrap().reminder_counter, old_max + 1);
+    drop(restored);
+    let previous = Store::open(&undo.sessions()).unwrap();
+    let mut previous_chat = previous.load(&other).unwrap();
+    previous_chat.reminder_counter += 200;
+    previous.save(&other, &previous_chat).unwrap();
+    drop(previous);
+    let (_, store) = f.start(NOW + 1000, |_| ()).unwrap();
+    assert_eq!(store.load(&key).unwrap().reminder_counter, old_max + 1);
+}
+
+#[test]
 fn a_waiting_wrapup_without_saved_progress_still_records_why_it_stopped() {
     let f = Fixture::new();
     let store = Store::open(&f.sessions()).unwrap();

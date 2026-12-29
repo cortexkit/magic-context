@@ -1,28 +1,63 @@
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
 
 const REASON: &str = "Interrupted when this computer restored a backup.";
 
-pub(super) fn take_over(db: &ContextDb, key: &str, now: i64) -> rusqlite::Result<bool> {
+pub(super) fn take_over(
+    db: &ContextDb,
+    key: &str,
+    now: i64,
+    previous_reminders: impl FnOnce() -> Option<u64>,
+) -> rusqlite::Result<(bool, u64)> {
     db.with_connection(|conn| {
-        crate::sqlite_checkpoint::durable_commits(conn, |conn| take_over_in(conn, key, now))
+        crate::sqlite_checkpoint::durable_commits(conn, |conn| {
+            take_over_in(conn, key, now, previous_reminders)
+        })
     })
 }
 
-fn take_over_in(conn: &mut Connection, key: &str, now: i64) -> rusqlite::Result<bool> {
+fn take_over_in(
+    conn: &mut Connection,
+    key: &str,
+    now: i64,
+    previous_reminders: impl FnOnce() -> Option<u64>,
+) -> rusqlite::Result<(bool, u64)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute(
-        "INSERT INTO context_store_meta (key, value) VALUES (?1, 'done')
-           ON CONFLICT(key) DO NOTHING",
-        [key],
-    )? == 0
+    let receipt: Option<String> = tx
+        .query_row(
+            "SELECT value FROM context_store_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(floor) = receipt
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok())
     {
         // Re-running with a later clock could skip a regular slot that this
         // restore already chose, so the receipt and changes share a commit.
-        return Ok(false);
+        return Ok((false, floor));
+    }
+    // Older versions left the receipt as "done" and saved only the takeover time.
+    let first_start = if receipt.is_some() {
+        mc_db::restored_notices::taken_over_at(&tx)?
+    } else {
+        now
+    };
+    let first_start = u64::try_from(first_start).unwrap_or_default();
+    let floor =
+        previous_reminders().map_or(first_start, |high| first_start.max(high.saturating_add(1)));
+    tx.execute(
+        "INSERT INTO context_store_meta (key, value) VALUES (?1, ?2)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, floor.to_string()],
+    )?;
+    if receipt.is_some() {
+        tx.commit()?;
+        return Ok((false, floor));
     }
 
     reschedule(&tx, now)?;
@@ -52,7 +87,7 @@ fn take_over_in(conn: &mut Connection, key: &str, now: i64) -> rusqlite::Result<
     // the restored store.
     tx.execute("DELETE FROM dream_locks", [])?;
     tx.commit()?;
-    Ok(true)
+    Ok((true, floor))
 }
 
 fn reschedule(tx: &Connection, now: i64) -> rusqlite::Result<()> {

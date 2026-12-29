@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use cortexkit_restore::answer::codes;
 use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
 use cortexkit_restore::What;
-use mc_db::restored_notices;
 
 use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
@@ -117,11 +116,11 @@ fn open_at_paths(
 ) -> Result<Stores, String> {
     let db = context_store_startup::open(context)?;
     let sessions = store::Store::open(sessions)?;
-    undone::settle(folder_of(context), &db, now);
+    undone::settle(&db, now);
     Ok((db, sessions))
 }
 
-fn folder_of(context: &Path) -> &Path {
+pub(super) fn folder_of(context: &Path) -> &Path {
     context
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -316,13 +315,23 @@ fn finish_at(
         };
         check_stop()?;
         let now = now();
-        if dreams::take_over(&db, &key, now)? {
+        let (taken_over, reminder_floor) = dreams::take_over(&db, &key, now, || {
+            undo.and_then(|undo| {
+                read_only::read(
+                    &undo.join(storage_paths::SESSION_DB),
+                    super::wrapups::reminder_high_water,
+                )
+                .ok()
+                .flatten()
+                .flatten()
+            })
+        })?;
+        if taken_over {
             progress.worked(1, Some(2), What::RECORDS);
         }
         reached(Boundary::ContextTakenOver);
         check_stop()?;
-        let first_start = db.with_connection(|conn| restored_notices::taken_over_at(conn))?;
-        let stopped = store.stop_restored_wrapups(now, first_start)?;
+        let stopped = store.stop_restored_wrapups(now, reminder_floor)?;
         if stopped > 0 {
             progress.worked(2, Some(2), What::CHATS);
         }

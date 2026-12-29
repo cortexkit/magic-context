@@ -143,3 +143,68 @@ fn a_change_that_cannot_be_saved_keeps_the_file_for_the_next_start() {
     start(&f);
     assert_eq!(due(&f), expected(|_, worked| worked.then_some(UNDONE)));
 }
+
+#[tokio::test]
+async fn nightly_rounds_wait_for_the_undo_save_then_resume_without_a_restart() {
+    use std::sync::Arc;
+
+    let f = fixture();
+    leave_file(&f);
+    let conn = Connection::open(f.context()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER blocked BEFORE UPDATE ON dream_schedules
+         BEGIN SELECT RAISE(ABORT, 'schedule write failed'); END;",
+    )
+    .unwrap();
+    let (db, store) = open_at(
+        &f.context(),
+        || Ok(f.sessions()),
+        crate::MODULE_ID,
+        || UNDONE,
+        |_| (),
+    )
+    .unwrap();
+    let client = crate::transport::SubcRunnerClient::new(
+        f.dir().join("not-a-daemon"),
+        Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID)),
+    );
+    let module = crate::module::Module::new(
+        client,
+        crate::pass::Settings::default(),
+        Some(db),
+        Some(store),
+    );
+    let db = module.context_store().unwrap();
+    let engine = module.dreamer_engine().unwrap();
+    let settings = crate::dreamer::engine::Settings::default();
+    assert!(!module.dreamer_round(db, engine, &settings, UNDONE).await);
+    assert!(f.dir().join(UNDONE_NAME).exists());
+    assert_eq!(due(&f), expected(|_, _| None));
+
+    conn.execute_batch("DROP TRIGGER blocked").unwrap();
+    assert!(module.dreamer_round(db, engine, &settings, UNDONE).await);
+    assert!(!f.dir().join(UNDONE_NAME).exists());
+    assert_eq!(due(&f), expected(|_, worked| worked.then_some(UNDONE)));
+}
+
+#[test]
+fn failure_to_remove_the_undo_marker_does_not_hold_nightly_work() {
+    let f = fixture();
+    let (db, _) = open_at(
+        &f.context(),
+        || Ok(f.sessions()),
+        crate::MODULE_ID,
+        || UNDONE,
+        |_| (),
+    )
+    .unwrap();
+    // The marker still needs conservative settlement, but it is not a file
+    // the process can remove with unlink.
+    fs::create_dir(f.dir().join(UNDONE_NAME)).unwrap();
+    assert!(crate::restore::settle_undone(&db, || UNDONE));
+    assert!(f.dir().join(UNDONE_NAME).exists());
+    assert_eq!(
+        due(&f),
+        expected(|due, _| (due <= UNDONE).then_some(UNDONE))
+    );
+}

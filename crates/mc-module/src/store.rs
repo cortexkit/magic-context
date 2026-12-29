@@ -1374,9 +1374,9 @@ impl Store {
     pub(crate) fn stop_restored_wrapups(
         &self,
         now: i64,
-        first_start: i64,
+        reminder_floor: u64,
     ) -> rusqlite::Result<usize> {
-        crate::restore::stop_saved_wrapups(&mut self.lock(), now, first_start)
+        crate::restore::stop_saved_wrapups(&mut self.lock(), now, reminder_floor)
     }
 
     pub(crate) fn with_connection_for_restore<T>(

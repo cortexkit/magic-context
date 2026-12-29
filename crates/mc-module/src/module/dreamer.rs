@@ -32,12 +32,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .dreamer_enabled
                     .store(settings.is_some(), Ordering::Relaxed);
                 let now = now_ms();
-                let recovered = engine.start(&db, now);
-                if let Some(settings) = settings.filter(|_| recovered) {
-                    let checked = module
-                        .learn_dreamer_projects(&db, &engine, &settings, now)
-                        .await;
-                    engine.tick_checked(&db, &module.inner.client, &settings, now, Some(&checked));
+                if let Some(settings) = settings {
+                    module.dreamer_round(&db, &engine, &settings, now).await;
+                } else {
+                    engine.start(&db, now);
                 }
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
@@ -54,6 +52,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             }
         });
         Ok(())
+    }
+
+    pub(crate) async fn dreamer_round(
+        &self,
+        db: &Arc<ContextDb>,
+        engine: &Arc<crate::dreamer::engine::Engine>,
+        settings: &crate::dreamer::engine::Settings,
+        now: i64,
+    ) -> bool {
+        // After undo, the old schedules may still name nights already worked.
+        // Don't let the engine claim them until the adjusted schedule is saved.
+        if !crate::restore::settle_undone(db, || now) || !engine.start(db, now) {
+            return false;
+        }
+        let checked = self.learn_dreamer_projects(db, engine, settings, now).await;
+        engine.tick_checked(db, &self.inner.client, settings, now, Some(&checked));
+        true
     }
 
     pub(super) async fn learn_dreamer_projects(

@@ -39,7 +39,11 @@ fn restored_notices_wait_for_the_night_but_new_notices_do_not() {
             proposal(conn, "old-docs", NOW - 1);
             list(conn, "old-list", "2026-01-01");
         });
-        assert!(dreams::take_over(&db, "restore:run:test", NOW).unwrap());
+        assert!(
+            dreams::take_over(&db, "restore:run:test", NOW, || None)
+                .unwrap()
+                .0
+        );
         db.with_connection(|conn| {
             proposal(conn, "new-docs", NOW + 1);
             list(conn, "new-list", "2027-01-01");

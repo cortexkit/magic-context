@@ -4,13 +4,15 @@ use crate::app_read::summarizer::{Ending, Wrapup};
 
 pub(crate) const REASON: &str = "backup_restored";
 
-/// `first_start` is when this restore was first taken over. It stays the same
-/// when a start that was cut off is repeated.
-pub(crate) fn stop(conn: &mut Connection, now: i64, first_start: i64) -> rusqlite::Result<usize> {
+pub(crate) fn stop(
+    conn: &mut Connection,
+    now: i64,
+    reminder_floor: u64,
+) -> rusqlite::Result<usize> {
     crate::sqlite_checkpoint::durable_commits(conn, |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = stop_in(&tx, now, None)?;
-        renumber_reminders(&tx, first_start)?;
+        renumber_reminders(&tx, reminder_floor)?;
         tx.commit()?;
         Ok(changed)
     })
@@ -18,19 +20,41 @@ pub(crate) fn stop(conn: &mut Connection, now: i64, first_start: i64) -> rusqlit
 
 /// The ids of a chat's reminders end in a number that counts up. The number in
 /// the backup is older than ids that a runner already knows, and it would take
-/// a new reminder with such an id for the old one. Go on from the time of the
-/// restore: no reminder was ever numbered that high before. A chat without a
-/// reminder in the backup may have got its first one since, so it counts, too.
+/// a new reminder with such an id for the old one. The new floor is the
+/// larger of the first startup's timestamp and the previous store's highest
+/// counter plus one.
+/// A chat without a reminder in the backup may have got its first one since.
 /// A repeated start also raises the numbers of this computer's own chats that
 /// were already carried over. That only leaves a gap in them.
-fn renumber_reminders(conn: &Connection, first_start: i64) -> rusqlite::Result<usize> {
+fn renumber_reminders(conn: &Connection, floor: u64) -> rusqlite::Result<usize> {
+    // Compare the unsigned JSON integers as digits to avoid SQLite rounding
+    // counters above its signed integer range to floating point.
     conn.execute(
-        "UPDATE sessions SET state = json_set(state, '$.reminder_counter', ?1)
-          WHERE CASE WHEN json_valid(state) THEN
-            coalesce(json_extract(state, '$.reminder_counter'), 0) < ?1
-           ELSE 0 END",
-        [first_start],
+        "UPDATE sessions SET state = json_set(state, '$.reminder_counter', json(?1))
+         WHERE ?1 != '0' AND CASE WHEN json_valid(state) THEN
+             CASE WHEN json_type(state, '$.reminder_counter') = 'integer'
+                       AND substr(state -> '$.reminder_counter', 1, 1) != '-'
+                  THEN (length(state -> '$.reminder_counter'), state -> '$.reminder_counter')
+                       < (length(?1), ?1)
+                  ELSE 1 END
+             ELSE 0 END",
+        [floor.to_string()],
     )
+}
+
+pub(super) fn reminder_high_water(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    let mut statement = conn.prepare(
+        "SELECT state -> '$.reminder_counter' FROM sessions WHERE
+         CASE WHEN json_valid(state) THEN json_type(state, '$.reminder_counter') = 'integer' END",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut highest = None;
+    while let Some(row) = rows.next()? {
+        if let Ok(counter) = row.get::<_, String>(0)?.parse::<u64>() {
+            highest = highest.max(Some(counter));
+        }
+    }
+    Ok(highest)
 }
 
 pub(super) fn stop_in(

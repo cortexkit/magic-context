@@ -23,7 +23,7 @@ fn restored_keeper_cohorts_cannot_apply_saved_verdicts_at_startup() {
         ).unwrap();
     });
     assert_eq!(recover_started(&db).unwrap().len(), 1);
-    super::dreams::take_over(&db, "restore:run:test", 1_798_286_430_000).unwrap();
+    super::dreams::take_over(&db, "restore:run:test", 1_798_286_430_000, || None).unwrap();
     assert!(recover_started(&db).unwrap().is_empty());
 
     db.with_connection(|db| {

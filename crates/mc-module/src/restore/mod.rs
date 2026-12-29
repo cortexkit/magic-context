@@ -22,6 +22,7 @@ pub use stand_in::StandIn;
 pub use startup::installed_task_kinds;
 pub(crate) use startup::Stopped;
 pub use startup::{open, pending, Pending};
+pub(crate) use undone::settle as settle_undone;
 pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASON};
 
 #[cfg(test)]
