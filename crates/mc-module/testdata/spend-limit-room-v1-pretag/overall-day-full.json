@@ -1,0 +1,91 @@
+{
+  "limit_still_holds": true,
+  "now_ms": 1767340800002,
+  "refused_by": {
+    "limit_nanos": 10000000000,
+    "period": "day",
+    "resets_at_ms": 1767398400000,
+    "scope": "overall",
+    "spent_nanos": 9000000000
+  },
+  "reply": {
+    "result": {
+      "alfonso": {
+        "example-agent": {
+          "day": {
+            "by_computer": {},
+            "estimated_nanos": 0,
+            "held_nanos": 9000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1767398400000,
+            "source": "none"
+          },
+          "month": {
+            "by_computer": {},
+            "estimated_nanos": 0,
+            "held_nanos": 9000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1769904000000,
+            "source": "none"
+          }
+        }
+      },
+      "alfonso_default": {},
+      "at_limit": "refuse",
+      "computers": [],
+      "media": [],
+      "mirror_lag_ms": 2,
+      "overall": {
+        "day": {
+          "by_computer": {},
+          "estimated_nanos": 0,
+          "held_nanos": 9000000000,
+          "limit_nanos": 10000000000,
+          "priced_nanos": 0,
+          "reached": true,
+          "resets_at_ms": 1767398400000
+        },
+        "month": {
+          "by_computer": {},
+          "estimated_nanos": 0,
+          "held_nanos": 9000000000,
+          "priced_nanos": 0,
+          "reached": false,
+          "resets_at_ms": 1769904000000
+        }
+      },
+      "project": {},
+      "sign_in": {
+        "apikey:example": {
+          "day": {
+            "by_computer": {},
+            "estimated_nanos": 0,
+            "held_nanos": 9000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1767398400000
+          },
+          "month": {
+            "by_computer": {},
+            "estimated_nanos": 0,
+            "held_nanos": 9000000000,
+            "priced_nanos": 0,
+            "reached": false,
+            "resets_at_ms": 1769904000000
+          }
+        }
+      },
+      "status_revision": 1767340800002,
+      "synced_at_ms": null,
+      "time_zone": "UTC",
+      "unresolved_unmatched_metered_calls": 0,
+      "when_unreachable": "keep_going"
+    }
+  },
+  "request": {
+    "method": "spend.limits.status",
+    "params": {}
+  }
+}
