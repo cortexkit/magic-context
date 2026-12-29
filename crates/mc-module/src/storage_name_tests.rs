@@ -172,6 +172,7 @@ const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("import/check.rs", "reads the old plugin's own store, which has no mapping"),
     ("import/positions.rs", "reads the old plugin's own store, which has no mapping"),
     ("import/snapshot.rs", "names the old plugin's tables that its damage check reads"),
+    ("app_move/listing.rs", "lists chats in the old plugin's private copy, which has no storage-name mapping"),
     ("import/scan.rs", "reads the old plugin's own store, which has no mapping"),
     ("import/tags.rs", "reads the old plugin's own store, which has no mapping"),
     ("agent_data/moved.rs", "the inventory of what an archive leaves out"),

@@ -107,7 +107,7 @@ impl Fixture {
     }
 
     fn legacy(&self) -> Connection {
-        let conn = Connection::open(&self.old).unwrap();
+        let conn = crate::retire::metadata::test_guard::open(&self.old).unwrap();
         conn.execute_batch(&crate::context_db::FRESH_SCHEMA.replace(":applied_at", "0"))
             .unwrap();
         conn
@@ -120,7 +120,7 @@ impl Fixture {
     }
 
     fn dest(&self) -> Connection {
-        state::write(&self.db.path).unwrap()
+        crate::retire::metadata::test_guard::open(&self.db.path).unwrap()
     }
 
     fn folder(&self, name: &str) -> PathBuf {

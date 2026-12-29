@@ -66,3 +66,9 @@ current store.
   `MC_RECORD_CONTEXT_123` set to the output path. Migration 124 adds two
   local retirement indexes and the compatibility mark, none carried by the
   snapshot.
+- `context-db-124.snapshot`: the same seeded chat in a schema 124 database.
+  Only the schema number in the header changes. Its SHA-256 is the one the
+  release test pinned at schema 124:
+  `bf2bd56f3acd4594d9593c37d26727ead6d837c4cf63e0e7e3e6941ab20288ea`.
+  Run `record_context_124_snapshot` with `MC_RECORD_CONTEXT_124` set to the
+  output path to record it from a schema 124 store.
