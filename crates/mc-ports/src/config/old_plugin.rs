@@ -1028,12 +1028,14 @@ fn losses(user: &Value) -> Vec<Loss> {
     {
         lost.push(Loss::SmartNoteConditions);
     }
-    if user["embedding"]["provider"] == "local"
-        || has(&[
-            "/embedding/local_runtime",
-            "/embedding/local_dtype",
-            "/embedding/fallback_provider",
-        ])
+    // The plugin searched by meaning with its own small model unless another
+    // provider was named. So this is lost without a setting, too, except where
+    // the person had switched the whole plugin off.
+    let embedding = &user["embedding"];
+    if user["enabled"] != false
+        && (embedding["provider"].is_null()
+            || embedding["provider"] == "local"
+            || !embedding["fallback_provider"].is_null())
     {
         lost.push(Loss::LocalEmbedding);
     }

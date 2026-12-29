@@ -94,7 +94,7 @@ fn schema_defaults_do_not_count_as_authored_settings() {
         &[],
     ))
     .unwrap();
-    assert_eq!(result["lost"], json!([]));
+    assert_eq!(result["lost"], json!(["local_embedding"]));
     assert_eq!(result["keys"], json!([]));
     assert!(result.get("plugin").is_none());
     assert!(result["nightly"]
@@ -110,8 +110,27 @@ fn schema_defaults_do_not_count_as_authored_settings() {
     .unwrap();
     assert_eq!(
         result["lost"],
-        json!(["smart_note_conditions", "model_limits"])
+        json!(["smart_note_conditions", "local_embedding", "model_limits"])
     );
+}
+
+#[test]
+fn search_by_meaning_is_lost_unless_another_provider_was_named() {
+    let lost = |embedding: Value| {
+        let user = json!({"embedding": embedding});
+        serde_json::to_value(report(&user, &[]).lost).unwrap() == json!(["local_embedding"])
+    };
+    assert!(lost(Value::Null) && lost(json!({"provider":"local"})));
+    // An endpoint without a provider still ran on the plugin's own model.
+    assert!(lost(json!({"endpoint":"https://example.com/v1"})));
+    assert!(lost(
+        json!({"provider":"synapse","fallback_provider":"local"})
+    ));
+    assert!(!lost(json!({"provider":"openai-compatible"})));
+    assert!(!lost(json!({"provider":"off"})));
+    assert!(!lost(
+        json!({"provider":"openai-compatible","local_dtype":"q8"})
+    ));
 }
 
 #[test]
@@ -203,7 +222,7 @@ fn projects_cannot_choose_summary_models_extensions_or_report_an_unresolved_id()
     .unwrap();
     assert_eq!(result["manages"], "head");
     assert_eq!(result["summaries"], false);
-    assert_eq!(result["lost"], json!(["pi_todo_tool"]));
+    assert_eq!(result["lost"], json!(["local_embedding", "pi_todo_tool"]));
     assert_eq!(result["choices"]["projects"], json!([]));
     assert_eq!(
         result["choices"]["left"],
