@@ -6,17 +6,18 @@ use super::*;
 /// Hand over the view that shows the chat's summaries, when one is due, and
 /// end the switch's wrap-up that waited for it. Nothing happens while a move
 /// holds the chat: whoever moves it owns it, and a wrap-up still waiting is
-/// found again after a move that was called off.
+/// found again after a move that was called off. Returns whether the view's
+/// checkpoint saved the session state.
 pub(super) async fn hand_over<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Inner<C>,
     own: &mpsc::WeakUnboundedSender<Job>,
     session: &mut Session,
     settings: &Settings,
-) {
+) -> bool {
     let key = session.key().clone();
     let gate = inner.journal.gate();
     if !(session.switch_view_pending() || session.switch_view_due()) || gate.check(&key).is_err() {
-        return;
+        return false;
     }
     #[cfg(test)]
     if let Some(hook) = AFTER_GATE_CHECK.with_borrow_mut(Option::take) {
@@ -24,7 +25,7 @@ pub(super) async fn hand_over<C: RunnerClient + Router + Send + Sync + 'static>(
     }
     // Asked on its own: a switch can take its hold right after the check.
     if gate.switch_runs(&key.harness, &key.session) {
-        return;
+        return false;
     }
     // A chat restored from its saved state had no Setup in this process, and
     // only a Setup's reads load the whole memory context: without them the new
@@ -37,7 +38,7 @@ pub(super) async fn hand_over<C: RunnerClient + Router + Send + Sync + 'static>(
     }
     session
         .hand_over_switch_view(inner.client.as_ref(), settings)
-        .await;
+        .await
 }
 
 #[cfg(test)]

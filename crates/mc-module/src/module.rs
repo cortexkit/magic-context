@@ -1494,6 +1494,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 let mut retract_reply = None;
+                let mut mark_reply = None;
                 match job {
                     Job::Stretch(event) => {
                         if let Some(session) = &mut session {
@@ -2073,12 +2074,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .with_spending_owner(route.spend_owner());
                         let config = inner.config.catalog_for_tool_call(root, project);
                         timing.mark("config");
-                        let answer = if !session.serves_tool(&name, &config) {
-                            Err(ModuleError::UnknownTool(name.clone()))
+                        let (answer, undo) = if !session.serves_tool(&name, &config) {
+                            (Err(ModuleError::UnknownTool(name.clone())), None)
                         } else if name == "ctx_memory" && !settings.memory_enabled {
-                            Err(ModuleError::Tool(
-                                "Cross-session memory is disabled for this project.".into(),
-                            ))
+                            (
+                                Err(ModuleError::Tool(
+                                    "Cross-session memory is disabled for this project.".into(),
+                                )),
+                                None,
+                            )
                         } else {
                             if name == "ctx_memory" {
                                 project_packs::ensure(&inner, &route, session, None, &own).await;
@@ -2087,8 +2091,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             let dreamer = (name == "ctx_memory"
                                 && crate::memory_tool::uses_keeper(&input))
                             .then(|| inner.config.keeper_tool_settings());
-                            session
-                                .tool_timed(
+                            let (answer, undo) = session
+                                .tool_with_marks(
                                     inner.client.as_ref(),
                                     &settings,
                                     &name,
@@ -2099,10 +2103,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     },
                                     &mut timing,
                                 )
-                                .await
-                                .map_err(ModuleError::Tool)
+                                .await;
+                            (answer.map_err(ModuleError::Tool), undo)
                         };
-                        let _ = reply.send(answer);
+                        if let Some(undo) = undo.filter(|_| inner.store.is_some()) {
+                            mark_reply = Some((reply, answer, undo));
+                        } else {
+                            let _ = reply.send(answer);
+                        }
                         // After the answer has left, so writing the line
                         // never delays it.
                         if matches!(name.as_str(), "ctx_search" | "ctx_memory") {
@@ -2206,9 +2214,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if may_unblock_stretch {
                     stretches.ordinary_changed();
                 }
+                // A switch can save and offer a view that uses the new marks.
+                // Give the ordinary checkpoint the first chance to save them.
+                let marks_before_switch = mark_reply.is_some()
+                    && session.as_ref().is_some_and(Session::switch_view_pending);
+                let mut marks_saved = false;
+                if let Some(session) = session.as_mut().filter(|_| marks_before_switch) {
+                    #[cfg(test)]
+                    wait_before_worker_save(&held_key).await;
+                    session.refresh_witness();
+                    marks_saved = checkpoint_after_worker_job(session, &mut saved);
+                }
                 if let Some(session) = session.as_mut().filter(|_| publish_app) {
                     if session.switch_view_pending() {
-                        switch_view::hand_over(&inner, &own, session, settings).await;
+                        marks_saved |=
+                            switch_view::hand_over(&inner, &own, session, settings).await;
                     }
                     session.settle_wrapup_status();
                     session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
@@ -2234,19 +2254,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 // A tools-only session has nothing to keep across a restart.
                 #[cfg(test)]
-                {
-                    let hook = {
-                        let mut hook = BEFORE_WORKER_SAVE.lock().unwrap();
-                        if hook.as_ref().is_some_and(|(key, ..)| key == &held_key) {
-                            hook.take()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((_, reached, release)) = hook {
-                        let _ = reached.send(());
-                        let _ = release.await;
-                    }
+                if !marks_before_switch {
+                    wait_before_worker_save(&held_key).await;
                 }
                 if let Some(session) = session.as_mut() {
                     session.refresh_witness();
@@ -2255,24 +2264,24 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     &inner.store,
                     session.as_mut().filter(|session| session.compacting()),
                 ) {
-                    let durable = session.durable();
-                    if saved.as_ref() == Some(&durable) {
-                        session.app_save_decisions();
+                    retry_save = !checkpoint_after_worker_job(session, &mut saved);
+                    marks_saved |= !retry_save;
+                }
+                if let Some((reply, answer, undo)) = mark_reply {
+                    let answer = if marks_saved {
+                        answer
                     } else {
-                        match session.save_state(&durable) {
-                            Ok(()) => {
-                                saved = Some(durable);
-                                retry_save = false;
-                            }
-                            Err(error) => {
-                                retry_save = true;
-                                tracing::warn!(
-                                    %error,
-                                    "ck-mc: session: retrying a durable state save failed"
-                                );
-                            }
+                        // Other changes may still need a later checkpoint, but
+                        // it must not write marks we told the agent to retry.
+                        if let Some(session) = session.as_mut() {
+                            undo.apply(session);
+                            session.app_publish_update(&inner.app_read, false);
                         }
-                    }
+                        Err(ModuleError::Tool(
+                            "The marks were not saved. You can ask again.".into(),
+                        ))
+                    };
+                    let _ = reply.send(answer);
                 }
                 if let Some((mark, reply)) = wrapup_stop_reply {
                     drop(mark);
@@ -2361,14 +2370,50 @@ pub(crate) static WHILE_QUIESCING: std::sync::Mutex<Option<QuiesceHook>> =
 type WorkerSaveGate = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(test)]
-pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Option<WorkerSaveGate>> =
-    std::sync::Mutex::new(None);
+pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Vec<WorkerSaveGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn wait_before_worker_save(held_key: &SessionRef) {
+    let hook = {
+        let mut hooks = BEFORE_WORKER_SAVE.lock().unwrap();
+        hooks
+            .iter()
+            .position(|(key, ..)| key == held_key)
+            .map(|at| hooks.remove(at))
+    };
+    if let Some((_, reached, release)) = hook {
+        let _ = reached.send(());
+        let _ = release.await;
+    }
+}
 
 /// The store reads a cold `wrapup` preview made: its saved row, then the
 /// count and newest of its summaries.
 #[cfg(test)]
 pub(crate) static COLD_PREVIEW_READS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+fn checkpoint_after_worker_job(
+    session: &mut Session,
+    saved: &mut Option<crate::store::Durable>,
+) -> bool {
+    let durable = session.durable();
+    if saved.as_ref() == Some(&durable) {
+        session.app_save_decisions();
+        return true;
+    }
+    match session.save_state(&durable) {
+        Ok(()) => {
+            *saved = Some(durable);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "ck-mc: session: retrying a durable state save failed");
+            false
+        }
+    }
+}
 
 /// Retry a failed end-of-job write before releasing the live session.
 fn retry_checkpoint(

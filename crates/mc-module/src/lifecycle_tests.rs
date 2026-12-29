@@ -2869,6 +2869,155 @@ fn assistant_text(n: u64, name: &str) -> Entry {
 }
 
 #[tokio::test]
+async fn changed_transcript_marks_are_saved_before_the_tool_replies() {
+    let (_, client, mut route, mut setup, settings) = fixture();
+    route.session.session = "mark-receipt".into();
+    let entries = vec![text(1, "task"), assistant_text(2, "old"), text(3, "new")];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let module = crate::module::Module::new(
+        client,
+        settings,
+        None,
+        Some(crate::store::Store::open(&path).unwrap()),
+    );
+    module.setup(route.clone(), setup).unwrap();
+    module.idle_foreground(&route.session).await.unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("CREATE TABLE tool_writes (n); CREATE TRIGGER count_tool_writes AFTER UPDATE ON sessions BEGIN INSERT INTO tool_writes VALUES (1); END;").unwrap();
+    let store = module.serving_store().unwrap();
+    let load = || store.load(&route.session).unwrap();
+
+    for (name, input) in [
+        ("ctx_reduce", serde_json::json!({"drop":"2"})),
+        (
+            "ctx_keep",
+            serde_json::json!({"tags":"2","note":"continue"}),
+        ),
+    ] {
+        let before = load();
+        let (reached, here) = tokio::sync::oneshot::channel();
+        let (release, until) = tokio::sync::oneshot::channel();
+        crate::module::BEFORE_WORKER_SAVE.lock().unwrap().push((
+            route.session.clone(),
+            reached,
+            until,
+        ));
+        let call = module.tool(&route, name, input.clone());
+        tokio::pin!(call);
+        let early = tokio::select! {
+            result = &mut call => Some(result),
+            _ = here => match futures_util::poll!(&mut call) {
+                std::task::Poll::Ready(result) => Some(result),
+                std::task::Poll::Pending => None,
+            },
+        };
+        assert_eq!(load(), before, "the worker has not checkpointed yet");
+        let _ = release.send(());
+        assert!(
+            early.is_none(),
+            "{name} answered before checkpointing: {early:?}"
+        );
+        call.await.unwrap();
+        let after = load();
+        let key = ("old".to_owned(), "p".to_owned());
+        if name == "ctx_reduce" {
+            assert!(after.queued.contains(&key));
+        } else {
+            assert!(after.pending_keep.unwrap().contains(&key));
+        }
+
+        let (reached, here) = tokio::sync::oneshot::channel();
+        let (release, until) = tokio::sync::oneshot::channel();
+        crate::module::BEFORE_WORKER_SAVE.lock().unwrap().push((
+            route.session.clone(),
+            reached,
+            until,
+        ));
+        let repeat = module.tool(&route, name, input);
+        tokio::pin!(repeat);
+        let reply = tokio::select! {
+            result = &mut repeat => Some(result),
+            _ = here => match futures_util::poll!(&mut repeat) {
+                std::task::Poll::Ready(result) => Some(result),
+                std::task::Poll::Pending => None,
+            },
+        };
+        assert!(
+            reply.is_some_and(|result| result.is_ok()),
+            "unchanged marks need no save before replying"
+        );
+        let _ = release.send(());
+        module.idle_foreground(&route.session).await.unwrap();
+    }
+    let writes: i64 = db
+        .query_row("SELECT count(*) FROM tool_writes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(writes, 2, "only the changed marks need to be written");
+}
+
+#[tokio::test]
+async fn refused_transcript_marks_are_undone_and_can_be_retried() {
+    let (_, client, route, mut setup, settings) = fixture();
+    let entries = vec![text(1, "task"), assistant_text(2, "old"), text(3, "new")];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let module = crate::module::Module::new(
+        client,
+        settings,
+        None,
+        Some(crate::store::Store::open(&path).unwrap()),
+    );
+    module.setup(route.clone(), setup).unwrap();
+    module.idle_foreground(&route.session).await.unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let store = module.serving_store().unwrap();
+
+    for (name, input) in [
+        ("ctx_reduce", serde_json::json!({"drop":"2"})),
+        (
+            "ctx_keep",
+            serde_json::json!({"tags":"2","note":"continue"}),
+        ),
+    ] {
+        if name == "ctx_keep" {
+            module
+                .tool(
+                    &route,
+                    name,
+                    serde_json::json!({"tags":"3", "note":"previous selection"}),
+                )
+                .await
+                .unwrap();
+        }
+        let before = store.load(&route.session).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse_tool_marks BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        let error = module.tool(&route, name, input.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, crate::module::ModuleError::Tool(message) if message == "The marks were not saved. You can ask again.")
+        );
+        db.execute_batch("DROP TRIGGER refuse_tool_marks").unwrap();
+        module.idle_foreground(&route.session).await.unwrap();
+        let after = store.load(&route.session).unwrap();
+        assert_eq!(after.queued, before.queued);
+        assert_eq!(after.app.stamps, before.app.stamps);
+        assert_eq!(after.nudges, before.nudges);
+        assert_eq!(after.pending_keep, before.pending_keep);
+        module.tool(&route, name, input).await.unwrap();
+        let retried = store.load(&route.session).unwrap();
+        if name == "ctx_reduce" {
+            assert_ne!(retried.queued, before.queued);
+        } else {
+            assert_ne!(retried.pending_keep, before.pending_keep);
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_keep_waits_for_its_call_during_a_permitted_ride() {
     let (mut session, client, _, _, settings) = fixture();
     let mut entries = vec![

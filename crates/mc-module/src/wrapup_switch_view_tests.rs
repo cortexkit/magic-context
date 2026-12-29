@@ -264,6 +264,75 @@ async fn stopped_before_the_view(f: &Fixture) -> crate::store::Durable {
 }
 
 #[tokio::test(start_paused = true)]
+async fn switch_view_checkpoints_marks_before_handover_and_can_save_them_on_retry() {
+    for (failure, expected) in [
+        ("none", vec!["marks", "view", "finished"]),
+        ("outside_view", vec!["view"]),
+        ("all", vec![]),
+    ] {
+        let f = chat(Mode::BlockedResult).await;
+        stopped_before_the_view(&f).await;
+        f.trace
+            .runner
+            .entries
+            .lock()
+            .unwrap()
+            .extend([assistant_text(25, "marked"), text(26, "continue")]);
+        let db = rusqlite::Connection::open(&f.store.path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE switch_checkpoints (stage TEXT);
+            CREATE TRIGGER record_switch_checkpoint AFTER UPDATE ON sessions BEGIN
+              INSERT INTO switch_checkpoints VALUES (CASE
+                WHEN json_extract(new.state, '$.wrapup_target') IS NULL THEN 'finished'
+                WHEN json_extract(new.state, '$.unconfirmed[0]') IS NOT NULL THEN 'view'
+                ELSE 'marks' END);
+            END;",
+        )
+        .unwrap();
+        let refuse = match failure {
+            "outside_view" => {
+                "json_extract(new.state, '$.unconfirmed[0]') IS NULL
+                OR json_extract(new.state, '$.wrapup_target') IS NULL"
+            }
+            "all" => "1",
+            _ => "0",
+        };
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_switch_checkpoint BEFORE UPDATE ON sessions
+            WHEN {refuse} BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+        ))
+        .unwrap();
+        let module = f.new_module();
+        let reply = module
+            .tool(&f.route, "ctx_reduce", json!({"drop":"25"}))
+            .await;
+        if failure == "all" {
+            assert!(
+                matches!(reply, Err(crate::module::ModuleError::Tool(message)) if message.contains("The marks were not saved"))
+            );
+            assert!(offered(&f).is_empty());
+            assert!(f.saved().queued.is_empty());
+        } else {
+            assert_eq!(reply.unwrap(), "1 tag stamped.");
+            assert_eq!(offered(&f).len(), 1);
+            assert!(f.saved().unconfirmed[0]
+                .before
+                .queued
+                .contains(&("marked".into(), "p".into())));
+        }
+        let mut rows = db
+            .prepare("SELECT stage FROM switch_checkpoints ORDER BY rowid")
+            .unwrap();
+        let stages: Vec<String> = rows
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(stages, expected, "checkpoint order for {failure}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn switch_view_survives_a_restart_between_the_last_summary_and_the_view() {
     let f = chat(Mode::BlockedResult).await;
     stopped_before_the_view(&f).await;

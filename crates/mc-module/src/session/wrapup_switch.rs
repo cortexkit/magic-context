@@ -234,11 +234,13 @@ impl Session {
     /// transcript or applied view can't be read now is tried again on the
     /// wrap-up's retry timer; once that gives up, the wrap-up ends without a
     /// view.
+    /// Returns whether a new view checkpoint was saved, even if the runner
+    /// then refused the view.
     pub(crate) async fn hand_over_switch_view<C: RunnerClient>(
         &mut self,
         client: &C,
         settings: &Settings,
-    ) {
+    ) -> bool {
         use SwitchWrapupRefusal as Why;
         self.switch_bring_up(client).await;
         if self.view_unanswered() && self.switch_unmanaged().is_none() {
@@ -249,15 +251,16 @@ impl Session {
             self.switch_bring_up(client).await;
         }
         let now = crate::summary::account_wait::now_ms();
+        let mut saved_view = false;
         match self.switch_unmanaged() {
             None => {
                 if self.summaries_await_view() {
-                    self.publish_switch_view(client, settings).await;
+                    saved_view = self.publish_switch_view(client, settings).await;
                 }
                 // The chat began to move while the view was built: whoever
                 // moves it owns it now, and the wrap-up stays as saved.
                 if self.build_move_hold.take().is_some() {
-                    return;
+                    return saved_view;
                 }
             }
             Some(Why::IndexNotReady | Why::ViewUnknown | Why::ViewPending)
@@ -268,7 +271,7 @@ impl Session {
                         .is_some_and(|retry| retry.has_tries(now)) =>
             {
                 self.wrapup_timer_ready = true;
-                return;
+                return false;
             }
             Some(why) => tracing::warn!(
                 session = %self.key.session,
@@ -284,18 +287,23 @@ impl Session {
                 self.end_wrapup(ending, now);
             }
         }
+        saved_view
     }
 
-    async fn publish_switch_view<C: RunnerClient>(&mut self, client: &C, settings: &Settings) {
+    async fn publish_switch_view<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+    ) -> bool {
         self.read_texts_for_build(client).await;
         let (fold_due, latched) = (self.fold_due, self.emergency_latched);
         self.fold_due = true;
         // A `ctx_keep` waiting for the next rebuild lands in this one.
         let kept = self.ready_keep(false).cloned();
         let (view, _) = self.build(settings, None, true, kept.as_ref());
-        let delivered = match view {
-            Some(view) => self.publish(client, view).await,
-            None => false,
+        let (delivered, saved) = match view {
+            Some(view) => self.publish_recorded(client, view).await,
+            None => (false, None),
         };
         if !delivered {
             // Only the switch asked for this rebuild. Left due, the fold
@@ -304,6 +312,7 @@ impl Session {
             self.fold_due &= fold_due;
             self.emergency_latched = latched;
         }
+        saved.is_some()
     }
 
     /// The reason the runner gave when it refused this module as the chat's

@@ -13,13 +13,15 @@ fn fail_durable_checkpoint(f: &Fixture) -> rusqlite::Connection {
     db
 }
 
-async fn stamp(f: &Fixture, tag: &str) {
-    let reply = f
-        .module
-        .tool(&f.route, "ctx_reduce", json!({"drop":tag}))
-        .await
-        .unwrap();
-    assert!(reply.contains("1 tag stamped"));
+fn saved_prompt_size(f: &Fixture) -> Option<u64> {
+    let store = f.module.inner.store.as_ref().unwrap();
+    store
+        .load(f.key())
+        .unwrap()
+        .compaction
+        .unwrap()
+        .1
+        .last_prompt_tokens
 }
 
 #[tokio::test(start_paused = true)]
@@ -27,23 +29,16 @@ async fn quiet_worker_retries_its_last_failed_checkpoint_without_a_new_job() {
     let f = Fixture::new("worker", false).await;
     f.drain_quiet_prerequisites().await;
     let db = fail_durable_checkpoint(&f);
-    stamp(&f, "2").await;
+    f.notice(2, None, Some(2_000)).await;
     // Flush the app snapshot while durable writes still fail. Otherwise its
-    // timer could enqueue an app job that saves the queued stamp before the
+    // timer could enqueue an app job that saves the prompt size before the
     // quiet timer fires.
     f.module.flush_app_snapshots().await;
     let worker = f.running_worker().unwrap();
-    let store = f.module.inner.store.as_ref().unwrap();
-    assert!(
-        store.load(f.key()).unwrap().queued.is_empty(),
-        "the injected write failed"
-    );
+    assert_eq!(saved_prompt_size(&f), None, "the injected write failed");
     db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
     wait_for_worker_exit(&worker, QUIET_AFTER).await;
-    assert_eq!(
-        store.load(f.key()).unwrap().queued,
-        [("b".into(), "p".into())].into()
-    );
+    assert_eq!(saved_prompt_size(&f), Some(2_000));
     assert!(
         f.quiet(),
         "the checkpoint retried and the live worker was released"
@@ -54,29 +49,20 @@ async fn quiet_worker_retries_its_last_failed_checkpoint_without_a_new_job() {
 async fn quiet_worker_is_released_after_its_app_checkpoint_retries_the_save() {
     let f = Fixture::new("worker", false).await;
     f.drain_quiet_prerequisites().await;
-    // Make the app snapshot fresh without starting any new search work. The
-    // next stamp changes a row, but saves the snapshot on its timer instead
-    // of inline because a snapshot was just saved.
-    stamp(&f, "3").await;
+    // Make the app snapshot fresh. The next notice adds a message, so the
+    // app has a changed row to save when its snapshot timer fires.
+    f.notice(2, None, Some(2_000)).await;
     f.module.flush_app_snapshots().await;
     let db = fail_durable_checkpoint(&f);
-    stamp(&f, "2").await;
-    f.module.idle_foreground(f.key()).await.unwrap();
+    f.notice(3, Some(text(5, "new message")), Some(3_000)).await;
     let worker = f.running_worker().unwrap();
-    let store = f.module.inner.store.as_ref().unwrap();
-    assert_eq!(
-        store.load(f.key()).unwrap().queued,
-        [("c".into(), "p".into())].into()
-    );
+    assert_eq!(saved_prompt_size(&f), Some(2_000));
     db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
 
     // Only the minute-delayed app job can have retried this early. It also
     // moves the worker's quiet deadline, so the save alone proves no release.
     wait_past_quiet_deadline(Duration::from_secs(60)).await;
-    assert_eq!(
-        store.load(f.key()).unwrap().queued,
-        [("b".into(), "p".into()), ("c".into(), "p".into())].into()
-    );
+    assert_eq!(saved_prompt_size(&f), Some(3_000));
     assert!(!f.quiet(), "the app job restarted the quiet period");
     wait_for_worker_exit(&worker, QUIET_AFTER).await;
     assert!(

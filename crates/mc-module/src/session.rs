@@ -640,7 +640,7 @@ impl Unconfirmed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct KeepWait {
+pub(crate) struct KeepWait {
     call_ordinal: u64,
     indexed_through: u64,
 }

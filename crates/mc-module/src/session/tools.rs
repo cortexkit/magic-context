@@ -17,6 +17,40 @@ struct AppliedSearchView<'a> {
     baseline: Option<&'a crate::summary::head::Baseline>,
 }
 
+pub(crate) enum MarkUndo {
+    Reduce {
+        stamps: Vec<(lanes::PartKey, Option<u64>)>,
+        nudges: crate::nudges::State,
+    },
+    Keep {
+        pending: Option<BTreeSet<lanes::PartKey>>,
+        after: Option<KeepWait>,
+    },
+}
+
+impl MarkUndo {
+    pub(crate) fn apply(self, session: &mut Session) {
+        match self {
+            Self::Reduce { stamps, nudges } => {
+                for (key, previous) in stamps {
+                    session.queued.remove(&key);
+                    session.app_projection.dirty.insert(key.0.clone());
+                    if let Some(previous) = previous {
+                        session.app.stamps.insert(key, previous);
+                    } else {
+                        session.app.stamps.remove(&key);
+                    }
+                }
+                session.nudges = nudges;
+            }
+            Self::Keep { pending, after } => {
+                session.pending_keep = pending;
+                session.pending_keep_after = after;
+            }
+        }
+    }
+}
+
 impl Session {
     /// A `ctx_*` tool call.
     pub async fn tool<C: RunnerClient>(
@@ -86,10 +120,42 @@ impl Session {
         options: ToolOptions<'_>,
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
-        self.tool_unbounded(client, settings, name, input, options, timing)
+        self.tool_with_marks(client, settings, name, input, options, timing)
             .await
-            .map(crate::tool_output::bounded)
-            .map_err(crate::tool_output::bounded)
+            .0
+    }
+
+    /// Return the changes to transcript marks so the worker can undo them
+    /// if its checkpoint fails, without restoring unrelated session state.
+    pub(crate) async fn tool_with_marks<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+        name: &str,
+        input: &Value,
+        options: ToolOptions<'_>,
+        timing: &mut crate::tool_timing::ToolTiming,
+    ) -> (Result<String, String>, Option<MarkUndo>) {
+        let mut undo = None;
+        let answer = match name {
+            "ctx_reduce" | "ctx_keep" if !self.tools_only && !self.index_ready => {
+                Err("transcript catch-up is incomplete; retry after the next notice".into())
+            }
+            "ctx_reduce" if !self.tools_only => self.queue_reduce(client, input, &mut undo).await,
+            "ctx_keep" if !self.tools_only && self.features.ctx_keep => {
+                self.ctx_keep(settings, input, &mut undo)
+            }
+            _ => {
+                self.tool_unbounded(client, settings, name, input, options, timing)
+                    .await
+            }
+        };
+        (
+            answer
+                .map(crate::tool_output::bounded)
+                .map_err(crate::tool_output::bounded),
+            undo,
+        )
     }
 
     async fn tool_unbounded<C: RunnerClient>(
@@ -102,17 +168,12 @@ impl Session {
         timing: &mut crate::tool_timing::ToolTiming,
     ) -> Result<String, String> {
         let fork = options.fork;
-        if !self.tools_only && !self.index_ready && matches!(name, "ctx_reduce" | "ctx_keep") {
-            return Err("transcript catch-up is incomplete; retry after the next notice".into());
-        }
         match name {
             // The tools that act on the transcript need a session Magic Context
             // compacts; the catalog never offers them to any other.
             "ctx_reduce" | "ctx_expand" | "ctx_keep" if self.tools_only => Err(format!(
                 "{name} works only in a session Magic Context compacts."
             )),
-            "ctx_reduce" => self.ctx_reduce(client, input).await,
-            "ctx_keep" if self.features.ctx_keep => self.ctx_keep(settings, input),
             "ctx_memory" => {
                 let db = self
                     .db
@@ -908,7 +969,12 @@ impl Session {
     /// importance. Tags are kept in that order up to `keep_max_percentage`
     /// of the usable window; the rest are named in the answer rather than
     /// refused, since a refusal would only cost another turn.
-    fn ctx_keep(&mut self, settings: &Settings, input: &Value) -> Result<String, String> {
+    fn ctx_keep(
+        &mut self,
+        settings: &Settings,
+        input: &Value,
+        undo: &mut Option<MarkUndo>,
+    ) -> Result<String, String> {
         let spec = input.get("tags").and_then(Value::as_str).ok_or(
             "ctx_keep needs `tags`, the tags to keep, most important first, such as \"12,3-5\"",
         )?;
@@ -960,11 +1026,10 @@ impl Session {
         if !missing.is_empty() {
             answer.push_str(&format!(" Not found: {}.", list(&missing)));
         }
-        self.pending_keep = Some(kept);
         // The runner may index the call before invoking the tool. Its stored
         // arguments can differ from the invocation; only a call already used
         // by an earlier keep needs to wait for a new boundary.
-        self.pending_keep_after = lanes::keep_call(&self.index)
+        let after = lanes::keep_call(&self.index)
             .filter(|entry| self.handled_keep_call == Some(entry.ordinal))
             .map(|entry| KeepWait {
                 call_ordinal: entry.ordinal,
@@ -974,13 +1039,29 @@ impl Session {
                     .last()
                     .map_or(entry.ordinal, |last| last.ordinal),
             });
+        if self.pending_keep.as_ref() != Some(&kept) || self.pending_keep_after != after {
+            *undo = Some(MarkUndo::Keep {
+                pending: self.pending_keep.replace(kept),
+                after: std::mem::replace(&mut self.pending_keep_after, after),
+            });
+        }
         Ok(answer)
     }
 
+    #[cfg(test)]
     pub(super) async fn ctx_reduce<C: RunnerClient>(
         &mut self,
         client: &C,
         input: &Value,
+    ) -> Result<String, String> {
+        self.queue_reduce(client, input, &mut None).await
+    }
+
+    async fn queue_reduce<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        input: &Value,
+        undo: &mut Option<MarkUndo>,
     ) -> Result<String, String> {
         let Some(spec) = input
             .get("drop")
@@ -1096,15 +1177,22 @@ impl Session {
                 conflicts.join("; ")
             ));
         }
-        let mut added = false;
+        let mut stamps = Vec::new();
         for key in selected {
             if self.queued.insert(key.clone()) {
                 self.app_projection.dirty.insert(key.0.clone());
-                self.app.stamps.insert(key, crate::app_read::now_ms());
-                added = true;
+                let previous = self
+                    .app
+                    .stamps
+                    .insert(key.clone(), crate::app_read::now_ms());
+                stamps.push((key, previous));
             }
         }
-        if added {
+        if !stamps.is_empty() {
+            *undo = Some(MarkUndo::Reduce {
+                stamps,
+                nudges: self.nudges.clone(),
+            });
             self.nudges.reduced();
         }
         let mut answer = reduce::reply(stamped, self_stamps);

@@ -1702,7 +1702,10 @@ fn stop_worker_save(
 ) {
     let (reached, here) = tokio::sync::oneshot::channel();
     let (release, until) = tokio::sync::oneshot::channel();
-    *crate::module::BEFORE_WORKER_SAVE.lock().unwrap() = Some((chat, reached, until));
+    crate::module::BEFORE_WORKER_SAVE
+        .lock()
+        .unwrap()
+        .push((chat, reached, until));
     (here, release)
 }
 
