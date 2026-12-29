@@ -1,0 +1,332 @@
+//! Reconcile source rows independently of the copy code and its progress.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use cortexkit_role_compaction::wire::Refusal;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::legacy_projects::IMPORT_BATCH;
+
+use super::listing::OLD_CHATS;
+use super::state::{self, Move, Totals};
+use super::units::{self, Ensure, Key, Unit};
+use super::wire::{AccountRow, Left, Problem};
+
+const KINDS: [&str; 7] = [
+    "chat",
+    "summary",
+    "memory",
+    "note",
+    "primer",
+    "archived_memory",
+    "dismissed_note",
+];
+
+struct Count {
+    kind: &'static str,
+    old: u64,
+    brought: u64,
+    left: u64,
+}
+
+struct Origin {
+    project: String,
+    owned: bool,
+    present: bool,
+}
+
+type Origins = HashMap<(String, String), Vec<Origin>>;
+type Reasons = BTreeMap<(&'static str, String), u64>;
+
+struct Account {
+    counts: [Count; 7],
+    reasons: Reasons,
+    by_unit: BTreeMap<Key, Reasons>,
+}
+
+impl Account {
+    fn new() -> Self {
+        Self {
+            counts: KINDS.map(|kind| Count {
+                kind,
+                old: 0,
+                brought: 0,
+                left: 0,
+            }),
+            reasons: BTreeMap::new(),
+            by_unit: BTreeMap::new(),
+        }
+    }
+
+    fn row(&mut self, kind: usize, count: u64, unit: Option<&Unit>, result: Result<bool, &str>) {
+        let line = &mut self.counts[kind];
+        line.old += count;
+        match result {
+            Ok(true) => line.brought += count,
+            Ok(false) => (),
+            Err(reason) => {
+                line.left += count;
+                *self
+                    .reasons
+                    .entry((line.kind, reason.to_owned()))
+                    .or_default() += count;
+                if let Some(unit) = unit {
+                    *self
+                        .by_unit
+                        .entry(unit.key.clone())
+                        .or_default()
+                        .entry((line.kind, reason.to_owned()))
+                        .or_default() += count;
+                }
+            }
+        }
+    }
+
+    fn finish(self, totals: &mut Totals) -> Option<Problem> {
+        totals.left = reasons(self.reasons);
+        totals.account = self
+            .counts
+            .into_iter()
+            .map(|row| AccountRow {
+                kind: row.kind.to_owned(),
+                old: row.old,
+                brought: row.brought,
+                left: row.left,
+                unexplained: (row.old - row.brought - row.left) as i64,
+            })
+            .collect();
+        let mut missing = totals.account.iter().filter(|row| row.unexplained > 0);
+        let first = missing.next()?;
+        let second = missing.next();
+        let message = if first.unexplained == 1 && second.is_none() {
+            let name = first.kind.replace('_', " ");
+            format!("1 {name} was neither moved nor left behind for a known reason.")
+        } else {
+            let count = first.unexplained
+                + second.map_or(0, |row| row.unexplained)
+                + missing.map(|row| row.unexplained).sum::<i64>();
+            format!("{count} entries were neither moved nor left behind for a known reason.")
+        };
+        Some(Refusal::new("account_open", &message, None).into())
+    }
+}
+
+fn reasons(reasons: Reasons) -> Vec<Left> {
+    reasons
+        .into_iter()
+        .map(|((kind, reason), count)| Left {
+            kind: kind.into(),
+            reason,
+            count,
+        })
+        .collect()
+}
+
+fn origins(conn: &Connection, id: &str) -> rusqlite::Result<Origins> {
+    let mut found = HashMap::<_, Vec<_>>::new();
+    let mut statement = conn.prepare(
+        "SELECT namespace,source_table,source_key,app_move_id IS ?1,
+                coalesce(m.id,n.id,p.id) IS NOT NULL
+           FROM mc_import_origins o
+           LEFT JOIN memories m ON o.source_table IN ('memories','user_memories') AND m.id=CAST(o.destination_key AS INTEGER)
+           LEFT JOIN notes n ON o.source_table='notes' AND n.id=CAST(o.destination_key AS INTEGER)
+           LEFT JOIN primers p ON o.source_table='primers' AND p.id=CAST(o.destination_key AS INTEGER)
+          WHERE o.source_table IN ('memories','user_memories','notes','primers')",
+    )?;
+    let mut rows = statement.query([id])?;
+    while let Some(row) = rows.next()? {
+        found
+            .entry((row.get(1)?, row.get(2)?))
+            .or_default()
+            .push(Origin {
+                project: row.get(0)?,
+                owned: row.get(3)?,
+                present: row.get(4)?,
+            });
+    }
+    Ok(found)
+}
+
+fn chat_result(unit: Option<&Unit>) -> Result<bool, &str> {
+    let Some(unit) = unit else {
+        return Ok(false);
+    };
+    if let Some(reason) = &unit.reason {
+        return Err(reason);
+    }
+    // Chat rows are deliberately not copied until the in-place chat runner is
+    // wired. A waiting chat and everything attached to it are reported as left.
+    Err("not_moved_yet")
+}
+
+fn project_result<'a>(
+    unit: Option<&'a Unit>,
+    origins: &[Origin],
+    dest: &Connection,
+    question: Option<&str>,
+) -> rusqlite::Result<Result<bool, &'a str>> {
+    let Some(unit) = unit else {
+        return Ok(Ok(false));
+    };
+    if let Some(reason) = &unit.reason {
+        return Ok(Err(reason));
+    }
+    let projects: Vec<&str> = if unit.key.kind == "person" {
+        vec!["user"]
+    } else {
+        unit.info
+            .folders
+            .iter()
+            .filter_map(|folder| match unit.targets.get(folder) {
+                Some(Ensure::Project { project, .. }) => Some(project.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    if projects.is_empty() {
+        return Ok(Ok(false));
+    }
+    let mut brought = false;
+    for project in projects {
+        match origins.iter().find(|origin| origin.project == project) {
+            Some(origin) if origin.owned && !origin.present => return Ok(Ok(false)),
+            Some(origin) => brought |= origin.owned,
+            None => {
+                let same_primer = if let Some(question) = question {
+                    dest.prepare_cached(
+                        "SELECT 1 FROM primers WHERE project_path=?1 AND question=?2 LIMIT 1",
+                    )?
+                    .query_row(params![project, question], |_| Ok(()))
+                    .optional()?
+                    .is_some()
+                } else {
+                    false
+                };
+                if !same_primer {
+                    return Ok(Ok(false));
+                }
+            }
+        }
+    }
+    Ok(if brought {
+        Ok(true)
+    } else {
+        Err("already_there")
+    })
+}
+
+fn chats(
+    old: &Connection,
+    units: &BTreeMap<Key, Unit>,
+    account: &mut Account,
+) -> rusqlite::Result<()> {
+    for (kind, sql) in [(0, format!("SELECT app,session_id,1 FROM ({OLD_CHATS})")),
+        (1, "SELECT CASE harness WHEN 'opencode' THEN 'opencode2' ELSE harness END AS app, session_id,count(*) FROM compartments GROUP BY app,session_id".into()),
+        (3, "SELECT CASE harness WHEN 'opencode' THEN 'opencode2' ELSE harness END AS app, coalesce(session_id,''),count(*) FROM notes WHERE type='session' AND status<>'dismissed' GROUP BY app,session_id".into()),
+        (6, "SELECT CASE harness WHEN 'opencode' THEN 'opencode2' ELSE harness END AS app, coalesce(session_id,''),count(*) FROM notes WHERE type='session' AND status='dismissed' GROUP BY app,session_id".into()),
+    ] {
+        let mut statement = old.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let unit = units.get(&Key::new("chat", row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            account.row(kind, row.get::<_, i64>(2)? as u64, unit, chat_result(unit));
+        }
+    }
+    Ok(())
+}
+
+fn projects(
+    old: &Connection,
+    dest: &Connection,
+    units: &BTreeMap<Key, Unit>,
+    account: &mut Account,
+    id: &str,
+) -> rusqlite::Result<()> {
+    let origins = origins(dest, id)?;
+    // Start from independent, unfiltered identities. Missing rows in the
+    // copier's source temp table cannot shrink these queries' answers.
+    let mut statement = old.prepare(
+        "SELECT 'memories',CAST(o.id AS TEXT),'project',CASE WHEN m.level='project' THEN m.owner_id END,
+                CASE WHEN coalesce(o.status,'active') IN ('active','permanent')
+                        AND (o.expires_at IS NULL OR o.expires_at>?1) THEN 2 ELSE 5 END, NULL
+           FROM app_move_old_memories o LEFT JOIN memories m ON m.id=o.id
+         UNION ALL SELECT 'user_memories',CAST(id AS TEXT),'person','',
+               CASE WHEN status IN ('active','permanent') THEN 2 ELSE 5 END,NULL FROM app_move_old_user_memories
+         UNION ALL SELECT 'notes',CAST(id AS TEXT),'project',coalesce(project_path,''),
+               CASE WHEN status='dismissed' THEN 6 ELSE 3 END,NULL FROM notes WHERE type IS NOT 'session'
+         UNION ALL SELECT 'primers',CAST(id AS TEXT),'project',project_path,4,question FROM primers",
+    )?;
+    let mut rows = statement.query([state::now()])?;
+    while let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let source_key: String = row.get(1)?;
+        let kind = if row.get_ref(2)?.as_str()? == "person" {
+            "person"
+        } else {
+            "project"
+        };
+        let unit = row
+            .get::<_, Option<String>>(3)?
+            .and_then(|source| units.get(&Key::new(kind, "", source)));
+        let question: Option<String> = row.get(5)?;
+        let existing = origins
+            .get(&(table, source_key))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        account.row(
+            row.get::<_, i64>(4)? as usize,
+            1,
+            unit,
+            project_result(unit, existing, dest, question.as_deref())?,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Result<()> {
+    let mut reader = state::read(path)?;
+    let tx = reader.transaction()?;
+    let units = units::all(&tx, &record.id)?;
+    let mut account = Account::new();
+    chats(old, &units, &mut account)?;
+    projects(old, &tx, &units, &mut account, &record.id)?;
+    tx.commit()?;
+
+    let mut conn = state::write(path)?;
+    let entries: Vec<_> = units
+        .into_keys()
+        .map(|key| {
+            let left = reasons(account.by_unit.remove(&key).unwrap_or_default());
+            (key, left)
+        })
+        .collect();
+    for batch in entries.chunks(IMPORT_BATCH) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, left) in batch {
+            tx.execute(
+                "UPDATE app_move_units SET counts=json_set(counts,'$.left',json(?5))
+                        WHERE move_id=?1 AND kind=?2 AND app=?3 AND source_key=?4",
+                params![
+                    record.id,
+                    key.kind,
+                    key.app,
+                    key.source,
+                    state::encode(left)?
+                ],
+            )?;
+        }
+        tx.commit()?;
+    }
+    let mut totals = record.totals;
+    let problem = account.finish(&mut totals);
+    totals.checked_at_ms = problem.is_none().then(state::now);
+    state::finish(
+        path,
+        &record.id,
+        "checking",
+        if problem.is_none() { "ready" } else { "failed" },
+        &totals,
+        problem,
+    )
+}
