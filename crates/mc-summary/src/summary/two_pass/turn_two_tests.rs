@@ -1858,6 +1858,219 @@ async fn park_second_turn(db: &ContextDb, job: &Job) -> String {
     ).unwrap())
 }
 
+async fn wake_with_delayed_answer(
+    db: &ContextDb,
+    job: &Job,
+    live: Live,
+    while_reading: impl FnOnce(),
+) {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let reply = json!({"result":{"step":"turn_two","decisions":[
+        {"fact_id":1,"action":"new","check":"new fact"},
+        {"fact_id":2,"action":"new","check":"new fact"}
+    ]}})
+    .to_string();
+    let mut client = Client::new(vec![active()], vec![completed(reply)]);
+    client.hold_result = true;
+    let pending = recover_at_setup(&client, db, job, Arc::default(), live);
+    tokio::pin!(pending);
+    tokio::select! { biased;
+        _ = client.read_started.notified() => {},
+        result = &mut pending => panic!("expected a pending read, got {result:?}"),
+    }
+    while_reading();
+    client.result_release.notify_one();
+    pending.await;
+    assert_eq!(client.reads.lock().unwrap().as_slice(), ["run"]);
+    assert!(client.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_never_saves_a_reply_carried_into_a_chat_removal() {
+    for close_chat in [
+        "INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES ('head','retired','deleting',1)",
+        "INSERT INTO project_removal_chats(removal_id,computer,session,state) VALUES ('removal','local','head','started')",
+    ] {
+        let (_dir, db, job) = store_with_candidates();
+        park_second_turn(&db, &job).await;
+        wake_with_delayed_answer(&db, &job, Live::default(), || {
+            // The chat is closed, but row-by-row erasure has not reached the
+            // reservations or the parked stage yet.
+            let other = Connection::open(&db.path).unwrap();
+            other.execute(close_chat, []).unwrap();
+            assert_eq!(only_stage(&db).state, "sending");
+            assert_eq!(ledger(&db).0.len(), 2);
+        }).await;
+        let row = only_stage(&db);
+        assert!(row.reply.is_none(), "a reply with closed material was saved");
+        assert_eq!(row.state, "revoked");
+        assert_eq!(row.request["prompt"], Value::Null);
+        assert_eq!(ledger(&db).0, vec![("retryable".into(), 0, None); 2]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_never_saves_a_reply_from_the_old_pack() {
+    let (_dir, db, job) = store_with_candidates();
+    park_second_turn(&db, &job).await;
+    let live = Live::default();
+    let context = other_choice_with_the_same_tags();
+    wake_with_delayed_answer(&db, &job, live.clone(), || {
+        live.update(
+            &context,
+            crate::memory_levels::Authority::from_context(&context).as_ref(),
+        );
+    })
+    .await;
+    let row = only_stage(&db);
+    assert!(
+        row.reply.is_none(),
+        "a reply under stale authority was saved"
+    );
+    assert_eq!(row.state, RELEASED_ON_PACK_CHANGE);
+    assert_eq!(ledger(&db).0, vec![("retryable".into(), 1, None); 2]);
+}
+
+fn age_parked_send_by_a_day(db: &ContextDb, stage: &str) {
+    let started = mc_base::wall_clock::app_read_ms() as i64 - UNREACHABLE_MAX_AGE_MS - 1_000;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at = ?2 WHERE stage_key = ?1",
+            params![stage, started],
+        )
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_rest_loses_its_prompt_before_the_failed_send_retention_limit() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    age_parked_send_by_a_day(&db, &stage);
+    assert!(only_stage(&db).request["prompt"]
+        .as_str()
+        .is_some_and(|text| !text.is_empty()));
+    release_unclaimed(&db).unwrap();
+    let row = only_stage(&db);
+    assert_eq!(row.state, RELEASED_AT_RESTART);
+    assert_eq!(row.request["prompt"], Value::Null);
+}
+
+#[tokio::test]
+async fn setup_leaves_a_rest_with_no_addressable_child_for_upkeep() {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    age_parked_send_by_a_day(&db, &stage);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET child_session_id = NULL WHERE stage_key = ?1",
+            [&stage],
+        )
+    })
+    .unwrap();
+    let client = Client::new(vec![active()], vec![]);
+    assert_eq!(
+        PAYER_WAKE
+            .scope((), recover(&client, &db, &job))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("in_flight".into(), 0, Some(stage)); 2],
+            vec!["sending".into()]
+        )
+    );
+    assert!(client.reads.lock().unwrap().is_empty());
+    assert!(client.sends.lock().unwrap().is_empty());
+    release_unclaimed(&db).unwrap();
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("retryable".into(), 0, None); 2],
+            vec![RELEASED_AT_RESTART.into()]
+        )
+    );
+}
+
+#[tokio::test]
+async fn stale_pack_recovery_leaves_a_reply_won_by_another_writer() {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    use std::{cell::RefCell, sync::mpsc, thread};
+
+    type Commit = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! { static OTHER_WRITER: RefCell<Option<Commit>> = const { RefCell::new(None) }; }
+    fn let_other_writer_commit(_: i32) -> bool {
+        OTHER_WRITER.with(|writer| {
+            writer.borrow_mut().take().is_some_and(|(commit, done)| {
+                commit.send(()).is_ok() && done.recv_timeout(Duration::from_secs(5)).is_ok()
+            })
+        })
+    }
+
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    db.with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json=json_set(request_json, ?2, 'old pack') WHERE stage_key=?1",
+        params![stage, format!("$.{PACK_DIGEST}")],
+    )).unwrap();
+    let (ready, wait_for_write) = mpsc::channel();
+    let (commit, wait_for_commit) = mpsc::channel();
+    let (done, wait_for_done) = mpsc::channel();
+    let path = db.path.clone();
+    let winning_stage = stage.clone();
+    let writer = thread::spawn(move || {
+        let mut conn = Connection::open(path).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "UPDATE memory_stage_attempts SET state='replied', reply_json=?2,
+                request_json=json_remove(request_json, '$.payerRest') WHERE stage_key=?1",
+            params![
+                winning_stage,
+                json!({"text":"the other writer's reply"}).to_string()
+            ],
+        )
+        .unwrap();
+        ready.send(()).unwrap();
+        if wait_for_commit
+            .recv_timeout(Duration::from_secs(5))
+            .is_err()
+        {
+            return false;
+        }
+        tx.commit().unwrap();
+        done.send(()).unwrap();
+        true
+    });
+    wait_for_write.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The WAL reader still sees the stage in sending state. The busy callback
+    // lets the other writer commit only after recovery tries to release it.
+    assert_eq!(only_stage(&db).state, "sending");
+    OTHER_WRITER.with(|writer| *writer.borrow_mut() = Some((commit, wait_for_done)));
+    db.with_connection(|conn| conn.busy_handler(Some(let_other_writer_commit)))
+        .unwrap();
+    let client = Client::new(vec![active()], vec![]);
+    let result = recover_one(&client, &db, &job, &stage).await;
+    OTHER_WRITER.with(|writer| drop(writer.borrow_mut().take()));
+    db.with_connection(|conn| conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT))
+        .unwrap();
+    assert!(
+        writer.join().unwrap(),
+        "recovery did not wait for the other writer"
+    );
+    assert_eq!(result.unwrap(), None);
+    let row = only_stage(&db);
+    assert_eq!(row.state, "replied");
+    assert_eq!(row.reply.unwrap()["text"], "the other writer's reply");
+    assert_eq!(ledger(&db).0, vec![("in_flight".into(), 0, Some(stage)); 2]);
+    assert!(client.reads.lock().unwrap().is_empty());
+}
+
 fn payer_ended() -> cortexkit_role_llm_runner::run::RunResult {
     use cortexkit_role_llm_runner::run::{RunError, RunResult};
     RunResult::new("run", "error").with_error(RunError::new(
