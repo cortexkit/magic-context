@@ -16,6 +16,7 @@ use std::process::ExitCode;
 
 use std::sync::Arc;
 
+use cortexkit_cli_output::{errln, out, outln};
 use mc_module::child_scopes::ChildScopes;
 use mc_module::config::{Config, Loader};
 use mc_module::context_db::ContextDb;
@@ -74,7 +75,7 @@ fn main() -> CliResult {
     // `mc_module::thread_protection`). Commands that only print run after it
     // too, so every path out of `main` starts from a protected thread.
     if let Err(error) = mc_module::thread_protection::protect_current_thread() {
-        eprintln!("ck-mc: could not protect the main thread: {error}");
+        errln!("ck-mc: could not protect the main thread: {error}");
         return Ok(ExitCode::FAILURE);
     }
     let started = tokio::time::Instant::now();
@@ -95,7 +96,7 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
 
     if command.spec().kind != Kind::Delegate {
         if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-            print!("{}", command.usage());
+            out!("{}", command.usage());
             return Ok(ExitCode::SUCCESS);
         }
         // The daemon can append launch arguments. Don't validate them, but
@@ -103,8 +104,8 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
         let serving =
             command == Command::Root && args.iter().any(|arg| arg == Command::Serve.spec().name);
         if !serving && !command.spec().supports_json() && args.iter().any(|arg| arg == "--json") {
-            eprintln!("--json is not supported by `{}`", command.path());
-            eprintln!("Try `{} --help`.", command.path());
+            errln!("--json is not supported by `{}`", command.path());
+            errln!("Try `{} --help`.", command.path());
             return Ok(ExitCode::from(2));
         }
         if command == Command::Root {
@@ -154,9 +155,9 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 "summary_lab_run"
             };
             match lab_run(id, &spec) {
-                Ok(folder) => println!("{folder}"),
+                Ok(folder) => write_result(&folder)?,
                 Err(error) => {
-                    eprintln!("ck-mc lab run: {error}");
+                    errln!("ck-mc lab run: {error}");
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -171,10 +172,10 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match rollback_context_113(path, check) {
                 Ok(message) => {
-                    println!("{message}");
+                    outln!("{message}");
                 }
                 Err(message) => {
-                    eprintln!("ck-mc rollback-context-113: {message}");
+                    errln!("ck-mc rollback-context-113: {message}");
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -187,10 +188,10 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 };
             match rollback_context_114(path, check, give_up_deleted) {
                 Ok(message) => {
-                    println!("{message}");
+                    outln!("{message}");
                 }
                 Err(message) => {
-                    eprintln!("ck-mc rollback-context-114: {message}");
+                    errln!("ck-mc rollback-context-114: {message}");
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -203,10 +204,10 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 };
             match rollback_context_115(path, check, give_up_imports) {
                 Ok(message) => {
-                    println!("{message}");
+                    outln!("{message}");
                 }
                 Err(message) => {
-                    eprintln!("ck-mc rollback-context-115: {message}");
+                    errln!("ck-mc rollback-context-115: {message}");
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -224,16 +225,16 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 context_db::rollback_context_116(&path, give_up_keeper)
             };
             match result {
-                Ok(()) if check => println!(
+                Ok(()) if check => outln!(
                     "{}: would downgrade schema 116 to 115 and drop keeper records",
                     path.display()
                 ),
-                Ok(()) => println!(
+                Ok(()) => outln!(
                     "{}: downgraded schema 116 to 115; dropped keeper records",
                     path.display()
                 ),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-116: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-116: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -251,11 +252,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 117 to 116", path.display())
+                    outln!("{}: would downgrade schema 117 to 116", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 117 to 116", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 117 to 116", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-117: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-117: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -273,11 +274,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 118 to 117", path.display())
+                    outln!("{}: would downgrade schema 118 to 117", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 118 to 117", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 118 to 117", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-118: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-118: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -295,11 +296,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 119 to 118", path.display())
+                    outln!("{}: would downgrade schema 119 to 118", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 119 to 118", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 119 to 118", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-119: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-119: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -317,11 +318,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 120 to 119", path.display())
+                    outln!("{}: would downgrade schema 120 to 119", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 120 to 119", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 120 to 119", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-120: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-120: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -339,11 +340,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 121 to 120", path.display())
+                    outln!("{}: would downgrade schema 121 to 120", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 121 to 120", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 121 to 120", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-121: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-121: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -363,32 +364,32 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 Ok(given_up) => {
                     let chats = given_up.chats;
                     if check {
-                        println!(
+                        outln!(
                             "{}: would downgrade schema 122 to 121 and forget the old memory and note numbers of {chats} chats",
                             path.display()
                         );
                     } else {
-                        println!(
+                        outln!(
                             "{}: downgraded schema 122 to 121; forgot the old memory and note numbers of {chats} chats",
                             path.display()
                         );
                     }
                     if given_up.damaged_summaries > 0 {
-                        println!(
+                        outln!(
                             "{} files in {} hold texts of damaged summaries. An older ck-mc doesn't delete them with their chat. Delete the folder yourself if you don't need them.",
                             given_up.damaged_summaries,
                             path.with_file_name("damaged-summaries").display()
                         );
                     }
                     if given_up.discards > 0 {
-                        println!(
+                        outln!(
                             "Backup and Restore still has {} copies of deleted chats, which an older ck-mc doesn't have deleted. Let this version run beside Backup and Restore for a few minutes before you go back, or accept that they stay.",
                             given_up.discards
                         );
                     }
                 }
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-122: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-122: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -406,11 +407,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 123 to 122", path.display())
+                    outln!("{}: would downgrade schema 123 to 122", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 123 to 122", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 123 to 122", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-123: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-123: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -428,11 +429,11 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             };
             match result {
                 Ok(()) if check => {
-                    println!("{}: would downgrade schema 124 to 123", path.display())
+                    outln!("{}: would downgrade schema 124 to 123", path.display())
                 }
-                Ok(()) => println!("{}: downgraded schema 124 to 123", path.display()),
+                Ok(()) => outln!("{}: downgraded schema 124 to 123", path.display()),
                 Err(error) => {
-                    eprintln!("ck-mc rollback-context-124: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-124: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -461,10 +462,10 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
             }
             let packs = mc_module::memory_profile::bundled_pack_inventory();
             if json {
-                println!("{}", serde_json::to_string(&packs)?);
+                write_result(&serde_json::to_string(&packs)?)?;
             } else {
                 for pack in packs {
-                    println!(
+                    outln!(
                         "{} {} {} {} {} {}",
                         pack.name,
                         pack.version,
@@ -485,38 +486,36 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
         }
         Command::PrintTemplates => {
             for line in mc_module::nudges::template_report() {
-                println!("{line}");
+                write_result(&line)?;
             }
         }
-        Command::Version => println!("{}", mc_module::version_line()),
-        Command::PrintFences => println!(
+        Command::Version => outln!("{}", mc_module::version_line()),
+        Command::PrintFences => write_result(&format!(
             "{}={} sessions.db={}",
             mc_module::storage_paths::CONTEXT_DB,
             mc_module::context_db::SCHEMA_VERSION,
             mc_module::store::SCHEMA_VERSION
-        ),
-        Command::PrintStoreNeeds => println!(
+        ))?,
+        Command::PrintStoreNeeds => write_result(&format!(
             "{}={} sessions.db={}",
             mc_module::storage_paths::CONTEXT_DB,
             mc_module::context_db::store_needed_version(),
             mc_module::store::store_needed_version()
-        ),
+        ))?,
         Command::PrintToolPins => {
             for line in mc_module::catalog::pin_report() {
-                println!("{line}");
+                write_result(&line)?;
             }
         }
         Command::Causes => {
-            use std::io::Write;
-            std::io::stdout()
-                .write_all(mc_module::causes::published_list().to_json().as_bytes())?;
+            write_all(mc_module::causes::published_list().to_json().as_bytes())?;
         }
         Command::Manifest => {
             let manifest = offline_manifest_for(
                 &module_id_from_environment(),
                 mc_module::agent_data::switch_from_environment(),
             );
-            println!("{}", serde_json::to_string(&manifest)?);
+            write_result(&serde_json::to_string(&manifest)?)?;
         }
         Command::Rekey => {
             let args = match args
@@ -554,10 +553,21 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
     Ok(ExitCode::SUCCESS)
 }
 
+/// One line that another program reads. Unlike help or a report, it is an error
+/// when nobody took it.
+fn write_result(line: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    write_all(format!("{line}\n").as_bytes())
+}
+
+fn write_all(bytes: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    cortexkit_cli_output::write_all(bytes)
+        .map_err(|error| format!("the output could not be written: {error}").into())
+}
+
 fn usage_error(command: Command, message: impl fmt::Display) -> ExitCode {
     let path = command.path();
-    eprintln!("{path}: {message}");
-    eprintln!("Try `{path} --help`.");
+    errln!("{path}: {message}");
+    errln!("Try `{path} --help`.");
     ExitCode::from(command.spec().usage_exit)
 }
 
@@ -1068,7 +1078,7 @@ fn move_in() -> CliResult {
     run_logged(|| {
         if let Err(error) = move_in_list_request(context_path, request) {
             if let Some(incomplete) = error.downcast_ref::<IncompleteMove>() {
-                eprintln!(
+                errln!(
                     "{}",
                     serde_json::json!({"code":"move_incomplete", "message":incomplete.0, "detail":{"rerun":true}})
                 );
@@ -1155,7 +1165,7 @@ fn move_in_list_request(
             hook();
         }
     }
-    println!("{}", serde_json::to_string(&moved)?);
+    write_result(&serde_json::to_string(&moved)?)?;
     Ok(())
 }
 
@@ -1178,7 +1188,7 @@ fn rekey_runner(request: mc_module::rekey::Request) -> Result<(), Box<dyn Error 
     )?;
     let store = store_path(&context).map_err(CliPathRefusal)?;
     let summary = mc_module::rekey::rekey_runner(&store, &context, &request)?;
-    println!("{}", serde_json::to_string(&summary)?);
+    write_result(&serde_json::to_string(&summary)?)?;
     Ok(())
 }
 
@@ -1228,11 +1238,10 @@ fn tag_floor(harness: &str, session: &str) -> Result<(), Box<dyn Error + Send + 
         // The chat went on under another name and took its tags along.
         None => (0, 0),
     };
-    println!(
-        "{}",
-        serde_json::json!({"harness": harness, "session": session, "tag_floor": tag_floor, "tags": tags})
-    );
-    Ok(())
+    write_result(
+        &serde_json::json!({"harness": harness, "session": session, "tag_floor": tag_floor, "tags": tags})
+            .to_string(),
+    )
 }
 
 /// The refusal of a command that needs an existing store.

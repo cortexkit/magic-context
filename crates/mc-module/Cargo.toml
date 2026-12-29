@@ -50,7 +50,8 @@ chrono = { workspace = true }
 # The machine's IANA time zone name, which dreamer schedules run in.
 iana-time-zone = "0.1.65"
 cortexkit-log = { workspace = true }
-cortexkit-doctor = "=0.7.7"
+cortexkit-cli-output = "0.1.0"
+cortexkit-doctor = "=0.7.8"
 cortexkit-paths = { workspace = true }
 cortexkit-persona = { workspace = true }
 cortexkit-restore = "0.1.13"
@@ -172,7 +173,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 cortexkit-windows-program-info = "=0.1.1"
 
 [target.'cfg(unix)'.dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.7"
+cortexkit-doctor-conformance = "=0.7.8"
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-windows-program-info = "=0.1.1"
