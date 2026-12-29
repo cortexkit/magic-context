@@ -242,6 +242,8 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
         include_str!("../../testdata/harness-change-move/cross-schema-122.txt"),
         include_str!("../../testdata/harness-change-move/cross-schema-123.txt"),
         include_str!("../../testdata/harness-change-move-124/cross-schema-124.txt"),
+        // The late-vector sweep adds one install batch and advances the retirement plan epoch once more.
+        include_str!("../../testdata/harness-change-move-124/cross-late-vectors.txt"),
     ];
     for line in changes.into_iter().flat_map(str::lines) {
         match expected.iter_mut().find(|old| key(old) == key(line)) {
