@@ -276,7 +276,7 @@ mod tests {
         use subc_protocol::scope::ScopeKind;
 
         let root = tempfile::tempdir().unwrap();
-        let key = route(root.path(), "head", true, ScopeKind::Head).session;
+        let key = route(root.path(), "kept-chat", true, ScopeKind::Head).session;
         let store = crate::store::Store::open(&root.path().join("sessions.db")).unwrap();
         store.save(&key, &crate::store::Durable::default()).unwrap();
         let module = crate::module::Module::new(
