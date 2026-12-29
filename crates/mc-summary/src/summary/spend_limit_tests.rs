@@ -127,6 +127,73 @@ async fn sent(client: &Runner) -> Result<Reply, SummaryError> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unknown_status_at_the_read_deadline_is_a_lost_run() {
+    let client = Runner {
+        result_refusal: Some(ClientError::new("result temporarily unavailable")),
+        status: Some(RunStatus::new("unknown")),
+        ..Runner::ended(completed("unused"))
+    };
+
+    assert!(
+        matches!(sent(&client).await, Err(SummaryError::OutcomeUnknown(_))),
+        "an explicit unknown status must not be handled as a timeout"
+    );
+    assert_eq!(*client.status_ids.lock().unwrap(), [Some("r1".into())]);
+    assert!(client.cancel_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_result_after_cancel_finds_no_run_is_lost() {
+    let client = Runner {
+        results: Mutex::new(VecDeque::from([
+            paused(NOW + HOUR, None),
+            RunResult::new("r1", "unknown"),
+        ])),
+        cancel_finds_no_run: true,
+        ..Runner::ended(completed("unused"))
+    };
+
+    assert!(
+        matches!(sent(&client).await, Err(SummaryError::OutcomeUnknown(_))),
+        "the last read must not turn a lost run into an uncertain cancellation"
+    );
+    assert_eq!(client.cancel_calls.lock().unwrap().len(), 1);
+    assert_eq!(*client.reads.lock().unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_result_after_stop_finds_a_finished_run_is_lost() {
+    use crate::stop_session::{Kind, Sessions};
+    use std::sync::Arc;
+
+    let client = Runner {
+        status: Some(RunStatus::new(states::COMPLETED)),
+        result_after_status: Mutex::new(Some(RunResult::new("r1", "unknown"))),
+        result_delay: Duration::from_secs(1),
+        ..Runner::ended(completed("unused"))
+    };
+    let sessions = Arc::new(Sessions::default());
+    let owner = child().session;
+    let (result, _) = tokio::join!(
+        sessions.track(&owner, Kind::Summary, None, sent(&client)),
+        async {
+            // Stop during the first result read. Status answers before the
+            // final result read, and says there is nothing to cancel.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            sessions.stop(owner.clone(), "stop".into()).await
+        },
+    );
+
+    assert!(
+        matches!(result, Err(SummaryError::OutcomeUnknown(_))),
+        "the run disappeared between its completed status and the final read"
+    );
+    assert_eq!(*client.status_ids.lock().unwrap(), [Some("r1".into())]);
+    assert_eq!(*client.polled_ids.lock().unwrap(), ["r1", "r1"]);
+    assert!(client.cancel_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_run_that_ended_after_the_limit_was_raised_keeps_its_answer() {
     let results = || {
         Mutex::new(VecDeque::from([

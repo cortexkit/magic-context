@@ -5,6 +5,23 @@ use crate::{context_db::ContextDb, docs_proposals, dreamer::tasks::keeper::daily
 
 const NOW: i64 = 1_798_286_430_000;
 
+#[test]
+fn the_reminder_floor_takes_the_later_of_first_start_and_the_previous_counter_plus_one() {
+    let first_start = NOW as u64;
+    for (previous, expected) in [
+        (Some(first_start + 10), first_start + 11),
+        (Some(7), first_start),
+        (None, first_start),
+    ] {
+        let db = ContextDb::in_memory_lab().unwrap();
+        assert_eq!(
+            dreams::take_over(&db, "restore:run:floor", NOW, || previous).unwrap(),
+            (true, expected),
+            "previous counter: {previous:?}"
+        );
+    }
+}
+
 fn proposal(conn: &Connection, project: &str, when: i64) {
     conn.execute(
         "INSERT INTO docs_proposals(project,created_at,checkout,base_commit,changes_json,

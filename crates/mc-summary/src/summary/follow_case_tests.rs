@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn an_older_cut_off_send_is_closed_without_holding_a_chat_with_a_newer_publication() {
+    let (_dir, db) = store();
+    let session = job().session;
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+               stage, session_id, harness, carrier, state, request_json, started_at) VALUES
+               ('cutoff', 'old-project', 'p1', 1, 'turn_one', ?1, ?2, ?3, 'sending', '{\"newestAtSend\":6}', 1),
+               ('published', 'new-project', 'p2', 1, 'turn_one', ?1, ?2, ?3, 'published', '{}', 2)",
+            rusqlite::params![session.session, session.harness, format!("ck-mc:{}", session.runner)],
+        )
+    }).unwrap();
+
+    read_at_start(&db);
+
+    assert!(
+        payer_gate(&db, &session).is_none(),
+        "the older send must not hold the chat"
+    );
+    assert_eq!(states_of(&db), ["superseded", "published"]);
+    assert_eq!(
+        records(&db)[0].2["payerGate"]["newest"],
+        serde_json::json!(6)
+    );
+}
+
+#[test]
+fn a_late_undo_write_cannot_raise_the_saved_lost_boundary() {
+    let (_dir, db) = store();
+    let lost = |newest| Gate::Lost {
+        newest,
+        by_person: false,
+    };
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+               stage, session_id, harness, carrier, state, request_json, started_at)
+               VALUES ('lost', 'p', 'p1', 1, 'turn_one', 'chat', 'pi', 'ck-mc:runner', 'superseded', ?1, 1)",
+            [serde_json::json!({"payerGate": lost(9)}).to_string()],
+        )?;
+        turn_one::lower_lost(conn, "lost", &lost(3), 3)?;
+        turn_one::lower_lost(conn, "lost", &lost(6), 6)
+    }).unwrap();
+
+    assert_eq!(states_of(&db), ["superseded"]);
+    assert_eq!(records(&db)[0].2["payerGate"], serde_json::json!(lost(3)));
+}
+
+#[test]
 fn a_failed_startup_write_keeps_its_gate_and_does_not_block_other_closes() {
     let (_dir, db) = store();
     let job = job();

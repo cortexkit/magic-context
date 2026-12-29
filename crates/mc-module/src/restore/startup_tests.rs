@@ -223,6 +223,50 @@ fn taken_over_rows(f: &Fixture) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn an_old_done_receipt_sets_the_reminder_floor_without_taking_over_the_night_again() {
+    let f = Fixture::new();
+    let run = Handoff::new(MODULE, vec![]).with_restore_run("rr_legacy_receipt");
+    let context = Connection::open(f.context()).unwrap();
+    // The older process finished its takeover and served work before the same
+    // handoff was presented again. The new schedules, lock and run must stay.
+    seed_night(&context);
+    context.execute(
+        "INSERT INTO context_store_meta(key,value) VALUES ('restore:run:rr_legacy_receipt','done'), (?1,?2)",
+        params![mc_db::restored_notices::SINCE, NOW.to_string()],
+    ).unwrap();
+    drop(context);
+    let store = Store::open(&f.sessions()).unwrap();
+    let chat = seed_chat(&store, "needs-a-reminder", false);
+    drop(store);
+    let before = taken_over_rows(&f);
+
+    Restored::write(f.dir(), &run, 1).unwrap();
+    let (db, store) = f.start(NOW + 7_200_000, |_| ()).unwrap();
+
+    let after = taken_over_rows(&f);
+    assert_eq!(after[0], before[0], "the schedules must not move again");
+    assert_eq!(
+        after[1], before[1],
+        "a running task must not be closed again"
+    );
+    assert_eq!(
+        after[2], before[2],
+        "a live process's lock must not be removed"
+    );
+    assert_eq!(store.load(&chat).unwrap().reminder_counter, NOW as u64);
+    let receipt: String = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT value FROM context_store_meta WHERE key = 'restore:run:rr_legacy_receipt'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(receipt, NOW.to_string());
+}
+
+#[test]
 fn restart_after_each_restore_boundary_matches_an_uninterrupted_takeover() {
     let reference = Fixture::new();
     seed(&reference);
@@ -743,6 +787,32 @@ fn the_reminder_floor_stays_above_the_previous_stores_highest_counter() {
     drop(previous);
     let (_, store) = f.start(NOW + 1000, |_| ()).unwrap();
     assert_eq!(store.load(&key).unwrap().reminder_counter, old_max + 1);
+}
+
+#[test]
+fn the_reminder_high_water_reads_every_chat_and_keeps_unsigned_precision() {
+    let f = Fixture::new();
+    let store = Store::open(&f.sessions()).unwrap();
+    let highest = i64::MAX as u64 + 101;
+    for (chat, reminder_counter) in [("a", 8), ("b", highest), ("c", highest - 1), ("d", 900)] {
+        store
+            .save(
+                &SessionRef::new("runner", "opencode2", chat),
+                &Durable {
+                    version: 44,
+                    reminder_counter,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        store
+            .with_connection_for_restore(|conn| super::wrapups::reminder_high_water(conn))
+            .unwrap(),
+        Some(highest)
+    );
 }
 
 #[test]
