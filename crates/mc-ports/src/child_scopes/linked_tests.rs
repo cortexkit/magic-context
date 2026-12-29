@@ -98,10 +98,11 @@ struct Daemon {
     billing: AtomicBool,
     parent: Mutex<Option<ScopeStamp>>,
     described: Notify,
+    descriptions: AtomicUsize,
     sent: Mutex<Vec<ScopeRecord>>,
     sync_sizes: Mutex<Vec<usize>>,
     refuse: AtomicBool,
-    refuse_one: Mutex<Option<String>>,
+    refuse_one: Mutex<Option<(String, &'static str)>>,
 }
 
 #[async_trait]
@@ -112,6 +113,7 @@ impl ScopePublisher for Daemon {
 
     async fn describe(&self, _: &ScopeParent) -> Result<Option<ScopeStamp>, ScopeError> {
         let parent = self.parent.lock().unwrap().clone();
+        self.descriptions.fetch_add(1, Ordering::Relaxed);
         self.described.notify_one();
         Ok(parent)
     }
@@ -125,12 +127,14 @@ impl ScopePublisher for Daemon {
         let answer = records
             .iter()
             .map(|record| {
-                if record.billed_to_parent
-                    && (self.refuse.load(Ordering::Acquire)
-                        || refuse_one.as_ref() == Some(&record.scope_ref))
-                {
+                let refusal = refuse_one
+                    .as_ref()
+                    .and_then(|(name, code)| (name == &record.scope_ref).then_some(*code));
+                let refusal = refusal
+                    .or_else(|| self.refuse.load(Ordering::Acquire).then_some(NOT_PERMITTED));
+                if let Some(code) = refusal.filter(|_| record.billed_to_parent) {
                     Err(ScopeError {
-                        code: NOT_PERMITTED.into(),
+                        code: code.into(),
                         message: "not a listed child owner".into(),
                     })
                 } else {
@@ -254,7 +258,7 @@ async fn refreshing_one_parent_keeps_accepted_links_and_does_not_restore_a_refus
         .for_session_with_billing(&accepted, ChildUse::FirstSend, true)
         .await
         .unwrap();
-    *daemon.refuse_one.lock().unwrap() = Some(first.scope_ref.clone());
+    *daemon.refuse_one.lock().unwrap() = Some((first.scope_ref.clone(), NOT_PERMITTED));
 
     stamp.scope_epoch += 1;
     *daemon.parent.lock().unwrap() = Some(stamp.clone());
@@ -295,6 +299,84 @@ async fn refreshing_one_parent_keeps_accepted_links_and_does_not_restore_a_refus
         .await
         .unwrap_err();
     assert_eq!(error.code, NOT_PERMITTED);
+}
+
+#[tokio::test]
+async fn a_billing_identity_refusal_during_refresh_closes_only_that_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let _db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let mut stamp = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(stamp.clone()));
+    let scopes = open_scopes(&path, &daemon);
+    let refused = child(dir.path(), &stamp, "refused");
+    let accepted = child(dir.path(), &stamp, "accepted");
+    let first = scopes
+        .for_session_with_billing(&refused, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    let second = scopes
+        .for_session_with_billing(&accepted, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    *daemon.refuse_one.lock().unwrap() = Some((first.scope_ref, IDENTITY_CHANGED));
+    stamp.scope_epoch += 1;
+    *daemon.parent.lock().unwrap() = Some(stamp.clone());
+    scopes
+        .note_chat_scope(
+            &SessionRef::new("broca", "test", "head-session"),
+            &ChatScope::from_stamp(&stamp),
+        )
+        .await;
+    *daemon.refuse_one.lock().unwrap() = None;
+    drop(scopes);
+
+    let reopened = open_scopes(&path, &daemon);
+    assert_eq!(
+        reopened
+            .for_session(&refused, ChildUse::Resume)
+            .await
+            .unwrap_err()
+            .code,
+        IDENTITY_CHANGED
+    );
+    assert_eq!(
+        reopened
+            .for_session(&accepted, ChildUse::Resume)
+            .await
+            .unwrap()
+            .scope_ref,
+        second.scope_ref
+    );
+}
+
+#[tokio::test]
+async fn a_refreshed_parent_must_be_described_before_resuming_its_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stamp = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(stamp.clone()));
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+    let side_chat = child(dir.path(), &stamp, "summary");
+    scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+
+    stamp.scope_epoch += 1;
+    *daemon.parent.lock().unwrap() = Some(stamp.clone());
+    scopes
+        .note_chat_scope(
+            &SessionRef::new("broca", "test", "head-session"),
+            &ChatScope::from_stamp(&stamp),
+        )
+        .await;
+    let before = daemon.descriptions.load(Ordering::Relaxed);
+    scopes
+        .for_session(&side_chat, ChildUse::Resume)
+        .await
+        .unwrap();
+    assert_eq!(daemon.descriptions.load(Ordering::Relaxed), before + 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -413,6 +495,50 @@ async fn a_closed_link_cannot_be_used_even_with_its_original_live_parent() {
         .await
         .unwrap_err();
     assert_eq!(error.code, IDENTITY_CHANGED);
+}
+
+#[tokio::test]
+async fn a_full_sync_does_not_republish_a_closed_billing_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = parent(Some("agent-a"), true);
+    let daemon = billing_daemon(Some(stamp.clone()));
+    let scopes = ChildScopes::new("mc-test");
+    scopes.set_publisher(daemon.clone());
+    let side_chat = child(dir.path(), &stamp, "closed");
+    let closed = scopes
+        .for_session_with_billing(&side_chat, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    let mut stamp = parent(Some("agent-b"), true);
+    stamp.scope_epoch += 1;
+    *daemon.parent.lock().unwrap() = Some(stamp.clone());
+    scopes
+        .note_chat_scope(
+            &SessionRef::new("broca", "test", "head-session"),
+            &ChatScope::from_stamp(&stamp),
+        )
+        .await;
+    assert_eq!(
+        scopes
+            .for_session(&side_chat, ChildUse::Resume)
+            .await
+            .unwrap_err()
+            .code,
+        IDENTITY_CHANGED,
+    );
+
+    let other = child(dir.path(), &stamp, "open");
+    let open = scopes
+        .for_session_with_billing(&other, ChildUse::FirstSend, true)
+        .await
+        .unwrap();
+    let records = daemon.sent.lock().unwrap();
+    assert!(records
+        .iter()
+        .any(|record| record.scope_ref == open.scope_ref));
+    assert!(!records
+        .iter()
+        .any(|record| record.scope_ref == closed.scope_ref));
 }
 
 #[tokio::test]

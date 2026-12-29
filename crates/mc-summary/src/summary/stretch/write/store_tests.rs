@@ -70,6 +70,25 @@ async fn payer_stretch_waits_for_setup_or_stays_abandoned_after_restart() {
 }
 
 #[test]
+fn a_late_model_answer_cannot_reopen_an_abandoned_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let sent = seed(&db, "original");
+    // A permanently abandoned write can exist without printable text.
+    // A delayed result must not settle that row.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE history_stretches SET next_attempt_at = ?1",
+            [super::store::PAYER_ABANDONED],
+        )
+    })
+    .unwrap();
+    let abandoned = row(&db);
+    assert!(!commit(&db, "harness", "session", &sent, &written(), 20).unwrap());
+    assert_eq!(row(&db), abandoned);
+}
+
+#[test]
 fn first_failure_and_first_text_update_pristine_rows_but_a_late_failure_cannot() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

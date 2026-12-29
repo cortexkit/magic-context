@@ -145,6 +145,45 @@ fn seed(db: &ContextDb, owner: &SessionRef, summaries: usize, members: usize) {
 }
 
 #[test]
+fn losing_the_payer_after_a_summary_edit_does_not_save_replacement_titles_on_the_old_cut() {
+    use super::super::{
+        child::WriteOutcome,
+        store::{commit, PAYER_ABANDONED},
+    };
+    use crate::summary::stretch::history_stretches;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = SessionRef::new("runner", "harness", "edited");
+    seed(&db, &owner, 4, 2);
+    let sent = history_stretches(&db, &owner.harness, &owner.session)
+        .unwrap()
+        .remove(0);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET title = 'New title' WHERE sequence = 1",
+            [],
+        )
+    })
+    .unwrap();
+
+    assert!(commit(
+        &db,
+        &owner.harness,
+        &owner.session,
+        &sent,
+        &WriteOutcome::PayerAbandoned,
+        2
+    )
+    .unwrap());
+    let saved = history_stretches(&db, &owner.harness, &owner.session)
+        .unwrap()
+        .remove(0);
+    assert_eq!(saved.next_attempt_at, Some(PAYER_ABANDONED));
+    assert!(!saved.has_text());
+}
+
+#[test]
 fn startup_fills_legacy_abandonment_once_and_an_input_edit_replaces_it() {
     use super::super::store::{oldest_owed, Selection, PAYER_ABANDONED};
     use crate::summary::stretch::{history_stretches, mark_stretch_rewrites};

@@ -319,6 +319,41 @@ fn replies(count: usize) -> Arc<Client> {
 
 #[cfg(feature = "memory-replica")]
 #[tokio::test(start_paused = true)]
+async fn renewing_a_role_does_not_readmit_a_batch_whose_send_was_refused() {
+    let leases = SampleLeases::new();
+    let mut notice = notices("lapsed.json", "dreamer.workspace_02").remove(0);
+    leases.script(ROLE, vec![Step::Notice(notice.clone())]);
+    let (now, clock) = clock(notice.issued_at_ms);
+    let lease = Lease::open(leases.as_ref(), ROLE, &clock).await.unwrap();
+    let gens = [(ROLE.into(), notice.gen as i64)];
+    let batch = SendAuthority::new(
+        Arc::new(|| true),
+        std::slice::from_ref(&lease),
+        &gens,
+        clock.clone(),
+    );
+    assert!((batch.check)());
+
+    now.store(notice.deadline_ms() + 1, Ordering::SeqCst);
+    assert!(!(batch.check)());
+    assert!(batch.lease_loss().is_some());
+    notice.issued_at_ms = now.load(Ordering::SeqCst);
+    notice.seq += 1;
+    assert!(leases.send(ROLE, Step::Notice(notice.clone())));
+    lease.refresh().await;
+    assert!(
+        lease.still_acting(&clock, notice.gen).is_ok(),
+        "the live window renewed"
+    );
+    assert!(
+        !(batch.check)(),
+        "the refused batch must not start another send"
+    );
+    lease.close().await;
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
 async fn an_expired_role_cannot_start_the_first_send() {
     let (_dir, db) = store();
     let leases = SampleLeases::new();

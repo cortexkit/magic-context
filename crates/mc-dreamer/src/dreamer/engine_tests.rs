@@ -2111,6 +2111,59 @@ async fn without_a_tool_provider_that_reads_code_map_and_verify_are_skipped_and_
 }
 
 #[tokio::test]
+async fn the_engine_preserves_the_next_occurrence_after_an_early_manual_run() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    // Keep the stored slot well ahead of the actual finish clock. A manual
+    // run uses the finish clock; a scheduled run looks past the stored slot.
+    let schedule = "* * * * *";
+    let future = now_ms() + 24 * 60 * 60_000;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET schedule=?1,next_due_at=?2",
+            params![schedule, future],
+        )
+    })
+    .unwrap();
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    let (dispatch, fence) = DispatchFence::observe(&client);
+    let (_, run) = engine
+        .run_now(
+            &db,
+            &dispatch,
+            &settings,
+            PROJECT,
+            "classify-memories",
+            None,
+        )
+        .unwrap();
+    drop(dispatch);
+    fence.settled(&engine).await;
+
+    let (outcome, ended, next) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT outcome, ended_at, next_due_at FROM dream_task_runs r
+         JOIN dream_schedules s USING (level, owner_id, task) WHERE r.id=?1",
+                [run],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(outcome, "applied");
+    assert!(ended < future);
+    assert_eq!(next, crate::dreamer::cron::next_due(schedule, ended));
+}
+
+#[tokio::test]
 async fn a_code_reading_run_reads_with_the_tool_provider_that_reads_code_whatever_its_id() {
     let (_dir, db) = store();
     let (folder, engine) = reading_engine();

@@ -321,6 +321,48 @@ async fn queued_send_dreamer_cleanup_replays_once_when_status_is_not_declared() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_withdrawal_race_does_not_replay_a_send_after_its_authority_ends() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let runner = withdrawal_race();
+    let model = ModelRef::new("test", "model");
+    let how = how(&model, Instant::now() + Duration::from_secs(5));
+    let child = child();
+    let admitted = Arc::new(AtomicBool::new(true));
+    let fence = SendFence::new(Arc::new({
+        let admitted = admitted.clone();
+        move || admitted.load(Ordering::SeqCst)
+    }));
+    let mut observed = ObservedSend::for_keeper(None);
+    let parked = timeout_at(
+        Instant::now() + Duration::from_millis(100),
+        send_and_wait_guarded(
+            &runner,
+            &child,
+            "send",
+            "prompt",
+            &how,
+            &mut None,
+            Some(&mut observed),
+            Some(fence.clone()),
+        ),
+    )
+    .await;
+    assert!(parked.is_err());
+    admitted.store(false, Ordering::SeqCst);
+    let result = observed
+        .withdraw_queued_guarded(&runner, &child, how.deadline, &mut None, Some(&fence))
+        .await;
+
+    assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+    assert_eq!(runner.sent_bodies.lock().unwrap().len(), 1);
+    assert!(result.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn queued_send_withdrawal_follow_stops_at_the_cleanup_deadline() {
     let mut runner = withdrawal_race();
     runner.result_delay = Duration::from_secs(100);

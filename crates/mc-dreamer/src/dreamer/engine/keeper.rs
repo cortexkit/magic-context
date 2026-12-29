@@ -636,6 +636,14 @@ pub mod tests {
 
     impl KeeperFixture {
         fn new(memories: i64) -> Self {
+            Self::with_engine(
+                memories,
+                Engine::new("keeper", crate::dreamer::tasks())
+                    .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+            )
+        }
+
+        fn with_engine(memories: i64, engine: Engine) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = crate::dreamer::git_path::canonicalize_for_git(dir.path()).unwrap();
             let project = format!(
@@ -679,10 +687,7 @@ pub mod tests {
                     insert.execute(params![id, project, format!("Rule number {id}")]).unwrap();
                 }
             });
-            let engine = Arc::new(
-                Engine::new("keeper", crate::dreamer::tasks())
-                    .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
-            );
+            let engine = Arc::new(engine);
             let settings = Settings::default();
             engine.see_project(
                 &db,
@@ -731,6 +736,114 @@ pub mod tests {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )).unwrap()
+        }
+    }
+
+    #[cfg(all(test, feature = "memory-replica"))]
+    fn keeper_on_a_test_clock() -> (KeeperFixture, Arc<std::sync::atomic::AtomicU64>) {
+        use crate::dreamer::lease_double::{notices, SampleLeases, Step};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let leases = SampleLeases::new();
+        leases.default_script(
+            notices("lapsed.json", "dreamer.workspace_02")
+                .into_iter()
+                .map(Step::Notice)
+                .collect(),
+        );
+        let now = Arc::new(AtomicU64::new(100_500));
+        let clock = Arc::new({
+            let now = now.clone();
+            move || now.load(Ordering::SeqCst)
+        });
+        let engine = Engine::new("keeper", crate::dreamer::tasks())
+            .with_leases(leases)
+            .with_clock(clock);
+        (KeeperFixture::with_engine(3, engine), now)
+    }
+
+    #[cfg(feature = "memory-replica")]
+    #[tokio::test]
+    async fn a_keeper_cannot_send_after_its_role_expires_during_child_setup() {
+        use std::sync::atomic::Ordering;
+
+        let (fixture, now) = keeper_on_a_test_clock();
+        let mut client = Client::new(&["p/a"], &[Ends::Reply("done")]);
+        client.plans = vec!["ra"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client.before_child_temperature =
+            Some(Box::new(move |_| now.store(146_000, Ordering::SeqCst)));
+        let client = Arc::new(client);
+        let (outcome, _, error, _) = fixture.run(&client).await;
+        assert!(client.sends.lock().unwrap().is_empty());
+        assert_eq!(outcome, "lease_lost", "{error:?}");
+        let _ = std::fs::remove_dir_all(fixture.mirror());
+    }
+
+    #[cfg(feature = "memory-replica")]
+    #[tokio::test]
+    async fn a_keeper_does_not_apply_saved_verdicts_after_losing_its_role_on_a_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for lose_role in [false, true] {
+            let (fixture, now) = keeper_on_a_test_clock();
+            let submitted = json!({"name":"submit","arguments":{"verdicts":[{
+                "id":1,"verdict":"keep","confidence":91,"proof":"code","evidence":[],
+                "checked":"Read the current rule.","note":"Still true."
+            }]}});
+            let mut client = Client::new(
+                &["p/a", "p/b"],
+                &[
+                    Ends::KeeperTools(vec![submitted], Box::new(Ends::StepCapped(1))),
+                    Ends::Reply("done"),
+                ],
+            );
+            client.plans = vec!["ra", "rb"];
+            client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+            client.keeper_tool = Some(|body, keeper, route| {
+                Box::pin(async move {
+                    let call: Value = serde_json::from_slice(body).unwrap();
+                    let reply = keeper
+                        .tool(
+                            &route.session,
+                            call["name"].as_str().unwrap(),
+                            call["arguments"].clone(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    Ok(serde_json::to_vec(&reply).unwrap())
+                })
+            });
+            let reads = AtomicUsize::new(0);
+            client.before_child_temperature = Some(Box::new(move |_| {
+                if reads.fetch_add(1, Ordering::SeqCst) != 0 && lose_role {
+                    now.store(146_000, Ordering::SeqCst);
+                }
+            }));
+            let client = Arc::new(client);
+            let (outcome, _, error, _) = fixture.run(&client).await;
+            assert_eq!(
+                outcome,
+                if lose_role { "lease_lost" } else { "applied" },
+                "{error:?}"
+            );
+            let receipts = fixture
+                .db
+                .with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM keeper_receipts WHERE memory_id=1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                receipts,
+                i64::from(!lose_role),
+                "only an authorized keeper may finalize the saved verdict"
+            );
+            let _ = std::fs::remove_dir_all(fixture.mirror());
         }
     }
 
