@@ -210,14 +210,15 @@ describe("a live write that has to wait", () => {
 
     it("stays remembered when the host cannot tell its position", async () => {
         forgetSources(200);
-        let readable = false;
+        let retiredReads = 0;
         scheduleIncrementalIndex(db, SESSION, "m-5", () => {
-            if (!readable) throw new Error("the host's store cannot be read");
+            retiredReads++;
             return edited(5);
         });
         // Leaving the chat drops the write before it runs.
         clearSessionTracking(SESSION);
-        const host = hostOf(historyWith([5]));
+        let readable = false;
+        const host = { ...hostOf(historyWith([5])), hasCurrentView: () => readable };
         await touch(host);
         expect(found("secretword5")).toEqual(["m-5"]);
 
@@ -226,6 +227,7 @@ describe("a live write that has to wait", () => {
         await touch(host);
         expect(found("secretword5")).toEqual([]);
         expect(found("edited")).toEqual(["m-5"]);
+        expect(retiredReads).toBe(0);
     });
 
     it("does not ask a host for the position while the host is not ready", async () => {

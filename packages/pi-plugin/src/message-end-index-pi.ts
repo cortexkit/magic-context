@@ -34,6 +34,38 @@ function findEntryIdForMessage(
 	return undefined;
 }
 
+/** Oh My Pi can notify with a copy of the stored answer rather than its object. */
+function findContinuedAnswerAnchor(
+	branch: readonly unknown[] | undefined,
+	ended: object,
+): string | undefined {
+	const { responseId, timestamp } = ended as {
+		responseId?: unknown;
+		timestamp?: unknown;
+	};
+	let found = false;
+	for (let index = (branch?.length ?? 0) - 1; index >= 0; index--) {
+		const entry = branch?.[index] as {
+			type?: unknown;
+			id?: unknown;
+			message?: { role?: unknown; responseId?: unknown; timestamp?: unknown };
+		} | null;
+		if (entry?.type !== "message") continue;
+		const message = entry.message;
+		if (!found) {
+			if (message?.role === "user") return undefined;
+			if (message?.role !== "assistant") continue;
+			found =
+				typeof responseId === "string" && responseId.length > 0
+					? responseId === message.responseId
+					: typeof timestamp === "number" && timestamp === message.timestamp;
+			if (!found) return undefined;
+		}
+		if (typeof entry.id === "string" && entry.id.length > 0) return entry.id;
+	}
+	return undefined;
+}
+
 /**
  * Queue the assistant message that just ended for the message search index.
  *
@@ -55,23 +87,30 @@ export function schedulePiAssistantIndexOnMessageEnd(
 ): void {
 	if (endedMessage === null || typeof endedMessage !== "object") return;
 	if ((endedMessage as { role?: unknown }).role !== "assistant") return;
-	const storedId = findEntryIdForMessage(session.readBranch(), endedMessage);
+	const branch = session.readBranch();
+	const storedId = findEntryIdForMessage(branch, endedMessage);
+	const recoveryId =
+		storedId ?? findContinuedAnswerAnchor(branch, endedMessage) ?? null;
 	const schedulingId =
 		storedId ?? `pi-message-end-pending:${++unpersistedMessageSeq}`;
 	(deps.schedule ?? scheduleIncrementalIndex)(
 		db,
 		sessionId,
 		schedulingId,
-		createPiMessageSource(
-			db,
-			sessionId,
-			session.readBranch,
-			(branch, offset) => {
-				const entryId = storedId ?? findEntryIdForMessage(branch, endedMessage);
-				return entryId
-					? convertPiAssistantEntryById(branch, entryId, offset)
-					: null;
-			},
+		Object.assign(
+			createPiMessageSource(
+				db,
+				sessionId,
+				session.readBranch,
+				(branch, offset) => {
+					const entryId =
+						storedId ?? findEntryIdForMessage(branch, endedMessage);
+					return entryId
+						? convertPiAssistantEntryById(branch, entryId, offset)
+						: null;
+				},
+			),
+			{ recoveryId },
 		),
 	);
 }

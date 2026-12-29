@@ -65,12 +65,13 @@ interface UnrecordedUndo {
  */
 const unrecordedUndos = new Map<string, UnrecordedUndo>();
 /**
- * Messages per session whose live index write failed, or was dropped by an undo or
- * by leaving the session, with the source they came from. Its text is never used: a
- * message object can be older than the host's text by now. The next reconciliation
- * finds the positions and reads those messages from the host.
+ * Messages of an open session whose live index write failed or was dropped by an
+ * undo. A reader can locate their position, but the next reconciliation takes the
+ * text at that position from the host, not from an earlier message object.
  */
 const unwrittenMessages = new Map<string, Map<string, IncrementalMessageSource>>();
+/** Only IDs and ordinals may outlive the session's readers. */
+const detachedUnwritten = new Map<string, Map<string, number | undefined>>();
 
 function rememberUnwrittenMessage(
     sessionId: string,
@@ -170,8 +171,19 @@ const MAX_STALL_REASONS_PER_SESSION = 8;
 const MAX_LEAD_IN = 20;
 
 interface PendingUndo {
-    source: MessageReconciliationSource;
+    source?: MessageReconciliationSource;
 }
+
+interface PendingIncrementalWrite {
+    source: IncrementalMessageSource;
+    resolved?: { id: string; ordinal: number };
+    again?: true;
+}
+
+type QueuedIncrementalWrite = { timer: ReturnType<typeof setTimeout> } & Omit<
+    PendingIncrementalWrite,
+    "again"
+>;
 
 class MagicContextMessageIndexHeapHolder {
     readonly reconciledSessions = new Set<string>();
@@ -189,6 +201,7 @@ class MagicContextMessageIndexHeapHolder {
     readonly sources = new Map<string, MessageReconciliationSource>();
     readonly stalledSessions = new Map<string, Set<string>>();
     readonly reconciliationScheduledSessions = new Set<string>();
+    readonly reconciliationQueuedSources = new Map<string, MessageReconciliationSource>();
     /**
      * Requests dropped because a run for the session was already in flight. That run
      * may have read the store before the request's messages landed, so the run's
@@ -206,15 +219,11 @@ class MagicContextMessageIndexHeapHolder {
      */
     readonly endReadSessions = new Set<string>();
     readonly sessionLocks = new Map<string, Promise<void>>();
-    readonly incrementalTimers = new Map<
-        string,
-        { timer: ReturnType<typeof setTimeout>; source: IncrementalMessageSource }
-    >();
+    readonly incrementalTimers = new Map<string, QueuedIncrementalWrite>();
+    /** Delayed backoff is cancellable but is not active indexing work. */
+    readonly incrementalRetries = new Map<string, QueuedIncrementalWrite>();
     /** Writes that run now. `again` is set when the message changed in the meantime. */
-    readonly pendingIncrementalKeys = new Map<
-        string,
-        { source: IncrementalMessageSource; again?: true }
-    >();
+    readonly pendingIncrementalKeys = new Map<string, PendingIncrementalWrite>();
     /** The last revision this process handled, per message. */
     readonly completedIncrementalKeys = new Map<string, string>();
     /** Comparisons of stored texts: "done", or the epoch of the one that runs. */
@@ -295,7 +304,10 @@ export type MessageReconciliationSource = FullReadMessages | BoundedMessageRecon
 /** `readBefore` is asked in the same turn as the message, so both show one history. */
 export type ReadSingleMessage = ((sessionId: string, messageId: string) => RawMessage | null) &
     PreparedSource &
-    Pick<RevisionedSource, "readBefore">;
+    Pick<RevisionedSource, "readBefore"> & {
+        /** The stored message (or its predecessor) to re-read if this write is cancelled. */
+        recoveryId?: string | null;
+    };
 type IncrementalMessageSource = ReadSingleMessage | RawMessage;
 
 function defer(fn: () => void): void {
@@ -501,6 +513,62 @@ function storeUnwrittenPosition(db: Database, sessionId: string, hostIsReadable 
         );
     if (unknown.size > 0) unwrittenMessages.set(sessionId, unknown);
     else unwrittenMessages.delete(sessionId);
+}
+
+/** Convert cancelled reads into one rewind point using the newly opened history. */
+function storeDetachedPosition(
+    db: Database,
+    sessionId: string,
+    source?: MessageReconciliationSource,
+    revision?: number,
+    count = 0,
+): void {
+    const messages = detachedUnwritten.get(sessionId);
+    if (!messages) return;
+    const through = getLastIndexedOrdinal(db, sessionId);
+    if (through === 0) {
+        detachedUnwritten.delete(sessionId);
+        return;
+    }
+    let floor = through + 1;
+    let ids: Map<string, number> | undefined;
+    const stored = source ? undefined : new Set<string>();
+    for (const [id, ordinal] of messages) {
+        const recorded = indexedMessage(db, sessionId, id)?.ordinal;
+        if (recorded !== undefined || ordinal !== undefined) {
+            floor = Math.min(floor, recorded ?? floor, ordinal ?? floor);
+            stored?.add(id);
+        } else if (!source) {
+            continue;
+        } else if (revision !== undefined && source.orderOf && source.getCountAfterRevision) {
+            const order = source.orderOf(sessionId, id);
+            if (order !== null)
+                floor = Math.min(
+                    floor,
+                    count - source.getCountAfterRevision(sessionId, order, revision),
+                );
+        } else if (source.readIds) {
+            if (!ids) {
+                const positions = new Map<string, number>();
+                const prefix = source.readIds(sessionId, 0, through);
+                if (!prefix) floor = 1;
+                prefix?.forEach((value, index) => {
+                    if (messages.has(value) && !positions.has(value))
+                        positions.set(value, index + 1);
+                });
+                ids = positions;
+            }
+            floor = Math.min(floor, ids.get(id) ?? floor);
+        } else {
+            // A legacy index row may not have a recorded source, and this reader
+            // cannot locate the ID. Do not silently skip a possible old edit.
+            floor = 1;
+        }
+    }
+    if (floor <= through)
+        withSqliteBackgroundWriter(() => markMessageIndexDirty(db, sessionId, floor));
+    if (stored) for (const id of stored) messages.delete(id);
+    if (!stored || messages.size === 0) detachedUnwritten.delete(sessionId);
 }
 
 /** Delete the rows an undo left behind, one bounded transaction at a time. */
@@ -743,6 +811,10 @@ async function reconcileSessionIndex(
                 revision,
                 all: fallbackSnapshot,
             });
+            if (detachedUnwritten.has(sessionId) && readMessages.hasCurrentView?.() === false) {
+                outcome = "unready";
+                return;
+            }
             type Search = (view: typeof host) => number | undefined;
             /**
              * Another message at an indexed position proves an undo that nobody recorded.
@@ -777,6 +849,7 @@ async function reconcileSessionIndex(
             )
                 recordDivergence(atEnd);
             storeUnwrittenPosition(db, sessionId);
+            storeDetachedPosition(db, sessionId, readMessages, revision, finalWatermark);
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
 
@@ -1106,9 +1179,15 @@ export function scheduleReconciliation(
         return;
     }
     heapHolder.reconciliationScheduledSessions.add(sessionId);
+    heapHolder.reconciliationQueuedSources.set(sessionId, readMessages);
 
     scheduleAfterBootQuiet(() =>
-        defer(() => void runReconciliation(db, sessionId, readMessages, epoch)),
+        defer(() => {
+            if (getMessageIndexEpoch(sessionId) !== epoch) return;
+            const source = heapHolder.reconciliationQueuedSources.get(sessionId);
+            heapHolder.reconciliationQueuedSources.delete(sessionId);
+            if (source) void runReconciliation(db, sessionId, source, epoch);
+        }),
     );
 }
 
@@ -1130,6 +1209,26 @@ function requestReconciliation(db: Database, sessionId: string): void {
     if (source) scheduleReconciliation(db, sessionId, source);
 }
 
+/** Use the cancellable queue for delayed retries as well as the first debounce. */
+function retryIncrementalIndex(
+    db: Database,
+    sessionId: string,
+    messageId: string,
+    key: string,
+    delay: number,
+    source: IncrementalMessageSource,
+    resolved?: PendingIncrementalWrite["resolved"],
+): void {
+    const timer = setTimeout(() => {
+        const queued = heapHolder.incrementalRetries.get(key);
+        if (queued?.timer !== timer) return;
+        heapHolder.incrementalRetries.delete(key);
+        scheduleIncrementalIndex(db, sessionId, messageId, queued.source);
+    }, delay);
+    timer.unref?.();
+    heapHolder.incrementalRetries.set(key, { timer, source, resolved });
+}
+
 export function scheduleIncrementalIndex(
     db: Database,
     sessionId: string,
@@ -1147,6 +1246,8 @@ export function scheduleIncrementalIndex(
     }
 
     clearTimeout(heapHolder.incrementalTimers.get(schedulingKey)?.timer);
+    clearTimeout(heapHolder.incrementalRetries.get(schedulingKey)?.timer);
+    heapHolder.incrementalRetries.delete(schedulingKey);
 
     // Restart the settle window for every update. OpenCode can repeat a terminal
     // message.updated event as its final parts land; a trailing debounce reads the
@@ -1154,7 +1255,7 @@ export function scheduleIncrementalIndex(
     const timer = inRootAsyncContext(() =>
         setTimeout(() => {
             heapHolder.incrementalTimers.delete(schedulingKey);
-            const write: { source: IncrementalMessageSource; again?: true } = {
+            const write: PendingIncrementalWrite = {
                 source: messageSource,
             };
             heapHolder.pendingIncrementalKeys.set(schedulingKey, write);
@@ -1172,9 +1273,14 @@ export function scheduleIncrementalIndex(
                         : messageSource;
                 if (!message) {
                     // The host removed it, or cannot place it now. Only a run can tell.
+                    if (typeof messageSource === "function" && messageSource.recoveryId) {
+                        detachUnwrittenMessage(sessionId, messageId, messageSource);
+                        heapHolder.reconciledSessions.delete(sessionId);
+                    }
                     requestReconciliation(db, sessionId);
                     return;
                 }
+                write.resolved = { id: message.id, ordinal: message.ordinal };
 
                 const revision = getMessageIndexSourceIdentity(message);
                 if (heapHolder.completedIncrementalKeys.get(schedulingKey) === revision) return;
@@ -1191,6 +1297,7 @@ export function scheduleIncrementalIndex(
                 const leadIn = readLeadIn(db, sessionId, messageSource, message);
                 const wasReconciled = heapHolder.reconciledSessions.delete(sessionId);
                 storeUnwrittenPosition(db, sessionId);
+                storeDetachedPosition(db, sessionId);
                 await indexSingleMessageOffThread(db, sessionId, message, leadIn);
                 if (
                     (sessionEpochs.get(sessionId) ?? 0) !== epoch ||
@@ -1224,10 +1331,14 @@ export function scheduleIncrementalIndex(
                     // Try again after PREPARE_RETRY_MS. A later reconciliation of the
                     // session also indexes this message, in a later process as well.
                     rememberUnwrittenMessage(sessionId, messageId, write.source);
-                    setTimeout(() => {
-                        if (getMessageIndexEpoch(sessionId) === epoch)
-                            scheduleIncrementalIndex(db, sessionId, messageId, write.source);
-                    }, PREPARE_RETRY_MS).unref?.();
+                    retryIncrementalIndex(
+                        db,
+                        sessionId,
+                        messageId,
+                        schedulingKey,
+                        PREPARE_RETRY_MS,
+                        write.source,
+                    );
                     return runWithSessionLock(sessionId, () => {
                         try {
                             storeUnwrittenPosition(db, sessionId, false);
@@ -1244,10 +1355,15 @@ export function scheduleIncrementalIndex(
                     rememberUnwrittenMessage(sessionId, messageId, write.source);
                     logIndexingError(sessionId, `incremental index for ${messageId}`, error);
                     if (isDatabaseLockedError(error))
-                        setTimeout(() => {
-                            if (getMessageIndexEpoch(sessionId) === epoch)
-                                scheduleIncrementalIndex(db, sessionId, messageId, write.source);
-                        }, BUSY_RETRY_MS).unref();
+                        retryIncrementalIndex(
+                            db,
+                            sessionId,
+                            messageId,
+                            schedulingKey,
+                            BUSY_RETRY_MS,
+                            write.source,
+                            write.resolved,
+                        );
                     else requestReconciliation(db, sessionId);
                 })
                 .finally(() => {
@@ -1412,6 +1528,7 @@ function startUndo(
     if (typeof readMessages !== "function") readMessages.reconciliationWorker?.cancel(sessionId);
     heapHolder.sources.set(sessionId, readMessages);
     invalidateIncrementalWork(sessionId);
+    heapHolder.reconciliationQueuedSources.delete(sessionId);
     const epoch = getMessageIndexEpoch(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);
@@ -1454,6 +1571,7 @@ function startUndo(
             // epoch, which stops this run, and schedules its own.
             heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
             const { source } = pending;
+            if (!source) return;
             const startEpoch = getMessageIndexEpoch(sessionId);
             void runReconciliation(db, sessionId, source, startEpoch, () =>
                 settleUndo(db, sessionId, source, startEpoch),
@@ -1502,7 +1620,9 @@ export function isSessionReconciled(sessionId: string): boolean {
 }
 
 export function clearSessionTracking(sessionId: string): void {
-    invalidateIncrementalWork(sessionId);
+    invalidateIncrementalWork(sessionId, true);
+    const pending = heapHolder.clearAndReindexScheduledSessions.get(sessionId);
+    if (pending) pending.source = undefined;
     heapHolder.clearAndReindexScheduledSessions.delete(sessionId);
     heapHolder.reconciledSessions.delete(sessionId);
     heapHolder.reconciledSnapshots.delete(sessionId);
@@ -1511,6 +1631,7 @@ export function clearSessionTracking(sessionId: string): void {
     heapHolder.sweeps.delete(sessionId);
     heapHolder.stalledSessions.delete(sessionId);
     heapHolder.reconciliationScheduledSessions.delete(sessionId);
+    heapHolder.reconciliationQueuedSources.delete(sessionId);
     heapHolder.reconciliationRerunRequests.delete(sessionId);
     heapHolder.repeatedRuns.delete(sessionId);
     clearRunTimer(sessionId);
@@ -1522,30 +1643,69 @@ export function forgetDeletedSessionIndex(sessionId: string): void {
     clearSessionTracking(sessionId);
     unrecordedUndos.delete(sessionId);
     unwrittenMessages.delete(sessionId);
+    detachedUnwritten.delete(sessionId);
 }
 
-function invalidateIncrementalWork(sessionId: string): void {
+function detachUnwrittenMessage(
+    sessionId: string,
+    messageId: string,
+    source: IncrementalMessageSource,
+    resolved?: PendingIncrementalWrite["resolved"],
+): void {
+    const id =
+        typeof source !== "function"
+            ? source.id
+            : (resolved?.id ?? (source.recoveryId === undefined ? messageId : source.recoveryId));
+    // Pi emits an append before it has an entry ID. Its new position is already
+    // covered by the normal catch-up beyond the watermark.
+    if (id === null) return;
+    const ordinal = typeof source !== "function" ? source.ordinal : resolved?.ordinal;
+    const messages = detachedUnwritten.get(sessionId) ?? new Map<string, number | undefined>();
+    const earlier = messages.get(id);
+    messages.set(
+        id,
+        earlier === undefined
+            ? ordinal
+            : ordinal === undefined
+              ? earlier
+              : Math.min(earlier, ordinal),
+    );
+    detachedUnwritten.set(sessionId, messages);
+}
+
+function invalidateIncrementalWork(sessionId: string, leaving = false): void {
     sessionEpochs.set(sessionId, (sessionEpochs.get(sessionId) ?? 0) + 1);
     for (const cancellation of indexCancellations.get(sessionId) ?? [])
         Atomics.store(cancellation, 0, 1);
 
     const prefix = `${sessionId}\u0000`;
-    for (const [key, { timer, source }] of heapHolder.incrementalTimers) {
-        if (key.startsWith(prefix)) {
-            clearTimeout(timer);
-            heapHolder.incrementalTimers.delete(key);
-            rememberUnwrittenMessage(sessionId, key.slice(prefix.length), source);
+    for (const queue of [heapHolder.incrementalTimers, heapHolder.incrementalRetries]) {
+        for (const [key, { timer, source, resolved }] of queue) {
+            if (key.startsWith(prefix)) {
+                clearTimeout(timer);
+                queue.delete(key);
+                if (leaving)
+                    detachUnwrittenMessage(sessionId, key.slice(prefix.length), source, resolved);
+                else rememberUnwrittenMessage(sessionId, key.slice(prefix.length), source);
+            }
         }
     }
 
-    for (const [key, { source }] of heapHolder.pendingIncrementalKeys) {
+    for (const [key, { source, resolved }] of heapHolder.pendingIncrementalKeys) {
         if (key.startsWith(prefix)) {
             heapHolder.pendingIncrementalKeys.delete(key);
-            rememberUnwrittenMessage(sessionId, key.slice(prefix.length), source);
+            if (leaving)
+                detachUnwrittenMessage(sessionId, key.slice(prefix.length), source, resolved);
+            else rememberUnwrittenMessage(sessionId, key.slice(prefix.length), source);
         }
     }
     for (const key of heapHolder.completedIncrementalKeys.keys()) {
         if (key.startsWith(prefix)) heapHolder.completedIncrementalKeys.delete(key);
+    }
+    if (leaving) {
+        for (const [id, source] of unwrittenMessages.get(sessionId) ?? [])
+            detachUnwrittenMessage(sessionId, id, source);
+        unwrittenMessages.delete(sessionId);
     }
 }
 
@@ -1553,9 +1713,11 @@ export function __resetMessageIndexAsyncForTests(): void {
     for (const sessionId of indexCancellations.keys()) clearSessionTracking(sessionId);
     unrecordedUndos.clear();
     unwrittenMessages.clear();
+    detachedUnwritten.clear();
     heapHolder.clearAndReindexScheduledSessions.clear();
-    for (const { timer } of heapHolder.incrementalTimers.values()) {
-        clearTimeout(timer);
+    for (const queue of [heapHolder.incrementalTimers, heapHolder.incrementalRetries]) {
+        for (const { timer } of queue.values()) clearTimeout(timer);
+        queue.clear();
     }
     heapHolder.reconciledSessions.clear();
     heapHolder.reconciledSnapshots.clear();
@@ -1564,12 +1726,12 @@ export function __resetMessageIndexAsyncForTests(): void {
     heapHolder.sweeps.clear();
     heapHolder.stalledSessions.clear();
     heapHolder.reconciliationScheduledSessions.clear();
+    heapHolder.reconciliationQueuedSources.clear();
     heapHolder.reconciliationRerunRequests.clear();
     heapHolder.repeatedRuns.clear();
     for (const timer of heapHolder.runTimers.values()) clearTimeout(timer);
     heapHolder.runTimers.clear();
     heapHolder.sessionLocks.clear();
-    heapHolder.incrementalTimers.clear();
     heapHolder.pendingIncrementalKeys.clear();
     heapHolder.completedIncrementalKeys.clear();
     heapHolder.activeReconcilerBuffers.clear();
