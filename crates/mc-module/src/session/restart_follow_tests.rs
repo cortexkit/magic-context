@@ -330,14 +330,12 @@ async fn a_wrapup_uses_its_next_counted_try_after_a_lost_answer() {
             );
             chat.summary_finished(&runner, &settings, result, start.at_ms)
                 .await;
+            let retry = serde_json::to_value(chat.wrapup_retry.as_ref().unwrap()).unwrap();
+            assert_eq!(retry["tries"], 1, "the first charged try was not refunded");
             let next = chat
                 .wrapup_retry_deadline()
                 .expect("lost outcome does not pause the wrap-up");
-            assert_eq!(
-                next.at_ms,
-                start.at_ms + 5 * 60_000,
-                "the first charged try was not refunded"
-            );
+            assert_eq!(next.at_ms, start.at_ms + 5 * 60_000);
             *runner.send_transport.lock().unwrap() = None;
             let request = chat.fire_wrapup_retry(&settings, next, next.at_ms).unwrap();
             let _ = run::run(&runner, chat.db.as_deref(), &request).await;
