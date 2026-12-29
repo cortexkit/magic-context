@@ -65,12 +65,17 @@ function compartment(seq: number, title: string, body: string): CompartmentInput
     };
 }
 
-function pass(projectDirectory: string, isCacheBustingPass: boolean, hard: M0HardSignals) {
+function pass(
+    projectDirectory: string,
+    isCacheBustingPass: boolean,
+    hard: M0HardSignals,
+    state = getOrCreateSessionMeta(db!, SESSION_ID),
+) {
     if (!db) throw new Error("database not initialised");
     const result = injectM0M1({
         db,
         sessionId: SESSION_ID,
-        state: getOrCreateSessionMeta(db, SESSION_ID),
+        state,
         projectPath: PROJECT_PATH,
         projectDirectory,
         historyBudgetTokens: 98_000,
@@ -273,7 +278,9 @@ describe("fold after a native host compaction", () => {
                 return prepare(sql);
             });
             try {
-                expect(pass(projectDirectory, false, hard).rematerialized).toBe(false);
+                const held = { ...baseline };
+                expect(pass(projectDirectory, false, hard, held).rematerialized).toBe(false);
+                expect(held.cachedM0UpgradeState).toBe(baseline.cachedM0UpgradeState);
                 const current = getOrCreateSessionMeta(database, SESSION_ID);
                 expect(readCachedM0HostCompactionId(current.cachedM0UpgradeState)).toBe(
                     replacement === "time" ? undefined : "other-summary",
