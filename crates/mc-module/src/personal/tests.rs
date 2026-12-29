@@ -520,10 +520,6 @@ async fn personal_first_catalog_omits_level_for_a_held_or_silent_project() {
             wants_level
         );
         if !wants_level {
-            assert!(!memory["description"]
-                .as_str()
-                .unwrap()
-                .contains("workspace"));
             let refusal = module
                 .tool(
                     &personal,

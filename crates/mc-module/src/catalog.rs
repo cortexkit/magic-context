@@ -1225,20 +1225,16 @@ fn catalog_tool(
                 ))
             })?,
     };
-    let description = if tool.name == "ctx_note"
-        && !config.smart_notes_enabled
-        && custom_description.is_none()
-    {
-        without_smart_note_description(
-            definition()
-                .description(surface, &tool.name)
-                .unwrap_or(description),
-        )
-    } else if tool.name == "ctx_memory" && config.local_project_memory {
-        "Read or keep lasting facts for this project. Active facts are shown in <project-memory>. Use write for a new fact (content and a category shown there), list to browse, get with ids to read in full, update to rewrite, merge to combine, or archive to retire a fact. Restore can bring an archived fact back.".into()
-    } else {
-        description.to_string()
-    };
+    let description =
+        if tool.name == "ctx_note" && !config.smart_notes_enabled && custom_description.is_none() {
+            without_smart_note_description(
+                definition()
+                    .description(surface, &tool.name)
+                    .unwrap_or(description),
+            )
+        } else {
+            description.to_string()
+        };
     let mut entry = json!({
         "name": tool.name,
         "schema_digest": schema_digest,

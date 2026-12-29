@@ -71,6 +71,36 @@ fn surface_workers_and_readers_offer_keep_with_string_tags_and_note() {
     }
 }
 
+#[test]
+fn local_project_memory_changes_only_the_schema_level_on_both_surfaces() {
+    for surface in ["full", "light"] {
+        for compacting in [false, true] {
+            let request = role_request("head", compacting, surface);
+            let mut config = example_catalog_config();
+            let memory = |config: &CatalogConfig| {
+                tool_catalog::catalog_answer(&request, config).unwrap()["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == "ctx_memory")
+                    .unwrap()
+                    .clone()
+            };
+            let mut ordinary = memory(&config);
+            config.local_project_memory = true;
+            let local = memory(&config);
+            assert_ne!(ordinary["schema_digest"], local["schema_digest"]);
+            ordinary["schema_digest"] = local["schema_digest"].clone();
+            assert!(ordinary["input_schema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("level")
+                .is_some());
+            assert_eq!(ordinary, local, "{surface}, compacting={compacting}");
+        }
+    }
+}
+
 /// A history block that starts after the session's first message opens with
 /// a line telling the model that `ctx_search` finds the older messages and
 /// `ctx_expand` opens them (the `main-agent/session-history.older` frame).

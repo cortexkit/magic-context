@@ -187,13 +187,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .unwrap_or(true);
         let personal = held || self.personal_projects().contains(id);
         let settings = if personal {
-            let mut settings = self.inner.config.resolve_personal("", 0);
-            // Indexing is not the person's explicit paid search. A project
-            // held on this device must not send its texts to an endpoint.
-            if !upkeep::is_local_engine(settings.embedding.as_ref()) {
-                settings.embedding = None;
-            }
-            settings
+            self.inner.config.resolve_personal("", 0)
         } else {
             self.inner
                 .config
