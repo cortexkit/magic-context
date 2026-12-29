@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
 
 use super::origins::SourceKey;
-use super::project::{batches, BATCH_LIMIT};
+use super::project::{batches, local_id, BATCH_LIMIT};
 use super::projects::NOTE_IN_USE;
 use super::wire::{ProjectDone, ProjectParams};
 
@@ -289,6 +290,9 @@ fn copy_table(
                     })
                     .optional()?
                 {
+                    if name == "memory_journal" {
+                        remap_journal(tx, &destination, &request.project_id)?;
+                    }
                     origin.record(tx, &destination, &request.import_id)?;
                     counts.copied += counted;
                 } else {
@@ -299,4 +303,134 @@ fn copy_table(
         })?;
     }
     Ok(counts)
+}
+
+fn map_json(
+    text: Option<String>,
+    rewrite: impl FnOnce(&mut Value) -> rusqlite::Result<()>,
+) -> rusqlite::Result<Option<String>> {
+    let Some(mut value) = text
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+    else {
+        return Ok(text);
+    };
+    rewrite(&mut value)?;
+    Ok(Some(value.to_string()))
+}
+
+fn map_id(tx: &Transaction<'_>, value: &mut Value) -> rusqlite::Result<()> {
+    if let Some(old) = value.as_i64() {
+        *value = json!(local_id(tx, old)?);
+    }
+    Ok(())
+}
+
+fn map_ids(tx: &Transaction<'_>, value: &mut Value) -> rusqlite::Result<()> {
+    if let Some(ids) = value.as_array_mut() {
+        for id in ids.iter_mut() {
+            map_id(tx, id)?;
+        }
+        ids.retain(|id| !id.is_null());
+    }
+    Ok(())
+}
+
+fn map_snapshot(tx: &Transaction<'_>, snapshot: &mut Value) -> rusqlite::Result<()> {
+    for field in ["id", "supersededByMemoryId"] {
+        if let Some(id) = snapshot.get_mut(field) {
+            map_id(tx, id)?;
+        }
+    }
+    if let Some(merged) = snapshot.get_mut("mergedFrom") {
+        if let Some(mut ids) = merged
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+        {
+            map_ids(tx, &mut ids)?;
+            *merged = json!(ids.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remap_history(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    let (before, after, sources) = tx.prepare_cached(
+        "SELECT before_json, after_json, source_ids_json FROM memory_history WHERE id = CAST(?1 AS INTEGER)",
+    )?.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let snapshot = |value: &mut Value| match value.get_mut("snapshot") {
+        Some(snapshot) => map_snapshot(tx, snapshot),
+        None => Ok(()),
+    };
+    tx.prepare_cached(
+        "UPDATE memory_history SET before_json = ?2, after_json = ?3,
+          source_ids_json = ?4 WHERE id = CAST(?1 AS INTEGER)",
+    )?
+    .execute(params![
+        id,
+        map_json(before, snapshot)?,
+        map_json(after, snapshot)?,
+        map_json(sources, |v| map_ids(tx, v))?,
+    ])?;
+    Ok(())
+}
+
+fn remap_journal(tx: &Transaction<'_>, key: &str, project: &str) -> rusqlite::Result<()> {
+    let (before, after, receipt) = tx.prepare_cached(
+        "SELECT before_json, after_json, receipt_json FROM memory_journal WHERE decision_key = ?1",
+    )?.query_row([key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let decision = |value: &mut Value| {
+        if let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
+            for row in rows.iter_mut() {
+                if let Some(id) = row.get_mut("memoryId") {
+                    map_id(tx, id)?;
+                }
+                for field in ["before", "after"] {
+                    if let Some(snapshot) = row.get_mut(field) {
+                        map_snapshot(tx, snapshot)?;
+                    }
+                }
+            }
+            // Text for a row that was never copied has no local owner.
+            rows.retain(|row| row["memoryId"].as_i64().is_some());
+            value["decisionKey"] = json!(key);
+            value["projectPath"] = json!(project);
+        }
+        map_receipt_ids(tx, value)
+    };
+    tx.prepare_cached(
+        "UPDATE memory_journal SET before_json = ?2, after_json = ?3, receipt_json = ?4
+          WHERE decision_key = ?1",
+    )?
+    .execute(params![
+        key,
+        map_json(before, decision)?,
+        map_json(after, decision)?,
+        map_json(receipt, |v| map_receipt_ids(tx, v))?,
+    ])?;
+    Ok(())
+}
+
+fn map_receipt_ids(tx: &Transaction<'_>, value: &mut Value) -> rusqlite::Result<()> {
+    for field in ["memoryId", "survivorId"] {
+        if let Some(id) = value.get_mut(field) {
+            map_id(tx, id)?;
+        }
+    }
+    for field in ["memoryIds", "sourceIds", "supersededIds"] {
+        if let Some(ids) = value.get_mut(field) {
+            map_ids(tx, ids)?;
+        }
+    }
+    for field in ["revisions", "conflicts"] {
+        if let Some(entries) = value.get_mut(field).and_then(Value::as_array_mut) {
+            for entry in entries.iter_mut() {
+                if let Some(id) = entry.get_mut("memoryId") {
+                    map_id(tx, id)?;
+                }
+            }
+            entries.retain(|entry| entry["memoryId"].as_i64().is_some());
+        }
+    }
+    Ok(())
 }

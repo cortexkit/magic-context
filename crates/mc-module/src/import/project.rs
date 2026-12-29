@@ -70,7 +70,7 @@ fn project_blocking(
                 select_sources(conn, &params.project_id, &keys)?;
                 copy_memories(conn, params, &mut done)?;
                 remap_references(conn, &params.import_id)?;
-                copy_children(conn, &params.import_id)?;
+                copy_children(conn, &params.import_id, &params.project_id)?;
                 project_tables::copy(conn, params, &keys, &mut done)
             })
         })
@@ -314,7 +314,7 @@ pub(super) fn batches(
     }
 }
 
-fn local_id(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<Option<i64>> {
+pub(super) fn local_id(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<Option<i64>> {
     let key = tx.prepare_cached(
         "SELECT namespace, source_table, source_key FROM temp.import_memory_sources WHERE id = ?1"
     )?.query_row([source], |row| Ok((
@@ -430,7 +430,7 @@ const CHILDREN: &[Child] = &[
                    (memory_id, revision, previous_text, applied_at, reason, evidence_json,
                     source_ids_json, decision_key, after_text, before_json, after_json)
                  SELECT ?1, revision, previous_text, applied_at, reason, evidence_json,
-                        source_ids_json, decision_key, after_text, before_json, after_json
+                         source_ids_json, decision_key || '@' || ?2, after_text, before_json, after_json
                    FROM import_source.memory_history WHERE rowid = ?3 RETURNING CAST(id AS TEXT)",
     },
     Child {
@@ -482,7 +482,7 @@ struct ChildSource {
     other_parent: Option<i64>,
 }
 
-fn copy_children(conn: &mut Connection, import_id: &str) -> rusqlite::Result<()> {
+fn copy_children(conn: &mut Connection, import_id: &str, project: &str) -> rusqlite::Result<()> {
     for child in CHILDREN {
         let verification = child.table == "memory_verifications";
         let (other, second_join) = child.other_parent.map_or_else(
@@ -548,13 +548,20 @@ fn copy_children(conn: &mut Connection, import_id: &str) -> rusqlite::Result<()>
                 let destination = if verification {
                     Some(memories::import_verification(tx, row.parent, row.rowid)?)
                 } else {
+                    let extra: &dyn rusqlite::ToSql = match child.table {
+                        "memory_history" => &project,
+                        _ => &row.other_parent,
+                    };
                     tx.prepare_cached(child.insert)?
-                        .query_row(params![row.parent, row.other_parent, row.rowid], |row| {
+                        .query_row(params![row.parent, extra, row.rowid], |row| {
                             row.get::<_, String>(0)
                         })
                         .optional()?
                 };
                 if let Some(destination) = destination {
+                    if child.table == "memory_history" {
+                        project_tables::remap_history(tx, &destination)?;
+                    }
                     origin.record(tx, &destination, import_id)?;
                 }
             }
@@ -584,6 +591,91 @@ mod tests {
             folders: vec![folder.display().to_string()],
             old_projects: Vec::new(),
         }
+    }
+
+    fn purge_imported_journal(legacy_keys: bool) {
+        use crate::memory_writes as mw;
+        use mw::person::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let old = legacy(&path);
+        old.execute_batch("INSERT INTO memories(id,project_path,category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at,status) VALUES
+              (1,'legacy','CONSTRAINTS','Text to remove','one',1,1,1,1,'active'),
+              (2,'legacy','CONSTRAINTS','Text to keep','two',1,1,1,1,'active');
+            INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+              VALUES (1,0,'',1,'write','[]','[1,2]','k1'), (2,0,'',1,'write','[]','[1,2]','k1');").unwrap();
+        let decision = |label: &str| {
+            json!({
+            "decisionKey": "k1", "sourceIds": [1, 2], "survivorId": 2,
+            "rows": [
+                {"memoryId": 1, "before": null, "after": {"id": 1, "content": "Text to remove", "revision": 1}},
+                {"memoryId": 2, "before": null, "after": {"id": 2, "content": label, "revision": 1}},
+            ],
+        }).to_string()
+        };
+        let before = decision("Text to keep before");
+        let after = decision("Text to keep after");
+        old.execute("INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+            VALUES ('legacy','k1','write','{\"memoryId\":2}',1,?1,?2)", params![before, after]).unwrap();
+        let module = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        module.with_connection(|db| {
+            db.execute_batch("INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+                normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES
+                (1,'project','pj-project','swe:architecture','ARCHITECTURE','Unrelated local row','local',1,1,1,1)").unwrap();
+        });
+        let request = ProjectParams {
+            project_id: "pj-project".into(),
+            import_id: "first".into(),
+            folders: vec![],
+            old_projects: vec!["legacy".into()],
+        };
+        assert_eq!(
+            project_blocking(
+                &request,
+                &path,
+                &module,
+                &Copies::default(),
+                |_| unreachable!()
+            )
+            .unwrap()
+            .memories,
+            2
+        );
+        module.with_connection(|db| {
+            let owner = OwnerRef { level: "project".into(), owner_id: request.project_id };
+            if legacy_keys {
+                db.execute("UPDATE memory_history SET decision_key='k1' WHERE memory_id IN (2,3)", []).unwrap();
+                db.execute("UPDATE memory_journal SET before_json=?1,after_json=?2 WHERE decision_key='k1@pj-project'", params![before, after]).unwrap();
+            } else {
+                let ids: (i64, i64, i64) = db.query_row("SELECT json_extract(j.before_json,'$.rows[0].memoryId'),
+                    json_extract(j.after_json,'$.rows[0].after.id'), json_extract(j.receipt_json,'$.memoryId')
+                    FROM memory_history h JOIN memory_journal j USING (decision_key) WHERE h.memory_id=2",
+                    [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+                assert_eq!(ids, (2, 2, 3));
+            }
+            let targets = [DeleteTarget::from(&mw::get_memory(db, 2).unwrap().unwrap())];
+            let approved = Approval::approved_by_operator_confirm(&owner, "req", &targets);
+            delete(db, &owner, &targets, approved, "req").unwrap();
+            assert!(mw::get_memory(db, 2).unwrap().is_none());
+            assert_eq!(mw::get_memory(db, 1).unwrap().unwrap().content, "Unrelated local row");
+            assert_eq!(mw::get_memory(db, 3).unwrap().unwrap().content, "Text to keep");
+            let (before,after): (String,String) = db.query_row("SELECT before_json,after_json FROM memory_journal
+                WHERE decision_key='k1@pj-project'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+            assert!(!before.contains("Text to remove") && !after.contains("Text to remove"));
+            assert!(before.contains("Text to keep before") && after.contains("Text to keep after"));
+        });
+    }
+
+    #[test]
+    fn confirmed_delete_scrubs_only_the_deleted_row_in_an_imported_decision() {
+        purge_imported_journal(false);
+    }
+
+    #[test]
+    fn confirmed_delete_follows_origins_to_a_journal_imported_with_old_keys() {
+        purge_imported_journal(true);
     }
 
     fn reimport_vectors(local_vector: bool) {

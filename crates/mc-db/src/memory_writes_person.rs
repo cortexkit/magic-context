@@ -432,34 +432,31 @@ fn without_text(snapshot: &Value) -> Value {
 /// fragment records, its links to other memories, and (through the
 /// `memories_ad` trigger) its search entry.
 fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
-    let keys: Vec<String> = tx
+    let mut keys: std::collections::BTreeMap<String, Option<i64>> = tx
         .prepare("SELECT DISTINCT decision_key FROM memory_history WHERE memory_id = ?1")?
-        .query_map(params![id], |row| row.get(0))?
+        .query_map(params![id], |row| Ok((row.get(0)?, None)))?
         .collect::<rusqlite::Result<_>>()?;
-    for key in keys {
-        let decision: Option<Option<String>> = tx
-            .query_row(
-                "SELECT before_json FROM memory_journal WHERE decision_key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(mut decision) = decision
-            .flatten()
-            .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        else {
-            continue;
-        };
-        for row in decision["rows"].as_array_mut().into_iter().flatten() {
-            if row["memoryId"].as_i64() == Some(id) {
-                row["before"] = without_text(&row["before"]);
-                row["after"] = without_text(&row["after"]);
-            }
-        }
-        tx.execute(
-            "UPDATE memory_journal SET before_json = ?2, after_json = ?2 WHERE decision_key = ?1",
-            params![key, history_json(&decision)],
+    if table_exists(tx, "mc_import_origins")? {
+        // Earlier imports left the history key and the journal's memory ids
+        // unchanged. Follow the origins of the actual copied memory and
+        // journal; a matching legacy number alone could name another memory.
+        let mut imports = tx.prepare_cached(
+            "SELECT DISTINCT journal.destination_key, CAST(memory.source_key AS INTEGER)
+               FROM memory_history h
+               JOIN mc_import_origins memory ON memory.source_table = 'memories'
+                    AND memory.destination_key = CAST(h.memory_id AS TEXT)
+               JOIN mc_import_origins journal ON journal.source_table = 'memory_journal'
+                    AND journal.namespace = memory.namespace
+                    AND (journal.source_key = h.decision_key OR journal.destination_key = h.decision_key)
+              WHERE h.memory_id = ?1",
         )?;
+        for found in imports.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (key, old_id) = found?;
+            keys.insert(key, Some(old_id));
+        }
+    }
+    for (key, old_id) in keys {
+        purge_journal_text(tx, &key, id, old_id)?;
     }
     for sql in [
         "DELETE FROM memory_history WHERE memory_id = ?1",
@@ -482,6 +479,52 @@ fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
         )?;
     }
     tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+fn purge_journal_text(
+    tx: &Transaction<'_>,
+    key: &str,
+    id: i64,
+    old_id: Option<i64>,
+) -> rusqlite::Result<()> {
+    let snapshots: Option<(Option<String>, Option<String>)> = tx
+        .prepare_cached(
+            "SELECT before_json, after_json FROM memory_journal WHERE decision_key = ?1",
+        )?
+        .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((before, after)) = snapshots else {
+        return Ok(());
+    };
+    let scrub = |text: Option<String>| {
+        let Some(mut decision) = text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            return text;
+        };
+        let row_id = match old_id {
+            Some(source) if decision["decisionKey"].as_str() != Some(key) => source,
+            _ => id,
+        };
+        for row in decision
+            .get_mut("rows")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if row["memoryId"].as_i64() == Some(row_id) {
+                row["before"] = without_text(&row["before"]);
+                row["after"] = without_text(&row["after"]);
+            }
+        }
+        Some(history_json(&decision))
+    };
+    tx.prepare_cached(
+        "UPDATE memory_journal SET before_json = ?2, after_json = ?3 WHERE decision_key = ?1",
+    )?
+    .execute(params![key, scrub(before), scrub(after)])?;
     Ok(())
 }
 
