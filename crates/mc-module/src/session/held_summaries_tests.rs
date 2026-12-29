@@ -9,6 +9,43 @@ use super::head_bytes_tests::{add_summary, execute, head};
 use super::*;
 
 #[tokio::test]
+async fn search_suppresses_a_memory_only_after_the_runner_applies_its_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, mut settings) = head(dir.path());
+    session.preset = crate::catalog::Preset::Head;
+    settings.memory_enabled = true;
+    settings.memory_budget_tokens = 2000;
+    let (_, client, _, _, _) = fixture();
+    let query = serde_json::json!({"query":"kebab", "sources":["memory"]});
+    let before = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(before.contains("Files are kebab-case."), "{before}");
+    let view = session.build(&settings, None, false, None).0.unwrap();
+    let version = view.version;
+    let checksum = view.checksum.clone();
+    session.accept(view);
+    session.runner_holds(version);
+    assert!(session.applied_copy().is_none());
+    assert!(shown(&session, head::M0_ID).contains("Files are kebab-case."));
+    let pending = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(pending.contains("Files are kebab-case."), "{pending}");
+    assert!(!pending.contains("already visible"), "{pending}");
+
+    session.settle_unconfirmed(Some(&AppliedView::new(version, checksum)), &[]);
+    let applied = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(!applied.contains("Files are kebab-case."), "{applied}");
+    assert!(applied.contains("already visible"), "{applied}");
+}
+
+#[tokio::test]
 async fn search_reports_an_index_owned_by_a_different_harness_without_reading_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, client, _, _, settings) = fixture();

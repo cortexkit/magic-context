@@ -658,6 +658,25 @@ impl Session {
         Ok(answer)
     }
 
+    /// The head in the view the runner confirmed, not the head of a view
+    /// that it can still hold for a later step.
+    fn search_applied_baseline(&self) -> Option<&crate::summary::head::Baseline> {
+        let view = self.applied_copy()?;
+        if self.serves_no_view(Some(view)) {
+            return None;
+        }
+        if self.latest.as_ref().is_some_and(|latest| latest == view) {
+            return self.baseline.as_deref();
+        }
+        self.unconfirmed
+            .iter()
+            .find_map(|pending| {
+                (pending.before.latest.as_ref() == Some(view)).then_some(&pending.before)
+            })?
+            .baseline
+            .as_deref()
+    }
+
     /// What a search may read for this session: messages up to the last
     /// summary (later ones are in the model's view), and the memories of its
     /// project and of its current workspace other than those the history head
@@ -673,6 +692,7 @@ impl Session {
             .project
             .as_ref()
             .map(|project| std::path::Path::new(&project.root));
+        let baseline = self.search_applied_baseline();
         crate::search::Scope {
             harness: &self.key.harness,
             session: &self.key.session,
@@ -700,19 +720,13 @@ impl Session {
                     .map(|entry| entry.ordinal as i64)
                     .collect()
             }),
-            visible_summaries: match self.unconfirmed.first() {
-                Some(pending) => pending.before.baseline.as_ref(),
-                None => self.baseline.as_ref(),
-            }
-            .into_iter()
-            .flat_map(|head| head.summary_items.iter())
-            .filter(|item| item.tier == 1)
-            .filter_map(|item| item.compartment_id.parse().ok())
-            .collect(),
-            seen: self
-                .baseline
-                .as_ref()
-                .map_or(empty, |baseline| &baseline.seen),
+            visible_summaries: baseline
+                .into_iter()
+                .flat_map(|head| head.summary_items.iter())
+                .filter(|item| item.tier == 1)
+                .filter_map(|item| item.compartment_id.parse().ok())
+                .collect(),
+            seen: baseline.map_or(empty, |baseline| &baseline.seen),
             memory_enabled: settings.memory_enabled,
             git_commits_enabled: settings.git_commits_enabled,
             git_repository: root.map(|root| root.join(".git").exists()),
