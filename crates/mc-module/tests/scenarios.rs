@@ -4088,7 +4088,7 @@ async fn search_chat(ahead: bool) {
         );
         assert_eq!(
             mc_module::context_db::live_schema_version(&db).unwrap(),
-            125
+            i64::from(mc_module::context_db::SCHEMA_VERSION + 1)
         );
         let summary: String = db
             .query_row(
