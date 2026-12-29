@@ -134,11 +134,14 @@ async fn quiet_operation_stores_match_base() {
         // The temporary outgoing owner used a rowid before these two
         // records were allocated. Its removal does not renumber them. The
         // history reindex cursor already occupies one row in the seed store.
+        // The extra batch that clears search vectors written after planning
+        // advances the completion rowid and bumps the retirement plan epoch, so
+        // the restore context hash changes.
         let conn = a.conn();
         let restored = completion_row(RESTORE);
         for (key, rowid) in [
             (crate::retire::rows::PLAN_EPOCH_KEY, 6),
-            (restored.as_str(), 37),
+            (restored.as_str(), 39),
         ] {
             let actual: i64 = conn
                 .query_row(
