@@ -1,5 +1,7 @@
 //! The installer has its own local service and gets no app or chat privileges.
 
+use subc_protocol::manifest::ProviderRole;
+
 use super::*;
 use crate::app_move::{Engine, OPS, SERVICE_ID};
 

@@ -342,7 +342,7 @@ fn internal_service_declares_the_relayed_reads_and_the_local_docs_read() {
         .provides
         .into_iter()
         .find_map(|role| match role {
-            ProviderRole::InternalService {
+            subc_protocol::manifest::ProviderRole::InternalService {
                 service_id,
                 operations,
                 ..

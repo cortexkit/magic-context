@@ -153,6 +153,7 @@ mod tests {
             "catalog.rs",
             "catalog_definition.rs",
             "transport.rs",
+            "transport_manifest.rs",
             "dreamer/guidance.rs",
             "retire/rows.rs",
         ];
