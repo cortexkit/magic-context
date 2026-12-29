@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Script = dyn FnMut(&str, &Value) -> Result<Value, ClientError> + Send;
 
@@ -7,6 +8,7 @@ type Script = dyn FnMut(&str, &Value) -> Result<Value, ClientError> + Send;
 pub struct Owner {
     script: Mutex<Box<Script>>,
     calls: Mutex<Vec<(String, Value)>>,
+    entries: AtomicUsize,
     read: Option<ReadPage>,
 }
 
@@ -17,6 +19,7 @@ impl Owner {
         Self {
             script: Mutex::new(Box::new(script)),
             calls: Mutex::default(),
+            entries: AtomicUsize::new(0),
             read: None,
         }
     }
@@ -29,6 +32,11 @@ impl Owner {
     pub fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// Includes attempts that reached the transport but failed its last check.
+    pub fn transport_entries(&self) -> usize {
+        self.entries.load(Ordering::Relaxed)
+    }
 }
 
 impl RunnerClient for Owner {
@@ -39,6 +47,7 @@ impl RunnerClient for Owner {
         _: Duration,
         check: Option<DispatchCheck>,
     ) -> Result<Value, ClientError> {
+        self.entries.fetch_add(1, Ordering::Relaxed);
         if check.as_ref().is_some_and(|check| !check()) {
             return Err(ClientError::refused(
                 INPUT_NOT_ADMITTED,
