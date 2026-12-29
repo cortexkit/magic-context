@@ -1255,7 +1255,11 @@ pub mod tests {
                 return Err(refusal("worker_refused"));
             }
             if has_worker && self.stall_workers.load(Ordering::Relaxed) {
-                std::future::pending::<()>().await;
+                // The client library gives up on an unanswered sync, and only
+                // then can the next one start. This one takes longer than the
+                // shortest review, so the review's deadline comes first.
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                return Err(refusal("child_scope_sync_failed"));
             }
             Ok(vec![Ok(()); count])
         }
