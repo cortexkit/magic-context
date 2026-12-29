@@ -13,7 +13,7 @@ use serde_json::json;
 use super::copies::{Copies, PreparedCopy};
 use super::projects::MEMORY_IN_USE;
 use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
-use super::{origins::SourceKey, project_tables};
+use super::{origins::SourceKey, project_tables, project_tables::Counts};
 use crate::context_db::ContextDb;
 use crate::legacy_projects::{key, memories, IMPORT_BATCH};
 
@@ -70,8 +70,8 @@ fn project_blocking(
                 select_sources(conn, &params.project_id, &keys)?;
                 copy_memories(conn, params, &mut done)?;
                 remap_references(conn, &params.import_id)?;
-                copy_children(conn, &params.import_id, &params.project_id)?;
-                project_tables::copy(conn, params, &keys, &mut done)
+                let history = copy_children(conn, &params.import_id, &params.project_id)?;
+                project_tables::copy(conn, params, &keys, &mut done, history)
             })
         })
         .map_err(store_error)?;
@@ -431,7 +431,8 @@ const CHILDREN: &[Child] = &[
                     source_ids_json, decision_key, after_text, before_json, after_json)
                  SELECT ?1, revision, previous_text, applied_at, reason, evidence_json,
                          source_ids_json, decision_key || '@' || ?2, after_text, before_json, after_json
-                   FROM import_source.memory_history WHERE rowid = ?3 RETURNING CAST(id AS TEXT)",
+                    FROM import_source.memory_history WHERE rowid = ?3
+                   ON CONFLICT(memory_id, revision) DO NOTHING RETURNING CAST(id AS TEXT)",
     },
     Child {
         table: "memory_clause_evidence", parent: "memory_id", other_parent: None,
@@ -482,9 +483,17 @@ struct ChildSource {
     other_parent: Option<i64>,
 }
 
-fn copy_children(conn: &mut Connection, import_id: &str, project: &str) -> rusqlite::Result<()> {
+const SKIPPED_HISTORY: &str = "skipped";
+
+fn copy_children(
+    conn: &mut Connection,
+    import_id: &str,
+    project: &str,
+) -> rusqlite::Result<Counts> {
+    let mut history = Counts::default();
     for child in CHILDREN {
         let verification = child.table == "memory_verifications";
+        let is_history = child.table == "memory_history";
         let (other, second_join) = child.other_parent.map_or_else(
             || ("NULL", String::new()),
             |other| {
@@ -542,7 +551,16 @@ fn copy_children(conn: &mut Connection, import_id: &str, project: &str) -> rusql
                     key: &row.key,
                     namespace: &row.namespace,
                 };
-                if origin.find(tx)?.is_some() {
+                if let Some(recorded) = origin.find(tx)? {
+                    if is_history {
+                        if recorded.destination_key == SKIPPED_HISTORY
+                            || recorded.import_id != import_id
+                        {
+                            history.skipped += 1;
+                        } else {
+                            history.copied += 1;
+                        }
+                    }
                     continue;
                 }
                 let destination = if verification {
@@ -559,16 +577,22 @@ fn copy_children(conn: &mut Connection, import_id: &str, project: &str) -> rusql
                         .optional()?
                 };
                 if let Some(destination) = destination {
-                    if child.table == "memory_history" {
+                    if is_history {
                         project_tables::remap_history(tx, &destination)?;
+                        history.copied += 1;
                     }
                     origin.record(tx, &destination, import_id)?;
+                } else if is_history {
+                    // The local revision already describes a different write. Record the skip,
+                    // not the local row's id: the source edit was never copied or attributed to it.
+                    origin.record(tx, SKIPPED_HISTORY, import_id)?;
+                    history.skipped += 1;
                 }
             }
             Ok(rows.last().map(|row| row.rowid))
         })?;
     }
-    Ok(())
+    Ok(history)
 }
 
 #[cfg(test)]
@@ -591,6 +615,107 @@ mod tests {
             folders: vec![folder.display().to_string()],
             old_projects: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reimport_keeps_local_history_and_copies_notes_after_a_history_collision() {
+        use crate::memory_writes::{self as mw, person};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let old = legacy(&path);
+        old.execute_batch(
+            "INSERT INTO memories(id,project_path,category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at) VALUES
+              (1,'legacy','CONSTRAINTS','Original rule','original',1,1,1,1)",
+        )
+        .unwrap();
+        let module = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        let import = |name: &str| {
+            project_blocking(
+                &ProjectParams {
+                    project_id: "pj-project".into(),
+                    import_id: name.into(),
+                    folders: vec![],
+                    old_projects: vec!["legacy".into()],
+                },
+                &path,
+                &module,
+                &Copies::default(),
+                |_| unreachable!(),
+            )
+            .unwrap()
+        };
+        assert_eq!(import("first").memories, 1);
+        module.with_connection(|db| {
+            let memory = mw::get_memory(db, 1).unwrap().unwrap();
+            person::edit(
+                db,
+                &person::OwnerRef {
+                    level: "project".into(),
+                    owner_id: "pj-project".into(),
+                },
+                person::Target {
+                    id: memory.id,
+                    revision: memory.revision,
+                },
+                &person::Edit {
+                    content: Some("Local correction".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        });
+        let history = || {
+            module.with_connection(|db| {
+            db.query_row(
+                "SELECT json_group_array(json_array(id,revision,previous_text,after_text,decision_key,before_json,after_json))
+                   FROM memory_history WHERE memory_id = 1", [], |row| row.get::<_, String>(0),
+            ).unwrap()
+        })
+        };
+        let original_history = history();
+        old.execute_batch(
+            "INSERT INTO memory_history(memory_id,revision,previous_text,after_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+               SELECT id,revision,content,'Legacy correction',2,'edit','[]','[]','legacy-edit' FROM memories;
+             UPDATE memories SET content='Legacy correction', normalized_hash='legacy-edit', revision=revision+1;
+             INSERT INTO notes(type,project_path,content,created_at,updated_at)
+               VALUES ('project','legacy','New project note',2,2);",
+        ).unwrap();
+
+        let second = import("second");
+        assert_eq!(
+            (
+                second.memories,
+                second.already_present.memories,
+                second.notes
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(history(), original_history);
+        module.with_connection(|db| {
+            assert_eq!(
+                mw::get_memory(db, 1).unwrap().unwrap().content,
+                "Local correction"
+            );
+            assert_eq!(
+                db.query_row("SELECT content FROM notes", [], |row| row
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "New project note"
+            );
+            db.execute_batch(
+                "CREATE TRIGGER no_history_retry BEFORE INSERT ON memory_history
+              BEGIN SELECT RAISE(ABORT, 'skipped legacy history must not be tried again'); END;",
+            )
+            .unwrap();
+        });
+        let third = import("third");
+        assert_eq!(
+            (third.already_present.memories, third.already_present.notes),
+            (1, 1)
+        );
+        assert_eq!(history(), original_history);
     }
 
     fn purge_imported_journal(legacy_keys: bool) {

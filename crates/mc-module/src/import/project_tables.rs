@@ -142,9 +142,9 @@ const BOOKKEEPING_HISTORY: &[Table] = &[
 ];
 
 #[derive(Debug, Default)]
-struct Counts {
-    copied: u64,
-    skipped: u64,
+pub(super) struct Counts {
+    pub(super) copied: u64,
+    pub(super) skipped: u64,
 }
 
 pub(super) fn copy(
@@ -152,6 +152,7 @@ pub(super) fn copy(
     request: &ProjectParams,
     keys: &BTreeSet<String>,
     done: &mut ProjectDone,
+    history: Counts,
 ) -> rusqlite::Result<()> {
     for (table, copied, skipped) in [
         (NOTES, &mut done.notes, &mut done.already_present.notes),
@@ -172,7 +173,7 @@ pub(super) fn copy(
     }
     copy_table(conn, VECTORS, request, keys)?;
 
-    let mut bookkeeping = BTreeMap::new();
+    let mut bookkeeping = BTreeMap::from([("memory_history", (history.copied, history.skipped))]);
     for &table in BOOKKEEPING_HISTORY {
         let counts = copy_table(conn, table, request, keys)?;
         bookkeeping.insert(table.name, (counts.copied, counts.skipped));
