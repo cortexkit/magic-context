@@ -3,6 +3,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withoutHistorianTailCache } from "@magic-context/core/shared/historian-cache";
 import { subagentTemperature } from "@magic-context/core/shared/subagent-temperature";
 import { readHostSystemPrompt } from "./host-system-prompt";
+import {
+	readPiStartupOwnership,
+	stepAsideForPiOwnership,
+} from "./own-app-startup";
+import { resolvePiHarnessKind } from "./pi-harness-kind";
 import { promptFingerprint } from "./subagent-telemetry";
 import { registerSubagentToolBoundary } from "./subagent-tool-boundary";
 
@@ -172,6 +177,10 @@ export function withoutProviderTemperature(payload: unknown): unknown {
 }
 
 export default function historianCalibrationExtension(pi: ExtensionAPI): void {
+	if (
+		stepAsideForPiOwnership(pi, readPiStartupOwnership(resolvePiHarnessKind()))
+	)
+		return;
 	registerSubagentToolBoundary(pi);
 	// Only the hidden-child launcher sets this admission flag. Ordinary sessions
 	// and other subagents never register a cache-rewriting listener.

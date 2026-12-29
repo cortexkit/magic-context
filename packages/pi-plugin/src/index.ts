@@ -230,6 +230,10 @@ import {
 	waitForPiModelRegistryRefresh,
 } from "./model-chain-health";
 import {
+	readPiStartupOwnership,
+	stepAsideForPiOwnership,
+} from "./own-app-startup";
+import {
 	clearPiSpawnedSessionCheck,
 	recordPiSpawnedSession,
 } from "./pi-agent-identity";
@@ -310,10 +314,11 @@ import {
 	registerTodoStateLifecycle,
 } from "./tools/todo-view-pi";
 
-registerStandalonePluginMarker(packageMetadata.version);
-
 const PI_HARNESS_DETECTION = await resolvePiHarnessDetection();
 const PI_HARNESS_KIND = PI_HARNESS_DETECTION.kind;
+const ownership = readPiStartupOwnership(PI_HARNESS_KIND);
+if (!ownership || ownership.state === "none")
+	registerStandalonePluginMarker(packageMetadata.version);
 const PREFIX = `[magic-context][${PI_HARNESS_KIND}]`;
 let databaseExitHookRegistered = false;
 const activePiRuntimes = new Set<object>();
@@ -1178,6 +1183,7 @@ export function resolveDreamerFromConfig(
  * All driven by the user's `magic-context.jsonc` (Pi convention paths).
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
+	if (stepAsideForPiOwnership(pi, ownership)) return;
 	if (process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV] === "1") {
 		log(
 			`${PREFIX} subagent child detected (${MAGIC_CONTEXT_PI_SUBAGENT_ENV}=1); skipping full extension registration`,

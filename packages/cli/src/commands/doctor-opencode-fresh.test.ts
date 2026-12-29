@@ -20,7 +20,13 @@ async function doctor(
     name: string,
     config: string,
     version = "1.18.31",
-    options: { jsonc?: string; args?: string[]; cached?: string } = {},
+    options: {
+        jsonc?: string;
+        args?: string[];
+        cached?: string;
+        ownership?: "moving" | "new_plugin";
+        command?: "setup" | "doctor";
+    } = {},
 ) {
     const home = join(root, name);
     const bin = join(home, "bin");
@@ -36,6 +42,23 @@ async function doctor(
     const jsoncPath = join(configDir, "opencode", "opencode.jsonc");
     writeFileSync(jsonPath, config);
     if (options.jsonc !== undefined) writeFileSync(jsoncPath, options.jsonc);
+    if (options.ownership) {
+        const records = join(home, "data", "cortexkit", "setup", "own-apps");
+        mkdirSync(records, { recursive: true });
+        const now = Date.now();
+        writeFileSync(
+            join(records, "opencode2.json"),
+            JSON.stringify({
+                schema: "ck.own-app/v1",
+                app: "opencode2",
+                state: options.ownership,
+                parts: ["magic-context"],
+                config_dirs: [join(configDir, "opencode")],
+                since_ms: now,
+                ...(options.ownership === "moving" && { until_ms: now + 60_000 }),
+            }),
+        );
+    }
     if (options.cached !== undefined) {
         const plugin = "@cortexkit/opencode-magic-context";
         const packageDir = join(
@@ -54,29 +77,32 @@ async function doctor(
     // Only installation discovery needs this executable; no host or provider starts.
     writeFileSync(join(bin, "opencode"), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
     const args = options.args ?? ["--force"];
-    const child = Bun.spawn([process.execPath, cli, "doctor", "--harness", "opencode", ...args], {
-        windowsHide: true,
-        env: {
-            PATH: `${bin}:${process.env.PATH}`,
-            HOME: home,
-            XDG_CONFIG_HOME: configDir,
-            XDG_DATA_HOME: join(home, "data"),
-            XDG_STATE_HOME: join(home, "state"),
-            XDG_RUNTIME_DIR: join(home, "runtime"),
-            XDG_CACHE_HOME: join(home, "cache"),
-            MAGIC_CONTEXT_STORAGE_DIR: join(home, "mc"),
-            TMPDIR: tempDir,
-            TMP: tempDir,
-            TEMP: tempDir,
-            // Doctor asks the npm registry for the latest version. Point it at a closed
-            // local port so the lookup fails at once: on a busy runner the real
-            // registry round trip pushed this spawn past the test timeout.
-            npm_config_registry: "http://127.0.0.1:9",
+    const child = Bun.spawn(
+        [process.execPath, cli, options.command ?? "doctor", "--harness", "opencode", ...args],
+        {
+            windowsHide: true,
+            env: {
+                PATH: `${bin}:${process.env.PATH}`,
+                HOME: home,
+                XDG_CONFIG_HOME: configDir,
+                XDG_DATA_HOME: join(home, "data"),
+                XDG_STATE_HOME: join(home, "state"),
+                XDG_RUNTIME_DIR: join(home, "runtime"),
+                XDG_CACHE_HOME: join(home, "cache"),
+                MAGIC_CONTEXT_STORAGE_DIR: join(home, "mc"),
+                TMPDIR: tempDir,
+                TMP: tempDir,
+                TEMP: tempDir,
+                // Doctor asks the npm registry for the latest version. Point it at a closed
+                // local port so the lookup fails at once: on a busy runner the real
+                // registry round trip pushed this spawn past the test timeout.
+                npm_config_registry: "http://127.0.0.1:9",
+            },
+            cwd: home,
+            stdout: "pipe",
+            stderr: "pipe",
         },
-        cwd: home,
-        stdout: "pipe",
-        stderr: "pipe",
-    });
+    );
     const [stdout, stderr, exitCode] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -100,6 +126,29 @@ test("fresh unregistered OpenCode needs neither registration nor a first-session
     expect(result.output).not.toContain("FAIL OpenCode session database");
     expect(result.output).not.toContain("need manual attention");
     expect(result.exitCode).toBe(0);
+});
+
+test.each([
+    "doctor",
+    "setup",
+] as const)("OpenCode 2 %s leaves a Setup-owned plugin entry absent", async (command) => {
+    const state = command === "doctor" ? "new_plugin" : "moving";
+    const result = await doctor(`own-app-${command}`, "{}", "2.0.22", {
+        command,
+        ownership: state,
+        args: command === "doctor" ? ["--fix"] : [],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.json).toBe("{}");
+    expect(result.output.match(/OpenCode 2 CortexKit Setup state:/g)).toHaveLength(1);
+    expect(result.output).toContain(`CortexKit Setup state: ${state}`);
+    expect(result.output).not.toContain("Magic Context is not installed there");
+});
+
+test("OpenCode 1 doctor still reports the missing plugin in a config folder used by OpenCode 2", async () => {
+    const result = await doctor("own-app-opencode1", "{}", "1.18.31", { ownership: "new_plugin" });
+    expect(result.output).not.toContain("CortexKit Setup state:");
+    expect(result.output).toContain("Magic Context is not installed there");
 });
 
 test("registered OpenCode still fails for a missing session database", async () => {

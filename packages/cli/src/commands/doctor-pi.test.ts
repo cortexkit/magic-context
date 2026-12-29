@@ -267,6 +267,48 @@ function baseOptions(root: string, cwd: string, prompts: MockPrompts): RunDoctor
     };
 }
 
+it.each([
+    "new_plugin",
+    "moving",
+    "none",
+] as const)("Pi doctor --fix respects Setup ownership: %s", async (state) => {
+    const root = makeTempRoot();
+    const cwd = join(root, "project");
+    const agent = setEnv(root, cwd);
+    const settings = join(agent, "settings.json");
+    const before = '{"packages":["npm:other-pi-extension"]}\n';
+    writeFileSync(settings, before);
+    const records = join(root, ".local", "share", "cortexkit", "setup", "own-apps");
+    mkdirSync(records, { recursive: true });
+    if (state !== "none") {
+        const now = Date.now();
+        writeFileSync(
+            join(records, "pi.json"),
+            JSON.stringify({
+                schema: "ck.own-app/v1",
+                app: "pi",
+                state,
+                parts: ["magic-context"],
+                config_dirs: [agent],
+                since_ms: now,
+                ...(state === "moving" && { until_ms: now + 60_000 }),
+            }),
+        );
+    }
+    const prompts = new MockPrompts();
+    await runDoctor({ ...baseOptions(root, cwd, prompts), fix: true });
+    if (state === "none") {
+        expect(readFileSync(settings, "utf8")).toContain("npm:@cortexkit/pi-magic-context");
+        expect(prompts.messages.join("\n")).toContain("Magic Context is not installed there");
+    } else {
+        expect(readFileSync(settings, "utf8")).toBe(before);
+        expect(prompts.messages.filter((line) => line.includes("CortexKit Setup state:"))).toEqual([
+            `info:Pi CortexKit Setup state: ${state}`,
+        ]);
+        expect(prompts.messages.join("\n")).not.toContain("Magic Context is not installed there");
+    }
+});
+
 afterEach(() => {
     restoreTempDir?.();
     restoreTempDir = undefined;

@@ -1,0 +1,8 @@
+{
+  "schema": "ck.own-app/v1",
+  "app": "pi",
+  "state": "new_plugin",
+  "parts": ["magic-context"],
+  "config_dirs": ["/home/sam/.pi/agent"],
+  "since_ms": 1798556400000
+}

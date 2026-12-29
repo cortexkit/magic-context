@@ -13,6 +13,58 @@ import { getRpcGeneration } from "../../tui/data/context-db";
 import { setupWithJsx, v2TuiConflictCheck } from "./index";
 import type { V2SlotClaim, V2TuiContext } from "./types";
 
+test.each([
+    "new_plugin",
+    "moving",
+] as const)("ownership %s shows one toast without mounting the TUI", async (state) => {
+    const root = createTestTempDir("own-app-tui-");
+    const oldData = process.env.XDG_DATA_HOME;
+    const oldConfig = process.env.OPENCODE_CONFIG_DIR;
+    try {
+        const config = join(root.dir, "config");
+        const data = join(root.dir, "data");
+        const records = join(data, "cortexkit", "setup", "own-apps");
+        mkdirSync(config);
+        mkdirSync(records, { recursive: true });
+        process.env.OPENCODE_CONFIG_DIR = config;
+        process.env.XDG_DATA_HOME = data;
+        const now = Date.now();
+        writeFileSync(
+            join(records, "opencode2.json"),
+            JSON.stringify({
+                schema: "ck.own-app/v1",
+                app: "opencode2",
+                state,
+                parts: ["magic-context"],
+                config_dirs: [config],
+                since_ms: now,
+                ...(state === "moving" && { until_ms: now + 120_000 }),
+            }),
+        );
+        const notices: string[] = [];
+        // The only host API supplied is toast. A real mount or registration would throw.
+        const ctx = {
+            ui: { toast: { show: (toast: { message: string }) => notices.push(toast.message) } },
+        } as unknown as V2TuiContext;
+        const jsx = () => {
+            throw new Error("inactive plugin must not render");
+        };
+        await (await setupWithJsx(ctx, jsx))();
+        await (await setupWithJsx(ctx, jsx))();
+        expect(notices).toEqual([
+            state === "moving"
+                ? "Setup is moving your data to the new CortexKit plugin. Close this window and open it again when Setup is done."
+                : "The new CortexKit plugin does this now. You can remove this one from your settings.",
+        ]);
+    } finally {
+        if (oldData === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = oldData;
+        if (oldConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+        else process.env.OPENCODE_CONFIG_DIR = oldConfig;
+        root.cleanup();
+    }
+});
+
 const DCP_REASON =
     "opencode-dcp plugin is installed — it conflicts with Magic Context's context management";
 

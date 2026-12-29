@@ -20,7 +20,7 @@ function manifestWith(entries: ModeManifest["entries"]): ModeManifest {
 
 describe("mode manifest validator", () => {
     it("covers every live e2e test exactly once", () => {
-        expect(validation.files.length).toBe(301);
+        expect(validation.files.length).toBe(303);
         expect(validation.manifest.entries).toHaveLength(validation.files.length);
         expect(new Set(validation.manifest.entries.map((entry) => entry.path)).size).toBe(
             validation.files.length,
@@ -31,14 +31,14 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(177);
+        expect(ts).toHaveLength(179);
         expect(rust).toHaveLength(60);
         expect(rust).toContain("tests/rust-compaction-marker-catchup.test.ts");
         expect(rust).toContain("tests/rust-tool-attachments.test.ts");
         expect(rust).toContain("tests/rust-tool-attachment-upgrade.test.ts");
         expect(rust).toContain("tests/idle-ttl-restart.test.ts");
         expect(rust).toContain("tests/subagent-behavior.test.ts");
-        expect(ts.filter((path) => path.startsWith("tests/pi-")).length).toBe(9);
+        expect(ts.filter((path) => path.startsWith("tests/pi-")).length).toBe(10);
         expect(filesForMode(validation, "ts", "opencode")).toHaveLength(57);
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/slow-git-first-prompt.test.ts");
         expect(filesForMode(validation, "ts", "opencode2")).not.toContain("tests/slow-git-first-prompt.test.ts");
@@ -66,13 +66,16 @@ describe("mode manifest validator", () => {
         expect(rust).not.toContain("tests/opencode2/latest-turn-thinking-recovery.test.ts");
         expect(ts).toContain("tests/reasoning-token-budget.test.ts");
         expect(rust).not.toContain("tests/reasoning-token-budget.test.ts");
-        expect(filesForMode(validation, "ts", "pi")).toHaveLength(37);
-        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(116);
+        expect(filesForMode(validation, "ts", "pi")).toHaveLength(38);
+        expect(filesForMode(validation, "ts", "pi")).toContain("tests/pi-own-app.test.ts");
+        expect(filesForMode(validation, "ts", "omp")).not.toContain("tests/pi-own-app.test.ts");
+        expect(filesForMode(validation, "ts", "opencode2")).toHaveLength(117);
         // These OpenCode 2 files are ts-only with hosts ["opencode2"], so only the
         // OpenCode 2 host lane runs them; the other host lanes never select them.
         for (const path of [
             "tests/opencode2/slow-git-first-prompt.test.ts",
             "tests/opencode2/storage-notice-boundaries.test.ts",
+            "tests/opencode2/own-app.test.ts",
             "tests/opencode2/issue-889-model-switch.test.ts",
             "tests/opencode2/overflow-terminal-errors.test.ts",
             "tests/opencode2/cold-request-overflow.test.ts",

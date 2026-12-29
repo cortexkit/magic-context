@@ -3,10 +3,12 @@ import { loadPluginConfigDetailed } from "../../config";
 import { COMPACTION_ENABLED_PATH } from "../../config/agent-disable";
 import type { ConflictResult } from "../../shared/conflict-detector";
 import { log } from "../../shared/logger";
+import { getOpenCodeConfigDir } from "../../shared/opencode-config-dir";
 import {
     detectOpenCode2Conflicts,
     formatOpenCode2ConflictNotice,
 } from "../../shared/opencode2-conflicts";
+import { ownAppNotice, ownAppStartup } from "../../shared/own-app-record";
 import { pluginPackageVersion } from "../../shared/plugin-package-version";
 import type { SidebarSnapshot, StatusDetail } from "../../shared/rpc-types";
 import {
@@ -254,6 +256,14 @@ function setupConflictNotice(
 }
 
 export async function setupWithJsx(context: V2TuiContext, jsx: JsxFactory): Promise<() => void> {
+    const ownership = ownAppStartup("opencode2", getOpenCodeConfigDir());
+    if (ownership.state !== "none") {
+        if (!ownership.shown) {
+            ownership.shown = true;
+            context.ui.toast.show({ message: ownAppNotice[ownership.state], variant: "warning" });
+        }
+        return () => {};
+    }
     const directory = context.location?.directory ?? context.data.location.default().directory;
     const conflict = startupConflict(directory);
     if (conflict) return setupConflictNotice(context, jsx, conflict);

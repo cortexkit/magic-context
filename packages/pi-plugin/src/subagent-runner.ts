@@ -2951,8 +2951,8 @@ export function buildArgs(
 	// scoped ctx_* tools. With no allowlist, discovered extensions remain enabled
 	// so provider and other auto-discovered extensions can register, while the full Magic Context entry sees
 	// MAGIC_CONTEXT_PI_SUBAGENT=1 and returns before wiring recursive hooks. The
-	// lean entry is explicitly loaded via --extension and is NOT guarded; it only
-	// registers subagent-scoped tools and never historian/dreamer/event handlers.
+	// lean entry skips that env guard to register subagent-scoped tools, not a
+	// recursive historian or dreamer. It still honors Setup's ownership file.
 	// When the bundle isn't present (e.g. running source from src/ without a build),
 	// skip the flag — the affected subagent simply lacks Magic Context ctx_* tools.
 	//

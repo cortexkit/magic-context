@@ -3664,6 +3664,7 @@ const SOURCE_FILE_DATA = [
 "n:message-index-source-pi.ts",
 "n:native-replay-pi.ts",
 "11:state-pi.ts",
+"n:own-app-startup.ts",
 "n:pass-tag-projection-pi.ts",
 "o:i-agent-identity.ts",
 "r:ppend-compaction.ts",

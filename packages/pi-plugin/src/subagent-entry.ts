@@ -11,9 +11,9 @@
  * command palette, and agent_end cleanup. Pi child processes now keep extension
  * discovery ON so provider extensions can register models and AFT can register
  * its tools. Recursion is prevented by the child environment instead:
- * `MAGIC_CONTEXT_PI_SUBAGENT=1` makes the full Magic Context entry return before
- * it registers anything. This lean explicit entry is not guarded because it is
- * the only Magic Context code children should run.
+ * `MAGIC_CONTEXT_PI_SUBAGENT=1` skips the full runtime. The lean entry ignores
+ * that environment guard to supply child tools, but still honors Setup's file
+ * so a child cannot open storage during a handoff.
  *
  * Loading the full entry in subagents would still be wrong because it would:
  *   1. Wire historian/dreamer/event handlers that can recursively spawn more
@@ -61,6 +61,10 @@ import { log } from "@magic-context/core/shared/logger";
 import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shared/storage-permissions";
 import { loadPiConfig } from "./config";
 import { ensureProjectRegisteredFromPiDirectory } from "./embedding-bootstrap";
+import {
+	readPiStartupOwnership,
+	stepAsideForPiOwnership,
+} from "./own-app-startup";
 import { resolvePiHarnessKind } from "./pi-harness-kind";
 import { reportSubagentStartupError } from "./subagent-startup";
 import { registerMagicContextTools } from "./tools";
@@ -70,6 +74,8 @@ const SUBAGENT_DREAMER_ACTIONS_FLAG = "magic-context-dreamer-actions";
 let openedDb: ContextDatabase | undefined;
 
 export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
+	const harness = resolvePiHarnessKind();
+	if (stepAsideForPiOwnership(pi, readPiStartupOwnership(harness))) return;
 	let startupComplete = false;
 	let startupError: string | undefined;
 	let failureReported = false;
@@ -93,7 +99,7 @@ export default function magicContextSubagentExtension(pi: ExtensionAPI): void {
 	});
 	// Keep any unexpected session-scoped child write attributed to its actual
 	// Pi-compatible host, even though hidden children normally avoid those writes.
-	setHarness(resolvePiHarnessKind());
+	setHarness(harness);
 
 	pi.registerFlag(SUBAGENT_DREAMER_ACTIONS_FLAG, {
 		description:

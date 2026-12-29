@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,56 @@ import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-
 const dirs: string[] = [];
 afterEach(() => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+test("Pi setup does not restore an entry that CortexKit Setup removed", async () => {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-pi-owned-setup-"));
+    dirs.push(root);
+    const data = join(root, "data");
+    const agent = join(root, "agent");
+    const records = join(data, "cortexkit", "setup", "own-apps");
+    mkdirSync(records, { recursive: true });
+    mkdirSync(agent);
+    writeFileSync(
+        join(records, "pi.json"),
+        JSON.stringify({
+            schema: "ck.own-app/v1",
+            app: "pi",
+            state: "new_plugin",
+            parts: ["magic-context"],
+            config_dirs: [agent],
+            since_ms: Date.now(),
+        }),
+    );
+    const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+    const child = Bun.spawn(
+        [process.execPath, entry, "setup", "--harness", "pi", "--no-dashboard"],
+        {
+            cwd: root,
+            env: {
+                PATH: process.env.PATH,
+                HOME: root,
+                PI_CODING_AGENT_DIR: agent,
+                XDG_DATA_HOME: data,
+                XDG_CONFIG_HOME: join(root, "config"),
+                MAGIC_CONTEXT_STORAGE_DIR: join(root, "storage"),
+            },
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            windowsHide: true,
+        },
+    );
+    const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stdout + stderr).toContain("Pi CortexKit Setup state: new_plugin");
+    expect(stdout + stderr).not.toContain("Restart your Pi session");
+    expect(existsSync(join(agent, "settings.json"))).toBe(false);
+    expect(existsSync(join(root, "storage"))).toBe(false);
 });
 
 test.each([

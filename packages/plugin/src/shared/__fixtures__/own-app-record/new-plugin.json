@@ -1,0 +1,8 @@
+{
+  "schema": "ck.own-app/v1",
+  "app": "opencode2",
+  "state": "new_plugin",
+  "parts": ["aft", "magic-context"],
+  "config_dirs": ["/home/sam/.config/opencode"],
+  "since_ms": 1798556400000
+}
