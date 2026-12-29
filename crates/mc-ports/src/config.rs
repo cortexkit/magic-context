@@ -191,6 +191,52 @@ impl Config {
             .0
     }
 
+    /// Personal retrieval can use the person's own key, not a credential from
+    /// a managed settings view, even when both chats share the same project.
+    pub fn resolve_personal(&self, model_key: &str, usable: u64) -> Settings {
+        let settings = match self {
+            Self::Fixed(_) => self.resolve_for_project(None, None, model_key, usable),
+            Self::Files(loader) => loader.resolve_tiers(
+                Tiers {
+                    user: loader.user_file_tier(),
+                    overlays: [None, None],
+                },
+                None,
+                model_key,
+                usable,
+            ),
+        };
+        settings.with_spending_owner(crate::spend::Owner::personal())
+    }
+
+    pub fn personal_mode(&self) -> (bool, bool) {
+        match self {
+            Self::Fixed(_) => (true, true),
+            Self::Files(loader) => {
+                loader.with_cached_file(loader.user_path(), &mut config_warning, |value| {
+                    let off = |path| {
+                        value
+                            .as_ref()
+                            .and_then(|value| value.pointer(path))
+                            .and_then(Value::as_bool)
+                            == Some(false)
+                    };
+                    (!off("/enabled"), !off("/compaction/enabled"))
+                })
+            }
+        }
+    }
+
+    pub fn personal_catalog(&self) -> crate::catalog_definition::CatalogConfig {
+        match self {
+            Self::Fixed(_) => catalog_metadata(None, &[]),
+            Self::Files(loader) => {
+                let user = loader.user_file_tier();
+                catalog_config(user.as_ref().map(UserTier::value), &[], loader.user_path())
+            }
+        }
+    }
+
     /// Resolve settings and report whether the project tier was consulted in
     /// the same lookup. A managed view counts even if its project layer is empty.
     /// Fixed test settings keep their historical folder-based label and read no project tier.
@@ -329,6 +375,30 @@ impl Config {
                 dreamer_settings(loader.user_tier().as_ref().map(UserTier::value))
             }
         }
+    }
+
+    /// Only the person's own explicit opt-in can enable personal nightly work.
+    pub fn personal_dreamer(&self) -> Option<DreamerSettings> {
+        let Self::Files(loader) = self else {
+            return None;
+        };
+        // The managed translation removes an explicit true, where true and
+        // absent mean the same thing. Check the original file first.
+        let path = loader.user_path();
+        let mut settings = loader.with_cached_file(path, &mut config_warning, |value| {
+            let value = value?;
+            (value.pointer("/dreamer/enabled").and_then(Value::as_bool) == Some(true))
+                .then(|| read_dreamer_settings(Some(UserTier::from_file(value, path).value())))
+        })?;
+        for task in [
+            "maintain-docs",
+            "keeper",
+            "curate-workspace",
+            "lift-workspace",
+        ] {
+            settings.schedules.entry(task.into()).or_default();
+        }
+        Some(settings)
     }
 
     /// Manual memory proposal answers use the project list from the dreamer
@@ -881,10 +951,7 @@ impl Loader {
         if let Some(reporter) = &self.spend {
             let context = crate::spend::Context {
                 reporter: Some(reporter.clone()),
-                owner: crate::spend::Owner {
-                    project_id: project_id.map(str::to_owned),
-                    agent_id: None,
-                },
+                owner: crate::spend::Owner::new(project_id, None),
             };
             if let Some(embedding) = &mut settings.embedding {
                 embedding.set_spend_context(context.clone());
@@ -1478,6 +1545,7 @@ fn catalog_metadata(
         user_commands: false,
         dreamer_runnable: false,
         memory_enabled: last_bool("/memory/enabled", true),
+        local_project_memory: false,
         caveman_text_compression: last_bool("/caveman_text_compression/enabled", false),
         language: user
             .and_then(|user| user.pointer("/language"))

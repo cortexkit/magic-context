@@ -19,6 +19,14 @@ pub fn manages(_settings: &Settings, _project_id: Option<&str>) -> Management {
     Management::Managed
 }
 
+pub(crate) fn personal(config: &crate::config::Config) -> Management {
+    match config.personal_mode() {
+        (false, _) => Management::Nothing,
+        (true, false) => Management::HeadOnly,
+        (true, true) => Management::Managed,
+    }
+}
+
 impl Management {
     pub(crate) fn managed(&self) -> bool {
         *self == Self::Managed

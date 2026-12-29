@@ -252,6 +252,10 @@ fn summary_wait(row: &Value) -> (Value, Vec<Value>) {
         );
     }
     let (code, text) = match (cause["code"].as_str(), row["on"].as_str(), row["state"].as_str()) {
+        (Some(crate::personal::OWNER_WAY_MISSING), _, _) => (
+            crate::personal::OWNER_WAY_MISSING,
+            "Summaries must run through the app that owns this chat.",
+        ),
         (Some(crate::summary::placement::CODE), _, _) => (
             crate::summary::placement::CODE,
             crate::summary::placement::SUMMARY_MESSAGE,

@@ -1238,6 +1238,41 @@ impl Store {
         Ok(ids)
     }
 
+    /// Read personal Setup scopes for nightly admission without holding up
+    /// chat saves on the serving connection.
+    pub(crate) fn personal_project_scopes(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<SessionRef, String>> {
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = conn.prepare(
+            "SELECT harness, session FROM sessions WHERE runner = ?1 AND
+             CASE WHEN json_valid(state) THEN json_type(state, '$.chat_scope.personal') = 'true' ELSE 0 END",
+        )?;
+        let mut projects = std::collections::HashMap::new();
+        let owner = crate::route::PERSONAL_OWNER;
+        for key in query.query_map([owner], |row| {
+            Ok(SessionRef::new(
+                owner,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+            ))
+        })? {
+            let key = key?;
+            let Ok(Some(state)) = saved_state::read(&conn, &key) else {
+                continue;
+            };
+            if let Some(project) = state
+                .chat_scope
+                .filter(|scope| scope.personal)
+                .and_then(|scope| scope.project_id)
+            {
+                projects.insert(key, project);
+            }
+        }
+        Ok(projects)
+    }
+
     /// The state saved for `key`, `None` only when the store has no row of
     /// it. Whoever saves the chat's state later must have started from this
     /// answer, or from [`Self::restore_state`]'s.

@@ -188,7 +188,12 @@ impl Session {
             project: self.project.clone(),
             workdir: self.workdir.clone(),
             paying_agent: None,
-            chat_scope: None,
+            chat_scope: self
+                .chat_scope
+                .as_ref()
+                .filter(|scope| scope.personal)
+                .cloned()
+                .map(Arc::new),
             agent_id: self.agent_id.clone(),
         }
     }

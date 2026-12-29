@@ -137,6 +137,7 @@ struct Evidence {
     fonso: bool,
     side: bool,
     local_state: bool,
+    managed_setup: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -522,6 +523,7 @@ impl<C: RunnerClient + Router> Module<C> {
         {
             evidence.owner(request, &key.runner, &key.harness)?;
             evidence.local_state = true;
+            evidence.managed_setup |= !setup.personal;
             evidence.preset(
                 Some(setup.preset),
                 format!("live {key:?} ({})", setup.preset.as_str()),

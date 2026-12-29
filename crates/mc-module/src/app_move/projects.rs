@@ -63,6 +63,7 @@ pub(super) async fn copy(
         unit.state = "copying".into();
         let mut unit = save(path, id, unit, None).await?;
         let mut targets = BTreeSet::new();
+        let mut managed = BTreeSet::new();
         let mut excluded = false;
         for folder in unit.info.folders.clone() {
             match unit.targets.get(&folder) {
@@ -95,6 +96,9 @@ pub(super) async fn copy(
                         Creation::Existing
                     };
                     let project = answer.project_id;
+                    if !answer.unmanaged {
+                        managed.insert(project.clone());
+                    }
                     targets.insert(project.clone());
                     (
                         Ensure::Project {
@@ -146,6 +150,11 @@ pub(super) async fn copy(
             blocking(move || {
                 let mut conn = state::work_writer(&path)?;
                 for target in targets {
+                    // A resumed move may have no registry answer left in memory.
+                    // Hold its project before any copied memory can be exchanged.
+                    if !target.is_empty() && !managed.contains(&target) {
+                        crate::personal::projects::hold(&conn, &target)?;
+                    }
                     crate::import::project::copy_move_unit(
                         &mut conn,
                         &snapshot,

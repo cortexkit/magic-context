@@ -111,7 +111,7 @@ impl Session {
         settings: &Settings,
         refused: bool,
     ) -> Option<run::Request> {
-        if !self.management.managed() {
+        if !self.management.managed() || crate::personal::background_way(self.personal()).is_err() {
             return None;
         }
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
@@ -698,6 +698,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
+        crate::personal::background_way(self.personal()).ok()?;
         if self.payer_gate() == Some(crate::summary::payer::Gate::Setup) {
             if let Some(db) = &self.db {
                 crate::summary::follow::clear_payer_gate(db, &self.key);
@@ -711,6 +712,7 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
+        crate::personal::background_way(self.personal()).ok()?;
         if !self.management.managed() {
             return None;
         }
@@ -727,6 +729,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
+        crate::personal::background_way(self.personal()).ok()?;
         if matches!(
             self.payer_gate(),
             Some(crate::summary::payer::Gate::Resting | crate::summary::payer::Gate::Setup)
@@ -741,6 +744,7 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
+        crate::personal::background_way(self.personal()).ok()?;
         use crate::summary::payer::Gate;
         match self.payer_gate()? {
             Gate::Resting => self.wake_payer_follow(settings, stops, true).await,
@@ -1807,6 +1811,7 @@ impl Session {
         settings: &Settings,
         continuation: run::Continuation,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        crate::personal::background_way(self.personal()).ok()?;
         Some(crate::summary::two_pass::turn_two::Job {
             owner: self.key.clone(),
             project: self.writable_memory_level()?,
@@ -1829,6 +1834,7 @@ impl Session {
         settings: &Settings,
         payer_wake: bool,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        crate::personal::background_way(self.personal()).ok()?;
         if !self.management.managed() {
             return None;
         }

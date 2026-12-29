@@ -9,11 +9,17 @@ mod tests;
 
 pub(super) type Proof = fn(&retire::ModuleHost, &Request) -> bool;
 
-fn proved_personal(_host: &retire::ModuleHost, _request: &Request) -> bool {
-    // Both a saved Setup and an unopened offline move will be able to attest
-    // ownership here. Neither does today. Listing an unproven chat could lead
-    // the app to delete a Fonso's chat it cannot find in its own inventory.
-    false
+fn proved_personal(host: &retire::ModuleHost, request: &Request) -> bool {
+    let owner = crate::route::PERSONAL_OWNER;
+    let key = SessionRef::new(owner, &request.harness, &request.session);
+    host.store
+        .as_ref()
+        .and_then(|store| store.read_state(&key).ok().flatten())
+        .and_then(|state| state.chat_scope)
+        .is_some_and(|scope| {
+            scope.personal
+                && matches!(scope.owner, subc_protocol::Principal::Reserved { module_id } if module_id == owner)
+        })
 }
 
 #[derive(Deserialize)]
@@ -79,7 +85,7 @@ pub(super) async fn eligible(
         report_conflict(request);
         return Ok(false);
     }
-    if evidence.side || hidden_child(&request.session) {
+    if evidence.managed_setup || evidence.side || hidden_child(&request.session) {
         return Ok(false);
     }
     let Imports::Read(imports) = host.imports() else {

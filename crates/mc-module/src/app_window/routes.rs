@@ -5,10 +5,11 @@ use super::{
     refusal_outcome, wire, CallMode, Handler, HandlerOutcome, RouteBindRequest, RouteHandle,
     SessionRef,
 };
+use crate::route::{ChatScope, PERSONAL_OWNER};
 use cortexkit_role_compaction::wire::Refusal;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
-use subc_protocol::Principal;
+use subc_protocol::{scope::ScopeKind, Principal, RouteTarget};
 
 const STATUS: &str = "chat.status";
 const KNOWN: &str = "chat.known";
@@ -21,10 +22,29 @@ struct PersonalRoute {
     project: Option<String>,
 }
 
-fn personal_owner(_request: &RouteBindRequest) -> Option<PersonalRoute> {
-    // The current protocol cannot attest a personal scope. In particular a
-    // harness's principal alone says nothing about whose chat it is serving.
-    None
+fn personal_owner(request: &RouteBindRequest) -> Option<PersonalRoute> {
+    let scope = request.scope.as_ref()?;
+    if !ChatScope::personal_stamp(scope)
+        || !matches!(&scope.owner, Principal::Reserved { module_id } if module_id == PERSONAL_OWNER)
+        || request.identity.harness.is_empty()
+    {
+        return None;
+    }
+    let harness = request.identity.harness.clone();
+    let chat = match scope.kind {
+        // The housekeeping scope may list and erase deleted chats for its
+        // harness, but its bind identity does not grant access to chat status.
+        ScopeKind::Ephemeral => None,
+        ScopeKind::Head | ScopeKind::Worker if !request.identity.session.is_empty() => Some(
+            SessionRef::new(PERSONAL_OWNER, &harness, &request.identity.session),
+        ),
+        _ => return None,
+    };
+    Some(PersonalRoute {
+        chat,
+        harness,
+        project: scope.project_id.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -131,6 +151,152 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn personal_window_requires_both_the_mark_and_its_stamped_owner() {
+        let routes = Routes::default();
+        let mut bind = RouteBindRequest::new(
+            RouteHandle::detached(1, 1),
+            RouteTarget::ManagementSurface {
+                module_id: crate::MODULE_ID.into(),
+            },
+            subc_protocol::BindIdentity::new("opencode2", "fixture-chat"),
+        )
+        .with_call_mode(CallMode::Classic);
+        bind.principal = Some(crate::personal::tests::owner());
+        let stamp = crate::personal::tests::stamp(ScopeKind::Head, Some(true));
+        bind.scope = Some(stamp.clone());
+        assert!(routes.bind(&bind));
+        assert_eq!(personal_owner(&bind).unwrap().harness, "opencode2");
+        assert_eq!(
+            personal_owner(&bind).unwrap().chat.unwrap().session,
+            "fixture-chat"
+        );
+
+        let mut other = stamp;
+        other.owner = Principal::Reserved {
+            module_id: "broca".into(),
+        };
+        bind.scope = Some(other);
+        assert!(!routes.bind(&bind));
+        bind.scope = Some(crate::personal::tests::stamp(ScopeKind::Head, Some(false)));
+        assert!(!routes.bind(&bind));
+    }
+
+    fn window_fixture(kind: ScopeKind) -> (tempfile::TempDir, Handler, PersonalRoute) {
+        let root = tempfile::tempdir().unwrap();
+        let handler = Handler::new(crate::module::Module::new(
+            super::super::SubcRunnerClient::new(
+                root.path().join("unused.sock"),
+                std::sync::Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID)),
+            ),
+            crate::pass::Settings::default(),
+            Some(
+                crate::context_db::ContextDb::create_for_tests(&root.path().join("context.db"))
+                    .unwrap(),
+            ),
+            Some(crate::store::Store::open(&root.path().join("sessions.db")).unwrap()),
+        ));
+        let mut bind = RouteBindRequest::new(
+            RouteHandle::detached(1, 1),
+            RouteTarget::ManagementSurface {
+                module_id: crate::MODULE_ID.into(),
+            },
+            subc_protocol::BindIdentity::new("opencode2", "own-housekeeping"),
+        )
+        .with_call_mode(CallMode::Classic);
+        bind.principal = Some(crate::personal::tests::owner());
+        let mut stamp = crate::personal::tests::stamp(kind, Some(true));
+        stamp.project_id = None;
+        bind.scope = Some(stamp);
+        assert!(handler.app_window_bound.bind(&bind));
+        let route = personal_owner(&bind).unwrap();
+        (root, handler, route)
+    }
+
+    #[tokio::test]
+    async fn personal_ephemeral_housekeeping_routes_get_inventory_but_no_chat_ops() {
+        let (_root, handler, route) = window_fixture(ScopeKind::Ephemeral);
+        assert!(route.chat.is_none());
+        let known = br#"{"method":"chat.known","params":{"harness":"opencode2"}}"#;
+        assert_eq!(
+            handler
+                .window_answer(KNOWN, route.clone(), known)
+                .await
+                .unwrap()["sessions"],
+            json!([])
+        );
+        let erase = br#"{"method":"chat.erase","params":{"harness":"opencode2","session":"own-housekeeping"}}"#;
+        assert_eq!(
+            handler
+                .window_answer(ERASE, route.clone(), erase)
+                .await
+                .unwrap()["reason"],
+            "absent"
+        );
+        let status = handler
+            .window_answer(STATUS, route, br#"{"method":"chat.status","params":{}}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code, "caller_forbidden");
+    }
+
+    #[tokio::test]
+    async fn personal_chat_routes_cannot_use_housekeeping_even_with_that_session_name() {
+        for kind in [ScopeKind::Head, ScopeKind::Worker] {
+            let (_root, handler, route) = window_fixture(kind);
+            assert_eq!(route.chat.as_ref().unwrap().session, "own-housekeeping");
+            for (method, body) in [
+                (KNOWN, br#"{"method":"chat.known","params":{"harness":"opencode2"}}"#.as_slice()),
+                (ERASE, br#"{"method":"chat.erase","params":{"harness":"opencode2","session":"own-housekeeping"}}"#.as_slice()),
+            ] {
+                assert_eq!(handler.window_answer(method, route.clone(), body).await.unwrap_err().code, "caller_forbidden");
+            }
+        }
+    }
+
+    #[test]
+    fn personal_window_refuses_commands_that_would_open_an_approval_card() {
+        let key = SessionRef::new(PERSONAL_OWNER, "pi", "fixture-chat");
+        let result = window_command(
+            "commands.run",
+            json!({"id":"project_memory_delete"}),
+            key,
+            Some("fixture".into()),
+        );
+        let Err(refusal) = result else {
+            panic!("a delete command must ask in the app")
+        };
+        assert_eq!(refusal.code, "approval_required_in_app");
+    }
+
+    #[tokio::test]
+    async fn personal_window_commands_refuse_to_restore_unmarked_state() {
+        use crate::personal::tests::{route, Runner};
+        use subc_protocol::scope::ScopeKind;
+
+        let root = tempfile::tempdir().unwrap();
+        let key = route(root.path(), "head", true, ScopeKind::Head).session;
+        let store = crate::store::Store::open(&root.path().join("sessions.db")).unwrap();
+        store.save(&key, &crate::store::Durable::default()).unwrap();
+        let module = crate::module::Module::new(
+            Runner::default(),
+            crate::pass::Settings::default(),
+            None,
+            Some(store),
+        );
+        for id in ["wrapup", "flush"] {
+            let request = window_command(
+                "commands.run",
+                json!({"id":id,"args":{},"caller":{"app":"desktop","admission":"operator_app"}}),
+                key.clone(),
+                None,
+            )
+            .unwrap();
+            let refusal = module.command_on_personal_chat(request).await.unwrap_err();
+            assert_eq!(refusal.code, "setup_required");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -141,7 +307,8 @@ impl Routes {
         let mut routes = self.0.lock().expect("app window routes");
         routes.remove(&request.handle.channel);
         if request.call_mode != CallMode::Classic
-            || !matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == "thalamus-harness")
+            || !matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
+            || !matches!(&request.principal, Some(Principal::Reserved { module_id }) if module_id == PERSONAL_OWNER)
         {
             return false;
         }
@@ -211,7 +378,24 @@ impl Handler {
         match (method, route.chat) {
             (STATUS, Some(key)) => {
                 crate::app_read::object(&params, &[])?;
-                self.module.app_read().chat_status(key).await
+                let mut status = self.module.app_read().chat_status(key).await?;
+                let personal = self
+                    .module
+                    .nightly_personal_projects(crate::summary::account_wait::now_ms())
+                    .await;
+                if let Some(project) = route.project.filter(|project| personal.contains(project)) {
+                    let on = self
+                        .module
+                        .config()
+                        .personal_dreamer()
+                        .is_some_and(|settings| settings.runs_for(&project));
+                    status["nightly"] = json!({"on":on,"last_run_ms":null,"next_run_ms":null,"running":null,"failing":[]});
+                    if on {
+                        status["nightly"]["waiting"] = json!({"code":crate::personal::OWNER_WAY_MISSING,
+                            "text":"Nightly work must run through the app that owns the chat."});
+                    }
+                }
+                Ok(status)
             }
             (KNOWN, None) => {
                 let request: KnownRequest =
@@ -232,11 +416,7 @@ impl Handler {
             ("commands.preview" | "commands.run", Some(key)) => {
                 let request = window_command(method, params, key, route.project)?;
                 self.module
-                    .command_on_bound_subject(
-                        request,
-                        crate::user_commands::delete_approval::Check::NoRoute,
-                        std::future::ready(None),
-                    )
+                    .command_on_personal_chat(request)
                     .await
                     .map_err(|error| {
                         Refusal::new(
@@ -260,8 +440,21 @@ fn window_command(
     let subject = match params["id"].as_str() {
         Some("flush" | "wrapup") => json!({"kind":"session", "session":key}),
         Some("dreamer_run_now" | "dreamer_run_all") => {
-            let project = project.ok_or_else(forbidden)?;
-            json!({"kind":"project", "project_id":project})
+            project.ok_or_else(forbidden)?;
+            let code = crate::personal::background_way(true)
+                .expect_err("personal work requires its owner");
+            return Err(Refusal::new(
+                code,
+                "Nightly work must run through the app that owns the chat.",
+                None,
+            ));
+        }
+        Some(id) if crate::user_commands::delete_approval::Command::from_id(id).is_some() => {
+            return Err(Refusal::new(
+                "approval_required_in_app",
+                "Ask for approval in the app that owns this chat.",
+                None,
+            ));
         }
         _ => return Err(forbidden()),
     };

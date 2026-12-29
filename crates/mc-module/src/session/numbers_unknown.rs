@@ -258,6 +258,9 @@ impl Session {
         if !self.short_of_numbers_floor() {
             return None;
         }
+        if crate::personal::background_way(self.personal()).is_err() {
+            return Some(None);
+        }
         let floor = self.numbers_floor()?;
         if self.summarizing || self.has_pending_publication() || self.waits_for_new_history(false) {
             return Some(None);

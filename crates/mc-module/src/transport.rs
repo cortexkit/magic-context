@@ -3343,7 +3343,7 @@ impl Handler {
                     .module
                     .queue_setup(route.clone(), wire::params(params)?);
                 #[cfg(feature = "managed-settings")]
-                if setup.is_ok() {
+                if setup.is_ok() && !route.personal() {
                     if let (Some(handle), Some(project), Some(loader)) = (
                         _handle,
                         route.project.as_ref(),
@@ -3354,13 +3354,16 @@ impl Handler {
                 }
                 to_value(crate::module::SetupWait::answer(setup).await)
             }
-            ops::COMPACTION_NOTICE => to_value(self.module.notice(
+            ops::COMPACTION_NOTICE => to_value(self.module.notice_with_scope(
                 session,
                 decode_entry_notice(&session.session, body, params)?,
+                Some(route.personal()),
             )),
-            ops::COMPACTION_RIDE => {
-                to_value(self.module.ride(session, wire::params(params)?).await)
-            }
+            ops::COMPACTION_RIDE => to_value(
+                self.module
+                    .ride_with_scope(session, wire::params(params)?, Some(route.personal()))
+                    .await,
+            ),
             other => return Err(Refusal::unknown_method(other)),
         };
         answer.map_err(refusal)
@@ -3386,13 +3389,16 @@ impl Handler {
                     .or(route.workdir.as_deref());
                 let project = route.project.as_ref().map(|project| project.id.as_str());
                 #[cfg(feature = "managed-settings")]
-                if let (Some(handle), Some(id), Some(loader)) =
-                    (_handle, project, self.module.config().loader())
-                {
+                if let (Some(handle), Some(id), Some(loader)) = (
+                    _handle,
+                    project.filter(|_| !route.personal()),
+                    self.module.config().loader(),
+                ) {
                     loader.await_catalog_project_config(handle, id).await;
                 }
                 self.module
                     .catalog_for_route(route, root, project, &call.arguments)
+                    .await
                     .inspect_err(|error| {
                         // The message can quote the request, so it's cut.
                         let error: String = format!("{error:?}").chars().take(400).collect();
@@ -3814,6 +3820,11 @@ fn refusal(error: ModuleError) -> Refusal {
             Refusal::new(&error.code, error.message, None)
         }
         ModuleError::Gated(gated) => gated.refusal(),
+        ModuleError::LocalProjectUnavailable => Refusal::new(
+            "store_unavailable",
+            "Magic Context could not keep this project's memories local.",
+            None,
+        ),
         other => Refusal::new("internal", format!("{other:?}"), None),
     }
 }
@@ -4289,6 +4300,7 @@ impl ModuleHandler for Handler {
             agent_id: request
                 .scope
                 .as_ref()
+                .filter(|scope| !ChatScope::personal_stamp(scope))
                 .and_then(|scope| scope.attributes.agent_id.clone()),
         };
         let lab_scope = request.scope.as_ref().is_some_and(|scope| {
@@ -4299,11 +4311,12 @@ impl ModuleHandler for Handler {
             && request.call_mode == CallMode::Classic
             && route.session.harness != MODULE_LEVEL_HARNESS
             && !route.session.session.is_empty();
-        if let Some(scope) = request
-            .scope
-            .as_ref()
-            .filter(|scope| classic_chat && scope.kind == ScopeKind::Head && scope.owner_authorized)
-        {
+        if let Some(scope) = request.scope.as_ref().filter(|scope| {
+            classic_chat
+                && !route.personal()
+                && scope.kind == ScopeKind::Head
+                && scope.owner_authorized
+        }) {
             let scope = ScopeParent::new(scope.owner.clone(), &scope.scope_ref, scope.scope_epoch);
             self.program_routes.lock().expect("program routes").insert(
                 request.handle.channel,

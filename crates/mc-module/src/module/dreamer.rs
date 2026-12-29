@@ -66,9 +66,112 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         if !crate::restore::settle_undone(db, || now) || !engine.start(db, now) {
             return false;
         }
+        let personal = self.nightly_personal_projects(now).await;
+        let filtered;
+        let settings = if personal.is_empty() {
+            settings
+        } else {
+            filtered = {
+                let mut settings = settings.clone();
+                settings.excluded_projects.extend(
+                    personal
+                        .into_iter()
+                        .filter(|_| crate::personal::background_way(true).is_err()),
+                );
+                settings
+            };
+            &filtered
+        };
         let checked = self.learn_dreamer_projects(db, engine, settings, now).await;
         engine.tick_checked(db, &self.inner.client, settings, now, Some(&checked));
         true
+    }
+
+    pub(crate) fn personal_projects(&self) -> std::collections::BTreeSet<String> {
+        let mut personal = self
+            .inner
+            .db
+            .as_ref()
+            .and_then(|db| {
+                db.with_connection(|conn| crate::personal::projects::held_projects(conn))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let setups = self.inner.set_up.lock().expect("setup sessions");
+        let projects = self
+            .inner
+            .session_projects
+            .lock()
+            .expect("session projects");
+        for (chat, project) in &*projects {
+            if setups.get(chat).is_some_and(|setup| setup.personal) {
+                personal.insert(project.id.clone());
+            }
+        }
+        for (chat, project) in &*projects {
+            if setups.get(chat).is_some_and(|setup| !setup.personal) {
+                personal.remove(&project.id);
+            }
+        }
+        personal
+    }
+
+    pub(crate) async fn nightly_personal_projects(
+        &self,
+        now: i64,
+    ) -> std::collections::BTreeSet<String> {
+        let saved = self
+            .inner
+            .saved_personal_projects
+            .get_or_init(|| async {
+                let Some(store) = self.inner.store.clone() else {
+                    return HashMap::new();
+                };
+                tokio::task::spawn_blocking(move || {
+                    store.personal_project_scopes().unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await;
+        let mut personal = saved.clone();
+        {
+            let setups = self.inner.set_up.lock().expect("setup sessions");
+            let projects = self
+                .inner
+                .session_projects
+                .lock()
+                .expect("session projects");
+            for (key, setup) in &*setups {
+                personal.remove(key);
+                if let Some(project) = projects.get(key).filter(|_| setup.personal) {
+                    personal.insert(key.clone(), project.id.clone());
+                }
+            }
+        }
+        let mut held = self
+            .inner
+            .db
+            .as_ref()
+            .and_then(|db| {
+                db.with_connection(|conn| crate::personal::projects::held_projects(conn))
+                    .ok()
+            })
+            .unwrap_or_default();
+        held.extend(personal.values().cloned());
+        if let Some(db) = &self.inner.db {
+            let keys = personal
+                .keys()
+                .map(|key| (key.harness.as_str(), key.session.as_str()))
+                .collect();
+            let cutoff = now.saturating_sub(crate::dreamer::engine::RECENT_CHAT_MS);
+            if let Ok(managed) = db.with_connection(|conn| {
+                crate::personal::projects::recently_managed(conn, &held, &keys, cutoff)
+            }) {
+                held.retain(|project| !managed.contains(project));
+            }
+        }
+        held
     }
 
     pub(super) async fn learn_dreamer_projects(
@@ -235,6 +338,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Prefer a main checkout to a chat's temporary worktree. This folder does
     /// not authorize any task to read a checkout.
     pub(super) fn pack_folders_for_sessions(&self) -> Vec<(String, String)> {
+        let setups = self.inner.set_up.lock().expect("setup sessions");
         let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
             std::collections::BTreeMap::new();
         for (session, project) in self
@@ -244,6 +348,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .expect("session projects")
             .iter()
         {
+            if setups.get(session).is_some_and(|setup| setup.personal) {
+                continue;
+            }
             projects
                 .entry(project.id.clone())
                 .or_default()

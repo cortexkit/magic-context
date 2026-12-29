@@ -103,10 +103,14 @@ impl Handler {
         tool: &crate::catalog::ToolDefinition,
         expected: &str,
     ) -> Refusal {
-        let config = self.module.catalog_config_for_project(
-            crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
-            route.project.as_ref().map(|project| project.id.as_str()),
-        );
+        let config = if route.personal() {
+            self.module.personal_catalog_config(route)
+        } else {
+            self.module.catalog_config_for_project(
+                crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
+                route.project.as_ref().map(|project| project.id.as_str()),
+            )
+        };
         match crate::catalog::current_major_pin(tool, &config) {
             Ok(current) => {
                 let error = cortexkit_role_tool_provider::errors::tool_major_changed(

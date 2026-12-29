@@ -168,17 +168,59 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         check: crate::user_commands::delete_approval::Check<'_>,
         computer: impl std::future::Future<Output = Option<String>> + Send,
     ) -> Result<Value, subc_protocol::ErrorBody> {
+        self.command_scoped(request, check, computer, false).await
+    }
+
+    pub(crate) async fn command_on_personal_chat(
+        &self,
+        request: crate::user_commands::Request,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        self.command_scoped(
+            request,
+            crate::user_commands::delete_approval::Check::NoRoute,
+            std::future::ready(None),
+            true,
+        )
+        .await
+    }
+
+    fn personal_setup(&self, key: &SessionRef) -> bool {
+        let setups = self.inner.set_up.lock().expect("setup sessions");
+        if let Some(setup) = setups.get(key) {
+            return setup.personal;
+        }
+        self.inner
+            .store
+            .as_ref()
+            .and_then(|store| store.read_state(key).ok().flatten())
+            .and_then(|saved| saved.chat_scope)
+            .is_some_and(|scope| scope.personal)
+    }
+
+    async fn command_scoped(
+        &self,
+        request: crate::user_commands::Request,
+        check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
+        personal_setup: bool,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands as commands;
         let Some(key) = request.key() else {
+            if personal_setup {
+                return Err(crate::personal::setup_required());
+            }
             return self.owner_command(request, check, computer).await;
         };
+        if personal_setup && !self.personal_setup(&key) {
+            return Err(crate::personal::setup_required());
+        }
         // "Summarize history" previewed for a chat that is not in memory:
         // answered from its saved state, with no worker and no read of the
         // chat's transcript from its runner,
         // because a preview is a local, bounded read.
         if let commands::Request::Preview(preview) = &request {
             if preview.id == "wrapup" {
-                if let Some(answer) = self.cold_wrapup_preview(&key, preview) {
+                if let Some(answer) = self.cold_wrapup_preview(&key, preview, personal_setup) {
                     return answer;
                 }
             }
@@ -213,7 +255,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 Some(slot) => {
                     self.running(slot, &key)
                         .map_err(|_| session_moving_command())?
-                        .send(Job::Command { request, reply })
+                        .send(Job::Command {
+                            request,
+                            personal_setup,
+                            reply,
+                        })
                         .map_err(|_| commands::invalid("subject"))?;
                     None
                 }
@@ -241,6 +287,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         key: &SessionRef,
         request: &cortexkit_role_user_commands::ModulePreviewRequest,
+        personal_setup: bool,
     ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
         if self
             .inner
@@ -259,14 +306,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let read = self.inner.store.as_ref()?.read_state(key);
         let saved = match crate::store::LoadError::kept(read) {
-            Ok(saved) => saved?,
+            Ok(Some(saved)) => saved,
+            Ok(None) if personal_setup => return Some(Err(crate::personal::setup_required())),
+            Ok(None) => return None,
             // Answered as a chat ck-mc doesn't hold, it would look as if
             // there were nothing to summarize.
             Err(fault) => {
+                if personal_setup {
+                    return Some(Err(crate::personal::setup_required()));
+                }
                 let refused = saved_state::Refused::of(&self.inner, key, fault.damaged);
                 return Some(Err(refused.command()));
             }
         };
+        if personal_setup
+            && !saved
+                .chat_scope
+                .as_ref()
+                .is_some_and(|scope| scope.personal)
+        {
+            return Some(Err(crate::personal::setup_required()));
+        }
         // A chat that a move holds closed gets the same refusal as when it
         // is in memory.
         if self.admit(key).is_err() {
@@ -309,6 +369,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Request::Preview(request) => (&request.id, &request.subject),
             Request::Run(request) => (&request.id, &request.subject),
         };
+        if matches!(id.as_str(), "dreamer_run_now" | commands::dreamer::RUN_ALL) {
+            if let cortexkit_role_user_commands::Subject::Project { project_id } = subject {
+                let personal = self
+                    .nightly_personal_projects(now_ms())
+                    .await
+                    .contains(project_id);
+                if let Err(code) = crate::personal::background_way(personal) {
+                    return Err(subc_protocol::ErrorBody::new(
+                        code,
+                        "Nightly work must run through the app that owns the chat.",
+                    ));
+                }
+            }
+        }
         let leftovers = if id == commands::leftovers::ID {
             let computer = computer.await;
             let project_exists = match subject {

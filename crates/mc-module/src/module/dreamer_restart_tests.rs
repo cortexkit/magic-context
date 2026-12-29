@@ -177,6 +177,54 @@ async fn yesterdays_projects_due_slot_runs_after_restart_without_a_chat() {
 }
 
 #[tokio::test]
+async fn personal_chat_recency_cannot_start_registered_project_work_after_restart() {
+    use subc_protocol::scope::ScopeKind;
+    let f = Restart::new();
+    let prior = f.fixture.start();
+    let db = prior.context_store().unwrap();
+    f.session(db, "personal-yesterday", PROJECT, 1);
+    f.slot(
+        db,
+        &OwnerKey::project(PROJECT),
+        CLASSIFY_ID,
+        default_schedule(CLASSIFY),
+        f.now,
+    );
+    let key = SessionRef::new(crate::route::PERSONAL_OWNER, "mock", "personal-yesterday");
+    let mut stamp = crate::personal::tests::stamp(ScopeKind::Head, Some(true));
+    stamp.project_id = Some(PROJECT.into());
+    prior
+        .serving_store()
+        .unwrap()
+        .save(
+            &key,
+            &crate::store::Durable {
+                chat_scope: Some(crate::route::ChatScope::from_stamp(&stamp)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(prior);
+
+    f.approve();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.round(&module, &engine, f.now).await;
+    assert!(matches!(
+        engine.run_now_check(db, PROJECT, CLASSIFY, f.now),
+        Err(RunNowRefused::NotSeen)
+    ));
+    assert_eq!(next_due(db), f.now);
+    f.project_runs(PROJECT, &[]);
+
+    f.session(db, "managed-yesterday", PROJECT, 1);
+    f.round(&module, &engine, f.now).await;
+    f.project_runs(PROJECT, &[f.root()]);
+    assert!(next_due(db) > f.now);
+}
+
+#[tokio::test]
 async fn interrupted_occurrence_resumes_in_its_original_slot_without_a_chat() {
     let f = Restart::new();
     let prior = f.fixture.start();

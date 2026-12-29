@@ -90,6 +90,16 @@ pub(super) async fn copy<C: RunnerClient>(
     else {
         return Err(Error::New("the provider holds no origin under this runner"));
     };
+    if route.personal()
+        && !saved
+            .chat_scope
+            .as_ref()
+            .is_some_and(|scope| scope.personal)
+    {
+        return Err(Error::New(
+            "a personal fork cannot import a managed user's view",
+        ));
+    }
     let ordinal = fork.through.ordinal;
     let Some(previous) = ordinal.checked_sub(1) else {
         return Err(Error::New("the shared boundary has no entry"));
@@ -130,7 +140,7 @@ pub(super) async fn copy<C: RunnerClient>(
             "the origin changed before the shared boundary during the copy",
         ));
     }
-    let state = prepare_state(
+    let mut state = prepare_state(
         saved,
         view,
         &mids,
@@ -138,6 +148,9 @@ pub(super) async fn copy<C: RunnerClient>(
         &rows.summary_sequences(),
         rows.summarized_through(),
     );
+    if route.personal() {
+        state.chat_scope = route.chat_scope.as_deref().cloned();
+    }
     let longest_write = rows.write(db, key).map_err(Error::Wait)?;
     // A restart before this save leaves only the marked rows. The next
     // Setup deletes and recopies them, never restoring them as a new chat.

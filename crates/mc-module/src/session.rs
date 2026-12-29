@@ -355,6 +355,7 @@ pub struct Session {
     setup_scope: Option<crate::store::SetupScope>,
     chat_scope: Option<crate::route::ChatScope>,
     chat_unscoped: Option<bool>,
+    scope_was_saved: bool,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,
@@ -1042,6 +1043,10 @@ fn same(applied: &AppliedView, view: &View) -> bool {
 pub(crate) struct QuietCarry(Box<Session>);
 
 impl QuietCarry {
+    pub(crate) fn personal(&self) -> bool {
+        self.0.personal()
+    }
+
     /// The session's settings inputs, as [`Session::config_inputs`].
     pub(crate) fn config_inputs(&self) -> (Option<&str>, String, u64) {
         self.0.config_inputs()

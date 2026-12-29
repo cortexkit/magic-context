@@ -108,6 +108,8 @@ pub enum ModuleError {
     Tool(String),
     /// A move holds the session ([`crate::agent_data`]).
     Gated(crate::agent_data::Gated),
+    /// The project could not be marked local before admitting personal writes.
+    LocalProjectUnavailable,
 }
 
 pub struct Module<C> {
@@ -175,6 +177,8 @@ struct Inner<C> {
     agent_data: crate::agent_data::Service,
     /// Each session's project, from its Setup route's scope.
     session_projects: Arc<Mutex<HashMap<SessionRef, crate::route::Project>>>,
+    saved_personal_projects: tokio::sync::OnceCell<HashMap<SessionRef, String>>,
+    project_checks: Arc<crate::personal::projects::Checks>,
     /// Projects with recent activity: folder and the last Setup or notice
     /// time, keyed by project id. Upkeep runs for these.
     active_projects: Mutex<HashMap<String, (String, i64)>>,
@@ -266,6 +270,7 @@ struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
     management: crate::management::Management,
+    personal: bool,
     view_seen: Arc<AtomicBool>,
     live: watch::Sender<()>,
 }
@@ -278,6 +283,7 @@ thread_local! {
 enum Job {
     Command {
         request: crate::user_commands::Request,
+        personal_setup: bool,
         reply: oneshot::Sender<Result<Value, subc_protocol::ErrorBody>>,
     },
     /// The harness switch's `wrapup.start` on this chat.
@@ -625,6 +631,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 stop_sessions: Arc::default(),
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
+                saved_personal_projects: tokio::sync::OnceCell::new(),
+                project_checks: Default::default(),
                 active_projects: Mutex::new(HashMap::new()),
                 upkeep_wake: upkeep::WakeProjects::default(),
                 dreamer,
@@ -1130,6 +1138,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // that was unloaded while idle (its quiet carry), or restart
                         // the idle clock that decides when a session is unloaded.
                         let input = match session.as_ref().filter(|session| session.compacting()) {
+                            Some(session)
+                                if crate::personal::background_way(session.personal()).is_err() =>
+                            {
+                                Err(crate::personal::OWNER_WAY_MISSING.into())
+                            }
                             Some(session) if inner.journal.gate().check(&held_key).is_ok() => {
                                 let (root, model, usable) = session.config_inputs_for(None);
                                 let settings = inner.config.resolve_for_project(
@@ -1416,9 +1429,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         };
                         let (root, model_key, usable) = session.config_inputs_for(incoming);
                         let project = session.config_project_id();
-                        inner
-                            .config
-                            .resolve_for_project(root, project, &model_key, usable)
+                        if session.personal() {
+                            inner.config.resolve_personal(&model_key, usable)
+                        } else {
+                            inner
+                                .config
+                                .resolve_for_project(root, project, &model_key, usable)
+                        }
                     }
                     // The first tool call of a session that has no Setup: only
                     // the project's settings matter to its tools.
@@ -1427,10 +1444,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     (_, None) => match &carry {
                         Some(carry) => {
                             let (root, model_key, usable) = carry.config_inputs();
-                            let project = carry.config_project_id();
-                            inner
-                                .config
-                                .resolve_for_project(root, project, &model_key, usable)
+                            if carry.personal() {
+                                inner.config.resolve_personal(&model_key, usable)
+                            } else {
+                                let project = carry.config_project_id();
+                                inner
+                                    .config
+                                    .resolve_for_project(root, project, &model_key, usable)
+                            }
                         }
                         None => Settings::default(),
                     },
@@ -1439,7 +1460,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     owner: Some(owner), ..
                 } = &job
                 {
-                    settings = settings.with_spending_owner(owner.clone());
+                    settings = if owner.is_personal() {
+                        let (_, model, usable) = session.as_ref().map_or_else(
+                            || {
+                                carry
+                                    .as_ref()
+                                    .map_or((None, String::new(), 0), |carry| carry.config_inputs())
+                            },
+                            Session::config_inputs,
+                        );
+                        inner.config.resolve_personal(&model, usable)
+                    } else {
+                        settings.with_spending_owner(owner.clone())
+                    };
                 }
                 let settings = &settings;
                 let mut wrapup_stop_reply = None;
@@ -1615,7 +1648,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         };
                         let _ = reply.send(answer);
                     }
-                    Job::Command { request, reply } => {
+                    Job::Command {
+                        request,
+                        personal_setup,
+                        reply,
+                    } => {
+                        if personal_setup && !session.as_ref().is_some_and(Session::personal) {
+                            let _ = reply.send(Err(crate::personal::setup_required()));
+                            continue;
+                        }
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
                         let wrapup_run = matches!(
@@ -1835,6 +1876,34 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         wrapup_stop_reply = Some((mark, reply));
                     }
                     Job::Setup(route, request, features, management, view_seen, mut done) => {
+                        if let (Some(db), Some(project)) = (&inner.db, &route.project) {
+                            if db
+                                .with_connection(|conn| {
+                                    crate::personal::projects::held(conn, &project.id)
+                                })
+                                .unwrap_or(false)
+                            {
+                                // Keep old project notes hidden while the registry
+                                // confirms that this project now has an agent.
+                                if !route.personal() {
+                                    let _ = db.with_connection(|conn| {
+                                        crate::personal::projects::recheck_on_managed_setup(
+                                            conn,
+                                            &project.id,
+                                        )
+                                    });
+                                }
+                                let (db, client, checks, project) = (
+                                    db.clone(),
+                                    inner.client.clone(),
+                                    inner.project_checks.clone(),
+                                    project.id.clone(),
+                                );
+                                tokio::spawn(async move {
+                                    checks.refresh(&db, client.as_ref(), &project).await;
+                                });
+                            }
+                        }
                         match &mut session {
                             // A session that so far only called tools starts
                             // afresh below, like any new one.
@@ -2209,13 +2278,44 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let session = session.as_mut().expect("tool session");
                         let (root, model, usable) = session.config_inputs();
                         let project = session.config_project_id();
-                        let settings = inner
-                            .config
-                            .resolve_for_project(root, project, &model, usable)
-                            .with_spending_owner(route.spend_owner());
-                        let config = inner.config.catalog_for_tool_call(root, project);
+                        let (settings, config, personal_mode) = if route.personal() {
+                            (
+                                inner.config.resolve_personal(&model, usable),
+                                inner.config.personal_catalog(),
+                                Some(crate::management::personal(&inner.config)),
+                            )
+                        } else {
+                            (
+                                inner
+                                    .config
+                                    .resolve_for_project(root, project, &model, usable)
+                                    .with_spending_owner(route.spend_owner()),
+                                inner.config.catalog_for_tool_call(root, project),
+                                None,
+                            )
+                        };
                         timing.mark("config");
-                        let (answer, undo) = if !session.serves_tool(&name, &config) {
+                        let omitted = personal_mode.is_some_and(|mode| {
+                            mode == crate::management::Management::Nothing
+                                || (!mode.managed()
+                                    && matches!(
+                                        name.as_str(),
+                                        "ctx_reduce" | "ctx_expand" | "ctx_keep"
+                                    ))
+                        });
+                        let scope_mismatch = route.personal() != session.personal()
+                            || (route.personal_worker()
+                                && session.preset() != crate::catalog::Preset::Worker)
+                            || (route.personal()
+                                && name == "ctx_memory"
+                                && crate::memory_tool::writes(&input)
+                                && route.project.as_ref().map(|project| project.id.as_str())
+                                    != session.config_project_id());
+                        let (answer, undo) = if scope_mismatch {
+                            let message =
+                                "The app must set up this chat again before using its tools.";
+                            (Err(ModuleError::Tool(message.into())), None)
+                        } else if omitted || !session.serves_tool(&name, &config) {
                             (Err(ModuleError::UnknownTool(name.clone())), None)
                         } else if name == "ctx_memory" && !settings.memory_enabled {
                             (
@@ -2229,7 +2329,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 project_packs::ensure(&inner, &route, session, None, &own).await;
                                 timing.mark("memory_context");
                             }
-                            let dreamer = (name == "ctx_memory"
+                            let dreamer = (!route.personal()
+                                && name == "ctx_memory"
                                 && crate::memory_tool::uses_keeper(&input))
                             .then(|| inner.config.keeper_tool_settings());
                             let (answer, undo) = session
@@ -2259,26 +2360,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::PreUser {
+                        owner,
                         text,
                         now,
                         mut reply,
-                        ..
                     } => {
                         // Whoever asked may leave while the job is queued or
                         // while it searches. Only the search ends then; the
                         // rest of the job is done as for any other message.
+                        let unchanged = |personal| {
+                            owner
+                                .as_ref()
+                                .is_none_or(|owner| owner.is_personal() == personal)
+                        };
                         let answer = match (&session, &carry) {
-                            (Some(session), _) => {
+                            (Some(session), _) if unchanged(session.personal()) => {
                                 session
                                     .pre_user_unless(settings, &text, now, reply.closed())
                                     .await
                             }
-                            (None, Some(carry)) => {
+                            (None, Some(carry)) if unchanged(carry.personal()) => {
                                 carry
                                     .pre_user_unless(settings, &text, now, reply.closed())
                                     .await
                             }
-                            (None, None) => Addition::default(),
+                            _ => Addition::default(),
                         };
                         let _ = reply.send(answer);
                         // A person's message is followed by the runner's next
@@ -3200,6 +3306,9 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
 }
 
 fn route_settings(config: &Config, route: &Route, model_key: &str, usable: u64) -> Settings {
+    if route.personal() {
+        return config.resolve_personal(model_key, usable);
+    }
     config.resolve_for_project(
         route
             .project

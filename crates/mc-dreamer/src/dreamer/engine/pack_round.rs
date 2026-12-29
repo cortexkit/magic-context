@@ -6,7 +6,7 @@ pub struct DuePacks {
     pub recently_used: BTreeSet<String>,
 }
 
-const RECENT_CHAT_MS: i64 = 14 * 24 * 60 * 60_000;
+pub const RECENT_CHAT_MS: i64 = 14 * 24 * 60 * 60_000;
 
 impl Engine {
     pub(super) fn carrier_for(&self, due: &store::Due) -> Option<(String, Project)> {
@@ -44,7 +44,7 @@ impl Engine {
         for (id, seen) in changed {
             self.see_project(db, &id, &seen.root, seen.profile, settings, now);
         }
-        let (due, schedules, recently_used) = db.with_connection(|conn| {
+        let (due, schedules, mut recently_used) = db.with_connection(|conn| {
             let due = store::due(conn, now)?;
             let schedules: BTreeSet<(String, String, String)> = conn
                 .prepare("SELECT level, owner_id, task FROM dream_schedules")?
@@ -54,6 +54,9 @@ impl Engine {
                 store::recently_used_projects(conn, now.saturating_sub(RECENT_CHAT_MS))?;
             Ok::<_, rusqlite::Error>((due, schedules, recently_used))
         })?;
+        // The module can know an otherwise active project has only personal
+        // chats. Such a project must not supply a managed nightly carrier.
+        recently_used.retain(|project| settings.runs_for(project));
         let scheduled = schedules
             .iter()
             .filter(|(level, ..)| level == "project")

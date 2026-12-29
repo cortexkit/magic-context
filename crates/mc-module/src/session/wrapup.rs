@@ -93,7 +93,9 @@ impl Session {
             .filter(|e| e.ordinal >= from && e.ordinal < until)
             .collect();
         let raw = entries.iter().filter(|e| e.ordinal >= from).count();
-        let reason = if !self.features.summarizer {
+        let reason = if let Err(reason) = crate::personal::background_way(self.personal()) {
+            Some(reason)
+        } else if !self.features.summarizer {
             Some("summarizer_disabled")
         } else if raw == 0 {
             Some("nothing_to_summarize")
@@ -361,6 +363,7 @@ impl Session {
         settings: &Settings,
         retry_at: Option<i64>,
     ) -> Option<run::Request> {
+        crate::personal::background_way(self.personal()).ok()?;
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }

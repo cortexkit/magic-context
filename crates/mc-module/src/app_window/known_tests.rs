@@ -60,6 +60,64 @@ impl Fixture {
             )
             .unwrap();
     }
+
+    fn saved_personal(&self, session: &str) {
+        let stamp =
+            crate::personal::tests::stamp(subc_protocol::scope::ScopeKind::Head, Some(true));
+        self.module
+            .serving_store()
+            .unwrap()
+            .save(
+                &SessionRef::new(crate::route::PERSONAL_OWNER, HARNESS, session),
+                &crate::store::Durable {
+                    preset: Some(Preset::Head.as_str().into()),
+                    chat_scope: Some(crate::route::ChatScope::from_stamp(&stamp)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn personal_known_and_erase_require_a_saved_mark_without_an_agent_row() {
+    let f = Fixture::new();
+    for session in ["personal", "conflict", "unproven"] {
+        f.note(session, HARNESS);
+    }
+    f.saved_personal("personal");
+    f.saved_personal("conflict");
+    f.db()
+        .with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO session_agent(runner,harness,session,agent_id,role,first_seen_at)
+         VALUES ('thalamus-harness','opencode2','conflict','agent-fixture','head',1);",
+            )
+        })
+        .unwrap();
+    f.saved("unproven", Preset::Head);
+    assert_eq!(
+        f.module.known_chats(page(None, 500)).await.unwrap()["sessions"],
+        json!(["personal"])
+    );
+    for session in ["conflict", "unproven"] {
+        assert_eq!(
+            f.module
+                .erase_personal_chat(for_chat(session))
+                .await
+                .unwrap(),
+            json!({"erased":false,"reason":"absent"})
+        );
+        assert!(f.note_exists(session));
+    }
+    assert_eq!(
+        f.module
+            .erase_personal_chat(for_chat("personal"))
+            .await
+            .unwrap(),
+        json!({"erased":true})
+    );
+    assert!(!f.note_exists("personal"));
 }
 
 fn for_chat(session: &str) -> Request {

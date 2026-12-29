@@ -220,6 +220,7 @@ pub(super) fn example_catalog_config() -> CatalogConfig {
         smart_notes_enabled: true,
         user_commands: true,
         memory_enabled: config["memory_enabled"].as_bool().unwrap(),
+        local_project_memory: false,
         dreamer_runnable: config["dreamer_runnable"].as_bool().unwrap(),
         caveman_text_compression: config["caveman_text_compression"].as_bool().unwrap(),
         language: config["language"].as_str().map(str::to_string),

@@ -177,8 +177,13 @@ pub(crate) fn join_history_unreadable_since(conn: &Connection) -> rusqlite::Resu
 /// `(waiting to share, local only)`, from one read transaction or the writer's
 /// connection. The latter is held by the replica when it samples health.
 pub(crate) fn backlog(conn: &Connection) -> rusqlite::Result<(u64, u64)> {
+    use super::publish::{local_project_outbox, project_outbox_joins};
     let all: u64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM replica_outbox WHERE state IN {OUTBOX_BACKLOG}"),
+        &format!(
+            "SELECT COUNT(*) FROM replica_outbox o {} WHERE o.state IN {OUTBOX_BACKLOG} AND NOT {}",
+            project_outbox_joins(),
+            local_project_outbox()
+        ),
         [],
         |row| crate::store::read_unsigned(row, 0),
     )?;

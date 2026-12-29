@@ -101,7 +101,13 @@ pub(crate) fn cold_wrapup_preview(
     summaries: NewestCompartment,
     keep: u64,
 ) -> Preview {
-    let reason = (!summarizer_on(saved)).then_some("summarizer_disabled");
+    let personal = saved
+        .chat_scope
+        .as_ref()
+        .is_some_and(|scope| scope.personal);
+    let reason = crate::personal::background_way(personal)
+        .err()
+        .or_else(|| (!summarizer_on(saved)).then_some("summarizer_disabled"));
     let mut preview = Preview::new(
         cold_wrapup_version(saved, summaries, keep),
         reason.is_none(),

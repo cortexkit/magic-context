@@ -172,7 +172,7 @@ impl Handler {
         if params_given || arguments.contains_key("composition") {
             return;
         }
-        let (preset, compacting) = self.module.chat_tool_selection(&route.session);
+        let (preset, compacting) = self.module.chat_tool_selection_on_route(route);
         match arguments.get("preset") {
             None => {
                 arguments.insert("preset".into(), json!(preset.as_str()));

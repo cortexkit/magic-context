@@ -48,6 +48,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub mod keeper;
 #[path = "engine/pack_round.rs"]
 mod pack_round;
+pub use pack_round::RECENT_CHAT_MS;
 #[path = "engine/roots.rs"]
 mod roots;
 #[path = "engine/route_retry.rs"]

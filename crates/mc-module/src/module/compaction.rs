@@ -44,6 +44,40 @@ use cortexkit_role_compaction::ride::RideAnswer;
 use cortexkit_role_compaction::setup::SetupAnswer;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
+    pub(super) fn hold_personal_project(&self, route: &Route) -> Result<(), ModuleError> {
+        let (Some(db), Some(project)) = (&self.inner.db, &route.project) else {
+            return Ok(());
+        };
+        if !route.personal()
+            || route.personal_worker()
+            || self.inner.project_checks.confirmed_managed(&project.id)
+        {
+            return Ok(());
+        }
+        // The background search index checks live chat ownership inside each write transaction.
+        // Release the setup locks before taking the store connection here.
+        let managed = {
+            let setups = self.inner.set_up.lock().expect("setup sessions");
+            let projects = self
+                .inner
+                .session_projects
+                .lock()
+                .expect("session projects");
+            projects.iter().any(|(key, other)| {
+                key != &route.session
+                    && other.id == project.id
+                    && setups.get(key).is_some_and(|setup| !setup.personal)
+            })
+        };
+        if managed {
+            return Ok(());
+        }
+        db.with_connection(|conn| {
+            crate::personal::projects::hold_without_agent(conn, &project.id, &route.session)
+        })
+        .map_err(|_| ModuleError::LocalProjectUnavailable)
+    }
+
     /// Queue a Setup without waiting for its worker. Wire callers use the
     /// optional wait returned by `queue_setup` instead.
     pub fn setup(&self, route: Route, request: SetupRequest) -> Result<SetupAnswer, ModuleError> {
@@ -63,7 +97,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub(crate) fn queue_setup(
         &self,
         route: Route,
-        request: SetupRequest,
+        mut request: SetupRequest,
     ) -> Result<QueuedSetup, ModuleError> {
         use crate::agent_data::gate::SetupMoves;
 
@@ -71,6 +105,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let gate = self.inner.journal.gate();
         gate.check_journal(&route.session)
             .map_err(ModuleError::Gated)?;
+        if route.personal_worker() {
+            request.preset = crate::catalog::Preset::Worker.as_str().to_owned();
+        } else if route.personal() && preset::features(&request.preset).is_some() {
+            self.hold_personal_project(&route)?;
+        }
         // The worker reads the move fence too late to refuse Setup. Read
         // the fence before taking the Setup lock or creating any live state.
         let local = self.inner.db.as_ref().and_then(|db| {
@@ -118,8 +157,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .context_window
                 .saturating_sub(request.output_reserve),
         );
-        let desired =
-            crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str()));
+        let desired = if route.personal() {
+            crate::management::personal(&self.inner.config)
+        } else {
+            crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str()))
+        };
         let management = desired.negotiate(request.host_can_compact);
         if desired != management {
             tracing::info!(session = %route.session.session, "ck-mc: the runner did not offer to compact; managing the session instead");
@@ -177,6 +219,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             epoch: request.statement_epoch.clone(),
             preset,
             management,
+            personal: route.personal(),
             view_seen: Arc::clone(&view_seen),
             live,
         };
@@ -253,6 +296,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         session: &SessionRef,
         request: NoticeRequest,
     ) -> Result<NoticeAnswer, ModuleError> {
+        self.notice_with_scope(session, request, None)
+    }
+
+    pub(crate) fn notice_with_scope(
+        &self,
+        session: &SessionRef,
+        request: NoticeRequest,
+        personal: Option<bool>,
+    ) -> Result<NoticeAnswer, ModuleError> {
         self.admit(session)?;
         // The epoch comes first: a notice from another Setup's epoch is
         // dropped before it can advance anything, its notice number
@@ -260,6 +312,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         // Checked and queued under the lock a Setup is recorded and queued
         // under (see `setup`).
         let set_up = self.inner.set_up.lock().expect("setup sessions");
+        if personal
+            .zip(set_up.get(session))
+            .is_some_and(|(stamp, setup)| stamp != setup.personal)
+        {
+            return Ok(NoticeAnswer::SetupRequired);
+        }
         match Self::epoch_verdict(&set_up, session, "notice", &request.conditions) {
             Some(true) => {}
             None | Some(false) => return Ok(NoticeAnswer::SetupRequired),
@@ -284,6 +342,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         session: &SessionRef,
         request: RideRequest,
     ) -> Result<RideAnswer, ModuleError> {
+        self.ride_with_scope(session, request, None).await
+    }
+
+    pub(crate) async fn ride_with_scope(
+        &self,
+        session: &SessionRef,
+        request: RideRequest,
+        personal: Option<bool>,
+    ) -> Result<RideAnswer, ModuleError> {
         self.admit(session)?;
         let deadline = Duration::from_millis(request.deadline_ms);
         let (reply, answer) = oneshot::channel();
@@ -299,6 +366,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let unordered = request.conditions.statement_epoch.is_none()
                 && request.conditions.statement_seq.is_none();
             let set_up = self.inner.set_up.lock().expect("setup sessions");
+            if personal.is_some_and(|stamp| {
+                set_up
+                    .get(session)
+                    .map_or(stamp, |setup| stamp != setup.personal)
+            }) {
+                return Err(ModuleError::UnknownSession);
+            }
             match Self::epoch_verdict(&set_up, session, "ride", &request.conditions) {
                 Some(true) => {}
                 None if unordered => {}

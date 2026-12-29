@@ -187,6 +187,18 @@ impl Session {
                     .as_ref()
                     .ok_or("ctx_memory needs the context store")?;
                 let project = self.project.as_ref();
+                let local = self.personal()
+                    && project.is_some_and(|project| {
+                        db.with_connection(|conn| {
+                            crate::personal::projects::held(conn, &project.id)
+                        })
+                        .unwrap_or(true)
+                    });
+                if local && input.get("level").is_some() {
+                    return Err(
+                        "This project keeps its memories to itself; leave `level` out.".into(),
+                    );
+                }
                 if project.is_some() && self.memory_project().is_none() {
                     return Err(
                         "Error: This project's id uses the reserved agent memory namespace.".into(),
@@ -254,11 +266,20 @@ impl Session {
                 } else {
                     None
                 };
+                let local_authority =
+                    self.authority
+                        .as_ref()
+                        .filter(|_| local)
+                        .cloned()
+                        .map(|mut authority| {
+                            authority.workspace_id = None;
+                            authority
+                        });
                 let who = crate::memory_writes::Writer {
                     harness: &self.key.harness,
                     session: &self.key.session,
                     project: project.map_or("", |project| project.id.as_str()),
-                    authority: self.authority.as_ref(),
+                    authority: local_authority.as_ref().or(self.authority.as_ref()),
                     line: line.as_ref(),
                 };
                 // The newest message the session has seen: a fact the agent
@@ -455,10 +476,17 @@ impl Session {
             }
             "ctx_note" => {
                 let db = self.db.as_ref().ok_or("ctx_note needs the context store")?;
+                let project = self.project.as_ref().map(|project| project.id.clone());
                 let scope = crate::context_db::NoteScope {
                     harness: self.key.harness.clone(),
                     session: self.key.session.clone(),
-                    project: self.project.as_ref().map(|project| project.id.clone()),
+                    project: project.clone().filter(|project| {
+                        !self.personal()
+                            || input.get("action").and_then(Value::as_str) == Some("write")
+                            || db.with_connection(|conn| {
+                                crate::personal::projects::unmanaged(conn, project)
+                            })
+                    }),
                 };
                 let anchor = self.index.entries().last().map(|entry| entry.ordinal);
                 let now = std::time::SystemTime::now()
@@ -487,7 +515,7 @@ impl Session {
                 } else {
                     crate::notes::run(db, &scope, input, anchor, now)
                 };
-                if let (Ok(_), Some(project)) = (&answer, scope.project) {
+                if let (Ok(_), Some(project)) = (&answer, project) {
                     if crate::notes::writes(input) {
                         db.changed(crate::app_read::Change::Notes {
                             project,
@@ -612,6 +640,7 @@ impl Session {
             }
             _ => None,
         };
+        let personal = self.personal();
         let prepare = |embedded: Option<(Vec<f32>, String, String)>, pool, ahead| {
             let (db, scope, input) = (Arc::clone(&db), Arc::clone(&scope), input.clone());
             on_blocking_thread(move || {
@@ -619,7 +648,11 @@ impl Session {
                     let mut stamps = crate::tool_timing::Stamps::default();
                     stamps.mark("read_wait");
                     let scope = scope.scope(embedded.as_ref().map(semantic));
-                    let prepared = crate::search::prepare_stamped(
+                    let project_notes = !personal
+                        || scope.project.is_some_and(|project| {
+                            crate::personal::projects::unmanaged(conn, project)
+                        });
+                    let prepared = crate::search::prepare_with_project_notes(
                         conn,
                         coverage,
                         &scope,
@@ -627,6 +660,7 @@ impl Session {
                         pool,
                         ahead,
                         &mut stamps,
+                        project_notes,
                     );
                     (prepared, stamps)
                 })

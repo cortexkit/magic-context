@@ -1260,6 +1260,7 @@ fn collect(
     ahead: Option<AwaitMessageWords>,
     stamps: &mut crate::tool_timing::Stamps,
     cut: &dyn Fn() -> bool,
+    project_notes: bool,
 ) -> Result<Vec<Hit>, String> {
     // A lane skips a read that fails, an interrupted one too, so the end of
     // a lane doesn't tell whether it is complete.
@@ -1418,8 +1419,13 @@ fn collect(
             limit: lane_tier,
             ..wanted
         };
-        let found =
-            sources::search_notes(conn, scope.harness, scope.session, project, &notes_wanted);
+        let found = sources::search_notes(
+            conn,
+            scope.harness,
+            scope.session,
+            project.filter(|_| project_notes),
+            &notes_wanted,
+        );
         if let Some(lanes) = lanes.as_deref_mut() {
             lanes.notes = found
                 .iter()
@@ -1659,6 +1665,22 @@ pub fn prepare_stamped(
     ahead: Option<AwaitMessageWords>,
     stamps: &mut crate::tool_timing::Stamps,
 ) -> Result<Prepared, String> {
+    prepare_with_project_notes(conn, coverage, scope, input, pool, ahead, stamps, true)
+}
+
+/// A session always searches its own notes; project notes require separate
+/// access because they may have been written from another chat.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_project_notes(
+    conn: &Connection,
+    coverage: &mut messages::Coverage,
+    scope: &Scope,
+    input: &Value,
+    pool: Option<usize>,
+    ahead: Option<AwaitMessageWords>,
+    stamps: &mut crate::tool_timing::Stamps,
+    project_notes: bool,
+) -> Result<Prepared, String> {
     let request = parse(input)?;
     let mut diagnostics = Diagnostics::default();
     let mut lanes = pool.map(|_| rerank::Lanes::default());
@@ -1673,6 +1695,7 @@ pub fn prepare_stamped(
         ahead,
         stamps,
         &|| false,
+        project_notes,
     )?;
     let mut candidates: Vec<Hit> = match (&lanes, pool) {
         (Some(lanes), Some(size)) => rerank::fuse(lanes).into_iter().take(size).collect(),
@@ -1848,6 +1871,7 @@ pub fn auto_hits_until(
         None,
         &mut crate::tool_timing::Stamps::default(),
         cut,
+        true,
     )?;
     Ok(hits
         .into_iter()
