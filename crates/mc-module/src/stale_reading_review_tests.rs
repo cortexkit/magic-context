@@ -343,9 +343,10 @@ fn heavy_thinking_with_a_pending_fold() -> (Session, Settings) {
 
 /// Probe. A ride whose request's bytes before the conversation change
 /// anyway (`surface_change`, `model_change`) takes a pending head-shape fold
-/// on a stale reading, heavy signed thinking or not. Control: a
+/// on a stale reading, heavy signed thinking or not. Controls: a
 /// forgotten-cache ride under the same conditions leaves the fold waiting and
-/// answers nothing. The prefix rides publish no view in this fixture either
+/// answers nothing, and so does another service priority, whose unchanged
+/// bytes keep that thinking valid. The prefix rides publish no view in this fixture either
 /// (it has nothing to drop), so the fold is read from `fold_due`.
 #[test]
 fn review_stale_prefix_rides_still_fold_on_a_stale_reading() {
@@ -353,6 +354,7 @@ fn review_stale_prefix_rides_still_fold_on_a_stale_reading() {
         (vec![RideCause::SurfaceChange], true),
         (vec![RideCause::ModelChange], true),
         (vec![RideCause::CacheExpired], false),
+        (vec![RideCause::TierChange], false),
     ] {
         let (mut session, settings) = heavy_thinking_with_a_pending_fold();
         let applied = take_views(&mut session, 2);
