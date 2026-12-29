@@ -1352,8 +1352,9 @@ async fn chat_erase_leaves_two_chats_that_share_an_id_alone() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
+        use crate::search::messages::{as_pre_fence_indexer, index};
         for (harness, numbers) in [("pi", 1..=5), ("codex", 6..=9)] {
-            crate::search::messages::index(conn, harness, "a", &entries(numbers)).unwrap();
+            as_pre_fence_indexer(|| index(conn, harness, "a", &entries(numbers))).unwrap();
         }
         for harness in ["pi", "codex"] {
             let own = StorageName::own(harness, "a");
