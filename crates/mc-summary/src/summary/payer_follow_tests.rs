@@ -362,3 +362,41 @@ async fn payer_returning_to_the_first_owner_does_not_replace_a_resting_dispatch(
         .all(|payer| *payer == first));
     assert_eq!(runner.unscoped_queries.lock().unwrap().len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn payer_receipt_identifies_a_live_run_without_resending() {
+    let (_dir, db) = store();
+    let job = job();
+    let mut runner = Runner::new(End::Completed);
+    runner.linked = true;
+    let runner = Arc::new(runner);
+    *runner.active_reads.lock().unwrap() = None;
+    let weak = Arc::downgrade(&runner);
+    *runner.send_transport.lock().unwrap() = Some(Arc::new(move |_, request| {
+        let runner = weak.upgrade().unwrap();
+        Box::pin(async move {
+            let mut receipt = runner.send_receipt.lock().unwrap();
+            if let Some((sent, _)) = receipt.as_ref() {
+                assert_eq!(sent, &request.send_id);
+                return Err(ClientError::refused(
+                    payer::IDENTITY_CHANGED,
+                    "scope changed during reattachment",
+                ));
+            }
+            *receipt = Some((
+                request.send_id,
+                SendReply::new(states::ACTIVE).with_run_id(RUN),
+            ));
+            Err(ClientError::unanswered("lost send reply"))
+        })
+    }));
+    let Err(SummaryError::Payer(exit)) = run::run(runner.as_ref(), Some(&db), &job).await else {
+        panic!("expected payer recovery")
+    };
+    assert_eq!(runner.unscoped_queries.lock().unwrap().len(), 1);
+    assert_eq!(exit.ids().run.as_deref(), Some(RUN));
+    assert_eq!(
+        (states_of(&db), payer_gate(&db, &job.session)),
+        (vec!["dispatched".to_owned()], Some(Gate::Resting))
+    );
+}

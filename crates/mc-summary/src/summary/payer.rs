@@ -276,7 +276,7 @@ pub(super) async fn unscoped<C: RunnerClient>(
 ) -> Read {
     let deadline = Instant::now() + super::run::CLEANUP_GRACE;
     let mut changed = code == IDENTITY_CHANGED;
-    let result = if let Some(run) = &ids.run {
+    let mut result = if let Some(run) = &ids.run {
         match timeout_at(
             deadline,
             client.child_result_unscoped(child, RunResultRequest::new(run)),
@@ -323,6 +323,7 @@ pub(super) async fn unscoped<C: RunnerClient>(
                     if finished(&answer, run) {
                         return Read::Finished(Box::new(answer));
                     }
+                    result = Some(answer);
                 }
             }
             ids.run = reply.run_id;
