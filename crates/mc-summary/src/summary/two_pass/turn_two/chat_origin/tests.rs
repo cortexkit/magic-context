@@ -55,10 +55,7 @@ fn fixture() -> (tempfile::TempDir, ContextDb, Job, Job) {
 #[tokio::test]
 async fn turn_two_filters_leftovers_by_exact_chat_kind_before_and_after_restart() {
     let (dir, db, managed, personal) = fixture();
-    for db in [
-        db,
-        ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
-    ] {
+    for db in [db, ContextDb::open(&dir.path().join("context.db")).unwrap()] {
         for (job, app, own, other) in [
             (&managed, None, "Managed leftover", "Personal leftover"),
             (

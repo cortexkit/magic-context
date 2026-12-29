@@ -22,6 +22,8 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
     let mut replies = std::collections::HashMap::new();
     let saved_at_end = Arc::new(AtomicBool::new(false));
     let saved = saved_at_end.clone();
+    let diagnostics = Arc::new(Mutex::new(Vec::new()));
+    let stage_at_end = diagnostics.clone();
     let owner = Owner::new(move |method, params| {
         let task = || params["task_id"].as_str().unwrap();
         Ok(match method {
@@ -78,6 +80,18 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
                             > 0,
                         Ordering::Relaxed,
                     );
+                    *stage_at_end.lock().unwrap() = conn
+                        .prepare(
+                            "SELECT json_array(s.stage, s.state, s.reply_json, f.state, f.reason)
+                           FROM memory_stage_attempts s
+                           LEFT JOIN memory_pending_facts f ON f.publication_id=s.publication_id
+                          WHERE s.session_id='personal' ORDER BY s.started_at, s.stage",
+                        )
+                        .unwrap()
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
                 }
                 json!({"result":{"ended":true}})
             }
@@ -128,13 +142,14 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
         expected.extend(["personal.task_run", "personal.task_result"]);
     }
     expected.push("personal.task_end");
-    assert_eq!(methods, expected);
+    assert_eq!(methods, expected, "{:?}", diagnostics.lock().unwrap());
     if two_turns {
         assert_eq!(calls[1].1["conversation"], calls[3].1["conversation"]);
         assert_eq!(calls[1].1["messages"][0], calls[3].1["messages"][0]);
         assert!(
             saved_at_end.load(Ordering::Relaxed),
-            "the conversation ended before its fact was durably decided"
+            "the conversation ended before its fact was durably decided: {:?}",
+            diagnostics.lock().unwrap()
         );
     }
     assert_eq!(calls[0].1["chat"], "personal");

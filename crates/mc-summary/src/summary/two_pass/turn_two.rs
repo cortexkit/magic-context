@@ -4104,7 +4104,9 @@ async fn reattach<C: RunnerClient>(
             Ok(reply) => {
                 let released =
                     accept_reply(db, stage, &carrier, &reply, &expected, digest, generation)?;
-                client.child_done(&carrier.child(&carrier.child)).await;
+                if !carrier.app {
+                    client.child_done(&carrier.child(&carrier.child)).await;
+                }
                 if released.is_some() {
                     return Ok(None);
                 }
@@ -4898,9 +4900,11 @@ async fn send_claimed<C: RunnerClient>(
         reserved.reader_digest.as_deref(),
         reserved.generation,
     )?;
-    // Checks use separate children; after this reply is saved nobody needs
-    // the first turn's conversation again.
-    client.child_done(&carrier.child(&carrier.child)).await;
+    // Managed checks use separate children, so preserve the runner's early
+    // close. App work owns its conversation until the facts are durable.
+    if !carrier.app {
+        client.child_done(&carrier.child(&carrier.child)).await;
+    }
     if released.is_some() {
         // A prompt already reached the runner. Only pre-dispatch changes
         // may rebuild a prompt in this child; the next turn takes these facts.
