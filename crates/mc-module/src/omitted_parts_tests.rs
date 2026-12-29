@@ -511,6 +511,7 @@ async fn check_settlement(elide_suffix: bool) {
     assert!(session.app.stamps.contains_key(&running));
     assert!(app_bucket(&session.app_snapshot(), "tool_calls_results") > 0);
     session.pending_keep = Some(queued);
+    session.pending_keep_after = Some(session.keep_boundary());
     client.reads.lock().unwrap().clear();
     let _ = session.search_mark();
     *client.entries.lock().unwrap() = std::iter::once(prefix)

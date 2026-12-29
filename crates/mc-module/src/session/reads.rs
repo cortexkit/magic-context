@@ -240,9 +240,6 @@ impl Session {
                             // newest message can be gone for one notice. That
                             // must not cost a read of everything since the cut.
                             if self.index.cut_back_to(page.head.newest.as_ref()) {
-                                self.revert_keep_from(
-                                    page.head.newest.as_ref().map_or(1, |head| head.ordinal + 1),
-                                );
                                 return true;
                             }
                             if !rebuilt {
@@ -324,16 +321,6 @@ impl Session {
         self.image_outputs
             .retain(|(mid, part), _| index.find(mid, part).is_some());
         self.caveman.retain_present(index);
-        // A keep whose parts have all left the transcript is forgotten. A
-        // keep that named nothing keepable from the start still stands: the
-        // model was told everything else goes, so its view must still land.
-        if let Some(kept) = &mut self.pending_keep {
-            let had_parts = !kept.is_empty();
-            kept.retain(|(mid, part)| index.find(mid, part).is_some());
-            if had_parts && kept.is_empty() {
-                self.pending_keep = None;
-            }
-        }
         self.app_prune_stamps(removed);
     }
 

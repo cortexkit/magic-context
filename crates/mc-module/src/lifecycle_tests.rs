@@ -468,6 +468,9 @@ mod media_limits_tests;
 #[path = "media_identity_probe.rs"]
 mod media_identity_probe;
 
+#[path = "keep_boundary_tests.rs"]
+mod keep_boundary_tests;
+
 fn text(ordinal: u64, name: &str) -> Entry {
     let mut part = Part::new("p", PartBody::Text { text: name.into() });
     part.tag = Some(ordinal);
@@ -896,20 +899,21 @@ async fn lifecycle_second_divergence_stops_the_pass() {
 }
 
 #[test]
-fn lifecycle_forget_missing_filters_keep_and_drops_an_empty_list() {
+fn lifecycle_read_index_filters_keep_and_drops_a_selection_whose_parts_are_all_missing() {
     let (mut session, _, _, _, _) = fixture();
     session.index.extend(vec![text(1, "a")]);
     session.pending_keep = Some(BTreeSet::from([
         ("gone".into(), "p".into()),
         ("a".into(), "p".into()),
     ]));
-    session.forget_missing();
+    session.pending_keep_after = Some(session.keep_boundary());
+    session.note_keep_index();
     assert_eq!(
         session.pending_keep,
         Some(BTreeSet::from([("a".into(), "p".into())]))
     );
     session.index.truncate(1);
-    session.forget_missing();
+    session.note_keep_index();
     assert!(session.pending_keep.is_none());
 }
 
@@ -990,6 +994,7 @@ async fn lifecycle_a_second_shrink_below_the_cut_stops_catchup() {
     with_summary(&mut session, dir.path(), "b");
     session.cut = Some(20);
     session.pending_keep = Some(BTreeSet::from([("a".into(), "p".into())]));
+    session.pending_keep_after = Some(session.keep_boundary());
     for newest in [Some(cursor(&text(5, "m5"))), None] {
         let mut head = Head::new();
         head.newest = newest;
@@ -2959,6 +2964,40 @@ async fn changed_transcript_marks_are_saved_before_the_tool_replies() {
 }
 
 #[tokio::test]
+async fn reduce_undo_removes_new_app_stamps_and_restores_existing_ones() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([
+        text(1, "task"),
+        assistant_text(2, "new stamp"),
+        assistant_text(3, "existing stamp"),
+        text(4, "next"),
+    ]);
+    let new = ("new stamp".to_owned(), "p".to_owned());
+    let existing = ("existing stamp".to_owned(), "p".to_owned());
+    session.app.stamps.insert(existing.clone(), 42);
+    let (answer, undo) = session
+        .tool_with_marks(
+            &client,
+            &settings,
+            "ctx_reduce",
+            &serde_json::json!({"drop":"2-3"}),
+            crate::config::ToolOptions {
+                fork: false,
+                dreamer: None,
+            },
+            &mut crate::tool_timing::ToolTiming::new(std::time::Instant::now()),
+        )
+        .await;
+    assert!(answer.is_ok());
+    assert!(session.queued.contains(&new));
+    assert!(session.app.stamps.contains_key(&new));
+    undo.expect("changed marks return an undo")
+        .apply(&mut session);
+    assert!(session.queued.is_empty());
+    assert_eq!(session.app.stamps, [(existing, 42)].into());
+}
+
+#[tokio::test]
 async fn refused_transcript_marks_are_undone_and_can_be_retried() {
     let (_, client, route, mut setup, settings) = fixture();
     let entries = vec![text(1, "task"), assistant_text(2, "old"), text(3, "new")];
@@ -3354,7 +3393,7 @@ async fn reverting_an_indexed_keep_does_not_apply_its_selection_at_a_replacement
         .await
         .unwrap();
     assert!(session.ready_keep(false).is_some());
-    session.revert_keep_from(5);
+    session.note_keep_transcript_change(5);
     assert!(
         session.ready_keep(false).is_some(),
         "a revert after the call keeps its selection"
@@ -3370,6 +3409,158 @@ async fn reverting_an_indexed_keep_does_not_apply_its_selection_at_a_replacement
     session.notice(&client, &settings, request).await;
     assert!(session.pending_keep.is_none());
     assert!(client.offered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keep_reverts_unindexed_requests_even_when_the_selected_part_survives() {
+    let (mut session, client, _, _, settings) = fixture();
+    let prefix = [text(1, "task"), assistant_text(2, "held")];
+    session.index.extend(
+        prefix
+            .clone()
+            .into_iter()
+            .chain([assistant_text(3, "old tip")]),
+    );
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.pending_keep_after,
+        Some(KeepWait::Next { .. })
+    ));
+
+    // The keep was requested on the old branch, but the runner never wrote
+    // its call. A call on the replacement branch must not inherit its selection.
+    let replacement = [assistant_text(3, "new branch"), keep_call(4, "ctx_keep")];
+    *client.entries.lock().unwrap() = prefix.into_iter().chain(replacement.clone()).collect();
+    let mut request = notice(&session, 1, replacement.last().map(cursor));
+    request.entries = replacement.to_vec();
+    request
+        .events
+        .push(Event::TranscriptChanged { from_ordinal: 3 });
+    session.notice(&client, &settings, request).await;
+    assert!(session.index_ready);
+    assert!(
+        client.offered.lock().unwrap().is_empty(),
+        "the replacement branch kept its text"
+    );
+    assert!(session.ready_keep(false).is_none());
+}
+
+#[tokio::test]
+async fn keep_waits_if_transcript_invalidation_temporarily_shortens_the_index() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([
+        text(1, "task"),
+        assistant_text(2, "held"),
+        assistant_text(3, "tip"),
+    ]);
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    session.invalidate_transcript_from(3);
+    assert_eq!(session.index.cursor().unwrap().ordinal, 2);
+    assert!(
+        session.pending_keep.is_some(),
+        "invalidation alone does not disprove the wait"
+    );
+    session.index.extend([keep_call(3, "ctx_keep")]);
+    assert!(
+        session.ready_keep(false).is_none(),
+        "a call inside the old floor cannot take the selection"
+    );
+    session.index.extend([keep_call(4, "ctx_keep")]);
+    assert!(session.ready_keep(false).is_some());
+}
+
+#[tokio::test]
+async fn keep_waits_at_its_original_floor_when_a_runner_read_cuts_back_the_tip() {
+    let (mut session, client, _, _, settings) = fixture();
+    let prefix = [text(1, "task"), assistant_text(2, "held")];
+    session
+        .index
+        .extend(prefix.clone().into_iter().chain([assistant_text(3, "tip")]));
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    assert!(session.ready_keep(false).is_none());
+    let tip = cursor(&prefix[1]);
+    *client.entries.lock().unwrap() = prefix.to_vec();
+    assert!(
+        session
+            .read_until_from(&client, Some(&tip), true, Some(2))
+            .await
+    );
+    assert_eq!(session.index.cursor(), Some(tip));
+    assert_eq!(
+        client.reads.lock().unwrap().len(),
+        1,
+        "the held index was cut back, not rebuilt"
+    );
+    assert!(session.pending_keep.is_some());
+    session.index.extend([keep_call(3, "ctx_keep")]);
+    assert!(
+        session.ready_keep(false).is_none(),
+        "the short read cannot move its floor back"
+    );
+    session.index.extend([keep_call(4, "ctx_keep")]);
+    assert!(session.ready_keep(false).is_some());
+}
+
+#[tokio::test]
+async fn keep_notice_clears_an_indexed_wait_if_the_call_disappears_without_a_revert_event() {
+    let (mut session, client, _, _, settings) = fixture();
+    let prefix = [text(1, "task"), assistant_text(2, "held")];
+    let call = keep_call(3, "ctx_keep");
+    session
+        .index
+        .extend(prefix.clone().into_iter().chain([call.clone()]));
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+
+    // The runner updates its newest message in place, keeping the message
+    // id but dropping the call. There is no transcript revert event.
+    let replacement = Entry::new(
+        3,
+        call.mid,
+        Role::Assistant,
+        3,
+        assistant_text(3, "no call").parts,
+    );
+    *client.entries.lock().unwrap() = prefix.into_iter().chain([replacement.clone()]).collect();
+    let mut request = notice(&session, 1, Some(cursor(&replacement)));
+    request.entries = vec![replacement];
+    session.notice(&client, &settings, request).await;
+    assert!(session.index_ready);
+    assert!(
+        session.pending_keep.is_none(),
+        "the missing call must clear the saved selection"
+    );
 }
 
 #[tokio::test]
@@ -3437,7 +3628,9 @@ async fn reverting_a_keep_call_clears_the_selection_from_a_views_rollback_copy()
     );
     let view = session.ride(&settings, &ride).unwrap();
     assert!(session.unconfirmed[0].before.pending_keep.is_some());
-    session.revert_keep_from(4);
+    session.note_keep_transcript_change(4);
+    session.index.truncate(4);
+    session.note_keep_index();
     session.ride_undelivered(view.version);
     assert!(session.pending_keep.is_none());
 }

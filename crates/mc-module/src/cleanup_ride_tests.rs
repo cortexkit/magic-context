@@ -216,6 +216,76 @@ fn duplicate_lookup_uses_a_later_visible_result_of_at_least_the_same_status() {
 }
 
 #[test]
+fn cleanup_never_uses_an_unfinished_lookup_in_place_of_a_finished_error() {
+    let (mut session, settings) =
+        duplicate_lookup_transcript(ToolStatus::Error, ToolStatus::Running);
+    let view = with_independent_work(&mut session, &settings);
+    assert_old_result(&view, false);
+}
+
+fn duplicate_lookup_transcript(first: ToolStatus, second: ToolStatus) -> (Session, Settings) {
+    let (mut session, _, _, _, settings) = fixture();
+    let input = json!({"pattern":"needle"});
+    let mut parts = old("grep", first, input.clone()).parts;
+    let later = later("grep", second, input).parts.pop().unwrap();
+    parts.push(Part::new("second", later.body).with_tag(4));
+    let trailing = |ordinal, mid| {
+        let part = filler(ordinal + 1, mid).parts.pop().unwrap();
+        Entry::new(ordinal, mid, Role::Assistant, ordinal, vec![part])
+    };
+    session.index.extend([
+        text(1, "task"),
+        assistant_text(2, "independent"),
+        Entry::new(3, "old", Role::Assistant, 3, parts),
+        trailing(4, "recent-a"),
+        trailing(5, "recent-b"),
+        trailing(6, "recent-c"),
+    ]);
+    (session, settings)
+}
+
+#[test]
+fn duplicate_cleanup_leaves_a_result_selected_by_keep() {
+    let (mut session, settings) =
+        duplicate_lookup_transcript(ToolStatus::Completed, ToolStatus::Completed);
+    session.pending_keep = Some([("old".to_owned(), "p".to_owned())].into());
+    session.pending_keep_after = Some(session.keep_boundary());
+    let view = with_independent_work(&mut session, &settings);
+    assert_old_result(&view, false);
+}
+
+#[test]
+fn duplicate_cleanup_does_not_retry_a_part_from_a_rejected_edit() {
+    let (mut session, settings) =
+        duplicate_lookup_transcript(ToolStatus::Completed, ToolStatus::Completed);
+    session
+        .failed_parts
+        .insert(("old".to_owned(), "p".to_owned()));
+    let view = with_independent_work(&mut session, &settings);
+    assert_old_result(&view, false);
+}
+
+#[test]
+fn duplicate_cleanup_alone_rearms_emergency_reclaim_when_its_view_is_taken() {
+    let (mut session, settings) =
+        duplicate_lookup_transcript(ToolStatus::Completed, ToolStatus::Completed);
+    session.emergency_latched = true;
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.expect("duplicate cleanup can build a view on its own");
+    assert_eq!(view.edits.len(), 1);
+    assert_old_result(&view, true);
+    assert!(
+        session.emergency_latched,
+        "the old latch stays until the runner takes the view"
+    );
+    session.accept(view);
+    assert!(
+        !session.emergency_latched,
+        "the cleanup rewrite rearms emergency reclaim"
+    );
+}
+
+#[test]
 fn cleanup_ride_wider_read_at_or_above_the_byte_cap_cannot_replace_a_narrower_read() {
     for bytes in [30_000, 30_001] {
         assert_wider_read_with_size(Some(bytes), 500, false);

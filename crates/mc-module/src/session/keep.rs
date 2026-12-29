@@ -33,12 +33,24 @@ impl KeepCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeepTip {
+    ordinal: u64,
+    mid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum KeepWait {
     Indexed(KeepCall),
-    Next,
+    Next {
+        tip: Option<KeepTip>,
+        #[serde(default)]
+        check_tip: bool,
+    },
     After {
         call: KeepCall,
         indexed_through: u64,
+        #[serde(default)]
+        require_new_call: bool,
     },
     Legacy {
         indexed_through: Option<u64>,
@@ -62,9 +74,16 @@ impl Session {
                     .last()
                     .map_or(call.ordinal, |last| last.ordinal),
                 call,
+                require_new_call: false,
             },
             Some(call) => KeepWait::Indexed(call),
-            None => KeepWait::Next,
+            None => KeepWait::Next {
+                tip: self.index.entries().last().map(|entry| KeepTip {
+                    ordinal: entry.ordinal,
+                    mid: entry.mid.clone(),
+                }),
+                check_tip: false,
+            },
         }
     }
 
@@ -102,42 +121,71 @@ impl Session {
         {
             self.handled_keep_call = None;
         }
-        match self.pending_keep_after.as_mut() {
-            Some(KeepWait::Indexed(call) | KeepWait::After { call, .. })
-                if !call.still_indexed(&self.index) =>
-            {
-                self.clear_keep_wait()
+        if Self::keep_boundary_lost(&self.index, &mut self.pending_keep_after) {
+            self.clear_keep_wait();
+        } else if let Some(kept) = &mut self.pending_keep {
+            // An empty selection can be intentional. Forget it only if the
+            // read removed every part that the selection actually named.
+            let had_parts = !kept.is_empty();
+            kept.retain(|(mid, part)| {
+                self.index
+                    .find(mid, part)
+                    .is_some_and(|(_, part)| crate::neutral::carries_part(part))
+            });
+            if had_parts && kept.is_empty() {
+                self.clear_keep_wait();
+            }
+        }
+        for pending in &mut self.unconfirmed {
+            let before = &mut pending.before;
+            if Self::keep_boundary_lost(&self.index, &mut before.pending_keep_after) {
+                before.pending_keep = None;
+                before.pending_keep_after = None;
+            }
+        }
+    }
+
+    fn keep_boundary_lost(index: &Index, wait: &mut Option<KeepWait>) -> bool {
+        match wait {
+            Some(KeepWait::Indexed(call) | KeepWait::After { call, .. }) => {
+                !call.still_indexed(index)
+            }
+            Some(KeepWait::Next { tip, check_tip }) => {
+                std::mem::take(check_tip)
+                    && !tip.as_ref().is_some_and(|tip| {
+                        index
+                            .at(tip.ordinal)
+                            .is_some_and(|entry| entry.mid == tip.mid)
+                    })
             }
             Some(KeepWait::Legacy { indexed_through }) => {
                 // Old checkpoints did not record which call was used. Do not
                 // take a call that was already present when we rebuilt the index.
-                indexed_through.get_or_insert_with(|| {
-                    self.index.entries().last().map_or(0, |last| last.ordinal)
-                });
+                indexed_through
+                    .get_or_insert_with(|| index.entries().last().map_or(0, |last| last.ordinal));
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
-    pub(super) fn revert_keep_from(&mut self, ordinal: u64) {
-        if self
-            .handled_keep_call
-            .as_ref()
-            .is_some_and(|call| ordinal <= call.ordinal)
-        {
-            self.handled_keep_call = None;
-        }
-        // A selection with no indexed call belongs to the branch being
-        // replaced. An indexed call survives only if it precedes the revert.
-        let survives = |wait: Option<&KeepWait>| matches!(wait, Some(KeepWait::Indexed(call)) if call.ordinal < ordinal);
-        if !survives(self.pending_keep_after.as_ref()) {
-            self.clear_keep_wait();
-        }
-        for pending in &mut self.unconfirmed {
-            if !survives(pending.before.pending_keep_after.as_ref()) {
-                pending.before.pending_keep = None;
-                pending.before.pending_keep_after = None;
+    pub(super) fn note_keep_transcript_change(&mut self, from: u64) {
+        // A settlement can report the same event as an undo. Read the
+        // replacement suffix before deciding whether it took the wait's tip.
+        match &mut self.pending_keep_after {
+            Some(KeepWait::Next { tip, check_tip }) => {
+                *check_tip |= tip.as_ref().is_none_or(|tip| from <= tip.ordinal);
             }
+            Some(KeepWait::After {
+                indexed_through,
+                require_new_call,
+                ..
+            }) => {
+                // Replacement history can pass the previous tip without
+                // including the new call. It can't make the old call ready.
+                *require_new_call |= from <= *indexed_through;
+            }
+            _ => {}
         }
     }
 
@@ -171,17 +219,21 @@ impl Session {
         let kept = self.pending_keep.as_ref()?;
         let call = KeepCall::latest(&self.index)?;
         let ready = match self.pending_keep_after.as_ref() {
-            None | Some(KeepWait::Next) => true,
+            None => true,
+            Some(KeepWait::Next { tip, check_tip }) => {
+                !check_tip && tip.as_ref().is_none_or(|tip| call.ordinal > tip.ordinal)
+            }
             Some(KeepWait::Indexed(expected)) => call == *expected,
             Some(KeepWait::After {
                 call: previous,
                 indexed_through,
+                require_new_call,
             }) => {
                 previous.still_indexed(&self.index)
                     && (call != *previous
                     // Some hosts do not write a separate message for this tool.
                     // A notice with newer history can use the last known call.
-                    || (after_notice && self.index.entries().last().is_some_and(|last| last.ordinal > *indexed_through)))
+                    || (after_notice && !require_new_call && self.index.entries().last().is_some_and(|last| last.ordinal > *indexed_through)))
             }
             Some(KeepWait::Legacy { indexed_through }) => {
                 indexed_through.is_some_and(|through| call.ordinal > through)

@@ -5,6 +5,7 @@
 //! memory it holds.
 
 use super::*;
+use crate::embedding::circuit_tests::without_auto_advance;
 use cortexkit_role_compaction::ride::RideCause;
 
 fn fail_durable_checkpoint(f: &Fixture) -> rusqlite::Connection {
@@ -62,49 +63,76 @@ async fn run_end_checkpoints_the_expiry_of_an_old_pending_keep() {
 
 #[tokio::test(start_paused = true)]
 async fn quiet_worker_retries_its_last_failed_checkpoint_without_a_new_job() {
-    let f = Fixture::new("worker", false).await;
-    f.drain_quiet_prerequisites().await;
-    let db = fail_durable_checkpoint(&f);
-    f.notice(2, None, Some(2_000)).await;
-    // Flush the app snapshot while durable writes still fail. Otherwise its
-    // timer could enqueue an app job that saves the prompt size before the
-    // quiet timer fires.
-    f.module.flush_app_snapshots().await;
-    let worker = f.running_worker().unwrap();
-    assert_eq!(saved_prompt_size(&f), None, "the injected write failed");
-    db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
-    wait_for_worker_exit(&worker, QUIET_AFTER).await;
-    assert_eq!(saved_prompt_size(&f), Some(2_000));
-    assert!(
-        f.quiet(),
-        "the checkpoint retried and the live worker was released"
-    );
+    without_auto_advance("quiet checkpoint retry", async {
+        let f = Fixture::new("worker", false).await;
+        f.drain_quiet_prerequisites().await;
+        let db = fail_durable_checkpoint(&f);
+        f.notice(2, None, Some(2_000)).await;
+        // Flush the app snapshot while durable writes still fail. Otherwise its
+        // timer could enqueue an app job that saves the prompt size before the
+        // quiet timer fires.
+        f.drain_quiet_work().await;
+        let worker = f.running_worker().unwrap();
+        assert_eq!(saved_prompt_size(&f), None, "the injected write failed");
+        db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
+        tokio::time::advance(QUIET_AFTER + Duration::from_secs(1)).await;
+        worker.closed().await;
+        assert_eq!(saved_prompt_size(&f), Some(2_000));
+        assert!(
+            f.quiet(),
+            "the checkpoint retried and the live worker was released"
+        );
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn quiet_worker_is_released_after_its_app_checkpoint_retries_the_save() {
-    let f = Fixture::new("worker", false).await;
-    f.drain_quiet_prerequisites().await;
-    // Make the app snapshot fresh. The next notice adds a message, so the
-    // app has a changed row to save when its snapshot timer fires.
-    f.notice(2, None, Some(2_000)).await;
-    f.module.flush_app_snapshots().await;
-    let db = fail_durable_checkpoint(&f);
-    f.notice(3, Some(text(5, "new message")), Some(3_000)).await;
-    let worker = f.running_worker().unwrap();
-    assert_eq!(saved_prompt_size(&f), Some(2_000));
-    db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
+    without_auto_advance("app checkpoint retry", async {
+        let f = Fixture::new("worker", false).await;
+        f.drain_quiet_prerequisites().await;
+        // Make the app snapshot fresh. The next notice adds a message, so the
+        // app has a changed row to save when its snapshot timer fires.
+        f.notice(2, None, Some(2_000)).await;
+        f.drain_quiet_work().await;
+        let db = fail_durable_checkpoint(&f);
+        f.notice(3, Some(text(5, "new message")), Some(3_000)).await;
+        // Drain the index without flushing the snapshot that must retry on its timer.
+        f.module.search_idle(f.key()).await.unwrap();
+        let worker = f.running_worker().unwrap();
+        assert_eq!(saved_prompt_size(&f), Some(2_000));
+        db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
 
-    // Only the minute-delayed app job can have retried this early. It also
-    // moves the worker's quiet deadline, so the save alone proves no release.
-    wait_past_quiet_deadline(Duration::from_secs(60)).await;
-    assert_eq!(saved_prompt_size(&f), Some(3_000));
-    assert!(!f.quiet(), "the app job restarted the quiet period");
-    wait_for_worker_exit(&worker, QUIET_AFTER).await;
-    assert!(
-        f.quiet(),
-        "the checkpoint retried and the live worker was released"
-    );
+        let (reached, here) = oneshot::channel();
+        let (release, until) = oneshot::channel();
+        crate::module::BEFORE_WORKER_SAVE
+            .lock()
+            .unwrap()
+            .push((f.key().clone(), reached, until));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        here.await
+            .expect("the app timer reached the worker's checkpoint");
+        assert_eq!(
+            saved_prompt_size(&f),
+            Some(2_000),
+            "the worker has not retried the durable save yet"
+        );
+        release.send(()).unwrap();
+        // Recent waits behind the app job without retrying its checkpoint.
+        // An idle barrier could save the state itself and hide a missed retry.
+        let (reply, answer) = oneshot::channel();
+        worker.send(Job::Recent { budget: 100, reply }).unwrap();
+        answer.await.unwrap().unwrap();
+        assert_eq!(saved_prompt_size(&f), Some(3_000));
+        assert!(!f.quiet(), "the app job restarted the quiet period");
+        tokio::time::advance(QUIET_AFTER + Duration::from_secs(1)).await;
+        worker.closed().await;
+        assert!(
+            f.quiet(),
+            "the checkpoint retried and the live worker was released"
+        );
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
