@@ -945,8 +945,8 @@ pub fn after_next_index_commit(hook: Box<dyn FnOnce()>) {
     AFTER_BATCH.with_borrow_mut(|slot| *slot = Some(hook));
 }
 
-/// Let cleanup tests simulate the search rows an older indexer could leave
-/// under the original name while the mover holds the chat.
+/// Let tests write the search rows an older indexer could leave: under the
+/// original name while the mover holds the chat, or beside another harness's.
 #[cfg(any(test, feature = "test-support"))]
 pub fn as_pre_fence_indexer<T>(index: impl FnOnce() -> T) -> T {
     struct Reset;
@@ -1038,6 +1038,10 @@ pub(super) fn write_name(
     let Some(name) = storage_of(tx, harness, session)? else {
         return Ok(Err(LEFT_BEHIND));
     };
+    #[cfg(any(test, feature = "test-support"))]
+    if LEGACY_WRITER.get() {
+        return Ok(Ok(name));
+    }
     let owner = index_owner(tx, name.chat())?;
     if other_owner(tx, harness, &name, owner.as_deref())?
         || (owner.is_none() && mixed_sources(tx, &name)?)

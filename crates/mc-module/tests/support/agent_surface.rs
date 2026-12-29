@@ -410,7 +410,7 @@ async fn surface_search_without_a_project_still_finds_session_notes_and_messages
 }
 
 #[tokio::test]
-async fn surface_search_returns_fully_dropped_messages_but_not_partially_visible_ones() {
+async fn surface_search_returns_dropped_text_but_not_the_visible_rest_of_its_message() {
     let (dir, db) = database();
     let mut session = session("worker");
     session.project = Some(Project {
@@ -457,18 +457,29 @@ async fn surface_search_returns_fully_dropped_messages_but_not_partially_visible
             ),
         ],
     );
+    session.newest_applied = view.version;
     session.latest = Some(view);
-    let result = session
-        .tool(
-            &Client::default(),
-            &Settings::default(),
-            "ctx_search",
-            &json!({"query":"zebra", "sources":["message"]}),
-        )
-        .await
-        .unwrap();
-    assert!(result.contains("ordinal=2"), "{result}");
-    assert!(!result.contains("ordinal=3"), "{result}");
+    let mut answers = Vec::new();
+    for query in ["zebra", "still visible"] {
+        answers.push(
+            session
+                .tool(
+                    &Client::default(),
+                    &Settings::default(),
+                    "ctx_search",
+                    &json!({"query":query, "sources":["message"]}),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let [dropped, visible] = &answers[..] else {
+        unreachable!()
+    };
+    assert!(dropped.contains("ordinal=2"), "{dropped}");
+    assert!(dropped.contains("ordinal=3"), "{dropped}");
+    assert!(!dropped.contains("Still visible"), "{dropped}");
+    assert!(!visible.contains("ordinal=3"), "{visible}");
     drop((session, db));
     std::fs::remove_dir_all(dir).unwrap();
 }

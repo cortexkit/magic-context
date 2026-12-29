@@ -253,12 +253,12 @@ fn only_known_files_name_the_tables_that_keep_a_storage_name() {
 #[test]
 fn an_id_two_harnesses_use_is_nobodys_storage_name() {
     use super::storage_name_chat_tests::entries;
-    use crate::search::messages::index;
+    use crate::search::messages::{as_pre_fence_indexer, index};
     let new = ("broca", "new");
     for (first, second) in [(("pi", "a"), ("codex", "a")), (("codex", "a"), ("pi", "a"))] {
         let mut conn = store();
         index(&mut conn, first.0, first.1, &entries(1..=5)).unwrap();
-        index(&mut conn, second.0, second.1, &entries(6..=9)).unwrap();
+        as_pre_fence_indexer(|| index(&mut conn, second.0, second.1, &entries(6..=9))).unwrap();
         for chat in [first, second] {
             let own = StorageName::own(chat.0, chat.1);
             let error = set(&conn, new, &own).unwrap_err().to_string();
