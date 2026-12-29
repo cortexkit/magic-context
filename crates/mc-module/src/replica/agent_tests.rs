@@ -58,6 +58,39 @@ async fn late_private_memory_of_a_retired_agent_is_deleted_on_both_computers() {
     assert_eq!(a.live(), ["Project fact", "Workspace fact"]);
 }
 
+#[tokio::test]
+async fn deleting_and_parked_owners_reject_late_memories_but_left_stored_does_not() {
+    for (state, reason, closed) in [
+        ("deleting", None, true),
+        ("parked", None, true),
+        ("left_stored", Some("held_by_another"), false),
+    ] {
+        let hub = InMemoryHub::new();
+        let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+        a.db.with_connection(|db| {
+            own_memory(db, AGENT, "Private late memory");
+        });
+        a.sync().await;
+        b.db.with_connection(|db| {
+            db.execute(
+                "INSERT INTO retire_chats(session,agent_id,state,reason,state_at)
+              VALUES ('unrelated-chat-id',?1,?2,?3,1)",
+                params![AGENT, state, reason],
+            )
+            .unwrap();
+        });
+        b.follow_all().await;
+        assert_eq!(b.live().is_empty(), closed, "receiver in {state}");
+        assert_eq!(
+            b.value::<i64>("SELECT count(*) FROM replica_outbox WHERE change = 'delete'"),
+            i64::from(closed)
+        );
+        b.sync().await;
+        a.sync().await;
+        assert_eq!(a.live().is_empty(), closed, "sender after {state}");
+    }
+}
+
 #[test]
 fn agent_write_and_child_changes_are_captured() {
     let hub = InMemoryHub::new();
@@ -181,11 +214,21 @@ async fn agent_memories_share_edits_archives_purges_and_retirement() {
 /// A producer independent of capture lets the same stream exercise the
 /// receiver even when the local writer doesn't know the agent subject.
 async fn send_agent_snapshot(hub: &InMemoryHub, owner: &str) {
+    send_memory_snapshot(hub, SUBJECT, "agent", owner, 1).await;
+}
+
+async fn send_memory_snapshot(
+    hub: &InMemoryHub,
+    subject: &str,
+    level: &str,
+    owner: &str,
+    revision: i64,
+) {
     let global_id = "other-store.m1";
     let body = Body {
         kind: "memory".into(),
         global_id: global_id.into(),
-        revision: 1,
+        revision,
         base_revision: 0,
         change: "create".into(),
         writer: Writer {
@@ -197,7 +240,7 @@ async fn send_agent_snapshot(hub: &InMemoryHub, owner: &str) {
         status_before_archive: None,
         person_edited: None,
         snapshot: json!({
-            "level": "agent", "owner_id": owner, "category": "swe:architecture",
+            "level": level, "owner_id": owner, "category": "swe:architecture",
             "origin_category": "ARCHITECTURE", "content": "An agent's private fact.",
             "normalized_hash": "private-hash", "first_seen_at": 1, "created_at": 1,
             "updated_at": 1, "last_seen_at": 1, "status": "active"
@@ -207,7 +250,7 @@ async fn send_agent_snapshot(hub: &InMemoryHub, owner: &str) {
     };
     let sealed = TestSealer::new(KEY, 1)
         .seal_batch(&[SealInput {
-            aad: wire::aad(global_id, 1, SUBJECT),
+            aad: wire::aad(global_id, revision, subject),
             plaintext: zeroize::Zeroizing::new(body.to_bytes()),
         }])
         .await
@@ -215,15 +258,33 @@ async fn send_agent_snapshot(hub: &InMemoryHub, owner: &str) {
         .remove(0);
     let envelope = Envelope {
         global_id: global_id.into(),
-        revision: 1,
+        revision,
         epoch: sealed.epoch,
         nonce: sealed.nonce,
         ciphertext: sealed.ciphertext,
     };
-    hub.inject(
-        SUBJECT,
-        Some("other-store.m1@1/other-store"),
-        envelope.to_bytes(),
+    let message_id = wire::message_id(global_id, revision, "other-store");
+    hub.inject(subject, Some(&message_id), envelope.to_bytes());
+}
+
+#[tokio::test]
+async fn a_stale_retired_agent_snapshot_cannot_delete_a_newer_workspace_memory() {
+    let hub = InMemoryHub::new();
+    let b = Computer::new(&hub, 2);
+    b.execute(&format!(
+        "INSERT INTO retire_chats(session,agent_id,state,state_at)
+        VALUES ('retired-chat','{AGENT}','deleted',1)"
+    ));
+    let subject = wire::subject("memory", Some("workspace"), AGENT).unwrap();
+    send_memory_snapshot(&hub, &subject, "workspace", AGENT, 2).await;
+    b.sync().await;
+    assert_eq!(b.texts("SELECT level FROM memories"), ["workspace"]);
+    send_agent_snapshot(&hub, AGENT).await;
+    b.sync().await;
+    assert_eq!(b.texts("SELECT level FROM memories"), ["workspace"]);
+    assert_eq!(
+        b.value::<i64>("SELECT count(*) FROM replica_outbox WHERE change = 'delete'"),
+        0
     );
 }
 

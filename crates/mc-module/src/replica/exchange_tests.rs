@@ -15,6 +15,87 @@ fn nightly_protection(c: &Computer) -> (bool, bool) {
     )
 }
 
+fn project_owner() -> crate::memory_writes::person::OwnerRef {
+    crate::memory_writes::person::OwnerRef {
+        level: "project".into(),
+        owner_id: "pj-a".into(),
+    }
+}
+
+fn first_memory(c: &Computer) -> crate::memory_writes::person::Target {
+    crate::memory_writes::person::Target {
+        id: 1,
+        revision: c.value("SELECT revision FROM memories WHERE id = 1"),
+    }
+}
+
+fn set_status(c: &Computer, status: crate::memory_writes::person::Status) {
+    let target = first_memory(c);
+    c.db.with_connection(|db| {
+        crate::memory_writes::person::set_status(db, &project_owner(), &[target], status)
+    })
+    .unwrap();
+}
+
+fn amend_pending_snapshot(c: &Computer, sql: &str) {
+    let store = c.store_id();
+    c.db.with_connection(|db| {
+        let outbox = db
+            .query_row(
+                "SELECT id FROM replica_outbox WHERE state = 'pending' AND local_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        super::publish::freeze(db, outbox, "memory", 1, &store).unwrap();
+        assert_eq!(db.execute(sql, [outbox]).unwrap(), 1);
+    });
+}
+
+#[tokio::test]
+async fn editing_only_the_category_protects_the_receivers_unchanged_text() {
+    use crate::memory_writes::person::{edit, Edit};
+
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Automatic fact");
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(nightly_protection(&b), (false, false));
+    let target = first_memory(&a);
+    a.db.with_connection(|db| {
+        edit(
+            db,
+            &project_owner(),
+            target,
+            &Edit {
+                category: Some(("swe:constraints".into(), "CONSTRAINTS".into())),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.live(), ["Automatic fact"]);
+    assert_eq!(
+        b.texts("SELECT origin_category FROM memories"),
+        ["CONSTRAINTS"]
+    );
+    assert_eq!(nightly_protection(&b), (true, true));
+
+    // An older sender can still send a later change without the flag.
+    a.execute("UPDATE memories SET content = 'Later text', normalized_hash = 'later' WHERE id = 1");
+    amend_pending_snapshot(
+        &a,
+        "UPDATE replica_outbox SET frozen = json_remove(frozen, '$.person_edited') WHERE id = ?1",
+    );
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.live(), ["Later text"]);
+    assert_eq!(nightly_protection(&b), (true, true));
+}
+
 #[tokio::test]
 async fn person_edit_protection_reaches_a_peer_even_when_a_later_change_joins_the_send() {
     use crate::memory_writes::person::*;
@@ -111,6 +192,80 @@ async fn shared_archive_restores_a_permanent_memory_to_permanent() {
         a.sync().await;
         assert_eq!(a.texts("SELECT status FROM memories"), ["permanent"]);
     }
+}
+
+#[tokio::test]
+async fn an_arriving_archive_corrects_the_restore_status_of_an_already_archived_memory() {
+    use crate::memory_writes::person::Status;
+
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Permanent rule");
+    a.execute("UPDATE memories SET status = 'permanent'");
+    a.sync().await;
+    b.sync().await;
+
+    // The receiver previously archived the same text as an ordinary rule.
+    b.execute(
+        "INSERT INTO replica_applying (applying) VALUES (1);
+               UPDATE memories SET status = 'active'",
+    );
+    set_status(&b, Status::Archive);
+    b.execute("DELETE FROM replica_applying; UPDATE memory_history SET applied_at = 1");
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_outbox"), 0);
+    assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
+    assert_eq!(
+        b.texts("SELECT json_extract(before_json, '$.snapshot.status') FROM memory_history"),
+        ["active"]
+    );
+
+    set_status(&a, Status::Archive);
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
+    set_status(&b, Status::Restore);
+    assert_eq!(b.texts("SELECT status FROM memories"), ["permanent"]);
+}
+
+#[tokio::test]
+async fn an_unknown_previous_archive_status_behaves_like_an_absent_member() {
+    use crate::memory_writes::person::Status;
+
+    for extension_sql in [
+        "UPDATE replica_outbox SET frozen = json_remove(frozen, '$.status_before_archive') WHERE id = ?1",
+        "UPDATE replica_outbox SET frozen = json_set(frozen, '$.status_before_archive', 'future-status') WHERE id = ?1",
+    ] {
+        let hub = InMemoryHub::new();
+        let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+        memory(&a, "pj-a", "Permanent rule");
+        a.execute("UPDATE memories SET status = 'permanent'");
+        a.sync().await;
+        b.sync().await;
+        a.execute("UPDATE memories SET status = 'archived'");
+        amend_pending_snapshot(&a, extension_sql);
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
+        assert_eq!(b.value::<i64>("SELECT count(*) FROM memory_history"), 0, "an unrecognized status must not create archive provenance");
+        set_status(&b, Status::Restore);
+        assert_eq!(b.texts("SELECT status FROM memories"), ["active"]);
+    }
+}
+
+#[tokio::test]
+async fn a_live_snapshot_cannot_record_archive_provenance() {
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Live rule");
+    a.sync().await;
+    b.sync().await;
+    a.execute("UPDATE memories SET importance = 55");
+    amend_pending_snapshot(&a, "UPDATE replica_outbox SET frozen = json_set(frozen, '$.status_before_archive', 'permanent') WHERE id = ?1");
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.value::<i64>("SELECT importance FROM memories"), 55);
+    assert_eq!(b.texts("SELECT status FROM memories"), ["active"]);
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM memory_history"), 0);
 }
 
 #[tokio::test]

@@ -176,6 +176,38 @@ fn a_delete_round_reuses_its_journal_scan_and_finds_restores_written_between_cha
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
 }
 
+#[test]
+fn a_delete_round_follows_restore_links_kept_in_each_evidence_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let facts = Material {
+        facts: [42].into(),
+        ..Material::default()
+    };
+    receipt(&conn, "original", Some(42));
+    history(&conn, "original", &json!([{"text":"original quote"}]), 1);
+    let mut restores = RestoreEdges::default();
+    let (_, journal, _) = evidence_rows(&conn, &facts, &mut restores).unwrap();
+    assert_eq!(journal.len(), 1);
+
+    let edge = |key| json!({"nested": [{"restoredDecisionKey":key}]}).to_string();
+    conn.execute("INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+        VALUES (501,2,'',2,'restore',?1,'[]','history-only')", [edge("original")]).unwrap();
+    conn.execute("INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+        VALUES (?1,'before-only','restore','{}',2,?2,NULL), (?1,'after-only','restore','{}',2,NULL,?3),
+               (?1,'receipt-only','restore',?4,2,NULL,NULL)", params![
+        PROJECT, edge("history-only"), edge("before-only"), edge("after-only"),
+    ]).unwrap();
+    let (history, journal, memories) = evidence_rows(&conn, &facts, &mut restores).unwrap();
+    assert_eq!(
+        history.len(),
+        2,
+        "the history edge was appended during the round"
+    );
+    assert_eq!(journal.len(), 4, "each journal field extends the chain");
+    assert_eq!(memories, [501].into());
+}
+
 /// A restore of a revision copies its quotes into a wrapper under a new
 /// decision key that names no fact; a restore of that nests the wrapper,
 /// and an undo records the key it undid. The quotes go from every one of

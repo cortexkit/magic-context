@@ -678,6 +678,129 @@ mod tests {
         purge_imported_journal(true);
     }
 
+    fn with_imported_decision(check: impl FnOnce(&Connection)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let old = legacy(&path);
+        old.execute_batch("INSERT INTO memories(id,project_path,category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at,status) VALUES
+              (1,'legacy','CONSTRAINTS','Project rule','one',1,1,1,1,'active'),
+              (2,'another-project','CONSTRAINTS','Private to the other project','two',1,1,1,1,'active');
+            INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key,
+              before_json,after_json) VALUES
+              (1,0,'',1,'write','[]','[1,2]','shared-decision',
+                '{\"version\":1,\"snapshot\":{\"id\":1,\"supersededByMemoryId\":2}}',
+                '{\"version\":1,\"snapshot\":{\"id\":1,\"mergedFrom\":\"[1,2]\"}}');").unwrap();
+        let decision = json!({
+            "decisionKey": "shared-decision", "sourceIds": [1, 2], "survivorId": 1,
+            "rows": [
+                {"memoryId": 1, "before": null, "after": {"id": 1, "content": "Project rule"}},
+                {"memoryId": 2, "before": {"id": 2, "content": "Private to the other project"}, "after": null},
+            ],
+        }).to_string();
+        old.execute("INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+            VALUES ('legacy','shared-decision','write','{\"supersededIds\":[1,2],\"revisions\":[{\"memoryId\":1,\"revision\":1},{\"memoryId\":2,\"revision\":1}]}',1,?1,?1)", [decision]).unwrap();
+        let module = ContextDb::create(&dir.path().join("mc.db")).unwrap();
+        module.with_connection(|db| {
+            db.execute_batch("INSERT INTO memories(id,level,owner_id,category,origin_category,content,
+                normalized_hash,first_seen_at,created_at,updated_at,last_seen_at) VALUES
+                (1,'project','pj-project','swe:architecture','ARCHITECTURE','Unrelated local rule','local',1,1,1,1)").unwrap();
+        });
+        let request = ProjectParams {
+            project_id: "pj-project".into(),
+            import_id: "first".into(),
+            folders: vec![],
+            old_projects: vec!["legacy".into()],
+        };
+        assert_eq!(
+            project_blocking(
+                &request,
+                &path,
+                &module,
+                &Copies::default(),
+                |_| unreachable!()
+            )
+            .unwrap()
+            .memories,
+            1
+        );
+        module.with_connection(|db| check(db));
+    }
+
+    #[test]
+    fn import_keeps_only_copied_memories_in_both_journal_snapshots() {
+        with_imported_decision(|db| {
+            let (before, after): (String, String) = db.query_row(
+                "SELECT before_json, after_json FROM memory_journal WHERE decision_key = 'shared-decision@pj-project'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            for snapshot in [before, after] {
+                assert!(
+                    !snapshot.contains("Private to the other project"),
+                    "an uncopied row left text in the journal"
+                );
+                let decision: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+                assert_eq!(
+                    decision["rows"],
+                    json!([
+                        {"memoryId": 2, "before": null, "after": {"id": 2, "content": "Project rule"}}
+                    ])
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn import_maps_history_source_ids_to_the_copied_memories() {
+        with_imported_decision(|db| {
+            let sources: String = db
+                .query_row(
+                    "SELECT source_ids_json FROM memory_history WHERE memory_id = 2",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&sources).unwrap(),
+                json!([2])
+            );
+        });
+    }
+
+    #[test]
+    fn import_maps_snapshot_and_receipt_references_without_reusing_foreign_ids() {
+        with_imported_decision(|db| {
+            let (before, after): (String, String) = db
+                .query_row(
+                    "SELECT before_json, after_json FROM memory_history WHERE memory_id = 2",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+            let before = parse(&before);
+            let after = parse(&after);
+            assert_eq!(
+                before["snapshot"],
+                json!({"id": 2, "supersededByMemoryId": null})
+            );
+            assert_eq!(after["snapshot"], json!({"id": 2, "mergedFrom": "[2]"}));
+            let (decision, receipt): (String, String) = db.query_row(
+                "SELECT after_json, receipt_json FROM memory_journal WHERE decision_key = 'shared-decision@pj-project'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let decision = parse(&decision);
+            assert_eq!(decision["sourceIds"], json!([2]));
+            assert_eq!(decision["survivorId"], json!(2));
+            let receipt = parse(&receipt);
+            assert_eq!(receipt["supersededIds"], json!([2]));
+            assert_eq!(
+                receipt["revisions"],
+                json!([{"memoryId": 2, "revision": 1}])
+            );
+        });
+    }
+
     fn reimport_vectors(local_vector: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
