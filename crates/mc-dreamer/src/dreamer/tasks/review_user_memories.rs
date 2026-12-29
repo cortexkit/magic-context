@@ -55,7 +55,7 @@ use crate::memory_levels::{Expiry, NewRow, OriginProfile};
 use crate::memory_profile::Profile;
 use crate::memory_writes::{
     archive, clear_derived, get_memory, history_json, history_snapshot, insert_memory,
-    normalized_hash, now_ms, record_history, update_content, History, MemoryRow,
+    normalized_hash, now_ms, record_history, update_content, History, MemoryRow, PERSON_WRITTEN,
 };
 use crate::summary::fit::Window;
 
@@ -88,14 +88,6 @@ pub(crate) const OBSERVATION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// About how many tokens of memory and observation text one message holds,
 /// counted with the module's own counter, as curate counts its parts.
 pub(crate) const MESSAGE_TOKENS: u64 = 12_000;
-/// Whether a memory row was written or edited by the person, as SQL over
-/// `memories m`: the rule curate protects such memories by. The person's own
-/// writes record their journal operation as `person_<what>`, and a memory
-/// the person created from the apps names `person` as its source.
-const PERSON_WRITTEN: &str = "(m.source_type = 'person'
-    OR EXISTS(SELECT 1 FROM memory_history h JOIN memory_journal j ON j.decision_key = h.decision_key
-               WHERE h.memory_id = m.id AND j.operation LIKE 'person\\_%' ESCAPE '\\'))";
-
 /// A user category the review may file a global memory under, and when a
 /// new memory of it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]

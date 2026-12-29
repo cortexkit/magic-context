@@ -1806,6 +1806,25 @@ fn an_unsorted_memory_the_reply_leaves_out_stays_and_is_listed() {
 #[test]
 fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
     let store = fixture();
+    store.global(
+        7,
+        "base:communication",
+        "COMMUNICATION",
+        "Wants a clear subject line",
+    );
+    let global = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.m7";
+    store.db.with_connection(|db| {
+        db.execute("UPDATE memories SET global_id = ?1 WHERE id = 7", [global])
+            .unwrap();
+        assert!(mc_db::keeper_protect::record_replica_edit(
+            db,
+            7,
+            global,
+            2,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
+        .unwrap());
+    });
     // Memory 1 was edited by the person: its history names a person_edit.
     // Memory 3 was edited by an agent.
     store.execute(
@@ -1822,9 +1841,9 @@ fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
          VALUES ('self', 'agent-key', 'edit', '{}', 5);",
     );
     let batch = store.batch();
-    // Memory 6 the person wrote from the apps; memory 1 they edited; memory 3
-    // was edited by someone else.
-    assert_eq!(batch.protected, HashSet::from([1, 6]));
+    // The person wrote memory 6, edited memory 1 here and edited memory 7 on
+    // a peer. Memory 3 was edited by an agent.
+    assert_eq!(batch.protected, HashSet::from([1, 6, 7]));
     assert!(batch
         .message
         .contains("- Memory #1 [COMMUNICATION, protected]: \"Prefers concise answers\""));
@@ -1835,7 +1854,7 @@ fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
         &batch,
         r#"{"update_existing": [{"memory_id": 1, "content": "Prefers concise, direct answers", "category": "COMMUNICATION"},
                                {"memory_id": 3, "content": "Runs tests on a build server", "category": "ENGINEERING_PRACTICE"}],
-            "dismiss_existing": [{"memory_id": 6, "reason": "stale"}]}"#,
+             "dismiss_existing": [{"memory_id": 6, "reason": "stale"}, {"memory_id": 7, "reason": "stale"}]}"#,
         7,
     );
     assert_eq!(
@@ -1843,11 +1862,13 @@ fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
         [
             "update of memory #1: the person wrote or edited it, so the review may not change it",
             "dismissal of memory #6: the person wrote or edited it, so the review may not archive it",
+            "dismissal of memory #7: the person wrote or edited it, so the review may not archive it",
         ]
     );
     assert_eq!(applied.applied, 1);
     assert_eq!(store.stored(1).4, "Prefers concise answers");
     assert_eq!(store.stored(6).5, "active");
+    assert_eq!(store.stored(7).5, "active");
     assert_eq!(store.stored(3).4, "Runs tests on a build server");
 }
 

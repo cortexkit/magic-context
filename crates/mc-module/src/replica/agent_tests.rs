@@ -166,6 +166,25 @@ async fn agent_memories_share_edits_archives_purges_and_retirement() {
     a.sync().await;
     b.follow_all().await;
     assert_eq!(b.live().len(), 2);
+    b.db.with_connection(|conn| {
+        let mut stmt = conn.prepare("SELECT id, global_id FROM memories").unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        for row in rows {
+            let (id, global) = row.unwrap();
+            assert!(mc_db::keeper_protect::record_replica_edit(
+                conn,
+                id,
+                &global,
+                1,
+                &super::test_support::box_of(1)
+            )
+            .unwrap());
+        }
+    });
     // Retire from the receiving side, so its recorded subject must be
     // enough to address the tombstone back to the original writer.
     b.db.with_connection(|conn| {
@@ -179,6 +198,10 @@ async fn agent_memories_share_edits_archives_purges_and_retirement() {
         )
         .unwrap();
     });
+    assert_eq!(
+        b.texts("SELECT project_path FROM memory_journal WHERE operation = 'replica_person_edit'"),
+        ["agent_0000000000000003"]
+    );
     b.sync().await;
     a.follow_all().await;
     for computer in [&a, &b] {

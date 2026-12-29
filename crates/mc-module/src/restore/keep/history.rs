@@ -11,8 +11,8 @@ struct Carried {
     history: Vec<i64>,
 }
 
-/// Copy journal provenance only for decisions that have newly copied history.
-/// An existing backup memory keeps both its current state and its own history.
+/// Carry newly copied memories' journal provenance, including replica edits
+/// that did not have a history row. Existing backup memories keep their history.
 pub(super) fn carry(
     conn: &Connection,
     run: &str,
@@ -22,6 +22,7 @@ pub(super) fn carry(
     let mut history =
         conn.prepare_cached("SELECT decision_key, id FROM memory_history WHERE memory_id=?1")?;
     for (&old, &here) in copied {
+        mc_db::keeper_protect::carry_replica_edit(conn, old, here)?;
         let mut rows = history.query([here])?;
         while let Some(row) = rows.next()? {
             let info = decisions.entry(row.get(0)?).or_default();

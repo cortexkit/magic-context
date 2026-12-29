@@ -164,9 +164,11 @@ pub const SAFETY_CRITICAL_MIN_IMPORTANCE: i64 = 80;
 /// built from the same text.
 macro_rules! person_written {
     () => {
-        "m.source_type = 'person'
+        concat!("m.source_type = 'person' OR ", crate::keeper_protect::person_edit!(),
+        // Verify and curate also protect a row the person explicitly undid.
+        "
     OR EXISTS(SELECT 1 FROM memory_history h JOIN memory_journal j ON j.decision_key = h.decision_key
-               WHERE h.memory_id = m.id AND j.operation LIKE 'person\\_%' ESCAPE '\\')"
+               WHERE h.memory_id = m.id AND j.operation IN ('person_undo', 'person_undo_run'))")
     };
 }
 

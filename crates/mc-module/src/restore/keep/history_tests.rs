@@ -39,6 +39,62 @@ fn try_restore(conn: &mut Connection, id: i64) -> Result<(), String> {
 }
 
 #[test]
+fn carried_replica_edit_protects_the_new_memory_number_without_a_history_row() {
+    use mc_db::keeper_protect::{record_replica_edit, PERSON_EDIT};
+
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    let id = 1;
+    let global = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.m1";
+    memory(&old, id, ("project", PROJECT), "Remote correction", 4);
+    old.execute(
+        "UPDATE memories SET global_id = ?1 WHERE id = ?2",
+        params![global, id],
+    )
+    .unwrap();
+    assert!(record_replica_edit(&old, id, global, 3, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap());
+    let backup = db(&f.backup);
+    memory(
+        &backup,
+        id,
+        ("project", "other"),
+        "Unrelated backup rule",
+        4,
+    );
+    drop((old, backup));
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let provenance = |text| {
+            db.query_row(
+                &format!("SELECT m.id, {PERSON_EDIT} FROM memories m WHERE content = ?1"),
+                [text],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        let (here, protected) = provenance("Remote correction");
+        assert_ne!(here, id);
+        assert!(protected);
+        assert_eq!(provenance("Unrelated backup rule"), (id, false));
+        let receipt = db
+            .query_row(
+                "SELECT receipt_json FROM memory_journal WHERE operation = 'replica_person_edit'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt).unwrap(),
+            json!({
+                "memoryId": here, "globalId": global, "revision": 3,
+                "boxId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            })
+        );
+    });
+}
+
+#[test]
 fn carried_archive_keeps_its_writer_and_previous_status() {
     let f = Fixture::new();
     let mut old = db(&f.undo);

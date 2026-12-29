@@ -143,6 +143,86 @@ async fn person_edit_protection_reaches_a_peer_even_when_a_later_change_joins_th
 }
 
 #[tokio::test]
+async fn a_losing_person_edit_still_protects_the_winning_text_on_both_computers() {
+    check_losing_person_edit(false).await;
+    check_losing_person_edit(true).await;
+}
+
+async fn check_losing_person_edit(arrives_older: bool) {
+    use crate::memory_writes::person::{edit, Edit};
+
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Automatic fact");
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(nightly_protection(&b), (false, false));
+
+    let target = first_memory(&a);
+    a.db.with_connection(|db| {
+        edit(
+            db,
+            &project_owner(),
+            target,
+            &Edit {
+                importance: Some(87),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    if arrives_older {
+        b.execute("UPDATE memories SET revision = revision + 2");
+    }
+    b.execute(
+        "UPDATE memories SET content = 'Winning automatic text', normalized_hash = 'winning'",
+    );
+    if arrives_older {
+        assert!(first_memory(&b).revision > first_memory(&a).revision);
+        b.publish_all().await;
+        b.follow_all().await;
+        a.publish_all().await;
+    } else {
+        assert_eq!(first_memory(&a).revision, first_memory(&b).revision);
+        a.publish_all().await;
+        b.follow_all().await;
+        assert_eq!(b.value::<i64>("SELECT COUNT(*) FROM replica_passed"), 1);
+        b.publish_all().await;
+    }
+    b.follow_all().await;
+    a.follow_all().await;
+    assert_eq!(b.value::<i64>("SELECT COUNT(*) FROM replica_passed"), 0);
+    for computer in [&a, &b] {
+        assert_eq!(computer.live(), ["Winning automatic text"]);
+        assert_eq!(nightly_protection(computer), (true, true));
+    }
+
+    let edit = hub.messages()[if arrives_older { 2 } else { 1 }].clone();
+    let marker = "SELECT id FROM memory_journal WHERE operation = 'replica_person_edit'";
+    let recorded = b.value::<i64>(marker);
+    hub.inject(
+        &edit.subject,
+        Some("replay-person-edit"),
+        edit.payload.clone(),
+    );
+    b.follow_all().await;
+    assert_eq!(b.value::<i64>(marker), recorded);
+
+    memory(&b, "pj-a", "Another automatic fact");
+    b.db.with_connection(|db| {
+        let tx = db.transaction().unwrap();
+        crate::memory_writes::person::purge_replica_tombstone(&tx, 1).unwrap();
+        tx.commit().unwrap();
+    });
+    hub.inject(&edit.subject, Some("late-person-edit"), edit.payload);
+    b.follow_all().await;
+    assert_eq!(b.live(), ["Another automatic fact"]);
+    assert!(b
+        .texts("SELECT decision_key FROM memory_journal WHERE operation = 'replica_person_edit'")
+        .is_empty());
+}
+
+#[tokio::test]
 async fn an_ordinary_undo_does_not_send_person_edit_protection() {
     let hub = InMemoryHub::new();
     let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));

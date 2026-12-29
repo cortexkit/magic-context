@@ -794,11 +794,14 @@ fn delete_agent_memory(
             super::scrub::save(tx, &chat, &material)?;
         }
         // History holds old copies of the text, not just memory ids.
+        // Replica edit protection may have only a journal key, with no history row.
+        let replica_edit_key = mc_db::keeper_protect::REPLICA_EDIT_KEY_SQL;
         rows += tx.execute(
             &format!(
                 "DELETE FROM memory_journal WHERE ({own_journal}) OR decision_key IN
             (SELECT decision_key FROM memory_history WHERE memory_id IN ({OWN_MEMORY})) OR decision_key IN
-            (SELECT decision_key FROM memory_decision_receipts WHERE {own_receipt})"
+            (SELECT decision_key FROM memory_decision_receipts WHERE {own_receipt}) OR decision_key IN
+            (SELECT {replica_edit_key} FROM ({OWN_MEMORY}) m)"
             ),
             rusqlite::params![agent, key],
         )?;

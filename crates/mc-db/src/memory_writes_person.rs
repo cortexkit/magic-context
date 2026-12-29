@@ -433,6 +433,7 @@ fn without_text(snapshot: &Value) -> Value {
 /// fragment records, its links to other memories, and (through the
 /// `memories_ad` trigger) its search entry.
 fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
+    crate::keeper_protect::forget_replica_edit(tx, id)?;
     let mut keys: std::collections::BTreeMap<String, Option<i64>> = tx
         .prepare("SELECT DISTINCT decision_key FROM memory_history WHERE memory_id = ?1")?
         .query_map(params![id], |row| Ok((row.get(0)?, None)))?

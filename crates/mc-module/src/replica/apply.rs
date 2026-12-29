@@ -945,7 +945,7 @@ fn apply_incoming(
             apply_removal(tx, box_id, message, &body, reviewed_writer)?
         }
         Ok(Incoming::Row(body)) => {
-            match apply_body(tx, box_id, message.seq, &message.subject, &body)? {
+            let mut changes = match apply_body(tx, box_id, message.seq, &message.subject, &body)? {
                 Applied::Changed(changes) => changes,
                 Applied::Skipped => {
                     tx.execute(
@@ -955,7 +955,11 @@ fn apply_incoming(
                     )?;
                     Vec::new()
                 }
-            }
+            };
+            // Snapshot ordering only decides content. An older or passed-over
+            // edit still protects the same memory from nightly changes.
+            retain_person_edit(tx, &body, &mut changes)?;
+            changes
         }
         Err(rejection) => {
             reject(tx, message, &rejection)?;
@@ -997,6 +1001,7 @@ fn restore_message(
                 }
             }
         }
+        retain_person_edit(&tx, body, &mut changes)?;
     }
     tx.execute("DELETE FROM replica_applying", [])?;
     tx.commit()?;
@@ -2373,28 +2378,38 @@ fn decision_key(body: &Body) -> String {
     format!("replica:{}@{}", body.global_id, body.revision)
 }
 
-/// Keep the sender's protection as journal provenance, not as the row's
-/// original source. Both nightly checks can then recognize it even after
-/// another writer has edited the row. The caller records matching history.
 fn note_person_edit(tx: &Connection, local: i64, body: &Body) -> rusqlite::Result<bool> {
-    if body.person_edited != Some(true) {
-        return Ok(false);
+    if body.person_edited == Some(true) {
+        return mc_db::keeper_protect::record_replica_edit(
+            tx,
+            local,
+            &body.global_id,
+            body.revision,
+            &body.writer.box_id,
+        );
     }
-    let protected: bool = tx
-        .prepare_cached(&format!(
-            "SELECT {} FROM memories m WHERE m.id = ?1",
-            mc_db::keeper_protect::PERSON_EDIT,
-        ))?
-        .query_row([local], |row| row.get(0))?;
-    if protected {
-        return Ok(false);
+    Ok(false)
+}
+
+fn retain_person_edit(
+    tx: &Connection,
+    body: &Body,
+    changes: &mut Vec<Change>,
+) -> rusqlite::Result<()> {
+    if body.kind != MEMORIES.kind || body.change == "delete" || body.person_edited != Some(true) {
+        return Ok(());
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at)
-         SELECT owner_id, ?2, 'person_replica_edit', '{}', ?3 FROM memories WHERE id = ?1",
-        params![local, decision_key(body), now_ms()],
-    )?;
-    Ok(true)
+    let Some(local) = local_memory(tx, &body.global_id)? else {
+        return Ok(());
+    };
+    if note_person_edit(tx, local, body)? {
+        if let Some(change) =
+            owner_change(tx, &MEMORIES, local)?.filter(|change| !changes.contains(change))
+        {
+            changes.push(change);
+        }
+    }
+    Ok(())
 }
 
 /// A text-free journal entry for an applied memory arrival, so the change
