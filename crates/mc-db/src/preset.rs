@@ -185,7 +185,9 @@ mod tests {
                             .any(|file| relative == std::path::Path::new(file));
                     let name = relative.to_string_lossy();
                     let test_file = name.ends_with("_tests.rs")
-                        || relative.iter().any(|part| part == "tests" || part == "tests.rs");
+                        || relative
+                            .iter()
+                            .any(|part| part == "tests" || part == "tests.rs");
                     if !name.ends_with(".rs") || test_file || allowed {
                         continue;
                     }
