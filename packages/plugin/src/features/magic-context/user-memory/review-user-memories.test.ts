@@ -11,10 +11,12 @@ import { initializeDatabase } from "../storage-db";
 import { reviewUserMemories } from "./review-user-memories";
 import {
     deleteUserMemoryCandidates,
+    dismissUserMemory,
     getActiveUserMemories,
     getUserMemoryCandidates,
     insertUserMemory,
     insertUserMemoryCandidates,
+    updateUserMemoryContent,
 } from "./storage-user-memory";
 
 function freshDb(leaseKey: string): Database {
@@ -156,6 +158,83 @@ describe("reviewUserMemories", () => {
             }
         });
     }
+
+    test("leaves a line alone that the person changed while the reviewer was answering", async () => {
+        const leaseKey = "review-edited-line";
+        const db = freshDb(leaseKey);
+        try {
+            insertUserMemoryCandidates(db, [
+                { sessionId: "s1", content: "Wants short answers." },
+                { sessionId: "s2", content: "Checks diffs." },
+                { sessionId: "s3", content: "Reads test logs." },
+            ]);
+            const [forEdited, forPlain, explicit] = getUserMemoryCandidates(db).map(({ id }) => id);
+            const edited = insertUserMemory(db, "Likes long answers.", []);
+            const obsolete = insertUserMemory(db, "Uses an old editor.", []);
+            const removed = insertUserMemory(db, "Works at night.", []);
+            const plain = insertUserMemory(db, "Checks code.", []);
+            const removedBefore = insertUserMemory(db, "Uses two screens.", []);
+            dismissUserMemory(db, removedBefore);
+            const hiddenCompletionExecutor = {
+                capabilities: { tools: false, harness: "opencode2" },
+                open: async () => ({ id: "review" }),
+                attempt: async () => {
+                    updateUserMemoryContent(db, edited, "Likes long answers about design only.");
+                    updateUserMemoryContent(db, obsolete, "Uses a new editor.");
+                    dismissUserMemory(db, removed);
+                },
+                collect: async () => ({
+                    text: JSON.stringify({
+                        update_existing: [
+                            {
+                                memory_id: edited,
+                                content: "Likes short answers.",
+                                candidate_ids: [forEdited],
+                            },
+                            { memory_id: removed, content: "Works in the morning." },
+                            { memory_id: removedBefore, content: "Uses three screens." },
+                            {
+                                memory_id: plain,
+                                content: "Checks diffs carefully.",
+                                candidate_ids: [forPlain],
+                            },
+                        ],
+                        dismiss_existing: [{ memory_id: obsolete }],
+                        consume_candidate_ids: [forEdited, explicit],
+                    }),
+                    reasoning: null,
+                    lengthCapped: false,
+                }),
+                close: async () => {},
+            } satisfies HiddenCompletionExecutor;
+
+            const result = await reviewUserMemories({
+                db,
+                hiddenCompletionExecutor,
+                parentSessionId: "ses-parent",
+                sessionDirectory: "/repo/project",
+                holderId: "holder",
+                leaseKey,
+                deadline: Date.now() + 60_000,
+                promotionThreshold: 3,
+            });
+
+            expect(result).toEqual({ promoted: 0, merged: 1, dismissed: 0, candidatesConsumed: 2 });
+            expect(
+                db.prepare("SELECT content, status FROM user_memories ORDER BY id").all(),
+            ).toEqual([
+                { content: "Likes long answers about design only.", status: "active" },
+                { content: "Uses a new editor.", status: "active" },
+                { content: "Works at night.", status: "dismissed" },
+                { content: "Checks diffs carefully.", status: "active" },
+                { content: "Uses two screens.", status: "dismissed" },
+            ]);
+            // The observation behind the merge that was left out waits for the next review.
+            expect(getUserMemoryCandidates(db).map(({ id }) => id)).toEqual([forEdited]);
+        } finally {
+            db.close();
+        }
+    });
 
     test("archives but does not delete an unsettled child and logs its sweep handoff", async () => {
         const db = freshDb("review-user-memories");

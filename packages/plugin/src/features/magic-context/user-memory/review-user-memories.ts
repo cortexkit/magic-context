@@ -122,7 +122,7 @@ export async function reviewUserMemories(args: ReviewUserMemoriesArgs): Promise<
     const stableMemories = getActiveUserMemories(args.db);
     const offered = {
         candidateIds: new Set(candidates.map(({ id }) => id)),
-        memoryIds: new Set(stableMemories.map(({ id }) => id)),
+        memories: new Map(stableMemories.map(({ id, content }) => [id, content])),
     };
     log(
         `[dreamer] user-memories: reviewing ${candidates.length} candidate(s) against ${stableMemories.length} stable memorie(s)`,
@@ -376,7 +376,7 @@ function applyReviewVerdict(
     args: ReviewUserMemoriesArgs,
     leaseKey: string,
     parsed: ReviewVerdict,
-    offered: { candidateIds: ReadonlySet<number>; memoryIds: ReadonlySet<number> },
+    offered: { candidateIds: ReadonlySet<number>; memories: ReadonlyMap<number, string> },
     result: ReviewResult,
 ): ReviewResult {
     // History summaries can add observations while the reviewer is answering. Only
@@ -395,20 +395,8 @@ function applyReviewVerdict(
             content: u.content?.trim() ?? "",
             candidateIds: offeredCandidates(u.candidate_ids),
         }))
-        .filter((u) => offered.memoryIds.has(u.memoryId) && u.content.length > 0);
-    const dismissals = (parsed.dismiss_existing ?? []).filter((d) =>
-        offered.memoryIds.has(d.memory_id),
-    );
-    // A candidate behind a promotion or merge has been used even when the
-    // reviewer forgets to list it for consumption; leaving it in the pool lets
-    // the next review promote the same trait again.
-    const consumeCandidateIds = [
-        ...new Set([
-            ...offeredCandidates(parsed.consume_candidate_ids),
-            ...promotions.flatMap((promotion) => promotion.candidateIds),
-            ...updates.flatMap((update) => update.candidateIds),
-        ]),
-    ];
+        .filter((u) => u.content.length > 0);
+    const dismissals = parsed.dismiss_existing ?? [];
 
     // Re-check the lease only after BEGIN IMMEDIATE has serialized writers.
     // A lost lease throws so the executor hot-retries instead of recording
@@ -418,14 +406,36 @@ function applyReviewVerdict(
             insertUserMemory(args.db, promotion.content, promotion.candidateIds);
         }
 
+        // The person can edit or remove a line while the reviewer is answering. Its
+        // answer is about the text it was shown, so a line that reads differently now
+        // stays as the person left it.
+        const current = new Map(
+            getActiveUserMemories(args.db).map(({ id, content }) => [id, content]),
+        );
+        const unchanged = (id: number) =>
+            current.has(id) && current.get(id) === offered.memories.get(id);
         const merged = updates.filter(
-            ({ memoryId, content }) => updateUserMemoryContent(args.db, memoryId, content) > 0,
+            ({ memoryId, content }) =>
+                unchanged(memoryId) && updateUserMemoryContent(args.db, memoryId, content) > 0,
         );
         const dismissed = dismissals.filter(
-            ({ memory_id }) => dismissUserMemory(args.db, memory_id) > 0,
+            ({ memory_id }) => unchanged(memory_id) && dismissUserMemory(args.db, memory_id) > 0,
         );
 
-        result.candidatesConsumed = deleteUserMemoryCandidates(args.db, consumeCandidateIds);
+        // A candidate behind a promotion or merge has been used even when the
+        // reviewer forgets to list it for consumption; leaving it in the pool lets
+        // the next review promote the same trait again. One whose merge was left out
+        // stays for the next review.
+        const used = [...promotions, ...merged].flatMap(({ candidateIds }) => candidateIds);
+        const leftOut = new Set(
+            updates.filter((u) => !merged.includes(u)).flatMap(({ candidateIds }) => candidateIds),
+        );
+        result.candidatesConsumed = deleteUserMemoryCandidates(args.db, [
+            ...new Set([
+                ...offeredCandidates(parsed.consume_candidate_ids).filter((id) => !leftOut.has(id)),
+                ...used,
+            ]),
+        ]);
 
         if (promotions.length > 0 || merged.length > 0 || dismissed.length > 0) {
             bumpProjectUserProfileVersion(args.db);
