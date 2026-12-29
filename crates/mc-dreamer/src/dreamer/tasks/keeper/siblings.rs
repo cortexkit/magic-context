@@ -15,8 +15,14 @@
 //! works the end out again from what it finds, so it is no reason to close the
 //! others: they can be accepted in any order and A ends up with the same end.
 //! An end that the keeper itself gives A stands in its metadata too, and that
-//! changes what was judged. Nothing else moves the revision they are recorded
-//! at, so any other write to A still closes them.
+//! changes what was judged.
+//!
+//! Keeping A as it is, or declining a proposal to change it, writes a mark on
+//! its row. On a computer that shares memories that raises A's revision too,
+//! though A says what it said, so every merge into A is opened again.
+//!
+//! Nothing else moves the revision they are recorded at, so any other write to
+//! A still closes them.
 
 use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
@@ -30,7 +36,8 @@ struct Sibling {
     memory: i64,
     /// The memory's revision when the keeper last judged it.
     judged: Option<i64>,
-    same_run: bool,
+    /// It was judged with the change in mind, or on nothing that it changes.
+    stands: bool,
 }
 
 /// What a review of a memory judges: its text, category, level, and the end
@@ -111,7 +118,7 @@ impl Siblings {
                     number: row.get(0)?,
                     memory: row.get(1)?,
                     judged: row.get(2)?,
-                    same_run: row.get(3)?,
+                    stands: row.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -123,9 +130,38 @@ impl Siblings {
         })
     }
 
-    /// Open them again at the revision that accepting `number` gave the
-    /// survivor.
-    pub(super) fn reopen(self, tx: &Transaction<'_>, number: i64) -> rusqlite::Result<()> {
+    /// The merges into a memory that somebody is about to keep as it is.
+    pub(super) fn into_kept(
+        tx: &Transaction<'_>,
+        survivor: &crate::memory_writes::MemoryRow,
+    ) -> rusqlite::Result<Self> {
+        let list = tx
+            .prepare_cached(
+                "SELECT p.proposal_id, p.memory_id, k.last_revision
+                   FROM keeper_proposals p
+                   LEFT JOIN keeper_memory_state k ON k.memory_id=p.memory_id
+                  WHERE p.status='open' AND p.survivor_id=?1 AND p.survivor_revision=?2",
+            )?
+            .query_map(params![survivor.id, survivor.revision], |row| {
+                Ok(Sibling {
+                    number: row.get(0)?,
+                    memory: row.get(1)?,
+                    judged: row.get(2)?,
+                    stands: true,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            survivor: survivor.id,
+            revision: survivor.revision,
+            before: Meaning::read(tx, survivor.id)?,
+            list,
+        })
+    }
+
+    /// Open them again at the revision that the survivor has now. `number` is
+    /// the proposal that was accepted or declined, if there was one.
+    pub(super) fn reopen(self, tx: &Transaction<'_>, number: Option<i64>) -> rusqlite::Result<()> {
         let revision: i64 = tx.query_row(
             "SELECT revision FROM memories WHERE id=?1",
             [self.survivor],
@@ -136,7 +172,7 @@ impl Siblings {
         for sibling in self.list {
             // Another run judged the memory as it was, without knowing of this
             // change.
-            if !sibling.same_run && !unchanged {
+            if !sibling.stands && !unchanged {
                 continue;
             }
             let own = sibling.memory == self.survivor;
@@ -151,7 +187,7 @@ impl Siblings {
                 ),
                 params![sibling.number, revision],
             )?;
-            if after.text != self.before.text {
+            if let Some(number) = number.filter(|_| after.text != self.before.text) {
                 tx.execute(
                     "UPDATE keeper_proposals SET evidence_json=json_set(evidence_json,?2,?3)
                       WHERE proposal_id=?1",

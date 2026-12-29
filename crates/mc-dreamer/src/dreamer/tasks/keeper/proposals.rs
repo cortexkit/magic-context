@@ -432,6 +432,7 @@ pub fn keep(
         }
         (None, None) => {}
     }
+    let merges = Siblings::into_kept(&tx, &row.memory).map_err(display)?;
     if let Some(number) = number {
         close(&tx, number, "declined")?;
     }
@@ -458,6 +459,7 @@ pub fn keep(
         State::Judged,
     )?;
     finalize::write_kept(&tx, &row, next, policy.now)?;
+    merges.reopen(&tx, number).map_err(display)?;
     tx.commit().map_err(display)?;
     Ok(match number {
         Some(number) => format!("Declined proposal {number}; kept memory [ID: {memory}]."),
@@ -583,7 +585,7 @@ pub fn accept(
     .map_err(display)?
     .ok_or("Error: The proposal could not be recorded; nothing was changed.")?;
     if let Some(siblings) = siblings {
-        siblings.reopen(&tx, number).map_err(display)?;
+        siblings.reopen(&tx, Some(number)).map_err(display)?;
     }
     tx.commit().map_err(display)?;
     let edit = if edited { " with edited text" } else { "" };

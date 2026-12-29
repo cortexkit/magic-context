@@ -1,6 +1,6 @@
 use super::keeper_proposals_tests::{call_memory, Fixture, PROJECT};
 use crate::memory_writes::person;
-use mc_dreamer::dreamer::tasks::keeper::proposals::{accept_call, tests::proposed_by};
+use mc_dreamer::dreamer::tasks::keeper::proposals::{accept_call, keep_call, tests::proposed_by};
 use rusqlite::params;
 use serde_json::json;
 
@@ -248,6 +248,44 @@ fn a_merge_without_a_new_text_leaves_other_runs_proposals_about_the_target_open(
     assert_eq!(f.status(with_text), "superseded");
     assert_eq!(f.row(TARGET).content, "New text.");
     assert_eq!(f.row(TARGET).merged_from.as_deref(), Some("[2,3]"));
+}
+
+/// A keep leaves the text alone, but its mark raises the revision on a
+/// computer that shares memories, and that closes what names the memory.
+#[test]
+fn keeping_the_target_leaves_every_merge_into_it_open() {
+    for shares in [true, false] {
+        for declines in [true, false] {
+            let mut f = memories();
+            f.memory(4, "swe:architecture", "The cache is a map.");
+            if shares {
+                mc_db::replica_writer::test_support::mark_sent(&f.conn);
+            }
+            proposed_by(&f, "first", &[TARGET, PLAIN]);
+            proposed_by(&f, "second", &[WITH_TEXT]);
+            proposed_by(&f, "third", &[4]);
+            let plain = merge(&f, PLAIN, None);
+            let with_text = merge(&f, WITH_TEXT, Some("The cache holds 40 rows in memory."));
+            let answered = merge(&f, 4, None);
+            call_memory(&mut f, keep_call(4, answered)).unwrap();
+            let call = if declines {
+                let number = rewrite(&f, "New text.");
+                keep_call(TARGET, number)
+            } else {
+                json!({"action":"keep","content":"","category":"","ids":[TARGET]})
+            };
+            call_memory(&mut f, call).unwrap();
+            assert_eq!(f.row(TARGET).revision, if shares { 2 } else { 1 });
+            assert_eq!(f.status(answered), "declined");
+            for number in [plain, with_text] {
+                assert_eq!(f.status(number), "open", "{shares} {declines}");
+            }
+            // None of them is due for another look because of the keep.
+            assert_eq!(judged(&f)[1..3], [(PLAIN, 1), (WITH_TEXT, 1)]);
+            accept(&mut f, PLAIN, plain).unwrap();
+            assert_eq!(f.row(TARGET).merged_from.as_deref(), Some("[2]"));
+        }
+    }
 }
 
 #[test]
