@@ -1,28 +1,5 @@
 {
-  "old_settings": {
-    "user": {
-      "historian": {
-        "opencode": {
-          "model": "claude-haiku-4-5"
-        },
-        "omp": {
-          "model": "openai/gpt-5.4-mini"
-        }
-      },
-      "dreamer": {
-        "opencode": {
-          "model": "openai/gpt-5.4",
-          "tasks": {
-            "curate": {
-              "timeout_minutes": 30
-            }
-          }
-        }
-      }
-    }
-  },
   "choices": {
-    "version": 1,
     "apps": [
       {
         "app": "opencode2",
@@ -42,33 +19,68 @@
         "choices": []
       }
     ],
-    "projects": [],
     "left": [
       {
-        "setting": "historian.opencode.model",
         "reason": "not_a_model",
+        "setting": "historian.opencode.model",
         "value": "claude-haiku-4-5"
       },
       {
-        "setting": "historian.omp",
-        "reason": "other_app"
+        "reason": "other_app",
+        "setting": "historian.omp"
       },
       {
-        "setting": "dreamer.opencode.tasks.curate.timeout_minutes",
-        "reason": "no_counterpart"
+        "reason": "no_counterpart",
+        "setting": "dreamer.opencode.tasks.curate.timeout_minutes"
       }
-    ]
+    ],
+    "projects": [],
+    "version": 1
   },
+  "keys": [],
+  "lost": [
+    "local_embedding",
+    "own_tuning"
+  ],
+  "manages": "context",
   "nightly": [
     {
       "app": "opencode2",
-      "on": true,
-      "model": "named"
+      "model": "named",
+      "on": true
     },
     {
       "app": "pi",
-      "on": true,
-      "model": "chat_model"
+      "model": "chat_model",
+      "on": true
     }
-  ]
+  ],
+  "old_settings": {
+    "user": {
+      "dreamer": {
+        "opencode": {
+          "model": "openai/gpt-5.4",
+          "tasks": {
+            "curate": {
+              "timeout_minutes": 30
+            }
+          }
+        }
+      },
+      "historian": {
+        "omp": {
+          "model": "openai/gpt-5.4-mini"
+        },
+        "opencode": {
+          "model": "claude-haiku-4-5"
+        }
+      }
+    }
+  },
+  "settings": {
+    "dreamer": {
+      "enabled": true
+    }
+  },
+  "summaries": true
 }

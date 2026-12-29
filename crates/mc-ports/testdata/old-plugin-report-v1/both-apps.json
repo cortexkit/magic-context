@@ -1,46 +1,5 @@
 {
-  "old_settings": {
-    "user": {
-      "historian": {
-        "opencode": {
-          "model": "anthropic/claude-haiku-4-5",
-          "variant": "low",
-          "fallback_models": [
-            "openai/gpt-5.4-mini",
-            {
-              "model": "deepseek/deepseek-chat"
-            }
-          ]
-        },
-        "pi": {
-          "model": {
-            "model": "openai/gpt-5.4-mini",
-            "thinking_level": "minimal"
-          }
-        }
-      },
-      "dreamer": {
-        "opencode": {
-          "model": "anthropic/claude-sonnet-4-5",
-          "fallback_models": [
-            "openai/gpt-5.4"
-          ],
-          "tasks": {
-            "curate": {
-              "model": "openai/gpt-5.4",
-              "variant": "high"
-            }
-          }
-        },
-        "pi": {
-          "model": "openai/gpt-5.4",
-          "thinking_level": "low"
-        }
-      }
-    }
-  },
   "choices": {
-    "version": 1,
     "apps": [
       {
         "app": "opencode2",
@@ -49,8 +8,8 @@
             "consumer": "magic-context.summary",
             "order": [
               {
-                "model": "anthropic/claude-haiku-4-5",
-                "effort": "low"
+                "effort": "low",
+                "model": "anthropic/claude-haiku-4-5"
               },
               {
                 "model": "openai/gpt-5.4-mini"
@@ -75,8 +34,8 @@
             "consumer": "magic-context.dream.curate",
             "order": [
               {
-                "model": "openai/gpt-5.4",
-                "effort": "high"
+                "effort": "high",
+                "model": "openai/gpt-5.4"
               },
               {
                 "model": "openai/gpt-5.4"
@@ -92,8 +51,8 @@
             "consumer": "magic-context.summary",
             "order": [
               {
-                "model": "openai/gpt-5.4-mini",
-                "effort": "minimal"
+                "effort": "minimal",
+                "model": "openai/gpt-5.4-mini"
               }
             ]
           },
@@ -101,27 +60,79 @@
             "consumer": "magic-context.dream",
             "order": [
               {
-                "model": "openai/gpt-5.4",
-                "effort": "low"
+                "effort": "low",
+                "model": "openai/gpt-5.4"
               }
             ]
           }
         ]
       }
     ],
+    "left": [],
     "projects": [],
-    "left": []
+    "version": 1
   },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
   "nightly": [
     {
       "app": "opencode2",
-      "on": true,
-      "model": "named"
+      "model": "named",
+      "on": true
     },
     {
       "app": "pi",
-      "on": true,
-      "model": "named"
+      "model": "named",
+      "on": true
     }
-  ]
+  ],
+  "old_settings": {
+    "user": {
+      "dreamer": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4"
+          ],
+          "model": "anthropic/claude-sonnet-4-5",
+          "tasks": {
+            "curate": {
+              "model": "openai/gpt-5.4",
+              "variant": "high"
+            }
+          }
+        },
+        "pi": {
+          "model": "openai/gpt-5.4",
+          "thinking_level": "low"
+        }
+      },
+      "historian": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4-mini",
+            {
+              "model": "deepseek/deepseek-chat"
+            }
+          ],
+          "model": "anthropic/claude-haiku-4-5",
+          "variant": "low"
+        },
+        "pi": {
+          "model": {
+            "model": "openai/gpt-5.4-mini",
+            "thinking_level": "minimal"
+          }
+        }
+      }
+    }
+  },
+  "settings": {
+    "dreamer": {
+      "enabled": true
+    }
+  },
+  "summaries": true
 }

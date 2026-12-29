@@ -7,8 +7,8 @@ The answer never contains a key, a token, or a `{env:…}` or `{file:…}` refer
 | Member | What it says | What Setup does with it |
 | --- | --- | --- |
 | `settings` | The person's settings in the new module's own form. Always an object, `{}` when nothing was set. | Writes it as `magic-context.module.jsonc` beside the old file, which stays as it is for OpenCode 1 and Oh My Pi. |
-| `choices` | The models that the person chose for summaries and nightly tasks, per app and per project. `choices.left` names those that can't be carried over. | Hands it to AI Model Routing. |
-| `nightly` | Per app: whether nightly work was on, and which model it used: `named`, `fallbacks_only` or `chat_model` (none chosen: the chat's own). | Asks the person once when it was on without a chosen model. |
+| `choices` | The models that the person chose for summaries and nightly tasks, per app and per project. `choices.left` names those that can't be carried over. | Hands it to AI Model Routing. A project can stand there twice, with `set_by` `person` (a model profile that the person made) and `project_file`. The two never name the same task, so they can be joined. |
+| `nightly` | Per app: whether nightly work was on, and which model it used: `named`, `fallbacks_only` or `chat_model` (none chosen; the plugin then used the chat's own, in Pi its default). | Asks nothing. When it was on with `chat_model`, Setup writes the app's default model as an ordinary choice for Routing and names it on its last page. If the app names no default model, nothing is written, and such a task waits and says so in `/ctx-status`. |
 | `manages` | `context`: everything as before. `head`: the person had switched compaction off, so the app compacts and Magic Context only adds memories and documents. `nothing`: Magic Context was off. | Passes it on for the chats of these apps. |
 | `summaries` | `false` when the person had switched summaries off. | The same. |
 | `keys` | Services whose key was in the old file, or named there by a reference: `embedding`, `rerank`. The key itself is never here. | Asks for the key and stores it in the vault. |

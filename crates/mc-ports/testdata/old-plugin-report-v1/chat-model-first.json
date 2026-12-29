@@ -1,17 +1,5 @@
 {
-  "old_settings": {
-    "user": {
-      "historian": {
-        "opencode": {
-          "fallback_models": [
-            "openai/gpt-5.4-mini"
-          ]
-        }
-      }
-    }
-  },
   "choices": {
-    "version": 1,
     "apps": [
       {
         "app": "opencode2",
@@ -34,19 +22,38 @@
         "choices": []
       }
     ],
+    "left": [],
     "projects": [],
-    "left": []
+    "version": 1
   },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
   "nightly": [
     {
       "app": "opencode2",
-      "on": false,
-      "model": "chat_model"
+      "model": "chat_model",
+      "on": false
     },
     {
       "app": "pi",
-      "on": false,
-      "model": "chat_model"
+      "model": "chat_model",
+      "on": false
     }
-  ]
+  ],
+  "old_settings": {
+    "user": {
+      "historian": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4-mini"
+          ]
+        }
+      }
+    }
+  },
+  "settings": {},
+  "summaries": true
 }

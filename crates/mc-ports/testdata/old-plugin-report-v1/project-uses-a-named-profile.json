@@ -1,29 +1,5 @@
 {
-  "old_settings": {
-    "user": {
-      "historian": {
-        "opencode": {
-          "model": "anthropic/claude-haiku-4-5"
-        }
-      },
-      "profiles": {
-        "local": {
-          "historian": {
-            "opencode": {
-              "model": "lmstudio/qwen-example-14b"
-            }
-          }
-        }
-      }
-    },
-    "projects": {
-      "/home/example/shop": {
-        "profile": "local"
-      }
-    }
-  },
   "choices": {
-    "version": 1,
     "apps": [
       {
         "app": "opencode2",
@@ -43,11 +19,10 @@
         "choices": []
       }
     ],
+    "left": [],
     "projects": [
       {
-        "project_id": "pj-0000000000000001",
         "app": "opencode2",
-        "set_by": "person",
         "choices": [
           {
             "consumer": "magic-context.summary",
@@ -57,21 +32,53 @@
               }
             ]
           }
-        ]
+        ],
+        "project_id": "pj-0000000000000001",
+        "set_by": "person"
       }
     ],
-    "left": []
+    "version": 1
   },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
   "nightly": [
     {
       "app": "opencode2",
-      "on": false,
-      "model": "chat_model"
+      "model": "chat_model",
+      "on": false
     },
     {
       "app": "pi",
-      "on": false,
-      "model": "chat_model"
+      "model": "chat_model",
+      "on": false
     }
-  ]
+  ],
+  "old_settings": {
+    "projects": {
+      "/home/example/shop": {
+        "profile": "local"
+      }
+    },
+    "user": {
+      "historian": {
+        "opencode": {
+          "model": "anthropic/claude-haiku-4-5"
+        }
+      },
+      "profiles": {
+        "local": {
+          "historian": {
+            "opencode": {
+              "model": "lmstudio/qwen-example-14b"
+            }
+          }
+        }
+      }
+    }
+  },
+  "settings": {},
+  "summaries": true
 }
