@@ -202,7 +202,9 @@ async fn open_summaries_in_a_resting_lap_do_not_start_catch_up() {
             .map(|s| ("opencode".into(), s.into()))
             .to_vec()
     };
-    let mut replies = [Reply::Empty, Reply::Empty, Reply::Empty].into_iter();
+    // Keep the endpoint healthy while leaving some summaries open. Three
+    // unusable replies in a row would trip the HTTP provider's circuit.
+    let mut replies = [Reply::Empty, Reply::Complete, Reply::Empty].into_iter();
     let (provider, _) = endpoint_replies(move || replies.next().unwrap_or(Reply::Complete)).await;
     let first = drain(
         &db,
@@ -216,7 +218,7 @@ async fn open_summaries_in_a_resting_lap_do_not_start_catch_up() {
     .await
     .unwrap();
     assert_eq!(first.stop, ChunkStop::Done);
-    assert_eq!(first.summaries, 0);
+    assert_eq!(first.summaries, 1);
     let one = Budget {
         summaries: 1,
         ..TEST_BUDGET
