@@ -1817,7 +1817,12 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
             format!("the run did not finish in time (child {child})"),
             "{state}"
         );
-        assert_eq!(client.children(), std::slice::from_ref(&child), "{state}");
+        // The test client leaves the start time out of the names it lists.
+        assert_eq!(
+            client.children(),
+            [run::tests::without_start(&child)],
+            "{state}"
+        );
         assert_eq!(
             *client.cancels.lock().unwrap(),
             [(child, "run".into(), start + run::RUN_TIMEOUT)],
