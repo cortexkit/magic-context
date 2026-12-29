@@ -441,8 +441,13 @@ impl Engine {
                 options.clone(),
             )
             .await?;
-            let lease_loss = dispatch.lease_loss();
             if session_end.started {
+                // The reviewer can answer after the role's window closed. The
+                // next computer may have begun by then, so each verdict is
+                // applied only while the grant it was asked under stands.
+                for lease in work.leases {
+                    lease.refresh().await;
+                }
                 let now = now_ms();
                 let apply_min_confidence = self.keeper_apply_min_confidence(work.settings);
                 finalize::session(
@@ -451,9 +456,7 @@ impl Engine {
                     finalize::Policy {
                         branches: &pass.branches,
                         listed: &|project| {
-                            lease_loss.is_none()
-                                && self.keeper_listed(project, work.settings)
-                                && authorize()
+                            self.keeper_listed(project, work.settings) && (dispatch.check)()
                         },
                         today: local_date(now),
                         now,
@@ -463,7 +466,7 @@ impl Engine {
                     },
                 )?;
             }
-            if let Some(reason) = lease_loss {
+            if let Some(reason) = dispatch.lease_loss() {
                 record_usage(
                     end,
                     session_end.result.as_ref().and_then(super::run::task_usage),
@@ -845,6 +848,71 @@ pub mod tests {
             );
             let _ = std::fs::remove_dir_all(fixture.mirror());
         }
+    }
+
+    #[cfg(feature = "memory-replica")]
+    #[tokio::test]
+    async fn a_keeper_does_not_apply_a_verdict_that_arrives_after_its_role_ended() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::OnceLock;
+
+        // The scripted tool is a plain function, so it finds the clock here.
+        static CLOCK: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+        let (fixture, now) = keeper_on_a_test_clock();
+        CLOCK.set(now).unwrap();
+        let submitted = json!({"name":"submit","arguments":{"verdicts":[{
+            "id":1,"verdict":"keep","confidence":91,"proof":"code","evidence":[],
+            "checked":"Read the current rule.","note":"Still true."
+        }]}});
+        let mut client = Client::new(
+            &["p/a"],
+            &[Ends::KeeperTools(
+                vec![submitted],
+                Box::new(Ends::Reply("done")),
+            )],
+        );
+        client.plans = vec!["ra"];
+        client.catalog = Ok(vec![("read", &["code.read/v1"])]);
+        client.keeper_tool = Some(|body, keeper, route| {
+            Box::pin(async move {
+                let call: Value = serde_json::from_slice(body).unwrap();
+                let reply = keeper
+                    .tool(
+                        &route.session,
+                        call["name"].as_str().unwrap(),
+                        call["arguments"].clone(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                CLOCK.get().unwrap().store(146_000, Ordering::SeqCst);
+                Ok(serde_json::to_vec(&reply).unwrap())
+            })
+        });
+        let client = Arc::new(client);
+        let (outcome, _, error, _) = fixture.run(&client).await;
+        assert_eq!(outcome, "lease_lost", "{error:?}");
+        assert_eq!(client.sends.lock().unwrap().len(), 1);
+        let (receipts, verdicts, open) = fixture
+            .db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM keeper_receipts),
+                            (SELECT count(*) FROM keeper_verdicts),
+                            (SELECT count(*) FROM keeper_sessions WHERE status='started')",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!((receipts, verdicts, open), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(fixture.mirror());
     }
 
     #[tokio::test]
