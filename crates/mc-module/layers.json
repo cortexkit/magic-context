@@ -33,6 +33,7 @@
     "move_in": "rest",
     "move_renumber": "rest",
     "notes": "rest",
+    "personal": "rest",
     "ports_joined_tests": "rest",
     "pre_tool_hook_tests": "rest",
     "pre_user": "rest",
