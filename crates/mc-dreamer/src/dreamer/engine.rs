@@ -67,7 +67,7 @@ use super::task::{
     Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext, WithoutBatch,
 };
 use super::{restart, tasks};
-use crate::client::RunnerClient;
+use crate::client::{DispatchCheck, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::memory_context::project_registry::RegisteredRoots;
 use crate::memory_profile::Profile;
@@ -2022,8 +2022,8 @@ impl Engine {
             self.clear_routing_refusals(due);
         }
         let settled = match end.outcome.as_str() {
-            // A run that lost its lock or its role's lease mid-run counts as
-            // failed: it stopped with batches left.
+            // These runs stopped with batches left. The slot stays due if
+            // the role was lost, so the next holder can take it up.
             "failed" | "lock_lost" | "lease_lost" => Settled::Failed {
                 error: end.error.clone().unwrap_or_default(),
             },
@@ -2752,6 +2752,7 @@ impl Engine {
                     return;
                 }
             };
+            let dispatch = SendAuthority::new(authorize.clone(), leases, &gens, self.clock.clone());
             let job = TaskRun {
                 demand,
                 run_id: &format!("{name}.{}", progress.batches + index),
@@ -2773,7 +2774,7 @@ impl Engine {
                     client,
                     &job,
                     batch.as_ref(),
-                    crate::summary::run::SendFence::new(authorize.clone()),
+                    crate::summary::run::SendFence::new(dispatch.check.clone()),
                 ),
             )
             .await
@@ -2785,16 +2786,7 @@ impl Engine {
                     request_specific: true,
                 })
             });
-            let usage = match &result {
-                Ok(reply) => reply.usage.as_ref(),
-                Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
-                Err(TaskError::AccountWait { usage, .. }) => usage.as_deref(),
-                Err(
-                    TaskError::BudgetStopped(usage)
-                    | TaskError::PackChanged(usage)
-                    | TaskError::Failed { usage, .. },
-                ) => usage.as_ref(),
-            };
+            let usage = run::task_usage(&result);
             let (input, output) = run::usage_tokens(usage);
             if budget.journaled
                 && (input != 0 || output != 0)
@@ -2829,6 +2821,15 @@ impl Engine {
                 ));
                 end.skip(reason);
             };
+            if let Some(reason) = dispatch.lease_loss() {
+                let (input, output) = record_usage(end, usage);
+                end.batches.push(json!({
+                    "input_tokens": input, "output_tokens": output, "resumed_run": resumed_run,
+                }));
+                end.outcome = "lease_lost".into();
+                end.error = Some(reason);
+                return;
+            }
             if let Some(reason) = self.carrier_unavailable(&due.owner, carrier) {
                 match &result {
                     Ok(reply) => record_batch(end, reply),
@@ -3313,6 +3314,60 @@ enum Gated<T> {
     Failed(String),
 }
 
+struct SendAuthority {
+    check: DispatchCheck,
+    loss: Arc<Mutex<Option<String>>>,
+}
+
+impl SendAuthority {
+    fn new(pack: DispatchCheck, leases: &[Lease], gens: &[(String, i64)], clock: Clock) -> Self {
+        let loss = Arc::new(Mutex::new(None));
+        let checks: Vec<_> = leases
+            .iter()
+            .map(|lease| {
+                (
+                    lease.role().to_owned(),
+                    generation(lease, gens).map(|gen| lease.dispatch_window(gen)),
+                )
+            })
+            .collect();
+        let check = Arc::new({
+            let loss = loss.clone();
+            move || {
+                let pack_is_current = pack();
+                let mut loss = loss.lock().expect("dreamer send authority");
+                // Once any send in this batch was barred by lease loss,
+                // even a renewal cannot authorize another send in the batch.
+                if loss.is_some() {
+                    return false;
+                }
+                for (role, check) in &checks {
+                    let result = check.as_ref().map_or_else(
+                        || Err(format!("no generation was recorded for {role}")),
+                        |check| check(&clock),
+                    );
+                    if let Err(reason) = result {
+                        *loss = Some(reason);
+                        return false;
+                    }
+                }
+                pack_is_current
+            }
+        });
+        Self { check, loss }
+    }
+
+    fn lease_loss(&self) -> Option<String> {
+        self.loss.lock().expect("dreamer send authority").clone()
+    }
+}
+
+fn generation(lease: &Lease, gens: &[(String, i64)]) -> Option<u64> {
+    gens.iter()
+        .find(|(role, _)| role == lease.role())
+        .map(|(_, gen)| u64::try_from(*gen).unwrap_or(0))
+}
+
 /// Whether every role of `leases` still lets the run commit a batch sent
 /// under `gens` ([`Lease::still_acting`]).
 fn still_acting(
@@ -3321,11 +3376,7 @@ fn still_acting(
     clock: &lease::Clock,
 ) -> Result<(), String> {
     for lease in leases {
-        let Some(gen) = gens
-            .iter()
-            .find(|(role, _)| role == lease.role())
-            .map(|(_, gen)| u64::try_from(*gen).unwrap_or(0))
-        else {
+        let Some(gen) = generation(lease, gens) else {
             return Err(format!("no generation was recorded for {}", lease.role()));
         };
         lease.still_acting(clock, gen)?;

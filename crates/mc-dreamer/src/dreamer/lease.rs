@@ -286,7 +286,7 @@ pub struct Lease {
     /// was withdrawn, so the notice no longer asks for the role.
     declined: std::sync::Mutex<Option<u64>>,
     /// The role was handed over: the run may not act for it again.
-    handed_over: std::sync::atomic::AtomicBool,
+    handed_over: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Lease {
@@ -353,7 +353,7 @@ impl Lease {
             settle,
             reader: Some(reader),
             declined: std::sync::Mutex::new(None),
-            handed_over: std::sync::atomic::AtomicBool::new(false),
+            handed_over: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // The wait's answer borrows the state, which the reader can't
         // change while it is held: it ends with this statement.
@@ -485,8 +485,15 @@ impl Lease {
     /// computer holds the role and at least [`MARGIN_MS`] of the window is
     /// left. Otherwise why not.
     fn window(&self, clock: &Clock) -> Result<Notice, Standing> {
-        let state = self.state.borrow().clone();
-        let role = &self.role;
+        Self::window_of(&self.role, &self.state, clock)
+    }
+
+    fn window_of(
+        role: &str,
+        state: &watch::Receiver<State>,
+        clock: &Clock,
+    ) -> Result<Notice, Standing> {
+        let state = state.borrow().clone();
         let Some(notice) = state.notice else {
             return Err(Standing::Lost(match state.ended {
                 Some(why) => format!("the {role} watch ended before any notice ({why})"),
@@ -532,11 +539,32 @@ impl Lease {
     /// before it commits, and discards the batch otherwise. Call
     /// [`Lease::refresh`] first. `Err` says why not.
     pub fn still_acting(&self, clock: &Clock, gen: u64) -> Result<(), String> {
-        let role = &self.role;
-        if self.handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+        Self::check(&self.role, &self.state, &self.handed_over, clock, gen)
+    }
+
+    /// Read the live watch just before a send, without owning the lease or
+    /// delaying the send to ask for a new grant.
+    pub(super) fn dispatch_window(
+        &self,
+        gen: u64,
+    ) -> impl Fn(&Clock) -> Result<(), String> + Send + Sync + 'static {
+        let role = self.role.clone();
+        let state = self.state.clone();
+        let handed_over = self.handed_over.clone();
+        move |clock| Self::check(&role, &state, &handed_over, clock, gen)
+    }
+
+    fn check(
+        role: &str,
+        state: &watch::Receiver<State>,
+        handed_over: &std::sync::atomic::AtomicBool,
+        clock: &Clock,
+        gen: u64,
+    ) -> Result<(), String> {
+        if handed_over.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(format!("{role} was handed over to another computer"));
         }
-        match self.window(clock) {
+        match Self::window_of(role, state, clock) {
             Ok(notice) if notice.gen == gen => Ok(()),
             Ok(notice) => Err(format!(
                 "{role} is held at generation {} now, not at {gen}, the one the batch was sent under",

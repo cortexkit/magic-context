@@ -372,7 +372,7 @@ fn finish_run_slot(
     due: &Due,
     run: i64,
     end: &RunEnd,
-    settlement: Settlement<'_>,
+    mut settlement: Settlement<'_>,
     now: i64,
     holder: &str,
 ) -> rusqlite::Result<Option<i64>> {
@@ -381,6 +381,9 @@ fn finish_run_slot(
         return Ok(None);
     };
     finish_run(&tx, run, end, now)?;
+    if end.outcome == "lease_lost" {
+        settlement.next_due = Some(due.next_due_at);
+    }
     let next_due = settlement.next_due;
     let changed = settle_slot_with(&tx, &due, settlement, None, now)?;
     tx.commit()?;

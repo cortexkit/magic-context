@@ -382,7 +382,7 @@ impl Engine {
         let guidance = crate::dreamer::guidance::for_run(work.client, work.workspace)
             .await
             .ok();
-        let options = session::SessionOptions {
+        let mut options = session::SessionOptions {
             profile: Arc::new(work.profile.clone()),
             task_id: work.due.task.clone(),
             workspace_rules: guidance,
@@ -394,7 +394,7 @@ impl Engine {
                     provider.set_spend_project(Some(work.project));
                     provider
                 }),
-            authorize: Some(authorize.clone()),
+            authorize: None,
         };
         while let Some(planned) = session::planned(work.db, &active.run)?.into_iter().next() {
             if !self.keeper_listed(work.project, work.settings) || !authorize() {
@@ -416,11 +416,21 @@ impl Engine {
             {
                 return Err("the project lock passed to another writer".into());
             }
-            if let Err((outcome, reason)) = self.fence(work.db, work.run_id, work.leases).await {
-                end.outcome = outcome.into();
-                end.error = Some(reason);
-                break;
-            }
+            let gens = match self.fence(work.db, work.run_id, work.leases).await {
+                Ok(gens) => gens,
+                Err((outcome, reason)) => {
+                    end.outcome = outcome.into();
+                    end.error = Some(reason);
+                    break;
+                }
+            };
+            let dispatch = super::SendAuthority::new(
+                authorize.clone(),
+                work.leases,
+                &gens,
+                self.clock.clone(),
+            );
+            options.authorize = Some(dispatch.check.clone());
             let key = planned.key;
             let session_end = session::run_session(
                 work.client,
@@ -431,6 +441,7 @@ impl Engine {
                 options.clone(),
             )
             .await?;
+            let lease_loss = dispatch.lease_loss();
             if session_end.started {
                 let now = now_ms();
                 let apply_min_confidence = self.keeper_apply_min_confidence(work.settings);
@@ -440,7 +451,9 @@ impl Engine {
                     finalize::Policy {
                         branches: &pass.branches,
                         listed: &|project| {
-                            self.keeper_listed(project, work.settings) && authorize()
+                            lease_loss.is_none()
+                                && self.keeper_listed(project, work.settings)
+                                && authorize()
                         },
                         today: local_date(now),
                         now,
@@ -449,6 +462,15 @@ impl Engine {
                         apply_min_confidence,
                     },
                 )?;
+            }
+            if let Some(reason) = lease_loss {
+                record_usage(
+                    end,
+                    session_end.result.as_ref().and_then(super::run::task_usage),
+                );
+                end.outcome = "lease_lost".into();
+                end.error = Some(reason);
+                return Ok(());
             }
             if !self.keeper_listed(work.project, work.settings) {
                 return close_pass(work.db, &active.run);

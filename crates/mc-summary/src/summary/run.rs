@@ -2310,6 +2310,18 @@ impl ObservedSend {
         deadline: Instant,
         usage: &mut Option<StepUsage>,
     ) -> Option<Result<Ended, SummaryError>> {
+        self.withdraw_queued_guarded(client, child, deadline, usage, None)
+            .await
+    }
+
+    pub async fn withdraw_queued_guarded<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        child: &Child,
+        deadline: Instant,
+        usage: &mut Option<StepUsage>,
+        fence: Option<&SendFence<'_>>,
+    ) -> Option<Result<Ended, SummaryError>> {
         let request = self.queued_request.take()?;
         let submission = self.submission_id.as_deref()?;
         match retract_queued(
@@ -2320,6 +2332,7 @@ impl ObservedSend {
             deadline,
             deadline,
             &mut self.replayed_after_retract,
+            fence,
         )
         .await
         {
@@ -2881,6 +2894,7 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                     exit,
                     QueuedExit::Refused(_) | QueuedExit::PlacementRefused(_)
                 ),
+                fence.as_ref(),
             )
             .await;
             if let Some(observed) = reported.as_deref_mut() {
@@ -3259,6 +3273,7 @@ fn observe_withdrawal(observed: Option<&mut ObservedSend>, error: &SummaryError)
 /// The wait ends at the time limit, on a stop, on a changed pack, or on a
 /// permanent refusal of a retry (`refused`), which is logged where it arrives.
 /// `Ok` is the run that started before the withdrawal.
+#[allow(clippy::too_many_arguments)]
 async fn queued_timeout<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -3267,6 +3282,7 @@ async fn queued_timeout<C: RunnerClient>(
     wait: &mut RunWait<'_>,
     replayed: &mut bool,
     refused: bool,
+    fence: Option<&SendFence<'_>>,
 ) -> Result<String, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
@@ -3288,6 +3304,7 @@ async fn queued_timeout<C: RunnerClient>(
             stop.unwrap_or(cleanup),
             follow,
             replayed,
+            fence,
         )
         .await
         {
@@ -3342,6 +3359,7 @@ enum Retraction {
     Unconfirmed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn retract_queued<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -3350,6 +3368,7 @@ async fn retract_queued<C: RunnerClient>(
     retract_deadline: Instant,
     deadline: Instant,
     replayed: &mut bool,
+    fence: Option<&SendFence<'_>>,
 ) -> Retraction {
     match timeout_at(
         retract_deadline,
@@ -3374,7 +3393,13 @@ async fn retract_queued<C: RunnerClient>(
                     // its exact body once on older runners to discover the ID.
                     None if !*replayed && Instant::now() < deadline => {
                         *replayed = true;
-                        client.send_child(child, request.clone()).await
+                        if let Some(fence) = fence {
+                            client
+                                .send_child_guarded(child, request.clone(), fence.authorize.clone())
+                                .await
+                        } else {
+                            client.send_child(child, request.clone()).await
+                        }
                     }
                     None => Err(ClientError::new(TIMED_OUT)),
                 }

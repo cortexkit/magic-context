@@ -317,6 +317,101 @@ fn replies(count: usize) -> Arc<Client> {
     Arc::new(Client::new(&["p/a"], &vec![Ends::Reply("ok"); count]))
 }
 
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn an_expired_role_cannot_start_the_first_send() {
+    let (_dir, db) = store();
+    let leases = SampleLeases::new();
+    leases.default_script(steps("lapsed.json", "dreamer.workspace_02"));
+    let (now, clock) = clock(100_500);
+    let engine = classify(&db, 1, no_hook(), &leases, clock);
+    let mut client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
+    client.before_child_temperature = Some(Box::new(move |_| now.store(146_000, Ordering::SeqCst)));
+    let client = Arc::new(client);
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), 1)
+        .settled(&engine)
+        .await;
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(last_run(&db).0.as_deref(), Some("lease_lost"));
+    assert!(epochs(&db).is_empty());
+    assert_eq!(schedule(&db).2, Some(1));
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn an_expired_role_cannot_retry_a_queued_send() {
+    use cortexkit_role_llm_runner::send::{states, SendReply};
+
+    let (_dir, db) = store();
+    let leases = SampleLeases::new();
+    leases.default_script(steps("lapsed.json", "dreamer.workspace_02"));
+    let client = replies(1);
+    client
+        .send_replies
+        .lock()
+        .unwrap()
+        .push_back(SendReply::new(states::PENDING));
+    let clock: lease::Clock = Arc::new({
+        let client = client.clone();
+        move || {
+            if client.sends.lock().unwrap().is_empty() {
+                100_500
+            } else {
+                146_000
+            }
+        }
+    });
+    let engine = classify(&db, 1, no_hook(), &leases, clock);
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), 1)
+        .settled(&engine)
+        .await;
+    assert_eq!(
+        client.sends.lock().unwrap().len(),
+        1,
+        "no replay or new ID after a possibly delivered send"
+    );
+    assert_eq!(last_run(&db).0.as_deref(), Some("lease_lost"));
+    assert_eq!(schedule(&db).2, Some(1));
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn an_expired_role_cannot_send_the_step_cap_follow_up() {
+    let (_dir, db) = store();
+    let leases = SampleLeases::new();
+    leases.default_script(steps("lapsed.json", "dreamer.workspace_02"));
+    let (now, clock) = clock(100_500);
+    let engine = engine(
+        &db,
+        Leased {
+            kind: "classify-memories",
+            batches: 1,
+            workspace: None,
+            hook: no_hook(),
+            capped: true,
+        },
+        &leases,
+        clock,
+    );
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
+        .unwrap();
+    let mut client = Client::new(&["p/a"], &[Ends::StepCapped(1), Ends::Reply("ok")]);
+    let reads = AtomicU64::new(0);
+    client.before_child_temperature = Some(Box::new(move |_| {
+        if reads.fetch_add(1, Ordering::SeqCst) != 0 {
+            now.store(146_000, Ordering::SeqCst);
+        }
+    }));
+    let client = Arc::new(client);
+    DispatchFence::tick(&engine, &db, &client, &Settings::default(), 1)
+        .settled(&engine)
+        .await;
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(last_run(&db).0.as_deref(), Some("lease_lost"));
+    assert!(epochs(&db).is_empty());
+    assert_eq!(schedule(&db).2, Some(1));
+}
+
 /// The newest run's outcome, error and journaled leases.
 fn last_run(db: &ContextDb) -> (Option<String>, Option<String>, Option<Value>) {
     db.with_connection(|conn| {

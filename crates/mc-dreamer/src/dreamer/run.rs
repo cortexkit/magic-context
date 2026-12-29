@@ -270,6 +270,19 @@ enum AttemptError {
     Wait(AccountWait),
 }
 
+pub(super) fn task_usage(result: &Result<TaskReply, TaskError>) -> Option<&StepUsage> {
+    match result {
+        Ok(reply) => reply.usage.as_ref(),
+        Err(TaskError::Skipped(skipped)) => skipped.reply.usage.as_ref(),
+        Err(TaskError::AccountWait { usage, .. }) => usage.as_deref(),
+        Err(
+            TaskError::BudgetStopped(usage)
+            | TaskError::PackChanged(usage)
+            | TaskError::Failed { usage, .. },
+        ) => usage.as_ref(),
+    }
+}
+
 /// Run `task` once.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn run<C: RunnerClient + Router>(
@@ -642,7 +655,13 @@ async fn run_inner<C: RunnerClient + Router>(
                         cleanup
                     };
                     if let Some(recovered) = observed
-                        .withdraw_queued(client, &first_child, follow, &mut recovered_usage)
+                        .withdraw_queued_guarded(
+                            client,
+                            &first_child,
+                            follow,
+                            &mut recovered_usage,
+                            fence.as_ref(),
+                        )
                         .await
                     {
                         sent = Ok(recovered);
