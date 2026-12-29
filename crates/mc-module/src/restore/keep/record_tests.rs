@@ -553,6 +553,60 @@ fn unreadable_backup_memory_fields_do_not_prevent_the_take_over() {
 }
 
 #[test]
+fn an_unreadable_local_chat_name_stays_behind_and_the_other_chats_are_carried() {
+    let f = Fixture::new();
+    let undo = db(&f.undo);
+    summary(&undo, "broken-local-chat", 1);
+    undo.execute_batch("UPDATE compartments SET session_id=CAST(x'ff' AS TEXT)")
+        .unwrap();
+    summary(&undo, "local-chat", 1);
+    let sessions = Store::open(&f.undo.join("sessions.db")).unwrap();
+    for chat in ["broken-local-chat", "local-chat"] {
+        sessions
+            .save(&SessionRef::new("runner", HARNESS, chat), &state())
+            .unwrap();
+    }
+    sessions
+        .with_connection_for_restore(|db| {
+            db.execute_batch(
+                "UPDATE sessions SET session=CAST(x'ff' AS TEXT) WHERE session='broken-local-chat'",
+            )
+        })
+        .unwrap();
+    drop((undo, sessions));
+
+    let ((context, sessions), log) = crate::test_log::logged(|| f.finish());
+    assert_eq!(log.matches("unreadable name").count(), 2, "{log}");
+    context.with_connection(|db| {
+        assert!(exists(
+            db,
+            "SELECT 1 FROM compartments WHERE session_id='local-chat'",
+            []
+        ));
+        assert!(!exists(
+            db,
+            "SELECT 1 FROM compartments WHERE hex(session_id)='FF'",
+            []
+        ));
+    });
+    sessions
+        .with_connection_for_restore(|db| {
+            assert!(exists(
+                db,
+                "SELECT 1 FROM sessions WHERE session='local-chat'",
+                []
+            ));
+            assert!(!exists(
+                db,
+                "SELECT 1 FROM sessions WHERE hex(session)='FF'",
+                []
+            ));
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn unreadable_backup_chat_names_do_not_prevent_carrying_a_different_chat() {
     let f = Fixture::new();
     let backup = db(&f.backup);

@@ -52,6 +52,8 @@ pub(super) fn lookup<T>(row: rusqlite::Result<T>) -> Option<rusqlite::Result<T>>
     }
 }
 
+/// Whose chats a list names: the backup's, which stay where they are, or
+/// this computer's own from before the restore, which are carried over.
 #[derive(Clone, Copy)]
 pub(super) enum Inventory {
     Backup,
@@ -59,10 +61,15 @@ pub(super) enum Inventory {
 }
 
 impl Inventory {
+    /// A chat whose name can't be decoded is on neither list. One of this
+    /// computer's own stays in the undo folder, as any unreadable record.
     pub(super) fn row<T>(self, row: rusqlite::Result<T>) -> Option<rusqlite::Result<T>> {
-        match self {
-            Self::Backup => lookup(row),
-            Self::Source => Some(row),
+        match (self, row) {
+            (Self::Source, Err(error)) if unreadable_row(&error) => {
+                skipped("chat", "unreadable name", &error.into());
+                None
+            }
+            (_, row) => lookup(row),
         }
     }
 }
