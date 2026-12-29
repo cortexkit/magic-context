@@ -1177,7 +1177,7 @@ impl Session {
         let force = !self.index_ready || !self.index.entries().is_empty();
         let after = self.index.base().checked_sub(1).filter(|n| *n > 0);
         self.index_ready = self
-            .read_until_from(client, request.newest.as_ref(), force, after)
+            .refresh_at_setup(client, request.newest.as_ref(), force, after)
             .await;
         if !self.index_ready {
             if self.adoption_retry.is_some() {

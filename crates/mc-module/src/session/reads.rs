@@ -97,12 +97,36 @@ impl Session {
         &mut self,
         client: &C,
         newest: Option<&Cursor>,
-        mut force: bool,
+        force: bool,
+        after: Option<u64>,
+    ) -> bool {
+        self.read_pages(client, newest, force, after, false).await
+    }
+
+    pub(super) async fn refresh_at_setup<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        newest: Option<&Cursor>,
+        force: bool,
+        after: Option<u64>,
+    ) -> bool {
+        self.read_pages(client, newest, force, after, true).await
+    }
+
+    async fn read_pages<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        newest: Option<&Cursor>,
+        force: bool,
         mut after: Option<u64>,
+        at_setup: bool,
     ) -> bool {
         let mut rebuilt = false;
+        let mut setup_end = None;
         loop {
-            if !std::mem::take(&mut force) && self.index.ends_at(newest) {
+            // A matching old tip says nothing about entries on pages that a
+            // forced refresh has not read yet.
+            if !force && !rebuilt && self.index.ends_at(newest) {
                 return true;
             }
             let request = self.limits.after(after, None, Detail::Compact);
@@ -115,7 +139,7 @@ impl Session {
             if !reader.skipped() {
                 self.count_read(page.as_ref().ok().map(|page| page.entries.len()));
             }
-            let page = match page {
+            let mut page = match page {
                 Ok(page) => page,
                 Err(error) => {
                     if !reader.wait_logged() {
@@ -136,7 +160,11 @@ impl Session {
                 }
             };
             let runner_newest = page.head.newest.as_ref().map_or(0, |cursor| cursor.ordinal);
-            if crate::reads::check_page(&self.key, after, &page).is_err() {
+            if crate::reads::check_page(&self.key, after, &page).is_err()
+                || page
+                    .next_after
+                    .is_some_and(|next| next <= after.unwrap_or(0))
+            {
                 return false;
             }
             // Another message where the cut message is, or a transcript that
@@ -172,6 +200,26 @@ impl Session {
                 self.invalidate_transcript_from(runner_newest + 1);
                 self.restart_index(&mut rebuilt, &mut after);
                 continue;
+            }
+            if at_setup {
+                // Setup reads through the newest entry named by the first
+                // page. Appends during the read come in on notices instead.
+                let end = *setup_end.get_or_insert(runner_newest);
+                if runner_newest > end {
+                    if let Ok(last) = page
+                        .entries
+                        .binary_search_by_key(&end, |entry| entry.ordinal)
+                    {
+                        page.entries.truncate(last + 1);
+                        let entry = &page.entries[last];
+                        page.head.newest = Some(Cursor::new(
+                            entry.ordinal,
+                            entry.mid.clone(),
+                            entry.digest.clone(),
+                        ));
+                        page.next_after = None;
+                    }
+                }
             }
             // Which ordinals this page carried, for the give-up log below.
             let page_span = (

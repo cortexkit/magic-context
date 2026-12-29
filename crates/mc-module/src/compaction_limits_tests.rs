@@ -118,6 +118,147 @@ fn pages(client: &Client, entries: &[Entry], size: usize) {
 }
 
 #[tokio::test]
+async fn repeated_setup_refreshes_a_tool_result_on_a_later_page() {
+    use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
+
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let tool = |status| {
+        let mut call = ToolPart::new(
+            "call",
+            "read",
+            serde_json::json!({"path":"file.rs"}),
+            status,
+        );
+        if call.status == ToolStatus::Completed {
+            call.output_bytes = Some(4096);
+        }
+        let part = Part::new("result", PartBody::Tool(call)).with_tag(3);
+        Entry::new(3, "m3", Role::Assistant, 3, vec![part])
+    };
+    let mut entries = vec![
+        text(1, "m1"),
+        assistant_text(2, "m2"),
+        tool(ToolStatus::Running),
+        text(4, "m4"),
+        keep_call(5, "bash"),
+        keep_call(6, "bash"),
+        keep_call(7, "bash"),
+        text(8, "m8"),
+    ];
+    setup.limits = Some(Stated::new().with_page(PageLimits::new().with_max_entries(2)));
+    setup.newest = entries.last().map(cursor);
+    pages(&client, &entries, 2);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(session.index_ready);
+    assert_eq!(client.reads.lock().unwrap().len(), 4);
+    assert_eq!(
+        session
+            .ctx_reduce(&client, &serde_json::json!({"drop":"3"}))
+            .await
+            .unwrap(),
+        "1 tag stamped."
+    );
+    entries[2] = tool(ToolStatus::Completed);
+    pages(&client, &entries, 2);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(session.index_ready);
+    assert_eq!(session.index.at(3).unwrap().digest, entries[2].digest);
+    let view = session.build(&settings, None, true, None).0.unwrap();
+    assert!(view_edits_message(&view, "m3"));
+    assert_eq!(client.reads.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn setup_stops_at_the_first_page_head_while_the_transcript_grows() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let entries: Vec<_> = (1..=9).map(|n| text(n, &format!("m{n}"))).collect();
+    setup.limits = Some(stated());
+    setup.newest = Some(cursor(&entries[2]));
+    for (chunk, newest) in entries.chunks(2).zip([5, 7, 9]) {
+        let mut head = Head::new();
+        head.newest = Some(cursor(&entries[newest - 1]));
+        let mut page = ReadPage::new(chunk.to_vec(), head);
+        page.next_after = chunk.last().map(|entry| entry.ordinal);
+        client.pages.lock().unwrap().push_back(Ok(page));
+    }
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(session.index_ready);
+    assert_eq!(session.index.cursor(), Some(cursor(&entries[4])));
+    assert_eq!(client.reads.lock().unwrap().len(), 3);
+
+    let mut next = notice(&session, 1, Some(cursor(&entries[5])));
+    next.entries = vec![entries[5].clone()];
+    session.notice(&client, &settings, next).await;
+    assert_eq!(session.index.cursor(), Some(cursor(&entries[5])));
+    assert_eq!(client.reads.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn repeated_setup_restarts_if_it_finds_a_replaced_message_on_a_later_page() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let mut entries: Vec<_> = (1..=5).map(|n| text(n, &format!("m{n}"))).collect();
+    setup.newest = entries.last().map(cursor);
+    pages(&client, &entries, 2);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    let before = client.reads.lock().unwrap().len();
+    assert_eq!(before, 3);
+
+    entries[2] = text(3, "replacement");
+    let mut head = Head::new();
+    head.newest = setup.newest.clone();
+    for chunk in entries[..4].chunks(2) {
+        let mut page = ReadPage::new(chunk.to_vec(), head.clone());
+        page.next_after = chunk.last().map(|entry| entry.ordinal);
+        client.pages.lock().unwrap().push_back(Ok(page));
+    }
+    pages(&client, &entries, 2);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(session.index_ready);
+    assert_eq!(session.index.at(3).unwrap().mid, "replacement");
+    let reads = client.reads.lock().unwrap();
+    let after: Vec<_> = reads[before..]
+        .iter()
+        .map(|read| match read.select {
+            Select::After { after_ordinal, .. } => after_ordinal,
+            _ => panic!("the refresh reads pages in ordinal order"),
+        })
+        .collect();
+    assert_eq!(after, [None, Some(2), None, Some(2), Some(4)]);
+}
+
+#[tokio::test]
+async fn setup_refuses_a_page_that_repeats_its_continuation_cursor() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let entries: Vec<_> = (1..=3).map(|n| text(n, &format!("m{n}"))).collect();
+    let mut head = Head::new();
+    head.newest = entries.last().map(cursor);
+    setup.newest = head.newest.clone();
+    let mut page = ReadPage::new(entries[..2].to_vec(), head);
+    page.next_after = Some(2);
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .extend([Ok(page.clone()), Ok(page)]);
+
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(!session.index_ready);
+    assert_eq!(client.reads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn after_three_pages_obey_setup_limits_and_first_notice_is_delta() {
     let (mut session, client, route, mut setup, settings) = fixture();
     let entries: Vec<_> = (1..=7).map(|n| text(n, &format!("m{n}"))).collect();
