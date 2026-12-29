@@ -233,6 +233,7 @@ async fn ctx_note_glance_paginates_at_the_line_limit() {
         // A short title and age let the row count hit the line limit first.
         db.add_session_note(&scope, "n", None, i64::MAX).unwrap();
     }
+    let sql = db.with_connection(crate::sql_work::SqlWork::watch);
     let answer = session
         .tool(
             &client,
@@ -243,6 +244,10 @@ async fn ctx_note_glance_paginates_at_the_line_limit() {
         .await
         .unwrap();
     assert_size("ctx_note glance", &answer);
+    assert!(
+        sql.take().rows <= (MAX_MODEL_VISIBLE_LINES + 5) as u64,
+        "asking for an oversized page must not fetch titles that cannot fit"
+    );
     let next: usize = answer
         .split_once("offset=")
         .unwrap()

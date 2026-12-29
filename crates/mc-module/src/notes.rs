@@ -9,7 +9,7 @@
 //! other wake sources. A smart note a standalone session already holds is
 //! still shown, dismissed and updated.
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
 use crate::context_db::{self, ContextDb, NoteScope, StoredNote, WriteBegin};
@@ -95,34 +95,100 @@ fn glance_row(note: &StoredNote, now_ms: i64) -> String {
     )
 }
 
-/// Ready notes first, then pending, then the rest, each newest first.
-fn order(mut notes: Vec<StoredNote>) -> Vec<StoredNote> {
-    notes.sort_by(|left, right| {
-        right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then(right.id.cmp(&left.id))
-    });
-    let rank = |note: &StoredNote| match note.status.as_str() {
-        "ready" => 0,
-        "pending" => 1,
-        _ => 2,
+fn glance_page(
+    conn: &Connection,
+    scope: &NoteScope,
+    filter: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> rusqlite::Result<(Vec<StoredNote>, usize)> {
+    // A row always takes at least one line, even with an empty title.
+    let limit = limit.min(cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_LINES);
+    let session: &[&str] = match filter {
+        Some("all") => &["active", "pending", "ready", "dismissed"],
+        Some("active") => &["active"],
+        Some("pending") => &["pending"],
+        Some("ready") => &["ready"],
+        Some("dismissed") => &["dismissed"],
+        None | Some("") => &["active"],
+        Some(_) => &["active", "ready", "pending"],
     };
-    notes.sort_by_key(rank);
-    notes
+    let mut smart: Vec<_> = if matches!(filter, None | Some("")) {
+        vec!["ready", "pending"]
+    } else {
+        session.to_vec()
+    };
+    if smart.contains(&"ready") {
+        smart.extend(["surfacing", "surfaced"]);
+    }
+    let statuses = |values: &[&str]| serde_json::to_string(values).expect("statuses serialize");
+    // Sort only ids and ordering keys. Read the title and markers by id
+    // after limiting the page; the rest of the notes need no text at all.
+    let mut statement = conn.prepare_cached(
+        "WITH wanted AS (
+            SELECT id, updated_at, CASE status
+                     WHEN 'ready' THEN 0 WHEN 'surfacing' THEN 0 WHEN 'surfaced' THEN 0
+                     WHEN 'pending' THEN 1 ELSE 2 END AS priority
+              FROM notes
+             WHERE type = 'session' AND session_id = ?1 AND harness = ?2
+               AND status IN (SELECT value FROM json_each(?4))
+            UNION ALL
+            SELECT id, updated_at, CASE status
+                     WHEN 'ready' THEN 0 WHEN 'surfacing' THEN 0 WHEN 'surfaced' THEN 0
+                     WHEN 'pending' THEN 1 ELSE 2 END AS priority
+              FROM notes
+             WHERE type = 'smart' AND project_path = ?3
+               AND status IN (SELECT value FROM json_each(?5))
+        ), page AS MATERIALIZED (
+            SELECT id, priority, updated_at, COUNT(*) OVER () AS total FROM wanted
+             ORDER BY priority, updated_at DESC, id DESC LIMIT ?6 OFFSET ?7
+        )
+        SELECT n.id, n.type,
+               CASE WHEN n.status IN ('surfacing', 'surfaced') THEN 'ready' ELSE n.status END,
+               CASE WHEN instr(CAST(n.content AS BLOB), x'0A') = 0 THEN n.content
+                    ELSE CAST(substr(CAST(n.content AS BLOB), 1,
+                             instr(CAST(n.content AS BLOB), x'0A') - 1) AS TEXT) END,
+               n.created_at, n.updated_at, n.ready_reason, n.check_status, page.total
+          FROM page CROSS JOIN notes n ON n.id = page.id
+         ORDER BY page.priority, page.updated_at DESC, page.id DESC",
+    )?;
+    let bound = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let mut rows = statement.query(params![
+        scope.session,
+        scope.harness,
+        scope.project,
+        statuses(session),
+        statuses(&smart),
+        bound(limit),
+        bound(offset),
+    ])?;
+    let mut page = Vec::new();
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        total = usize::try_from(row.get::<_, i64>(8)?).unwrap_or(usize::MAX);
+        page.push(StoredNote {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            status: row.get(2)?,
+            content: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+            ready_reason: row.get(6)?,
+            check_status: row.get(7)?,
+            ..StoredNote::default()
+        });
+    }
+    Ok((page, total))
 }
 
 /// A page of notes, and the numbers of those on it.
 fn render_glance(
-    notes: Vec<StoredNote>,
-    limit: usize,
+    page: &[StoredNote],
+    total: usize,
     offset: usize,
     now_ms: i64,
     filter: Option<&str>,
 ) -> (String, Vec<i64>) {
-    let ordered = order(notes);
-    let total = ordered.len();
-    let page: Vec<&StoredNote> = ordered.iter().skip(offset).take(limit).collect();
     if page.is_empty() {
         return (EMPTY_READ_REPLY.to_owned(), Vec::new());
     }
@@ -221,21 +287,25 @@ fn read_guidance(body: &str) -> &'static str {
     }
 }
 
-fn write_reply(id: i64, active: &[StoredNote], now_ms: i64) -> String {
+fn active_note_stats(conn: &Connection, scope: &NoteScope) -> rusqlite::Result<(i64, Option<i64>)> {
+    conn.prepare_cached(
+        "SELECT COUNT(*), MIN(CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END)
+           FROM notes WHERE type = 'session' AND session_id = ?1 AND harness = ?2 AND status = 'active'",
+    )?
+    .query_row(params![scope.session, scope.harness], |row| Ok((row.get(0)?, row.get(1)?)))
+}
+
+fn write_reply(id: i64, (active, oldest): (i64, Option<i64>), now_ms: i64) -> String {
     let base = format!("Saved session note #{id}.");
-    match active.iter().map(touched_at).min() {
-        Some(oldest) => format!(
-            "{base} {} active, oldest {}.",
-            active.len(),
-            age(oldest, now_ms)
-        ),
+    match oldest {
+        Some(oldest) => format!("{base} {} active, oldest {}.", active, age(oldest, now_ms)),
         None => base,
     }
 }
 
 fn save_note<E>(
     insert: impl FnOnce() -> Result<i64, E>,
-    read_active: impl FnOnce() -> Result<Vec<StoredNote>, String>,
+    read_active: impl FnOnce() -> rusqlite::Result<(i64, Option<i64>)>,
     now_ms: i64,
 ) -> Result<String, E> {
     let id = insert()?;
@@ -247,9 +317,9 @@ fn save_note<E>(
             %error,
             "ck-mc: could not read active notes after saving a note"
         );
-        Vec::new()
+        (0, None)
     });
-    Ok(write_reply(id, &active, now_ms))
+    Ok(write_reply(id, active, now_ms))
 }
 
 /// `note_ids` for the actions that take them: one for update, 1–50 for
@@ -434,7 +504,7 @@ pub(crate) fn run_with_begin(
                     shown(&[id]);
                     Ok(id)
                 },
-                || db.session_notes(scope, &["active"]),
+                || db.with_connection(|conn| active_note_stats(conn, scope)),
                 now_ms,
             )?;
             let text = if text(args, "surface_condition").is_some() {
@@ -523,36 +593,21 @@ pub(crate) fn run_with_begin(
                     .map_err(|error| error.to_string())?,
                 None => {
                     let filter = args.get("filter").and_then(Value::as_str);
-                    let notes = match filter {
-                        None | Some("") => {
-                            let mut notes = db.session_notes(scope, &["active"])?;
-                            notes.extend(db.project_smart_notes(scope, &["ready", "pending"])?);
-                            notes
-                        }
-                        Some(filter) => {
-                            let statuses: &[&str] = match filter {
-                                "all" => &["active", "pending", "ready", "dismissed"],
-                                "active" => &["active"],
-                                "pending" => &["pending"],
-                                "ready" => &["ready"],
-                                "dismissed" => &["dismissed"],
-                                _ => &["active", "ready", "pending"],
-                            };
-                            let mut notes = db.session_notes(scope, statuses)?;
-                            notes.extend(db.project_smart_notes(scope, statuses)?);
-                            notes
-                        }
-                    };
                     let positive = |key: &str| {
                         args.get(key)
                             .and_then(Value::as_f64)
                             .filter(|value| *value > 0.0)
                             .map(|value| value.floor() as usize)
                     };
+                    let limit = positive("limit").unwrap_or(DEFAULT_READ_LIMIT);
+                    let offset = positive("offset").unwrap_or(0);
+                    let (rows, total) = db
+                        .with_connection(|conn| glance_page(conn, scope, filter, limit, offset))
+                        .map_err(|error| error.to_string())?;
                     let (page, notes) = render_glance(
-                        notes,
-                        positive("limit").unwrap_or(DEFAULT_READ_LIMIT),
-                        positive("offset").unwrap_or(0),
+                        &rows,
+                        total,
+                        offset,
                         now_ms,
                         filter.filter(|value| {
                             matches!(*value, "all" | "active" | "pending" | "ready" | "dismissed")
@@ -587,11 +642,70 @@ mod tests {
                 let saved = db.session_notes(&scope, &["active"]).unwrap();
                 assert_eq!(saved.len(), 1);
                 assert_eq!(saved[0].content, "Review the tests");
-                Err("injected confirmation read error".into())
+                Err(rusqlite::Error::InvalidQuery)
             },
             10,
         );
         assert_eq!(reply, Ok("Saved session note #1.".into()));
+    }
+
+    #[test]
+    fn receipts_and_single_note_pages_do_not_return_the_backlog_from_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let scope = NoteScope {
+            harness: "mock".into(),
+            session: "s1".into(),
+            project: Some("project".into()),
+        };
+        let work = db.with_connection(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+                 INSERT INTO notes (type,status,content,session_id,harness,created_at,updated_at)
+                 SELECT 'session','active',hex(zeroblob(2048)),'s1','mock',60000,0 FROM n;
+                 INSERT INTO notes (type,status,content,project_path,created_at,updated_at)
+                 VALUES ('smart','surfaced','Older id','project',0,60000),
+                        ('smart','ready','First title' || char(10) || 'Body','project',0,60000);",
+            )
+            .unwrap();
+            crate::sql_work::SqlWork::watch(conn)
+        });
+        let saved = run(
+            &db,
+            &scope,
+            &serde_json::json!({"action":"write","content":"Saved"}),
+            None,
+            120_000,
+        )
+        .unwrap();
+        let receipt = work.take();
+        let listed = run(
+            &db,
+            &scope,
+            &serde_json::json!({"action":"read","limit":1}),
+            None,
+            120_000,
+        )
+        .unwrap();
+        let page = work.take();
+        assert!(saved.contains("501 active, oldest 1m."), "{saved}");
+        assert!(
+            listed.contains("#502 · 1m · First title · ready"),
+            "{listed}"
+        );
+        assert!(listed.contains("Showing 1 of 503"), "{listed}");
+        assert!(!listed.contains("Body"));
+        assert!(receipt.rows < 10, "receipt returned {} rows", receipt.rows);
+        assert!(page.rows < 10, "listing returned {} rows", page.rows);
+        let next = run(
+            &db,
+            &scope,
+            &serde_json::json!({"action":"read","limit":1,"offset":1}),
+            None,
+            120_000,
+        )
+        .unwrap();
+        assert!(next.contains("#501 · 1m · Older id · ready"), "{next}");
     }
 
     fn note(id: i64, status: &str, content: &str, updated_at: i64) -> StoredNote {
@@ -607,14 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn the_glance_orders_clips_marks_and_pages() {
+    fn the_glance_clips_marks_and_pages_in_selected_order() {
         let day = 86_400_000;
         let notes = vec![
-            note(1, "active", "Old note\nwith detail", 0),
-            note(2, "dismissed", &"t".repeat(90), 40 * day),
             note(3, "active", "Newest", 40 * day + 1),
+            note(2, "dismissed", &"t".repeat(90), 40 * day),
         ];
-        let (glance, shown) = render_glance(notes, 2, 0, 41 * day, Some("all"));
+        let (glance, shown) = render_glance(&notes, 3, 0, 41 * day, Some("all"));
         assert_eq!(shown, [3, 2]);
         assert_eq!(
             glance,
