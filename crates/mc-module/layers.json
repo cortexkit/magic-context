@@ -36,6 +36,7 @@
     "pre_user": "rest",
     "rehearsal_test_support": "rest",
     "rekey": "rest",
+    "replaced_outcome_tests": "rest",
     "replica": "rest",
     "restore": "rest",
     "retire": "rest",
