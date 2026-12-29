@@ -102,6 +102,22 @@ async fn a_first_head_that_did_not_arrive_is_offered_with_the_next_notice() {
     }
 }
 
+/// Documents the person switched off are nothing to show, so they make no
+/// head. Switched on again, the next notice brings them.
+#[tokio::test]
+async fn switched_off_documents_make_no_first_head() {
+    let dir = scratch_dir("first-head-docs-off");
+    let (mut session, client, mut settings) = replied(dir.path());
+    with_docs(&mut session, dir.path());
+    settings.project_docs_enabled = false;
+    assert_eq!(next(&mut session, &client, &settings, 1).await, 0);
+    settings.project_docs_enabled = true;
+    assert_eq!(next(&mut session, &client, &settings, 2).await, 1);
+    assert!(m0(session.latest.as_ref().unwrap())
+        .unwrap()
+        .contains("The layers."));
+}
+
 /// A runner that refuses every view gets three, not one per notice.
 #[tokio::test]
 async fn a_first_head_the_runner_keeps_refusing_is_tried_three_times() {

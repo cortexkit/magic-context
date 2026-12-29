@@ -200,4 +200,42 @@ mod tests {
             })
         );
     }
+
+    /// A repository may leave something out of its own project. The person's
+    /// nightly work and search provider are not its to switch off.
+    #[test]
+    fn a_projects_file_switches_off_only_what_a_project_may_set() {
+        let input = r#"{
+            "dreamer":{"disable":true,"inject_docs":false,"tasks":{"curate":{"schedule":""}}},
+            "memory":{"enabled":false},"mural":{"enabled":false},
+            "rerank":{"provider":"off"},"embedding":{"provider":"off"}
+        }"#;
+        let installed = crate::memory_profile::bundled_task_kinds();
+        let actual = opt_outs(input, true, &installed, Path::new("settings.jsonc")).unwrap();
+        assert_eq!(
+            actual,
+            Some(json!({
+                "project_docs":{"enabled":false},"memory":{"enabled":false},
+                "mural":{"enabled":false},"rerank":{"provider":"off"}
+            }))
+        );
+    }
+
+    /// While somebody is typing, the file is broken for a moment. That must not
+    /// switch everything on again, so it's an error and not "nothing is off".
+    #[test]
+    fn a_file_that_is_no_settings_object_is_an_error() {
+        let installed = crate::memory_profile::bundled_task_kinds();
+        for text in [
+            "[]",
+            "false",
+            "",
+            r#"{"memory":{"enabled":false},"mural":{"#,
+        ] {
+            assert!(
+                opt_outs(text, false, &installed, Path::new("settings.jsonc")).is_err(),
+                "{text}"
+            );
+        }
+    }
 }
