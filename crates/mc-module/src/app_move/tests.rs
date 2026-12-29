@@ -19,6 +19,7 @@ mod entorhinal;
 mod preservation;
 mod rehearsal;
 mod retries;
+mod rules;
 mod samples;
 
 const ID: &str = "mv_synthetic";

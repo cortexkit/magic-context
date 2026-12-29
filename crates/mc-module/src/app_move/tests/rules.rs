@@ -1,0 +1,258 @@
+use super::*;
+
+#[tokio::test]
+async fn give_up_keeps_a_memory_with_a_new_file_mapping() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    f.seed_one(&old, "managed", 1);
+    drop(old);
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+
+    let dest = f.dest();
+    let memory = count(&dest, "SELECT id FROM memories WHERE content='managed'");
+    let revision = count(
+        &dest,
+        "SELECT revision FROM memories WHERE content='managed'",
+    );
+    // Choosing a file changes the mapping, not the memory's text or revision.
+    dest.execute(
+        "INSERT INTO memory_verifications(memory_id,file_path,verified_at,mapped_at,mapping_origin)
+         VALUES (?1,'src/ownership.rs',0,2,'mapper')",
+        [memory],
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT revision FROM memories WHERE content='managed'"
+        ),
+        revision
+    );
+
+    ask(&engine, "give_up").await;
+    let status = run(&engine).await;
+    assert_eq!(status["state"], "given_up", "{status}");
+    assert_eq!(
+        status["left"],
+        json!([{"kind":"memory","reason":"changed_since","count":1}])
+    );
+    assert_eq!(
+        count(&dest, "SELECT id FROM memories WHERE content='managed'"),
+        memory
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memory_verifications WHERE file_path='src/ownership.rs'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn account_classifies_an_identical_existing_primer_as_already_there() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let folder = f.folder("managed");
+    let key = directory_key(&folder);
+    f.bind(&old, "pi", "primer-chat", &folder, &key);
+    let insert = "INSERT INTO primers(project_path,question,answer,created_at,updated_at)
+                  VALUES (?1,'Where is state saved?','In the local database.',1,1)";
+    old.execute(insert, [&key]).unwrap();
+    drop(old);
+    let dest = f.dest();
+    dest.execute(insert, ["pj-managed"]).unwrap();
+    let existing = dest.last_insert_rowid();
+
+    let engine = f.engine();
+    start(&engine).await;
+    let status = run(&engine).await;
+    assert_eq!(status["state"], "ready", "{status}");
+    assert_eq!(tally(&status, "primer"), (1, 0, 1));
+    assert!(status["left"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"kind":"primer","reason":"already_there","count":1})));
+    assert_eq!(count(&dest, "SELECT count(*) FROM primers"), 1);
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT id FROM primers WHERE project_path='pj-managed'"
+        ),
+        existing
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM mc_import_origins WHERE source_table='primers'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn switched_requires_an_unchanged_second_look() {
+    let f = Fixture::new();
+    drop(f.legacy());
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+
+    let refused = request(&engine, "switched", json!({"move_id":ID})).await;
+    assert_eq!(refused.unwrap_err().code, "not_ready");
+    assert_eq!(ask(&engine, "status").await["move"]["state"], "ready");
+    assert_eq!(ask(&engine, "look_again").await["move"]["state"], "ready");
+    assert_eq!(ask(&engine, "switched").await["move"]["state"], "switched");
+}
+
+#[tokio::test]
+async fn restarting_a_cut_off_project_releases_its_deleted_note_and_recopies_the_rest() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let key = f.seed_one(&old, "managed", 1);
+    old.execute(
+        "INSERT INTO notes(type,project_path,content,created_at,updated_at) VALUES
+         ('project',?1,'Remove this copy',1,1),('project',?1,'Keep this knowledge',1,1)",
+        [&key],
+    )
+    .unwrap();
+    drop(old);
+
+    let engine = f.engine();
+    start(&engine).await;
+    advance_to(&f, &engine, "projects").await;
+    let dest = f.dest();
+    let record = state::load(&dest, ID).unwrap().unwrap();
+    // Finish copying personal memories before interrupting the project copy.
+    engine.advance(&record, &mut None).await.unwrap();
+    let mut unit = super::super::units::next_project(&dest, ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unit.key.source, key);
+    unit.state = "copying".into();
+    super::super::units::put(&dest, ID, &unit).unwrap();
+    {
+        let copies = crate::import::copies::Copies::default();
+        let snapshot = copies
+            .take_current("cut-off", &f.old, &f.db)
+            .unwrap()
+            .unwrap();
+        crate::import::project::copy_move_unit(
+            &mut f.dest(),
+            &snapshot,
+            "pj-managed",
+            crate::import::origins::MoveOwner {
+                id: ID,
+                kind: "project",
+                source: &key,
+            },
+        )
+        .unwrap();
+    }
+    // The batches reached disk but the worker did not checkpoint the unit.
+    drop(engine);
+    assert_eq!(count(&dest, "SELECT count(*) FROM notes"), 2);
+    let previous_id = count(
+        &dest,
+        "SELECT id FROM notes WHERE content='Keep this knowledge'",
+    );
+    assert_eq!(
+        dest.execute("DELETE FROM notes WHERE content='Remove this copy'", [])
+            .unwrap(),
+        1
+    );
+
+    let status = run(&f.engine()).await;
+    assert_eq!(status["state"], "ready", "{status}");
+    assert_eq!(tally(&status, "note"), (2, 1, 1));
+    assert!(status["left"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"kind":"note","reason":"already_there","count":1})));
+    assert_eq!(count(&dest, "SELECT count(*) FROM notes"), 1);
+    assert_ne!(
+        count(
+            &dest,
+            "SELECT id FROM notes WHERE content='Keep this knowledge'"
+        ),
+        previous_id
+    );
+}
+
+#[tokio::test]
+async fn second_look_removes_owned_rows_for_a_vanished_project() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let vanished = f.seed_one(&old, "vanished", 1);
+    f.seed_one(&old, "surviving", 2);
+    let insert = "INSERT INTO notes(type,project_path,content,created_at,updated_at)
+                  VALUES ('project',?1,?2,1,1)";
+    old.execute(insert, [&vanished, "An old note"]).unwrap();
+    let dest = f.dest();
+    dest.execute(insert, ["pj-vanished", "An unrelated local note"])
+        .unwrap();
+
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM notes WHERE project_path='pj-vanished'"
+        ),
+        2
+    );
+    let surviving_id = count(
+        &dest,
+        "SELECT id FROM memories WHERE owner_id='pj-surviving'",
+    );
+    old.execute_batch(
+        "DELETE FROM session_projects WHERE session_id='vanished';
+                       DELETE FROM memories WHERE id=1;
+                       DELETE FROM notes WHERE content='An old note';",
+    )
+    .unwrap();
+    drop(old);
+
+    assert_eq!(ask(&engine, "look_again").await["move"]["state"], "running");
+    let status = run(&engine).await;
+    assert_eq!(status["state"], "ready", "{status}");
+    assert_eq!(status["projects"], json!({"done":1,"total":1}));
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memories WHERE owner_id='pj-vanished'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM notes WHERE content='An old note'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM notes WHERE content='An unrelated local note'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT id FROM memories WHERE owner_id='pj-surviving'"
+        ),
+        surviving_id
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM mc_import_origins WHERE namespace='pj-vanished'"
+        ),
+        0
+    );
+}
