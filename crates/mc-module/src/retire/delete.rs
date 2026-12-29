@@ -353,8 +353,9 @@ fn delete_overwriting(
             super::scrub::save(conn, session, &material)
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
-        super::scrub::unclaimed(conn, session, &material)
-            .map_err(|error| format!("finding saved replies with the chat's text: {error}"))?
+        super::scrub::unclaimed(conn, session, &material).map_err(|error| {
+            format!("finding unclaimed second turns with the chat's text: {error}")
+        })?
     };
     hand_back_facts(conn, session, &unclaimed)
         .map_err(|error| format!("handing back facts the chat's second turns hold: {error}"))?;
@@ -536,6 +537,20 @@ fn delete_overwriting(
             },
         )?;
         removed.scrubbed += cleared + unsent + dropped;
+        // A send still active at the first scan could have parked before
+        // its last piece of the chat's material was removed.
+        let unclaimed =
+            super::scrub::unclaimed(conn, session, &material).map_err(|error| error.to_string())?;
+        if !unclaimed.is_empty() {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let given_up =
+                crate::summary::two_pass::turn_two::give_up_unclaimed_keys(&tx, &unclaimed)
+                    .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            given_up.log();
+        }
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
         // later finds its material gone in its own closing transaction.
@@ -691,8 +706,7 @@ fn hand_back_facts(
         |row| row.get(0),
     )?;
     // Nearly every delete finds none, and then takes no write lock for it.
-    // None can appear later: a chat being deleted starts no second turn, and
-    // only an earlier module process leaves unclaimed replies.
+    // A turn that parks later must check its material at the parking write.
     if !held
         && unclaimed.is_empty()
         && turn_two::unclaimed_stages(conn, OF_CHAT, &[&session])?.is_empty()
@@ -701,7 +715,7 @@ fn hand_back_facts(
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let given_up = turn_two::give_up_unclaimed(&tx, OF_CHAT, &[&session])?;
-    let carried = turn_two::give_up_saved(&tx, unclaimed)?;
+    let carried = turn_two::give_up_unclaimed_keys(&tx, unclaimed)?;
     tx.execute(
         &format!(
             "UPDATE memory_pending_facts

@@ -697,14 +697,17 @@ fn select_facts(
     let mut facts: Vec<FactRow> = conn
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
+             JOIN memory_publications p ON p.publication_id = f.publication_id
              WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
+               AND NOT {closed}
                AND f.category IN (SELECT value FROM json_each(?3))
                 AND f.id NOT IN (SELECT value FROM json_each(?4))
                 AND (?5 IS NULL OR EXISTS (SELECT 1 FROM memory_stage_attempts s
                     WHERE s.project_path = f.project_path AND s.publication_id = f.publication_id
                       AND s.stage = 'turn_one' AND s.state = 'published'
                       AND json_extract(s.request_json, '$.agentMemoryOwner') = ?5))
-              ORDER BY f.id"
+               ORDER BY f.id",
+            closed = closed_material::source_closed("p.source_session_id"),
         ))?
         .query_map(
             params![project, publication, tags, resting, agent],
@@ -732,7 +735,7 @@ fn select_facts(
                AND NOT {closed}
              ORDER BY p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
-            closed = mc_db::closed_chats::closed_sql("p.source_session_id"),
+            closed = closed_material::source_closed("p.source_session_id"),
             request =
                 "CASE WHEN json_valid(source.request_json) THEN source.request_json ELSE '{}' END"
         ))?
@@ -1080,9 +1083,11 @@ fn due_items(
          JOIN memories m ON m.id = i.memory_id
             AND m.level = 'project' AND m.owner_id = i.project_path
          WHERE i.project_path = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
-            AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
+             AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
+             AND NOT {closed}
             AND mc_memory_visible(m.category, m.sensitive, ?4)
-         ORDER BY i.enqueue_sequence"
+          ORDER BY i.enqueue_sequence",
+        closed = closed_material::source_closed("i.source_session_id"),
     ))?
     .query_map(
         params![project, watermark, MAX_STAGE2_ATTEMPTS, reader.sql_arg()],
@@ -1332,7 +1337,10 @@ fn close_stage(
         &format!(
             "UPDATE memory_stage_attempts SET state = ?2, {}
               WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
-            stored_text::clear_stage("started_at < ?3")
+            stored_text::clear_stage(&format!(
+                "started_at < ?3 OR {}",
+                payer_rest("memory_stage_attempts")
+            ))
         ),
         params![
             stage,
@@ -2572,10 +2580,15 @@ pub fn reserve(
         if resting.contains(&fact.id) {
             continue;
         }
-        let reserved = tx.execute(
-            "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1 WHERE id = ?2 AND state = 'retryable'",
-            params![stage, fact.id],
-        )?;
+        let reserved = tx
+            .prepare_cached(&format!(
+                "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1
+             WHERE id = ?2 AND state = 'retryable'
+               AND EXISTS (SELECT 1 FROM memory_publications p
+                    WHERE p.publication_id = memory_pending_facts.publication_id AND NOT {})",
+                closed_material::source_closed("p.source_session_id"),
+            ))?
+            .execute(params![stage, fact.id])?;
         if reserved == 1 {
             available.push(fact);
         }
@@ -2897,9 +2910,8 @@ pub fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Hand back the facts of the replies an earlier process saved whose chats
-/// did not come back in time. The module's upkeep asks for it, since the chat
-/// may never do so itself and its project's other chats wait for the facts.
+/// Hand back the facts of saved replies and payer rests whose chats did not
+/// come back in time. Other chats in the project may be waiting for those facts.
 pub fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
     let released = write(db, |tx, _| -> rusqlite::Result<_> {
         let cutoff = unclaimed_before();
@@ -2907,7 +2919,7 @@ pub fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
         // Settling it again would charge its facts for the same interruptions.
         release_earlier_stages(
             tx,
-            earlier_stages(tx)?
+            earlier_stages(tx, cutoff)?
                 .into_iter()
                 .filter(|stage| stage.started_at <= cutoff)
                 .collect(),
@@ -2934,7 +2946,23 @@ pub fn unclaimed_reply(alias: &str) -> String {
     )
 }
 
-/// The saved replies given up, to log after the transaction commits.
+fn payer_rest(alias: &str) -> String {
+    format!(
+        "({alias}.state = 'sending' AND CASE WHEN json_valid({alias}.request_json)
+             THEN json_type({alias}.request_json, '$.payerRest') = 'true' END IS TRUE)"
+    )
+}
+
+/// Sends whose facts can go back without waiting for a runner or a chat.
+pub fn unclaimed_turn(alias: &str) -> String {
+    format!(
+        "({} OR ({alias}.stage = '{STAGE}' AND {alias}.carrier LIKE 'ck-mc:%' AND {}))",
+        unclaimed_reply(alias),
+        payer_rest(alias)
+    )
+}
+
+/// The saved replies and rests given up, to log after the transaction commits.
 pub struct GivenUp(Vec<EarlierRelease>);
 
 impl GivenUp {
@@ -2945,8 +2973,8 @@ impl GivenUp {
     }
 }
 
-/// The stage, chat and project of every saved reply nobody has taken up
-/// ([`unclaimed_reply`]) that holds a fact and that `which` selects: a
+/// The stage, chat and project of every unclaimed turn that holds a fact
+/// and that `which` selects: a
 /// condition on the held fact `memory_pending_facts f` and its stage
 /// `memory_stage_attempts s`, with `params`.
 pub fn unclaimed_stages(
@@ -2958,13 +2986,13 @@ pub fn unclaimed_stages(
         "SELECT DISTINCT s.stage_key, s.session_id, s.project_path
          FROM memory_pending_facts f JOIN memory_stage_attempts s ON s.stage_key = f.reserved_stage_key
          WHERE f.state = 'in_flight' AND {} AND ({which}) ORDER BY s.stage_key",
-        unclaimed_reply("s")
+         unclaimed_turn("s")
     ))?
     .query_map(params, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
     .collect()
 }
 
-/// Give up the saved replies `which` selects ([`unclaimed_stages`]), in the
+/// Give up the unclaimed turns `which` selects ([`unclaimed_stages`]), in the
 /// transaction of the move or before the deletion that takes a chat away. All
 /// facts of such a stage go back to the backlog and none spends an attempt.
 pub fn give_up_unclaimed(
@@ -2978,11 +3006,14 @@ pub fn give_up_unclaimed(
 
 /// [`give_up_unclaimed`] for stages named by key. One that was taken up or
 /// closed since it was found is left alone.
-pub fn give_up_saved(tx: &Transaction<'_>, stages: &[String]) -> rusqlite::Result<GivenUp> {
+pub fn give_up_unclaimed_keys(
+    tx: &Transaction<'_>,
+    stages: &[String],
+) -> rusqlite::Result<GivenUp> {
     let mut find = tx.prepare(&format!(
         "SELECT s.stage_key, s.session_id, s.project_path FROM memory_stage_attempts s
           WHERE s.stage_key = ?1 AND {}",
-        unclaimed_reply("s")
+        unclaimed_turn("s")
     ))?;
     let mut found = Vec::new();
     for stage in stages {
@@ -2994,7 +3025,7 @@ pub fn give_up_saved(tx: &Transaction<'_>, stages: &[String]) -> rusqlite::Resul
     give_up(tx, found)
 }
 
-/// Close the saved replies, each by its stage, chat and project.
+/// Close the unclaimed turns, each by its stage, chat and project.
 fn give_up(
     tx: &Transaction<'_>,
     stages: Vec<(String, String, String)>,
@@ -3035,7 +3066,7 @@ struct EarlierRelease {
 
 fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierRelease>> {
     let cutoff = unclaimed_before();
-    release_earlier_stages(tx, earlier_stages(tx)?, cutoff)
+    release_earlier_stages(tx, earlier_stages(tx, cutoff)?, cutoff)
 }
 
 /// A saved reply whose send started by then is no longer kept for its chat.
@@ -3060,26 +3091,29 @@ struct EarlierStage {
 
 /// The open stages of earlier processes. A request or reply that can't be read
 /// is no reason to fail the module's start: its stage counts as unanswered.
-fn earlier_stages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierStage>> {
-    tx.prepare_cached(
+fn earlier_stages(tx: &Transaction<'_>, cutoff: i64) -> rusqlite::Result<Vec<EarlierStage>> {
+    tx.prepare_cached(&format!(
         "SELECT stage_key, session_id, project_path, started_at,
                 state = 'replied' AND reply_json IS NOT NULL
                   AND CASE WHEN json_valid(request_json)
                            THEN json_type(request_json, ?3) IS NOT NULL ELSE 0 END,
                 CASE WHEN json_valid(request_json) THEN json_extract(request_json, ?4) END
-         FROM memory_stage_attempts
+         FROM memory_stage_attempts s
          WHERE stage = ?1 AND carrier LIKE 'ck-mc:%' AND state IN ('reserved', 'sending', 'replied')
-           AND CASE WHEN json_valid(request_json)
-                    THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
-           AND CASE WHEN json_valid(request_json) THEN json_type(request_json, '$.payerRest') END IS NULL
+           AND CASE WHEN {} THEN
+                 COALESCE(json_extract(request_json, '$.payerWakeAt'), started_at) <= ?5
+               ELSE CASE WHEN json_valid(request_json)
+                      THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2 END
          ORDER BY started_at, stage_key",
-    )?
+        payer_rest("s")
+    ))?
     .query_map(
         params![
             STAGE,
             visibility::process_token(),
             format!("$.{PACK_DIGEST}"),
-            IN_WORK
+            IN_WORK,
+            cutoff,
         ],
         |row| {
             Ok(EarlierStage {
@@ -3365,13 +3399,14 @@ pub fn take_up(db: &ContextDb, stage: &str, row: &StageRow) -> Result<bool, Stri
              SET request_json = json_set(request_json, '$.visibilityProcess', ?2,
                                          '$.visibilityGeneration', ?3,
                                          ?4, COALESCE(json_extract(request_json, ?4), 0) + 1)
-              WHERE stage_key = ?1 AND (state = 'replied' OR
-                 (state = 'sending' AND json_type(request_json, '$.payerRest') IS NOT NULL))",
+              WHERE stage_key = ?1 AND state = 'replied'
+                AND json_extract(request_json, '$.visibilityProcess') IS ?5",
             params![
                 stage,
                 visibility::process_token(),
                 visibility::generation() as i64,
-                TAKEN_UP
+                TAKEN_UP,
+                row.request["visibilityProcess"].as_str(),
             ],
         )
     })
@@ -3460,21 +3495,21 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
 }
 
 fn mark_payer_rest(
-    db: &ContextDb,
+    tx: &Transaction<'_>,
     stage: &str,
     ids: &crate::summary::payer::SendIds,
-) -> Result<(), String> {
-    write(db, |tx, _| {
-        tx.execute(
-            "UPDATE memory_stage_attempts
+) -> rusqlite::Result<()> {
+    let marked = tx.execute(
+        "UPDATE memory_stage_attempts
          SET request_json = json_set(request_json, '$.payerRest', json('true'),
              '$.payerRunId', ?2, '$.transportSendId', ?3)
          WHERE stage_key = ?1 AND state = 'sending'",
-            params![stage, ids.run, ids.send],
-        )
-    })
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+        params![stage, ids.run, ids.send],
+    )?;
+    if marked == 1 && closed_material::cannot_park(tx, stage)? {
+        revoke_in(tx, stage, None)?;
+    }
+    Ok(())
 }
 
 fn payer_exit(
@@ -3483,13 +3518,22 @@ fn payer_exit(
     owner: &SessionRef,
     exit: &crate::summary::payer::Exit,
 ) -> Result<Option<AccountWait>, String> {
+    write(db, |tx, _| payer_exit_in(tx, stage, owner, exit)).map_err(|error| error.to_string())
+}
+
+fn payer_exit_in(
+    tx: &Transaction<'_>,
+    stage: &str,
+    owner: &SessionRef,
+    exit: &crate::summary::payer::Exit,
+) -> rusqlite::Result<Option<AccountWait>> {
     use crate::summary::payer::Exit;
     let ids = exit.ids();
     match exit {
         Exit::Held { code, .. } => {
             tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %owner.session,
                 run_id = ids.run.as_deref().unwrap_or(""), "ck-mc: turn two: held for its payer");
-            revoke_for_account(db, stage)?;
+            revoke_in(tx, stage, Some("$.itemsHeldForAccount"))?;
             Ok((*code == crate::summary::payer::PENDING).then(|| {
                 run::runner_wait(
                     code,
@@ -3499,10 +3543,9 @@ fn payer_exit(
             }))
         }
         Exit::Unreachable { changed, .. } => {
-            mark_payer_rest(db, stage, ids)?;
+            mark_payer_rest(tx, stage, ids)?;
             if *changed {
-                charge_stage(db, stage, "payer_changed", "expired")
-                    .map_err(|error| error.to_string())?;
+                charge_stage_in(tx, stage, "payer_changed", "expired")?;
             }
             tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %owner.session,
                 run_id = ids.run.as_deref().unwrap_or(""), state = if *changed { "lost" } else { "resting" },
@@ -3577,11 +3620,15 @@ async fn recover_one<C: RunnerClient>(
             return Ok(None);
         }
     }
-    if earlier {
+    if earlier && !payer_rest {
         if !take_up(db, stage, &row).map_err(Unrecovered::Unverified)? {
             return Ok(None);
         }
         row = read()?;
+    } else if earlier {
+        // A wake reads under the current pack but owns nothing until its
+        // reply is written. Another process can still give the rest up.
+        row.request["visibilityGeneration"] = json!(visibility::generation());
     }
     let expected = Expected::from_request(&row.request);
     let refusal = LIVE_PACK
@@ -3600,7 +3647,22 @@ async fn recover_one<C: RunnerClient>(
         None => row.reply.is_none(),
     };
     if stale || refusal == Some(CHANGED) {
-        release_on_pack_change(db, stage, &row.session, None)?;
+        if payer_rest {
+            let rest = PayerRest::of(stage, &row);
+            let released = write(db, |tx, _| {
+                if rest.still_resting(tx)? {
+                    release_changed_pack(tx, stage)
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            if let Some(facts) = released {
+                log_release(&row.session, facts, RELEASED_ON_PACK_CHANGE);
+            }
+        } else {
+            release_on_pack_change(db, stage, &row.session, None)?;
+        }
         return Ok(None);
     }
     if refusal.is_some() {
@@ -3618,6 +3680,10 @@ async fn recover_one<C: RunnerClient>(
     let Some(mut carrier) =
         Carrier::from_stage(&row, job.project_root.clone(), job.continuation.keep_child)
     else {
+        if payer_rest {
+            // Upkeep can release a rest whose runner cannot be addressed.
+            return Ok(None);
+        }
         let reason = if crate::memory_writes::now_ms() - row.started_at >= UNREACHABLE_MAX_AGE_MS {
             Some("carrier_unreachable")
         } else if row.reply.is_none() {
@@ -3679,6 +3745,140 @@ fn child_reattach_refusal(
     )
 }
 
+struct PayerRest<'a> {
+    stage: &'a str,
+    send: &'a str,
+}
+
+impl<'a> PayerRest<'a> {
+    fn of(stage: &'a str, row: &'a StageRow) -> Self {
+        Self {
+            stage,
+            send: row.request["transportSendId"].as_str().unwrap_or(stage),
+        }
+    }
+
+    fn condition() -> String {
+        format!("stage_key = ?1 AND {} AND COALESCE(json_extract(request_json, '$.transportSendId'), stage_key) = ?2",
+            payer_rest("memory_stage_attempts"))
+    }
+
+    fn still_resting(&self, tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+        tx.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM memory_stage_attempts WHERE {})",
+            Self::condition()
+        ))?
+        .query_row(params![self.stage, self.send], |r| r.get(0))
+    }
+
+    fn touch(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        Ok(conn.prepare_cached(&format!(
+            "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.payerWakeAt', ?3) WHERE {}",
+            Self::condition(),
+        ))?.execute(params![self.stage, self.send, mc_base::wall_clock::app_read_ms() as i64])? == 1)
+    }
+}
+
+enum PayerWake {
+    Replied,
+    Waiting(Option<AccountWait>),
+    LostRace,
+}
+
+async fn wake_payer<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    rest: PayerRest<'_>,
+    row: &StageRow,
+    carrier: &Carrier,
+) -> Result<PayerWake, Unrecovered> {
+    let unverified = |error: rusqlite::Error| Unrecovered::Unverified(error.to_string());
+    if !db
+        .with_connection(|conn| rest.touch(conn))
+        .map_err(unverified)?
+    {
+        return Ok(PayerWake::LostRace);
+    }
+    let child = carrier.child(&carrier.child);
+    let ids =
+        crate::summary::payer::SendIds::new(&child, rest.send, row.request["payerRunId"].as_str());
+    tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %carrier.owner,
+        run_id = ids.run.as_deref().unwrap_or(""), "ck-mc: turn two: waking a run waiting for its payer");
+    let recovered = crate::summary::payer::wake(client, &child, ids, None).await;
+    let (wake, released) = write(db, |tx, current| -> rusqlite::Result<_> {
+        // Reading a runner is not a claim. Only a reply to the same rest
+        // can win, under the write lock that also lets a move or delete win.
+        if !rest.still_resting(tx)? {
+            return Ok((PayerWake::LostRace, None));
+        }
+        let stage = rest.stage;
+        let crate::summary::payer::Read::Finished(result) = recovered else {
+            let crate::summary::payer::Read::Exit(exit) = recovered else {
+                unreachable!()
+            };
+            return Ok((
+                PayerWake::Waiting(payer_exit_in(tx, stage, &carrier.owner_key(), &exit)?),
+                None,
+            ));
+        };
+        if closed_material::cannot_park(tx, stage)? {
+            revoke_in(tx, stage, None)?;
+            return Ok((PayerWake::Waiting(None), None));
+        }
+        let expected = Expected::from_request(&row.request);
+        let generation = row.request["visibilityGeneration"]
+            .as_u64()
+            .unwrap_or_default();
+        if let Some(reason) = stamp_refusal(
+            current,
+            &expected,
+            row.request[READER_DIGEST].as_str(),
+            generation,
+        ) {
+            let released = release_changed_pack(tx, stage)?.map(|facts| (reason, facts));
+            return Ok((PayerWake::Waiting(None), released));
+        }
+        tx.execute(
+            "UPDATE memory_stage_attempts SET request_json = json_set(
+                 json_remove(request_json, '$.payerRest', '$.payerWakeAt'),
+                 '$.visibilityProcess', ?2, '$.visibilityGeneration', ?3,
+                 ?4, COALESCE(json_extract(request_json, ?4), 0)
+                     + (json_extract(request_json, '$.visibilityProcess') IS NOT ?2))
+             WHERE stage_key = ?1",
+            params![
+                stage,
+                visibility::process_token(),
+                generation as i64,
+                TAKEN_UP
+            ],
+        )?;
+        record_reply(
+            tx,
+            stage,
+            carrier,
+            &run::Reply {
+                length_capped: result.finish
+                    == Some(cortexkit_role_llm_runner::finish::Finish::Length),
+                steps: result.usage.as_ref().map(|usage| usage.steps),
+                text: result
+                    .final_message
+                    .map(|message| message.text)
+                    .unwrap_or_default(),
+            },
+        )?;
+        Ok((PayerWake::Replied, None))
+    })
+    .map_err(unverified)?;
+    if let Some((reason, facts)) = released {
+        log_pack_release(carrier, reason, facts);
+    }
+    if matches!(wake, PayerWake::LostRace) {
+        tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %carrier.owner,
+            stage = %rest.stage, "ck-mc: turn two: ignoring a payer wake after the rest ended");
+    }
+    Ok(wake)
+}
+
 async fn reattach<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
@@ -3692,13 +3892,14 @@ async fn reattach<C: RunnerClient>(
         return Ok(None);
     }
     let expected = Expected::from_request(&row.request);
-    if row.reply.is_none() {
-        let payer_rest = row.request["payerRest"].as_bool() == Some(true);
-        if let Some(reason) = (!payer_rest)
-            .then(|| child_reattach_refusal(db, stage))
-            .transpose()?
-            .flatten()
-        {
+    if row.state == "sending" && row.request["payerRest"].as_bool() == Some(true) {
+        match wake_payer(client, db, PayerRest::of(stage, row), row, &carrier).await? {
+            PayerWake::Replied => {}
+            PayerWake::Waiting(wait) => return Ok(wait),
+            PayerWake::LostRace => return Ok(None),
+        }
+    } else if row.reply.is_none() {
+        if let Some(reason) = child_reattach_refusal(db, stage)? {
             give_up(reason, "expired")?;
             return Ok(None);
         }
@@ -3720,37 +3921,22 @@ async fn reattach<C: RunnerClient>(
         fence.record = Some(&record);
         fence.reattach = true;
         let send_id = row.request["transportSendId"].as_str().unwrap_or(stage);
-        let result = if payer_rest {
-            let child = carrier.child(&carrier.child);
-            let ids = crate::summary::payer::SendIds::new(
-                &child,
+        let result = carrier
+            .send_guarded(
+                client,
+                db,
+                carrier.child(&carrier.child),
                 send_id,
-                row.request["payerRunId"].as_str(),
-            );
-            tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %carrier.owner,
-                run_id = ids.run.as_deref().unwrap_or(""), "ck-mc: turn two: waking a run waiting for its payer");
-            let recovered = crate::summary::payer::wake(client, &child, ids, None).await;
-            run::payer_reply(recovered, &mut None)
-                .and_then(|ended| ended.completed().map_err(run::CallError::from))
-                .map_err(|error| error.into_summary(SendKind::TurnTwo))
-        } else {
-            carrier
-                .send_guarded(
-                    client,
-                    db,
-                    carrier.child(&carrier.child),
-                    send_id,
-                    FollowUp {
-                        text: &prompt,
-                        scoring_only: row.request["factAttempts"]
-                            .as_object()
-                            .is_some_and(|facts| facts.is_empty()),
-                    },
-                    &system,
-                    Some(fence),
-                )
-                .await
-        };
+                FollowUp {
+                    text: &prompt,
+                    scoring_only: row.request["factAttempts"]
+                        .as_object()
+                        .is_some_and(|facts| facts.is_empty()),
+                },
+                &system,
+                Some(fence),
+            )
+            .await;
         match result.map_err(SummaryError::split_stop) {
             Ok(reply) => {
                 if accept_reply(db, stage, &carrier, &reply, &expected, digest, generation)?

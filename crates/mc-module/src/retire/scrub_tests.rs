@@ -9,6 +9,151 @@ use super::fixture_tests::{seed_session, store, GONE, HARNESS, OTHER, PROJECT};
 use crate::retire::delete::{delete_session, interrupt};
 use crate::retire::scrub::after_close;
 
+const BACKLOG: &str = "Backlog marker: local change notes go under Planning.";
+
+async fn payer_rest_with_backlog() -> (
+    tempfile::TempDir,
+    crate::context_db::ContextDb,
+    crate::summary::two_pass::turn_two::Job,
+) {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    use crate::summary::two_pass::turn_two::{run, test_support::store_with_candidates, Outcome};
+    use cortexkit_role_llm_runner::run::{RunError, RunResult};
+    let (dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE memory_publications SET commit_order = 2;
+            INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+              VALUES ('earlier','project','ses_retired',1,1);
+            INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+              VALUES ('first','project','earlier',1,'turn_one','ses_retired','pi','ck-mc:runner','published','{}',1);
+            INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+              SELECT 'kept-first',project_path,publication_id,1,'turn_one',source_session_id,'pi','ck-mc:runner','published','{}',2
+              FROM memory_publications WHERE publication_id <> 'earlier';").unwrap();
+        conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+                      VALUES ('project','earlier',0,'CONSTRAINTS',?1)", [BACKLOG]).unwrap();
+    });
+    let ended = RunResult::new("run", "error").with_error(RunError::new(
+        "permanent",
+        "the parent scope ended",
+        crate::summary::payer::ENDED,
+    ));
+    let client = Client::new(vec![active()], vec![ended]);
+    assert_eq!(run(&client, &db, &job).await, Outcome::InFlight);
+    db.with_connection(|conn| {
+        let held: i64 = conn.query_row(
+            "SELECT count(*) FROM memory_stage_attempts WHERE state='sending'
+             AND json_extract(request_json, '$.payerRest')=1 AND instr(json_extract(request_json, '$.prompt'), ?1)>0",
+             [BACKLOG], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(held, 1);
+    });
+    (dir, db, job)
+}
+
+fn assert_rest_closed(conn: &Connection) {
+    let state: (String, Option<String>, String) = conn.query_row(
+        "SELECT state, json_extract(request_json,'$.prompt'), json_extract(request_json,'$.transportSendId')
+         FROM memory_stage_attempts WHERE stage='turn_two'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!((state.0.as_str(), state.1), ("released_at_restart", None));
+    assert!(!state.2.is_empty());
+    let kept: String = conn
+        .query_row(
+            "SELECT state FROM memory_stage_attempts WHERE stage_key='kept-first'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "published");
+    let survivors: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory_pending_facts WHERE publication_id <> 'earlier'
+         AND state='retryable' AND reserved_stage_key IS NULL AND fact_attempts=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(survivors, 2);
+}
+
+#[tokio::test]
+async fn deleting_a_chat_closes_a_foreign_rest_and_can_resume_after_hand_back() {
+    let (_dir, db, job) = payer_rest_with_backlog().await;
+    let gone_fact = db.with_connection(|conn| {
+        conn.execute("INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES (?1,'retired','deleting',1)", [GONE]).unwrap();
+        // Force a failure at the pending-fact write, after the hand-back.
+        conn.execute_batch("CREATE TEMP TRIGGER stop_delete BEFORE DELETE ON memory_pending_facts
+                            BEGIN SELECT RAISE(ABORT, 'cut after hand-back'); END;").unwrap();
+        let error = delete_session(conn, everything(HARNESS, GONE)).unwrap_err();
+        assert!(error.contains("cut after hand-back"), "{error}");
+        assert_rest_closed(conn);
+        let fact: i64 = conn.query_row("SELECT id FROM memory_pending_facts WHERE content=?1", [BACKLOG], |r| r.get(0)).unwrap();
+        conn.execute_batch("DROP TRIGGER stop_delete;").unwrap();
+        fact
+    });
+    assert!(crate::summary::two_pass::turn_two::turn_facts(&db, &job)
+        .unwrap()
+        .iter()
+        .all(|fact| fact.id != gone_fact));
+    db.with_connection(|conn| {
+        delete_session(conn, everything(HARNESS, GONE)).unwrap();
+        assert_rest_closed(conn);
+        let fact: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memory_pending_facts WHERE content=?1",
+                [BACKLOG],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 0);
+    });
+}
+
+#[cfg(feature = "agent-data")]
+#[tokio::test]
+async fn moving_a_chat_releases_the_foreign_rest_and_takes_its_fact() {
+    use crate::agent_data::{busy, source};
+    use cortexkit_role_compaction::read::SessionRef;
+    let (_dir, db, _) = payer_rest_with_backlog().await;
+    db.with_connection(|conn| {
+        assert_eq!(busy::held_fact_on(conn, HARNESS, GONE).unwrap(), None);
+        let key = "agent-data:cut";
+        let session = SessionRef::new("runner", HARNESS, GONE);
+        assert_eq!(source::reserve(conn, &session, key).unwrap().unwrap(), 1);
+        assert_rest_closed(conn);
+        let fact: (String, i64, Option<String>) = conn.query_row(
+            "SELECT state, fact_attempts, reserved_stage_key FROM memory_pending_facts WHERE content=?1", [BACKLOG],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).unwrap();
+        assert_eq!(fact, ("in_flight".into(), 0, Some(key.into())));
+    });
+}
+
+#[tokio::test]
+async fn deleting_finds_a_rest_that_parked_after_the_hand_back() {
+    let (_dir, db, _) = payer_rest_with_backlog().await;
+    db.with_connection(|conn| {
+        conn.execute("UPDATE memory_stage_attempts SET request_json=json_remove(request_json, '$.payerRest') WHERE stage='turn_two'", []).unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER late_rest BEFORE DELETE ON memory_pending_facts
+                            BEGIN UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.payerRest', json('true'))
+                                  WHERE stage='turn_two'; END;").unwrap();
+        delete_session(conn, everything(HARNESS, GONE)).unwrap();
+        assert_rest_closed(conn);
+    });
+}
+
+#[test]
+fn deleting_closes_a_rest_that_only_carried_an_excerpt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    stage(&conn, "excerpt", "sending", &[], &[item(&conn, GONE)]);
+    conn.execute("UPDATE memory_stage_attempts SET carrier='ck-mc:runner',
+                  request_json=json_set(request_json, '$.payerRest', json('true')) WHERE stage_key='excerpt'", []).unwrap();
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    assert!(raw(&conn, "excerpt").ends_with("released_at_restart"));
+    assert_eq!(stage_row(&conn, "excerpt").0["prompt"], Value::Null);
+}
+
 fn fact(conn: &Connection, session: &str) -> i64 {
     conn.query_row(
         "SELECT MIN(id) FROM memory_pending_facts WHERE publication_id = 'pub-' || ?1",

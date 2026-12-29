@@ -163,7 +163,7 @@ const COMMITTED: &str = "SELECT p.publication_id FROM memory_publications p
 
 /// Of the facts of the session's committed publications ([`COMMITTED`]), the
 /// first one, in backlog order, held in flight by anything but a move or a
-/// saved reply nobody has taken up.
+/// second turn waiting for its chat to come back.
 fn held_fact_sql() -> String {
     format!(
         "SELECT f.publication_id, f.fact_index, f.reserved_stage_key, f.project_path
@@ -177,11 +177,11 @@ fn held_fact_sql() -> String {
                            WHERE k.stage_key = f.reserved_stage_key AND {})
          ORDER BY p.commit_order, f.fact_index
          LIMIT 1",
-        turn_two::unclaimed_reply("k")
+        turn_two::unclaimed_turn("k")
     )
 }
 
-/// Give up the saved replies nobody has taken up that hold a fact of the
+/// Give up the unclaimed second turns that hold a fact of the
 /// session, so that a move can take the fact, and the session's own ones that
 /// hold other chats' facts: once it has left, it can't take them up here.
 pub(crate) fn give_up_unclaimed(

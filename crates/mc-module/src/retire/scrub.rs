@@ -227,7 +227,10 @@ pub(crate) fn closed(
     let stages = carriers(
         conn,
         "s.rowid",
-        &format!("s.state NOT IN {OPEN}"),
+        &format!(
+            "s.state NOT IN {OPEN} AND (json_extract(request_json, '$.prompt') IS NOT NULL
+                 OR (json_valid(reply_json) AND json_extract(reply_json, '$.text') IS NOT NULL))"
+        ),
         session,
         material,
     )?;
@@ -247,10 +250,9 @@ pub(crate) fn closed(
     Ok((stages, checks))
 }
 
-/// The replies an earlier module process saved for other sessions, which
-/// nobody has taken up and which carried one of the material's facts or
-/// items. A reply can carry a session's excerpt and hold none of its facts,
-/// or carry a fact that was settled long ago.
+/// The saved replies and payer rests of other sessions that carried the
+/// material. A request can carry an excerpt and hold none of the chat's
+/// facts, or carry a fact that was settled long ago.
 pub(crate) fn unclaimed(
     conn: &Connection,
     session: &str,
@@ -262,15 +264,14 @@ pub(crate) fn unclaimed(
     carriers(
         conn,
         "s.stage_key",
-        &crate::summary::two_pass::turn_two::unclaimed_reply("s"),
+        &crate::summary::two_pass::turn_two::unclaimed_turn("s"),
         session,
         material,
     )
 }
 
 /// `column` of the second-turn stages `s` of other sessions that `which`
-/// selects, that still have their text, and that carried one of the
-/// material's facts or items.
+/// selects and that carried one of the material's facts or items.
 fn carriers<T: rusqlite::types::FromSql>(
     conn: &Connection,
     column: &str,
@@ -290,9 +291,7 @@ fn carriers<T: rusqlite::types::FromSql>(
           WHERE stage = 'turn_two' AND {which}
             AND session_id <> ?1
             AND project_path IN (SELECT value FROM json_each(?2))
-            AND json_valid(request_json)
-            AND (json_extract(request_json, '$.prompt') IS NOT NULL
-                 OR (json_valid(reply_json) AND json_extract(reply_json, '$.text') IS NOT NULL))"
+            AND json_valid(request_json)"
     ))?;
     let mut rows = statement.query(params![session, projects])?;
     while let Some(row) = rows.next()? {

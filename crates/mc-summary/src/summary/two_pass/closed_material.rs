@@ -6,6 +6,14 @@ use serde_json::Value;
 /// The states of a second-turn stage that may still be sent or consumed.
 pub const OPEN: &str = "('reserved', 'sending', 'replied')";
 
+pub(super) fn source_closed(column: &str) -> String {
+    format!(
+        "({} OR EXISTS (SELECT 1 FROM project_removal_chats gone
+                WHERE gone.session = {column} AND gone.state = 'started'))",
+        mc_db::closed_chats::closed_sql(column)
+    )
+}
+
 const SCRUB_STAGE: &str = "UPDATE memory_stage_attempts
     SET request_json = CASE WHEN json_valid(request_json)
                             THEN json_replace(request_json, '$.prompt', NULL) ELSE request_json END,
@@ -141,6 +149,24 @@ pub fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Result<bool
 /// Nothing else clears a fact or an excerpt, so a stage that lost neither
 /// is left as it is.
 pub fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
+    if !material_unavailable(conn, stage, false)? {
+        return Ok(false);
+    }
+    conn.execute(&format!("{SCRUB_STAGE} WHERE stage_key = ?1"), [stage])?;
+    Ok(true)
+}
+
+/// A turn can lose its payer after a delete looked for resting sends. Do not
+/// let it park with material that is gone or is still being erased.
+pub(super) fn cannot_park(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
+    material_unavailable(conn, stage, true)
+}
+
+fn material_unavailable(
+    conn: &Connection,
+    stage: &str,
+    include_closed: bool,
+) -> rusqlite::Result<bool> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.factAttempts') END,
@@ -155,35 +181,42 @@ pub fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
         return Ok(false);
     };
     let (facts, items) = carried(facts.as_deref(), items.as_deref(), held.as_deref());
-    let mut lost = false;
+    let fact_available = if include_closed {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM memory_pending_facts f
+                 JOIN memory_publications p ON p.publication_id = f.publication_id
+                 WHERE f.id = ?1 AND NOT {})",
+            source_closed("p.source_session_id")
+        )
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM memory_pending_facts WHERE id = ?1)".to_owned()
+    };
     for fact in facts {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_pending_facts WHERE id = ?1)",
-            [fact],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            lost = true;
-            break;
+        let available: bool = conn
+            .prepare_cached(&fact_available)?
+            .query_row([fact], |row| row.get(0))?;
+        if !available {
+            return Ok(true);
         }
     }
-    if !lost {
-        for item in items {
-            let cleared: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memory_classification_items
-                                WHERE enqueue_sequence = ?1 AND excerpt IS NULL)",
-                [item],
-                |row| row.get(0),
-            )?;
-            if cleared {
-                lost = true;
-                break;
-            }
+    let item_unavailable = if include_closed {
+        format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM memory_classification_items i
+                 WHERE i.enqueue_sequence = ?1 AND i.excerpt IS NOT NULL AND NOT {})",
+            source_closed("i.source_session_id")
+        )
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM memory_classification_items
+                       WHERE enqueue_sequence = ?1 AND excerpt IS NULL)"
+            .to_owned()
+    };
+    for item in items {
+        let unavailable: bool = conn
+            .prepare_cached(&item_unavailable)?
+            .query_row([item], |row| row.get(0))?;
+        if unavailable {
+            return Ok(true);
         }
     }
-    if !lost {
-        return Ok(false);
-    }
-    conn.execute(&format!("{SCRUB_STAGE} WHERE stage_key = ?1"), [stage])?;
-    Ok(true)
+    Ok(false)
 }

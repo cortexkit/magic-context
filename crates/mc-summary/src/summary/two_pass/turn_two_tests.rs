@@ -956,6 +956,27 @@ fn due_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
 }
 
 #[test]
+fn a_project_removal_keeps_its_chat_excerpt_out_of_scoring() {
+    let (_dir, db, _) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
+    db.with_connection(|conn| {
+        assert_eq!(
+            due_items(conn, "project", 4, &Reader::default()).unwrap(),
+            [1]
+        );
+        conn.execute(
+            "INSERT INTO project_removal_chats(removal_id,computer,session,state)
+                      VALUES ('removal','local','head','started')",
+            [],
+        )
+        .unwrap();
+        assert!(due_items(conn, "project", 4, &Reader::default())
+            .unwrap()
+            .is_empty());
+    });
+}
+
+#[test]
 fn prompt_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
     let (_dir, db, _job) = store_with_candidates();
     scoring_items_with_moved_memories(&db);
@@ -1825,6 +1846,225 @@ async fn payer_second_turn_rests_on_its_ids_and_only_setup_reads_it_after_restar
     assert_eq!(*after.reads.lock().unwrap(), ["run"]);
     assert!(after.sends.lock().unwrap().is_empty());
     assert_recovery_applied_once(&db);
+}
+
+async fn park_second_turn(db: &ContextDb, job: &Job) -> String {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    let client = Client::new(vec![active()], vec![payer_ended()]);
+    assert_eq!(run(&client, db, job).await, Outcome::InFlight);
+    db.with_connection(|conn| conn.query_row(
+        "SELECT stage_key FROM memory_stage_attempts WHERE stage='turn_two' AND json_extract(request_json, '$.payerRest')=1",
+        [], |r| r.get(0),
+    ).unwrap())
+}
+
+fn payer_ended() -> cortexkit_role_llm_runner::run::RunResult {
+    use cortexkit_role_llm_runner::run::{RunError, RunResult};
+    RunResult::new("run", "error").with_error(RunError::new(
+        "permanent",
+        "the parent scope ended",
+        crate::summary::payer::ENDED,
+    ))
+}
+
+#[tokio::test]
+async fn upkeep_releases_an_old_payer_rest_with_the_restart_charge() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at=1,
+                      request_json = json_set(request_json, ?2, ?3) WHERE stage_key=?1",
+            params![stage, TAKEN_UP, FREE_RESTARTS],
+        )
+        .unwrap();
+    });
+    release_unclaimed(&db).unwrap();
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("retryable".into(), 1, None); 2],
+            vec![RELEASED_AT_RESTART.into()]
+        )
+    );
+    assert_eq!(only_stage(&db).request["prompt"], Value::Null);
+    release_unclaimed(&db).unwrap();
+    assert_eq!(ledger(&db).0, vec![("retryable".into(), 1, None); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_protects_an_old_rest_from_age_but_not_from_a_move_or_delete() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at=1 WHERE stage_key=?1",
+            [&stage],
+        )
+        .unwrap();
+    });
+    let mut client = Client::new(vec![active()], vec![completed("unused reply")]);
+    client.hold_result = true;
+    let pending = PAYER_WAKE.scope((), recover(&client, &db, &job));
+    tokio::pin!(pending);
+    tokio::select! { biased;
+        _ = client.read_started.notified() => {},
+        result = &mut pending => panic!("expected a pending read, got {result:?}"),
+    }
+    release_unclaimed(&db).unwrap();
+    assert_eq!(only_stage(&db).state, "sending");
+    let mut other_connection = Connection::open(&db.path).unwrap();
+    let tx = other_connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    give_up_unclaimed_keys(&tx, &[stage]).unwrap();
+    tx.commit().unwrap();
+    let closed_request = only_stage(&db).request;
+    client.result_release.notify_one();
+    pending.await.unwrap();
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("retryable".into(), 0, None); 2],
+            vec![RELEASED_AT_RESTART.into()]
+        )
+    );
+    assert!(only_stage(&db).reply.is_none());
+    assert_eq!(only_stage(&db).request, closed_request);
+    assert_eq!(
+        PAYER_WAKE
+            .scope((), recover(&client, &db, &job))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(client.reads.lock().unwrap().len(), 1);
+    assert!(client.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payer_wake_cannot_store_a_reply_for_a_replaced_send() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    let mut client = Client::new(vec![active()], vec![completed("old reply")]);
+    client.hold_result = true;
+    let pending = PAYER_WAKE.scope((), recover(&client, &db, &job));
+    tokio::pin!(pending);
+    tokio::select! { biased;
+        _ = client.read_started.notified() => {},
+        result = &mut pending => panic!("expected a pending read, got {result:?}"),
+    }
+    let other_connection = Connection::open(&db.path).unwrap();
+    other_connection.execute("UPDATE memory_stage_attempts SET request_json=json_set(request_json,'$.transportSendId','replacement') WHERE stage_key=?1", [&stage]).unwrap();
+    client.result_release.notify_one();
+    pending.await.unwrap();
+    let row = only_stage(&db);
+    assert_eq!(row.state, "sending");
+    assert!(row.reply.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_payer_wakes_can_read_but_only_one_can_store_its_reply() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    let row = only_stage(&db);
+    let carrier = Carrier::of(&job);
+    let mut slow = Client::new(vec![active()], vec![completed("second reply")]);
+    slow.hold_result = true;
+    // Both wakes read the same row, as two processes could before either
+    // result arrives. Calling the wake directly bypasses the local guard.
+    let pending = wake_payer(&slow, &db, PayerRest::of(&stage, &row), &row, &carrier);
+    tokio::pin!(pending);
+    tokio::select! { biased;
+        _ = slow.read_started.notified() => {},
+        _ = &mut pending => panic!("expected a pending read"),
+    }
+    let fast = Client::new(vec![active()], vec![completed("first reply")]);
+    assert!(matches!(
+        wake_payer(&fast, &db, PayerRest::of(&stage, &row), &row, &carrier)
+            .await
+            .unwrap(),
+        PayerWake::Replied
+    ));
+    slow.result_release.notify_one();
+    assert!(matches!(pending.await.unwrap(), PayerWake::LostRace));
+    let saved = only_stage(&db);
+    assert_eq!(saved.state, "replied");
+    assert_eq!(saved.reply.unwrap()["text"], "first reply");
+    assert!(saved.request.get("payerRest").is_none());
+}
+
+#[tokio::test]
+async fn taking_up_a_saved_reply_compares_the_last_owner() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    let row = only_stage(&db);
+    let carrier = Carrier::of(&job);
+    let client = Client::new(vec![active()], vec![completed("saved reply")]);
+    assert!(matches!(
+        wake_payer(&client, &db, PayerRest::of(&stage, &row), &row, &carrier)
+            .await
+            .unwrap(),
+        PayerWake::Replied
+    ));
+    db.with_connection(|conn| conn.execute(
+        "UPDATE memory_stage_attempts SET request_json=json_set(request_json, '$.visibilityProcess','past owner') WHERE stage_key=?1",
+        [&stage],
+    )).unwrap();
+    let saved = only_stage(&db);
+    assert!(take_up(&db, &stage, &saved).unwrap());
+    assert!(!take_up(&db, &stage, &saved).unwrap());
+    assert_eq!(only_stage(&db).request["replyTakenUp"], 1);
+}
+
+#[tokio::test]
+async fn a_second_turn_cannot_reserve_a_stale_selection_after_retire_closes_its_chat() {
+    let (_dir, db, job) = store_with_candidates();
+    let facts = turn_facts(&db, &job).unwrap();
+    assert_eq!(facts.len(), 2);
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES ('head','retired','deleting',1)", []).unwrap();
+    });
+    assert!(turn_facts(&db, &job).unwrap().is_empty());
+    assert!(prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        ledger(&db),
+        (vec![("retryable".into(), 0, None); 2], vec![])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_cannot_park_while_its_material_is_being_deleted() {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let mut client = Client::new(vec![active()], vec![payer_ended()]);
+    client.hold_result = true;
+    let pending = run(&client, &db, &job);
+    tokio::pin!(pending);
+    tokio::select! { biased;
+        _ = client.read_started.notified() => {},
+        result = &mut pending => panic!("expected a pending read, got {result:?}"),
+    }
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO retire_chats(session,agent_id,state,state_at) VALUES ('head','retired','deleting',1)", []).unwrap();
+    });
+    client.result_release.notify_one();
+    assert_eq!(pending.await, Outcome::InFlight);
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("retryable".into(), 0, None); 2],
+            vec!["revoked".into()]
+        )
+    );
+    assert_eq!(only_stage(&db).request["prompt"], Value::Null);
 }
 
 async fn fact_check_survives_restart(

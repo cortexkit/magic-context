@@ -1246,9 +1246,8 @@ fn lift(contents: &mut Contents, session: &SessionRef, cut: &str) {
 
 /// In one write transaction: refuse when a second-turn send holds one of
 /// the session's facts, or else reserve its `retryable` facts under `key`.
-/// A saved reply of an earlier module process that no chat has taken up is
-/// given up first, and the facts it held are among those reserved: nobody
-/// works on it, and the chat may never come back to do so.
+/// A saved reply or a payer rest that waits for its chat is given up first,
+/// and the facts it held are among those reserved.
 /// Facts the key already holds stay as they are, so a repeat after a crash
 /// reserves only what the first pass did not.
 pub(crate) fn reserve(
