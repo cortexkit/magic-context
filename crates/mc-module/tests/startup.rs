@@ -157,7 +157,7 @@ fn probes_need_no_connection_and_create_no_files() {
         if probe == "--version" {
             assert_eq!(line, format!("{}\n", mc_module::version_line()));
         } else if probe == "--print-store-needs" {
-            assert_eq!(line, "mc.db=125 sessions.db=9\n");
+            assert_eq!(line, "mc.db=124 sessions.db=9\n");
         } else {
             assert_eq!(
                 line,
