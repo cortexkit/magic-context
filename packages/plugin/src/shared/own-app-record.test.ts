@@ -72,16 +72,34 @@ test.each([
     ["wrong state", { state: "gone" }],
     ["only AFT", { parts: ["aft"] }],
     ["non-array parts", { parts: "magic-context" }],
-    ["invalid part", { parts: ["magic-context", 3] }],
-    ["missing since_ms", { since_ms: undefined }],
-    ["invalid since_ms", { since_ms: "1798560000000" }],
     ["missing until_ms", { until_ms: undefined }],
     ["non-numeric until_ms", { until_ms: String(now + 1) }],
     ["until_ms equal to now", { until_ms: now }],
-    ["until_ms on a permanent record", { state: "new_plugin" }],
 ])("fails open for %s", (_, overrides) => {
     write(pathFor(), JSON.stringify({ ...valid(), ...overrides }));
     expect(read()).toBe("none");
+});
+
+// A later Setup may name more parts or write members this version doesn't know.
+// Refusing its record would leave two plugins managing the same chat.
+test.each([
+    ["a part added later", { parts: ["aft", "magic-context", "something-new"] }],
+    ["a part of another type", { parts: ["magic-context", 3] }],
+    ["no since_ms", { since_ms: undefined }],
+    ["a settings folder it can't compare", { config_dirs: ["relative", 7, "SELF"] }],
+])("still counts with %s", (_, overrides) => {
+    write(
+        pathFor(),
+        JSON.stringify({ ...valid(), ...overrides }).replace('"SELF"', () =>
+            JSON.stringify(configDir),
+        ),
+    );
+    expect(read()).toBe("moving");
+});
+
+test("a time beside a permanent state changes nothing", () => {
+    write(pathFor(), JSON.stringify({ ...valid(), state: "new_plugin", until_ms: 1 }));
+    expect(read()).toBe("new_plugin");
 });
 
 test("accepts the exact ten-minute limit and ignores new members", () => {
