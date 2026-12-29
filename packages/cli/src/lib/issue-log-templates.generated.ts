@@ -1684,6 +1684,7 @@ const TEMPLATE_DATA = [
 "ck-mc: dreamer: open runs were marked interrupted during startup recovery",
 "ck-mc: session: dropped to its saved state after being idle without a job",
 "ck-mc: session: runner refused a view edit naming a part the host omitted",
+"ck-mc: the old Magic Context database cannot be read; starting without it",
 "ck-mc: the session has a recorded move baseline but no local rows to lose",
 "note-nudge: CAS reported success with no plan staged; treating as failure",
 "Pi publication skipped reason=pair_commit_failed; serving managed context",

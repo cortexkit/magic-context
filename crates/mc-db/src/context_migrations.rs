@@ -220,8 +220,12 @@ const MIGRATIONS: &[Migration] = &[
         up: attempt_indexes_124::upgrade,
     },
     Migration {
-        // Retirement and project removal from earlier builds cannot read the move ledger.
-        step: Step::needed(app_move_125::VERSION as u32),
+        step: Step::harmless(
+            app_move_125::VERSION as u32,
+            "Two tables and two nullable columns that stay empty until a move of an old \
+             store starts. That start raises the mark, because older programs cannot \
+             keep the move's ledger when they delete a chat or a project.",
+        ),
         description: "local offline app moves",
         rebuilds_referenced_table: false,
         up: app_move_125::upgrade,

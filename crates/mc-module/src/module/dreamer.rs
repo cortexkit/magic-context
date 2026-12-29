@@ -195,16 +195,23 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let registry = engine.registered_roots();
         let candidates = if let Some(registry) = &registry {
             let folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            // A successful pack read does not turn a registry folder into a
+            // chat folder. Refresh its choice even after recent use ages out.
             std::mem::take(&mut due.recently_used)
                 .into_iter()
-                .filter(|project| {
-                    settings.runs_for(project)
-                        && folders.learned.get(project).is_none_or(|folder| {
-                            folder.awaiting_registry_pack
+                .filter(|project| !folders.learned.contains_key(project))
+                .chain(
+                    folders
+                        .learned
+                        .iter()
+                        .filter(|(project, folder)| {
+                            folder.from_registry
                                 && !registry.for_project(project).contains(&folder.root)
                         })
-                })
-                .collect()
+                        .map(|(project, _)| project.clone()),
+                )
+                .filter(|project| settings.runs_for(project))
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -249,7 +256,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if folders
                     .learned
                     .get(&project)
-                    .is_none_or(|old| old.root != root || old.awaiting_registry_pack)
+                    .is_none_or(|old| old.root != root || old.from_registry)
                 {
                     folders
                         .learned
@@ -267,10 +274,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .learned
                 .iter()
                 .filter(|(project, folder)| {
-                    (!folder.awaiting_registry_pack
+                    (!folder.from_registry
                         || registry
                             .as_ref()
-                            .is_some_and(|roots| roots.for_project(project).contains(&folder.root)))
+                            .map_or(!folder.awaiting_registry_pack, |roots| {
+                                roots.for_project(project).contains(&folder.root)
+                            }))
                         && (!folder.tried
                             || (!folder.usable && !due.scheduled.contains(*project))
                             || due.projects.contains(*project))
@@ -381,10 +390,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 }
 
 impl DreamerFolder {
-    fn new(root: String, awaiting_registry_pack: bool) -> Self {
+    fn new(root: String, from_registry: bool) -> Self {
         Self {
             root,
-            awaiting_registry_pack,
+            from_registry,
+            awaiting_registry_pack: from_registry,
             tried: false,
             usable: false,
             mismatches: 0,

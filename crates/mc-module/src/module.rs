@@ -159,6 +159,7 @@ struct Inner<C> {
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
     setup_count: AtomicUsize,
+    old_database_unreadable: std::sync::OnceLock<bool>,
     /// The chats whose waiting jobs were dropped because their stores could
     /// not be read, and still can't ([`saved_state`]).
     given_up: Mutex<HashSet<SessionRef>>,
@@ -247,6 +248,7 @@ struct DreamerFolders {
 
 struct DreamerFolder {
     root: String,
+    from_registry: bool,
     awaiting_registry_pack: bool,
     tried: bool,
     usable: bool,
@@ -618,6 +620,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
+                old_database_unreadable: std::sync::OnceLock::new(),
                 given_up: Default::default(),
                 refused_reads: Default::default(),
                 summaries_running: Mutex::new(0),
@@ -707,7 +710,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     pub(crate) fn health(&self, bus: Option<&crate::bus::Bus>) -> subc_client_rs::HealthReport {
         let (bus_connected, bus_unreachable) = bus.map(crate::bus::Bus::health).unwrap_or_default();
-        crate::health::Health {
+        let mut report = crate::health::Health {
             context_found_version: self.inner.db.as_ref().map(|db| db.found_schema_version),
             sessions_found_version: self
                 .inner
@@ -732,7 +735,26 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             #[cfg(feature = "memory-replica")]
             replica: self.inner.replica_health.get().cloned(),
         }
-        .report()
+        .report();
+        if self.old_database_is_unreadable() {
+            crate::health::name_unreadable_old_database(&mut report);
+        }
+        report
+    }
+
+    /// Looked at once per process, and again only while it can't be read, so
+    /// that the line goes when the person has repaired or removed the file.
+    fn old_database_is_unreadable(&self) -> bool {
+        let Some(db) = self.inner.db.as_ref() else {
+            return false;
+        };
+        let look = || crate::context_store_startup::old_database_is_unreadable(&db.path);
+        let mut first = false;
+        let at_first = *self.inner.old_database_unreadable.get_or_init(|| {
+            first = true;
+            look()
+        });
+        at_first && (first || look())
     }
 
     /// Where the module's settings come from.

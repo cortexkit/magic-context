@@ -76,6 +76,52 @@ async fn dreamer_run_all_preview_is_read_only_and_refuses_a_running_project() {
 }
 
 #[tokio::test]
+async fn dreamer_run_all_preview_names_the_retry_and_expires_if_its_journal_changes() {
+    let owner = configured();
+    let conn = owner.conn();
+    let (schedule, due): (String, i64) = conn
+        .query_row(
+            "SELECT schedule, next_due_at FROM dream_schedules
+          WHERE owner_id = ?1 AND task = 'swe:classify-memories'",
+            [PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let journal = json!([{"scheduled_run": {
+        "schedule": schedule, "due_at": due - 120_000, "predecessor": null,
+        "holder": "older-writer", "resume_at": due, "disposition": "retry_scheduled",
+    }}])
+    .to_string();
+    conn.execute(
+        "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at,
+                                     ended_at, outcome, input_tokens, batches_json)
+         VALUES ('swe:classify-memories', 'classify-memories', 'project', ?1, 'swe', 1,
+                 2, 'interrupted', 20, ?2)",
+        params![PROJECT, journal],
+    )
+    .unwrap();
+    let prior = conn.last_insert_rowid();
+    let preview = owner.preview(RUN_ALL, project(), json!({})).await.unwrap();
+    assert_eq!(
+        preview["facts"][0]["label"],
+        "Classify memories (continues with remaining budget)"
+    );
+    assert_eq!(preview["facts"][1]["label"], "Shorten memory cues");
+    conn.execute("UPDATE dream_task_runs SET batches_json = json_remove(batches_json, '$[0].scheduled_run.resume_at') WHERE id = ?1", [prior]).unwrap();
+    let stale = owner
+        .run(
+            RUN_ALL,
+            project(),
+            json!({}),
+            preview["version"].as_str().unwrap(),
+            "changed-retry",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale["outcome"], "preview_stale");
+}
+
+#[tokio::test]
 async fn dreamer_run_all_samples_from_the_handler() {
     let owner = configured();
     let described = owner.call("commands.describe", json!({})).await.unwrap();

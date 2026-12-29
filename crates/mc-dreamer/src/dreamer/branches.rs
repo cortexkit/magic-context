@@ -116,10 +116,15 @@ fn place_project_folders(
             continue;
         }
         let (unplaced, folder) = match main_checkout(folder) {
-            Ok(main) if registered_only => roots
-                .iter()
-                .find(|root| Path::new(root) == main)
-                .map_or_else(|| (true, folder.to_owned()), |root| (false, root.into())),
+            // Git and the registry can write one folder differently: with a
+            // symbolic link in it, or on Windows with a `\\?\` in front.
+            Ok(main) if registered_only => {
+                let main = real(&main);
+                roots
+                    .iter()
+                    .find(|root| real(Path::new(root)) == main)
+                    .map_or_else(|| (true, folder.to_owned()), |root| (false, root.into()))
+            }
             Ok(main) => (false, main),
             Err(_) => (true, folder.to_owned()),
         };

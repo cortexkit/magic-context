@@ -93,6 +93,22 @@ async fn account_classifies_an_identical_existing_primer_as_already_there() {
 }
 
 #[tokio::test]
+async fn a_store_without_a_started_move_still_serves_programs_without_the_ledger() {
+    let f = Fixture::new();
+    drop(f.legacy());
+    let needed = || {
+        count(
+            &f.dest(),
+            "SELECT version FROM cortexkit_schema_needed WHERE namespace = 'context'",
+        )
+    };
+    assert_eq!(needed(), 124);
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(needed(), 125);
+}
+
+#[tokio::test]
 async fn switched_requires_an_unchanged_second_look() {
     let f = Fixture::new();
     drop(f.legacy());

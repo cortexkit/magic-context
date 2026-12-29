@@ -57,8 +57,23 @@ fn open_with_boundary_reporting(
     }
 
     if store_file_exists(&previous)? {
-        let version = read_version(&previous)
-            .map_err(|error| format!("ck-mc: cannot read {}: {error}", previous.display()))?;
+        let version = match read_version(&previous) {
+            Ok(version) => version,
+            // Another program is writing. The next start can read it.
+            Err(error) if is_busy(&error) => {
+                return Err(format!(
+                    "ck-mc: cannot read {}: {error}",
+                    previous.display()
+                ))
+            }
+            // A damaged plugin database must not keep somebody from using
+            // CortexKit. The file stays as it is, and the import reads it
+            // again on each request.
+            Err(error) => {
+                tracing::warn!(path = %previous.display(), %error, "ck-mc: the old Magic Context database cannot be read; starting without it");
+                0
+            }
+        };
         if version >= i64::from(FIRST_MODULE_VERSION) {
             adopt(&previous, path, boundary).map_err(|error| {
                 format!(
@@ -74,6 +89,31 @@ fn open_with_boundary_reporting(
 
     tracing::info!(path = %path.display(), "ck-mc: creating mc.db");
     ContextDb::create(path)
+}
+
+fn is_busy(error: &io::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rusqlite::Error>())
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseBusy | DatabaseLocked))
+}
+
+/// Whether the plugin's database beside `module_store` is there but isn't one
+/// SQLite can read. It looks at the first bytes only: a start that has its own
+/// store doesn't open the plugin's, and a health report must stay cheap.
+pub fn old_database_is_unreadable(module_store: &Path) -> bool {
+    use std::io::Read;
+    const MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    let mut start = Vec::with_capacity(MAGIC.len());
+    match fs::File::open(module_store.with_file_name(PREVIOUS_CONTEXT_DB))
+        .and_then(|file| file.take(MAGIC.len() as u64).read_to_end(&mut start))
+    {
+        // SQLite treats an empty file as an empty database.
+        Ok(read) => read > 0 && start != MAGIC,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 fn adopt(old: &Path, new: &Path, boundary: impl Fn(Boundary) -> io::Result<()>) -> io::Result<()> {
@@ -263,7 +303,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_closed_store_with_a_symlinked_filename_is_still_refused() {
+    fn a_closed_store_with_a_symlinked_filename_is_not_adopted() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.db");
         drop(ContextDb::create_for_tests(&target).unwrap());
@@ -272,9 +312,58 @@ mod tests {
         let new = dir.path().join(crate::storage_paths::CONTEXT_DB);
 
         assert!(read_version(&old).is_err());
-        assert!(open(&new).is_err());
-        assert!(!new.exists());
+        let before = fs::read(&target).unwrap();
+        drop(open(&new).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert!(fs::symlink_metadata(&old).unwrap().is_symlink());
         assert!(!sidecar(&target, "-wal").exists());
+    }
+
+    #[test]
+    fn an_unreadable_old_database_neither_stops_the_start_nor_changes() {
+        for content in [&b"not sqlite"[..], b"SQLite format 3\0 cut off", b""] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = dir.path().join(PREVIOUS_CONTEXT_DB);
+            let new = dir.path().join(crate::storage_paths::CONTEXT_DB);
+            fs::write(&old, content).unwrap();
+            for _ in 0..2 {
+                drop(open(&new).unwrap());
+            }
+            assert_eq!(fs::read(&old).unwrap(), content);
+            assert!(!sidecar(&old, "-wal").exists());
+            assert_eq!(
+                old_database_is_unreadable(&new),
+                content == b"not sqlite".as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_old_database_is_read_at_the_next_start() {
+        let busy = io::Error::other(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        let damaged = io::Error::other(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            None,
+        ));
+        assert!(is_busy(&busy));
+        assert!(!is_busy(&damaged));
+        assert!(!is_busy(&io::Error::from(io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    fn only_a_present_file_that_is_no_database_counts_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join(crate::storage_paths::CONTEXT_DB);
+        assert!(!old_database_is_unreadable(&new));
+        let old = dir.path().join(PREVIOUS_CONTEXT_DB);
+        drop(ContextDb::create_for_tests(&old).unwrap());
+        assert!(!old_database_is_unreadable(&new));
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        assert!(old_database_is_unreadable(&new));
     }
 
     #[test]

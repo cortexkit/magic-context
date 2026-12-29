@@ -147,13 +147,20 @@ pub(super) struct Counts {
     pub(super) skipped: u64,
 }
 
+fn all() -> impl Iterator<Item = &'static Table> {
+    const OWN: &[Table] = &[NOTES, PRIMERS, COMMITS, VECTORS];
+    OWN.iter().chain(BOOKKEEPING_HISTORY).chain(DERIVED_STATE)
+}
+
 pub(super) fn destination_key(name: &str) -> Option<&'static str> {
-    [NOTES, PRIMERS, COMMITS, VECTORS]
-        .iter()
-        .chain(BOOKKEEPING_HISTORY)
-        .chain(DERIVED_STATE)
+    all()
         .find(|table| table.name == name)
         .map(|table| table.key)
+}
+
+#[cfg(test)]
+pub(super) fn copied_tables() -> impl Iterator<Item = &'static str> {
+    all().map(|table| table.name)
 }
 
 pub(super) fn copy(

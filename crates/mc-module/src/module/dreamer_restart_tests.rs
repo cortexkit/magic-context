@@ -455,6 +455,66 @@ async fn an_unverified_folder_keeps_its_mismatches_until_the_registry_replaces_i
 }
 
 #[tokio::test]
+async fn a_discovered_project_uses_its_replacement_after_the_first_pack_read() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    let due = f.now + 60_000;
+    f.saved_work(db, due);
+    f.approve();
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(f.fixture.folder_reads(), [f.root()]);
+    assert_eq!(next_due(db), due);
+
+    // Test an aged project without also making unrelated cron slots due.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE session_projects SET updated_at = ?1 WHERE project_path = ?2",
+            params![f.now - DAY * 15, PROJECT],
+        )
+    })
+    .unwrap();
+
+    let replacement = f.fixture.dir.path().join("replacement");
+    std::fs::create_dir(&replacement).unwrap();
+    let replacement = replacement.to_str().unwrap();
+    f.registry(&[(PROJECT, &[(f.root(), false), (replacement, true)])]);
+    f.fixture.folder_reply(f.root(), None);
+    f.round(&module, &engine, due).await;
+
+    assert_eq!(f.fixture.registry_reads(), 2);
+    assert_eq!(f.fixture.folder_reads(), [f.root(), replacement]);
+    f.project_runs(PROJECT, &[replacement]);
+}
+
+#[tokio::test]
+async fn a_chat_in_the_learned_folder_wins_over_the_next_registry_replacement() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    let due = f.now + 60_000;
+    f.saved_work(db, due);
+    f.approve();
+    f.round(&module, &engine, f.now).await;
+    f.fixture.setup(&module).await;
+
+    let replacement = f.fixture.dir.path().join("replacement");
+    std::fs::create_dir(&replacement).unwrap();
+    f.registry(&[(
+        PROJECT,
+        &[(f.root(), false), (replacement.to_str().unwrap(), true)],
+    )]);
+    let before_round = f.fixture.folder_reads().len();
+    f.round(&module, &engine, due).await;
+
+    assert_eq!(f.fixture.registry_reads(), 2);
+    assert_eq!(&f.fixture.folder_reads()[before_round..], [f.root()]);
+    f.project_runs(PROJECT, &[f.root()]);
+}
+
+#[tokio::test]
 async fn a_discovered_projects_answered_pack_makes_a_later_unanswered_read_a_refusal() {
     let f = Restart::new();
     let module = f.fixture.start();

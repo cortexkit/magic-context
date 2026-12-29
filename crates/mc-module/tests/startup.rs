@@ -157,7 +157,7 @@ fn probes_need_no_connection_and_create_no_files() {
         if probe == "--version" {
             assert_eq!(line, format!("{}\n", mc_module::version_line()));
         } else if probe == "--print-store-needs" {
-            assert_eq!(line, "mc.db=125 sessions.db=9\n");
+            assert_eq!(line, "mc.db=124 sessions.db=9\n");
         } else {
             assert_eq!(
                 line,
@@ -456,7 +456,7 @@ fn needed_missing_or_unreadable_marks_leave_ahead_stores_untouched() {
         .contains("store_too_new:"));
 
     for sql in [
-        "UPDATE cortexkit_schema_needed SET version = version + 1",
+        "UPDATE cortexkit_schema_needed SET version = 1000",
         "UPDATE cortexkit_schema_needed SET version = 'unknown'",
         "DELETE FROM cortexkit_schema_needed",
         "DROP TABLE cortexkit_schema_needed",
@@ -610,6 +610,21 @@ fn startup_does_not_create_a_wal_for_a_closed_plugin_store() {
     assert_eq!(std::fs::read(&old).unwrap(), before);
     assert!(!wal.exists());
     assert!(data.join("mc.db").exists());
+}
+
+/// A damaged plugin database once ended every start, and with it the whole
+/// installation of CortexKit.
+#[test]
+fn startup_goes_on_without_a_plugin_store_it_cannot_read() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/cortexkit/magic-context");
+    std::fs::create_dir_all(&data).unwrap();
+    let old = data.join("context.db");
+    std::fs::write(&old, b"not sqlite").unwrap();
+    start_through_store_open(root.path());
+    assert!(data.join("mc.db").exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"not sqlite");
+    assert!(!data.join("context.db-wal").exists());
 }
 
 #[test]

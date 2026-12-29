@@ -286,13 +286,13 @@ pub(super) fn record_order(kind: &str) -> usize {
 }
 
 /// The project each chat belongs to now, by harness and session id; `None`
-/// when its saved states name different ones. With `session`, only the chats
-/// that have this id.
+/// when it has no project or its saved states disagree. With `session`, only
+/// the chats that have this id.
 ///
 /// The project saved by the chat's last Setup wins over `session_projects`,
 /// whose row is written with a chat's summaries: a chat that went on in
-/// another project keeps its old row until its next summary, and one without
-/// a summary has none.
+/// another project or left projects entirely keeps its old row until the
+/// next summary. Only a chat without a saved Setup uses that row.
 fn chat_projects(
     context: &Connection,
     sessions: Option<&Connection>,
@@ -312,18 +312,16 @@ fn chat_projects(
     };
     // A fleet join gives a project a new id in `mc.db` only.
     let joined = crate::legacy_projects::joins::project_aliases(context).unwrap_or_default();
-    let mut saved = BTreeMap::<(String, String), BTreeSet<String>>::new();
+    let mut saved = BTreeMap::<(String, String), BTreeSet<Option<String>>>::new();
     let mut states = sessions.prepare(
-        "SELECT harness, session, project FROM (
-             SELECT harness, session, CASE WHEN json_valid(state)
-                    THEN json_extract(state, '$.setup_scope.project.id') END AS project
-               FROM sessions WHERE ?1 IS NULL OR session = ?1)
-          WHERE project IS NOT NULL",
+        "SELECT harness, session, json_extract(state, '$.setup_scope.project.id')
+           FROM sessions WHERE (?1 IS NULL OR session = ?1)
+            AND CASE WHEN json_valid(state) THEN json_type(state, '$.setup_scope') = 'object' END",
     )?;
     let mut rows = states.query([session])?;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(2)?;
-        let id = joined.get(&id).cloned().unwrap_or(id);
+        let id: Option<String> = row.get(2)?;
+        let id = id.map(|id| joined.get(&id).cloned().unwrap_or(id));
         saved
             .entry((row.get(0)?, row.get(1)?))
             .or_default()
@@ -336,7 +334,7 @@ fn chat_projects(
             continue;
         }
         let mut named = named.into_iter();
-        let only = named.next().filter(|_| named.next().is_none());
+        let only = named.next().filter(|_| named.next().is_none()).flatten();
         projects.insert((harness, session), only);
     }
     Ok(projects)

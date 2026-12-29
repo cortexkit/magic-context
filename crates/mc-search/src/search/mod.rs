@@ -1602,6 +1602,7 @@ pub struct Prepared {
     limit: usize,
     diagnostics: Diagnostics,
     stretches: stretches::Stretches,
+    local_tail: Vec<Hit>,
 }
 
 impl Prepared {
@@ -1622,6 +1623,12 @@ impl Prepared {
         if !scores.is_empty() && scores.len() <= self.pool.len() {
             let depth = self.pool.len();
             let ranked = rerank::order(std::mem::take(&mut self.pool), scores, depth);
+            let mut seen: BTreeSet<_> = ranked.iter().map(rerank::key).collect();
+            let ranked = ranked.into_iter().chain(
+                std::mem::take(&mut self.local_tail)
+                    .into_iter()
+                    .filter(|hit| seen.insert(rerank::key(hit))),
+            );
             self.hits = self.stretches.select(ranked, self.limit);
         }
     }
@@ -1727,9 +1734,17 @@ pub fn prepare_with_project_notes(
     if pool.is_some() {
         stamps.mark("candidates");
     }
+    // Diversify within the first ranked window. Even one wider ranked read
+    // would rescan every match for a common query just to fill an empty slot.
     let stretches = stretches::Stretches::for_results(conn, scope, &request, &hits, &candidates);
-    let mut hits = stretches.select(hits, request.limit());
-    for found in [&mut hits, &mut candidates] {
+    let limit = request.limit();
+    let mut local_tail = if stretches.active() && !candidates.is_empty() {
+        hits.clone()
+    } else {
+        Vec::new()
+    };
+    let mut hits = stretches.select(hits, limit);
+    for found in [&mut hits, &mut candidates, &mut local_tail] {
         summary_words::add_passages(conn, scope.session, request.query, found);
     }
     Ok(Prepared {
@@ -1737,9 +1752,10 @@ pub fn prepare_with_project_notes(
         hits,
         pool: candidates,
         texts,
-        limit: request.limit(),
+        limit,
         diagnostics,
         stretches,
+        local_tail,
     })
 }
 

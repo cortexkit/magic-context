@@ -352,6 +352,15 @@ async fn personal_chat_cannot_supply_a_checkout_for_managed_nightly_pack_lookup(
 
 #[tokio::test]
 async fn personal_fork_does_not_copy_an_agents_attested_summary() {
+    only_own_kind_copies_the_summary(false).await;
+}
+
+#[tokio::test]
+async fn an_agents_fork_does_not_copy_a_personal_summary() {
+    only_own_kind_copies_the_summary(true).await;
+}
+
+async fn only_own_kind_copies_the_summary(personal_origin: bool) {
     use cortexkit_role_compaction::setup::ForkedFrom;
 
     let dir = tempfile::tempdir().unwrap();
@@ -360,7 +369,7 @@ async fn personal_fork_does_not_copy_an_agents_attested_summary() {
         Entry::new(2, "m2", Role::Assistant, 2, vec![]),
     ];
     let boundary = cursor(entries.last().unwrap());
-    let origin = route(dir.path(), "managed-fork-origin", false, ScopeKind::Head);
+    let origin = route(dir.path(), "fork-origin", personal_origin, ScopeKind::Head);
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
     store
         .save(
@@ -394,15 +403,15 @@ async fn personal_fork_does_not_copy_an_agents_attested_summary() {
         "m2",
     ));
     let db = module.context_store().unwrap();
-    for (chat, expected) in [("managed-fork", 1), ("personal-fork", 0)] {
-        let fork = route(dir.path(), chat, expected == 0, ScopeKind::Head);
+    for (chat, personal) in [("managed-fork", false), ("personal-fork", true)] {
+        let fork = route(dir.path(), chat, personal, ScopeKind::Head);
         module.setup(fork.clone(), request.clone()).unwrap();
         module.idle_foreground(&fork.session).await.unwrap();
         let summaries: i64 = db.with_connection(|conn| conn.query_row(
             "SELECT count(*) FROM compartments WHERE session_id = ?1 AND content = 'Private scheduling details'",
             [chat], |row| row.get(0),
         )).unwrap();
-        assert_eq!(summaries, expected, "{chat}");
+        assert_eq!(summaries == 1, personal == personal_origin, "{chat}");
     }
 }
 

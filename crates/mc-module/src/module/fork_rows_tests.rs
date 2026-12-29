@@ -28,7 +28,7 @@ fn shared(through: u64) -> BTreeMap<u64, (String, String)> {
 
 fn copy_through_two(db: &ContextDb) {
     let (origin, fork) = keys();
-    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2), true))
         .unwrap()
         .write(db, &fork)
         .unwrap();
@@ -92,7 +92,7 @@ fn fork_copies_embeddings_only_for_copied_summaries() {
         ).unwrap();
     });
     let plan = db
-        .with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+        .with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2), true))
         .unwrap();
     let embeddings = plan
         .0
@@ -151,7 +151,7 @@ fn fork_rows_recover_between_stores_and_copy_only_the_shared_prefix() {
         summary(conn, 2, 4);
     });
     let copy = || {
-        db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+        db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2), true))
             .unwrap()
             .write(&db, &fork)
             .unwrap()
@@ -192,7 +192,7 @@ fn a_summary_with_an_empty_or_older_id_is_copied_by_its_position() {
         )
         .unwrap();
     });
-    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 3, &shared(3)))
+    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 3, &shared(3), true))
         .unwrap()
         .write(&db, &fork)
         .unwrap();
@@ -219,7 +219,7 @@ fn fork_rows_do_not_copy_a_fact_in_flight_or_its_publication() {
             [],
         ).unwrap();
     });
-    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2), true))
         .unwrap()
         .write(&db, &fork)
         .unwrap();
@@ -254,7 +254,7 @@ fn measure_fork_copy_lock_with_large_shared_prefix() {
     });
     let messages = shared(100_000);
     let plan = db
-        .with_connection(|conn| Rows::read(conn, &origin, &fork, 100_000, &messages))
+        .with_connection(|conn| Rows::read(conn, &origin, &fork, 100_000, &messages, true))
         .unwrap();
     let held = plan.write(&db, &fork).unwrap();
     eprintln!(

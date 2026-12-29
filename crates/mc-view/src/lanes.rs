@@ -630,6 +630,36 @@ fn is_sweepable_notice(entry: &Entry) -> bool {
     entry.role == Role::User && is_unkept_notice(entry) && !has_carried_host_frames(entry)
 }
 
+/// Stop the pressure mark before a call whose result can still arrive. A
+/// call from an interrupted older assistant message must not hold the mark.
+pub fn pressure_bookmark(index: &Index) -> u64 {
+    let entries = index.entries();
+    let unfinished = entries
+        .iter()
+        .rposition(|entry| entry.role == Role::Assistant)
+        .and_then(|at| {
+            // Count only carried parts, including calls with no tag yet.
+            crate::neutral::carried_parts(&entries[at])
+                .position(
+                    |part| matches!(&part.body, PartBody::Tool(tool) if !is_finished(&tool.status)),
+                )
+                .map(|count| (at, count))
+        });
+    let (entry_count, prefix) = unfinished.map_or((entries.len(), None), |(at, count)| {
+        (
+            at,
+            Some(crate::neutral::carried_parts(&entries[at]).take(count)),
+        )
+    });
+    entries[..entry_count]
+        .iter()
+        .flat_map(crate::neutral::carried_parts)
+        .chain(prefix.into_iter().flatten())
+        .filter_map(|part| part.tag)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Drop unprotected tools and notice text that were already present at the
 /// last pressure pass. Without notice marks, notice text can be the person's
 /// own words and is never swept.

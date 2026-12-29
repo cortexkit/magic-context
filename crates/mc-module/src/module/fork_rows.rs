@@ -215,11 +215,17 @@ impl Rows {
         destination: &SessionRef,
         through: u64,
         mids: &BTreeMap<u64, (String, String)>,
+        same_project: bool,
     ) -> Result<Self, String> {
         use rusqlite::types::Value;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut tables = Vec::new();
         for &name in TABLES {
+            // Embeddings are searched under the project that indexed them.
+            // The destination can index its copied summaries in its own project.
+            if name == "compartment_chunk_embeddings" && !same_project {
+                continue;
+            }
             let mut columns = tx
                 .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
                 .and_then(|mut s| {
@@ -269,6 +275,12 @@ impl Rows {
                         "session_id" => value[i] = Value::Text(destination.session.clone()),
                         "harness" => value[i] = Value::Text(destination.harness.clone()),
                         "next_attempt_at" => value[i] = Value::Null,
+                        // These notes are the chat's own, so they follow it.
+                        // Under the old project's name, that project's
+                        // clean-up would take them away again.
+                        "project_path" if name == "notes" && !same_project => {
+                            value[i] = Value::Null;
+                        }
                         "attempts" => value[i] = Value::Integer(0),
                         "start_message_id" | "end_message_id" if name == "compartments" => {
                             let ord = if col == "start_message_id" {

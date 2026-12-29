@@ -135,6 +135,57 @@ async fn restart_manual_retry_sends_only_with_its_remaining_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn run_all_continues_the_interrupted_occurrence_with_its_remaining_budget() {
+    let (_dir, db) = fixture();
+    let settings = Settings {
+        budget_tokens: 21,
+        ..Settings::default()
+    };
+    let engine = restarting_engine("new", &db, &settings);
+    make_due(&db);
+    let now = now_ms();
+    let old = db.with_connection(|conn| {
+        let due = store::due(conn, now).unwrap().remove(0);
+        let old =
+            restart::start_run(conn, &due, KIND, "swe", now, OLD_HOLDER, i32::MAX as u32).unwrap();
+        conn.execute(
+            "UPDATE dream_task_runs SET input_tokens = 20 WHERE id = ?1",
+            [old],
+        )
+        .unwrap();
+        old
+    });
+    assert!(engine.start(&db, now));
+    let retry = engine.run_now_check(&db, PROJECT, KIND, now).unwrap();
+    assert_eq!(retry.retry, Some(old));
+    let approved = engine.run_all_check(&db, &settings, PROJECT, now).unwrap();
+    assert_eq!(approved.tasks.len(), 1);
+    assert_eq!(approved.restarts.len(), 1);
+    assert_eq!(approved.restarts.get(&retry.due.task), Some(&old));
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+        ],
+    ));
+    let (dispatch, fence) = DispatchFence::observe(&client);
+    engine
+        .run_all(&db, &dispatch, &settings, PROJECT, &approved)
+        .unwrap();
+    drop(dispatch);
+    fence.settled(&engine).await;
+
+    let rows = spend(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0.as_deref(), Some("interrupted"), "{rows:?}");
+    assert_eq!(rows[1].0.as_deref(), Some("budget_stopped"), "{rows:?}");
+    assert_eq!(rows[0].2 + rows[1].2, 21, "{rows:?}");
+    assert_eq!(client.children().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn restart_retries_recovery_before_dispatch_or_manual_admission() {
     let (_dir, db) = fixture();
     let settings = Settings::default();
@@ -260,7 +311,7 @@ async fn restart_carries_checkpointed_spend_and_stops_at_the_unbroken_budget() {
                 PROJECT,
                 FOLDER,
                 &profile(),
-                None,
+                DueStart::Scheduled,
             )
             .await;
         })

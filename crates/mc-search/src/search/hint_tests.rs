@@ -48,6 +48,7 @@ fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
                 limit: 3,
                 diagnostics: Diagnostics::default(),
                 stretches: Default::default(),
+                local_tail: Vec::new(),
             },
         );
         let result = ToolResult::new(vec![ContentPart::text(&answer)]);

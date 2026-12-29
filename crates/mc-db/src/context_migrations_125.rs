@@ -47,6 +47,12 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
+/// Keep programs without the ledger away from a store that a move writes to.
+/// Call it in the transaction that starts the move.
+pub fn need_app_move_ledger(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    schema_compat::raise_needed(tx, schema_compat::CONTEXT, VERSION as u32)
+}
+
 fn check(conn: &Connection) -> Result<(), String> {
     let found = live_schema_version(conn).map_err(|error| error.to_string())?;
     if found != VERSION {
@@ -121,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_125_upgraded_and_fresh_match_and_124_refuses_to_serve() {
+    fn migration_125_upgraded_and_fresh_match_and_124_serves_until_a_move_starts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("upgraded.db");
         drop(ContextDb::create(&path).unwrap());
@@ -134,11 +140,32 @@ mod tests {
             .with_connection(|conn| {
                 let version = live_schema_version(conn)?;
                 assert_eq!(version, VERSION);
-                assert_eq!(
-                    schema_compat::compare(conn, schema_compat::CONTEXT, version, 124),
-                    schema_compat::Compatibility::TooNew
-                );
-                Ok::<_, rusqlite::Error>(())
+                let for_124 = |conn: &Connection| {
+                    schema_compat::compare(conn, schema_compat::CONTEXT, version, 124)
+                };
+                assert_eq!(for_124(conn), schema_compat::Compatibility::AheadUsable);
+                // Statements of a 124 program name their columns.
+                conn.execute(
+                    "INSERT INTO mc_import_origins
+                        (namespace, source_table, source_key, destination_key, import_id)
+                     VALUES ('project', 'notes', '1', '5', 'import')",
+                    [],
+                )?;
+                let tx = conn.unchecked_transaction()?;
+                need_app_move_ledger(&tx)?;
+                tx.commit()?;
+                assert_eq!(for_124(conn), schema_compat::Compatibility::TooNew);
+                // A later step's higher mark is never lowered.
+                let tx = conn.unchecked_transaction()?;
+                schema_compat::record_needed(&tx, schema_compat::CONTEXT, 126)?;
+                need_app_move_ledger(&tx)?;
+                let marked: i64 = tx.query_row(
+                    "SELECT version FROM cortexkit_schema_needed WHERE namespace = 'context'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(marked, 126);
+                tx.rollback()
             })
             .unwrap();
     }

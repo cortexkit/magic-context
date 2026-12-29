@@ -488,6 +488,7 @@ thread_local! {
     static RANKED_READS: Cell<usize> = const { Cell::new(0) };
     static MESSAGE_READS: Cell<usize> = const { Cell::new(0) };
     static ROW_LOADS: Cell<usize> = const { Cell::new(0) };
+    static NOTE_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -501,6 +502,9 @@ fn count_reads(event: TraceEvent<'_>) {
     }
     if sql.contains("ORDER BY bm25(message_history_fts)") {
         RANKED_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+    if sql.contains("ready_reason FROM notes") {
+        NOTE_READS.with(|reads| reads.set(reads.get() + 1));
     }
     // FTS5's own read of one stored row, which it makes the first time a
     // query reads a column other than the rowid of a match.
@@ -516,6 +520,7 @@ pub(super) fn reads_during(
 ) -> (usize, usize) {
     RANKED_READS.with(|reads| reads.set(0));
     MESSAGE_READS.with(|reads| reads.set(0));
+    NOTE_READS.with(|reads| reads.set(0));
     conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_reads))
         .unwrap();
     work(conn);
@@ -650,6 +655,13 @@ pub(super) fn scope<'a>(
 #[test]
 fn a_reranked_search_reads_the_message_lane_no_more_than_a_plain_one() {
     let store = Store::new();
+    store._db.with_connection(|conn| {
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30)
+             INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+             SELECT 'mapped','mock',i,2*i-1,2*i,'History','Unrelated',0 FROM n;",
+        ).unwrap();
+    });
     let mut conn = store.read_only();
     let seen = std::collections::BTreeMap::new();
     for (query, ranked) in [
@@ -680,6 +692,42 @@ fn a_reranked_search_reads_the_message_lane_no_more_than_a_plain_one() {
         // and has candidates for the reranker.
         assert_eq!(prepared[0].hits, prepared[1].hits, "{query:?}");
         assert!(!prepared[1].pool.is_empty(), "{query:?}");
+    }
+}
+
+#[test]
+fn a_busy_stretch_reads_history_and_notes_once_with_or_without_reranking() {
+    let store = Store::new();
+    store._db.with_connection(|conn| {
+        for ordinal in (1..=25).chain([50]) {
+            write(conn, "busy", ordinal, "lantern sweep", true);
+        }
+        set_watermark(conn, "busy", 50);
+        conn.execute_batch(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+             VALUES ('busy','mock',1,1,25,'History','Unrelated',0);
+             INSERT INTO notes(session_id,harness,anchor_ordinal,content,created_at,updated_at)
+             VALUES ('busy','mock',50,'lantern sweep',1,1);",
+        ).unwrap();
+    });
+    let mut conn = store.read_only();
+    let seen = std::collections::BTreeMap::new();
+    let input =
+        serde_json::json!({"query": "lantern sweep", "sources": ["message", "note"], "limit": 4});
+    for pool in [None, Some(super::super::rerank::POOL)] {
+        let reads = reads_during(&mut conn, |conn| {
+            let prepared = super::super::prepare(
+                conn,
+                &mut Coverage::default(),
+                &scope("busy", &seen),
+                &input,
+                pool,
+            )
+            .unwrap();
+            assert_eq!(prepared.results(), 3);
+        });
+        assert_eq!(reads, (1, 1), "pool {pool:?}");
+        assert_eq!(NOTE_READS.with(Cell::get), 1, "pool {pool:?}");
     }
 }
 

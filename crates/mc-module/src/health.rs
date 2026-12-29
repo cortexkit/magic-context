@@ -280,6 +280,20 @@ impl Health {
     }
 }
 
+/// The module works without the plugin's old database, so its state stays as
+/// it is. The line tells the person why their old chats aren't offered.
+pub(crate) fn name_unreadable_old_database(report: &mut HealthReport) {
+    let Some(metrics) = report.metrics.as_mut() else {
+        return;
+    };
+    metrics["old_database"] = json!(
+        "The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. The file stays as it is."
+    );
+    if let Some(headline) = metrics["headline"].as_array_mut() {
+        headline.push(json!("old_database"));
+    }
+}
+
 fn outcome(reasons: &[Reason]) -> (HealthStatus, Option<String>, Option<String>) {
     let Some(first) = reasons.iter().min() else {
         return (HealthStatus::Ok, None, None);

@@ -134,6 +134,55 @@ fn messages_from_other_stretches_fill_the_places_freed_by_the_cap() {
 }
 
 #[test]
+fn the_local_window_can_fill_a_slot_behind_the_reranked_pool() {
+    let conn = busy_stretch(7, 40);
+    let seen = BTreeMap::new();
+    let scope = scope(&seen);
+    let input = json!({"query":"lantern sweep", "sources":["message"], "limit":3});
+    let mut prepared = prepare(&conn, &mut Default::default(), &scope, &input, Some(3)).unwrap();
+    assert_eq!(ids(&prepared), ["message:m1", "message:m2", "message:m40"]);
+    assert_eq!(prepared.candidates().len(), 3);
+    assert_eq!(
+        prepared.pool.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["message:m1", "message:m2", "message:m3"]
+    );
+    prepared.reorder(&[0.1, 0.3, 0.2]);
+    assert_eq!(ids(&prepared), ["message:m2", "message:m3", "message:m40"]);
+}
+
+#[test]
+fn a_busy_stretch_can_leave_a_slot_empty_instead_of_rescanning_history() {
+    let conn = busy_stretch(25, 40);
+    let seen = BTreeMap::new();
+    let scope = scope(&seen);
+    let query = |limit| {
+        let input = json!({"query":"lantern sweep", "sources":["message"], "limit":limit});
+        let result = prepare(&conn, &mut Default::default(), &scope, &input, None).unwrap();
+        ids(&result)
+    };
+    assert_eq!(query(3), ["message:m1", "message:m2"]);
+    assert_eq!(query(10), ["message:m1", "message:m2", "message:m40"]);
+}
+
+fn busy_stretch(last: i64, next: i64) -> Connection {
+    let conn = fixture();
+    conn.execute(
+        "DELETE FROM compartments WHERE session_id='main' AND sequence > 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE compartments SET end_message=?1 WHERE session_id='main' AND sequence=1",
+        [last],
+    )
+    .unwrap();
+    for ordinal in (6..=last).chain([next]) {
+        message(&conn, ordinal, "lantern sweep");
+    }
+    conn
+}
+
+#[test]
 fn quoted_messages_can_all_be_returned_from_one_stretch() {
     let conn = fixture();
     let seen = BTreeMap::new();

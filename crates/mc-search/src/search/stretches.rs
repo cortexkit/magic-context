@@ -127,26 +127,32 @@ impl Stretches {
         Self { anchors }
     }
 
-    pub(super) fn select(&self, hits: Vec<Hit>, limit: usize) -> Vec<Hit> {
+    pub(super) fn active(&self) -> bool {
+        !self.anchors.is_empty()
+    }
+
+    fn capped<T: std::borrow::Borrow<Hit>, I: Iterator<Item = T>>(
+        &self,
+        hits: I,
+    ) -> impl Iterator<Item = T> + use<'_, T, I> {
         let mut counts = BTreeMap::new();
-        hits.into_iter()
-            .filter(|hit| {
-                if self.anchors.is_empty() {
-                    return true;
-                }
-                let group = match hit {
-                    Hit::Chunk(chunk) if chunk.message_window && !chunk.detached() => {
-                        Some(Group::Summary((chunk.start, chunk.end)))
-                    }
-                    _ => anchor(hit).and_then(|ordinal| self.anchors.get(&ordinal).copied()),
-                };
-                group.is_none_or(|group| {
-                    let count = counts.entry(group).or_insert(0);
-                    *count += 1;
-                    *count <= 2
-                })
+        hits.filter(move |hit| {
+            let hit = hit.borrow();
+            let group = match hit {
+                Hit::Chunk(chunk) if chunk.message_window && !chunk.detached() => self
+                    .active()
+                    .then_some(Group::Summary((chunk.start, chunk.end))),
+                _ => anchor(hit).and_then(|ordinal| self.anchors.get(&ordinal).copied()),
+            };
+            group.is_none_or(|group| {
+                let count = counts.entry(group).or_insert(0);
+                *count += 1;
+                *count <= 2
             })
-            .take(limit)
-            .collect()
+        })
+    }
+
+    pub(super) fn select(&self, hits: impl IntoIterator<Item = Hit>, limit: usize) -> Vec<Hit> {
+        self.capped(hits.into_iter()).take(limit).collect()
     }
 }

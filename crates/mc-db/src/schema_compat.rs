@@ -56,6 +56,14 @@ impl Step {
             harmless: None,
         }
     }
+
+    /// `reason` says why an older program can serve the store after this step.
+    pub const fn harmless(version: u32, reason: &'static str) -> Self {
+        Self {
+            version,
+            harmless: Some(reason),
+        }
+    }
 }
 
 pub fn log_ahead(store: &str, current: u32, found: i64) {
@@ -85,4 +93,20 @@ pub fn record_needed(
         params![namespace, version],
     )?;
     Ok(())
+}
+
+/// Raise the mark when a harmless step's feature is used for the first time
+/// and its rows need a program that knows them. Never lowers it: a later step
+/// may already need more. Call it in the transaction that writes those rows.
+pub fn raise_needed(
+    tx: &rusqlite::Transaction<'_>,
+    namespace: &str,
+    version: u32,
+) -> rusqlite::Result<()> {
+    let marked = tx.query_row(
+        "SELECT version FROM cortexkit_schema_needed WHERE namespace = ?1",
+        [namespace],
+        |row| row.get::<_, u32>(0),
+    )?;
+    record_needed(tx, namespace, version.max(marked))
 }

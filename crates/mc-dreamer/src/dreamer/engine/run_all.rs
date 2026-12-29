@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// What a preview saw on disk and which project tasks the pack can run.
@@ -6,6 +8,8 @@ pub struct RunAll {
     pub state: Value,
     /// (Schedule id, task kind) in schedule order.
     pub tasks: Vec<(String, String)>,
+    /// Interrupted runs by schedule id. Their due slots and spend carry over.
+    pub restarts: BTreeMap<String, i64>,
 }
 
 impl Engine {
@@ -71,7 +75,24 @@ impl Engine {
         if tasks.is_empty() {
             return Err(RunNowRefused::NotScheduled);
         }
-        Ok(RunAll { state, tasks })
+        let restarts = db
+            .with_connection(|conn| {
+                let mut restarts = BTreeMap::new();
+                for (task, kind) in &tasks {
+                    if let Some(slot) = store::schedule_of(conn, &owner, task)? {
+                        if let Some(prior) = restart::pending_retry(conn, &slot, kind)? {
+                            restarts.insert(task.clone(), prior);
+                        }
+                    }
+                }
+                Ok::<_, rusqlite::Error>(restarts)
+            })
+            .map_err(store_refused)?;
+        Ok(RunAll {
+            state,
+            tasks,
+            restarts,
+        })
     }
 
     pub fn run_all<C: RunnerClient + Router + Send + Sync + 'static>(
@@ -111,6 +132,7 @@ impl Engine {
             }
         };
         tell(db, &owner);
+        let restarts = approved.restarts.clone();
         let (engine, db, client, settings) =
             (self.clone(), db.clone(), client.clone(), settings.clone());
         self.spawn(async move {
@@ -123,6 +145,7 @@ impl Engine {
                     .lock()
                     .expect("dreamer runs")
                     .insert(owner.clone(), due.task.clone());
+                let restart = restarts.get(&due.task).copied();
                 let run = engine.run_due(
                     &db,
                     &*client,
@@ -131,7 +154,7 @@ impl Engine {
                     &owner.owner_id,
                     &root,
                     &profile,
-                    None,
+                    DueStart::RunAll { restart },
                 );
                 crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
             }
@@ -160,7 +183,20 @@ fn make_due(
         return Ok(Err(RunNowRefused::SlotChanged));
     }
     let mut due = Vec::new();
-    for (task, _) in &approved.tasks {
+    for (task, kind) in &approved.tasks {
+        let Some(slot) = store::schedule_of(&tx, owner, task)? else {
+            return Ok(Err(RunNowRefused::SlotChanged));
+        };
+        let pending = restart::pending_retry(&tx, &slot, kind)?;
+        if pending != approved.restarts.get(task).copied() {
+            return Ok(Err(RunNowRefused::SlotChanged));
+        }
+        // The retry journal points at the existing due time. Changing it
+        // would make this run spend from a fresh budget.
+        if pending.is_some() {
+            due.push(slot);
+            continue;
+        }
         if !store::due_at(&tx, owner, task, now)? {
             return Ok(Err(RunNowRefused::SlotChanged));
         }
@@ -171,6 +207,35 @@ fn make_due(
     }
     tx.commit()?;
     Ok(Ok(due))
+}
+
+/// A batch can sit queued while its previous tasks finish. With the owner
+/// lock held, recheck the selected occurrence and predecessor in the same
+/// transaction that records the new run.
+pub(super) fn begin_approved_run(
+    db: &ContextDb,
+    due: &store::Due,
+    kind: &str,
+    profile: &str,
+    writer: (&str, u32),
+    approved_restart: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
+    let run = db.with_connection(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !store::same_slot(&tx, due)?
+            || restart::pending_retry(&tx, due, kind)? != approved_restart
+        {
+            return Ok(None);
+        }
+        let run = restart::start_run_in(&tx, due, kind, profile, now_ms(), writer)?;
+        mc_db::closed_chats::mark_run(&tx, run)?;
+        tx.commit()?;
+        Ok::<_, rusqlite::Error>(Some(run))
+    })?;
+    if run.is_some() {
+        tell(db, &due.owner);
+    }
+    Ok(run)
 }
 
 #[cfg(test)]
@@ -329,6 +394,56 @@ mod tests {
     }
 
     #[test]
+    fn run_all_does_not_start_a_queued_occurrence_with_a_changed_predecessor() {
+        let engine = engine();
+        let settings = settings_with(&["classify-memories"]);
+        let (_dir, db) = setup(&engine, &settings);
+        let (task, kind) = task("classify-memories");
+        let owner = OwnerKey::project(PROJECT);
+        let (prior, resume_at) = db.with_connection(|conn| {
+            let slot = store::schedule_of(conn, &owner, &task).unwrap().unwrap();
+            let journal = json!([{"scheduled_run": {
+                "schedule": slot.schedule, "due_at": slot.next_due_at - 120_000,
+                "predecessor": null, "holder": "older-writer", "resume_at": slot.next_due_at,
+                "disposition": "retry_scheduled",
+            }}])
+            .to_string();
+            conn.execute(
+                "INSERT INTO dream_task_runs(task, kind, level, owner_id, profile, started_at,
+                                            ended_at, outcome, input_tokens, batches_json)
+                 VALUES (?1, ?2, 'project', ?3, 'swe', 1, 2, 'interrupted', 20, ?4)",
+                rusqlite::params![task, kind, PROJECT, journal],
+            )
+            .unwrap();
+            (conn.last_insert_rowid(), slot.next_due_at)
+        });
+        let now = now_ms();
+        let approved = engine.run_all_check(&db, &settings, PROJECT, now).unwrap();
+        assert_eq!(approved.restarts[&task], prior);
+        let slot = db.with_connection(|conn| {
+            let slot = make_due(conn, &owner, &approved, now).unwrap().unwrap().remove(0);
+            assert_eq!(slot.next_due_at, resume_at);
+            // The journal can change without altering the schedule or the latest run id.
+            conn.execute(
+                "UPDATE dream_task_runs SET batches_json = json_remove(batches_json, '$[0].scheduled_run.resume_at')
+                  WHERE id = ?1", [prior],
+            ).unwrap();
+            assert!(store::lock(conn, &owner, "this-writer", &task, now, now + 60_000).unwrap());
+            slot
+        });
+        let run =
+            begin_approved_run(&db, &slot, &kind, "swe", ("this-writer", 1), Some(prior)).unwrap();
+        assert!(run.is_none());
+        db.with_connection(|conn| {
+            let runs: i64 = conn
+                .query_row("SELECT count(*) FROM dream_task_runs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(runs, 1);
+            assert!(store::same_slot(conn, &slot).unwrap());
+        });
+    }
+
+    #[test]
     fn dreamer_run_all_changes_every_due_time_or_none() {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
@@ -342,6 +457,7 @@ mod tests {
             let approved = RunAll {
                 state: state.clone(),
                 tasks: vec![("one".into(), "one".into()), ("two".into(), "two".into())],
+                restarts: BTreeMap::new(),
             };
             conn.execute_batch(
                 "CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON dream_schedules

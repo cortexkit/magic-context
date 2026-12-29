@@ -95,6 +95,27 @@ pub fn append(tx: &Connection, session: &str, gap: Gap) -> rusqlite::Result<()> 
     write(tx, session, &gaps)
 }
 
+/// The entries at the front of `gap` are being written in this transaction.
+/// If the recorded range changed while reading them, don't write those entries.
+pub fn restore_prefix(
+    tx: &Connection,
+    session: &str,
+    gap: Gap,
+    through: u64,
+) -> rusqlite::Result<bool> {
+    let mut gaps = read(tx, session)?;
+    let Some(at) = gaps.iter().position(|held| *held == gap) else {
+        return Ok(false);
+    };
+    if through >= gap.through {
+        gaps.remove(at);
+    } else {
+        gaps[at].first = through + 1;
+    }
+    write(tx, session, &gaps)?;
+    Ok(true)
+}
+
 /// Keep only gaps in the prefix the index still covers.
 pub fn truncate(tx: &Connection, session: &str, from: u64) -> rusqlite::Result<()> {
     let mut gaps = read(tx, session)?;
