@@ -229,7 +229,7 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
     // Schema 122 adds the numbers line and its table. Schema 123 changes the
     // snapshot header and builds a local word index from the moved summaries.
     // Schema 124 changes the header again and adds local marks and indexes.
-    // Schema 125 adds a local compatibility mark and changes the header.
+    // Schema 125 changes the header. Its compatibility mark stays at 124.
     // Keep every line of the original expected output these changes did not affect.
     // A table's line names the table before its rows' count and hash.
     let key = |line: &str| {
