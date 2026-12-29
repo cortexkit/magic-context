@@ -129,7 +129,7 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
     // the runner sends every part, including transcripts with empty rows.
     assert_eq!(
         format!("{:x}", views.finalize()),
-        "2d4ee332d0193e1063ba68db75fde062ca136b5b05d62758f6225335b3015725",
+        "ef56afd55e5fd42e48e680862e2986a27ac6a6a8fc1745a1554668af594701a6",
         "serialized views"
     );
     assert_eq!(

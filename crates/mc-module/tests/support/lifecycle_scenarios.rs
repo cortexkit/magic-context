@@ -191,12 +191,12 @@ async fn retry_state_save(dir: std::path::PathBuf, exits: AppReaderExits) {
         .await;
     let conn = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
     conn.execute_batch("CREATE TRIGGER fail_save BEFORE UPDATE ON sessions BEGIN SELECT RAISE(FAIL, 'save unavailable'); END;").unwrap();
-    runner
+    let refused = runner
         .provider()
         .module()
         .tool(&runner.provider().route, "ctx_reduce", json!({"drop":"3"}))
-        .await
-        .unwrap();
+        .await;
+    assert!(refused.is_err(), "an unsaved mark is not acknowledged");
     runner
         .provider()
         .module()

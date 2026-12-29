@@ -379,7 +379,7 @@ async fn exercise_links(
             5,
             vec![
                 parent("restored-fonso-chat", 2, Some("agent-other"), root),
-                q,
+                q.clone(),
             ],
         )
         .await;
@@ -440,6 +440,8 @@ async fn exercise_links(
     assert_eq!(nightly_bind["project_id"], "pj-nightly");
 
     // Exercise the service's refusal itself, after ck-mc's own requests.
+    // ck-mc has ended the first child's scope, so the refusal needs one that
+    // is still open when its parent comes back with another payer.
     let mut pending_wire =
         initial
             .clone()
@@ -449,27 +451,40 @@ async fn exercise_links(
                 1,
             )));
     pending_wire.scope_ref = "pending-linked-summary".into();
+    let mut repointed = initial.clone();
+    repointed.scope_ref = "repointed-linked-summary".into();
+    let repointed = |epoch| {
+        repointed
+            .clone()
+            .with_parent(Some(subc_protocol::scope::ScopeParent::new(
+                principal(RUNNER),
+                "restored-fonso-chat",
+                epoch,
+            )))
+    };
     let answer = owner
         .scope_apply(
             1_000_000,
-            vec![
-                pending_wire.clone(),
-                initial
-                    .clone()
-                    .with_parent(Some(subc_protocol::scope::ScopeParent::new(
-                        principal(RUNNER),
-                        "restored-fonso-chat",
-                        2,
-                    ))),
-            ],
+            vec![pending_wire.clone(), repointed(2)],
             Vec::new(),
         )
         .await
         .unwrap();
     assert_eq!(answer.results[0].parent_state, Some(ParentState::Pending));
-    assert_eq!(answer.results[1].outcome, ScopeRecordOutcome::Refused);
+    assert_eq!(answer.results[1].parent_state, Some(ParentState::Linked));
+    let first_payer = parent("restored-fonso-chat", 3, Some("agent-example"), root);
+    fixture
+        .runner
+        .sync_scopes(6, vec![first_payer, q.clone()])
+        .await;
+    let answer = owner
+        .scope_apply(1_000_001, vec![repointed(3)], Vec::new())
+        .await
+        .unwrap();
+    let refusal = &answer.results[0];
+    assert_eq!(refusal.outcome, ScopeRecordOutcome::Refused);
     assert_eq!(
-        answer.results[1].code.as_deref(),
+        refusal.code.as_deref(),
         Some("scope_billing_identity_changed")
     );
     let pending_selector = ScopeSelector::new(principal(OWNER), &pending_wire.scope_ref, Some(1));
@@ -477,7 +492,7 @@ async fn exercise_links(
         .await
         .unwrap_err();
     assert_eq!(pending["code"], "scope_parent_pending");
-    let mut refused = serde_json::to_value(&answer.results[1]).unwrap();
+    let mut refused = serde_json::to_value(refusal).unwrap();
     refused.as_object_mut().unwrap().remove("version");
     refused["ref"] = json!("mc-child-chat-linked-fonso-summary");
 
