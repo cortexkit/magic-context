@@ -238,3 +238,47 @@ fn a_missing_archive_writer_cannot_come_from_a_backup_decision_with_the_same_key
         assert_eq!(mw::get_memory(db, id).unwrap().unwrap().status, "archived");
     });
 }
+
+#[test]
+fn restore_keeps_a_persons_correction_protected_from_maintenance() {
+    let f = Fixture::new();
+    let mut old = db(&f.undo);
+    let automatic = save(&mut old, "Automatic fact");
+    let target = target(&old, automatic);
+    person::edit(
+        &mut old,
+        &owner(),
+        target,
+        &person::Edit {
+            content: Some("Person correction".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let protected = |conn: &Connection, id| {
+        [mw::PROTECTED, mc_db::keeper_protect::PROTECTED].map(|predicate| {
+            conn.query_row(
+                &format!("SELECT {predicate} FROM memories m WHERE m.id=?1"),
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        })
+    };
+    assert_eq!(protected(&old, automatic), [true; 2]);
+    drop(old);
+    memory(&db(&f.backup), 10, ("project", "other"), "Backup rule", 4);
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let id = db
+            .query_row(
+                "SELECT id FROM memories WHERE content='Person correction'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_ne!(id, automatic);
+        assert_eq!(protected(db, id), [true; 2]);
+    });
+}
