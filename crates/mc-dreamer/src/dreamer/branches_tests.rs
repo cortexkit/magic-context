@@ -309,3 +309,26 @@ fn a_main_checkout_outside_the_data_root_comes_first_then_the_first_by_path() {
         );
     }
 }
+
+/// Git answers with the folder's real path; the registry keeps the path that
+/// the person approved.
+#[cfg(unix)]
+#[test]
+fn an_approved_main_checkout_is_found_when_its_approved_path_goes_through_a_link() {
+    let repo = Repo::on("main", &[("a.rs", "one\n")]);
+    let (_outer, worktree) = repo.worktree("task");
+    let links = tempfile::tempdir().unwrap();
+    let linked = links.path().join("project");
+    std::os::unix::fs::symlink(repo.path(), &linked).unwrap();
+    let linked = linked.to_str().unwrap().to_owned();
+    let worktree = worktree.to_str().unwrap().to_owned();
+    assert_eq!(
+        registered_project_folder(&[worktree.clone(), linked.clone()]),
+        Some(linked)
+    );
+    // Without its own approval the main checkout stays out.
+    assert_eq!(
+        registered_project_folder(std::slice::from_ref(&worktree)),
+        Some(worktree)
+    );
+}
