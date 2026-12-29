@@ -3,6 +3,9 @@ use crate::app_read::project_removal::leftovers;
 use crate::user_commands::delete_approval::{Check, FakeCheck};
 use subc_client_rs::OperatorConfirmError;
 
+#[path = "transport_projects_list_tests.rs"]
+mod projects_list_tests;
+
 const COMMAND: &str = "project_leftovers_delete";
 const RESOLVE: &str = "resolve_project_id";
 const REQUEST: &str = "leftovers-test";
@@ -129,6 +132,18 @@ fn answer_project(ento: &codemode_tests::TestEntorhinal, id: &str, exists: bool)
     );
 }
 
+fn answer_unmanaged(ento: &codemode_tests::TestEntorhinal, project: &str) {
+    // Without the opt-in, the registry hides the personal project.
+    answer_project(ento, project, false);
+    ento.answer_for(
+        RESOLVE,
+        json!({"projectId": project, "include_unmanaged": true}),
+        json!({"result": {
+            "projectId": project, "via": "unmanaged", "gone": false, "unmanaged": true,
+        }}),
+    );
+}
+
 fn params(project: &str, digest: &str, groups: &str) -> Value {
     json!({"id": COMMAND, "subject": {"kind": "project", "project_id": project},
         "args": {"groups": groups, "review_digest": digest},
@@ -185,7 +200,76 @@ async fn project_leftovers_checks_the_resolution_form_and_id() {
         .entorhinal
         .calls(RESOLVE)
         .iter()
-        .all(|call| call["params"] == json!({"projectId": PROJECT})));
+        .all(|call| call["params"] == json!({"projectId": PROJECT, "include_unmanaged": true})));
+}
+
+#[tokio::test]
+async fn project_leftovers_decodes_the_five_project_resolutions() {
+    let f = Leftovers::new().await;
+    macro_rules! recorded {
+        ($kind:literal) => {
+            include_str!(concat!(
+                "../testdata/ento-unmanaged-projects-v1/resolve-project-id-",
+                $kind,
+                ".json"
+            ))
+        };
+    }
+    let client = f.handler.module.runner_client();
+    for (recording, expected) in [
+        (recorded!("current"), Some(true)),
+        (recorded!("alias"), Some(true)),
+        (recorded!("unmanaged"), Some(true)),
+        (recorded!("removed"), Some(false)),
+        (recorded!("unknown"), None),
+    ] {
+        let [row]: [Value; 1] = serde_json::from_str(recording).unwrap();
+        f.entorhinal.answer(RESOLVE, row["reply"].clone());
+        let project = row["params"]["projectId"].as_str().unwrap();
+        assert_eq!(leftovers::project_exists(client, project).await, expected);
+        assert_eq!(
+            *f.entorhinal.calls(RESOLVE).last().unwrap(),
+            json!({"method": row["method"], "params": row["params"]})
+        );
+    }
+    let wrong = json!({"result": {"projectId": "pj-other", "via": "unmanaged", "gone": false, "unmanaged": true}});
+    f.entorhinal.answer(RESOLVE, wrong);
+    assert_eq!(leftovers::project_exists(client, PROJECT).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn project_leftovers_rejects_timeout_and_refusal_but_accepts_a_legacy_reply() {
+    let f = Leftovers::new().await;
+    let params = f.review("notes").await;
+    let before = f.state();
+    let preview = f.preview(params.clone()).await;
+    f.entorhinal.pending(RESOLVE);
+    let start = tokio::time::Instant::now();
+    assert_eq!(f.preview(params.clone()).await["reason"], "unavailable");
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+    assert_eq!(
+        f.run(
+            run_params(params.clone(), &preview, "no-resolution"),
+            &no_question
+        )
+        .await["outcome"],
+        "unavailable"
+    );
+    assert_eq!(f.state(), before);
+
+    let calls = f.entorhinal.calls(RESOLVE).len();
+    f.entorhinal.refuse_as(RESOLVE, "invalid_params");
+    assert_eq!(f.preview(params.clone()).await["reason"], "unavailable");
+    assert_eq!(f.entorhinal.calls(RESOLVE).len(), calls + 1);
+    assert_eq!(f.state(), before);
+
+    answer_project(&f.entorhinal, PROJECT, false);
+    assert_eq!(
+        f.run(run_params(params, &preview, "legacy-resolution"), &yes)
+            .await["outcome"],
+        "applied"
+    );
+    assert!(f.state()[1] < before[1]);
 }
 
 #[tokio::test]
@@ -276,7 +360,7 @@ async fn deletes_only_reviewed_groups_and_keeps_revised_memory() {
     assert_eq!(f.run(run, &no_question).await, answer);
     assert_eq!(
         f.entorhinal.calls(RESOLVE)[0]["params"],
-        json!({"projectId": PROJECT})
+        json!({"projectId": PROJECT, "include_unmanaged": true})
     );
 }
 
@@ -336,9 +420,10 @@ async fn registry_checks_are_required_at_preview_and_after_the_yes() {
     assert_eq!(f.preview(params.clone()).await["reason"], "project_exists");
     f.entorhinal.refuse(RESOLVE);
     assert_eq!(f.preview(params.clone()).await["reason"], "unavailable");
-    for (id, comes_back, reason) in [
-        ("comes-back", true, "project_exists"),
-        ("silent", false, "unavailable"),
+    for (id, reason) in [
+        ("comes-back", "project_exists"),
+        ("silent", "unavailable"),
+        ("unmanaged", "project_exists"),
     ] {
         answer_project(&f.entorhinal, PROJECT, false);
         let preview = f.preview(params.clone()).await;
@@ -347,10 +432,10 @@ async fn registry_checks_are_required_at_preview_and_after_the_yes() {
         let entorhinal = f.entorhinal.clone();
         let answer = f
             .run(run, &move |_, _| {
-                if comes_back {
-                    answer_project(&entorhinal, PROJECT, true);
-                } else {
-                    entorhinal.no_answer(RESOLVE);
+                match id {
+                    "comes-back" => answer_project(&entorhinal, PROJECT, true),
+                    "unmanaged" => answer_unmanaged(&entorhinal, PROJECT),
+                    _ => entorhinal.no_answer(RESOLVE),
                 }
                 Box::pin(async { Ok(()) })
             })
@@ -430,7 +515,7 @@ async fn resumes_durable_approval_and_rechecks_after_restart() {
     use crate::user_commands::owner::DeleteCrash;
     use futures_util::FutureExt;
     use std::panic::AssertUnwindSafe;
-    for comes_back in [false, true] {
+    for (comes_back, unmanaged) in [(false, false), (true, false), (true, true)] {
         let f = Leftovers::new().await;
         let params = f.review("notes").await;
         let preview = f.preview(params.clone()).await;
@@ -459,7 +544,11 @@ async fn resumes_durable_approval_and_rechecks_after_restart() {
             "pending"
         );
         assert_eq!(f.state()[1], before[1]);
-        answer_project(&f.entorhinal, PROJECT, comes_back);
+        if unmanaged {
+            answer_unmanaged(&f.entorhinal, PROJECT);
+        } else {
+            answer_project(&f.entorhinal, PROJECT, comes_back);
+        }
         f.handler.module.test_removal_round(COMPUTER, vec![]).await;
         let status = f.status(REQUEST).await;
         let expected = if comes_back { "project_exists" } else { "done" };

@@ -14,13 +14,15 @@ const MEMORY: &str = "The head project's quokka build uses the release profile."
 #[derive(Clone, Debug)]
 enum TestEntorhinalAnswer {
     Reply(Value),
-    Refusal,
+    Delayed(std::time::Duration, Value),
+    Refusal(&'static str),
     Pending,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct TestEntorhinal {
     answers: Mutex<HashMap<String, TestEntorhinalAnswer>>,
+    exact_answers: Mutex<Vec<(String, Value, TestEntorhinalAnswer)>>,
     calls: Mutex<Vec<Value>>,
 }
 
@@ -31,17 +33,32 @@ impl TestEntorhinal {
     ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).expect("test Entorhinal request");
         let method = request["method"].as_str().expect("test method").to_owned();
+        let params = request["params"].clone();
         self.calls.lock().unwrap().push(request);
-        let answer = self.answers.lock().unwrap().get(&method).cloned();
+        let exact = self
+            .exact_answers
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, expected, _)| name == &method && expected == &params)
+            .map(|(_, _, answer)| answer.clone());
+        let answer = exact.or_else(|| self.answers.lock().unwrap().get(&method).cloned());
         match answer {
             Some(TestEntorhinalAnswer::Reply(reply)) => {
                 Some(Ok(serde_json::to_vec(&reply).unwrap()))
             }
-            Some(TestEntorhinalAnswer::Refusal) => Some(Err(crate::client::EntorhinalRefusal {
-                code: "unavailable".into(),
-                message: "test Entorhinal refusal".into(),
-                detail: None,
-            })),
+            Some(TestEntorhinalAnswer::Delayed(delay, reply)) => {
+                tokio::time::sleep(delay).await;
+                Some(Ok(serde_json::to_vec(&reply).unwrap()))
+            }
+            Some(TestEntorhinalAnswer::Refusal(code)) => {
+                Some(Err(crate::client::EntorhinalRefusal {
+                    code: code.into(),
+                    message: "test Entorhinal refusal".into(),
+                    detail: None,
+                }))
+            }
             Some(TestEntorhinalAnswer::Pending) => std::future::pending().await,
             None => None,
         }
@@ -54,18 +71,37 @@ impl TestEntorhinal {
             .insert(method.into(), TestEntorhinalAnswer::Reply(reply));
     }
 
-    pub(super) fn refuse(&self, method: &str) {
+    pub(super) fn answer_for(&self, method: &str, params: Value, reply: Value) {
+        self.exact_answers.lock().unwrap().push((
+            method.into(),
+            params,
+            TestEntorhinalAnswer::Reply(reply),
+        ));
+    }
+
+    pub(super) fn answer_after(&self, method: &str, delay: std::time::Duration, reply: Value) {
         self.answers
             .lock()
             .unwrap()
-            .insert(method.into(), TestEntorhinalAnswer::Refusal);
+            .insert(method.into(), TestEntorhinalAnswer::Delayed(delay, reply));
+    }
+
+    pub(super) fn refuse(&self, method: &str) {
+        self.refuse_as(method, "unavailable");
+    }
+
+    pub(super) fn refuse_as(&self, method: &str, code: &'static str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(method.into(), TestEntorhinalAnswer::Refusal(code));
     }
 
     pub(super) fn no_answer(&self, method: &str) {
         self.answers.lock().unwrap().remove(method);
     }
 
-    fn pending(&self, method: &str) {
+    pub(super) fn pending(&self, method: &str) {
         self.answers
             .lock()
             .unwrap()

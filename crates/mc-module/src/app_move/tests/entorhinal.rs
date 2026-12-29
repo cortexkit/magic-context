@@ -73,7 +73,7 @@ fn app_move_entorhinal_recordings_match_the_published_checksums() {
             name.ends_with(".json").then_some(name)
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 17);
     let actual = names
         .into_iter()
         .map(|name| {

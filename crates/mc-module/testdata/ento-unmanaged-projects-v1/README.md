@@ -8,9 +8,16 @@ keeps it. `project.remove_unmanaged` also keeps managed and unknown IDs.
 
 Default `resolve` hides unmanaged identities. Opt-in `resolve` and
 `context.project` can return one, and `project.unmanaged_root` reads its folder
-by ID. `promote-before-and-after.json` records that managed registration keeps
-the same project ID, drops the `unmanaged` flag, and removes the local
-unmanaged row. The registration still requires normal folder confirmation.
+by ID. Opt-in `resolve_project_id` with `include_unmanaged: true` distinguishes
+live managed (`current`), merged (`alias`), live local unmanaged (`unmanaged`,
+carrying `root` and `unmanaged: true` even if the folder is missing on disk),
+explicitly removed managed projects (`gone` with `gone: true`), and IDs never
+seen on this computer (`unknown` with `gone: false`, including after
+`project.remove_unmanaged`). Older Entorhinal builds ignore `include_unmanaged`
+and return the legacy `current`/`alias`/`gone` reply. `promote-before-and-after.json`
+records that managed registration keeps the same project ID, drops the
+`unmanaged` flag, and removes the local unmanaged row. The registration still
+requires normal folder confirmation.
 
 The recorder substitutes fixture paths, generated IDs and checkout incarnation
 tokens consistently; it preserves the served reply's key order. `SHA256SUMS`

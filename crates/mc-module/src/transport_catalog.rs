@@ -1,6 +1,10 @@
-//! Fusiform serves catalog reads as tools and does not require a project or session.
+//! Catalog calls that don't require a project or session identity.
 
-use super::{async_trait, BindIdentity, CallOptions, RouteTarget, RunnerConsumer, SharedConsumer};
+use super::{
+    async_trait, BindIdentity, CallOptions, EstablishedRefusal, RouteTarget, RunnerConsumer,
+    SharedConsumer, SubcRunnerClient,
+};
+use crate::client::EntorhinalRefusal;
 use crate::spend::{CatalogReadFailure, CatalogRoute, CATALOG_MODULE};
 use std::time::Duration;
 
@@ -33,5 +37,43 @@ impl CatalogRoute for SharedConsumer {
             }
             _ => CatalogReadFailure::Unavailable,
         })
+    }
+}
+
+impl SubcRunnerClient {
+    /// Entorhinal admits this module by its reserved principal and declared
+    /// catalog capability. The bind identity labels the call, not its authority.
+    pub(super) async fn entorhinal_catalog(
+        &self,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+        #[cfg(test)]
+        if let Some(test) = &self.test_entorhinal {
+            return test.call(body).await;
+        }
+        let consumer = self.consumer().await.ok()?;
+        let reply = consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: "entorhinal".to_owned(),
+                },
+                BindIdentity::new("magic-context", "catalog"),
+                body,
+                CallOptions {
+                    timeout: crate::memory_pack_service::entorhinal_packs::READ_DEADLINE,
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        match reply {
+            Ok(bytes) => Some(Ok(bytes)),
+            Err(error) => error.established_refusal().map(|body| {
+                Err(EntorhinalRefusal {
+                    code: body.code.clone(),
+                    message: body.message.clone(),
+                    detail: body.detail.clone(),
+                })
+            }),
+        }
     }
 }
