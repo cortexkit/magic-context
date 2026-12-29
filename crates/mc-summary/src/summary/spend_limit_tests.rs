@@ -1130,3 +1130,69 @@ async fn an_undelivered_send_without_the_limits_detail_is_tried_again_after_an_h
         assert_eq!(wait.spend_limit().unwrap().ends_ms, NOW + HOUR);
     }
 }
+
+/// AI Model Routing's own answers to a request that may cost nothing extra: a
+/// covered model is used, and "there is none" waits for the limit instead of
+/// moving to a model that is paid for by use.
+#[tokio::test(start_paused = true)]
+async fn routings_recorded_answers_without_extra_cost_are_read() {
+    use account_wait_send_tests::Answer;
+    let path = concat!(
+        env!("MC_MODULE_MANIFEST_DIR"),
+        "/testdata/striatum-route-nothing-extra-v1/nothing_extra_frames.json"
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let frame = |case: &str| {
+        recorded["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|frame| frame["case"] == case)
+            .unwrap_or_else(|| panic!("no frame {case}"))
+    };
+
+    let chosen: cortexkit_role_routing::select::SelectAnswer =
+        serde_json::from_value(frame("select")["reply"]["result"].clone()).unwrap();
+    assert_eq!(
+        chosen.cost.as_deref(),
+        Some(routing::NOTHING_EXTRA.as_str())
+    );
+    assert_eq!(chosen.route.provider, "example-subscription");
+    assert_eq!(
+        (chosen.context_window, chosen.max_output_tokens),
+        (100_000, 8_000)
+    );
+
+    let refusal = &frame("no_route")["reply"];
+    let reset = NOW + 9 * HOUR;
+    let mut client = runner(completed("unused"));
+    client.refuses_at_limit = true;
+    client.selection_limit = usize::MAX;
+    client.base = covered_summary(vec![Answer::Completed]).with_route_refusal_after(
+        1,
+        routing::RouteError {
+            code: refusal["code"].as_str().unwrap().to_owned(),
+            message: refusal["message"].as_str().unwrap().to_owned(),
+            detail: Some(refusal["detail"].clone()),
+        },
+    );
+    client
+        .send_answers
+        .get_mut()
+        .unwrap()
+        .push_back(Err(refused(reset)));
+    let Err(SummaryError::AccountWait(wait)) = run_on_clock(&client).await else {
+        panic!("expected a spending hold");
+    };
+    assert_eq!(wait.code, "spend_limit");
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+    let requests = client.base.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.cost.map(|cost| cost.as_str()))
+            .collect::<Vec<_>>(),
+        [None, Some("nothing_extra")]
+    );
+}

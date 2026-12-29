@@ -1,0 +1,522 @@
+{
+  "description": "Synthetic frame bodies for Model Runner and Third-Party Harnesses. They prove Routing's wire behavior, not a caller's or runner's conduct.",
+  "frames": [
+    {
+      "actor": "Third-Party Harnesses",
+      "case": "select",
+      "reply": {
+        "result": {
+          "context_window": 100000,
+          "cost": "nothing_extra",
+          "decision_id": "dec_000000000000",
+          "expires_at_ms": 1800000600000,
+          "explanation": "example-subscription/model-d on runner-one for consumer example_summary, chosen by the lowest-cost route that meets the requirements.",
+          "limits": {
+            "context_tokens": 100000,
+            "output_tokens": 8000,
+            "source": {
+              "context_tokens": {
+                "from": "catalog"
+              },
+              "output_tokens": {
+                "from": "catalog"
+              }
+            }
+          },
+          "max_output_tokens": 8000,
+          "route": {
+            "model": "model-d",
+            "provider": "example-subscription"
+          },
+          "runner": {
+            "harness": "alpha",
+            "model": {
+              "model": "model-d",
+              "provider": "example-subscription"
+            },
+            "module": "runner-one"
+          }
+        }
+      },
+      "reply_type": "response",
+      "request": {
+        "method": "route.select",
+        "params": {
+          "affinity": "sample-summary",
+          "consumer": "example_summary",
+          "cost": "nothing_extra",
+          "requirements": {
+            "iq": 50
+          }
+        }
+      }
+    },
+    {
+      "actor": "Third-Party Harnesses",
+      "case": "panel",
+      "reply": {
+        "result": {
+          "cost": "nothing_extra",
+          "panel_id": "dec_000000000003",
+          "policy": {
+            "extra": 0,
+            "floor": 0,
+            "ranking": "iq",
+            "seed": "sample-panel",
+            "size": 2,
+            "top": 2
+          },
+          "seats": [
+            {
+              "answer": {
+                "context_window": 100000,
+                "cost": "nothing_extra",
+                "decision_id": "dec_000000000001",
+                "expires_at_ms": 1800000600000,
+                "explanation": "example-subscription/model-d on runner-one for consumer example_summary, chosen by the request's pin.",
+                "limits": {
+                  "context_tokens": 100000,
+                  "output_tokens": 8000,
+                  "source": {
+                    "context_tokens": {
+                      "from": "catalog"
+                    },
+                    "output_tokens": {
+                      "from": "catalog"
+                    }
+                  }
+                },
+                "max_output_tokens": 8000,
+                "route": {
+                  "model": "model-d",
+                  "provider": "example-subscription"
+                },
+                "runner": {
+                  "harness": "alpha",
+                  "model": {
+                    "model": "model-d",
+                    "provider": "example-subscription"
+                  },
+                  "module": "runner-one"
+                }
+              },
+              "family": "grok",
+              "phase": "top",
+              "slot": 0
+            },
+            {
+              "answer": {
+                "context_window": 200000,
+                "cost": "nothing_extra",
+                "decision_id": "dec_000000000002",
+                "expires_at_ms": 1800000600000,
+                "explanation": "example-subscription/model-c on runner-one for consumer example_summary, chosen by the request's pin.",
+                "limits": {
+                  "context_tokens": 200000,
+                  "output_tokens": 64000,
+                  "source": {
+                    "context_tokens": {
+                      "from": "catalog"
+                    },
+                    "output_tokens": {
+                      "from": "catalog"
+                    }
+                  }
+                },
+                "max_output_tokens": 64000,
+                "route": {
+                  "model": "model-c",
+                  "provider": "example-subscription"
+                },
+                "runner": {
+                  "harness": "alpha",
+                  "model": {
+                    "model": "model-c",
+                    "provider": "example-subscription"
+                  },
+                  "module": "runner-one"
+                }
+              },
+              "family": "gemini",
+              "phase": "top",
+              "slot": 1
+            }
+          ]
+        }
+      },
+      "reply_type": "response",
+      "request": {
+        "method": "route.select_panel",
+        "params": {
+          "class": "audit",
+          "consumer": "example_summary",
+          "cost": "nothing_extra",
+          "seed": "sample-panel"
+        }
+      }
+    },
+    {
+      "actor": "Third-Party Harnesses",
+      "case": "estimate",
+      "reply": {
+        "result": {
+          "cost": "nothing_extra",
+          "policy": {
+            "extra": 0,
+            "floor": 0,
+            "ranking": "iq",
+            "seed": "sample-panel",
+            "size": 2,
+            "top": 2
+          },
+          "seats": [
+            {
+              "answer": {
+                "context_window": 100000,
+                "cost": "nothing_extra",
+                "expires_at_ms": 1800000600000,
+                "explanation": "example-subscription/model-d on runner-one for consumer example_summary, chosen by the request's pin.",
+                "max_output_tokens": 8000,
+                "route": {
+                  "model": "model-d",
+                  "provider": "example-subscription"
+                },
+                "runner": {
+                  "harness": "alpha",
+                  "model": {
+                    "model": "model-d",
+                    "provider": "example-subscription"
+                  },
+                  "module": "runner-one"
+                }
+              },
+              "family": "grok",
+              "phase": "top",
+              "slot": 0
+            },
+            {
+              "answer": {
+                "context_window": 200000,
+                "cost": "nothing_extra",
+                "expires_at_ms": 1800000600000,
+                "explanation": "example-subscription/model-c on runner-one for consumer example_summary, chosen by the request's pin.",
+                "max_output_tokens": 64000,
+                "route": {
+                  "model": "model-c",
+                  "provider": "example-subscription"
+                },
+                "runner": {
+                  "harness": "alpha",
+                  "model": {
+                    "model": "model-c",
+                    "provider": "example-subscription"
+                  },
+                  "module": "runner-one"
+                }
+              },
+              "family": "gemini",
+              "phase": "top",
+              "slot": 1
+            }
+          ]
+        }
+      },
+      "reply_type": "response",
+      "request": {
+        "method": "route.select_panel",
+        "params": {
+          "class": "audit",
+          "consumer": "example_summary",
+          "cost": "nothing_extra",
+          "estimate": true,
+          "seed": "sample-panel"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "direct_admission",
+      "reply": {
+        "result": {
+          "account": {
+            "account_id": "account-1",
+            "credential_id": "credential-1",
+            "method": "oauth",
+            "provider": "example-subscription"
+          },
+          "admission": {
+            "id": "sample-direct",
+            "state": "reserved"
+          },
+          "cost": "nothing_extra",
+          "limits": {
+            "context_tokens": 100000,
+            "output_tokens": 8000,
+            "source": {
+              "context_tokens": {
+                "from": "catalog"
+              },
+              "output_tokens": {
+                "from": "catalog"
+              }
+            }
+          },
+          "pin": {
+            "admission_valid_until_ms": 1800000060000,
+            "affinity_expires_at_ms": 1800604800000,
+            "generation": 1,
+            "id": "cost_nothing_extra:pin_2b342505c4ff3365c8e84b77",
+            "lease_valid_until_ms": 1800000120000,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "cold_scored",
+            "decision_id": "acd_981f37bce8829c04c1b8d801",
+            "policy_version": "2",
+            "quota_age_band": "full",
+            "quota_fetched_at_ms": 1799999970000
+          }
+        }
+      },
+      "reply_type": "response",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-direct",
+          "conversation_key": "sample-direct-chat",
+          "cost": "nothing_extra",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "decision_admission",
+      "reply": {
+        "result": {
+          "account": {
+            "account_id": "account-2",
+            "credential_id": "credential-2",
+            "method": "oauth",
+            "provider": "example-subscription"
+          },
+          "admission": {
+            "id": "sample-decision",
+            "state": "reserved"
+          },
+          "limits": {
+            "context_tokens": 100000,
+            "output_tokens": 8000,
+            "source": {
+              "context_tokens": {
+                "from": "catalog"
+              },
+              "output_tokens": {
+                "from": "catalog"
+              }
+            }
+          },
+          "pin": {
+            "admission_valid_until_ms": 1800000060000,
+            "affinity_expires_at_ms": 1800604800000,
+            "generation": 1,
+            "id": "cost_nothing_extra:pin_08df8257f241bd96a030f50b",
+            "lease_valid_until_ms": 1800000120000,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "cold_scored",
+            "decision_id": "dec_000000000000",
+            "policy_version": "2",
+            "quota_age_band": "full",
+            "quota_fetched_at_ms": 1799999970000
+          }
+        }
+      },
+      "reply_type": "response",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-decision",
+          "conversation_key": "sample-decision-chat",
+          "decision_id": "dec_000000000000",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    },
+    {
+      "actor": "Third-Party Harnesses",
+      "case": "pin_unavailable",
+      "reply": {
+        "code": "pin_unavailable",
+        "detail": {
+          "pin": "example-provider/model-a",
+          "reason": "costs_extra"
+        },
+        "message": "the pin \"example-provider/model-a\" cannot be served: costs_extra"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.select",
+        "params": {
+          "affinity": "sample-summary",
+          "consumer": "example_summary",
+          "cost": "nothing_extra",
+          "pin": "example-provider/model-a",
+          "pin_fallback": "route",
+          "requirements": {
+            "iq": 50
+          }
+        }
+      }
+    },
+    {
+      "actor": "Third-Party Harnesses",
+      "case": "no_route",
+      "reply": {
+        "code": "no_route",
+        "detail": {
+          "reason": "none_without_extra_cost"
+        },
+        "message": "no route meets the request: none_without_extra_cost"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.select",
+        "params": {
+          "affinity": "sample-summary",
+          "consumer": "example_summary",
+          "cost": "nothing_extra",
+          "eligible_routes": [
+            {
+              "model": "model-a",
+              "provider": "example-provider"
+            }
+          ],
+          "requirements": {
+            "iq": 50
+          }
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "account_unservable",
+      "reply": {
+        "code": "account_unservable",
+        "detail": {
+          "reason": "none_without_extra_cost"
+        },
+        "message": "the account request cannot be served"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-metered",
+          "conversation_key": "sample-metered-chat",
+          "cost": "nothing_extra",
+          "model": "model-a",
+          "provider": "example-provider"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "admission_conflict",
+      "reply": {
+        "code": "admission_conflict",
+        "detail": {
+          "causes": [
+            {
+              "code": "admission_conflict",
+              "group": "defect"
+            }
+          ]
+        },
+        "message": "this admission_id was already used with a different body"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-direct",
+          "conversation_key": "sample-direct-chat",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "invalid_request",
+      "reply": {
+        "code": "invalid_request",
+        "detail": {
+          "field": "cost"
+        },
+        "message": "cost is only valid on admission without decision_id"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-refused-decision",
+          "conversation_key": "sample-decision-chat",
+          "cost": "nothing_extra",
+          "decision_id": "dec_000000000000",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "unknown_decision",
+      "reply": {
+        "code": "unknown_decision",
+        "detail": {},
+        "message": "no such decision for this caller"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-refused-decision",
+          "conversation_key": "sample-decision-chat",
+          "decision_id": "dec_sample_missing",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    },
+    {
+      "actor": "Model Runner",
+      "case": "account_pool_exhausted",
+      "reply": {
+        "code": "account_pool_exhausted",
+        "detail": {
+          "code": "account_pool_exhausted",
+          "decision_id": null,
+          "exclusions": [],
+          "reset_at_ms": 1800009000000,
+          "retry_after_s": 9000
+        },
+        "message": "no covered login has allowance now"
+      },
+      "reply_type": "error",
+      "request": {
+        "method": "route.account_for",
+        "params": {
+          "admission_id": "sample-exhausted",
+          "conversation_key": "sample-exhausted-chat",
+          "cost": "nothing_extra",
+          "model": "model-d",
+          "provider": "example-subscription"
+        }
+      }
+    }
+  ]
+}
