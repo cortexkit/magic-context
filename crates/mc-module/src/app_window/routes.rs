@@ -72,6 +72,65 @@ mod tests {
         delete["id"] = json!("project_memory_delete");
         assert!(window_command("commands.preview", delete, key, Some("project".into())).is_err());
     }
+
+    #[tokio::test]
+    async fn app_window_inventory_route_refuses_the_other_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = Handler::new(crate::module::Module::new(
+            super::super::SubcRunnerClient::new(
+                dir.path().join("unused.sock"),
+                std::sync::Arc::new(crate::child_scopes::ChildScopes::new("test")),
+            ),
+            crate::pass::Settings::default(),
+            Some(
+                crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db"))
+                    .unwrap(),
+            ),
+            Some(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap()),
+        ));
+        let handle = RouteHandle::detached(1, 1);
+        // Simulate an inventory route whose personal owner the daemon verified.
+        handler.app_window_bound.0.lock().unwrap().insert(
+            handle.channel,
+            (
+                handle,
+                PersonalRoute {
+                    harness: "opencode2".into(),
+                    chat: None,
+                    project: None,
+                },
+            ),
+        );
+        for (method, own, other) in [
+            (
+                KNOWN,
+                json!({"harness":"opencode2"}),
+                json!({"harness":"pi"}),
+            ),
+            (
+                ERASE,
+                json!({"harness":"opencode2","session":"gone"}),
+                json!({"harness":"pi","session":"gone"}),
+            ),
+        ] {
+            let body =
+                |params| serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+            assert!(
+                matches!(
+                    handler.app_window_request(handle.channel, &body(own)).await,
+                    Some(HandlerOutcome::Response(_))
+                ),
+                "{method} must accept its own harness"
+            );
+            let answer = handler
+                .app_window_request(handle.channel, &body(other))
+                .await;
+            assert!(
+                matches!(answer, Some(HandlerOutcome::Error { ref code, .. }) if code == "caller_forbidden"),
+                "{method} must refuse the other harness"
+            );
+        }
+    }
 }
 
 #[derive(Default)]

@@ -176,6 +176,157 @@ fn make_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dreamer::run::tests::Client;
+    use std::sync::{atomic::AtomicBool, atomic::Ordering, OnceLock, Weak};
+
+    const PROJECT: &str = "pj-run-all";
+
+    fn task(kind: &str) -> (String, String) {
+        (format!("swe:{kind}"), kind.to_owned())
+    }
+
+    fn settings_with(kinds: &[&str]) -> Settings {
+        Settings {
+            schedules: scheduled_kinds()
+                .filter(|kind| !kinds.contains(kind))
+                .map(|kind| (kind.to_owned(), String::new()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn engine() -> Engine {
+        Engine::new("run-all-test", crate::dreamer::tasks())
+    }
+
+    fn setup(engine: &Engine, settings: &Settings) -> (tempfile::TempDir, Arc<ContextDb>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let now = now_ms();
+        assert!(engine.start(&db, now));
+        engine.see_project(
+            &db,
+            PROJECT,
+            dir.path().to_str().unwrap(),
+            Arc::new(crate::memory_profile::bundled_swe().unwrap()),
+            settings,
+            now,
+        );
+        (dir, db)
+    }
+
+    fn due_times(db: &ContextDb) -> Value {
+        db.with_connection(|conn| {
+            store::manual_run_state(conn, &OwnerKey::project(PROJECT), now_ms())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn run_all_excludes_a_task_switched_off_before_its_old_schedule_is_rewritten() {
+        let engine = engine();
+        let was_on = settings_with(&["classify-memories"]);
+        let (_dir, db) = setup(&engine, &was_on);
+        let ready = engine
+            .run_all_check(&db, &was_on, PROJECT, now_ms())
+            .unwrap();
+        assert_eq!(ready.tasks, [task("classify-memories")]);
+        let off = settings_with(&[]);
+        assert_eq!(
+            engine.run_all_check(&db, &off, PROJECT, now_ms()),
+            Err(RunNowRefused::NotScheduled)
+        );
+        assert_eq!(due_times(&db), ready.state);
+    }
+
+    #[test]
+    fn run_all_excludes_workspace_tasks_even_with_a_leftover_project_schedule() {
+        let engine = engine();
+        let settings = settings_with(&["classify-memories", "curate-workspace"]);
+        let (_dir, db) = setup(&engine, &settings);
+        // The schedule key alone is not proof that the task belongs to the project.
+        db.with_connection(|conn| {
+            store::ensure_schedule(
+                conn,
+                &OwnerKey::project(PROJECT),
+                "swe:curate-workspace",
+                default_schedule("curate-workspace"),
+                now_ms(),
+            )
+        })
+        .unwrap();
+        let checked = engine
+            .run_all_check(&db, &settings, PROJECT, now_ms())
+            .unwrap();
+        assert_eq!(checked.tasks, [task("classify-memories")]);
+    }
+
+    #[tokio::test]
+    async fn run_all_refuses_a_preview_when_live_schedules_change_its_task_list() {
+        let engine = Arc::new(engine());
+        let prior = settings_with(&["classify-memories", "compress-cues"]);
+        let (_dir, db) = setup(&engine, &prior);
+        let approved = engine
+            .run_all_check(&db, &prior, PROJECT, now_ms())
+            .unwrap();
+        assert_eq!(approved.tasks.len(), 2);
+        // Live settings can change before the saved schedule rows refresh.
+        // The SQL transaction sees the same rows, not the new task selection.
+        let current = settings_with(&["classify-memories"]);
+        let checked = engine
+            .run_all_check(&db, &current, PROJECT, now_ms())
+            .unwrap();
+        assert_eq!(checked.state, approved.state);
+        assert_eq!(checked.tasks, [task("classify-memories")]);
+        let client = Arc::new(Client::new(&[], &[]));
+        assert_eq!(
+            engine.run_all(&db, &client, &current, PROJECT, &approved),
+            Err(RunNowRefused::SlotChanged)
+        );
+        assert_eq!(due_times(&db), approved.state);
+    }
+
+    #[tokio::test]
+    async fn run_all_refuses_a_reservation_taken_after_its_running_check() {
+        let caller = Arc::new(OnceLock::<Weak<Engine>>::new());
+        let race = Arc::new(AtomicBool::new(false));
+        let engine = Arc::new(engine().with_keeper_settings({
+            let caller = Arc::clone(&caller);
+            let race = Arc::clone(&race);
+            move || {
+                // This settings read happens after the initial running check:
+                // give another run the reservation before Run All can claim it.
+                if race.swap(false, Ordering::SeqCst) {
+                    let engine = caller.get().unwrap().upgrade().unwrap();
+                    assert!(engine.claim(&[OwnerKey::project(PROJECT)], "other-run"));
+                }
+                Some(Settings::default())
+            }
+        }));
+        assert!(caller.set(Arc::downgrade(&engine)).is_ok());
+        let settings = settings_with(&["keeper"]);
+        let (_dir, db) = setup(&engine, &settings);
+        let approved = engine
+            .run_all_check(&db, &settings, PROJECT, now_ms())
+            .unwrap();
+        assert_eq!(approved.tasks, [task("keeper")]);
+        race.store(true, Ordering::SeqCst);
+        let client = Arc::new(Client::new(&[], &[]));
+        assert_eq!(
+            engine.run_all(&db, &client, &settings, PROJECT, &approved),
+            Err(RunNowRefused::Locked)
+        );
+        assert_eq!(
+            engine
+                .running
+                .lock()
+                .unwrap()
+                .get(&OwnerKey::project(PROJECT))
+                .map(String::as_str),
+            Some("other-run")
+        );
+        assert_eq!(due_times(&db), approved.state);
+    }
 
     #[test]
     fn dreamer_run_all_changes_every_due_time_or_none() {

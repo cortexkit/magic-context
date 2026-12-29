@@ -82,6 +82,26 @@ fn certified(_host: &retire::ModuleHost, request: &Request) -> bool {
 }
 
 #[tokio::test]
+async fn personal_erase_does_not_disclose_a_busy_unproven_chat() {
+    let f = Fixture::new();
+    let session = "busy-chat";
+    f.note(session, HARNESS);
+    let gate = f.module.journal().gate();
+    assert!(gate.try_hold_erasing(session));
+
+    let unproven = f.module.erase_personal_chat(for_chat(session)).await;
+    let proven = f
+        .module
+        .erase_personal_for(for_chat(session), certified)
+        .await;
+    gate.release_erasing(session);
+
+    assert_eq!(unproven.unwrap(), json!({"erased":false,"reason":"absent"}));
+    assert_eq!(proven.unwrap_err().code, "chat_live");
+    assert!(f.note_exists(session));
+}
+
+#[tokio::test]
 async fn chat_known_leaves_out_fonsos_and_side_chats_even_with_a_certificate() {
     let f = Fixture::new();
     f.note("a-top", HARNESS);

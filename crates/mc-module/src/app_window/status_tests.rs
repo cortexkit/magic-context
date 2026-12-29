@@ -4,6 +4,46 @@ use rusqlite::{Connection, OpenFlags};
 use std::time::Instant;
 
 #[test]
+fn chat_status_usage_distinguishes_provider_estimate_and_no_reading() {
+    let mut replica = fixture::replica(None);
+    let key = fixture::key();
+    for (source, tokens, last_response, last_input, expected) in [
+        (
+            "provider",
+            7_000,
+            json!(123),
+            json!(7_000),
+            json!({
+                "tokens":7_000, "source":"provider", "window":10_000, "threshold":8_000
+            }),
+        ),
+        (
+            "estimate",
+            6_000,
+            json!(124),
+            Value::Null,
+            json!({
+                "tokens":6_000, "source":"estimate", "window":10_000, "threshold":8_000
+            }),
+        ),
+        ("estimate", 6_000, Value::Null, Value::Null, Value::Null),
+    ] {
+        let snapshot = replica.snapshots.get_mut(&key).unwrap();
+        snapshot.meta["last_response_time_ms"] = last_response;
+        snapshot.meta["last_input_tokens"] = last_input;
+        snapshot.meta["execute_threshold"] = json!({"tokens":8_000});
+        snapshot.breakdown = Breakdown::from_value(json!({
+            "total":{"tokens":tokens,"source":source}, "context_window":{"tokens":10_000}
+        }));
+        assert_eq!(
+            replica.chat_status(&key).unwrap()["usage"],
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn chat_status_waits_and_nightly_failures_do_not_forward_diagnostics() {
     let (waiting, problems) = summary_wait(&json!({"state":"waiting", "on":"capacity", "cause":{
         "code":"no_model", "message":"recorded provider diagnostic /private/path"
