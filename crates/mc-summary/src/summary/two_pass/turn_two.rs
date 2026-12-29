@@ -672,7 +672,8 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
 
 /// Every `retryable` fact of this publication, then at most
 /// [`RETRY_BACKLOG_PER_RUN`] of earlier committed publications of the
-/// project, oldest first. Only facts under one of `categories`' fact
+/// project. The backlog takes facts that can start a request first, then
+/// lost answers, oldest first within each group. Only facts under one of `categories`' fact
 /// categories are taken: a fact belongs to the profile whose summarizer
 /// extracted it, and the rest of the project's backlog stays as it is for a
 /// session whose profile has its category. Lost answers can ride with other
@@ -736,7 +737,8 @@ fn select_facts(
                           AND COALESCE(json_extract({request}, '$.{PACK_NAME}'), ?8) = ?7))
                  AND (?9 IS NULL OR json_extract({request}, '$.agentMemoryOwner') = ?9)
                AND NOT {closed}
-             ORDER BY p.commit_order, f.id LIMIT ?3",
+             ORDER BY CASE WHEN f.reason IN (SELECT value FROM json_each(?10)) THEN 1 ELSE 0 END,
+                      p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
             closed = closed_material::source_closed("p.source_session_id"),
             request =
@@ -753,6 +755,7 @@ fn select_facts(
                 compiled,
                 crate::memory_categories::Categories::bundled().pack(),
                 agent,
+                json!(LOST_ANSWER_REASONS).to_string(),
             ],
             fact_row,
         )?
@@ -2763,19 +2766,18 @@ const TOO_OLD: &str = "too_old";
 const CHILD_AGE_UNKNOWN: &str = "child_age_unknown";
 const CARRIER_UNREACHABLE: &str = "carrier_unreachable";
 
+const LOST_ANSWER_REASONS: &[&str] = &[
+    OUTCOME_UNKNOWN,
+    CHECK_OUTCOME_UNKNOWN,
+    RELEASED_AT_RESTART,
+    PAYER_CHANGED,
+    TOO_OLD,
+    CHILD_AGE_UNKNOWN,
+    CARRIER_UNREACHABLE,
+];
+
 fn lost_answer(reason: Option<&str>) -> bool {
-    matches!(
-        reason,
-        Some(
-            OUTCOME_UNKNOWN
-                | CHECK_OUTCOME_UNKNOWN
-                | RELEASED_AT_RESTART
-                | PAYER_CHANGED
-                | TOO_OLD
-                | CHILD_AGE_UNKNOWN
-                | CARRIER_UNREACHABLE
-        )
-    )
+    reason.is_some_and(|reason| LOST_ANSWER_REASONS.contains(&reason))
 }
 /// Why the facts of a saved reply went back: its chat did not return in time.
 const SAVED_REPLY_UNCLAIMED: &str = "saved_reply_unclaimed";

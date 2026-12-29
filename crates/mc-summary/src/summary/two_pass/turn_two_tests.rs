@@ -561,6 +561,46 @@ fn second_turn_distinguishes_lost_answers_from_known_releases() {
     assert!(!lost_answer(None), "a new fact can start a send");
 }
 
+#[tokio::test(start_paused = true)]
+async fn lost_backlog_does_not_starve_a_known_failure_from_another_chat() {
+    let (_dir, db, mut job) = store_with_candidates();
+    let source = job.continuation.publication_id.clone();
+    job.continuation.publication_id.push_str("-next");
+    db.with_connection(|conn| {
+        for (id, chat, order) in [
+            ("known", "other-chat", 2),
+            (job.continuation.publication_id.as_str(), "head", 3),
+        ] {
+            conn.execute(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+                 VALUES (?1, 'project', ?2, ?3, 1)",
+                params![id, chat, order],
+            )?;
+        }
+        conn.execute(
+            "UPDATE memory_pending_facts SET reason = 'outcome_unknown', fact_attempts = 1",
+            [],
+        )?;
+        for slot in 2..RETRY_BACKLOG_PER_RUN + 2 {
+            conn.execute(
+                "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, reason, fact_attempts)
+                 VALUES ('project', ?1, ?2, 'CONSTRAINTS', 'Lost equipment fact.', 'outcome_unknown', 1)",
+                params![source, slot as i64],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content, reason, fact_attempts)
+             VALUES ('project', 'known', 0, 'CONSTRAINTS', 'Check the fixtures.', 'transport_failed', 1)",
+            [],
+        )?;
+        Ok::<_, rusqlite::Error>(())
+    }).unwrap();
+    let selected = turn_facts(&db, &job).unwrap();
+    assert_eq!(selected.len(), RETRY_BACKLOG_PER_RUN);
+    assert_eq!(selected[0].publication, "known");
+    assert!(selected[1..].iter().all(|fact| fact.publication == source));
+}
+
 fn stored(carrier: &Carrier) -> StageRow {
     StageRow {
         project: carrier.project.clone().unwrap_or_default(),
