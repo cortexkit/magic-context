@@ -95,14 +95,13 @@ impl IndexGeneration {
     }
 
     /// An install can replace a chat's rows without the guard of an ordinary
-    /// write.
-    pub fn forget_owners(&self, session: &str) {
+    /// write. Installs are rare, so every chat is checked again, whatever
+    /// name the replaced rows stood under.
+    pub fn forget_owners(&self) {
         let mut rebuilds = self.rebuilds();
         rebuilds.newest += 1;
         rebuilds.replaced = rebuilds.newest;
-        rebuilds
-            .unmixed
-            .retain(|(name, _)| name.chat() != session && name.session() != session);
+        rebuilds.unmixed.clear();
     }
 
     pub fn note_rebuild(&self, id: &StorageId) {

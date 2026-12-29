@@ -1146,8 +1146,7 @@ fn an_owner_check_is_remembered_until_the_chats_rows_are_rebuilt_or_replaced() {
     );
     assert_eq!(read(true), (false, false));
     index.note_rebuild(&StorageId::own("other"));
-    index.forget_owners("other");
-    assert_eq!(read(true), (false, false), "another chat changed");
+    assert_eq!(read(true), (false, false), "another chat was rebuilt");
 
     let before = index.owners_epoch();
     index.note_rebuild(chat.id());
@@ -1158,7 +1157,7 @@ fn an_owner_check_is_remembered_until_the_chats_rows_are_rebuilt_or_replaced() {
         "a snapshot from before the rebuild proves nothing"
     );
     let before = index.owners_epoch();
-    index.forget_owners("chat");
+    index.forget_owners();
     assert_eq!(read_at(before, false), (true, false));
     assert_eq!(
         read(false),

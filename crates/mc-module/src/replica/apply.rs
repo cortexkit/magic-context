@@ -1001,7 +1001,6 @@ fn restore_message(
                 }
             }
         }
-        retain_person_edit(&tx, body, &mut changes)?;
     }
     tx.execute("DELETE FROM replica_applying", [])?;
     tx.commit()?;

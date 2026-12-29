@@ -1003,7 +1003,7 @@ impl Replica {
     /// read that passes the gate must not use that projection. Watchers are
     /// told it changed so they read it again.
     fn forget_session(&mut self, key: &SessionRef, scope: ForgetScope) {
-        self.forget_owners(&key.session);
+        self.forget_owners();
         let matches = |other: &SessionRef| {
             if scope == ForgetScope::Runner {
                 other == key
@@ -1055,9 +1055,9 @@ impl Replica {
         }
     }
 
-    fn forget_owners(&self, session: &str) {
+    fn forget_owners(&self) {
         if let Some(index) = &self.message_index {
-            index.forget_owners(session);
+            index.forget_owners();
         }
     }
 
@@ -1069,7 +1069,7 @@ impl Replica {
     /// session's `sessions.db` rows, so `sessions.db` alone would not name
     /// it; after a restart the module names it again from the move journal.
     fn installed(&mut self, key: SessionRef) {
-        self.forget_owners(&key.session);
+        self.forget_owners();
         if self.known.insert(key.clone()) {
             // A watch may already name the session: its reads now answer.
             self.watches.changed(key);

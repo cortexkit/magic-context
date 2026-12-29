@@ -728,7 +728,7 @@ fn searches_of_one_chat_read_its_owners_once_across_connections() {
             .unwrap();
         assert!(!super::mixed_sources(conn, &StorageName::own("mock", "mapped")).unwrap());
     });
-    db.message_index.forget_owners("mapped");
+    db.message_index.forget_owners();
     assert_eq!(owner_reads(), 1);
 }
 
