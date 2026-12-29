@@ -16,6 +16,7 @@ import {
     MessageIndexPageUnmapped,
     type MessageIndexSource,
     readIndexFloor,
+    readMessageIndexUndoRevision,
     toMessageIndexSource,
 } from "./message-index";
 import { applyComparison, compareStoredTexts, type SweepStep } from "./message-index-sweep";
@@ -154,7 +155,10 @@ export async function reconcileFtsPage(
     const host = new V2StoreReader(input.hostPath, readers);
     try {
         const sources: MessageIndexSource[] = [];
-        const floor = readIndexFloor(db, input.sessionId);
+        const floor = {
+            ...readIndexFloor(db, input.sessionId),
+            undoRevision: readMessageIndexUndoRevision(db, input.sessionId),
+        };
         const dirty = floor.floor !== null;
         let bytes = 0;
         let rawRemaining = MAX_RAW_BYTES;

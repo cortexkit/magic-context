@@ -18,6 +18,10 @@ import {
     reconcileFtsPage,
     removeUndoneFtsRows,
 } from "../../features/magic-context/message-index-reconcile-worker";
+import {
+    markMessagesUndone,
+    removeUndoneRows,
+} from "../../features/magic-context/message-index-undo";
 import { LATEST_SUPPORTED_VERSION } from "../../features/magic-context/storage-db";
 import * as bootQuiet from "../../plugin/boot-quiet";
 import * as logger from "../../shared/logger";
@@ -1160,6 +1164,22 @@ test("another session's write after projection does not invalidate a page", asyn
             .run("peer-row", "peer-session", "user", 1, 1, JSON.stringify({ text: "peer write" }));
         await fixture.finish();
         expect(fixture.replies[0]).toBe("committed");
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
+    } finally {
+        await fixture.cleanup();
+    }
+});
+
+test("the worker refuses a projected page after a completed undo even when the host still matches", async () => {
+    const fixture = await projectedIndexFixture(1122);
+    try {
+        await fixture.project();
+        expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(0);
+        markMessagesUndone(fixture.db, fixture.session, 0);
+        expect(removeUndoneRows(fixture.db, fixture.session).done).toBe(true);
+        expect(getUndoneIndexBoundary(fixture.db, fixture.session)).toBeNull();
+        await fixture.finish();
+        expect(fixture.replies[0]).toBe("stale");
         expect(getLastIndexedOrdinal(fixture.db, fixture.session)).toBe(fixture.rows.length);
     } finally {
         await fixture.cleanup();

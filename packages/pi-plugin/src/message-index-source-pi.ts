@@ -40,6 +40,7 @@ export function createPiIndexSource(
 	let offset = 0;
 	let current = false;
 	let ids: string[] | undefined;
+	let fallback = scheduledBranch;
 	const use = (branch: readonly unknown[] | undefined): boolean => {
 		if (!branch) return false;
 		const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
@@ -55,8 +56,13 @@ export function createPiIndexSource(
 		return current;
 	};
 	return {
-		prepare: async () => refresh() || use(scheduledBranch),
+		prepare: async () => refresh() || use(fallback),
 		hasCurrentView: () => current,
+		discardReadView: () => {
+			entries = [];
+			ids = undefined;
+			fallback = undefined;
+		},
 		getCount: () => {
 			refresh();
 			return countPiRawMessages(entries, offset);
@@ -73,7 +79,7 @@ export function createPiIndexSource(
 		readBefore: (_session, message, distance) =>
 			readPiMessagesBefore(entries, message, distance),
 		branchIds: () => {
-			const branch = readBranch() ?? scheduledBranch;
+			const branch = readBranch() ?? fallback;
 			return (
 				branch &&
 				outlineEntriesAsRawMessages(branch).map((message) => message.id)

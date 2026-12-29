@@ -366,13 +366,14 @@ describe("a run that ends before the host's end", () => {
         ],
     ];
 
-    /** Two messages are indexed, and the run for the other two is broken `times` times. */
-    async function runBroken(way: (typeof ways)[number][1], times: number) {
+    /** A run can prepare the host again before it gives up. Only firing the timer starts a new run. */
+    async function runBroken(way: (typeof ways)[number][1], recoversOnRetry: boolean) {
         const host = hostOf(history(4));
         indexMessagesAfterOrdinal(db, SESSION, host.messages.slice(0, 2), 0);
+        let retried = false;
         const source = {
             ...host,
-            ...way(host, () => host.runs <= times),
+            ...way(host, () => !retried || !recoversOnRetry),
         } as MessageReconciliationSource;
         const second = holdTimers(1000);
         try {
@@ -380,8 +381,9 @@ describe("a run that ends before the host's end", () => {
             await settled();
             expect(getLastIndexedOrdinal(db, SESSION)).toBe(2);
             expect(second.held).toHaveLength(1);
+            retried = true;
             await second.fire();
-            return { runs: host.runs, waiting: second.held.length };
+            return second.held.length;
         } finally {
             second.restore();
         }
@@ -389,12 +391,12 @@ describe("a run that ends before the host's end", () => {
 
     for (const [name, way] of ways) {
         it(`is followed by one more: ${name}`, async () => {
-            expect(await runBroken(way, 1)).toMatchObject({ waiting: 0 });
+            expect(await runBroken(way, true)).toBe(0);
             expect(indexedIds()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
         });
 
         it(`rests after that one: ${name}`, async () => {
-            expect(await runBroken(way, 1000)).toMatchObject({ waiting: 0 });
+            expect(await runBroken(way, false)).toBe(0);
             expect(getLastIndexedOrdinal(db, SESSION)).toBeLessThan(4);
         });
     }

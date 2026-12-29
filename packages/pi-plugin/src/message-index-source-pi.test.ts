@@ -6,6 +6,10 @@ import {
 	scheduleReconciliation,
 } from "@magic-context/core/features/magic-context/message-index-async";
 import {
+	markMessagesUndone,
+	removeUndoneRows,
+} from "@magic-context/core/features/magic-context/message-index-undo";
+import {
 	BOOT_QUIET_MS,
 	setBootQuietPeriodForTests,
 } from "@magic-context/core/plugin/boot-quiet";
@@ -81,6 +85,39 @@ it("indexes the branch of the scheduling pass when the present one cannot be rea
 		await advance(0);
 		expect(isSessionReconciled(sessionId)).toBe(true);
 		expect(indexedIds(db)).toEqual(["e-1", "e-2", "e-3"]);
+	} finally {
+		db.close();
+	}
+});
+
+it("discards the saved branch after an undo until the present branch is readable", async () => {
+	const db = createTestDb();
+	try {
+		const old = branchOf("undone-question", "undone-answer");
+		let present: typeof old | undefined = old;
+		const source = createPiIndexSource(db, sessionId, () => present, old);
+		const getCount = source.getCount;
+		let undone = false;
+		source.getCount = (session) => {
+			const count = getCount(session);
+			if (!undone) {
+				present = undefined;
+				markMessagesUndone(db, sessionId, 0);
+				expect(removeUndoneRows(db, sessionId).done).toBe(true);
+				undone = true;
+			}
+			return count;
+		};
+		scheduleReconciliation(db, sessionId, source);
+		await advance(0);
+		expect(undone).toBe(true);
+		expect(isSessionReconciled(sessionId)).toBe(false);
+		expect(indexedIds(db)).toEqual([]);
+		present = branchOf("present-question", "present-answer");
+		await advance(60_000);
+		await advance(0);
+		expect(isSessionReconciled(sessionId)).toBe(true);
+		expect(indexedIds(db)).toEqual(["present-question", "present-answer"]);
 	} finally {
 		db.close();
 	}

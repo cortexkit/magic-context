@@ -30,6 +30,7 @@ import {
     MessageIndexPageOutdated,
     markMessageIndexDirty,
     readIndexFloor,
+    readMessageIndexUndoRevision,
 } from "./message-index";
 import { type IndexWorkerMeasurements, liveWritesOf } from "./message-index-bounded";
 import type { createMessageIndexReconciler } from "./message-index-reconcile-client";
@@ -253,6 +254,8 @@ interface RevisionedSource {
      * loses sight of a session's branch when the user switches to another session.
      */
     hasCurrentView?(): boolean;
+    /** Drop a saved host view that may contain rows from before a concurrent undo. */
+    discardReadView?(): void;
 }
 
 const PREPARE_RETRY_MS = 60_000;
@@ -692,6 +695,7 @@ async function reconcileSessionIndex(
     if (worker?.disposed) return "done";
     // Wait for the warm-up outside the session lock, so live indexing of this
     // session is not held behind it.
+    const undoRevision = readMessageIndexUndoRevision(db, sessionId);
     if (!(await sourceReady(readMessages, sessionId))) {
         logReconciliationStall(sessionId, "raw message reader is not ready");
         return "unready";
@@ -767,7 +771,11 @@ async function reconcileSessionIndex(
                         view.isHostMessageAt,
                     ),
                 );
-            if (!previous || revision !== previous.revision) recordDivergence(atEnd);
+            if (
+                (!previous || revision !== previous.revision) &&
+                getUndoneIndexBoundary(db, sessionId) === null
+            )
+                recordDivergence(atEnd);
             storeUnwrittenPosition(db, sessionId);
             let cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
             let after = cursor === previous?.count ? previous.after : undefined;
@@ -775,7 +783,6 @@ async function reconcileSessionIndex(
             let useWorker = Boolean(worker && hostPath);
             let retryDelay = 25;
             let staleAttempts = 0;
-            let outdatedPages = 0;
             for (;;) {
                 if (!current()) return;
                 // Another process can record an undo between two pages.
@@ -861,7 +868,7 @@ async function reconcileSessionIndex(
                     if (result.kind === "fallback") worker.logFallback(sessionId, result.reason);
                 }
                 const pageEnd = Math.min(finalWatermark, cursor + RECONCILIATION_BATCH_SIZE);
-                const floor = readIndexFloor(db, sessionId);
+                const floor = { ...readIndexFloor(db, sessionId), undoRevision };
                 const messages = readMessages.readPage
                     ? readMessages.readPage(
                           sessionId,
@@ -899,16 +906,7 @@ async function reconcileSessionIndex(
                         if (!compareBefore(error.ordinal)) break;
                         continue;
                     }
-                    if (
-                        error instanceof MessageIndexPageOutdated &&
-                        ++outdatedPages < MAX_STALE_PAGE_ATTEMPTS
-                    ) {
-                        // Another process marked a failed write that this page can miss.
-                        cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
-                        after = undefined;
-                        await yieldToEventLoop();
-                        continue;
-                    }
+                    if (error instanceof MessageIndexPageOutdated) throw error;
                     if (!worker || !isDatabaseLockedError(error)) throw error;
                     logReconciliationStall(sessionId, "database busy");
                     heapHolder.activeReconcilerBuffers.delete(sessionId);
@@ -1015,7 +1013,30 @@ async function runReconciliation(
     try {
         const settled = !settleFirst || (await settleFirst());
         if (isObsolete()) return;
-        outcome = settled ? await reconcileSessionIndex(db, sessionId, source, epoch) : "unready";
+        outcome = "unready";
+        if (settled) {
+            let staleAttempts = 0;
+            let furthestConflict = -1;
+            for (;;) {
+                try {
+                    outcome = await reconcileSessionIndex(db, sessionId, source, epoch);
+                    break;
+                } catch (error) {
+                    if (!(error instanceof MessageIndexPageOutdated)) throw error;
+                    source.discardReadView?.();
+                    // A competing indexer may win each page, but then the next read
+                    // starts farther along. Bound retries when no one is advancing.
+                    const cursor = getMessageIndexReconciliationStartOrdinal(db, sessionId);
+                    if (cursor > furthestConflict) {
+                        furthestConflict = cursor;
+                        staleAttempts = 0;
+                    }
+                    if (++staleAttempts >= MAX_STALE_PAGE_ATTEMPTS) throw error;
+                    await yieldToEventLoop();
+                    if (isObsolete()) return;
+                }
+            }
+        }
         const snapshot = heapHolder.reconciledSnapshots.get(sessionId);
         // Messages that arrived during the run need another one, as if it had just begun.
         if (

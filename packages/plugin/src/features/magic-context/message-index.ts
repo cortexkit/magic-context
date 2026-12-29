@@ -82,6 +82,18 @@ export function deleteMessageIndexSkips(db: Database, sessionId: string, message
 }
 
 export const messageIndexUndoneKey = (sessionId: string) => `message_index_undone:${sessionId}`;
+
+export const messageIndexUndoRevisionKey = (sessionId: string) =>
+    `message_index_undo_revision:${sessionId}`;
+
+/** Detects an undo even when there is no progress row before or after it. */
+export function readMessageIndexUndoRevision(db: Database, sessionId: string): number {
+    const row = skipStatement(db, "SELECT value FROM schema_migrations_meta WHERE key = ?").get(
+        messageIndexUndoRevisionKey(sessionId),
+    ) as { value: string } | null;
+    return Number(row?.value ?? 0);
+}
+
 /** How far the one-time comparison of a chat's stored texts got; see `message-index-sweep.ts`. */
 export const messageIndexSweptKey = (sessionId: string) => `message_index_swept:${sessionId}`;
 
@@ -894,7 +906,7 @@ export function indexMessagesAfterOrdinal(
     messages: RawMessage[],
     _lastIndexedOrdinal: number,
     finalWatermark: number = messages.length,
-    floorBeforeRead?: IndexFloor,
+    floorBeforeRead?: MessageIndexPageStamp,
     predecessor?: PagePredecessor,
 ): number {
     return indexItemsAfterOrdinal(
@@ -929,16 +941,18 @@ export interface MessageIndexPageFence {
     current(): boolean;
     start: number;
     /** The floor as it was before the page was read from the host. */
-    floor: IndexFloor;
+    floor: MessageIndexPageStamp;
     predecessor?: PagePredecessor;
     onCommit?(holdMs: number): void;
     onBegin?(): void;
 }
 
+type MessageIndexPageStamp = IndexFloor & { undoRevision?: number };
+
 /** Rows of the page have no entry in the rowid map yet, so they cannot be replaced. */
 export class MessageIndexPageUnmapped extends Error {}
 
-/** Another process changed the dirty floor after the page was read from the host. */
+/** Another process changed index progress or recorded an undo since the host read. */
 export class MessageIndexPageOutdated extends Error {}
 
 /** The index has another message at a position of the page: the two histories differ there. */
@@ -980,7 +994,7 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     finalWatermark: number,
     toSource: (item: T) => MessageIndexSource,
     fence?: MessageIndexPageFence,
-    floorBeforeRead?: IndexFloor,
+    floorBeforeRead?: MessageIndexPageStamp,
     predecessor?: PagePredecessor,
 ): number {
     const now = Date.now();
@@ -995,7 +1009,10 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
     let committed = false;
     try {
         if (fence && !fence.current()) return 0;
-        if (getUndoneIndexBoundary(db, sessionId) !== null) return 0;
+        if (getUndoneIndexBoundary(db, sessionId) !== null) {
+            if (!fence && floorBeforeRead) throw new MessageIndexPageOutdated("undo pending");
+            return 0;
+        }
         fence?.onBegin?.();
         const currentWatermark = getLastIndexedOrdinal(db, sessionId);
         const currentFloor = readIndexFloor(db, sessionId);
@@ -1005,16 +1022,17 @@ function indexItemsAfterOrdinal<T extends { ordinal: number }>(
                 ? currentWatermark
                 : Math.min(currentWatermark, Math.max(0, dirtyFloor - 1));
         if (fence && effectiveWatermark !== fence.start) return 0;
-        // This page would take back the floor. When another process has marked a failed
-        // write since the page was read, the page can hold the text from before it.
+        // Even a clean progress row can be newer than the page: an undo may have
+        // already removed the rows and cleared its boundary.
+        // Older writers lack the undo revision, so changes before this page's progress sample are not fenced.
         if (
             floorBeforeRead &&
-            (dirtyFloor === null
-                ? floorBeforeRead.floor !== null
-                : !isSameFloor(currentFloor, floorBeforeRead))
+            (!isSameFloor(currentFloor, floorBeforeRead) ||
+                (floorBeforeRead.undoRevision !== undefined &&
+                    floorBeforeRead.undoRevision !== readMessageIndexUndoRevision(db, sessionId)))
         ) {
             if (fence) return 0;
-            throw new MessageIndexPageOutdated("the dirty floor changed");
+            throw new MessageIndexPageOutdated("index progress changed during the host read");
         }
 
         // A dirty rewind may delete only rowid-mapped documents. Deferring keeps the

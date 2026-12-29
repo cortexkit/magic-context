@@ -8,6 +8,7 @@ import {
     indexedIdAt,
     messageIndexSkipKeyRange,
     messageIndexUndoneKey,
+    messageIndexUndoRevisionKey,
 } from "./message-index";
 
 /**
@@ -154,6 +155,10 @@ export function markMessagesUndone(db: Database, sessionId: string, kept: number
         db.prepare(
             "INSERT INTO schema_migrations_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         ).run(messageIndexUndoneKey(sessionId), String(boundary));
+        db.prepare(
+            `INSERT INTO schema_migrations_meta(key,value) VALUES (?, '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`,
+        ).run(messageIndexUndoRevisionKey(sessionId));
         // A host running an older version knows only these two columns. They make it
         // delete the undone row before it indexes a new message at the same ordinal.
         db.prepare(

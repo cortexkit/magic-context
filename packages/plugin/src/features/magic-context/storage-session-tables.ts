@@ -7,6 +7,7 @@ import {
     messageIndexSkipKeyRange,
     messageIndexSweptKey,
     messageIndexUndoneKey,
+    messageIndexUndoRevisionKey,
 } from "./message-index";
 import { piIdentityFoldGuardKey } from "./pi-identity-fold-guards";
 import { deletePiRichTextRowsSettledAt } from "./pi-rich-text-settled-at";
@@ -229,6 +230,7 @@ export function deleteSessionScopedRows(
     );
     for (const id of deletableSessionIds) {
         deleteIndexState.run(messageIndexUndoneKey(id));
+        deleteIndexState.run(messageIndexUndoRevisionKey(id));
         deleteIndexState.run(messageIndexSweptKey(id));
     }
     // Messages too large for the index have a key instead of a search row.

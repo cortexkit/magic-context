@@ -21,12 +21,16 @@ import {
     indexSingleMessage,
     markMessageIndexDirty,
     messageIndexSkipKey,
+    messageIndexUndoRevisionKey,
+    readIndexFloor,
+    readMessageIndexUndoRevision,
 } from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
     forgetDeletedSessionIndex,
     getMessageIndexQueueHeapStats,
     isMessageIndexSearchable,
+    isSessionReconciled,
     scheduleClearAndReindex,
     scheduleIncrementalIndex,
     scheduleReconciliation,
@@ -41,6 +45,7 @@ import {
 import { runMigrations } from "./migrations";
 import { searchMessageHistory, unifiedSearch } from "./search";
 import { initializeDatabase } from "./storage-db";
+import { markSessionCleanupPending, retryPendingSessionCleanups } from "./storage-meta-session";
 import { deleteSessionScopedRows } from "./storage-session-tables";
 
 const SESSION = "ses-undo";
@@ -215,6 +220,112 @@ afterEach(async () => {
     closeQuietly(db);
     __resetMessageIndexAsyncForTests();
     cleanupTestTempDir(root);
+});
+
+it.each([
+    [100, 100, true],
+    [100, 100, false],
+    [1, 0, true],
+    [0, 0, true],
+])("does not write a page copied before another connection finished undoing %i indexed messages to %i (undo revision: %s)", async (indexed, kept, recordsRevision) => {
+    const remaining = history(kept);
+    if (indexed > 0) indexMessagesAfterOrdinal(db, SESSION, history(indexed), 0);
+    const host = hostOf(history(110));
+    const read = host.readPage;
+    let undone = false;
+    host.readPage = (...args) => {
+        const page = read(...args);
+        if (args[1] === indexed && page.length > 1 && !undone) {
+            expect(readIndexFloor(db, SESSION).floor).toBeNull();
+            host.messages = remaining;
+            markMessagesUndone(other, SESSION, kept);
+            expect(removeUndoneRows(other, SESSION).done).toBe(true);
+            if (!recordsRevision) {
+                // Older plugins change the progress row but don't record an undo revision.
+                other
+                    .prepare("DELETE FROM schema_migrations_meta WHERE key = ?")
+                    .run(messageIndexUndoRevisionKey(SESSION));
+            }
+            expect(readIndexFloor(db, SESSION).floor).toBeNull();
+            if (kept === 0) expect(count("message_history_index")).toBe(0);
+            undone = true;
+        }
+        return page;
+    };
+    scheduleReconciliation(db, SESSION, host);
+    await started();
+    await settled();
+    expect(undone).toBe(true);
+    expect(found(other, "needle109")).toEqual([]);
+    expectIndexMatches(remaining);
+});
+
+it("stops retrying a page when competing writes never advance the index", async () => {
+    const host = hostOf(history(5));
+    const retry = holdTimers(1_000);
+    let pages = 0;
+    host.onRead = () => {
+        pages++;
+        markMessageIndexDirty(other, SESSION, 1);
+    };
+    try {
+        scheduleReconciliation(db, SESSION, host);
+        await started();
+        await settled();
+        expect(pages).toBe(3);
+        expect(retry.held).toHaveLength(1);
+        expect(getLastIndexedOrdinal(db, SESSION)).toBe(0);
+    } finally {
+        retry.restore();
+    }
+});
+
+it("keeps reconciling when another indexer wins consecutive pages", async () => {
+    const messages = history(1_001);
+    indexMessagesAfterOrdinal(db, SESSION, messages.slice(0, 1), 0);
+    const host = hostOf(messages);
+    const read = host.readPage;
+    const starts: number[] = [];
+    host.readPage = (...args) => {
+        const page = read(...args);
+        const [, after, limit] = args;
+        if (limit === 100) {
+            starts.push(after);
+            if (starts.length <= 8)
+                indexMessagesAfterOrdinal(other, SESSION, page, after, after + page.length);
+        }
+        return page;
+    };
+    scheduleReconciliation(db, SESSION, host);
+    await started();
+    await settled();
+    expect(starts).toEqual(Array.from({ length: 10 }, (_, i) => 1 + 100 * i));
+    expect(isSessionReconciled(SESSION)).toBe(true);
+    expectIndexMatches(messages);
+});
+
+it.each([
+    "deletion",
+    "pending cleanup sweep",
+])("removes a session's undo revision during %s even without an index progress row", (cleanup) => {
+    runMigrations(db);
+    expect(readMessageIndexUndoRevision(db, SESSION)).toBe(0);
+    for (const revision of [1, 2]) {
+        markMessagesUndone(other, SESSION, 0);
+        expect(removeUndoneRows(other, SESSION).done).toBe(true);
+        expect(readMessageIndexUndoRevision(db, SESSION)).toBe(revision);
+    }
+    expect(count("message_history_index")).toBe(0);
+    if (cleanup === "deletion") deleteSessionScopedRows(db, [SESSION]);
+    else {
+        markSessionCleanupPending(db, SESSION);
+        expect(retryPendingSessionCleanups(db)).toEqual({
+            attempted: 1,
+            cleared: 1,
+            failedSessionIds: [],
+        });
+    }
+    expect(readMessageIndexUndoRevision(db, SESSION)).toBe(0);
 });
 
 describe("the kept part of an undo", () => {
@@ -766,6 +877,7 @@ describe("what an undo removes besides the rows", () => {
                 messageIndexSkipKey(SESSION, "m-5"),
                 messageIndexSkipKey(neighbour, "m-35"),
                 messageIndexSkipKey(neighbour, "m-5"),
+                messageIndexUndoRevisionKey(SESSION),
             ].sort(),
         );
         const depths = (session: string) =>
