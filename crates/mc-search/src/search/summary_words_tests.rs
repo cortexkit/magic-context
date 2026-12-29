@@ -222,6 +222,24 @@ fn a_visible_tenth_summary_does_not_get_a_notice_or_displace_any_real_hit() {
 }
 
 #[test]
+fn summaries_in_view_take_no_place_from_the_ones_that_are_not() {
+    let conn = ContextDb::fresh_in_memory();
+    for sequence in 1..=5 {
+        conn.execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+             VALUES('main','mock',?1,?1,?1,'Hawthorn','Hawthorn',0)", [sequence],
+        ).unwrap();
+    }
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    scope.visible_summaries = vec![1, 2, 3];
+    // The three best matches are in view, one more than the lane may return.
+    let ranks = search(&conn, &scope, None, "hawthorn", None, 2);
+    let found: Vec<_> = ranks.hits.iter().map(|hit| hit.start).collect();
+    assert_eq!(found, [4, 5]);
+}
+
+#[test]
 fn no_summary_notice_when_its_unseen_raw_message_is_returned() {
     let conn = two_summaries(&[5]);
     let seen = BTreeMap::new();

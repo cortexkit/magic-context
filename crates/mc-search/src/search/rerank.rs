@@ -1561,6 +1561,13 @@ mod tests {
     }
 
     #[test]
+    fn a_short_phrase_with_a_semicolon_or_a_label_is_not_prose() {
+        assert!(is_prose_query("the bell rings loud"));
+        assert!(!is_prose_query("the bell; rings very loud"));
+        assert!(!is_prose_query("GARDEN: the bell rings"));
+    }
+
+    #[test]
     fn multiline_text_is_not_prose_even_with_many_plain_words() {
         assert!(!is_prose_query(
             "The team labels\nthe southern flower bed roses"
