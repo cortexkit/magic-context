@@ -121,28 +121,36 @@ impl Session {
         {
             self.handled_keep_call = None;
         }
-        if Self::keep_boundary_lost(&self.index, &mut self.pending_keep_after) {
+        if Self::keep_boundary_lost(&self.index, &mut self.pending_keep_after)
+            || Self::keep_parts_lost(&self.index, &mut self.pending_keep)
+        {
             self.clear_keep_wait();
-        } else if let Some(kept) = &mut self.pending_keep {
-            // An empty selection can be intentional. Forget it only if the
-            // read removed every part that the selection actually named.
-            let had_parts = !kept.is_empty();
-            kept.retain(|(mid, part)| {
-                self.index
-                    .find(mid, part)
-                    .is_some_and(|(_, part)| crate::neutral::carries_part(part))
-            });
-            if had_parts && kept.is_empty() {
-                self.clear_keep_wait();
-            }
         }
+        // A view that never reached the runner puts its selection back, so the
+        // copies follow the transcript as the waiting one does.
         for pending in &mut self.unconfirmed {
             let before = &mut pending.before;
-            if Self::keep_boundary_lost(&self.index, &mut before.pending_keep_after) {
+            if Self::keep_boundary_lost(&self.index, &mut before.pending_keep_after)
+                || Self::keep_parts_lost(&self.index, &mut before.pending_keep)
+            {
                 before.pending_keep = None;
                 before.pending_keep_after = None;
             }
         }
+    }
+
+    /// Take the parts that are gone out of `kept`, and answer whether that
+    /// leaves nothing of what it named. An empty selection can be intentional
+    /// and is not lost.
+    fn keep_parts_lost(index: &Index, kept: &mut Option<BTreeSet<lanes::PartKey>>) -> bool {
+        let Some(kept) = kept else { return false };
+        let had_parts = !kept.is_empty();
+        kept.retain(|(mid, part)| {
+            index
+                .find(mid, part)
+                .is_some_and(|(_, part)| crate::neutral::carries_part(part))
+        });
+        had_parts && kept.is_empty()
     }
 
     fn keep_boundary_lost(index: &Index, wait: &mut Option<KeepWait>) -> bool {

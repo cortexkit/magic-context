@@ -263,3 +263,95 @@ async fn refused_keep_retries_at_the_call_it_used_even_if_it_had_waited_for_that
         "retry cannot follow a later keep call"
     );
 }
+
+#[tokio::test]
+async fn a_rollback_copy_forgets_a_selected_part_that_left_the_transcript() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(history());
+    select_keep(&mut session, &client, &settings).await;
+    let view = offer_keep(&mut session, &settings);
+    // The call survives the change, the message it chose does not.
+    session.note_keep_transcript_change(2);
+    session.index.truncate(2);
+    session.index.extend([
+        assistant_text(2, "replacement"),
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ]);
+    session.note_keep_index();
+    session.ride_undelivered(view.version);
+    assert!(session.pending_keep.is_none());
+    assert!(session.pending_keep_after.is_none());
+}
+
+#[tokio::test]
+async fn a_rollback_copy_keeps_the_selected_parts_that_are_still_there() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(history());
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"1-2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    let selected = session.pending_keep.clone().unwrap();
+    let view = offer_keep(&mut session, &settings);
+    session.note_keep_transcript_change(2);
+    session.index.truncate(2);
+    session.index.extend([
+        assistant_text(2, "replacement"),
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ]);
+    session.note_keep_index();
+    session.ride_undelivered(view.version);
+    let kept = session.pending_keep.clone().expect("one part is left");
+    assert!(!kept.is_empty() && kept.len() < selected.len());
+    assert!(kept.iter().all(|(mid, _)| mid == "task"), "{kept:?}");
+}
+
+#[tokio::test]
+async fn keep_forgets_a_selected_part_that_is_no_longer_sent() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(history());
+    select_keep(&mut session, &client, &settings).await;
+    let mut held = assistant_text(2, "held");
+    held.parts[0].omitted = true;
+    session.index.truncate(2);
+    session.index.extend([
+        held,
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ]);
+    session.note_keep_index();
+    assert!(session.pending_keep.is_none());
+}
+
+#[tokio::test]
+async fn an_empty_keep_selection_survives_a_look_at_the_transcript() {
+    let (mut session, _, _, _, _) = fixture();
+    session.index.extend(history());
+    session.pending_keep = Some(BTreeSet::new());
+    session.pending_keep_after = None;
+    session.note_keep_index();
+    assert_eq!(session.pending_keep, Some(BTreeSet::new()));
+}
+
+#[tokio::test]
+async fn keep_waits_until_its_undo_check_is_done() {
+    let (mut session, client, _, _, settings) = fixture();
+    let [task, held, unneeded, call] = history();
+    session.index.extend([task, held, unneeded]);
+    select_keep(&mut session, &client, &settings).await;
+    session.note_keep_transcript_change(3);
+    session.index.extend([call]);
+    assert!(
+        session.ready_keep(false).is_none(),
+        "the undo could have taken the message the wait began at"
+    );
+    session.note_keep_index();
+    assert!(session.ready_keep(false).is_some());
+}
