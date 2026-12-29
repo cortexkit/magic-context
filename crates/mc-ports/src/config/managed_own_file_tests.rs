@@ -138,6 +138,11 @@ fn own_file_refused_by_an_old_core_keeps_approved_settings_or_defaults() {
         for _ in 0..2 {
             loader.on_config_error(&refused("path_invalid"));
         }
+        // No approval can follow this refusal, so nothing may go on waiting.
+        assert!(!matches!(
+            *loader.managed.as_ref().unwrap().lock(),
+            State::Waiting { .. }
+        ));
         assert_eq!(logs.count("needs CortexKit core 0.25.66"), 1);
         assert!(logs.text().contains(own.to_str().unwrap()));
         assert_eq!(

@@ -6,6 +6,8 @@ use subc_client_rs::config::{parse_layer, Layer, ValidationContext};
 use super::{Left, Reason, SafeText};
 use crate::config::{convert, edit, review};
 
+const KEY_SECTIONS: [&str; 3] = ["embedding", "rerank", "rerank_backend"];
+
 /// The document is there for every file, also one without a plugin setting:
 /// beside the plugin's old store the module leaves the shared file alone
 /// (`rewrite_file`), so without a document of its own nothing in it would count.
@@ -17,7 +19,7 @@ pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Value, Vec<Left>
         return (json!({}), vec![left("settings".into())]);
     };
     let mut document = crate::config::jsonc::parse(&converted).value;
-    for section in ["embedding", "rerank", "rerank_backend"] {
+    for section in KEY_SECTIONS {
         if let Some(fields) = document.get_mut(section).and_then(Value::as_object_mut) {
             // Only a structured vault reference (or explicit `none`) can
             // travel with the settings. `keys` reports unresolved credentials.
@@ -31,6 +33,8 @@ pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Value, Vec<Left>
     }
     scrub(&mut document, "", safety, &mut notes.rejected);
     let context = ValidationContext::new(crate::MODULE_ID, None);
+    // The converter has the schema's limits, so this normally finds nothing.
+    // A value that only one of the two accepts must still be named, not lost.
     while let Err(refusal) = review::schema().validate_layer(Layer::User, &document, &context) {
         // The validator reports one problem at a time. Drop that member, not
         // its valid siblings. An invalid array is dropped as a single value.
@@ -43,6 +47,12 @@ pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Value, Vec<Left>
     let left = notes
         .rejected
         .iter()
+        // `keys` asks for these; they aren't settings that get lost.
+        .filter(|path| {
+            !KEY_SECTIONS
+                .iter()
+                .any(|section| **path == format!("/{section}/api_key"))
+        })
         .filter_map(|path| {
             let mut path = path.as_str();
             loop {
