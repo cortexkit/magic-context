@@ -62,11 +62,16 @@ fn label(group: &str) -> &'static str {
 }
 
 fn quantities(counts: &[(&str, usize)]) -> String {
-    counts
+    let parts = counts
         .iter()
         .map(|(kind, n)| format!("{n} {}", noun(kind, *n)))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect::<Vec<_>>();
+    match parts.split_last() {
+        Some((last, before)) if !before.is_empty() => {
+            format!("{} and {last}", before.join(", "))
+        }
+        _ => parts.concat(),
+    }
 }
 
 pub(super) fn plan<'a>(
@@ -239,6 +244,19 @@ mod tests {
     use crate::replica::sharing::State;
     use crate::replica::test_support::{box_of, memory, Computer};
     use crate::user_commands::delete_approval::{ask, Approval, Check, Command, Targets};
+
+    #[test]
+    fn counts_read_as_a_list_in_a_sentence() {
+        let all = [("memories", 7), ("observations", 1), ("notes", 2)];
+        for (kinds, text) in [
+            (0, ""),
+            (1, "7 memories"),
+            (2, "7 memories and 1 observation"),
+            (3, "7 memories, 1 observation and 2 notes"),
+        ] {
+            assert_eq!(quantities(&all[..kinds]), text);
+        }
+    }
 
     #[tokio::test]
     async fn approved_shared_rows_use_ordinary_tombstones_and_keep_local_changes() {

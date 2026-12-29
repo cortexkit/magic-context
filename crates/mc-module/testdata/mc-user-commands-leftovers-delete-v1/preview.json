@@ -1,6 +1,6 @@
 {
   "available": true,
-  "effect": "Deletes 7 memories, 2 observations, 2 notes for good on this computer only, not on other computers.",
+  "effect": "Deletes 7 memories, 2 observations and 2 notes for good on this computer only, not on other computers.",
   "facts": [
     {
       "label": "Local memories: memories",
