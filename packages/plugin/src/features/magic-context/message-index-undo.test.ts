@@ -19,6 +19,7 @@ import {
     getUndoneIndexBoundary,
     indexMessagesAfterOrdinal,
     indexSingleMessage,
+    MessageIndexPageOutdated,
     markMessageIndexDirty,
     messageIndexSkipKey,
     messageIndexUndoRevisionKey,
@@ -1073,6 +1074,37 @@ describe("the order with other work", () => {
         await settled();
         expect(storedRows(20)).toEqual(rows);
         expectIndexMatches(host.messages);
+    });
+
+    it("refuses a page read before an undo that a standing mark covers", () => {
+        indexMessagesAfterOrdinal(db, SESSION, history(11), 0);
+        // A rewind that was waiting before keeps its place, so the floor alone says nothing.
+        markMessageIndexDirty(db, SESSION, 1);
+        markMessagesUndone(other, SESSION, 5);
+        // New messages arrive behind the first undo, then the person undoes some of them.
+        const stamp = {
+            ...readIndexFloor(db, SESSION),
+            undoRevision: readMessageIndexUndoRevision(db, SESSION),
+        };
+        const page = history(11);
+        markMessagesUndone(other, SESSION, 7);
+        expect(getUndoneIndexBoundary(db, SESSION)).toBe(5);
+        while (!removeUndoneRows(other, SESSION).done);
+
+        const { undoRevision, ...olderVersion } = stamp;
+        for (const seen of [stamp, { ...readIndexFloor(db, SESSION), undoRevision }, olderVersion])
+            expect(() => indexMessagesAfterOrdinal(db, SESSION, page, 0, 11, seen)).toThrow(
+                MessageIndexPageOutdated,
+            );
+        expect(found(db, "needle8")).toEqual([]);
+        expect(found(db, "needle6")).toEqual([]);
+
+        indexMessagesAfterOrdinal(db, SESSION, history(7), 0, 7, {
+            ...readIndexFloor(db, SESSION),
+            undoRevision: readMessageIndexUndoRevision(db, SESSION),
+        });
+        expect(found(db, "needle7")).toEqual(["m-7"]);
+        expect(found(db, "needle8")).toEqual([]);
     });
 
     it("hides an undo right after a start and deletes it after boot quiet", async () => {

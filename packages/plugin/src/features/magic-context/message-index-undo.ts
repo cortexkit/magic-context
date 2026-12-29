@@ -150,11 +150,12 @@ export function findKeptOnBranch(
 export function markMessagesUndone(db: Database, sessionId: string, kept: number): void {
     const boundary = Math.max(0, Math.floor(kept));
     db.transaction(() => {
-        const standing = getUndoneIndexBoundary(db, sessionId);
-        if (standing !== null && standing <= boundary) return;
+        // An undo that a standing mark covers deletes nothing more. It still counts: a
+        // page read before it can hold messages that are gone now, and has to be refused.
+        const lowest = Math.min(getUndoneIndexBoundary(db, sessionId) ?? boundary, boundary);
         db.prepare(
             "INSERT INTO schema_migrations_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        ).run(messageIndexUndoneKey(sessionId), String(boundary));
+        ).run(messageIndexUndoneKey(sessionId), String(lowest));
         db.prepare(
             `INSERT INTO schema_migrations_meta(key,value) VALUES (?, '1')
              ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`,
@@ -168,7 +169,7 @@ export function markMessagesUndone(db: Database, sessionId: string, kept: number
                      THEN dirty_floor_ordinal ELSE ? END,
                  updated_at = MAX(updated_at + 1, ?)
              WHERE session_id = ?`,
-        ).run(boundary, boundary, boundary + 1, Date.now(), sessionId);
+        ).run(lowest, lowest, lowest + 1, Date.now(), sessionId);
     }).immediate();
 }
 
