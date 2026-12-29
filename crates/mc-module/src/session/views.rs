@@ -728,13 +728,7 @@ impl Session {
             .filter(|key| !wanted.iter().any(|(earlier, _)| earlier == key))
             .collect();
         wanted.extend(injected);
-        wanted.extend(lanes::superseded_edits(
-            &context,
-            cutoff,
-            self.reclaim_bookmark,
-        ));
         wanted.extend(lanes::spent_control_plane(&context, cutoff));
-        wanted.extend(lanes::duplicate_lookups(&context, cutoff));
         // An unmarked notice may carry the person's words. Without notice_keep,
         // sweeping notices could drop them, so neither select nor bookmark them.
         let notice_reclaim_bookmark = if self.notice_keep {
@@ -846,19 +840,6 @@ impl Session {
                 self.next_latch = true;
             }
         }
-        // A rewrite with no batch rearms the emergency lane, so outputs that
-        // become droppable later can still form one (the plugin keeps the
-        // episode armed on such a pass). A changed prefix loses the cache
-        // whether or not a view follows; a lane edit or head change counts
-        // once taken.
-        self.next_rearm = false;
-        if priced && !self.next_latch {
-            if prefix_changes {
-                self.emergency_latched = false;
-            } else {
-                self.next_rearm = true;
-            }
-        }
         // Answered images go once content at least as new has been dropped,
         // by an earlier view or by this pass.
         // Parts set aside after a view failed ck-mc's own checks stay out of
@@ -967,6 +948,52 @@ impl Session {
             }
             self.next_caveman = Some(next);
         }
+        // A replacement result must survive the edits already chosen for this
+        // pass, including the age sweep and any emergency batch.
+        let mut renderable_covered = self.renderable_covered(&ops, &covered);
+        let mut pass_edited = edited.including(&renderable_covered);
+        let cleanup_context = lanes::Context {
+            edited: &pass_edited,
+            ..context
+        };
+        let replacements = lanes::lookup_replacements(&cleanup_context, cutoff);
+        let mut cleanup = lanes::superseded_edits(&cleanup_context, cutoff, self.reclaim_bookmark);
+        cleanup.extend(
+            replacements
+                .iter()
+                .map(|(old, _)| (old.clone(), lanes::Shape::Whole)),
+        );
+        cleanup.retain(|(key, _)| !kept(key) && !self.failed_parts.contains(key));
+        let (cleanup_ops, cleanup_covered) = if cleanup.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            lanes::drop_ops(&cleanup_context, &cleanup)
+        };
+        let dropped: BTreeSet<_> = cleanup_covered.iter().collect();
+        let preserve_replacements: BTreeSet<_> = replacements
+            .iter()
+            .filter(|(old, _)| dropped.contains(old))
+            .map(|(_, replacement)| replacement)
+            .collect();
+        let renderable_cleanup = self.renderable_covered(&cleanup_ops, &cleanup_covered);
+        pass_edited.include(&renderable_cleanup);
+        renderable_covered.extend(renderable_cleanup);
+        ops.extend(cleanup_ops);
+        covered.extend(cleanup_covered);
+
+        // A rewrite with no batch rearms the emergency lane, so outputs that
+        // become droppable later can still form one (the plugin keeps the
+        // episode armed on such a pass). A changed prefix loses the cache
+        // whether or not a view follows; a lane edit or head change counts
+        // once taken.
+        self.next_rearm = false;
+        if (priced || !ops.is_empty()) && !self.next_latch {
+            if prefix_changes {
+                self.emergency_latched = false;
+            } else {
+                self.next_rearm = true;
+            }
+        }
         let bookmark = lanes::far_behind_bookmark(&context, usable);
         let notice_bookmark = if self.notice_keep {
             lanes::notice_far_behind_bookmark(&context, usable)
@@ -988,7 +1015,6 @@ impl Session {
         .filter(|(key, _)| !covered.contains(key))
         .collect();
         let (lined_up_ops, lined_up_covered) = lanes::drop_ops(&context, &lined_up);
-        let renderable_covered = self.renderable_covered(&ops, &covered);
         let renderable_lined_up = self.renderable_covered(&lined_up_ops, &lined_up_covered);
         let freed = freed_tokens(&context, &renderable_covered)
             + freed_tokens(&context, &renderable_lined_up);
@@ -998,14 +1024,16 @@ impl Session {
             .then_some(self.notice_reclaim_bookmark.max(notice_bookmark));
         // The existing lanes have first pick, and a result they remove on
         // this pass cannot stand in for an older call.
-        let ride_edited = edited.including(&renderable_covered);
         let ride_context = lanes::Context {
-            edited: &ride_edited,
+            edited: &pass_edited,
             ..context
         };
+        let protected = |key: &lanes::PartKey| kept(key) || preserve_replacements.contains(key);
+        // Superseded reads leave a later completed read of the same path,
+        // which also stands in for any failed reads of that path.
         let mut ride_wanted = lanes::superseded_reads(&ride_context, cutoff);
         ride_wanted.extend(lanes::retried_failures(&ride_context, cutoff));
-        ride_wanted.retain(|(key, _)| !kept(key) && !self.failed_parts.contains(key));
+        ride_wanted.retain(|(key, _)| !protected(key) && !self.failed_parts.contains(key));
         let ride_parts: Vec<_> = if ride_wanted.is_empty() {
             Vec::new()
         } else {

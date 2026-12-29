@@ -87,8 +87,13 @@ impl Edited {
     /// Earlier lanes have already reduced these parts in the view being built.
     pub fn including(&self, covered: &[PartKey]) -> Self {
         let mut edited = self.clone();
-        edited.parts.extend(covered.iter().cloned());
+        edited.include(covered);
         edited
+    }
+
+    /// Record the parts removed by another lane in the same pass.
+    pub fn include(&mut self, covered: &[PartKey]) {
+        self.parts.extend(covered.iter().cloned());
     }
 
     /// What `view` changes, plus every message at or before `cut`, the
@@ -1003,31 +1008,69 @@ const DEDUP_TOOLS: [&str; 9] = [
     "lsp_prepare_rename",
 ];
 
-/// Duplicate lookups: calls of the same lookup tool with the same arguments
-/// within one assistant message. The newest stays; older ones go whole,
-/// outside the protected tail.
+/// Duplicate lookups in one message go whole outside the protected tail.
 pub fn duplicate_lookups(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey, Shape)> {
-    let mut newest: BTreeMap<(&str, &str, cortexkit_role_compaction::Digest), u64> =
-        BTreeMap::new();
+    lookup_replacements(context, cutoff)
+        .into_iter()
+        .map(|(old, _)| (old, Shape::Whole))
+        .collect()
+}
+
+/// Older lookup results and the later results that stand in for them. The
+/// caller must keep these replacements out of subsequent cleanup lanes.
+pub fn lookup_replacements(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey, PartKey)> {
+    #[derive(Default)]
+    struct Latest<'a> {
+        completed: Option<(u64, &'a str)>,
+        failed: Option<(u64, &'a str)>,
+    }
+    let mut newest = BTreeMap::<_, Latest<'_>>::new();
     let mut calls = Vec::new();
     for (entry, part, tool) in tool_parts(context) {
         let name = normalize_tool_name(&tool.name);
         let (true, Some(tag)) = (DEDUP_TOOLS.contains(&name.as_str()), part.tag) else {
             continue;
         };
+        if !matches!(tool.status, ToolStatus::Completed | ToolStatus::Error)
+            || context.edited.covers(&entry.mid, &part.id)
+        {
+            continue;
+        }
         let key = (
             entry.mid.as_str(),
             tool.name.as_str(),
             tool.input.canonical_digest(),
         );
-        let held = newest.entry(key.clone()).or_insert(tag);
-        *held = (*held).max(tag);
-        calls.push((key, tag, entry, part));
+        let latest = newest.entry(key.clone()).or_default();
+        let completed = tool.status == ToolStatus::Completed;
+        let held = if completed {
+            &mut latest.completed
+        } else {
+            &mut latest.failed
+        };
+        if held.is_none_or(|(newest, _)| tag > newest) {
+            *held = Some((tag, part.id.as_str()));
+        }
+        if !in_tail(part, cutoff) {
+            calls.push((key, tag, part, completed));
+        }
     }
     calls
         .into_iter()
-        .filter(|(key, tag, _, part)| newest[key] != *tag && !in_tail(part, cutoff))
-        .map(|(_, _, entry, part)| ((entry.mid.clone(), part.id.clone()), Shape::Whole))
+        .filter_map(|(key, tag, part, completed)| {
+            let latest = &newest[&key];
+            let later = |(newer, _): &(u64, &str)| *newer > tag;
+            let (_, replacement) = latest.completed.filter(later).or_else(|| {
+                (!completed)
+                    .then_some(latest.failed)
+                    .flatten()
+                    .filter(later)
+            })?;
+            Some((
+                (key.0.to_owned(), part.id.clone()),
+                (key.0.to_owned(), replacement.to_owned()),
+            ))
+        })
         .collect()
 }
 
@@ -1536,7 +1579,8 @@ pub fn spent_control_plane(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
 }
 
 /// Superseded edits: among `edit` and `write` calls on the same file, the
-/// newest stays whole. An older one becomes an edit marker once it is at or
+/// newest successful one stays whole. A failed edit cannot supersede a
+/// successful one. An older edit becomes a marker once it is at or
 /// below the age sweep's bookmark (it was far behind on an earlier rebuild),
 /// outside the newest 20 owning messages and the protected tail. A call
 /// without a readable file path is never superseded.
@@ -1546,7 +1590,7 @@ pub fn superseded_edits(
     bookmark: u64,
 ) -> Vec<(PartKey, Shape)> {
     let recent = recent_owner_messages(context);
-    let mut seen_files = BTreeSet::new();
+    let mut seen_files = BTreeMap::<String, bool>::new();
     let mut parts = Vec::new();
     let edits: Vec<_> = tool_parts(context)
         .filter(|(_, _, tool)| matches!(normalize_tool_name(&tool.name).as_str(), "edit" | "write"))
@@ -1554,17 +1598,25 @@ pub fn superseded_edits(
     for (entry, part, tool) in edits.into_iter().rev() {
         // An edit an earlier view dropped is gone from the model's view, so
         // it does not make an older edit of the same file superseded.
-        if in_tail(part, cutoff) || context.edited.covers(&entry.mid, &part.id) {
+        if !matches!(tool.status, ToolStatus::Completed | ToolStatus::Error)
+            || in_tail(part, cutoff)
+            || context.edited.covers(&entry.mid, &part.id)
+        {
             continue;
         }
         let Some(path) = tool_path(tool) else {
             continue;
         };
-        if seen_files.insert(path) {
-            continue;
-        }
-        if part.tag.is_some_and(|tag| tag <= bookmark) && !recent.contains(entry.mid.as_str()) {
+        let completed = tool.status == ToolStatus::Completed;
+        if seen_files
+            .get(&path)
+            .is_some_and(|later_completed| *later_completed || !completed)
+            && part.tag.is_some_and(|tag| tag <= bookmark)
+            && !recent.contains(entry.mid.as_str())
+        {
             parts.push(((entry.mid.clone(), part.id.clone()), Shape::EditMarker));
+        } else {
+            *seen_files.entry(path).or_default() |= completed;
         }
     }
     parts
@@ -2795,11 +2847,9 @@ mod tests {
         assert!(age_sweep(&context(&index, &edited, &none), 3, 0, None).is_empty());
     }
 
-    /// An edit an earlier view dropped does not make the edit before it of
-    /// the same file superseded.
     #[test]
-    fn a_dropped_edit_does_not_supersede_an_older_one() {
-        let edit = |tag: u64| {
+    fn a_dropped_or_failed_edit_does_not_supersede_an_older_success() {
+        let edit = |tag: u64, status| {
             part(
                 format!("p{tag}"),
                 Some(tag),
@@ -2809,18 +2859,21 @@ mod tests {
                         format!("c{tag}"),
                         "edit",
                         json!({"filePath": "c.rs", "oldString": "a", "newString": "b"}),
-                        ToolStatus::Completed,
+                        status,
                     )
                     .with_output_bytes(40),
                 ),
             )
         };
         let mut index = Index::default();
-        index.extend([
-            entry(1, Role::Assistant, vec![edit(1)]),
-            entry(2, Role::Assistant, vec![edit(2)]),
-            entry(3, Role::Assistant, vec![edit(3)]),
-        ]);
+        let transcript = |last_status| {
+            [
+                entry(1, Role::Assistant, vec![edit(1, ToolStatus::Completed)]),
+                entry(2, Role::Assistant, vec![edit(2, ToolStatus::Completed)]),
+                entry(3, Role::Assistant, vec![edit(3, last_status)]),
+            ]
+        };
+        index.extend(transcript(ToolStatus::Completed));
         // Newer messages take the edits out of the newest 20.
         index.extend((4..=24).map(|n| entry(n, Role::Assistant, vec![read(n, 40)])));
         let none = BTreeMap::new();
@@ -2833,6 +2886,15 @@ mod tests {
         let mut dropped = Edited::default();
         dropped.parts.insert(key("m3", "p3"));
         let marked: Vec<PartKey> = superseded_edits(&context(&index, &dropped, &none), None, 3)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(marked, [key("m1", "p1")]);
+
+        let mut failed = Index::default();
+        failed.extend(transcript(ToolStatus::Error));
+        failed.extend(index.entries()[3..].iter().cloned());
+        let marked: Vec<PartKey> = superseded_edits(&context(&failed, &nothing, &none), None, 3)
             .into_iter()
             .map(|(key, _)| key)
             .collect();

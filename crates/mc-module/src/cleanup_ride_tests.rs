@@ -123,6 +123,99 @@ fn assert_wider_read_with_size(size: Option<u64>, end: u64, remove: bool) {
 }
 
 #[test]
+fn duplicate_lookup_uses_a_later_visible_result_of_at_least_the_same_status() {
+    for (first, second, queued, wider, remove) in [
+        (
+            ToolStatus::Completed,
+            ToolStatus::Error,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolStatus::Completed,
+            ToolStatus::Running,
+            false,
+            false,
+            false,
+        ),
+        (ToolStatus::Error, ToolStatus::Error, false, false, true),
+        (ToolStatus::Error, ToolStatus::Completed, false, false, true),
+        (
+            ToolStatus::Completed,
+            ToolStatus::Completed,
+            true,
+            false,
+            false,
+        ),
+        (
+            ToolStatus::Completed,
+            ToolStatus::Completed,
+            false,
+            true,
+            true,
+        ),
+    ] {
+        let (mut session, _, _, _, settings) = fixture();
+        let args = json!({"path":"f", "startLine":20, "endLine":25});
+        let mut both = old("read", first, args.clone()).parts;
+        let later_part = later("read", second, args).parts.pop().unwrap();
+        both.push(Part::new("second", later_part.body).with_tag(4));
+        let later_entry = if wider {
+            let mut entry = compact_read(4, "wider", json!({"path":"f"}), Some(1_000));
+            entry.parts[0].tag = Some(5);
+            entry
+        } else {
+            Entry::new(
+                4,
+                "follow up",
+                Role::User,
+                4,
+                vec![Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: "continue".into(),
+                    },
+                )
+                .with_tag(5)],
+            )
+        };
+        let trailing = |ordinal, mid| {
+            let part = filler(ordinal + 1, mid).parts.pop().unwrap();
+            Entry::new(ordinal, mid, Role::Assistant, ordinal, vec![part])
+        };
+        session.index.extend([
+            text(1, "task"),
+            assistant_text(2, "independent"),
+            Entry::new(3, "old", Role::Assistant, 3, both),
+            later_entry,
+            trailing(5, "recent-a"),
+            trailing(6, "recent-b"),
+            trailing(7, "recent-c"),
+        ]);
+        if queued {
+            session.queued.insert(("old".into(), "second".into()));
+        }
+        let view = with_independent_work(&mut session, &settings);
+        assert_eq!(
+            view.edits.iter().any(|edit| edit.op == whole_drop("old")),
+            remove,
+            "{:?}",
+            view.edits
+        );
+        assert_eq!(
+            view.edits.iter().any(|edit| matches!(&edit.op,
+                EditOp::Drop { mid, part: Some(part) } | EditOp::Replace { mid, part, .. }
+                    if mid == "old" && part == "second"
+            )),
+            queued,
+            "the replacement must survive later cleanup: {:?}",
+            view.edits
+        );
+    }
+}
+
+#[test]
 fn cleanup_ride_wider_read_at_or_above_the_byte_cap_cannot_replace_a_narrower_read() {
     for bytes in [30_000, 30_001] {
         assert_wider_read_with_size(Some(bytes), 500, false);
