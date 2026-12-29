@@ -627,6 +627,55 @@ async fn a_due_task_sends_each_batch_and_applies_each_accepted_reply() {
     assert_eq!(locks(&db), 0);
 }
 
+#[tokio::test]
+async fn a_nightly_send_refused_outcome_unknown_is_not_due_until_the_next_slot() {
+    const CRON: &str = "0 3 * * *";
+
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let client = Arc::new(Client::new(&["p/a", "p/b"], &[Ends::Reply("ok")]));
+    client
+        .send_errors
+        .lock()
+        .unwrap()
+        .push_back(crate::client::ClientError::refused(
+            crate::client::OUTCOME_UNKNOWN,
+            "the runner cannot recover the outcome",
+        ));
+    let settings = Settings::default();
+    let now = now_ms();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, now);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET schedule = ?1, next_due_at = ?2",
+            params![CRON, now],
+        )
+    })
+    .unwrap();
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
+
+    assert_eq!(
+        client.sends.lock().unwrap().len(),
+        1,
+        "no other route repeats the request"
+    );
+    let (_, status, error, due) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("failed"));
+    assert!(error.unwrap().contains("outcome_unknown"));
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        let failed_at: i64 =
+            conn.query_row("SELECT ended_at FROM dream_task_runs", [], |row| row.get(0))?;
+        let slot = cron::next_due(CRON, failed_at).unwrap();
+        assert_eq!(due, Some(slot));
+        assert!(store::due(conn, slot - 1)?.is_empty());
+        assert_eq!(store::due(conn, slot)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A memory task whose one batch journals a decision about a memory of
 /// [`PROJECT`], as every memory task's apply does.
 struct Journaling;

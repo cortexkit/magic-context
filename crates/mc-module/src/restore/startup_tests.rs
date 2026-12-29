@@ -591,6 +591,31 @@ fn due_and_interrupted_nights_use_the_next_cron_slot_but_other_schedules_stay() 
     });
 }
 
+#[test]
+fn a_nightly_answer_interrupted_by_restore_is_not_due_before_the_next_slot() {
+    let f = Fixture::new();
+    seed(&f);
+    let (db, _store) = f.start(NOW, |_| ()).unwrap();
+    let slot = crate::dreamer::cron::next_due("0 * * * *", NOW).unwrap();
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        let run: (String, i64, String) = conn.query_row(
+            "SELECT outcome, ended_at, json_extract(batches_json, '$[0].scheduled_run.disposition')
+             FROM dream_task_runs WHERE task = 'running'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(run, ("interrupted".into(), NOW, "not_resumable".into()));
+        assert!(!crate::dreamer::store::due(conn, slot - 1)?
+            .iter()
+            .any(|due| due.task == "running"));
+        assert!(crate::dreamer::store::due(conn, slot)?
+            .iter()
+            .any(|due| due.task == "running"));
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restored_wrapup_does_not_start_but_the_same_wrapup_on_ordinary_start_does() {
     use crate::app_read::summarizer::Projection;

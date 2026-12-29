@@ -135,6 +135,28 @@ async fn a_second_unusable_reply_fails_the_model_quoting_both_replies() {
     assert_eq!(sends[1].1.send_id, "mc-dream:18:0.0:reformat");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lost_nightly_reformat_answer_fails_without_sending_the_batch_to_another_route() {
+    let mut client = reading_client(&["p/a", "p/b"], &[Ends::Reply("prose"), Ends::Reply("ok")]);
+    client.send_error_at = 2;
+    client
+        .send_errors
+        .lock()
+        .unwrap()
+        .push_back(ClientError::refused(
+            crate::client::OUTCOME_UNKNOWN,
+            "the runner cannot recover the outcome",
+        ));
+    let error = run(&client, &docs(), &FormattedTask).await.unwrap_err();
+    assert!(matches!(error, TaskError::Failed {
+        error, unusable_reply: false, request_specific: false, ..
+    } if error.contains("outcome_unknown")));
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert!(sends[1].1.send_id.ends_with(":reformat"));
+    assert_eq!(sends[0].0.session, sends[1].0.session);
+}
+
 /// A reply to the format request that reads code again is no answer.
 #[tokio::test(start_paused = true)]
 async fn a_format_request_answered_with_another_read_fails_the_model() {

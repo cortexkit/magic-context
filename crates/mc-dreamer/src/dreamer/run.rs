@@ -795,7 +795,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         total,
                     ));
                 }
-                Ok(Err(SummaryError::Uncertain(error))) => {
+                Ok(Err(SummaryError::Uncertain(error) | SummaryError::OutcomeUnknown(error))) => {
                     report(Outcome::Failed, &reports).await;
                     return Err(keeper_failure(error, total));
                 }
@@ -1237,6 +1237,17 @@ async fn run_inner<C: RunnerClient + Router>(
                                             report(Outcome::Cancelled, &reports).await;
                                             return Err(TaskError::PackChanged(batch_usage(usage)));
                                         }
+                                        Err(SummaryError::OutcomeUnknown(error)) => {
+                                            // A new route would redo the original batch without
+                                            // knowing whether the format request already answered it.
+                                            report(Outcome::Failed, &reports).await;
+                                            return Err(TaskError::Failed {
+                                                error,
+                                                usage: batch_usage(usage),
+                                                unusable_reply: false,
+                                                request_specific: false,
+                                            });
+                                        }
                                         Err(error) => Err((
                                             format!("the send failed: {error}"),
                                             String::new(),
@@ -1352,7 +1363,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::PackChanged(batch_usage(usage)));
                 }
-                Err(SummaryError::Uncertain(error)) => {
+                Err(SummaryError::Uncertain(error) | SummaryError::OutcomeUnknown(error)) => {
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::Failed {
                         error,
