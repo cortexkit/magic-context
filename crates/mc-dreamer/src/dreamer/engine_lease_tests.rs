@@ -565,7 +565,14 @@ async fn a_second_holder_does_not_run_a_slot_it_read_before_the_first_holder_fin
     let carrier = first_due.owner.owner_id.clone();
     first
         .run_due(
-            &db, &*client, &settings, first_due, &carrier, FOLDER, &profile, None,
+            &db,
+            &*client,
+            &settings,
+            first_due,
+            &carrier,
+            FOLDER,
+            &profile,
+            DueStart::Scheduled,
         )
         .await;
     assert_eq!(runs(&db), 1);
@@ -574,7 +581,14 @@ async fn a_second_holder_does_not_run_a_slot_it_read_before_the_first_holder_fin
 
     second
         .run_due(
-            &db, &*client, &settings, second_due, &carrier, FOLDER, &profile, None,
+            &db,
+            &*client,
+            &settings,
+            second_due,
+            &carrier,
+            FOLDER,
+            &profile,
+            DueStart::Scheduled,
         )
         .await;
 

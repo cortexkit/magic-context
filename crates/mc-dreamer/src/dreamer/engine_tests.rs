@@ -1361,7 +1361,14 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
                 .scope(
                     at,
                     engine.run_due(
-                        &db, &client, &settings, due, PROJECT, FOLDER, &profile, None,
+                        &db,
+                        &client,
+                        &settings,
+                        due,
+                        PROJECT,
+                        FOLDER,
+                        &profile,
+                        DueStart::Scheduled,
                     ),
                 )
                 .await;

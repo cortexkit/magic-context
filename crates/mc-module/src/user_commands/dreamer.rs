@@ -249,10 +249,11 @@ where
                 return Ok(Plan::unavailable(stamp(json!({"reason":reason})), reason));
             }
         };
-    let mut preview = Preview::new(
-        stamp(json!({"state": approved.state, "tasks": approved.tasks})),
-        true,
-    );
+    let mut state = json!({"state": approved.state, "tasks": approved.tasks});
+    if !approved.restarts.is_empty() {
+        state["restarts"] = json!(approved.restarts);
+    }
+    let mut preview = Preview::new(stamp(state), true);
     let count = approved.tasks.len();
     let label = if count == 1 { "task" } else { "tasks" };
     preview.effect = Some(format!("Checks {count} nightly {label} for work and runs them as scheduled using the models chosen for nightly work."));
@@ -260,7 +261,15 @@ where
         approved
             .tasks
             .iter()
-            .map(|(_, kind)| Fact::new(task_title(kind), FactValue::state("ready")))
+            .map(|(task, kind)| {
+                let title = task_title(kind);
+                let label = if approved.restarts.contains_key(task) {
+                    format!("{title} (continues with remaining budget)")
+                } else {
+                    title
+                };
+                Fact::new(label, FactValue::state("ready"))
+            })
             .collect(),
     );
     Ok(Plan::available(

@@ -1232,8 +1232,9 @@ impl Engine {
             let (db, client, settings) = (Arc::clone(db), Arc::clone(client), settings.clone());
             self.spawn(async move {
                 let owner = due.owner.clone();
+                let start = retry.map_or(DueStart::Scheduled, DueStart::RouteRetry);
                 let run = engine.run_due(
-                    &db, &*client, &settings, due, &carrier, &root, &profile, retry,
+                    &db, &*client, &settings, due, &carrier, &root, &profile, start,
                 );
                 crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
                 engine.release(std::slice::from_ref(&owner));
@@ -1714,8 +1715,14 @@ impl Engine {
         carrier: &str,
         root: &str,
         profile: &Profile,
-        retry: Option<route_retry::Wait>,
+        start: DueStart,
     ) {
+        let (retry, approved_restart) = match start {
+            DueStart::Scheduled => (None, None),
+            DueStart::RouteRetry(retry) => (Some(retry), None),
+            DueStart::RunAll { restart } => (None, Some(restart)),
+        };
+        let early_manual = approved_restart.flatten().is_some() && now_ms() < due.next_due_at;
         // The slot is settled once: if it was settled since this run was
         // queued (skipped by a later round, or by another process), that
         // result stands.
@@ -1896,6 +1903,23 @@ impl Engine {
                     return;
                 }
             }
+        } else if let Some(approved_restart) = approved_restart {
+            match run_all::begin_approved_run(
+                db,
+                &due,
+                &kind,
+                &profile.name,
+                (&self.holder, self.pid),
+                approved_restart,
+            ) {
+                Ok(Some(run_id)) => Ok(run_id),
+                Ok(None) => {
+                    self.unlock_owner(db, &due.owner);
+                    close(leases).await;
+                    return;
+                }
+                Err(error) => Err(format!("recording the run failed: {error}")),
+            }
         } else {
             begin_run(db, &due, &kind, profile, Some((&self.holder, self.pid)))
         };
@@ -1929,7 +1953,7 @@ impl Engine {
             ),
         };
         close(leases).await;
-        let next_due = self.finish_due(db, &due, run, &end, false).await;
+        let next_due = self.finish_due(db, &due, run, &end, early_manual).await;
         if end.pre_admission_route_wait
             && end.outcome == "waiting"
             && end.error.as_deref() == Some(run::NO_AVAILABLE_MODEL)
@@ -3486,6 +3510,12 @@ fn write_locked<T>(
 pub struct RunNowSlot {
     pub due: store::Due,
     pub retry: Option<i64>,
+}
+
+enum DueStart {
+    Scheduled,
+    RouteRetry(route_retry::Wait),
+    RunAll { restart: Option<i64> },
 }
 
 /// Why a person's run-now can't start.
