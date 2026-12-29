@@ -174,6 +174,8 @@ pub enum End {
     Invalid,
     /// Completed without any text.
     Empty,
+    Missing,
+    Unknown,
     /// Completed with a reply cut off at its output limit.
     CutOff,
     /// Ended with a provider error.
@@ -204,6 +206,7 @@ pub struct Runner {
     /// runner; a refusal code names a child or run the runner doesn't know.
     pub status_refusal: Mutex<Option<&'static str>>,
     pub result_refusal: Mutex<Option<&'static str>>,
+    result_attempts: Mutex<usize>,
     /// A state `run.status` answers with instead.
     pub status_state: Mutex<Option<&'static str>>,
     pub status_sample: Mutex<Option<RunStatus>>,
@@ -213,6 +216,9 @@ pub struct Runner {
     status_started: tokio::sync::Notify,
     status_release: tokio::sync::Notify,
     pub send_transport: Mutex<Option<SendHook>>,
+    queued_send: Mutex<bool>,
+    queued: tokio::sync::Notify,
+    lost_receipt: Mutex<bool>,
     sends: Mutex<Vec<(String, SendRequest)>>,
     reads: Mutex<usize>,
     /// Signalled on every result read: the module has started waiting.
@@ -273,12 +279,16 @@ impl Runner {
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
             result_refusal: Mutex::new(None),
+            result_attempts: Mutex::new(0),
             status_state: Mutex::new(None),
             status_sample: Mutex::new(None),
             status_pause: Mutex::new(false),
             status_started: tokio::sync::Notify::new(),
             status_release: tokio::sync::Notify::new(),
             send_transport: Mutex::default(),
+            queued_send: Mutex::new(false),
+            queued: tokio::sync::Notify::new(),
+            lost_receipt: Mutex::new(false),
             sends: Mutex::default(),
             reads: Mutex::new(0),
             read: tokio::sync::Notify::new(),
@@ -444,6 +454,10 @@ impl RunnerClient for Runner {
         }
         let mut sends = self.sends.lock().unwrap();
         sends.push((child.session.session.clone(), request));
+        if std::mem::take(&mut *self.queued_send.lock().unwrap()) {
+            self.queued.notify_one();
+            return Ok(SendReply::new("pending").with_submission_id("queued-summary"));
+        }
         if let Some(reason) = self.payer_non_delivery.lock().unwrap().pop_front() {
             let mut reply = SendReply::new(cortexkit_role_llm_runner::send::states::NOT_DELIVERED);
             reply.reason = Some(reason.into());
@@ -491,6 +505,12 @@ impl RunnerClient for Runner {
         _: &Child,
         request: SendStatusRequest,
     ) -> Option<Result<SendReply, ClientError>> {
+        if *self.lost_receipt.lock().unwrap() {
+            return Some(Err(ClientError::refused(
+                crate::client::OUTCOME_UNKNOWN,
+                "the receipt was lost",
+            )));
+        }
         let receipt = self.send_receipt.lock().unwrap();
         let (id, reply) = receipt.as_ref()?;
         self.receipt_queries
@@ -506,11 +526,22 @@ impl RunnerClient for Runner {
             ))
         })
     }
+
+    async fn retract_child_send(
+        &self,
+        _: &Child,
+        submission: &str,
+    ) -> Result<crate::client::ChildRetract, ClientError> {
+        assert_eq!(submission, "queued-summary");
+        Ok(crate::client::ChildRetract::AlreadyStarted)
+    }
+
     async fn child_result(
         &self,
         child: &Child,
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
+        *self.result_attempts.lock().unwrap() += 1;
         self.payer_reads.lock().unwrap().push(child.payer.clone());
         if let Some(code) = *self.result_refusal.lock().unwrap() {
             return Err(ClientError::refused(
@@ -629,6 +660,8 @@ impl Runner {
                 );
                 result
             }
+            End::Unknown => RunResult::new(request.run_id.clone(), "unknown"),
+            End::Missing => RunResult::new(request.run_id.clone(), states::COMPLETED),
             end => {
                 let mut result = RunResult::new(request.run_id.clone(), states::COMPLETED);
                 if end == End::CutOff {

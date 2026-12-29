@@ -280,9 +280,10 @@ async fn a_chunk_whose_messages_changed_is_given_up() {
 
 #[tokio::test(start_paused = true)]
 async fn an_unusable_reply_is_given_up_unreported() {
-    for (end, reason) in [
-        (End::Invalid, "reason=reply_invalid"),
-        (End::Empty, "reason=reply_empty"),
+    for (end, reason, lost) in [
+        (End::Invalid, "reason=reply_invalid", false),
+        (End::Empty, "reason=reply_empty", false),
+        (End::Missing, "reason=reply_missing", true),
     ] {
         let (_dir, db) = store();
         let runner = Runner::new(end);
@@ -297,10 +298,55 @@ async fn an_unusable_reply_is_given_up_unreported() {
         assert!(log.text().contains(reason), "{}", log.text());
         assert_eq!(states_of(&db), ["superseded"]);
         assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
-        assert!(
-            payer_gate(&db, &job.session).is_none(),
-            "the reply was read"
+        assert_eq!(
+            payer_gate(&db, &job.session),
+            lost.then_some(Gate::Lost {
+                newest: job.newest_at_send,
+                by_person: false,
+            }),
+            "{end:?}"
         );
+    }
+}
+
+#[test]
+fn every_follow_give_up_reason_classifies_whether_it_lost_the_answer() {
+    // Generate the cases and an exhaustive match from the same list, so adding
+    // a reason requires both a classification and a case that checks it.
+    macro_rules! reasons {
+        ($($variant:ident $([$pattern:pat, $value:expr])? => $lost:expr),+ $(,)?) => {{
+            fn expected(reason: Why) -> bool {
+                match reason { $(Why::$variant $(($pattern))? => $lost),+ }
+            }
+            for reason in [$(Why::$variant $(($value))?),+] {
+                assert_eq!(reason.gate(42, true), expected(reason).then_some(Gate::Lost {
+                    newest: 42, by_person: true,
+                }), "{}", reason.label());
+            }
+        }};
+    }
+
+    reasons! {
+        ChildUnknown => true,
+        RunUnknown => true,
+        Unread => true,
+        RetryRun => true,
+        TooManyVisits => true,
+        TooOld => true,
+        RecordIncomplete => true,
+        ChunkMoved => false,
+        ChunkChanged => false,
+        PromptsChanged => false,
+        PromptsUnavailable => true,
+        PublicationAuthorityChanged => false,
+        MemoryChanged => false,
+        RunNotCompleted => false,
+        ReplyCutOff => false,
+        ReplyMissing => true,
+        ReplyEmpty => false,
+        ReplyInvalid => false,
+        PlacementChanged => false,
+        Hold[_, "known_hold"] => false,
     }
 }
 
@@ -419,6 +465,58 @@ async fn a_send_that_cannot_be_closed_at_the_start_leaves_the_saved_gates_in_for
     assert!(payer_gate(&db, &job.session)
         .expect("the gate that was saved before")
         .blocks(run::now_ms(), job.newest_at_send));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_sending_record_uses_until_then_chunk_end_as_its_lost_watermark() {
+    for (until, newest) in [(Some(70), 70), (None, 42)] {
+        let (_dir, db) = store();
+        let job = job();
+        send_and_stop(&Runner::new(End::Completed), &db, &job).await;
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_stage_attempts SET state = 'sending',
+                request_json = json_set(json_remove(request_json, '$.runId', '$.newestAtSend'),
+                                        '$.until', ?1, '$.chunkEnd', 42)",
+                [until],
+            )
+        })
+        .unwrap();
+        read_at_start(&db);
+        assert_eq!(
+            payer_gate(&db, &job.session),
+            Some(Gate::Lost {
+                newest,
+                by_person: false
+            })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_gate_blocks_an_older_open_run_of_the_same_chat_in_another_project() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let earlier = job();
+    send_and_stop(&runner, &db, &earlier).await;
+    let mut later = earlier.clone();
+    later.project = Some("other-project".into());
+    *runner.send_transport.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ClientError::refused(
+                crate::client::OUTCOME_UNKNOWN,
+                "the answer was lost",
+            ))
+        })
+    }));
+    assert!(matches!(
+        run::run(&runner, Some(&db), &later).await,
+        Err(SummaryError::OutcomeUnknown(_))
+    ));
+    as_earlier_process(&db);
+    assert_eq!(states_of(&db), ["dispatched", "superseded"]);
+    assert!(following(&db, &earlier).is_none());
+    assert_eq!(states_of(&db), ["dispatched", "superseded"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -768,6 +866,125 @@ async fn a_stop_before_the_follow_reads_its_run_is_a_stop() {
         runner.reports(),
         [(Outcome::Cancelled, None)],
         "reported as an ordinary stopped run is"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_queued_summary_still_saves_the_lost_answer_gate() {
+    use crate::stop_session::{Kind, Sessions};
+
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    let sessions = Arc::new(Sessions::default());
+    *runner.queued_send.lock().unwrap() = true;
+    *runner.lost_receipt.lock().unwrap() = true;
+    let work = sessions.track(
+        &job.session,
+        Kind::Summary,
+        None,
+        run::run(&runner, Some(&db), &job),
+    );
+    let (result, stop) = tokio::join!(work, async {
+        runner.queued.notified().await;
+        sessions.stop(job.session.clone(), "stop".into()).await
+    });
+    assert!(
+        matches!(&result, Err(SummaryError::SessionStopped(error)) if matches!(**error, SummaryError::OutcomeUnknown(_))),
+        "{result:?}"
+    );
+    assert_eq!(stop.items.len(), 1);
+    assert_eq!(runner.sends(), 1);
+    assert_eq!(states_of(&db), ["superseded"]);
+    read_at_start(&db);
+    assert_eq!(
+        payer_gate(&db, &job.session),
+        Some(Gate::Lost {
+            newest: job.newest_at_send,
+            by_person: false
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_followed_result_with_unknown_state_is_lost_after_an_active_status() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Unknown);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.status_sample.lock().unwrap() = Some(RunStatus::new(states::ACTIVE));
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        payer_gate(&db, &job.session),
+        Some(Gate::Lost {
+            newest: job.newest_at_send,
+            by_person: false
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_refusal_of_a_followed_result_is_lost_without_another_read() {
+    for code in [
+        "unknown_run",
+        "unknown_session",
+        crate::client::OUTCOME_UNKNOWN,
+    ] {
+        let (_dir, db) = store();
+        let runner = Runner::new(End::Completed);
+        let job = job();
+        send_and_stop(&runner, &db, &job).await;
+        *runner.status_sample.lock().unwrap() = Some(RunStatus::new(states::ACTIVE));
+        *runner.result_refusal.lock().unwrap() = Some(code);
+        let request = following(&db, &job).unwrap();
+        let before = *runner.result_attempts.lock().unwrap();
+        assert!(run::run(&runner, Some(&db), &request)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            *runner.result_attempts.lock().unwrap(),
+            before + 1,
+            "{code}"
+        );
+        assert!(runner.cancels.lock().unwrap().is_empty(), "{code}");
+        assert_eq!(
+            payer_gate(&db, &job.session),
+            Some(Gate::Lost {
+                newest: job.newest_at_send,
+                by_person: false
+            }),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_followed_run_is_lost_when_both_reads_stay_unavailable_until_the_deadline() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    *runner.status_sample.lock().unwrap() = Some(RunStatus::new(states::ACTIVE));
+    *runner.result_refusal.lock().unwrap() = Some("unavailable");
+    let before = *runner.result_attempts.lock().unwrap();
+    let request = following(&db, &job).unwrap();
+    assert!(run::run(&runner, Some(&db), &request)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(*runner.result_attempts.lock().unwrap() > before + 1);
+    assert_eq!(*runner.cancels.lock().unwrap(), [RUN]);
+    assert_eq!(
+        payer_gate(&db, &job.session),
+        Some(Gate::Lost {
+            newest: job.newest_at_send,
+            by_person: false
+        })
     );
 }
 

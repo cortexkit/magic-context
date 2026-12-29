@@ -285,6 +285,33 @@ fn withdrawal_race() -> Runner {
 }
 
 #[tokio::test(start_paused = true)]
+async fn withdrawing_a_queued_send_reports_the_lost_receipt_instead_of_a_timeout() {
+    let mut runner = withdrawal_race();
+    runner.send_status_answer = Some(Err(crate::replaced_outcome_tests::of_a_status()));
+    let model = ModelRef::new("test", "model");
+    let how = how(&model, Instant::now() + Duration::from_millis(100));
+    let result = send_and_wait_recorded(
+        &runner,
+        &child(),
+        "send",
+        "prompt",
+        &how,
+        &mut None,
+        &mut ObservedSend::default(),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(SummaryError::OutcomeUnknown(_))),
+        "unexpected error: {:?}",
+        result.err()
+    );
+    assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+    assert_eq!(*runner.queried_sends.lock().unwrap(), ["send"]);
+    assert_eq!(*runner.sent_ids.lock().unwrap(), ["send"]);
+    assert!(runner.polled_ids.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn queued_send_dreamer_cleanup_replays_once_when_status_is_not_declared() {
     let runner = withdrawal_race();
     let model = ModelRef::new("test", "model");

@@ -195,12 +195,21 @@ async fn a_send_refused_outcome_unknown_waits_for_a_new_message_on_notices() {
     let request = chat
         .summary_due_after(&settings, true)
         .expect("the original notice can start a summary");
+    assert!(chat.drain.spent > 0);
     let result = run::run(&runner, chat.db.as_deref(), &request).await;
     assert!(
         matches!(result, Err(run::SummaryError::OutcomeUnknown(_))),
         "{result:?}"
     );
     chat.summary_finished(&runner, &settings, result, NOW).await;
+    assert_eq!(
+        chat.drain.spent, 0,
+        "an automatic loss releases its reservation"
+    );
+    assert_eq!(
+        chat.app.failures, 0,
+        "a lost answer is not an automatic failure"
+    );
     *runner.send_transport.lock().unwrap() = None;
     assert!(chat.summary_due_after(&settings, true).is_none());
     assert_eq!(runner.sends(), 0);
@@ -323,6 +332,8 @@ async fn a_wrapup_uses_its_next_counted_try_after_a_lost_answer() {
                 .fire_wrapup_retry(&settings, start, start.at_ms)
                 .unwrap();
             assert_eq!(request.trigger, Some("wrapup"));
+            let spent = chat.drain.spent;
+            assert!(spent > 0);
             let result = run::run(&runner, chat.db.as_deref(), &request).await;
             assert!(
                 matches!(result, Err(run::SummaryError::OutcomeUnknown(_))),
@@ -330,6 +341,11 @@ async fn a_wrapup_uses_its_next_counted_try_after_a_lost_answer() {
             );
             chat.summary_finished(&runner, &settings, result, start.at_ms)
                 .await;
+            assert_eq!(
+                chat.drain.spent, spent,
+                "a wrap-up loss keeps its reservation spent"
+            );
+            assert_eq!(chat.app.failures, 1, "a wrap-up loss counts as a failure");
             let retry = serde_json::to_value(chat.wrapup_retry.as_ref().unwrap()).unwrap();
             assert_eq!(retry["tries"], 1, "the first charged try was not refunded");
             let next = chat
@@ -340,6 +356,52 @@ async fn a_wrapup_uses_its_next_counted_try_after_a_lost_answer() {
             let request = chat.fire_wrapup_retry(&settings, next, next.at_ms).unwrap();
             let _ = run::run(&runner, chat.db.as_deref(), &request).await;
             assert_eq!(runner.sends(), 1, "no new message was required");
+        })
+        .await;
+}
+
+#[test]
+fn a_saved_wrapup_target_does_not_authorize_an_automatic_summary_behind_a_lost_gate() {
+    use crate::summary::payer::Gate;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, _) = session(dir.path());
+    keep_dispatched(&chat);
+    with_wrapup(&mut chat);
+    keep_payer_gate(
+        &chat,
+        Gate::Lost {
+            newest: chat.index.entries().last().unwrap().ordinal,
+            by_person: false,
+        },
+    );
+    assert!(chat.wrapup_may_pass_lost_gate());
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    assert!(chat.account_wait_admits_for(100.0, NOW, true).is_some());
+}
+
+#[tokio::test]
+async fn the_wrapup_timer_continues_behind_a_lost_gate_but_pauses_for_a_resting_run() {
+    use crate::summary::payer::Gate;
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            for resting in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut chat, _) = session(dir.path());
+                keep_dispatched(&chat);
+                with_wrapup(&mut chat);
+                let deadline = chat.wrapup_retry_deadline().expect("the timer was armed");
+                let gate = if resting {
+                    Gate::Resting
+                } else {
+                    Gate::Lost {
+                        newest: chat.index.entries().last().unwrap().ordinal,
+                        by_person: false,
+                    }
+                };
+                keep_payer_gate(&chat, gate);
+                chat.restore_wrapup_retry_schedule(NOW);
+                assert_eq!(chat.wrapup_retry_deadline(), (!resting).then_some(deadline));
+            }
         })
         .await;
 }
