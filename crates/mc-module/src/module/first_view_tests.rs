@@ -118,7 +118,7 @@ impl RunnerClient for Client {
         {
             return Ok(ApplyViewAnswer::Refused {
                 refusal: cortexkit_role_compaction::view::ViewRefusal::UnsupportedEdit {
-                    edit_index: 0,
+                    index: 0,
                 },
             });
         }
