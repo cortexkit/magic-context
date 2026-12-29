@@ -247,7 +247,7 @@ async fn review_stale_the_reading_that_built_the_view_drives_nothing_again() {
     assert_eq!(built.len(), 1, "the current reading built no view");
     let third = built[0].clone();
 
-    session.queued.insert(("newer".into(), "q".into()));
+    session.queued.insert(("old".into(), "p".into()));
     grow(&client, 6);
     let request = reading(&session, &client, 3, EXECUTE + 2_000, Some(2), Some(&third));
     session.notice(&client, &settings, request).await;

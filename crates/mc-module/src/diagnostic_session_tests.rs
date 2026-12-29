@@ -97,6 +97,7 @@ async fn diagnostics_records_refusals_on_handover_and_reoffer() {
     *client.lose_apply_answers.lock().unwrap() = 1;
     assert!(session.publish(&client, second.clone()).await);
     assert_refusals(&evidence, "bad_checksum", "warn", &[first.version]);
+    session.conditions.last_prompt_tokens = Some(20_000);
     report(&mut session, &client, &settings, 1, None, vec![]).await;
     let offers = client.offered.lock().unwrap();
     assert_eq!(

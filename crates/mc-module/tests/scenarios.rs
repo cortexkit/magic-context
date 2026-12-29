@@ -1065,10 +1065,8 @@ async fn a_refused_view_keeps_its_queued_drops_for_the_next_and_its_version_is_n
     // The refused view was version 1; the next is 2, never 1 again.
     assert_eq!(offered[..2], [1, 2], "{offered:?}");
     let host = runner.host();
-    // The runner applies a view after the refused one. A later view can still
-    // be waiting for the next request: the refused view's age-sweep bookmark
-    // was undone with it, so outputs it first saw far behind drop one
-    // rebuild later.
+    // The runner applies a view after the refused one, whose queued drops
+    // stayed queued and whose pressure pass did not spend the stay.
     assert!(
         host.applied_version().is_some_and(|version| version >= 2),
         "{:?}",
@@ -1382,16 +1380,85 @@ fn reasoning_seen(host: &Host) -> (usize, usize) {
 }
 
 #[tokio::test]
-async fn the_age_sweep_drops_an_output_only_after_it_was_far_behind_on_an_earlier_rebuild() {
-    // Reads at tags 3, 5, 7 and 9, each about 7,000 tokens. The request
-    // after the fourth read (the fifth request) is the first over the
-    // threshold. The pass after it sees 3 and 5 far behind (more than a
-    // quarter of the usable window, 9,750 tokens, of newer content) and only
-    // records that; the pass after the sixth request drops 3, so the seventh
-    // request is the first under a view. 5 stays: the newest three calls
-    // (5, 7 and 9) are the protected tail, which the age sweep never takes,
-    // as in the plugin. Reasoning is too small to matter here, and the
-    // request for `ctx_keep` is off so only the age sweep acts.
+async fn three_hundred_small_tool_results_with_no_keep_answer() {
+    measure_small_results(false).await;
+}
+
+#[tokio::test]
+async fn three_hundred_small_tool_results_with_two_stays_sweep_before_the_force_band() {
+    let first = measure_small_results(true).await;
+    assert!(first.is_some_and(|step| (141..150).contains(&step)));
+}
+
+async fn measure_small_results(cross_again: bool) -> Option<usize> {
+    use mc_mock_runner::tokens::part_tokens;
+
+    let mut runner = start(config("worker", Kind::OpenAi, free())).await;
+    runner.play(&[user("Check each item in order.")]).await;
+    let mut previous_view = None;
+    let mut previous = std::collections::BTreeMap::new();
+    let mut views = 0;
+    let mut first = None;
+    println!("Step | View | Tool tokens freed from prior step");
+    for i in 1..=301 {
+        let next = if i == 301 {
+            answer()
+        } else {
+            step(
+                "Checking.",
+                vec![ToolCall::ok("check", json!({"item": i}), "x".repeat(720))],
+            )
+        };
+        match (cross_again, i) {
+            // Use one wider-model request after the first pressure pass, then
+            // fit the same transcript back into the original window.
+            (true, 140) => runner.play(&[wider_model(), next]).await,
+            (true, 141) => runner.play(&[switch_model("worker"), next]).await,
+            _ => runner.play(&[next]).await,
+        }
+        let request = runner.report.requests.last().unwrap();
+        let mut current = std::collections::BTreeMap::new();
+        for message in runner.host().rendered() {
+            for part in &message.parts {
+                if matches!(&part.body, PartBody::Tool(tool) if tool.name == "check") {
+                    let cost = part_tokens(&message, part, |_| 0);
+                    assert!(cost < 250);
+                    current.insert(part.tag.unwrap(), cost);
+                }
+            }
+        }
+        if request.view != previous_view {
+            let freed: u64 = previous
+                .iter()
+                .map(|(tag, old): (&u64, &u64)| {
+                    old.saturating_sub(current.get(tag).copied().unwrap_or(0))
+                })
+                .sum();
+            println!("{i} | {} | {freed}", request.view.unwrap());
+            previous_view = request.view;
+            views += 1;
+            first.get_or_insert(i);
+        }
+        previous = current;
+    }
+    println!("Views: {views}");
+    assert_clean(&runner);
+    assert_eq!(runner.report.requests.len(), 301);
+    let pushed = runner.provider().client.offered.lock().unwrap().len();
+    let ridden = runner
+        .report
+        .rides
+        .iter()
+        .filter(|ride| ride.got_view)
+        .count();
+    assert_eq!(pushed + ridden, views);
+    first
+}
+
+#[tokio::test]
+async fn the_pressure_sweep_waits_for_a_new_stay_and_leaves_the_newest_three_calls() {
+    // Four 7,000-token reads cross the threshold without reaching the force
+    // band. Repeated readings in the same stay never sweep them.
     let settings = Settings {
         keep_min_recovery_percentage: 0.0,
         ..Settings::default()
@@ -1410,15 +1477,38 @@ async fn the_age_sweep_drops_an_output_only_after_it_was_far_behind_on_an_earlie
         ])
         .await;
     assert_clean(&runner);
-    let requests = &runner.report.requests;
-    let first_under_view = requests.iter().position(|record| record.view.is_some());
-    assert_eq!(first_under_view, Some(6));
-    assert_eq!(requests[6].view, Some(1));
+    assert!(runner
+        .report
+        .requests
+        .iter()
+        .all(|record| record.view.is_none()));
+    assert!(seen(runner.host(), 3).unwrap().starts_with("§3§ xxx"));
+    cross_again_on_the_smaller_model(&mut runner).await;
+    assert_clean(&runner);
     let host = runner.host();
     assert_eq!(seen(host, 3).as_deref(), Some(placeholder(3).as_str()));
     assert!(seen(host, 5).unwrap().starts_with("§5§ xxx"));
     assert!(seen(host, 7).unwrap().starts_with("§7§ xxx"));
     assert!(seen(host, 9).unwrap().starts_with("§9§ xxx"));
+}
+
+/// A wider model measures the same chat below threshold. Switching back
+/// makes the next clean-up a separate crossing rather than another rebuild
+/// in the same stay.
+async fn cross_again_on_the_smaller_model(runner: &mut Runner<InProcess>) {
+    runner.play(&[wider_model(), answer(), answer()]).await;
+    runner
+        .play(&[switch_model("worker"), answer(), answer(), answer()])
+        .await;
+}
+
+fn wider_model() -> Step {
+    Step::ChangeModel {
+        model: ModelRef::new("test", "wider-model"),
+        context_window: 100_000,
+        output_reserve: 1_000,
+        rules: free(),
+    }
 }
 
 async fn notice_keep_scenario(declared: bool) {
@@ -1461,10 +1551,8 @@ async fn notice_keep_scenario(declared: bool) {
     for prompt in ["Review a.rs.", "Review b.rs.", "Review c.rs."] {
         runner.play(&[user(prompt), read_file(1)]).await;
     }
-    // Each prompt-cache expiry permits rebuilding the served view even at low usage.
-    for _ in 0..4 {
-        runner.play(&[Step::Wait { ms: 300_001 }, answer()]).await;
-    }
+    runner.play(&[answer(), answer()]).await;
+    cross_again_on_the_smaller_model(&mut runner).await;
     assert_clean(&runner);
     assert_eq!(
         seen(runner.host(), tool_tag).as_deref(),
@@ -1585,9 +1673,8 @@ async fn speaks_for_flows_to_the_context_map_without_becoming_a_prompt_or_sweepi
     for prompt in ["Review a.rs.", "Review b.rs.", "Review c.rs."] {
         runner.play(&[user(prompt), read_file(1)]).await;
     }
-    for _ in 0..4 {
-        runner.play(&[Step::Wait { ms: 300_001 }, answer()]).await;
-    }
+    runner.play(&[answer(), answer()]).await;
+    cross_again_on_the_smaller_model(&mut runner).await;
     assert_clean(&runner);
     assert!(seen(runner.host(), brief.parts[0].tag.unwrap())
         .unwrap()
@@ -1816,7 +1903,7 @@ async fn answered_images_go_once_newer_content_is_dropped() {
             read_file(50),
         ])
         .await;
-    // Stop at the first view, before the age sweep takes the screenshot's
+    // Stop at the first view, before the pressure sweep can take the screenshot's
     // result whole.
     for _ in 0..5 {
         if runner.host().applied_version().is_some() {
@@ -1861,8 +1948,8 @@ async fn answered_images_go_once_newer_content_is_dropped() {
         == PartBody::Text {
             text: "[image stripped]".into()
         }));
-    // A result that only lost its images can still be dropped whole later.
-    runner.play(&[answer(), answer(), answer()]).await;
+    // A result that only lost its images can still go at the next crossing.
+    cross_again_on_the_smaller_model(&mut runner).await;
     assert_clean(&runner);
     assert_eq!(
         seen(runner.host(), 3).as_deref(),
@@ -1924,9 +2011,8 @@ async fn the_force_band_drops_old_tool_output_down_toward_the_target() {
 async fn the_force_band_takes_one_emergency_batch_per_stay() {
     // The task (27,500 tokens, never dropped) keeps the session in the force
     // band (85%, 33,150 here) after the first batch. Shell outputs: 3 and 5
-    // are 2,500 tokens, 7, 9 and 11 are 1,700. No output is ever far behind
-    // (newer content stays under a quarter of the window), so only the
-    // emergency drop takes any.
+    // are 2,500 tokens, 7, 9 and 11 are 1,700. This stays above the threshold
+    // after the first clean-up, so only the emergency drop takes any.
     let task = format!("Build it. {}", "w".repeat(110_000));
     let mut runner = start_with(config("worker", Kind::OpenAi, free()), high_threshold()).await;
     runner

@@ -39,17 +39,6 @@ pub const RECENT_TOOL_WINDOW: usize = 20;
 /// dropped call keeps.
 pub const SMALL_INPUT_MAX_BYTES: u64 = 1024;
 
-/// A tool output is "far behind", and the age sweep may drop it, once three
-/// newer user turns exist after it.
-pub const FAR_BEHIND_USER_TURNS: u64 = 3;
-
-/// ... or once newer content worth this share of the usable window exists.
-pub const FAR_BEHIND_WINDOW_FRACTION: f64 = 0.25;
-
-/// The age sweep leaves outputs smaller than this alone: dropping a status
-/// line frees nothing worth a rewrite.
-pub const AGE_SWEEP_MIN_TOKENS: u64 = 250;
-
 /// The text a dropped part becomes: one placeholder, a function of the tag
 /// number alone, so it is byte-identical every time it is rendered.
 pub fn placeholder(tag: u64) -> String {
@@ -636,103 +625,21 @@ pub fn starts_user_turn(entry: &Entry) -> bool {
 
 /// Notices have a durable source outside the conversation, unlike the person's
 /// own words. Only runner-marked user entries without a keep mark may lose
-/// text to the age sweep; kept notices can carry the person's own words.
+/// text to the pressure sweep; kept notices can carry the person's own words.
 fn is_sweepable_notice(entry: &Entry) -> bool {
     entry.role == Role::User && is_unkept_notice(entry) && !has_carried_host_frames(entry)
 }
 
-/// The highest tag number below which every tool output is far behind: three
-/// newer user turns, or a quarter of the usable window of newer content.
-///
-/// The age sweep drops against the bookmark the previous rebuild recorded,
-/// then records this one. A free rebuild is not evidence the model has moved
-/// on, so an output has to stay far behind across two rebuilds before it
-/// goes.
-pub fn far_behind_bookmark(context: &Context, usable_window: u64) -> u64 {
-    far_behind_matching(
-        context,
-        usable_window,
-        |entry, part| {
-            matches!(&part.body, PartBody::Tool(tool) if !is_person_facing(tool))
-                && !has_carried_host_frames(entry)
-        },
-        starts_user_turn,
-    )
-}
-
-/// Keep notice tags out of the tool bookmark's far/young constraint: tag order
-/// can differ from transcript order, so sharing that constraint changes tools.
-pub fn notice_far_behind_bookmark(context: &Context, usable_window: u64) -> u64 {
-    far_behind_matching(
-        context,
-        usable_window,
-        |entry, part| is_sweepable_notice(entry) && matches!(part.body, PartBody::Text { .. }),
-        // A notice usually starts a run that can act on it. Count newer user-role
-        // entries other than host-only bookkeeping for notice age rather than
-        // waiting for the person to speak; tools still count actionable turns.
-        |entry| {
-            entry.role == Role::User
-                && !has_carried_host_frames(entry)
-                && (entry.host_parts.is_empty()
-                    || crate::neutral::carried_authored_parts(entry)
-                        .next()
-                        .is_some())
-        },
-    )
-}
-
-fn far_behind_matching(
-    context: &Context,
-    usable_window: u64,
-    eligible: impl Fn(&Entry, &Part) -> bool,
-    starts_turn: impl Fn(&Entry) -> bool,
-) -> u64 {
-    let token_distance = if usable_window > 0 {
-        usable_window as f64 * FAR_BEHIND_WINDOW_FRACTION
-    } else {
-        f64::INFINITY
-    };
-    let mut newer_turns = 0;
-    let mut newer_tokens = 0u64;
-    let mut far = Vec::new();
-    let mut first_young = u64::MAX;
-    for entry in context.index.entries().iter().rev() {
-        for part in crate::neutral::carried_parts(entry).rev() {
-            if let Some(tag) = part.tag.filter(|_| eligible(entry, part)) {
-                if newer_turns >= FAR_BEHIND_USER_TURNS || newer_tokens as f64 >= token_distance {
-                    far.push(tag);
-                } else {
-                    first_young = first_young.min(tag);
-                }
-            }
-            if !context.edited.covers(&entry.mid, &part.id) {
-                newer_tokens += tokens::part(part);
-            }
-        }
-        if !crate::neutral::is_absent_from_request(entry) && starts_turn(entry) {
-            newer_turns += 1;
-        }
-    }
-    // Tags follow call order, not the order results arrive: a younger output
-    // with a lower tag holds every tag above it.
-    far.into_iter()
-        .filter(|tag| *tag < first_young)
-        .max()
-        .unwrap_or(0)
-}
-
-/// The age sweep: tool outputs and notice text at or below their bookmarks
-/// (recorded by the previous rebuild), worth dropping, and not protected. The
-/// plugin applies its age reclaim through the same protected-tail veto as
-/// every other drop (`pendingDropVeto`), so an output that is far behind by
-/// user turns but still among the newest calls stays.
-pub fn age_sweep(
+/// Drop unprotected tools and notice text that were already present at the
+/// last pressure pass. Without notice marks, notice text can be the person's
+/// own words and is never swept.
+pub fn pressure_sweep(
     context: &Context,
     bookmark: u64,
-    notice_bookmark: u64,
+    notice_keep: bool,
     cutoff: Option<u64>,
 ) -> Vec<(PartKey, Shape)> {
-    if bookmark == 0 && notice_bookmark == 0 {
+    if bookmark == 0 {
         return Vec::new();
     }
     let protected = protected_tool_parts(context.index, context.protected_tools);
@@ -747,17 +654,16 @@ pub fn age_sweep(
             let Some(tag) = part.tag else {
                 continue;
             };
-            let limit = match &part.body {
-                PartBody::Tool(_) => bookmark,
+            match &part.body {
+                PartBody::Tool(_) => {}
                 // A sealed part can only go whole, but a notice must keep its
                 // placeholder. Keep sealed notice text rather than violate either rule.
-                PartBody::Text { .. } if is_sweepable_notice(entry) && part.seal.is_none() => {
-                    notice_bookmark
-                }
+                PartBody::Text { .. }
+                    if notice_keep && is_sweepable_notice(entry) && part.seal.is_none() => {}
                 _ => continue,
-            };
+            }
             let key = (entry.mid.clone(), part.id.clone());
-            if tag > limit
+            if tag > bookmark
                 || in_tail(part, cutoff)
                 || if matches!(part.body, PartBody::Tool(_)) {
                     context.edited.covers(&entry.mid, &part.id)
@@ -765,7 +671,6 @@ pub fn age_sweep(
                     context.edited.touches(&entry.mid, &part.id)
                 }
                 || protected.contains(&key)
-                || reclaimable_tokens(context, entry, part) < AGE_SWEEP_MIN_TOKENS
             {
                 continue;
             }
@@ -1576,9 +1481,11 @@ pub fn spent_control_plane(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
 /// Superseded edits: among `edit` and `write` calls on the same file, the
 /// newest successful one stays whole. A failed edit cannot supersede a
 /// successful one. An older edit becomes a marker once it is at or
-/// below the age sweep's bookmark (it was far behind on an earlier rebuild),
+/// below the pressure sweep's bookmark (it survived an earlier pressure pass),
 /// outside the newest 20 owning messages and the protected tail. A call
 /// without a readable file path is never superseded.
+/// This can land on any rebuild: the newer edit, not the age of the old one,
+/// is what makes the older result obsolete.
 pub fn superseded_edits(
     context: &Context,
     cutoff: Option<u64>,
@@ -2077,12 +1984,12 @@ mod tests {
     }
 
     #[test]
-    fn person_facing_tools_are_not_selected_by_age_but_can_be_explicitly_stamped() {
+    fn person_facing_tools_are_not_swept_under_pressure_but_can_be_explicitly_stamped() {
         let index = person_facing_index();
         let (edited, tools) = (Edited::default(), BTreeMap::new());
         let ctx = context(&index, &edited, &tools);
         assert_eq!(
-            age_sweep(&ctx, 8, 0, None),
+            pressure_sweep(&ctx, 8, false, None),
             [
                 (key("m3", "p7"), Shape::Default),
                 (key("m3", "p8"), Shape::Default)
@@ -2097,6 +2004,57 @@ mod tests {
             ],
         );
         assert_eq!(covered, [key("m1", "p1"), key("m2", "p2"), key("m2", "p3")]);
+    }
+
+    #[test]
+    fn the_pressure_sweep_leaves_protected_tools_tail_host_frames_and_unmarked_notices() {
+        use cortexkit_role_compaction::read::HostFrame;
+        use cortexkit_role_llm_runner::attribution::host_frames::{
+            CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+        };
+
+        let mut index = person_facing_index();
+        let mut host_notice = notice_text(10, 4_000);
+        host_notice.parts[0].body = PartBody::Text {
+            text: format!("{CLAUDE_CODE_MID_TURN_HEAD}My words{CLAUDE_CODE_MID_TURN_TAIL}").into(),
+        };
+        let host_notice = host_notice
+            .with_host_frame(
+                HostFrame::new(
+                    "p10",
+                    CLAUDE_CODE_MID_TURN,
+                    CLAUDE_CODE_MID_TURN_HEAD.len() as u32,
+                    CLAUDE_CODE_MID_TURN_TAIL.len() as u32,
+                ),
+                true,
+            )
+            .unwrap();
+        assert!(has_carried_host_frames(&host_notice));
+        let mut protected = read(12, 4_000);
+        if let PartBody::Tool(tool) = &mut protected.body {
+            tool.name = "protected".into();
+        }
+        index.extend((5..10).map(|ordinal| entry(ordinal, Role::Assistant, Vec::new())));
+        index.extend([
+            host_notice,
+            notice_text(11, 4_000),
+            entry(12, Role::Assistant, vec![protected]),
+            entry(13, Role::Assistant, vec![read(13, 80)]),
+            entry(14, Role::Assistant, vec![read(14, 80)]),
+            entry(15, Role::Assistant, vec![read(15, 80)]),
+        ]);
+        let (edited, protected) = (Edited::default(), BTreeMap::from([("protected".into(), 1)]));
+        let ctx = context(&index, &edited, &protected);
+        let cutoff = protected_cutoff(&ctx, 0);
+        assert_eq!(cutoff, Some(13));
+        let expected = vec![
+            (key("m3", "p7"), Shape::Default),
+            (key("m3", "p8"), Shape::Default),
+        ];
+        assert_eq!(pressure_sweep(&ctx, 15, false, cutoff), expected);
+        let mut with_marks = expected;
+        with_marks.push((key("m11", "p11"), Shape::Default));
+        assert_eq!(pressure_sweep(&ctx, 15, true, cutoff), with_marks);
     }
 
     #[test]
@@ -2464,7 +2422,7 @@ mod tests {
         let none = BTreeMap::new();
         let ctx = context(&index, &edited, &none);
         assert_eq!(
-            age_sweep(&ctx, 100, 100, None),
+            pressure_sweep(&ctx, 100, true, None),
             vec![(key("m2", "p2"), Shape::Default)]
         );
         assert_eq!(
@@ -2493,7 +2451,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_age_sweep_keeps_small_tail_edited_and_non_notice_parts() {
+    fn notice_pressure_sweep_includes_small_notices_and_leaves_tail_edited_and_non_notice_parts() {
         let mut index = Index::default();
         let mut person = notice_text(3, 40_000);
         person.notice = None;
@@ -2524,18 +2482,19 @@ mod tests {
         let edited = Edited::default();
         let none = BTreeMap::new();
         let ctx = context(&index, &edited, &none);
-        let selected = age_sweep(&ctx, 100, 100, Some(10));
+        let selected = pressure_sweep(&ctx, 100, true, Some(10));
         assert_eq!(
             selected,
             vec![
                 (key("m1", "p1"), Shape::Default),
+                (key("m2", "p2"), Shape::Default),
                 (key("m6", "p6"), Shape::Default),
             ]
         );
         let (ops, _) = drop_ops(&ctx, &selected);
         assert!(ops.iter().all(|op| matches!(op,
             EditOp::Replace { field, value, .. }
-                if field == "text" && (value == "[dropped §1§]" || value == "[dropped §6§]")
+                if field == "text" && (value == "[dropped §1§]" || value == "[dropped §2§]" || value == "[dropped §6§]")
         )));
         let view = View::seal(
             1,
@@ -2544,51 +2503,51 @@ mod tests {
                 .collect(),
         );
         let edited = Edited::of(Some(&view), &index, None);
-        assert!(age_sweep(&context(&index, &edited, &none), 100, 100, Some(10)).is_empty());
+        assert!(pressure_sweep(&context(&index, &edited, &none), 100, true, Some(10)).is_empty());
     }
 
     #[test]
-    fn notice_bookmarks_do_not_change_tool_distance_or_count_as_user_turns() {
-        let index_without_notices = index();
-        let edited = Edited::default();
-        let none = BTreeMap::new();
-        let ctx = context(&index_without_notices, &edited, &none);
-        assert_eq!(far_behind_bookmark(&ctx, 8_000), 4);
-        assert_eq!(notice_far_behind_bookmark(&ctx, 8_000), 0);
-        let mut index = Index::default();
-        index.extend([
-            entry(1, Role::Assistant, vec![read(10, 4_000)]),
-            notice_text(2, 4_000),
-        ]);
-        let context = context(&index, &edited, &none);
-        assert_eq!(far_behind_bookmark(&context, 4_000), 10);
-        assert_eq!(notice_far_behind_bookmark(&context, 4_000), 0);
-        assert_eq!(far_behind_bookmark(&context, 0), 0);
+    fn notices_do_not_count_as_user_turns() {
         assert!(!starts_user_turn(&notice_text(3, 4_000)));
     }
 
     #[test]
-    fn the_age_sweep_skips_small_outputs_and_the_newest_results_of_protected_tools() {
+    fn the_pressure_sweep_takes_small_outputs_but_not_the_newest_result_of_a_protected_tool() {
         let index = index();
         let edited = Edited::default();
         let none = BTreeMap::new();
-        // The outputs numbered 2 and 3 (`m2/p2`, `m3/p3` above) are 10 tokens
-        // each, under the 250-token floor.
-        let swept: Vec<PartKey> = age_sweep(&context(&index, &edited, &none), 6, 0, None)
+        let swept: Vec<PartKey> = pressure_sweep(&context(&index, &edited, &none), 6, false, None)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
-        assert_eq!(swept, [key("m3", "p4"), key("m4", "p5"), key("m5", "p6")]);
+        assert_eq!(
+            swept,
+            [
+                key("m2", "p2"),
+                key("m2", "p3"),
+                key("m3", "p4"),
+                key("m4", "p5"),
+                key("m5", "p6")
+            ]
+        );
 
         // The newest `read` result is protected: no lane drops it, not the
-        // age sweep and not a drop another lane asks for.
+        // pressure sweep and not a drop another lane asks for.
         let one_read = BTreeMap::from([("read".to_owned(), 1)]);
         let protected = context(&index, &edited, &one_read);
-        let swept: Vec<PartKey> = age_sweep(&protected, 6, 0, None)
+        let swept: Vec<PartKey> = pressure_sweep(&protected, 6, false, None)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
-        assert_eq!(swept, [key("m3", "p4"), key("m4", "p5")]);
+        assert_eq!(
+            swept,
+            [
+                key("m2", "p2"),
+                key("m2", "p3"),
+                key("m3", "p4"),
+                key("m4", "p5")
+            ]
+        );
         let (ops, covered) = drop_ops(&protected, &[(key("m5", "p6"), Shape::Whole)]);
         assert!(ops.is_empty() && covered.is_empty(), "{ops:?}");
         // The model's own `ctx_reduce` of it still lands: protected tools
@@ -2821,25 +2780,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [key("m1", "r1")]
         );
-    }
-
-    /// The age sweep weighs what a drop wins back: for a recent call with a
-    /// small input, only its output.
-    #[test]
-    fn the_age_sweep_weighs_only_the_output_of_a_call_that_stays() {
-        let mut big_input = read(2, 400);
-        if let PartBody::Tool(tool) = &mut big_input.body {
-            tool.input = json!({"path": "b.rs", "pattern": "x".repeat(900)}).into();
-        }
-        let mut index = Index::default();
-        index.extend([
-            entry(1, Role::Assistant, vec![big_input]),
-            entry(2, Role::Assistant, vec![read(3, 40)]),
-        ]);
-        let edited = Edited::default();
-        let none = BTreeMap::new();
-        // 100 output tokens, under the floor, though the whole part is over.
-        assert!(age_sweep(&context(&index, &edited, &none), 3, 0, None).is_empty());
     }
 
     #[test]

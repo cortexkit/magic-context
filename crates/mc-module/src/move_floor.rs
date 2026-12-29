@@ -172,8 +172,7 @@ impl Session {
         self.next_latch = false;
         self.next_rearm = false;
         self.next_covered.clear();
-        self.next_reclaim_bookmark = None;
-        self.next_notice_reclaim_bookmark = None;
+        self.next_pressure_pass = None;
         if let Some(keep) = self.next_keep.take() {
             self.pending_keep = Some(keep);
         }

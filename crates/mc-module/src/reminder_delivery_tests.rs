@@ -174,12 +174,13 @@ async fn cleared_and_unknown_delivery_modes_leave_keep_sweep_enabled() {
             .await
     );
     for _ in 0..2 {
+        session.conditions.last_prompt_tokens = Some(65_000);
         let (view, _) = session.build(&settings, None, true, None);
         if let Some(view) = view {
             session.accept(view);
-        } else {
-            session.commit_bookmark();
         }
+        session.conditions.last_prompt_tokens = Some(10_000);
+        session.end_pressure_stay_below(&settings, Standing::Current);
     }
     assert!(session
         .latest

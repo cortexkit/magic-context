@@ -50,6 +50,10 @@ impl Session {
         self.queued.clear();
         self.caveman = Default::default();
         self.pending_keep = None;
+        self.kept_parts.clear();
+        self.keep_due = None;
+        self.reclaim_bookmark = 0;
+        self.swept_this_stay = false;
         self.keep_requested = false;
         self.pending_publication = None;
         self.host_compaction = None;

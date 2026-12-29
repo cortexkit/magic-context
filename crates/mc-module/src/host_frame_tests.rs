@@ -310,8 +310,7 @@ fn host_frame_does_not_count_as_reminder_reclaim_or_notice_age() {
         measurement.u,
         crate::tokens::part(&session.index.entries()[0].parts[0])
     );
-    assert_eq!(lanes::notice_far_behind_bookmark(&context, 0), 0);
-    assert!(lanes::age_sweep(&context, 0, u64::MAX, None)
+    assert!(lanes::pressure_sweep(&context, u64::MAX, true, None)
         .iter()
         .all(|(key, _)| !key.0.starts_with("frame-")));
 }

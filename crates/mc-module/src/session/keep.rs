@@ -65,6 +65,25 @@ pub struct KeepCheckpoint {
 }
 
 impl Session {
+    /// Only a new, usable reading below the threshold ends a pressure stay.
+    /// Refusing an earlier view cannot put a finished stay back.
+    pub(super) fn end_pressure_stay_below(&mut self, settings: &Settings, standing: Standing) {
+        if standing != Standing::Current
+            || self.reading_stale
+            || pass::usage(&self.conditions).is_none()
+            || pass::at_execute(&self.conditions, settings)
+        {
+            return;
+        }
+        self.swept_this_stay = false;
+        self.keep_due = None;
+        self.keep_requested = false;
+        for pending in &mut self.unconfirmed {
+            pending.before.swept_this_stay = false;
+            pending.before.keep_due = None;
+        }
+    }
+
     pub(super) fn keep_boundary(&self) -> KeepWait {
         match KeepCall::latest(&self.index) {
             Some(call) if self.handled_keep_call.as_ref() == Some(&call) => KeepWait::After {
@@ -114,6 +133,7 @@ impl Session {
     }
 
     pub(super) fn note_keep_index(&mut self) {
+        self.prune_kept_parts();
         if self
             .handled_keep_call
             .as_ref()
@@ -130,6 +150,11 @@ impl Session {
         // copies follow the transcript as the waiting one does.
         for pending in &mut self.unconfirmed {
             let before = &mut pending.before;
+            // A cut can temporarily hide the parts a refused view restores.
+            // Check the parts again when that part of the chat is read back.
+            if self.cut == before.cut {
+                Self::retain_kept_parts(&self.index, &mut before.kept_parts, before.cut);
+            }
             if Self::keep_boundary_lost(&self.index, &mut before.pending_keep_after)
                 || Self::keep_parts_lost(&self.index, &mut before.pending_keep)
             {
@@ -145,12 +170,24 @@ impl Session {
     fn keep_parts_lost(index: &Index, kept: &mut Option<BTreeSet<lanes::PartKey>>) -> bool {
         let Some(kept) = kept else { return false };
         let had_parts = !kept.is_empty();
-        kept.retain(|(mid, part)| {
-            index
-                .find(mid, part)
-                .is_some_and(|(_, part)| crate::neutral::carries_part(part))
-        });
+        Self::retain_kept_parts(index, kept, None);
         had_parts && kept.is_empty()
+    }
+
+    pub(super) fn prune_kept_parts(&mut self) {
+        if self.index_ready {
+            Self::retain_kept_parts(&self.index, &mut self.kept_parts, self.cut);
+        }
+    }
+
+    fn retain_kept_parts(index: &Index, kept: &mut BTreeSet<lanes::PartKey>, cut: Option<u64>) {
+        kept.retain(|(mid, part)| {
+            index.find(mid, part).is_some_and(|(entry, part)| {
+                // The cut message is indexed as an anchor even though the
+                // runner no longer sends its parts.
+                cut.is_none_or(|cut| entry.ordinal > cut) && crate::neutral::carries_part(part)
+            })
+        });
     }
 
     fn keep_boundary_lost(index: &Index, wait: &mut Option<KeepWait>) -> bool {

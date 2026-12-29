@@ -537,30 +537,12 @@ fn a_sealed_text_or_tool_part_never_gets_a_replace_the_runner_refuses() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. The age-sweep bookmark after an undo.
+// 6. The pressure bookmark after an undo.
 // ---------------------------------------------------------------------------
 
-/// The age sweep drops every tool output at or below its bookmark, a tag
-/// number (`lanes::age_sweep`), and the bookmark only ever grows
-/// (`commit_bookmark`). Under the contract an undo frees the numbers it
-/// removed and the next new parts take them again (T4: "a removed number is
-/// given to the next new part"). Nothing lowers the bookmark on a
-/// `transcript_changed` notice, so after an undo every new output whose
-/// number is at or below the old bookmark counts as far behind at once and
-/// goes on the next rebuild, skipping the rule that an output must be far
-/// behind on an earlier rebuild first (spec 2 AS2), even when it is not far
-/// behind at all. The lane that shortens an older edit of a file once a
-/// newer edit of it exists (`lanes::superseded_edits`) also acts only at or
-/// below this bookmark, so it fires early in the same way. The plugin
-/// never reuses a number, and clamps the bookmark to the highest tag it
-/// keeps when it copies a session (`storage-clone.ts` `clampWatermark`).
-///
-/// Here the bookmark reaches tag 5 before an undo back to the first read.
-/// After it, a new 7,000-token read takes tag 5, and four small reads
-/// follow: no newer person message and far less than a quarter of the
-/// window of newer content, so tag 5 is not far behind.
-///
-/// Passes when the rebuild a lost cache gives (a ride) leaves tag 5 whole.
+/// An undo frees part numbers for reuse. The new read at tag 5 did not
+/// survive the previous pressure pass and must not be swept when usage
+/// falls below the threshold and rises again.
 #[tokio::test]
 async fn after_an_undo_a_new_output_under_the_old_bookmark_is_not_dropped_at_once() {
     let settings = Settings {
@@ -568,9 +550,8 @@ async fn after_an_undo_a_new_output_under_the_old_bookmark_is_not_dropped_at_onc
         ..Settings::default()
     };
     let mut runner = start_with(config("worker"), settings, None).await;
-    // As the scenario suite's age-sweep test: reads at tags 3, 5, 7 and 9;
-    // the passes over the threshold record 3 and 5 as far behind, then drop
-    // 3 (5 stays in the protected tail).
+    // The first pressure pass marks the chat, including reads at tags 3,
+    // 5, 7 and 9, without dropping any of them.
     runner
         .play(&[
             user("Review the module."),
@@ -583,10 +564,8 @@ async fn after_an_undo_a_new_output_under_the_old_bookmark_is_not_dropped_at_onc
             answer(),
         ])
         .await;
-    assert_eq!(
-        seen(runner.host(), 3).as_deref(),
-        Some(placeholder(3).as_str())
-    );
+    assert!(seen(runner.host(), 3).unwrap().starts_with("§3§ xxx"));
+    assert!(runner.report.requests.last().unwrap().usage.prompt_tokens > Some(25_350));
 
     // The person undoes everything after the first read: tags 4 and up are
     // free again.
@@ -610,21 +589,36 @@ async fn after_an_undo_a_new_output_under_the_old_bookmark_is_not_dropped_at_onc
             small_read(),
             small_read(),
             small_read(),
-            // The cache expires: the runner rides, and the ride rebuilds.
-            Step::Wait { ms: 300_001 },
+            answer(),
+        ])
+        .await;
+    let before = runner
+        .report
+        .requests
+        .last()
+        .unwrap()
+        .usage
+        .prompt_tokens
+        .unwrap();
+    assert!(before < 25_350);
+    runner
+        .play(&[
+            Step::ChangeModel {
+                model: ModelRef::new("test", "smaller"),
+                context_window: 1_000 + before * 100 / 75,
+                output_reserve: 1_000,
+                rules: free(),
+            },
+            answer(),
+            answer(),
             answer(),
         ])
         .await;
     let host = runner.host();
-    // The ride rebuilds; with nothing else old enough to drop, it may hand
-    // over no view at all, which also leaves tag 5 whole.
-    assert!(
-        !runner.report.rides.is_empty(),
-        "precondition: the runner rode after the undo"
-    );
+    assert_eq!(seen(host, 3).as_deref(), Some(placeholder(3).as_str()));
     assert!(
         seen(host, 5).is_some_and(|text| text.starts_with("§5§ xxx")),
-        "the new read at tag 5 went on the first rebuild after the undo: {:?}",
+        "the new read at tag 5 went on the first pressure pass after the undo: {:?}",
         seen(host, 5)
     );
 }

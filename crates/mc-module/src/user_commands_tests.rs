@@ -753,7 +753,7 @@ async fn user_commands_published_summary_lands_with_drops_without_pressure_refol
 }
 
 #[tokio::test]
-async fn user_commands_flush_rides_cleanup_and_reasoning_below_execute_threshold() {
+async fn user_commands_flush_rides_reasoning_but_not_the_sweep_below_execute_threshold() {
     let (mut session, client, _, _, mut settings) = fixture();
     two_old_outputs(&mut session);
     let reasoning: Part = serde_json::from_value(json!({
@@ -791,9 +791,11 @@ async fn user_commands_flush_rides_cleanup_and_reasoning_below_execute_threshold
     );
     let view = session.latest.as_ref().unwrap();
     assert!(view.edits.iter().any(|e| matches!(&e.op, EditOp::Drop { mid, part: Some(part) } if mid == "reasoning" && part == "r")));
-    assert!(view.edits.iter().any(
+    assert!(!view.edits.iter().any(
         |e| matches!(&e.op, EditOp::Replace { mid, field, .. } if mid == "old" && field == "output")
     ));
+    assert_eq!(session.reclaim_bookmark, 3);
+    assert!(!session.swept_this_stay);
 }
 
 #[tokio::test]

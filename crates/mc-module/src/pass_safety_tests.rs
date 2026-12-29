@@ -417,6 +417,10 @@ fn a_view_failing_the_pre_publish_check_logs_the_refusal_reason() {
     session.index_ready = true;
     let key = ("final-message".into(), "p".into());
     session.queued.insert(key.clone());
+    session.next_pressure_pass = Some(PressurePass {
+        bookmark: 1,
+        keep_due: Some(0),
+    });
     let output = crate::test_log::capture();
 
     // Bypass lane selection to model a lane bug: removing the final message
@@ -430,6 +434,9 @@ fn a_view_failing_the_pre_publish_check_logs_the_refusal_reason() {
     );
     assert!(view.is_none(), "the invalid view escaped validation");
     assert!(session.latest.is_none());
+    assert_eq!(session.reclaim_bookmark, 0);
+    assert!(!session.swept_this_stay);
+    assert!(session.keep_due.is_none());
     assert!(client.offered.lock().unwrap().is_empty());
     assert!(!session.queued.contains(&key));
     assert!(session.failed_parts.contains(&key));

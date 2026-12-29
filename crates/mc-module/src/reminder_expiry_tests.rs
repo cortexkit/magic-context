@@ -600,12 +600,16 @@ async fn reminder_expiry_fallback_records_the_accepted_id_only() {
 }
 
 #[tokio::test]
-async fn reminder_expiry_keep_hundred_still_sends_every_qualifying_pass() {
+async fn reminder_expiry_keep_hundred_waits_for_a_new_stay() {
     let kind = Kind::Keep;
     let (mut session, client, mut settings, clock) = session_on(kind, true);
     settings.keep_min_recovery_percentage = 100.0;
     first_send(kind, &mut session, &client, &settings).await;
     clock.set(T0 + 1);
+    kind.pass(&mut session, &client, &settings, true).await;
+    assert_eq!(kind.sent(&client).len(), 1);
+    session.conditions.last_prompt_tokens = Some(10_000);
+    session.end_pressure_stay_below(&settings, Standing::Current);
     kind.pass(&mut session, &client, &settings, true).await;
     let sends = kind.sent(&client);
     assert_eq!(sends.len(), 2);
@@ -645,12 +649,16 @@ async fn a_reminder_the_harness_cannot_take_is_tried_once_per_setup() {
 async fn reminder_expiry_notice_retries_keep_on_the_same_pass() {
     let kind = Kind::Keep;
     let (mut session, client, settings, clock) = session_on(kind, true);
-    let id = first_send(kind, &mut session, &client, &settings).await;
+    let mut first = notice(&session, 1, session.index.cursor());
+    first.conditions.last_prompt_tokens = Some(70_000);
+    first.conditions.last_prompt_view = Some(0);
+    session.notice(&client, &settings, first).await;
+    let id = kind.sent(&client)[0].send_id.clone();
     assert!(session.keep_requested);
 
     clock.set(DEADLINE + 1);
     status(&client, Ok(SendReply::new(states::EXPIRED)));
-    let mut request = notice(&session, 1, session.index.cursor());
+    let mut request = notice(&session, 2, session.index.cursor());
     request.conditions.last_prompt_tokens = Some(70_000);
     request.conditions.last_prompt_view = Some(0);
     session.notice(&client, &settings, request).await;

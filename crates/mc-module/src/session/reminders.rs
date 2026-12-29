@@ -899,25 +899,24 @@ impl Session {
         true
     }
 
-    /// After a pass at the execute threshold, a session with `ctx_keep` whose
-    /// lanes freed (or lined up) less than `keep_min_recovery_percentage` of
-    /// the usable window is asked, once per stay over the threshold, to call `ctx_keep`.
+    pub(super) fn keep_due_after_pass(
+        &self,
+        settings: &Settings,
+        usable: u64,
+        freed: u64,
+    ) -> Option<u64> {
+        let percent = settings.keep_min_recovery_percentage;
+        (self.features.ctx_keep
+            && usable > 0
+            && (percent >= 100.0 || (freed as f64) < usable as f64 * percent / 100.0))
+            .then_some(freed)
+    }
+
+    /// Ask once per stay, using the relief recorded by its pressure pass.
     /// The request goes as a notice message: the model has to act on it, and
     /// no tool result may come before the context runs out.
-    pub(super) async fn ask_for_keep_if_short<C: RunnerClient>(
-        &mut self,
-        client: &C,
-        settings: &Settings,
-        freed: u64,
-    ) {
-        let usable = pass::usable_window(&self.conditions);
-        // A setting of 100 asks on every such pass.
-        let every_pass = settings.keep_min_recovery_percentage >= 100.0;
-        if !self.features.ctx_keep
-            || (self.keep_requested && !every_pass)
-            || usable == 0
-            || freed as f64 >= usable as f64 * settings.keep_min_recovery_percentage / 100.0
-        {
+    pub(super) async fn ask_for_keep<C: RunnerClient>(&mut self, client: &C, freed: u64) {
+        if self.keep_requested || !self.features.ctx_keep {
             return;
         }
         let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
@@ -930,6 +929,19 @@ impl Session {
                 ?error,
                 "ck-mc: session: session.send failed"
             );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn ask_for_keep_if_short<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+        freed: u64,
+    ) {
+        let usable = pass::usable_window(&self.conditions);
+        if let Some(freed) = self.keep_due_after_pass(settings, usable, freed) {
+            self.ask_for_keep(client, freed).await;
         }
     }
 

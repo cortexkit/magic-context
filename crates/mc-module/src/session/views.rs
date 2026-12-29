@@ -7,6 +7,7 @@ use cortexkit_role_compaction::rules::SignedParts;
 
 enum Sealed {
     Done(Option<View>),
+    Unchanged,
     RetryWithoutCut,
 }
 
@@ -144,6 +145,7 @@ impl Session {
             Standing::Current => self.judge_reading(previous, judged.as_ref()),
             Standing::Older { .. } => self.judge_held_reading(was_stale, judged.as_ref()),
         }
+        self.end_pressure_stay_below(settings, standing);
         let over_limit = ride
             .has(RideCause::OverLimit)
             .then(|| self.judge_refusal(ride, standing))
@@ -557,8 +559,7 @@ impl Session {
     /// before the conversation change anyway, so the cache is lost whether or
     /// not a view follows.
     ///
-    /// Also returns roughly how many tokens the new edits free, plus what the
-    /// age sweep has lined up for the next pass.
+    /// Also returns roughly how many tokens the new edits free.
     pub(super) fn build(
         &mut self,
         settings: &Settings,
@@ -581,6 +582,10 @@ impl Session {
         &mut self,
     ) -> (Option<BTreeSet<lanes::PartKey>>, Option<KeepWait>) {
         let keep = self.next_keep.take();
+        if let Some(kept) = &keep {
+            self.kept_parts.clone_from(kept);
+            self.prune_kept_parts();
+        }
         let after = if keep.is_some() && self.pending_keep == keep {
             self.pending_keep = None;
             self.handled_keep_call = KeepCall::latest(&self.index);
@@ -624,6 +629,7 @@ impl Session {
         flush: bool,
         cause: BuildCause<'_>,
     ) -> (Option<View>, u64) {
+        self.next_pressure_pass = None;
         if !self.management.managed() {
             return (None, 0);
         }
@@ -705,6 +711,12 @@ impl Session {
             self.build_lanes(settings, over_limit, prefix_changes, &history, cut, cause);
         match sealed {
             Sealed::Done(view) => (view, freed),
+            Sealed::Unchanged => {
+                // With nothing to change, there is nothing for the runner to
+                // refuse. The current request still carried these results.
+                self.commit_bookmark();
+                (None, 0)
+            }
             Sealed::RetryWithoutCut => {
                 // A cut affects lane eligibility and how much the emergency
                 // lane still needs to free. Re-plan before sealing again.
@@ -720,10 +732,15 @@ impl Session {
                 }
                 let (sealed, freed) =
                     self.build_lanes(settings, over_limit, prefix_changes, &history, None, cause);
-                let Sealed::Done(view) = sealed else {
-                    unreachable!("the retry proposes no new cut")
-                };
-                (view, freed)
+                match sealed {
+                    Sealed::Done(view) => (view, freed),
+                    Sealed::Unchanged => {
+                        // The failed cut was work this pass could not land.
+                        self.next_pressure_pass = None;
+                        (None, 0)
+                    }
+                    Sealed::RetryWithoutCut => unreachable!("the retry proposes no new cut"),
+                }
             }
         }
     }
@@ -782,19 +799,16 @@ impl Session {
             .collect();
         wanted.extend(injected);
         wanted.extend(lanes::spent_control_plane(&context, cutoff));
-        // An unmarked notice may carry the person's words. Without notice_keep,
-        // sweeping notices could drop them, so neither select nor bookmark them.
-        let notice_reclaim_bookmark = if self.notice_keep {
-            self.notice_reclaim_bookmark
-        } else {
-            0
-        };
-        wanted.extend(lanes::age_sweep(
-            &context,
-            self.reclaim_bookmark,
-            notice_reclaim_bookmark,
-            cutoff,
-        ));
+        let pressure_pass = !self.swept_this_stay
+            && (over_limit.is_some() || pass::at_execute(&self.pressure(), settings));
+        if pressure_pass {
+            let kept = self.next_keep.as_ref().unwrap_or(&self.kept_parts);
+            wanted.extend(
+                lanes::pressure_sweep(&context, self.reclaim_bookmark, self.notice_keep, cutoff)
+                    .into_iter()
+                    .filter(|(key, _)| !kept.contains(key)),
+            );
+        }
         wanted.extend(self.age_reasoning_drops(&context, settings.keep_reasoning_tokens));
         wanted.retain(|(key, shape)| {
             *shape == lanes::Shape::Requested || !self.failed_parts.contains(key)
@@ -894,7 +908,7 @@ impl Session {
             }
         }
         // A replacement result must survive the edits already chosen for this
-        // pass, including the age sweep and any emergency batch.
+        // pass, including the pressure sweep and any emergency batch.
         let cleanup_edited = edited.including(&self.renderable_covered(&ops, &covered));
         let cleanup_context = lanes::Context {
             edited: &cleanup_edited,
@@ -1046,34 +1060,16 @@ impl Session {
                 self.next_rearm = true;
             }
         }
-        let bookmark = lanes::far_behind_bookmark(&context, usable);
-        let notice_bookmark = if self.notice_keep {
-            lanes::notice_far_behind_bookmark(&context, usable)
-        } else {
-            0
-        };
-        // The age sweep only drops on the pass after the one that sees an
-        // output far behind, so the first pass over the threshold frees
-        // little by design. What it has lined up for the next pass counts as
-        // relief too, or every session would be asked for ctx_keep on its
-        // first crossing.
-        let lined_up: Vec<_> = lanes::age_sweep(
-            &context,
-            bookmark.max(self.reclaim_bookmark),
-            notice_bookmark.max(notice_reclaim_bookmark),
-            cutoff,
-        )
-        .into_iter()
-        .filter(|(key, _)| !covered.contains(key))
-        .collect();
-        let (lined_up_ops, lined_up_covered) = lanes::drop_ops(&context, &lined_up);
-        let renderable_lined_up = self.renderable_covered(&lined_up_ops, &lined_up_covered);
-        let freed = freed_tokens(&context, &renderable_covered)
-            + freed_tokens(&context, &renderable_lined_up);
-        self.next_reclaim_bookmark = Some(self.reclaim_bookmark.max(bookmark));
-        self.next_notice_reclaim_bookmark = self
-            .notice_keep
-            .then_some(self.notice_reclaim_bookmark.max(notice_bookmark));
+        let freed = freed_tokens(&context, &renderable_covered);
+        let bookmark = pressure_pass.then(|| {
+            self.index
+                .entries()
+                .iter()
+                .flat_map(crate::neutral::carried_parts)
+                .filter_map(|part| part.tag)
+                .max()
+                .unwrap_or(0)
+        });
         // The existing lanes have first pick, and a result they remove on
         // this pass cannot stand in for an older call.
         let ride_context = lanes::Context {
@@ -1141,17 +1137,26 @@ impl Session {
                 |key| self.next_covered.contains(key),
             );
         }
-        let ride_freed = if matches!(sealed, Sealed::Done(Some(_))) {
-            ride_parts
+        let freed = if matches!(sealed, Sealed::Done(Some(_))) {
+            let ride_freed = ride_parts
                 .iter()
-                .filter(|key| self.next_covered.contains(key) && !renderable_lined_up.contains(key))
+                .filter(|key| self.next_covered.contains(key))
                 .filter_map(|(mid, part)| self.index.find(mid, part))
                 .map(|(_, part)| crate::tokens::part(part))
-                .sum()
+                .sum::<u64>();
+            freed + ride_freed
         } else {
             0
         };
-        (sealed, freed + ride_freed)
+        if let Some(bookmark) =
+            bookmark.filter(|_| matches!(sealed, Sealed::Done(Some(_)) | Sealed::Unchanged))
+        {
+            self.next_pressure_pass = Some(PressurePass {
+                bookmark,
+                keep_due: self.keep_due_after_pass(settings, usable, freed),
+            });
+        }
+        (sealed, freed)
     }
 
     /// Commands and rebuilds use the same tail boundary, so queued work is
@@ -1236,13 +1241,13 @@ impl Session {
         let riders = view_builder::RideDrops::default();
         match self.seal_candidate(ops, covered, true, false, riders) {
             Sealed::Done(view) => view,
+            Sealed::Unchanged => None,
             Sealed::RetryWithoutCut => {
-                let Sealed::Done(view) =
-                    self.seal_candidate(remaining, covered, false, true, riders)
-                else {
-                    unreachable!("the retry proposes no new cut")
-                };
-                view
+                match self.seal_candidate(remaining, covered, false, true, riders) {
+                    Sealed::Done(view) => view,
+                    Sealed::Unchanged => None,
+                    Sealed::RetryWithoutCut => unreachable!("the retry proposes no new cut"),
+                }
             }
         }
     }
@@ -1353,7 +1358,6 @@ impl Session {
             // cache is still warm.
             Ok(None) => {
                 self.take_landed_keep();
-                self.commit_bookmark();
                 let flush = std::mem::take(&mut self.next_flush);
                 self.forget_queued(&covered);
                 if let Some(next) = self.next_baseline.take() {
@@ -1366,7 +1370,7 @@ impl Session {
                 if let Some(next) = self.next_caveman.take() {
                     self.caveman = next;
                 }
-                None
+                return Sealed::Unchanged;
             }
             Err(_) if has_new_cut => return Sealed::RetryWithoutCut,
             // A lane's bug. When the refusal names the part at fault, only that
@@ -1375,7 +1379,7 @@ impl Session {
             // work is forgotten, queued drops and the parts automatic lanes
             // chose alike, so the same failure does not repeat on every pass.
             Err(refusal) => {
-                self.commit_bookmark();
+                self.next_pressure_pass = None;
                 let at_fault =
                     refusal_part(&refusal).filter(|part| self.failed_parts.insert(part.clone()));
                 if let Some(part) = at_fault {
@@ -1429,6 +1433,7 @@ impl Session {
             return false;
         }
         self.count_first_view();
+        self.next_pressure_pass = None;
         self.next_baseline = None;
         self.next_caveman = None;
         self.next_latch = false;

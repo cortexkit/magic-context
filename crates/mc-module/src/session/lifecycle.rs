@@ -102,10 +102,11 @@ impl Session {
             spent_reading: None,
             queued: BTreeSet::new(),
             reclaim_bookmark: 0,
-            next_reclaim_bookmark: None,
-            notice_reclaim_bookmark: 0,
             notice_keep: false,
-            next_notice_reclaim_bookmark: None,
+            swept_this_stay: false,
+            next_pressure_pass: None,
+            keep_due: None,
+            kept_parts: BTreeSet::new(),
             emergency_latched: false,
             next_latch: false,
             next_rearm: false,
@@ -679,7 +680,10 @@ impl Session {
             notes: self.notes.clone(),
             queued: self.queued.clone(),
             reclaim_bookmark: self.reclaim_bookmark,
-            notice_reclaim_bookmark: self.notice_reclaim_bookmark,
+            notice_reclaim_bookmark: self.reclaim_bookmark,
+            swept_this_stay: self.swept_this_stay,
+            keep_due: self.keep_due,
+            kept_parts: self.kept_parts.clone(),
             emergency_latched: self.emergency_latched,
             keep_requested: self.keep_requested,
             baseline: self.baseline.clone(),
@@ -751,7 +755,9 @@ impl Session {
         self.notes = durable.notes;
         self.queued = durable.queued;
         self.reclaim_bookmark = durable.reclaim_bookmark;
-        self.notice_reclaim_bookmark = durable.notice_reclaim_bookmark;
+        self.swept_this_stay = durable.swept_this_stay;
+        self.keep_due = durable.keep_due;
+        self.kept_parts = durable.kept_parts;
         self.emergency_latched = durable.emergency_latched;
         self.keep_requested = durable.keep_requested;
         self.baseline = durable.baseline;
@@ -772,6 +778,7 @@ impl Session {
         // restart is unknown until Setup offers the view again (see
         // `Unconfirmed::accepted`).
         for pending in &mut self.unconfirmed {
+            pending.before.notice_reclaim_bookmark = pending.before.reclaim_bookmark;
             pending.accepted = false;
             pending.excused.clear();
         }

@@ -471,6 +471,9 @@ mod media_identity_probe;
 #[path = "keep_boundary_tests.rs"]
 mod keep_boundary_tests;
 
+#[path = "pressure_sweep_tests.rs"]
+mod pressure_sweep_tests;
+
 fn text(ordinal: u64, name: &str) -> Entry {
     let mut part = Part::new("p", PartBody::Text { text: name.into() });
     part.tag = Some(ordinal);
@@ -1320,9 +1323,10 @@ async fn lifecycle_refused_automatic_drops_are_not_offered_on_every_pass() {
         ),
     ]);
     session.reclaim_bookmark = 2;
+    session.conditions.last_prompt_tokens = Some(65_000);
     *client.refuse.lock().unwrap() = true;
     let (view, _) = session.build(&settings, None, false, None);
-    let view = view.expect("the automatic age sweep selected the old output");
+    let view = view.expect("the pressure sweep selected the old output");
     assert!(session.next_covered.contains(&("tool".into(), "p".into())));
     session.publish(&client, view).await;
     let (again, _) = session.build(&settings, None, false, None);
@@ -1671,7 +1675,7 @@ async fn lifecycle_the_cut_stops_before_the_message_the_request_ends_on() {
     assert_eq!(cut.as_deref(), Some("c"), "{view:?}");
 }
 
-/// Two old outputs outside the protected tail, both picked by the age sweep.
+/// Two marked outputs outside the protected tail, both picked under pressure.
 fn two_old_outputs(session: &mut Session) {
     let tool_part = |id: &str, tag: u64, output_bytes: u64| -> Part {
         let mut part: Part = serde_json::from_value(serde_json::json!({
@@ -1705,6 +1709,7 @@ fn two_old_outputs(session: &mut Session) {
         ),
     ]);
     session.reclaim_bookmark = 3;
+    session.conditions.last_prompt_tokens = Some(65_000);
 }
 
 /// A refusal that names the part at fault sets aside only that part: the
@@ -1790,8 +1795,12 @@ async fn refuse_at_boundary(
     let version = session.latest.as_ref().unwrap().version;
     let newest = client.entries.lock().unwrap().last().map(cursor);
     let mut request = notice(session, seq, newest);
+    // Isolate the refusal from an automatic pressure rebuild on the same notice.
+    request.conditions.last_prompt_tokens = Some(20_000);
     request.events.push(Event::ViewRefused { version, refusal });
     session.notice(client, settings, request).await;
+    session.conditions.last_prompt_tokens = Some(65_000);
+    session.reading_stale = false;
 }
 
 #[tokio::test]
@@ -2067,11 +2076,8 @@ async fn lifecycle_boundary_direct_refusals_keep_the_existing_guard() {
     }
 }
 
-/// A refused view puts the age-sweep bookmark back where it was, with
-/// everything else it changed: an output first seen far behind on that pass
-/// still survives one more rebuild.
 #[tokio::test]
-async fn lifecycle_a_refused_view_puts_the_age_sweep_bookmark_back() {
+async fn lifecycle_a_refused_view_restores_the_pressure_pass_and_the_next_view_sweeps() {
     let (mut session, client, _, _, settings) = fixture();
     let settings = Settings {
         protected_tokens: Some(0),
@@ -2079,15 +2085,23 @@ async fn lifecycle_a_refused_view_puts_the_age_sweep_bookmark_back() {
     };
     two_old_outputs(&mut session);
     *client.refuse.lock().unwrap() = true;
+    *client.refusal.lock().unwrap() = Some(ViewRefusal::StalePart {
+        mid: "old".into(),
+        part: "p".into(),
+    });
     let (view, _) = session.build(&settings, None, false, None);
-    session.next_reclaim_bookmark = Some(5);
-    session.notice_reclaim_bookmark = 1;
-    session.next_notice_reclaim_bookmark = Some(4);
     session
         .publish(&client, view.expect("both old outputs selected"))
         .await;
     assert_eq!(session.reclaim_bookmark, 3);
-    assert_eq!(session.notice_reclaim_bookmark, 1);
+    assert!(!session.swept_this_stay);
+    assert_eq!(session.keep_due, None);
+    *client.refuse.lock().unwrap() = false;
+    let view = session.build(&settings, None, false, None).0.unwrap();
+    assert!(session.next_covered.contains(&("old".into(), "p2".into())));
+    assert!(session.publish(&client, view).await);
+    assert_eq!(session.reclaim_bookmark, 6);
+    assert!(session.swept_this_stay);
 }
 
 fn old_notice_entries() -> Vec<Entry> {
@@ -2135,9 +2149,9 @@ fn notice_and_tool_entries() -> Vec<Entry> {
 }
 
 fn assert_notice_stays_and_tool_sweeps(session: &mut Session, settings: &Settings) {
-    let original_bookmark = session.notice_reclaim_bookmark;
+    session.conditions.last_prompt_tokens = Some(65_000);
     let mut tool_swept = false;
-    for _ in 0..6 {
+    for _ in 0..2 {
         let (view, _) = session.build(settings, None, true, None);
         if let Some(view) = view {
             assert!(!view.edits.iter().any(|edit| matches!(&edit.op,
@@ -2147,11 +2161,10 @@ fn assert_notice_stays_and_tool_sweeps(session: &mut Session, settings: &Setting
                 EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } if mid == "old-tool")
             });
             session.accept(view);
-        } else {
-            session.commit_bookmark();
         }
-        assert_eq!(session.notice_reclaim_bookmark, original_bookmark);
-        assert!(session.next_notice_reclaim_bookmark.is_none());
+        session.conditions.last_prompt_tokens = Some(1_000);
+        session.end_pressure_stay_below(settings, Standing::Current);
+        session.conditions.last_prompt_tokens = Some(65_000);
     }
     assert!(tool_swept, "tool reclaim must not depend on notice_keep");
 }
@@ -2168,7 +2181,7 @@ async fn lifecycle_notice_age_sweep_without_notice_keep_preserves_notices_only()
         assert!(!session.notice_keep);
         // A bookmark restored from a capable runner cannot authorize reclaim
         // after that runner stops declaring notice_keep.
-        session.notice_reclaim_bookmark = bookmark;
+        session.reclaim_bookmark = bookmark;
         assert_notice_stays_and_tool_sweeps(&mut session, &settings);
     }
 }
@@ -2198,14 +2211,9 @@ async fn lifecycle_notice_age_sweep_discovery_failure_retries_on_setup() {
         .await;
     assert!(session.notice_keep, "the next Setup must retry discovery");
     assert!(client.descriptions.lock().unwrap().is_empty());
-    for _ in 0..2 {
-        let (view, _) = session.build(&settings, None, true, None);
-        if let Some(view) = view {
-            session.accept(view);
-        } else {
-            session.commit_bookmark();
-        }
-    }
+    session.conditions.last_prompt_tokens = Some(65_000);
+    let (view, _) = session.build(&settings, None, true, None);
+    session.accept(view.expect("notice reclaim resumes when the capability is declared"));
     assert!(session
         .latest
         .as_ref()
@@ -2218,30 +2226,30 @@ async fn lifecycle_notice_age_sweep_discovery_failure_retries_on_setup() {
 }
 
 #[tokio::test]
-async fn lifecycle_notice_age_sweep_waits_two_rebuilds_and_defer_replays_bytes() {
+async fn lifecycle_notice_sweep_waits_for_the_next_stay_and_defer_replays_bytes() {
     let (mut session, client, _, _, settings) = fixture();
     session.notice_keep = true;
     let entries = old_notice_entries();
     session.index.extend(entries.clone());
     *client.entries.lock().unwrap() = entries;
+    session.conditions.last_prompt_tokens = Some(65_000);
     let (first, _) = session.build(&settings, None, true, None);
     if let Some(view) = first {
         assert!(!view.edits.iter().any(|edit| matches!(&edit.op,
             EditOp::Replace { mid, field, .. } if mid == "old-notice" && field == "text")));
         session.accept(view);
-    } else {
-        session.commit_bookmark();
     }
-    assert_eq!(session.notice_reclaim_bookmark, 1);
+    assert_eq!(session.reclaim_bookmark, 4);
     let before = serde_json::to_vec(&session.latest).unwrap();
     let mut request = notice(&session, 1, session.index.cursor());
     request.conditions.last_prompt_tokens = Some(1_000);
     session.notice(&client, &settings, request).await;
     assert_eq!(serde_json::to_vec(&session.latest).unwrap(), before);
     assert!(client.offered.lock().unwrap().is_empty());
-    assert_eq!(session.notice_reclaim_bookmark, 1);
+    assert_eq!(session.reclaim_bookmark, 4);
+    session.conditions.last_prompt_tokens = Some(65_000);
     let (second, _) = session.build(&settings, None, true, None);
-    let view = second.expect("an old notice is reclaimed on the second rebuild");
+    let view = second.expect("an old notice is reclaimed in the next stay");
     assert!(view.edits.iter().any(|edit| matches!(&edit.op,
         EditOp::Replace { mid, field, value, .. }
             if mid == "old-notice" && field == "text" && value == "[dropped §1§]")));
@@ -2250,10 +2258,10 @@ async fn lifecycle_notice_age_sweep_waits_two_rebuilds_and_defer_replays_bytes()
 }
 
 #[test]
-fn lifecycle_notice_age_sweep_restores_old_payload_conservatively() {
+fn lifecycle_pressure_sweep_uses_the_older_states_tool_bookmark_for_notices() {
     let (mut session, _, _, _, settings) = fixture();
     session.notice_keep = true;
-    session.reclaim_bookmark = 100;
+    session.reclaim_bookmark = 1;
     let mut payload = serde_json::to_value(session.durable()).unwrap();
     payload
         .as_object_mut()
@@ -2262,15 +2270,17 @@ fn lifecycle_notice_age_sweep_restores_old_payload_conservatively() {
     session.restore(serde_json::from_value(payload).unwrap());
     session.index.extend(old_notice_entries());
     session.index_ready = true;
-    assert_eq!(session.notice_reclaim_bookmark, 0);
+    assert!(!session.swept_this_stay);
+    assert!(session.kept_parts.is_empty());
+    session.conditions.last_prompt_tokens = Some(65_000);
     let (view, _) = session.build(&settings, None, true, None);
-    assert!(!view
+    assert!(view
         .iter()
         .flat_map(|view| &view.edits)
         .any(|edit| matches!(&edit.op,
         EditOp::Replace { mid, field, .. } if mid == "old-notice" && field == "text")));
-    session.commit_bookmark();
-    assert_eq!(session.notice_reclaim_bookmark, 1);
+    session.accept(view.unwrap());
+    assert_eq!(session.reclaim_bookmark, 4);
 }
 
 #[test]
@@ -2285,7 +2295,6 @@ fn lifecycle_notice_age_sweep_never_drops_the_persons_words_at_any_size() {
         };
         session.index.extend(entries);
         session.reclaim_bookmark = u64::MAX;
-        session.notice_reclaim_bookmark = u64::MAX;
         let (view, _) = session.build(&settings, Some(99_000), true, None);
         assert!(!view
             .iter()
@@ -2293,93 +2302,6 @@ fn lifecycle_notice_age_sweep_never_drops_the_persons_words_at_any_size() {
             .any(|edit| matches!(&edit.op,
             EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } if mid == "old-notice")));
     }
-}
-
-#[test]
-fn lifecycle_notice_age_sweep_counts_notice_wakes_without_aging_tools() {
-    let (mut session, _, _, _, settings) = fixture();
-    session.notice_keep = true;
-    let origin = old_notice_entries().remove(0).notice;
-    let notice_entry = |ordinal| {
-        let mut entry = text(ordinal, &format!("notice-{ordinal}"));
-        entry.notice = origin.clone();
-        entry
-    };
-    let mut old = notice_entry(2);
-    old.parts[0].body = PartBody::Text {
-        text: "worker result ".repeat(1_000).into(),
-    };
-    let tiny_output = |id, tag| {
-        let mut part = output_part(id, tag);
-        if let PartBody::Tool(tool) = &mut part.body {
-            tool.output_bytes = Some(4);
-        }
-        part
-    };
-    session.index.extend([
-        Entry::new(
-            1,
-            "old-tool",
-            Role::Assistant,
-            1,
-            vec![output_part("p1", 1)],
-        ),
-        old,
-        notice_entry(3),
-        notice_entry(4),
-        Entry::new(
-            5,
-            "newer-tools",
-            Role::Assistant,
-            5,
-            vec![
-                tiny_output("p5", 5),
-                tiny_output("p6", 6),
-                tiny_output("p7", 7),
-            ],
-        ),
-    ]);
-    // Three newer calls keep the old notice outside the protected tail,
-    // without enough output tokens to reach the quarter-window distance.
-    assert!(session.build(&settings, None, true, None).0.is_none());
-    session.commit_bookmark();
-    assert_eq!(
-        session.notice_reclaim_bookmark, 0,
-        "two newer notices are not enough"
-    );
-    assert_eq!(session.reclaim_bookmark, 0);
-
-    let mut third = notice_entry(6);
-    third.parts[0].tag = Some(8);
-    session.index.extend([third]);
-    assert!(session
-        .index
-        .entries()
-        .iter()
-        .all(|entry| entry.role != Role::User || entry.notice.is_some()));
-    assert!(session.build(&settings, None, true, None).0.is_none());
-    session.commit_bookmark();
-    assert_eq!(
-        session.reclaim_bookmark, 0,
-        "notice wakes must not age tool outputs"
-    );
-    assert_eq!(session.notice_reclaim_bookmark, 2);
-
-    let (view, _) = session.build(&settings, None, true, None);
-    assert!(
-        session.failed_parts.is_empty(),
-        "{:?}",
-        session.failed_parts
-    );
-    let view = view.expect("three newer notice wakes qualify the old notice after two rebuilds");
-    assert!(view.edits.iter().any(|edit| matches!(&edit.op,
-        EditOp::Replace { mid, field, value, .. }
-            if mid == "notice-2" && field == "text" && value == "[dropped §2§]")));
-    assert!(!view.edits.iter().any(|edit| matches!(&edit.op,
-        EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } if mid == "old-tool")));
-    session.accept(view);
-    assert_eq!(session.notice_reclaim_bookmark, 2);
-    assert_eq!(session.reclaim_bookmark, 0);
 }
 
 #[test]
@@ -2398,10 +2320,13 @@ fn lifecycle_notice_age_sweep_keeps_marked_notice_beside_unkept_notice() {
         entries.push(newer);
     }
     session.index.extend(entries);
+    session.conditions.last_prompt_tokens = Some(65_000);
     assert!(session.build(&settings, None, true, None).0.is_none());
-    session.commit_bookmark();
+    session.conditions.last_prompt_tokens = Some(1_000);
+    session.end_pressure_stay_below(&settings, Standing::Current);
+    session.conditions.last_prompt_tokens = Some(65_000);
     let (view, _) = session.build(&settings, None, true, None);
-    let view = view.expect("an unkept notice is swept after two permitted rebuilds");
+    let view = view.expect("an unkept notice is swept in the next stay");
     assert!(view.edits.iter().any(|edit| matches!(&edit.op,
         EditOp::Replace { mid, field, value, .. }
             if mid == "unkept-notice" && field == "text" && value == "[dropped §2§]")));

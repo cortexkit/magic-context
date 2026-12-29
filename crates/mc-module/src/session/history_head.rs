@@ -920,8 +920,8 @@ impl Session {
     }
 
     /// After an undo, removed numbers go to new parts (compaction contract
-    /// T4), so the age-sweep bookmark can't stay above the highest number
-    /// still held: a new output under it would count as far behind at once.
+    /// T4), so the pressure sweep's bookmark can't stay above the highest number
+    /// still held: a new output under it did not survive the last pass.
     pub(super) fn clamp_bookmark_to_held(&mut self) {
         self.clamp_bookmark_to(self.index.entries().len());
     }
@@ -936,7 +936,12 @@ impl Session {
             .max()
             .unwrap_or(0);
         self.reclaim_bookmark = self.reclaim_bookmark.min(held);
-        self.notice_reclaim_bookmark = self.notice_reclaim_bookmark.min(held);
+        for pending in &mut self.unconfirmed {
+            if let Some(bookmark) = &mut pending.before.reclaim_bookmark {
+                *bookmark = (*bookmark).min(held);
+                pending.before.notice_reclaim_bookmark = Some(*bookmark);
+            }
+        }
     }
 
     /// Whether the history head and cut in `history` differ from the latest

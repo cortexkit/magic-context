@@ -90,12 +90,11 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
             signed_floor: None,
         };
         let cutoff = lanes::protected_cutoff(&context, 4_000);
-        let mark = lanes::far_behind_bookmark(&context, 160_000);
-        let notice_mark = lanes::notice_far_behind_bookmark(&context, 160_000);
+        let mark = u64::MAX;
         let mut choices = lanes::superseded_edits(&context, cutoff, mark);
         choices.extend(lanes::superseded_reads(&context, cutoff));
         choices.extend(lanes::retried_failures(&context, cutoff));
-        choices.extend(lanes::age_sweep(&context, mark, notice_mark, cutoff));
+        choices.extend(lanes::pressure_sweep(&context, mark, true, cutoff));
         let (ops, _) = lanes::drop_ops(&context, &choices);
         let rules = ProviderRules::new(SignedParts::None, EditCost::Suffix);
         let view = view_builder::next_view(None, &entries, ops, &rules, 1, |_| false).unwrap();
@@ -109,10 +108,9 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
             .collect();
         let nudge = mc_module::nudges::measure(&context, cutoff, &BTreeSet::new(), None);
         assert_eq!(nudge.notices, 0, "this corpus has no notices");
-        // Keep the existing fingerprint independent of new fields. It pins
-        // the original counts, weights and hints for these same transcripts.
+        // Pin these estimates separately from the pressure pass's saved mark.
         estimates.update(format!(
-            "{weights:?}{cutoff:?}{mark:?}{notice_mark:?}Measurement {{ t: {}, u: {}, outputs: {}, hints: {:?} }}\n",
+            "{weights:?}{cutoff:?}Measurement {{ t: {}, u: {}, outputs: {}, hints: {:?} }}\n",
             nudge.t, nudge.u, nudge.outputs, nudge.hints,
         ));
 
@@ -127,15 +125,15 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
     assert!(changed_views > 32, "corpus must exercise real view edits");
     // These fingerprints pin what views, estimates and chunks produce when
     // the runner sends every part, including transcripts with empty rows.
+    let view_digest = format!("{:x}", views.finalize());
+    let estimate_digest = format!("{:x}", estimates.finalize());
     assert_eq!(
-        format!("{:x}", views.finalize()),
-        "ef56afd55e5fd42e48e680862e2986a27ac6a6a8fc1745a1554668af594701a6",
-        "serialized views"
-    );
-    assert_eq!(
-        format!("{:x}", estimates.finalize()),
-        "adf84561dace25d03650f2119450dec260068f7b6fad82b31f41096bc06a97fd",
-        "request estimates and boundaries"
+        (view_digest.as_str(), estimate_digest.as_str()),
+        (
+            "cad1a71e67ae6d8ca616f7eceb8709a9f7c639dfb9e1174980e3cb369d8d428d",
+            "a0558292ac4f8d539ad520b9192123e0781aaf461762e257bc3caf0d0e0e1d91",
+        ),
+        "serialized views and request estimates"
     );
     assert_eq!(
         format!("{:x}", chunks.finalize()),

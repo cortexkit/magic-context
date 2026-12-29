@@ -155,7 +155,7 @@ fn record(dump: &mut Vec<u8>, label: &str, value: &impl serde::Serialize) {
 }
 
 #[tokio::test]
-async fn media_identity_without_limits_matches_base() {
+async fn media_identity_without_limits_preserves_the_original_strips() {
     let mut dump = Vec::new();
     for (label, protected) in [("tail0", Some(0)), ("tailbig", Some(99_000))] {
         let rides = identity_rides(
@@ -193,10 +193,11 @@ async fn media_identity_without_limits_matches_base() {
     let outputs: Vec<_> = session.image_outputs.keys().cloned().collect();
     record(&mut dump, "notice-outputs-read", &outputs);
 
-    // The reviewed dump matched the base before media planning byte for byte.
-    // Pin the six ride answers and three notice records without rebuilding it.
+    // The second low-pressure ride keeps the original image strips instead
+    // of sweeping both tool results. The other ride and notice records are
+    // byte-identical to the replay before that sweep was removed.
     assert_eq!(
         format!("{:x}", Sha256::digest(&dump)),
-        "c2458cc902b08be985b886c64b5dbe7ea8ef75085e373ee1fa9c558eebdb505d"
+        "d4c7ea2856f19dcf60a62453fde50ea2d5da7a8207cc79fd96f034029f80c541"
     );
 }

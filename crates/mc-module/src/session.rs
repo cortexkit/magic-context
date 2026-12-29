@@ -225,16 +225,18 @@ pub struct Session {
     spent_reading: Option<SpentReading>,
     /// Parts the model asked to drop, held for the next view.
     queued: BTreeSet<(String, String)>,
-    /// The age sweep's bookmark from the previous pass with permission to
-    /// rebuild: tool outputs at or below it were already far behind then.
+    /// The highest part number at the last pressure pass.
     reclaim_bookmark: u64,
     notice_keep: bool,
-    notice_reclaim_bookmark: u64,
-    /// The bookmark a built view moves `reclaim_bookmark` to once the
-    /// runner takes it (or once the pass ends without a view), so an undone
-    /// view puts the bookmark back with everything else it changed.
-    next_reclaim_bookmark: Option<u64>,
-    next_notice_reclaim_bookmark: Option<u64>,
+    swept_this_stay: bool,
+    /// The first pressure pass spends the stay only if its edits land (or
+    /// there was nothing to edit).
+    next_pressure_pass: Option<PressurePass>,
+    /// What the completed pressure pass freed, if it warrants asking for
+    /// `ctx_keep` on a notice that still reports pressure.
+    keep_due: Option<u64>,
+    /// The last landed `ctx_keep` selection, exempt from the pressure sweep.
+    kept_parts: BTreeSet<lanes::PartKey>,
     /// An emergency batch landed during this stay in the force band. Another
     /// one waits until usage leaves the band, or a pass rewrites anyway, so
     /// the band never trickles one rewrite per pass.
@@ -679,6 +681,12 @@ struct Before {
     reclaim_bookmark: Option<u64>,
     #[serde(default)]
     notice_reclaim_bookmark: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    swept_this_stay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_due: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    kept_parts: BTreeSet<lanes::PartKey>,
     #[serde(default)]
     summary_unshown: bool,
     #[serde(default)]
@@ -691,6 +699,12 @@ struct Before {
     spent_reading: Option<SpentReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     render_recovery: Option<(bool, Option<u64>)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PressurePass {
+    bookmark: u64,
+    keep_due: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -720,7 +734,6 @@ impl TranscriptRefusal {
 struct NoticePass {
     summary: Option<run::Request>,
     rebuild: bool,
-    head_stale: bool,
     /// The rebuild is forced because the runner lost ck-mc's view.
     lost_view: bool,
 }

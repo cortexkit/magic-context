@@ -20,6 +20,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use cortexkit_role_compaction::media::{MediaCount, MediaLimits};
 
 #[path = "closed_switch/translate.rs"]
 mod translate;
@@ -91,12 +92,22 @@ fn say(text: &str, tools: Vec<ToolCall>) -> Step {
 /// The next request goes to another model of the same provider. Its cache is
 /// empty, so everything that waits for a rebuild lands in that request.
 fn other_model(name: &str) -> Step {
+    model_with_window(name, 100_000)
+}
+
+fn model_with_window(name: &str, context_window: u64) -> Step {
     Step::ChangeModel {
         model: ModelRef::new("test", name),
-        context_window: 100_000,
+        context_window,
         output_reserve: 1_000,
         rules: bound(),
     }
+}
+
+fn media_rules() -> ProviderRules {
+    let mut rules = bound();
+    rules.media = Some(MediaLimits::new().with_count(MediaCount::new(1, None)));
+    rules
 }
 
 /// The number of the part whose stored content holds `words`.
@@ -162,7 +173,11 @@ const LONG_TEXT: &str = "LONG-TEXT";
 /// runner stops it for the switch.
 async fn source_chat(dir: &Path) -> Runner<InProcess> {
     let through = Arc::new(AtomicU64::new(u64::MAX));
-    let mut runner = start_full(chat(FIRST, "chat"), settings(), Some(dir.to_owned())).await;
+    let mut config = chat(FIRST, "chat");
+    // Let media limits produce the attachment replacements independently of
+    // how the tool-result pressure sweep is scheduled.
+    config.rules = media_rules();
+    let mut runner = start_full(config, settings(), Some(dir.to_owned())).await;
     runner
         .host()
         .set_responder(summarizer(Arc::clone(&through)));
@@ -232,8 +247,8 @@ async fn source_chat(dir: &Path) -> Runner<InProcess> {
             "I really just think that the very simple approach is actually quite good. ".repeat(5)
         )),
     ];
-    // Small messages in three more turns: the ones above become old, and the
-    // edits leave the newest twenty messages.
+    // The edits leave the newest twenty messages so the supersession lane
+    // can keep the earlier call as a marker.
     for n in 0..22 {
         if n % 8 == 0 {
             steps.push(user(&format!("Go on with part {n}.")));
@@ -250,7 +265,31 @@ async fn source_chat(dir: &Path) -> Runner<InProcess> {
             shell(4_000),
             shell(4_000),
             shell(4_000),
-            other_model("second-model"),
+            answer(),
+        ])
+        .await;
+    let measured = runner
+        .report
+        .requests
+        .last()
+        .unwrap()
+        .usage
+        .prompt_tokens
+        .expect("the mock model measures the request before changing windows");
+    let window = 1_000 + measured * 100 / 74;
+    // A smaller window makes the edit survive a real pressure pass. The
+    // following model change gives its replacement a rewrite to land on.
+    through.store(summarized(dir, &runner.host().session()), Ordering::SeqCst);
+    runner
+        .play(&[
+            Step::ChangeModel {
+                model: ModelRef::new("test", "second-model"),
+                context_window: window,
+                output_reserve: 1_000,
+                rules: media_rules(),
+            },
+            answer(),
+            model_with_window("still-small", window),
             answer(),
             other_model("third-model"),
             answer(),

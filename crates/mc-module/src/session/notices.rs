@@ -79,20 +79,27 @@ impl Session {
             self.check_media_texts();
         }
         let read_to = notice.entries.is_empty().then(|| self.index.cursor());
-        let mut keep_recovery = None;
-        let summary = self
-            .handle_notice(client, settings, notice, standing, &mut keep_recovery)
-            .await;
+        let summary = self.handle_notice(client, settings, notice, standing).await;
         // Entries too large for the notice were read from the runner instead.
         if read_to.is_some_and(|before| before != self.index.cursor()) {
             self.check_media_texts();
         }
         self.read_ahead_for_media(client).await;
-        if self.index_ready || keep_recovery.is_some() {
+        if self.index_ready {
             self.resolve_expired_reminders(client).await;
+        } else {
+            // A current reading can end the stay even if the transcript
+            // read failed and there was no chance to build a view.
+            self.end_pressure_stay_below(settings, standing);
         }
-        if let Some(freed) = keep_recovery {
-            self.ask_for_keep_if_short(client, settings, freed).await;
+        if let Some(freed) = self.keep_due.filter(|_| {
+            // An unanswered offer may still be refused on reoffer. Wait for
+            // the runner before sending the request that depended on it.
+            !self.reoffer_pending
+                && standing == Standing::Current
+                && pass::at_execute(&self.pressure(), settings)
+        }) {
+            self.ask_for_keep(client, freed).await;
         }
         if !self.index_ready {
             return summary;
@@ -116,7 +123,6 @@ impl Session {
         settings: &Settings,
         notice: NoticeRequest,
         standing: Standing,
-        keep_recovery: &mut Option<u64>,
     ) -> Option<run::Request> {
         let _timing = crate::notice_cost_timing::span("session.handle_notice");
         self.seq = notice.seq;
@@ -431,26 +437,24 @@ impl Session {
         self.log_render_location(&notice.events);
         self.forget_missing();
         self.note_keep_index();
+        self.end_pressure_stay_below(settings, standing);
         if self.offer_fork_view(client, settings).await {
             return None;
         }
         if render_repeat {
             return None;
         }
-        // A stale reading changes no pressure state: the emergency latch and
-        // the `ctx_keep` request stay as the last current reading left them.
+        // A stale reading changes no pressure state: the emergency latch
+        // stays as the last current reading left it.
         // Released on a reading that says nothing about usage, the latch would
         // let the next reading in the force band take a second emergency
         // batch right after the view that took the first. A late statement
         // brought no reading, so it changes none either.
-        if !self.reading_stale && standing == Standing::Current {
-            if !pass::in_force_band(&self.conditions, settings) {
-                self.emergency_latched = false;
-            }
-            let execute = pass::at_execute(&self.conditions, settings);
-            if !execute {
-                self.keep_requested = false;
-            }
+        if !self.reading_stale
+            && standing == Standing::Current
+            && !pass::in_force_band(&self.conditions, settings)
+        {
+            self.emergency_latched = false;
         }
         // A `ctx_keep` waits while the summaries stop short of the move floor:
         // no view can land it then, and the pass below must still be free to
@@ -470,12 +474,11 @@ impl Session {
             if let Some(view) = view {
                 self.publish(client, view).await;
             }
-            self.keep_requested = false;
             return None;
         }
         let decision = self.decide_notice(settings);
         if decision.rebuild || self.render_failed.repair_pending {
-            let (view, freed) = if self.render_failed.repair_pending {
+            let (view, _) = if self.render_failed.repair_pending {
                 // The runner already serves raw history: all queued work may
                 // land in the same rebuild, as on a fold.
                 self.fold_due = true;
@@ -488,9 +491,6 @@ impl Session {
                     self.record_lost_view_offer(&view);
                 }
                 self.publish(client, view).await;
-            }
-            if !decision.head_stale {
-                *keep_recovery = Some(freed);
             }
         }
         decision.summary
@@ -609,7 +609,6 @@ impl Session {
         NoticePass {
             summary,
             rebuild: self.rebuild_permitted(settings) || lost_view,
-            head_stale: self.head_stale,
             lost_view,
         }
     }

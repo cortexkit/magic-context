@@ -1273,19 +1273,37 @@ fn exact_summary_counts_keep_the_same_block_start_and_shape_after_omission() {
 }
 
 #[test]
-fn omitted_authored_text_does_not_make_host_bookkeeping_age_a_notice() {
-    use cortexkit_role_compaction::read::{HostPart, NoticeOrigin};
+fn omitted_authored_text_does_not_make_host_bookkeeping_sweepable() {
+    use cortexkit_role_compaction::read::{HostFrame, NoticeOrigin};
+    use cortexkit_role_llm_runner::attribution::host_frames::{
+        CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+    };
     let old = row(1, Role::User, vec![line("notice", 1, "Old reminder")])
         .with_notice(NoticeOrigin::new("runner").with_keep(false));
     let mut host = row(
         4,
         Role::User,
         vec![
-            line("host", 4, "Host bookkeeping"),
+            line(
+                "host",
+                4,
+                &format!("{CLAUDE_CODE_MID_TURN_HEAD}My words{CLAUDE_CODE_MID_TURN_TAIL}"),
+            ),
             omit(line("raw-text", 0, "Cut authored fragment")),
         ],
     );
-    host.host_parts.push(HostPart::new("host"));
+    host = host
+        .with_notice(NoticeOrigin::new("runner").with_keep(false))
+        .with_host_frame(
+            HostFrame::new(
+                "host",
+                CLAUDE_CODE_MID_TURN,
+                CLAUDE_CODE_MID_TURN_HEAD.len() as u32,
+                CLAUDE_CODE_MID_TURN_TAIL.len() as u32,
+            ),
+            true,
+        )
+        .unwrap();
     let entries = [
         old,
         text(2, "First newer turn"),
@@ -1294,9 +1312,10 @@ fn omitted_authored_text_does_not_make_host_bookkeeping_age_a_notice() {
     ];
     on_both(&entries, |entries| {
         select(entries, |context| {
-            let bookmark = lanes::notice_far_behind_bookmark(context, 0);
-            assert_eq!(bookmark, 0);
-            bookmark
+            let swept = lanes::pressure_sweep(context, 4, true, None);
+            assert_eq!(swept.len(), 1);
+            assert_eq!(swept[0].0 .1, "notice");
+            swept
         })
     });
 }

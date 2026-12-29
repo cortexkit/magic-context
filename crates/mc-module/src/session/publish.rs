@@ -29,6 +29,7 @@ impl Session {
             || !self.view_reaches_host_floor(&view)
             || self.refuse_oversized(&view)
         {
+            self.next_pressure_pass = None;
             crate::build_timing::saved("notice", &self.key, Some(view.version));
             return (false, None);
         }
@@ -79,6 +80,12 @@ impl Session {
                     answer = ?other,
                     "ck-mc: session: unknown answer to a view"
                 );
+                let accepted_reclaim = (
+                    self.reclaim_bookmark,
+                    self.swept_this_stay,
+                    self.keep_due,
+                    self.kept_parts.clone(),
+                );
                 self.roll_back(view.version, false, None);
                 self.adopt_runner_view(client).await;
                 let delivered = self.newest_applied == view.version
@@ -86,6 +93,16 @@ impl Session {
                         .latest
                         .as_ref()
                         .is_some_and(|held| held.checksum == view.checksum);
+                if delivered {
+                    // This read is the first proof the runner took the offer.
+                    (
+                        self.reclaim_bookmark,
+                        self.swept_this_stay,
+                        self.keep_due,
+                        self.kept_parts,
+                    ) = accepted_reclaim;
+                    self.prune_kept_parts();
+                }
                 return (delivered, Some(durable));
             }
             // The request may have reached the runner, but no answer came
@@ -422,18 +439,17 @@ impl Session {
         }
     }
 
-    /// Take `view` as the one the runner shows, unconfirmed until a notice
-    /// reports it applied (see [`Unconfirmed`]).
-    /// Move the age-sweep bookmark to where the last build left it.
+    /// Spend the pressure pass only when its work lands.
     pub(super) fn commit_bookmark(&mut self) {
-        if let Some(bookmark) = self.next_reclaim_bookmark.take() {
-            self.reclaim_bookmark = self.reclaim_bookmark.max(bookmark);
-        }
-        if let Some(bookmark) = self.next_notice_reclaim_bookmark.take() {
-            self.notice_reclaim_bookmark = self.notice_reclaim_bookmark.max(bookmark);
+        if let Some(pass) = self.next_pressure_pass.take() {
+            self.reclaim_bookmark = pass.bookmark;
+            self.swept_this_stay = true;
+            self.keep_due = pass.keep_due;
         }
     }
 
+    /// Take `view` as the one the runner shows, unconfirmed until a notice
+    /// reports it applied (see [`Unconfirmed`]).
     pub(super) fn accept(&mut self, view: View) {
         self.note_setup_view();
         self.count_first_view();
@@ -458,6 +474,7 @@ impl Session {
                 }
             }
         }
+        let kept_parts = self.kept_parts.clone();
         let (pending_keep, pending_keep_after) = self.take_landed_keep();
         let before = Before {
             head_stale: self.head_stale,
@@ -472,7 +489,10 @@ impl Session {
             cut: self.cut,
             pruned_turns: self.pruned_turns,
             reclaim_bookmark: Some(self.reclaim_bookmark),
-            notice_reclaim_bookmark: Some(self.notice_reclaim_bookmark),
+            notice_reclaim_bookmark: Some(self.reclaim_bookmark),
+            swept_this_stay: self.swept_this_stay,
+            keep_due: self.keep_due,
+            kept_parts,
             summary_unshown: self.summary_unshown,
             pending_keep,
             pending_keep_after,
@@ -830,7 +850,7 @@ impl Session {
         self.transcript_retry = before.transcript_retry;
         self.emergency_latched = before.emergency_latched;
         self.summary_unshown |= before.summary_unshown;
-        self.restore_unconfirmed_keep(&undone);
+        self.restore_unconfirmed_reclaim(&undone);
         self.spent_reading = before.spent_reading;
         self.baseline = before.baseline;
         self.app_projection.head_read.offered = None;
@@ -839,18 +859,13 @@ impl Session {
         self.caveman = before.caveman;
         self.cut = before.cut;
         self.pruned_turns = before.pruned_turns;
-        if let Some(bookmark) = before.reclaim_bookmark {
-            self.reclaim_bookmark = bookmark;
-        }
-        if let Some(bookmark) = before.notice_reclaim_bookmark {
-            self.notice_reclaim_bookmark = bookmark;
-        }
         if cut_moved {
             // The index already forgot what the cut removed; read it again
             // from the cut the runner still shows.
             self.index = Index::starting_at(self.cut.unwrap_or(1));
             self.index_ready = false;
         }
+        self.prune_kept_parts();
         if refused {
             // A refusal that names the part at fault sets aside only that
             // part; one that names none sets aside every automatic part the
@@ -890,7 +905,16 @@ impl Session {
         }
     }
 
-    pub(super) fn restore_unconfirmed_keep(&mut self, discarded: &[Unconfirmed]) {
+    pub(super) fn restore_unconfirmed_reclaim(&mut self, discarded: &[Unconfirmed]) {
+        if let Some(first) = discarded.first() {
+            let before = &first.before;
+            if let Some(bookmark) = before.reclaim_bookmark {
+                self.reclaim_bookmark = bookmark;
+            }
+            self.swept_this_stay = before.swept_this_stay;
+            self.keep_due = before.keep_due;
+            self.kept_parts.clone_from(&before.kept_parts);
+        }
         if self.pending_keep.is_none() {
             if let Some(before) = discarded
                 .iter()
@@ -1013,7 +1037,7 @@ impl Session {
             let first_discarded = adopted
                 .and_then(|view| pending.iter().position(|p| p.view == *view))
                 .map_or(0, |at| at + 1);
-            self.restore_unconfirmed_keep(&pending[first_discarded..]);
+            self.restore_unconfirmed_reclaim(&pending[first_discarded..]);
         }
         if let Some(view) = &answer.view {
             self.note_setup_view();
@@ -1030,6 +1054,7 @@ impl Session {
             }
         }
         self.latest = answer.view.filter(|_| own);
+        self.prune_kept_parts();
         self.latest_unknown = false;
         self.app_adopt_head();
     }

@@ -250,7 +250,7 @@ async fn render_failed_review_excluded_part_frees_no_tokens_and_logs_once() {
     assert!(!session.queued.contains(&key));
 }
 
-fn lined_up_output_fixture() -> (Session, Client, Settings) {
+fn large_output_fixture() -> (Session, Client, Settings) {
     let (mut session, client, _, _, settings) = fixture();
     let mut old = output_part("p", 2);
     if let PartBody::Tool(tool) = &mut old.body {
@@ -279,35 +279,32 @@ fn lined_up_output_fixture() -> (Session, Client, Settings) {
 }
 
 #[tokio::test]
-async fn render_failed_review_first_crossing_counts_renderable_lined_up_relief() {
-    let (mut session, client, settings) = lined_up_output_fixture();
+async fn render_failed_review_first_crossing_counts_no_relief_from_the_bookmark() {
+    let (mut session, client, settings) = large_output_fixture();
     session.conditions.last_prompt_tokens = Some(70_000);
     assert_eq!(session.reclaim_bookmark, 0);
     let (candidate, freed) = session.build(&settings, None, false, None);
     assert!(
         candidate.is_none(),
-        "the age sweep landed on its first sighting"
+        "the pressure sweep landed on its first sighting"
     );
     assert_eq!(
-        session.reclaim_bookmark, 3,
-        "the old output was not lined up"
+        session.reclaim_bookmark, 8,
+        "the mark must cover everything in the chat"
     );
-    assert_eq!(
-        freed, 40_004,
-        "the first crossing lost the prospective output relief"
-    );
+    assert_eq!(freed, 0, "marking has not freed anything");
     session
         .ask_for_keep_if_short(&client, &settings, freed)
         .await;
     assert!(
-        !session.keep_requested,
-        "lined-up relief should avoid a premature ctx_keep request"
+        session.keep_requested,
+        "marking must not suppress a needed ctx_keep request"
     );
 }
 
 #[tokio::test]
-async fn render_failed_review_banned_lined_up_output_counts_no_relief() {
-    let (mut session, client, settings) = lined_up_output_fixture();
+async fn render_failed_review_banned_marked_output_counts_no_relief() {
+    let (mut session, client, settings) = large_output_fixture();
     // A late report still establishes the permanent message ban without
     // granting a fresh recovery for the session's current, unedited history.
     let mut request = notice(&session, 1, newest(&client));
@@ -318,17 +315,15 @@ async fn render_failed_review_banned_lined_up_output_counts_no_relief() {
     });
     session.notice(&client, &settings, request).await;
     assert_eq!(session.reclaim_bookmark, 0);
+    session.reclaim_bookmark = 2;
     session.conditions.last_prompt_tokens = Some(70_000);
     let (candidate, freed) = session.build(&settings, None, false, None);
     assert!(candidate.is_none());
     assert_eq!(
-        session.reclaim_bookmark, 3,
-        "the test must actually line up the banned old output"
+        session.reclaim_bookmark, 8,
+        "the no-edit pass still marks what survived"
     );
-    assert_eq!(
-        freed, 0,
-        "a lined-up drop in a banned message was counted as relief"
-    );
+    assert_eq!(freed, 0, "a banned message was counted as relief");
     session
         .ask_for_keep_if_short(&client, &settings, freed)
         .await;

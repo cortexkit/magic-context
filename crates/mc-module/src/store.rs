@@ -168,9 +168,16 @@ pub struct Durable {
     /// Parts the model asked to drop that no view carries yet.
     pub queued: BTreeSet<(String, String)>,
     pub reclaim_bookmark: u64,
-    /// Notice tags age independently so they cannot constrain tool reclaim.
+    /// Saved with the same value as `reclaim_bookmark` for older builds
+    /// that still read a separate notice mark.
     #[serde(default)]
     pub notice_reclaim_bookmark: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swept_this_stay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_due: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kept_parts: BTreeSet<(String, String)>,
     pub emergency_latched: bool,
     pub keep_requested: bool,
     /// What the head's `m[0]` holds, so a restart does not re-render it.

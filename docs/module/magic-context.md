@@ -10,7 +10,7 @@ A model can read only so much at once: its context window. Magic Context keeps e
 
 - The agent marks tool output and messages it no longer needs. Marked items leave the prompt at the next moment the prompt is being rebuilt anyway.
 - A background model summarizes older history into short summaries, each covering one stretch of work. Old summaries are themselves condensed as they age, so months of work stay readable in a few thousand tokens.
-- Near the limit it removes old tool output and reasoning in one step, and it refuses a request that is proven not to fit instead of sending it.
+- At the first clean-up when the chat gets too full, it marks the tool results already in the chat. Once the chat has shrunk and filled up again, the next clean-up clears the marked results together, even small ones. It leaves recent and protected results alone. Near the limit, it can also clear more tool output and reasoning, and it refuses a request that is proven not to fit instead of sending it.
 
 Nothing is lost by any of this. The original text of a dropped or summarized message can be brought back by the agent at any time.
 

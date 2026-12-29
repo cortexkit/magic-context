@@ -302,7 +302,7 @@ async fn render_failed_no_view_rereads_and_rebuilds_once_then_waits_for_permissi
         if mid.is_some() {
             assert!(logs.contains("after cut"), "{logs}");
         }
-        session.queued.insert(("old".into(), "p".into()));
+        session.queued.insert(("newer".into(), "q0".into()));
         let mut permitted = notice(
             &session,
             3,

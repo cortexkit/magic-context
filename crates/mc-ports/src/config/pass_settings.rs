@@ -18,9 +18,9 @@ pub struct Settings {
     /// Tokens of the newest tool output the routine heuristics leave alone;
     /// derived from the usable window when not set.
     pub protected_tokens: Option<u64>,
-    /// For sessions with `ctx_keep`: when a pass at the execute threshold
-    /// frees less than this share of the usable window, the model is asked to
-    /// call `ctx_keep`. 100 asks on every such pass.
+    /// For sessions with `ctx_keep`: if the first clean-up after reaching the
+    /// execute threshold frees less than this share of the usable window,
+    /// ask the model to call `ctx_keep`. At 100, ask regardless of savings.
     pub keep_min_recovery_percentage: f64,
     /// What `ctx_keep` may keep, as a share of the usable window. Tags past
     /// it, in the order the model listed them, are not kept.

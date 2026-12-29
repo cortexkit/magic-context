@@ -214,6 +214,8 @@ async fn definite_refusal_restores_the_previous_record_and_keeps_the_reserved_co
     session.set_store(Some(Arc::clone(&store)));
     first_send(kind, &mut session, &client, &settings).await;
     let previous = kind.record(&session);
+    session.conditions.last_prompt_tokens = Some(10_000);
+    session.end_pressure_stay_below(&settings, Standing::Current);
     let key = session.key.clone();
     let before_send_store = Arc::clone(&store);
     *client.before_send.lock().unwrap() = Some(Box::new(move || {
@@ -233,14 +235,14 @@ async fn definite_refusal_restores_the_previous_record_and_keeps_the_reserved_co
         .push_back(ClientError::refused("not_permitted", "blocked"));
     kind.pass(&mut session, &client, &settings, true).await;
     assert_eq!(kind.record(&session), previous);
-    assert!(session.keep_requested);
+    assert!(!session.keep_requested);
     assert_eq!(session.reminder_counter, 2);
     let saved = store.load(&session.key).unwrap();
     assert_eq!(
         serde_json::to_value(saved.reminder_records).unwrap()["keep"],
         previous
     );
-    assert!(saved.keep_requested);
+    assert!(!saved.keep_requested);
     assert_eq!(saved.reminder_counter, 2);
 }
 
@@ -451,7 +453,7 @@ async fn probe_g5_one_hanging_kind_does_not_hold_back_the_others() {
 }
 
 #[tokio::test]
-async fn keep_still_runs_when_a_refused_view_invalidates_the_index() {
+async fn keep_is_not_requested_when_a_refused_view_invalidates_the_index() {
     let dir = scratch_dir("reminder-refused-view");
     let (mut session, client, _, _, mut settings) = fixture();
     let clock = Clock;
@@ -472,11 +474,9 @@ async fn keep_still_runs_when_a_refused_view_invalidates_the_index() {
         !session.index_ready,
         "the refused cut requires reading the index again"
     );
-    assert_eq!(
-        Kind::Keep.sent(&client).len(),
-        1,
-        "the keep request still runs after the view offer"
-    );
+    assert!(Kind::Keep.sent(&client).is_empty());
+    assert!(session.keep_due.is_none());
+    assert!(!session.swept_this_stay);
 }
 
 #[tokio::test]

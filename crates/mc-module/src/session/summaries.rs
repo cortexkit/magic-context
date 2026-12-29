@@ -112,7 +112,7 @@ impl Session {
         // Setup reads back the one the runner applies before any is built.
         let discarded = std::mem::take(&mut self.unconfirmed);
         self.restore_unconfirmed_stamps(&discarded, |_| true);
-        self.restore_unconfirmed_keep(&discarded);
+        self.restore_unconfirmed_reclaim(&discarded);
         self.latest = None;
     }
 
@@ -840,6 +840,7 @@ impl Session {
         }
         self.cut = Some(ordinal);
         let gone = self.index.prune_before(ordinal);
+        self.prune_kept_parts();
         self.app_persist_cut(&gone);
         self.pruned_turns += crate::nudges::person_turns(&gone);
     }

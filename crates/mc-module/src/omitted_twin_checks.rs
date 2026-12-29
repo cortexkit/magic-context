@@ -367,19 +367,8 @@ pub(crate) fn index_checks(entries: &[Entry], keep_first: bool) -> Checks {
             format!("{:?}", lanes::protected_cutoff(&ctx, floor)),
         );
     }
-    for w in [2_000u64, 8_000, 160_000] {
-        put(
-            format!("far_behind.{w}"),
-            lanes::far_behind_bookmark(&ctx, w).to_string(),
-        );
-        put(
-            format!("notice_far_behind.{w}"),
-            lanes::notice_far_behind_bookmark(&ctx, w).to_string(),
-        );
-    }
     let cutoff = lanes::protected_cutoff(&ctx, 500);
-    let mark = lanes::far_behind_bookmark(&ctx, 8_000);
-    let notice_mark = lanes::notice_far_behind_bookmark(&ctx, 8_000);
+    let mark = 8;
     let mut choices = Vec::new();
     for (label, cut) in [("cut", cutoff), ("nocut", None)] {
         let lanes_out = [
@@ -393,10 +382,13 @@ pub(crate) fn index_checks(entries: &[Entry], keep_first: bool) -> Checks {
             ("duplicate_lookups", lanes::duplicate_lookups(&ctx, cut)),
             ("spent_control_plane", lanes::spent_control_plane(&ctx, cut)),
             ("injected_text", lanes::injected_text(&ctx, cut)),
-            ("age_sweep", lanes::age_sweep(&ctx, mark, notice_mark, cut)),
             (
-                "age_sweep_all",
-                lanes::age_sweep(&ctx, u64::MAX, u64::MAX, cut),
+                "pressure_sweep",
+                lanes::pressure_sweep(&ctx, mark, false, cut),
+            ),
+            (
+                "pressure_sweep_all",
+                lanes::pressure_sweep(&ctx, u64::MAX, true, cut),
             ),
             ("keep_drops", lanes::keep_drops(&ctx, &BTreeSet::new(), cut)),
         ];
