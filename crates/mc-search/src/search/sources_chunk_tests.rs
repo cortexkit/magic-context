@@ -255,6 +255,8 @@ fn chunk_search_matches_collecting_reference() {
                     ChunkSession {
                         id: SESSION,
                         stored: Some(&StorageId::own(SESSION)),
+                        stored_harness: None,
+                        harness: None,
                         check_harness: false,
                         tie: None,
                     },
@@ -282,6 +284,8 @@ fn chunk_search_matches_collecting_reference() {
                         ChunkSession {
                             id: SESSION,
                             stored: Some(&StorageId::own(SESSION)),
+                            stored_harness: None,
+                            harness: None,
                             check_harness: true,
                             tie,
                         },
@@ -562,6 +566,8 @@ fn chunk_search_matches_the_reference_on_a_mixed_store() {
                     let scope = |check_harness| ChunkSession {
                         id: chat,
                         stored: Some(&stored),
+                        stored_harness: None,
+                        harness: None,
                         check_harness,
                         tie: None,
                     };
@@ -637,6 +643,8 @@ fn measure_chunk_search() {
             ChunkSession {
                 id: SESSION,
                 stored: Some(&StorageId::own(SESSION)),
+                stored_harness: None,
+                harness: None,
                 check_harness: false,
                 tie: None,
             },

@@ -33,12 +33,13 @@ pub struct SetupMoves(Vec<(SessionRef, Value)>);
 /// retire is deleting the chat. The indexer also writes nothing for a
 /// retired chat whose delete has ended or was parked (no longer retried)
 /// while the retire's store fence, the triggers that drop new rows for the
-/// chat, still stands.
+/// chat, still stands, or when another harness owns the chat's search index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalMoveHold {
     Moving,
     Away,
     Retired,
+    IndexOwned,
 }
 
 impl LocalMoveHold {
@@ -47,6 +48,7 @@ impl LocalMoveHold {
             Self::Moving => SESSION_MOVING,
             Self::Away => SESSION_MOVED,
             Self::Retired => SESSION_RETIRED,
+            Self::IndexOwned => "message_index_owned",
         }
     }
 }

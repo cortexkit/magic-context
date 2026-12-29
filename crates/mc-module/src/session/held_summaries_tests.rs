@@ -8,6 +8,53 @@
 use super::head_bytes_tests::{add_summary, execute, head};
 use super::*;
 
+#[tokio::test]
+async fn search_reports_an_index_owned_by_a_different_harness_without_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([text(1, "unrelated")]);
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        let other = [text(1, "other"), text(2, "wisteria contract wording")];
+        crate::search::messages::index(conn, "pi", "s1", &other).unwrap();
+    });
+    session.db = Some(Arc::new(db));
+    let reply = session
+        .tool(
+            &client,
+            &settings,
+            "ctx_search",
+            &serde_json::json!({"query":"wisteria", "sources":["message"]}),
+        )
+        .await
+        .unwrap();
+    assert!(!reply.contains("contract wording"), "{reply}");
+    assert!(
+        reply.contains("older messages can't be searched for this chat"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn indexing_a_chat_does_not_replace_the_rows_owned_by_a_different_harness() {
+    let mut conn = ContextDb::fresh_in_memory();
+    let append = |conn: &mut rusqlite::Connection, harness: &str, body| {
+        crate::search::messages::index(conn, harness, "s1", &[text(1, body)]).unwrap();
+    };
+    let indexed = |conn: &rusqlite::Connection| {
+        conn.query_row("SELECT harness,content FROM message_history_index JOIN message_history_fts USING(session_id) WHERE session_id='s1'", [], |row| Ok((row.get::<_, String>(0)?,row.get::<_,String>(1)?))).unwrap()
+    };
+    append(&mut conn, "pi", "original words");
+    assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
+    append(&mut conn, "mock", "different words");
+    assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
+    append(&mut conn, "pi", "original chat can still write");
+    assert_eq!(
+        indexed(&conn),
+        ("pi".into(), "original chat can still write".into())
+    );
+}
+
 /// Build a view, accept it, and confirm it as applied.
 fn build(session: &mut Session, settings: &Settings) -> Option<View> {
     let (view, _) = session.build(settings, None, false, None);

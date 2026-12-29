@@ -64,16 +64,8 @@ impl Replica {
         let tx = conn
             .unchecked_transaction()
             .map_err(|_| store_unavailable())?;
-        let read_harness = || {
-            tx.query_row(
-                "SELECT harness FROM message_history_index WHERE session_id=?1",
-                [&key.session],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            .map_err(|_| store_unavailable())
-        };
+        let read_harness =
+            || messages::index_owner(&tx, &key.session).map_err(|_| store_unavailable());
         // Pin the page's SQLite snapshot and coverage generation together.
         let mut coverage = self.message_coverage.borrow_mut();
         let indexed_harness = if let Some(index) = &self.message_index {
@@ -85,17 +77,21 @@ impl Replica {
             read_harness()?
         };
         let conn = &*tx;
-        if indexed_harness.as_ref().is_some_and(|h| h != &key.harness) {
-            return Err(error(
-                "session_ambiguous",
-                "The message index belongs to another harness.",
-            ));
-        }
         // The rows can carry an earlier name of this chat. A name the chat
         // left has none.
         let name = storage_of(conn, &key.harness, &key.session).map_err(|_| store_unavailable())?;
+        if let Some(name) = &name {
+            if messages::other_owner(conn, &key.harness, name, indexed_harness.as_deref())
+                .map_err(|_| store_unavailable())?
+            {
+                return Err(error(
+                    "session_ambiguous",
+                    "The message index belongs to another harness.",
+                ));
+            }
+        }
         let mixed: bool = match &name {
-            Some(name) => conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![name.id(),name.harness()], |row| row.get(0)).map_err(|_| store_unavailable())?,
+            Some(name) => messages::mixed_sources(conn, name).map_err(|_| store_unavailable())?,
             None => false,
         };
         if mixed {

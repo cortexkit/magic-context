@@ -227,6 +227,35 @@ fn dated_search_uses_only_timed_messages_inside_each_summary() {
 }
 
 #[test]
+fn meaning_search_only_ranks_summaries_of_the_requested_harness() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    let vector = [1.0_f32, 0.0];
+    conn.execute("INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+      VALUES(41,'main','project','mock',0,1,9,'hash','model',2,?1,1)", [crate::embedding::encode(&vector)]).unwrap();
+    scope.semantic = Some(super::super::sources::Semantic {
+        vector: &vector,
+        model_id: "model",
+        chunk_model_id: "model",
+    });
+    let query = json!({"query":"unmatched", "sources":["message"]});
+    let search =
+        |scope: &Scope| prepare(&conn, &mut Default::default(), scope, &query, Some(10)).unwrap();
+    assert_eq!(
+        search(&scope)
+            .hits
+            .iter()
+            .map(rerank::key)
+            .collect::<Vec<_>>(),
+        ["compartment:41"]
+    );
+    scope.harness = "pi";
+    let reply = search(&scope);
+    assert!(reply.hits.is_empty() && reply.candidates().is_empty());
+}
+
+#[test]
 fn history_is_ranked_by_words_and_messages_together() {
     assert_eq!(
         found(&two_summaries(&[])),

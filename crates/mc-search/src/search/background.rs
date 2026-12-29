@@ -448,6 +448,8 @@ impl Background {
                             if !pending.logged_move_hold {
                                 if hold == LocalMoveHold::Retired {
                                     tracing::info!(target: "mc_module::search::background", runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: background search indexing stopped for a chat a retire is deleting");
+                                } else if hold == LocalMoveHold::IndexOwned {
+                                    tracing::warn!(target: "mc_module::search::background", runner=%key.runner, harness=%key.harness, session=%key.session, "ck-mc: session: search indexing stopped because another harness owns the chat's message index");
                                 } else {
                                     tracing::info!(target: "mc_module::search::background", runner=%key.runner, harness=%key.harness, session=%key.session, reason=hold.code(), "ck-mc: session: background search indexing stopped for a local move");
                                 }

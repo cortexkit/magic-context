@@ -715,7 +715,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
     // colliding ID must neither take over the row nor refresh its idle clock.
     let collision = SessionRef::new("runner", "opencode2", "session");
     let mut other = Activity::default();
-    batch(
+    let refused = batch(
         f.client.as_ref(),
         &mut conn,
         &Default::default(),
@@ -725,6 +725,10 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
     )
     .await
     .unwrap();
+    assert!(matches!(
+        refused,
+        Progress::Stopped(LocalMoveHold::IndexOwned)
+    ));
     assert_eq!(last_active(&conn, &collision), None);
     assert_eq!(last_active(&conn, &f.key), Some(2000));
     assert_eq!(count_activity_writes(&conn), 1);

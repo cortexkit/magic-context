@@ -250,6 +250,7 @@ fn compare(left: &Hit, right: &Hit) -> std::cmp::Ordering {
 
 #[derive(Default)]
 struct Diagnostics {
+    message_index_ambiguous: bool,
     /// Memories the search found that the head already shows, by id, with
     /// the level whose block shows each.
     suppressed_visible: Vec<(i64, MemoryLevel)>,
@@ -490,6 +491,9 @@ fn format_hit(hit: &Hit, index: usize, session: &str, now: i64) -> String {
 
 fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
     let mut lines = Vec::new();
+    if diagnostics.message_index_ambiguous {
+        lines.push("Message history: older messages can't be searched for this chat because the index contains or belongs to another harness.".into());
+    }
     let visible = &diagnostics.suppressed_visible;
     if !visible.is_empty() {
         let count = visible.len();
@@ -973,7 +977,7 @@ fn probes_detail(count: usize) -> &'static str {
 
 /// The word half of the message lane, read without the query vector.
 pub struct MessageWords {
-    name: Option<StorageName>,
+    name: MessageName,
     reranked: bool,
     live_message_matches: u64,
     found: Vec<MessageHit>,
@@ -1018,11 +1022,38 @@ pub fn read_message_words(
     )
 }
 
-fn message_name(conn: &Connection, scope: &Scope) -> Result<Option<StorageName>, String> {
+#[derive(Clone, PartialEq, Eq)]
+enum MessageName {
+    Stored(StorageName),
+    LeftBehind,
+    Ambiguous,
+}
+
+impl MessageName {
+    fn storage(&self) -> Option<&StorageName> {
+        match self {
+            Self::Stored(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+fn message_name(conn: &Connection, scope: &Scope) -> Result<MessageName, String> {
     // The chat's messages may be stored under an earlier name of it. A
     // name the chat left has no messages of its own.
-    storage_of(conn, scope.harness, scope.session)
-        .map_err(|error| format!("Error: could not read the message index: {error}"))
+    let read = || -> rusqlite::Result<_> {
+        let Some(name) = storage_of(conn, scope.harness, scope.session)? else {
+            return Ok(MessageName::LeftBehind);
+        };
+        let owner = messages::index_owner(conn, name.chat())?;
+        if messages::other_owner(conn, scope.harness, &name, owner.as_deref())?
+            || messages::mixed_sources(conn, &name)?
+        {
+            return Ok(MessageName::Ambiguous);
+        }
+        Ok(MessageName::Stored(name))
+    };
+    read().map_err(|error| format!("Error: could not read the message index: {error}"))
 }
 
 fn lane_tier(tier: usize, reranked: bool) -> usize {
@@ -1039,14 +1070,14 @@ fn read_words(
     coverage: &mut messages::Coverage,
     scope: &Scope,
     wanted: &messages::Query,
-    name: Option<StorageName>,
+    name: MessageName,
     explicit: bool,
     reranked: bool,
     stamps: &mut crate::tool_timing::Stamps,
     go_on: &impl Fn() -> Result<(), String>,
 ) -> Result<MessageWords, String> {
     let scans = coverage.scans();
-    let reach = name.as_ref().map_or(messages::Reach::Nothing, |name| {
+    let reach = name.storage().map_or(messages::Reach::Nothing, |name| {
         messages::reach(conn, coverage, name, wanted.dates)
     });
     stamps.mark_detail(
@@ -1055,7 +1086,7 @@ fn read_words(
     );
     go_on()?;
     let live_message_matches = if explicit {
-        let count = name.as_ref().map_or(0, |name| {
+        let count = name.storage().map_or(0, |name| {
             messages::count_live_matches(
                 conn,
                 name.id(),
@@ -1079,7 +1110,7 @@ fn read_words(
         &[wanted.limit]
     };
     let mut hits = name
-        .as_ref()
+        .storage()
         .map(|name| messages::search_at(conn, name, wanted, depths, scope.cutoff, explicit, &reach))
         .unwrap_or_default()
         .into_iter();
@@ -1089,7 +1120,7 @@ fn read_words(
         let hits = summary_words::search(
             conn,
             scope,
-            name.as_ref(),
+            name.storage(),
             wanted.text,
             wanted.dates,
             lane_tier(wanted.limit, reranked),
@@ -1216,6 +1247,7 @@ fn collect(
     let mut deferred = None;
     if active("message") {
         let name = message_name(conn, scope)?;
+        diagnostics.message_index_ambiguous = explicit && name == MessageName::Ambiguous;
         let words = if ahead.is_none() {
             Some(load_words(coverage, name.clone(), stamps)?)
         } else {
@@ -1226,7 +1258,8 @@ fn collect(
                 let chunks = sources::search_chunks_in_chat(
                     conn,
                     scope.session,
-                    name.as_ref(),
+                    scope.harness,
+                    name.storage(),
                     project,
                     lane_tier,
                     scope.cutoff,

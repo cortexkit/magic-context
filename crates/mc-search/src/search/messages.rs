@@ -901,6 +901,34 @@ pub(super) fn write_hold(
 pub(super) const LEFT_BEHIND: mc_db::local_moves::LocalMoveHold =
     mc_db::local_moves::LocalMoveHold::Away;
 
+pub fn index_owner(conn: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT harness FROM message_history_index WHERE session_id = ?1")?
+        .query_row([session], |row| row.get::<_, Option<String>>(0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Older writers could mix sources even when the owner row names this chat.
+pub fn mixed_sources(conn: &Connection, name: &StorageName) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id = ?1 AND harness <> ?2)",
+    )?
+    .query_row(params![name.id(), name.harness()], |row| row.get(0))
+}
+
+/// The watermark belongs to the current chat; source rows carry the storage
+/// harness, which can differ after a switch.
+pub fn other_owner(
+    conn: &Connection,
+    harness: &str,
+    name: &StorageName,
+    owner: Option<&str>,
+) -> rusqlite::Result<bool> {
+    Ok(owner.is_some_and(|owner| owner != harness)
+        || (name.chat() != name.session()
+            && index_owner(conn, name.session())?.is_some_and(|owner| owner != name.harness())))
+}
+
 /// [`write_hold`]'s question, and the name the chat's index rows are stored
 /// under when it may write them. Every transaction that writes the message
 /// tables asks, since a move in another process changes both answers.
@@ -912,7 +940,16 @@ pub(super) fn write_name(
     if let Some(hold) = write_hold(tx, harness, session)? {
         return Ok(Err(hold));
     }
-    Ok(storage_of(tx, harness, session)?.ok_or(LEFT_BEHIND))
+    let Some(name) = storage_of(tx, harness, session)? else {
+        return Ok(Err(LEFT_BEHIND));
+    };
+    let owner = index_owner(tx, name.chat())?;
+    if other_owner(tx, harness, &name, owner.as_deref())?
+        || (owner.is_none() && mixed_sources(tx, &name)?)
+    {
+        return Ok(Err(mc_db::local_moves::LocalMoveHold::IndexOwned));
+    }
+    Ok(Ok(name))
 }
 
 /// End a write transaction that [`write_hold`] stopped. On a retire's
@@ -942,7 +979,16 @@ pub(super) fn read_hold(
     if mc_db::closed_chats::chat_closed_while_fenced(conn, session)? {
         return Ok(Some(mc_db::local_moves::LocalMoveHold::Retired));
     }
-    move_hold(conn, harness, session)
+    let held = move_hold(conn, harness, session)?;
+    if held.is_some() {
+        return Ok(held);
+    }
+    let Some(name) = storage_of(conn, harness, session)? else {
+        return Ok(Some(LEFT_BEHIND));
+    };
+    let owner = index_owner(conn, name.chat())?;
+    Ok(other_owner(conn, harness, &name, owner.as_deref())?
+        .then_some(mc_db::local_moves::LocalMoveHold::IndexOwned))
 }
 
 fn move_hold(

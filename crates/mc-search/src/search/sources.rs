@@ -1301,6 +1301,7 @@ pub(super) type ChunkTie<'a> = &'a dyn Fn(&ChunkHit, &ChunkHit) -> Ordering;
 
 struct ChunkSession<'a> {
     id: &'a str,
+    harness: Option<&'a str>,
     /// Where the session's message times are; `None` when it has none.
     stored: Option<&'a StorageId>,
     stored_harness: Option<&'a str>,
@@ -1327,6 +1328,7 @@ pub fn search_chunks(
         conn,
         ChunkSession {
             id: session,
+            harness: None,
             stored,
             stored_harness: None,
             check_harness: false,
@@ -1344,6 +1346,7 @@ pub fn search_chunks(
 pub(super) fn search_chunks_in_chat(
     conn: &Connection,
     session: &str,
+    harness: &str,
     stored: Option<&crate::storage_name::StorageName>,
     project: &str,
     limit: usize,
@@ -1355,6 +1358,7 @@ pub(super) fn search_chunks_in_chat(
         conn,
         ChunkSession {
             id: session,
+            harness: Some(harness),
             stored: stored.map(crate::storage_name::StorageName::id),
             stored_harness: stored.map(crate::storage_name::StorageName::harness),
             check_harness: false,
@@ -1383,6 +1387,7 @@ pub(super) fn search_chunks_in_project(
         conn,
         ChunkSession {
             id: session,
+            harness: None,
             stored,
             stored_harness: None,
             check_harness: true,
@@ -1495,6 +1500,7 @@ fn search_chunks_scoped(
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                WHERE e.session_id = ?1 AND +e.project_path = ?2 AND e.model_id = ?3
+                 AND (?10 IS NULL OR (e.harness = ?10 AND c.harness = ?10 AND c.session_id = ?1))
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
                          AND p.harness = c.harness AND p.project_path = ?2)))
@@ -1515,6 +1521,7 @@ fn search_chunks_scoped(
                 dates.map(|dates| dates.from),
                 dates.map(|dates| dates.to),
                 session.stored_harness,
+                session.harness,
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((
