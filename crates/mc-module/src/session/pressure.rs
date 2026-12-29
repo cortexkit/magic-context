@@ -156,7 +156,7 @@ impl Session {
         let Some(memory) = self.has_memory_to_show(&sources) else {
             return false;
         };
-        let shows = memory || docs();
+        let shows = memory || (settings.project_docs_enabled && docs());
         if !shows {
             self.empty_head = Some(sources);
         }
@@ -203,12 +203,16 @@ impl Session {
             project: self.memory_project().map(str::to_owned),
             workspace: self.memory_workspace().map(str::to_owned),
             memories,
-            docs: self.project.as_ref().map(|project| {
-                (
-                    project.root.clone(),
-                    crate::project_docs::docs_state(&project.root),
-                )
-            }),
+            docs: self
+                .project
+                .as_ref()
+                .filter(|_| settings.project_docs_enabled)
+                .map(|project| {
+                    (
+                        project.root.clone(),
+                        crate::project_docs::docs_state(&project.root),
+                    )
+                }),
         })
     }
 

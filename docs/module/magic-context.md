@@ -280,6 +280,16 @@ Default: `365`. Set by: you, a workspace or a project. Level: Advanced.
 
 Default: `2000`. Set by: you, a workspace or a project. Level: Advanced.
 
+### `/project_docs`
+
+**Project documents.** The project documents included in chats.
+
+### `/project_docs/enabled`
+
+**Include project documents.** Include the project's `ARCHITECTURE.md` and `STRUCTURE.md` at the start of the chat. Turning this off does not stop nightly documentation proposals.
+
+Default: on. Set by: you or a project. Level: Simple.
+
 ### `/mural`
 
 **Memory mural.** The memory mural.

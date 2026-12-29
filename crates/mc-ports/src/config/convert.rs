@@ -27,6 +27,7 @@
 //! the plugin is installed, the rewrite makes no edit it would notice.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
@@ -126,6 +127,7 @@ const OWN_KEYS: &[&str] = &[
     "/dreamer/tasks/keeper",
     "/embedding/module",
     "/prompt_surface/guidance_override_text",
+    "/project_docs",
     "/rerank/enabled",
     "/rerank/module",
     "/rerank_backend",
@@ -219,6 +221,10 @@ impl Converter {
                 "protected_tools" => self.protected_tools(&at, value),
                 "history_budget_percentage" => self.leaf(&at, value, |v| number(v, 0.05, 0.5)),
                 "memory" => self.memory(&at, value),
+                "project_docs" => self.object(&at, value, &mut |this, key, at, value| match key {
+                    "enabled" => this.leaf(at, value, boolean),
+                    _ => this.unknown(at),
+                }),
                 "mural" => self.object(&at, value, &mut |this, key, at, value| match key {
                     "enabled" => this.leaf(at, value, boolean),
                     _ => this.unknown(at),
@@ -258,6 +264,22 @@ impl Converter {
                     ));
                 }
                 _ => self.unknown(&at),
+            }
+        }
+        if root
+            .get("project_docs")
+            .and_then(|docs| docs.get("enabled"))
+            .is_none()
+        {
+            if let Some(enabled) = root
+                .get("dreamer")
+                .and_then(|dreamer| dreamer.get("inject_docs"))
+                .and_then(Value::as_bool)
+            {
+                self.edits
+                    .push(Edit::set("/project_docs/enabled", json!(enabled)));
+                self.notes
+                    .push("/dreamer/inject_docs: now /project_docs/enabled".into());
             }
         }
     }
@@ -622,6 +644,7 @@ impl Converter {
                 }),
                 "project_settings" => self.project_settings(&member_at, value),
                 "tasks" => self.tasks(&member_at, value),
+                "inject_docs" => self.edits.push(Edit::remove(member_at)),
                 _ => self.unknown(&member_at),
             }
         }
@@ -822,7 +845,7 @@ impl Converter {
             }
             // The declared schema names only the tasks the installed memory
             // packs declare; any other task's settings are removed whole.
-            if !this.installed.contains(kind) {
+            if !this.installed.contains(kind) || !super::nightly_tasks::TASK_KINDS.contains(&kind) {
                 this.edits.push(Edit::remove(at));
                 this.notes.push(format!(
                     "{at}: no installed memory pack runs the {kind:?} task; removed"
@@ -853,7 +876,60 @@ impl Converter {
                 _ => this.unknown(at),
             });
         });
+        for (old, new) in replacements() {
+            self.move_schedule(at, value, old, new, false);
+        }
+        // A custom promotion cadence cannot be carried forward: refresh also
+        // maintains existing primers. An explicit opt-out must still hold.
+        self.move_schedule(at, value, "promote-primers", "refresh-primers", true);
+        // The keeper combines focused and broad verification. Only opting
+        // out of both old tasks also switches off their replacement.
+        if !self.installed.contains("verify")
+            && !self.installed.contains("verify-broad")
+            && value["verify-broad"]["schedule"]
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            self.move_schedule(at, value, "verify", "keeper", true);
+        }
     }
+
+    fn move_schedule(&mut self, at: &str, tasks: &Value, old: &str, new: &str, off_only: bool) {
+        if !self.installed.contains(new) || tasks[new].get("schedule").is_some() {
+            return;
+        }
+        let Some(schedule) = tasks[old]["schedule"].as_str() else {
+            return;
+        };
+        let trimmed = schedule.trim();
+        if trimmed.is_empty() || (!off_only && crate::cron::Cron::parse(trimmed).is_some()) {
+            let target = child(&child(at, new), "schedule");
+            self.notes
+                .push(format!("{at}/{old}/schedule: now {target}"));
+            self.edits.push(Edit::set(target, json!(schedule)));
+        }
+    }
+}
+
+fn replacements() -> &'static [(String, String)] {
+    static REPLACEMENTS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    REPLACEMENTS.get_or_init(|| {
+        // Startup records installed kinds, not profile bodies. The bundled
+        // pack is always installed, and pack validation allows only its
+        // declared legacy replacement in downloaded packs as well.
+        crate::memory_profile::bundled_swe()
+            .ok()
+            .and_then(|profile| profile.body["tasks"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|task| {
+                Some((
+                    task["replaces_builtin"].as_str()?.into(),
+                    task["kind"].as_str()?.into(),
+                ))
+            })
+            .collect()
+    })
 }
 
 fn boolean(value: &Value) -> Verdict {

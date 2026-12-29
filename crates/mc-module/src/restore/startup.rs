@@ -95,18 +95,11 @@ pub fn open(context: &Path) -> Result<Stores, String> {
 }
 
 #[cfg(feature = "managed-settings")]
-pub fn installed_task_kinds(context: &Path) -> std::collections::BTreeSet<String> {
-    let mut kinds = crate::memory_profile::bundled_task_kinds();
+pub fn installed_task_kinds(context: &Path) -> Option<std::collections::BTreeSet<String>> {
     // The handoff puts a checkpointed database in place. Immutable access
     // cannot create SQLite sidecars before the module has registered.
-    if let Some(recorded) = crate::sqlite_checkpoint::immutable(context)
-        .ok()
-        .as_ref()
-        .and_then(crate::memory_profile::recorded_task_kinds)
-    {
-        kinds.extend(recorded);
-    }
-    kinds
+    let conn = crate::sqlite_checkpoint::immutable(context).ok()?;
+    crate::memory_profile::task_kinds::checked_installed_kinds(&conn)
 }
 
 fn open_at_paths(

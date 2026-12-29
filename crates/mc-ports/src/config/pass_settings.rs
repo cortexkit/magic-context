@@ -34,6 +34,8 @@ pub struct Settings {
     pub profile_budget_tokens: u64,
     /// `memory.enabled`: project memories, primers and their search.
     pub memory_enabled: bool,
+    /// `project_docs.enabled`: include the project's documents in the head.
+    pub project_docs_enabled: bool,
     /// `memory.git_commit_indexing.enabled`: commit search. Off by default.
     pub git_commits_enabled: bool,
     /// `memory.git_commit_indexing.since_days`: how far back a project's
@@ -124,6 +126,7 @@ impl Default for Settings {
             memory_budget_tokens: 4_000,
             profile_budget_tokens: 4_000,
             memory_enabled: true,
+            project_docs_enabled: true,
             git_commits_enabled: false,
             git_since_days: 365,
             git_max_commits: 2000,

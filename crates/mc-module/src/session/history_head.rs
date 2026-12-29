@@ -416,6 +416,7 @@ impl Session {
             let docs = self
                 .project
                 .as_ref()
+                .filter(|_| !shape.project_docs_disabled)
                 .map(|project| {
                     let _timing = crate::build_timing::stage("head.docs");
                     crate::project_docs::read_project_docs_canonical(&project.root).rendered_block
@@ -1005,6 +1006,7 @@ impl Session {
         let placement = self.workspace_head();
         head::Shape {
             memory_enabled: settings.memory_enabled,
+            project_docs_disabled: !settings.project_docs_enabled,
             agent_memory_owner: placement.map(|head| head.agent.clone()),
             agent_memory_workspace: placement.map(|head| head.workspace.clone()),
             memory_budget_tokens: settings.memory_budget_tokens,

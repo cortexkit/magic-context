@@ -1,0 +1,117 @@
+{
+  "old_settings": {
+    "user": {
+      "historian": {
+        "opencode": {
+          "model": "p/summary"
+        }
+      },
+      "profiles": {
+        "local": {
+          "historian": {
+            "opencode": {
+              "model": "local/summary"
+            }
+          }
+        }
+      },
+      "dreamer": {
+        "opencode": {
+          "fallback_models": [
+            "p/nightly"
+          ],
+          "tasks": {
+            "verify": {
+              "fallback_models": []
+            }
+          }
+        }
+      }
+    },
+    "projects": {
+      "/home/example/shop": {
+        "profile": "local",
+        "dreamer": {
+          "opencode": {
+            "fallback_models": []
+          }
+        }
+      }
+    }
+  },
+  "choices": {
+    "version": 1,
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "p/summary"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "model": "p/nightly"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream.keeper",
+            "order": []
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "projects": [
+      {
+        "project_id": "pj-0000000000000001",
+        "app": "opencode2",
+        "set_by": "person",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "local/summary"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "project_id": "pj-0000000000000001",
+        "app": "opencode2",
+        "set_by": "project_file",
+        "choices": [
+          {
+            "consumer": "magic-context.dream",
+            "order": []
+          }
+        ]
+      }
+    ],
+    "left": []
+  },
+  "nightly": [
+    {
+      "app": "opencode2",
+      "on": true,
+      "model": "fallbacks_only"
+    },
+    {
+      "app": "pi",
+      "on": true,
+      "model": "chat_model"
+    }
+  ]
+}

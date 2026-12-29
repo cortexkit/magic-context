@@ -1,0 +1,77 @@
+{
+  "old_settings": {
+    "user": {
+      "historian": {
+        "opencode": {
+          "model": "anthropic/claude-haiku-4-5"
+        }
+      },
+      "profiles": {
+        "local": {
+          "historian": {
+            "opencode": {
+              "model": "lmstudio/qwen-example-14b"
+            }
+          }
+        }
+      }
+    },
+    "projects": {
+      "/home/example/shop": {
+        "profile": "local"
+      }
+    }
+  },
+  "choices": {
+    "version": 1,
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "anthropic/claude-haiku-4-5"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "projects": [
+      {
+        "project_id": "pj-0000000000000001",
+        "app": "opencode2",
+        "set_by": "person",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "lmstudio/qwen-example-14b"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "left": []
+  },
+  "nightly": [
+    {
+      "app": "opencode2",
+      "on": false,
+      "model": "chat_model"
+    },
+    {
+      "app": "pi",
+      "on": false,
+      "model": "chat_model"
+    }
+  ]
+}

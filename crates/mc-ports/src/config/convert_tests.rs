@@ -18,6 +18,91 @@ pub fn convert(file: &Value) -> (Value, Vec<String>) {
     )
 }
 
+#[test]
+fn legacy_switches_stay_off_after_conversion() {
+    let (converted, _) = convert(&json!({"dreamer": {"inject_docs": false, "tasks": {
+        "retrospective": {"schedule": ""}, "promote-primers": {"schedule": ""}
+    }}}));
+    assert_eq!(
+        converted["dreamer"]["tasks"]["reflect-events"]["schedule"],
+        ""
+    );
+    assert_eq!(
+        converted["dreamer"]["tasks"]["refresh-primers"]["schedule"],
+        ""
+    );
+    assert_eq!(converted["project_docs"]["enabled"], false);
+
+    let (converted, _) = convert(&json!({"dreamer": {"tasks": {
+        "retrospective": {"schedule": "1 2 * * *"}, "promote-primers": {"schedule": "3 4 * * *"}
+    }}}));
+    assert_eq!(
+        converted["dreamer"]["tasks"]["reflect-events"]["schedule"],
+        "1 2 * * *"
+    );
+    assert!(converted["dreamer"]["tasks"]
+        .get("refresh-primers")
+        .is_none());
+}
+
+#[test]
+fn new_switches_win_and_a_second_conversion_is_a_no_op() {
+    let (converted, _) = convert(&json!({
+        "project_docs": {"enabled": true},
+        "dreamer": {"inject_docs": false, "tasks": {
+            "retrospective": {"schedule": ""}, "promote-primers": {"schedule": ""},
+            "reflect-events": {"schedule": "1 2 * * *"}, "refresh-primers": {"schedule": "3 4 * * *"}
+        }}
+    }));
+    assert_eq!(
+        converted,
+        json!({
+            "project_docs": {"enabled": true},
+            "dreamer": {"tasks": {
+                "reflect-events": {"schedule": "1 2 * * *"}, "refresh-primers": {"schedule": "3 4 * * *"}
+            }}
+        })
+    );
+    assert!(convert_0_49(&converted).0.is_empty());
+    let (converted, _) = convert(&json!({"dreamer": {"inject_docs": false, "tasks": {
+        "retrospective": {"schedule": ""}, "promote-primers": {"schedule": ""}
+    }}}));
+    assert!(convert_0_49(&converted).0.is_empty());
+}
+
+#[test]
+fn keeper_inherits_only_a_complete_verify_opt_out_when_no_custom_pack_verifies() {
+    let both_off = json!({"dreamer":{"tasks":{
+        "verify":{"schedule":""}, "verify-broad":{"schedule":""}
+    }}});
+    let (converted, _) = convert(&both_off);
+    assert_eq!(
+        converted["dreamer"]["tasks"],
+        json!({"keeper":{"schedule":""}})
+    );
+    let mut one_off = both_off.clone();
+    one_off["dreamer"]["tasks"]["verify-broad"]["schedule"] = json!("0 2 * * 1");
+    assert!(convert(&one_off).0["dreamer"]["tasks"]
+        .get("keeper")
+        .is_none());
+    let mut has_new = both_off.clone();
+    has_new["dreamer"]["tasks"]["keeper"] = json!({"schedule":"3 4 * * *"});
+    assert_eq!(
+        convert(&has_new).0["dreamer"]["tasks"]["keeper"]["schedule"],
+        "3 4 * * *"
+    );
+
+    let mut installed = crate::memory_profile::bundled_task_kinds();
+    installed.insert("verify".into());
+    let (edits, _) = super::convert::convert_with_tasks(&both_off, &installed);
+    let converted: Value =
+        serde_json::from_str(&apply(&both_off.to_string(), &edits).unwrap()).unwrap();
+    assert_eq!(
+        converted["dreamer"]["tasks"],
+        json!({"verify":{"schedule":""}})
+    );
+}
+
 /// Real-looking 0.49 user files, by name. Each is something a person could
 /// have in `~/.config/cortexkit/magic-context.jsonc` today, and none holds a
 /// value the converter can't convert (a literal key, `{env:…}`).
@@ -257,7 +342,7 @@ fn each_reshape_converts_as_the_design_table_says() {
         ),
         (
             json!({"dreamer": {"tasks": {"curate": {"schedule": "0 4 * * *"}, "retrospective": {"schedule": "0 5 * * *"}}}}),
-            json!({"dreamer": {"tasks": {"curate": {"schedule": "0 4 * * *"}}}}),
+            json!({"dreamer": {"tasks": {"curate": {"schedule": "0 4 * * *"}, "reflect-events": {"schedule": "0 5 * * *"}}}}),
         ),
         (
             json!({"temporal_awareness": true, "language": "en"}),

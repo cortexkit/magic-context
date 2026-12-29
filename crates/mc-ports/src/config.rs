@@ -50,6 +50,9 @@ mod jsonc;
 #[cfg(feature = "managed-settings")]
 pub mod managed;
 mod nightly_tasks;
+pub mod old_plugin;
+#[cfg(feature = "managed-settings")]
+mod plugin_opt_outs;
 #[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 pub mod review;
 #[cfg(feature = "managed-settings")]
@@ -229,7 +232,10 @@ impl Config {
         _now: std::time::Instant,
     ) -> Option<(Settings, bool)> {
         #[cfg(feature = "managed-settings")]
-        if let Some(loader) = self.loader().filter(|loader| loader.managed.is_some()) {
+        if let Some(loader) = self
+            .loader()
+            .filter(|loader| loader.managed.is_some() && !loader.reads_plugin_opt_outs())
+        {
             let (tiers, consulted) = loader.managed_fit_tiers(id, _now)?;
             return Some((loader.resolve_tiers(tiers, Some(id), "", 0), consulted));
         }
@@ -696,6 +702,10 @@ pub struct Loader {
     /// ([`managed`]); `None` reads the user file.
     #[cfg(feature = "managed-settings")]
     managed: Option<std::sync::Arc<managed::Managed>>,
+    #[cfg(feature = "managed-settings")]
+    plugin_opt_outs: plugin_opt_outs::Files,
+    #[cfg(feature = "managed-settings")]
+    installed_tasks: Option<BTreeSet<String>>,
 }
 
 impl Loader {
@@ -744,6 +754,10 @@ impl Loader {
             synapse: None,
             #[cfg(feature = "managed-settings")]
             managed: None,
+            #[cfg(feature = "managed-settings")]
+            plugin_opt_outs: plugin_opt_outs::Files::default(),
+            #[cfg(feature = "managed-settings")]
+            installed_tasks: None,
         }
     }
 
@@ -774,7 +788,7 @@ impl Loader {
     fn user_tier(&self) -> Option<UserTier> {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
-            return managed.user_tier(|| self.user_file_tier());
+            return self.with_plugin_opt_outs(managed.user_tier(|| self.user_file_tier()));
         }
         self.user_file_tier()
     }
@@ -783,7 +797,7 @@ impl Loader {
     fn user_tier_now(&self) -> Option<UserTier> {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
-            return managed.user_tier_now(|| self.user_file_tier());
+            return self.with_plugin_opt_outs(managed.user_tier_now(|| self.user_file_tier()));
         }
         self.user_file_tier()
     }
@@ -799,6 +813,9 @@ impl Loader {
     fn project_tiers_if_ready(&self, project_root: &Path, id: &str) -> Option<Tiers> {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
+            if self.reads_plugin_opt_outs() {
+                return Some(self.tiers(Some(project_root), Some(id)));
+            }
             return managed.project_tiers_if_ready(id, || self.user_file_tier());
         }
         Some(self.tiers(Some(project_root), Some(id)))
@@ -913,6 +930,21 @@ impl Loader {
     ) -> (Tiers, bool) {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
+            if self.reads_plugin_opt_outs() {
+                let project = project_root.and_then(|root| {
+                    let path = detect_config_file(&root.join(".cortexkit"));
+                    self.plugin_opt_outs
+                        .read(&path, true, self.installed_tasks.as_ref())
+                });
+                let consulted = project.is_some();
+                return (
+                    Tiers {
+                        user: user_tier(),
+                        overlays: [None, project],
+                    },
+                    consulted,
+                );
+            }
             if let Some(tiers) = _project_id.and_then(|id| managed.project_tiers(id)) {
                 return (tiers, true);
             }
@@ -989,6 +1021,16 @@ impl Loader {
                     for note in setting_notes(&parsed.value, path == self.user_path) {
                         if entry.warned.insert(note.clone()) {
                             warn(format!("{}: {note}", path.display()));
+                        }
+                    }
+                    #[cfg(feature = "managed-settings")]
+                    if let Some(installed) = self
+                        .installed_tasks
+                        .as_ref()
+                        .filter(|_| parsed.issue.is_none())
+                    {
+                        for task in nightly_tasks::unused(&parsed.value, installed) {
+                            nightly_tasks::log_unused(path, task);
                         }
                     }
                     if let Some(issue) = parsed.issue {
@@ -1188,6 +1230,12 @@ fn resolve_layers(
         }
         if let Some(enabled) = tier.pointer("/memory/enabled").and_then(Value::as_bool) {
             settings.memory_enabled = enabled;
+        }
+        if let Some(enabled) = tier
+            .pointer("/project_docs/enabled")
+            .and_then(Value::as_bool)
+        {
+            settings.project_docs_enabled = enabled;
         }
         if let Some(promote) = tier
             .pointer("/memory/auto_promote")

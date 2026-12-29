@@ -1,0 +1,57 @@
+{
+  "old_settings": {
+    "user": {},
+    "projects": {
+      "/home/example/shop": {
+        "dreamer": {
+          "opencode": {
+            "model": "openrouter/example/model-x"
+          }
+        }
+      }
+    }
+  },
+  "choices": {
+    "version": 1,
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": []
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "projects": [
+      {
+        "project_id": "pj-0000000000000001",
+        "app": "opencode2",
+        "set_by": "project_file",
+        "choices": [
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "model": "openrouter/example/model-x"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "left": []
+  },
+  "nightly": [
+    {
+      "app": "opencode2",
+      "on": false,
+      "model": "chat_model"
+    },
+    {
+      "app": "pi",
+      "on": false,
+      "model": "chat_model"
+    }
+  ]
+}

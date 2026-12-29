@@ -1,0 +1,34 @@
+{
+  "old_settings": {
+    "user": {
+      "execute_threshold_percentage": 65
+    }
+  },
+  "choices": {
+    "version": 1,
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": []
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "projects": [],
+    "left": []
+  },
+  "nightly": [
+    {
+      "app": "opencode2",
+      "on": false,
+      "model": "chat_model"
+    },
+    {
+      "app": "pi",
+      "on": false,
+      "model": "chat_model"
+    }
+  ]
+}

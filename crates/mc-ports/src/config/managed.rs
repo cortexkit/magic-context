@@ -1009,7 +1009,15 @@ pub enum Rewrite {
 /// how it works, so where it is installed the file is only converted when
 /// every edit is to a setting of ck-mc's own.
 pub fn rewrite_0_49(user_path: &Path, data_dir: &Path) -> Rewrite {
-    let rewrite = rewrite_file(user_path, data_dir);
+    rewrite_with_inventory(user_path, data_dir, &super::review::declared_task_kinds())
+}
+
+fn rewrite_with_inventory(
+    user_path: &Path,
+    data_dir: &Path,
+    installed: &std::collections::BTreeSet<String>,
+) -> Rewrite {
+    let rewrite = rewrite_file(user_path, data_dir, installed);
     match &rewrite {
         Rewrite::Rewritten(saved) => tracing::info!(
             target: "mc_module::config::managed",
@@ -1026,44 +1034,57 @@ pub fn rewrite_0_49(user_path: &Path, data_dir: &Path) -> Rewrite {
         Rewrite::LeftToThePlugin => tracing::warn!(
             target: "mc_module::config::managed",
             path = %user_path.display(),
-            "ck-mc: the user file holds the Magic Context plugin's settings and was left as it is; ck-mc runs on its last approved settings or the defaults"
+            "ck-mc: left the Magic Context plugin's settings file untouched; only its opt-outs override ck-mc's last approved settings or the defaults"
         ),
         Rewrite::Missing | Rewrite::Unchanged => {}
     }
     rewrite
 }
 
-fn rewrite_file(user_path: &Path, data_dir: &Path) -> Rewrite {
+fn rewrite_file(
+    user_path: &Path,
+    data_dir: &Path,
+    installed: &std::collections::BTreeSet<String>,
+) -> Rewrite {
+    let plugin_store = data_dir
+        .join(crate::storage_paths::PREVIOUS_CONTEXT_DB)
+        .exists();
     // A user file that is a link (a dotfiles checkout) is rewritten where
     // it points, so the link stays a link.
     let target = match fs::canonicalize(user_path) {
         Ok(target) => target,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Rewrite::Missing,
+        Err(_) if plugin_store => return Rewrite::LeftToThePlugin,
         Err(error) => return Rewrite::Refused(format!("it can't be resolved ({error})")),
     };
     let bytes = match fs::read(&target) {
         Ok(bytes) => bytes,
+        Err(_) if plugin_store => return Rewrite::LeftToThePlugin,
         Err(error) => return Rewrite::Refused(format!("it can't be read ({error})")),
     };
     let Ok(text) = String::from_utf8(bytes.clone()) else {
+        if plugin_store {
+            return Rewrite::LeftToThePlugin;
+        }
         return Rewrite::Refused("it is not UTF-8 text".into());
     };
     let parsed = super::jsonc::parse(&text);
+    // The setup can write plugin-only settings before its first run creates a store.
+    let plugin = plugin_store || super::convert::holds_plugin_settings(&parsed.value);
     if let Some(issue) = parsed.issue {
+        if plugin {
+            return Rewrite::LeftToThePlugin;
+        }
         return Rewrite::Refused(format!(
             "the file has a syntax issue at {issue}; fix it and ck-mc converts it on its next start"
         ));
     }
-    let (edits, notes) = super::convert::convert_0_49(&parsed.value);
-    // The plugin's store stands beside ck-mc's. Settings of the plugin's own
-    // tell of it too: its setup writes them before its first start makes the
-    // store.
-    let plugin = data_dir
-        .join(crate::storage_paths::PREVIOUS_CONTEXT_DB)
-        .exists()
-        || super::convert::holds_plugin_settings(&parsed.value);
+    let (edits, notes) = super::convert::convert_with_tasks(&parsed.value, installed);
     if plugin && super::convert::changes_the_plugin(&edits) {
         return Rewrite::LeftToThePlugin;
+    }
+    for task in super::nightly_tasks::unused(&parsed.value, installed) {
+        super::nightly_tasks::log_unused(user_path, task);
     }
     for note in &notes {
         tracing::info!(
@@ -1120,7 +1141,24 @@ impl Loader {
     /// The settings ck-mc starts with: the daemon's managed settings, after
     /// the user file's conversion, or none of its own beside the plugin's.
     pub fn start_managed(self, data_dir: &Path) -> Self {
-        match rewrite_0_49(self.user_path(), data_dir) {
+        self.start_managed_with_task_inventory(data_dir, Some(super::review::declared_task_kinds()))
+    }
+
+    pub fn start_managed_with_task_inventory(
+        mut self,
+        data_dir: &Path,
+        installed: Option<std::collections::BTreeSet<String>>,
+    ) -> Self {
+        let Some(installed) = installed else {
+            tracing::warn!(
+                target: "mc_module::config::managed", path = %self.user_path().display(),
+                "ck-mc: put off settings conversion because the installed nightly tasks could not be read"
+            );
+            return self.managed(data_dir);
+        };
+        let rewrite = rewrite_with_inventory(self.user_path(), data_dir, &installed);
+        self.installed_tasks = Some(installed);
+        match rewrite {
             Rewrite::LeftToThePlugin => self.beside_the_plugin(data_dir),
             _ => self.managed(data_dir),
         }
@@ -1128,9 +1166,8 @@ impl Loader {
 
     /// [`Self::managed`] while the user file holds the 0.49 plugin's
     /// settings. ck-mc declares no settings, so the daemon doesn't check the
-    /// file and nobody is told to correct it. The last approved view applies,
-    /// or the defaults when there is none, and a project's settings come from
-    /// its own file.
+    /// file. Only opt-outs from the user file and the permitted opt-outs from
+    /// a project's file override the last approved view or the defaults.
     fn beside_the_plugin(mut self, data_dir: &Path) -> Self {
         let mut managed = Managed::new(data_dir, false);
         managed.plugins_file = true;
@@ -1150,6 +1187,24 @@ impl Loader {
         managed.source = AtomicU8::new(source as u8);
         self.managed = Some(Arc::new(managed));
         self
+    }
+
+    pub(super) fn reads_plugin_opt_outs(&self) -> bool {
+        self.managed
+            .as_ref()
+            .is_some_and(|managed| managed.plugins_file)
+    }
+
+    pub(super) fn with_plugin_opt_outs(&self, user: Option<UserTier>) -> Option<UserTier> {
+        if self.reads_plugin_opt_outs() {
+            if let Some(opt_outs) =
+                self.plugin_opt_outs
+                    .read(&self.user_path, false, self.installed_tasks.as_ref())
+            {
+                return Some(UserTier::with_opt_outs(user, opt_outs));
+            }
+        }
+        user
     }
 
     /// [`Self::managed`] for a command that runs without the daemon: the

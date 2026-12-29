@@ -660,6 +660,28 @@ fn fold_test_head(session: &mut Session, settings: &Settings) -> Arc<Baseline> {
     folded
 }
 
+#[test]
+fn project_docs_use_the_same_fold_trigger_as_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, mut settings) = head(dir.path());
+    let start = fold_test_head(&mut session, &settings);
+    assert!(start.m0.contains("<project-docs>"));
+    assert!(!session.head_shape_changed(&settings));
+
+    settings.project_docs_enabled = false;
+    assert!(session.head_shape_changed(&settings));
+    let off = fold_test_head(&mut session, &settings);
+    assert!(!off.m0.contains("<project-docs>"));
+    assert!(off.m0.contains("<project-memory"));
+    assert!(!session.head_shape_changed(&settings));
+
+    settings.project_docs_enabled = true;
+    assert!(session.head_shape_changed(&settings));
+    let on = fold_test_head(&mut session, &settings);
+    assert!(on.m0.contains("<project-docs>"));
+    assert!(!session.head_shape_changed(&settings));
+}
+
 fn printed_head_texts(baseline: &Baseline) -> usize {
     baseline.m0.matches("Stretch narrative").count()
 }

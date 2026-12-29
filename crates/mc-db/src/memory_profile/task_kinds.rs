@@ -53,15 +53,28 @@ pub fn record(conn: &Connection, kinds: &BTreeSet<String>) -> rusqlite::Result<(
 /// The recorded kinds, or `None` when nothing was recorded yet or the record
 /// can't be read.
 pub fn recorded(conn: &Connection) -> Option<BTreeSet<String>> {
-    let saved: String = conn
+    read_record(conn)?
+}
+
+fn read_record(conn: &Connection) -> Option<Option<BTreeSet<String>>> {
+    let saved: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_migrations_meta WHERE key = ?1",
             [RECORD_KEY],
             |row| row.get(0),
         )
         .optional()
-        .ok()??;
-    serde_json::from_str(&saved).ok()
+        .ok()?;
+    saved.as_deref().map(serde_json::from_str).transpose().ok()
+}
+
+/// Distinguish an installation with no custom task record from an unreadable
+/// inventory. A settings rewrite must not assume a custom task is absent.
+pub fn checked_installed_kinds(conn: &Connection) -> Option<BTreeSet<String>> {
+    let bundled = bundled::swe().ok()?;
+    let mut kinds: BTreeSet<_> = enabled_kinds(&bundled.body).collect();
+    kinds.extend(read_record(conn)?.into_iter().flatten());
+    Some(kinds)
 }
 
 /// The task kinds of every memory pack on this computer: the bundled packs'

@@ -832,13 +832,9 @@ fn a_plugin_users_file_stays_byte_for_byte_and_nothing_is_declared() {
         let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
         assert_eq!(read(&home.user), PLUGIN_FILE);
         assert!(loader.config_declaration().is_none());
-        // None of the plugin's settings reach ck-mc, also not by the way that
-        // reads the file when the daemon has no config gate.
+        // The daemon's file fallback must not bypass the opt-out allow-list.
         loader.config_files();
-        let settings = Config::Files(loader).resolve(None, "p/m", 200_000);
-        let standard = Config::Files(Loader::with_user_path(home.data.join("none.jsonc")))
-            .resolve(None, "p/m", 200_000);
-        assert_eq!(format!("{settings:?}"), format!("{standard:?}"));
+        assert_eq!(threshold(&loader), 65.0);
     }
     assert!(!home.data.join(BACKUP_FOLDER).exists());
 }
@@ -857,6 +853,203 @@ fn settings_approved_before_the_plugin_came_stay_in_force() {
     // Without a declaration the daemon has no project settings either.
     assert!(!loader.project_settings_available());
     assert_eq!(read(&home.user), PLUGIN_FILE);
+    assert_eq!(
+        loader
+            .resolve(None, OPUS, 200_000)
+            .history_budget_percentage,
+        0.3
+    );
+}
+
+#[test]
+fn unconverted_plugin_file_cannot_restart_a_task_switched_off_there() {
+    let home = home(&json!({}));
+    Loader::with_user_path(home.user.clone()).managed(&home.data)
+        .config_apply(&view(json!({"dreamer": {"tasks": {
+            "reflect-events": {"schedule": "1 2 * * *"}, "refresh-primers": {"schedule": "3 4 * * *"},
+            "maintain-docs": {"schedule": "5 6 * * *"}
+        }}}), 4)).unwrap();
+    let text = r#"{"dreamer":{"tasks":{
+        "retrospective":{"schedule":""},"promote-primers":{"schedule":""},
+        "maintain-docs":{"schedule":""},"verify":{"schedule":""},"verify-broad":{"schedule":""}
+    }}}"#;
+    fs::write(&home.user, text).unwrap();
+    let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
+    assert!(loader.config_declaration().is_none());
+    let settings = Config::Files(loader)
+        .dreamer()
+        .expect("only the selected tasks are off");
+    for kind in [
+        "reflect-events",
+        "refresh-primers",
+        "maintain-docs",
+        "keeper",
+    ] {
+        assert_eq!(
+            settings.schedules.get(kind).map(String::as_str),
+            Some(""),
+            "{kind}"
+        );
+    }
+    assert_eq!(read(&home.user), text);
+}
+
+#[test]
+fn unreadable_task_inventory_defers_rewrite_until_a_readable_start() {
+    let home = home(&json!({}));
+    let database =
+        crate::context_db::ContextDb::create_for_tests(&home.data.join("mc.db")).unwrap();
+    let text = r#"{"dreamer":{"tasks":{"verify":{"schedule":"15 4 * * *"},"map-memories":{"schedule":""}}}}"#;
+    fs::write(&home.user, text).unwrap();
+    let record = crate::memory_profile::task_kinds::RECORD_KEY;
+    database
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, 'not json')",
+                [record],
+            )
+        })
+        .unwrap();
+    let inventory = crate::memory_profile::task_kinds::checked_installed_kinds;
+    let logs = crate::test_log::capture();
+    let loader = Loader::with_user_path(home.user.clone());
+    let unavailable = database.with_connection(|conn| inventory(conn));
+    assert!(unavailable.is_none());
+    loader.start_managed_with_task_inventory(&home.data, unavailable);
+    assert_eq!(read(&home.user), text);
+    assert_eq!(logs.count("put off settings conversion"), 1);
+    assert_eq!(logs.count("no installed memory pack runs"), 0);
+
+    database
+        .with_connection(|conn| {
+            crate::memory_profile::task_kinds::record(
+                conn,
+                &["verify".into()].into_iter().collect(),
+            )
+        })
+        .unwrap();
+    Loader::with_user_path(home.user.clone()).start_managed_with_task_inventory(
+        &home.data,
+        database.with_connection(|conn| inventory(conn)),
+    );
+    let saved: Value = serde_json::from_str(&read(&home.user)).unwrap();
+    assert_eq!(
+        saved["dreamer"]["tasks"],
+        json!({"verify":{"schedule":"15 4 * * *"}})
+    );
+    assert_eq!(
+        logs.count("the settings name a nightly task that no installed memory pack runs"),
+        1
+    );
+}
+
+#[test]
+fn approved_settings_only_yield_to_permitted_opt_outs_beside_the_plugin() {
+    let home = home(&json!({}));
+    let approved = view(
+        json!({"execute_threshold_percentage": {"default": 70},
+            "memory": {"injection_budget_tokens": 6500, "auto_promote": true,
+                "auto_search": {"enabled": true}, "git_commit_indexing": {"enabled": true}},
+            "mural": {"enabled": true}, "caveman_text_compression": {"enabled": false},
+            "commit_cluster_trigger": {"enabled": true}, "embedding": {"provider": "synapse"}
+        }),
+        4,
+    );
+    Loader::with_user_path(home.user.clone())
+        .managed(&home.data)
+        .config_apply(&approved)
+        .unwrap();
+    fs::write(&home.user, r#"{
+        "execute_threshold_percentage": 88, "dreamer": {"disable": true, "inject_docs": false},
+        "memory": {"enabled": false, "auto_promote": false, "auto_search": {"enabled": false},
+            "injection_budget_tokens": 9999, "git_commit_indexing": {"enabled": false}},
+        "mural": {"enabled": false}, "caveman_text_compression": {"enabled": true},
+        "commit_cluster_trigger": {"enabled": false},
+        "embedding": {"provider": "off", "endpoint": "https://disallowed.example", "api_key": "never-logged-credential"},
+        "rerank": {"provider": "off"}
+    }"#).unwrap();
+    let logs = crate::test_log::capture();
+    let config = Config::Files(Loader::with_user_path(home.user.clone()).start_managed(&home.data));
+    let settings = config.resolve(None, OPUS, 200_000);
+    assert!(config.dreamer().is_none());
+    for (name, enabled) in [
+        ("memory", settings.memory_enabled),
+        ("auto_promote", settings.auto_promote),
+        ("auto_search", settings.auto_search.enabled),
+        ("git_commits", settings.git_commits_enabled),
+        ("mural", settings.mural_enabled),
+        ("project_docs", settings.project_docs_enabled),
+    ] {
+        assert!(!enabled, "{name} stayed enabled");
+    }
+    assert!(settings.caveman.is_none());
+    assert!(settings.commit_clusters.is_none());
+    assert!(settings.embedding.is_none());
+    assert!(matches!(
+        settings.rerank,
+        crate::config::rerank::Reranker::Off
+    ));
+    assert_eq!(settings.execute_threshold_percentage, 70.0);
+    assert_eq!(settings.memory_budget_tokens, 6500);
+    assert!(!logs.text().contains("never-logged-credential"));
+    assert!(!logs.text().contains("disallowed.example"));
+}
+
+#[test]
+fn legacy_project_only_supplies_project_layer_opt_outs() {
+    let home = home(&json!({}));
+    let user = r#"{"historian":{"opencode":{"model":"p/m"}}}"#;
+    fs::write(&home.user, user).unwrap();
+    let root = home.data.join("project");
+    fs::create_dir_all(root.join(".cortexkit")).unwrap();
+    fs::write(
+        root.join(".cortexkit/magic-context.jsonc"),
+        r#"{
+        "dreamer":{"disable":true,"inject_docs":false},"embedding":{"provider":"off"},
+        "memory":{"enabled":false},"rerank":{"provider":"off"}
+    }"#,
+    )
+    .unwrap();
+    let config = Config::Files(Loader::with_user_path(home.user.clone()).start_managed(&home.data));
+    let root = root.to_str().unwrap();
+    for settings in [
+        config.resolve(Some(root), OPUS, 200_000),
+        config
+            .resolve_for_fit(Some(root), "p", Instant::now())
+            .unwrap()
+            .0,
+        config
+            .resolve_for_project_now(root, "p", OPUS, 200_000)
+            .unwrap(),
+    ] {
+        assert!(!settings.project_docs_enabled);
+        assert!(!settings.memory_enabled);
+        assert!(matches!(
+            settings.rerank,
+            crate::config::rerank::Reranker::Off
+        ));
+    }
+    assert!(config.dreamer().is_some());
+    assert!(config.resolve(None, OPUS, 200_000).project_docs_enabled);
+}
+
+#[test]
+fn invalid_plugin_settings_never_apply_partial_opt_outs_or_log_the_text() {
+    let home = home(&json!({}));
+    fs::write(
+        home.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB),
+        b"",
+    )
+    .unwrap();
+    let text = r#"{"memory":{"enabled":false},"secret":"unapproved-contents-not-for-logs" NO}"#;
+    fs::write(&home.user, text).unwrap();
+    let logs = crate::test_log::capture();
+    let config = Config::Files(Loader::with_user_path(home.user.clone()).start_managed(&home.data));
+    assert!(config.resolve(None, OPUS, 200_000).memory_enabled);
+    assert!(config.resolve(None, OPUS, 200_000).memory_enabled);
+    assert_eq!(logs.count("could not read opt-outs"), 1);
+    assert!(!logs.text().contains("unapproved-contents-not-for-logs"));
+    assert_eq!(read(&home.user), text);
 }
 
 #[test]

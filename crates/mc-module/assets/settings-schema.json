@@ -438,6 +438,32 @@
         "project"
       ]
     },
+    "project_docs": {
+      "type": "object",
+      "title": "Project documents",
+      "description": "The project documents included in chats.",
+      "x-ck-level": "simple",
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user",
+        "project"
+      ],
+      "unevaluatedProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "title": "Include project documents",
+          "description": "Include the project's ARCHITECTURE.md and STRUCTURE.md at the start of the chat. Turning this off does not stop nightly documentation proposals.",
+          "x-ck-level": "simple",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user",
+            "project"
+          ]
+        }
+      }
+    },
     "mural": {
       "type": "object",
       "unevaluatedProperties": false,

@@ -52,6 +52,13 @@ impl UserTier {
     }
 
     #[cfg(feature = "managed-settings")]
+    pub(super) fn with_opt_outs(base: Option<Self>, opt_outs: Value) -> Self {
+        let mut base = base.map_or_else(|| json!({}), Self::into_value);
+        super::plugin_opt_outs::overlay(&mut base, opt_outs);
+        Self(base)
+    }
+
+    #[cfg(feature = "managed-settings")]
     pub(super) fn remove_unknown_nightly_tasks(&mut self, ignored: impl FnMut(&str)) {
         super::nightly_tasks::remove_unknown(&mut self.0, ignored);
     }

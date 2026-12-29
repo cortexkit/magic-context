@@ -413,6 +413,9 @@ impl<'de> Deserialize<'de> for SummaryItems {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
     pub memory_enabled: bool,
+    /// Older baselines included project documents, so a missing flag means on.
+    #[serde(default, skip_serializing_if = "docs_enabled")]
+    pub project_docs_disabled: bool,
     /// The verified owner of the agent-memory block, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_memory_owner: Option<String>,
@@ -430,6 +433,10 @@ pub struct Shape {
     /// selection every level fills. Absent on older baselines.
     #[serde(default)]
     pub profile_budget_tokens: Option<u64>,
+}
+
+fn docs_enabled(disabled: &bool) -> bool {
+    !disabled
 }
 
 /// The format of `m[0]`'s memory blocks and of a baseline's records of
@@ -462,6 +469,7 @@ impl Shape {
                     (Some(old), Some(new)) if old != new
                 ));
         self.memory_enabled != now.memory_enabled
+            || self.project_docs_disabled != now.project_docs_disabled
             || self.agent_memory_owner != now.agent_memory_owner
             || self.agent_memory_workspace != now.agent_memory_workspace
             || memory_blocks_changed

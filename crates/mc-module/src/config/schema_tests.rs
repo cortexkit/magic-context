@@ -56,6 +56,7 @@ fn only_settings_that_guard_something_ask_who_is_there() {
         "/execute_threshold_percentage/*",
         "/execute_threshold_tokens/*",
         "/mural/enabled",
+        "/project_docs/enabled",
         "/protected_tools/*",
         "/memory/enabled",
         "/memory/auto_promote",
@@ -634,6 +635,7 @@ fn simple_and_expert_settings_are_pinned() {
             "/memory/auto_promote",
             "/memory/auto_search/enabled",
             "/memory/enabled",
+            "/project_docs/enabled",
         ])
     );
     assert_eq!(
@@ -759,6 +761,8 @@ fn every_node_carries_its_metadata_and_keeps_the_daemons_rules() {
             node["x-ck-layers"],
             if shared {
                 json!(["user", "workspace", "project"])
+            } else if matches!(path.as_str(), "/project_docs" | "/project_docs/enabled") {
+                json!(["user", "project"])
             } else if path == "/rerank/provider" {
                 // Only a project's file from the 0.49 plugin still has it.
                 json!(["project"])
@@ -940,6 +944,7 @@ fn reader_keys() -> BTreeSet<String> {
         "/memory/auto_promote",
         "/memory/injection_budget_tokens",
         "/mural/enabled",
+        "/project_docs/enabled",
         "/memory/auto_search/enabled",
         "/memory/auto_search/score_threshold",
         "/memory/auto_search/min_prompt_chars",

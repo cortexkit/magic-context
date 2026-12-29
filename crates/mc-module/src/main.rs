@@ -892,7 +892,9 @@ async fn serve(
         #[cfg(feature = "managed-settings")]
         let settings = Some(managed_settings(
             &context_path,
-            mc_module::memory_profile::installed_task_kinds(&stores.0),
+            stores.0.with_connection(|conn| {
+                mc_module::memory_profile::task_kinds::checked_installed_kinds(conn)
+            }),
         ));
         #[cfg(not(feature = "managed-settings"))]
         let settings = None;
@@ -1054,14 +1056,16 @@ async fn serve(
 #[cfg(feature = "managed-settings")]
 fn managed_settings(
     context: &std::path::Path,
-    kinds: std::collections::BTreeSet<String>,
+    kinds: Option<std::collections::BTreeSet<String>>,
 ) -> Loader {
     // The daemon takes the schema once per connection. Name the installed
     // packs' tasks before conversion: it removes settings for other tasks.
-    if !mc_module::config::install_task_kinds(kinds) {
-        tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
+    if let Some(kinds) = &kinds {
+        if !mc_module::config::install_task_kinds(kinds.clone()) {
+            tracing::warn!("ck-mc: the settings schema was built before the installed task kinds were read; it lists the bundled packs' tasks");
+        }
     }
-    Loader::from_environment().start_managed(&data_dir(context))
+    Loader::from_environment().start_managed_with_task_inventory(&data_dir(context), kinds)
 }
 
 fn move_in() -> CliResult {
