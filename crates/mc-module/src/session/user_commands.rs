@@ -51,12 +51,21 @@ pub(super) fn landing(drops: bool, cleanup: bool) -> Option<&'static str> {
     }
 }
 
-fn flush_effect(summarized: bool, lands: Option<&str>) -> String {
-    if summarized {
+fn flush_effect(summarized: bool, memories: bool, lands: Option<&str>) -> String {
+    let and_lands = || lands.map_or_else(String::new, |what| format!(" and lands {what}"));
+    if summarized && memories {
+        let rest = lands.map_or_else(
+            || " and shows the changed memories".into(),
+            |what| format!(", shows the changed memories and lands {what}"),
+        );
+        format!("Replaces the summarized messages with their summaries{rest} in one rebuild")
+    } else if summarized {
         format!(
             "Replaces the summarized messages with their summaries{} in one rebuild",
-            lands.map_or_else(String::new, |what| format!(" and lands {what}"))
+            and_lands()
         )
+    } else if memories {
+        format!("Shows the changed memories{} in one rebuild", and_lands())
     } else {
         lands.map_or_else(
             // A newer document or profile, for example.
@@ -68,20 +77,124 @@ fn flush_effect(summarized: bool, lands: Option<&str>) -> String {
 
 #[cfg(test)]
 mod effect_tests {
-    use super::{flush_effect, landing};
+    use super::{flush_effect, landing, Removes};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn each_removed_part_counts_once_by_its_reason() {
+        let key = |mid: &str| (mid.to_owned(), "p".to_owned());
+        let before = BTreeMap::from([
+            (key("cut"), 1_000),
+            (key("cut-and-queued"), 100),
+            (key("kept"), 7),
+            (key("queued"), 20),
+            (key("stale"), 5),
+        ]);
+        let after = BTreeMap::from([
+            (key("cut"), 0),
+            (key("cut-and-queued"), 0),
+            (key("kept"), 7),
+            (key("queued"), 6),
+            (key("stale"), 1),
+        ]);
+        let queued = [key("cut-and-queued"), key("queued")];
+        let removes = Removes::between(
+            &before,
+            &after,
+            &queued.iter().collect::<BTreeSet<_>>(),
+            |mid| mid.starts_with("cut"),
+        );
+        assert_eq!(
+            removes,
+            Removes {
+                summaries: 1_000,
+                drops: 114,
+                cleanup: 4
+            }
+        );
+        assert_eq!(removes.total(), 1_118);
+    }
 
     #[test]
     fn flush_effect_names_only_what_lands() {
-        for (drops, cleanup, normal, summary) in [
-            (false, false, "Brings what this chat is shown up to date in one rebuild", "Replaces the summarized messages with their summaries in one rebuild"),
-            (true, false, "Lands queued drops in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops in one rebuild"),
-            (false, true, "Lands cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands cleanup in one rebuild"),
-            (true, true, "Lands queued drops and cleanup in one rebuild", "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild"),
+        for (drops, cleanup, normal, summary, memories, both) in [
+            (
+                false,
+                false,
+                "Brings what this chat is shown up to date in one rebuild",
+                "Replaces the summarized messages with their summaries in one rebuild",
+                "Shows the changed memories in one rebuild",
+                "Replaces the summarized messages with their summaries and shows the changed memories in one rebuild",
+            ),
+            (
+                true,
+                false,
+                "Lands queued drops in one rebuild",
+                "Replaces the summarized messages with their summaries and lands queued drops in one rebuild",
+                "Shows the changed memories and lands queued drops in one rebuild",
+                "Replaces the summarized messages with their summaries, shows the changed memories and lands queued drops in one rebuild",
+            ),
+            (
+                false,
+                true,
+                "Lands cleanup in one rebuild",
+                "Replaces the summarized messages with their summaries and lands cleanup in one rebuild",
+                "Shows the changed memories and lands cleanup in one rebuild",
+                "Replaces the summarized messages with their summaries, shows the changed memories and lands cleanup in one rebuild",
+            ),
+            (
+                true,
+                true,
+                "Lands queued drops and cleanup in one rebuild",
+                "Replaces the summarized messages with their summaries and lands queued drops and cleanup in one rebuild",
+                "Shows the changed memories and lands queued drops and cleanup in one rebuild",
+                "Replaces the summarized messages with their summaries, shows the changed memories and lands queued drops and cleanup in one rebuild",
+            ),
         ] {
             let lands = landing(drops, cleanup);
-            assert_eq!(flush_effect(false, lands), normal);
-            assert_eq!(flush_effect(true, lands), summary);
+            assert_eq!(flush_effect(false, false, lands), normal);
+            assert_eq!(flush_effect(true, false, lands), summary);
+            assert_eq!(flush_effect(false, true, lands), memories);
+            assert_eq!(flush_effect(true, true, lands), both);
         }
+    }
+}
+
+/// How many tokens a flush takes out of the request, by the reason they go.
+/// Each part counts once: a queued one as a drop, also when a summary stands
+/// for it.
+#[derive(Debug, Default, PartialEq)]
+struct Removes {
+    summaries: u64,
+    drops: u64,
+    cleanup: u64,
+}
+
+impl Removes {
+    /// Compare what each part costs before and after. `summarized` says
+    /// whether the new cut leaves a message out.
+    fn between(
+        before: &BTreeMap<lanes::PartKey, u64>,
+        after: &BTreeMap<lanes::PartKey, u64>,
+        queued: &BTreeSet<&lanes::PartKey>,
+        summarized: impl Fn(&str) -> bool,
+    ) -> Self {
+        let mut removes = Self::default();
+        for (key, tokens) in before {
+            let gone = tokens.saturating_sub(after.get(key).copied().unwrap_or(0));
+            *if queued.contains(key) {
+                &mut removes.drops
+            } else if summarized(&key.0) {
+                &mut removes.summaries
+            } else {
+                &mut removes.cleanup
+            } += gone;
+        }
+        removes
+    }
+
+    fn total(&self) -> u64 {
+        self.summaries + self.drops + self.cleanup
     }
 }
 
@@ -282,21 +395,15 @@ impl Session {
             .iter()
             .filter(|key| self.queued.contains(*key))
             .collect();
-        let queued_tokens: u64 = queued
-            .iter()
-            .map(|key| {
-                old.get(*key)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(new.get(*key).copied().unwrap_or(0))
-            })
-            .sum();
+        let cut = view
+            .and_then(move_floor::cut_of)
+            .and_then(|mid| self.index.cut_ordinal_of(mid));
+        let removes = Removes::between(&old, &new, &queued, |mid| {
+            cut.zip(self.index.ordinal_of(mid))
+                .is_some_and(|(cut, ordinal)| ordinal <= cut)
+        });
         let old_total = old.values().sum::<u64>() + old_head;
         let new_total = new.values().sum::<u64>() + new_head;
-        let removed: u64 = old
-            .iter()
-            .map(|(key, tokens)| tokens.saturating_sub(new.get(key).copied().unwrap_or(0)))
-            .sum();
         let now = self.pressure().last_prompt_tokens.unwrap_or(old_total);
         let after = now.saturating_add(new_total).saturating_sub(old_total);
         let reason = reason.or_else(|| {
@@ -354,55 +461,51 @@ impl Session {
             let memory_changes = built.as_ref().map_or(0, |(view, planned)| {
                 self.flush_memory_changes(view, planned)
             });
-            let lands = landing(!queued.is_empty(), removed > queued_tokens);
-            preview.effect = Some(if self.features.summarizer && self.summaries_await_view() {
-                flush_effect(true, lands)
-            } else if self.baseline.is_none()
-                && built
-                    .as_ref()
-                    .is_some_and(|(_, planned)| planned.next_baseline.is_some())
-            {
-                format!(
-                    "Shows this chat its project's memories and documents{} in one rebuild",
-                    lands.map_or_else(String::new, |what| format!(", and lands {what}"))
-                )
-            } else if memory_changes > 0 {
-                format!(
-                    "Shows the changed memories{} in one rebuild",
-                    lands.map_or_else(String::new, |what| format!(" and lands {what}"))
-                )
-            } else {
-                flush_effect(false, lands)
-            });
-            let mut facts = Vec::new();
+            let lands = landing(!queued.is_empty(), removes.cleanup > 0);
+            let summaries_wait = self.features.summarizer && self.summaries_await_view();
+            preview.effect = Some(
+                if !summaries_wait
+                    && self.baseline.is_none()
+                    && built
+                        .as_ref()
+                        .is_some_and(|(_, planned)| planned.next_baseline.is_some())
+                {
+                    format!(
+                        "Shows this chat its project's memories and documents{} in one rebuild",
+                        lands.map_or_else(String::new, |what| format!(", and lands {what}"))
+                    )
+                } else {
+                    // A chat without a head gets all memories with its first one;
+                    // none of them changed for it.
+                    let memories = memory_changes > 0 && self.baseline.is_some();
+                    flush_effect(summaries_wait, memories, lands)
+                },
+            );
             // A list of commands shows only the first fact beside the effect.
-            if memory_changes > 0 {
-                facts.push(number(
+            let mut facts: Vec<_> = [
+                (
                     "Memory changes",
                     memory_changes,
                     "count",
                     Some(Noun::Memory),
                     false,
-                ));
-            }
-            facts.extend([
-                number(
+                ),
+                ("Summaries replace", removes.summaries, "tokens", None, true),
+                (
                     "Queued drops",
                     queued.len() as u64,
                     "count",
                     Some(Noun::Part),
                     false,
                 ),
-                number("Drops remove", queued_tokens, "tokens", None, true),
-                number(
-                    "Cleanup removes",
-                    removed.saturating_sub(queued_tokens),
-                    "tokens",
-                    None,
-                    true,
-                ),
-                number("Rewrites once", rewrites, "tokens", None, true),
-            ]);
+                ("Drops remove", removes.drops, "tokens", None, true),
+                ("Cleanup removes", removes.cleanup, "tokens", None, true),
+            ]
+            .into_iter()
+            .filter(|(_, value, ..)| *value > 0)
+            .map(|(label, value, unit, noun, approx)| number(label, value, unit, noun, approx))
+            .collect();
+            facts.push(number("Rewrites once", rewrites, "tokens", None, true));
             preview.facts = Some(facts);
             let usable = pass::usable_window(&self.conditions).max(1) as f64;
             let mut figure = Figure::new("Context after", after as f64 / usable, "ratio");
@@ -414,7 +517,7 @@ impl Session {
             preview,
             built,
             parts,
-            removed,
+            removed: removes.total(),
             after,
         }
     }

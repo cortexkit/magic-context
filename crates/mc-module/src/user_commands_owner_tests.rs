@@ -2379,7 +2379,7 @@ fn owner_commands_check_frozen_v5_samples() {
 }
 
 /// The v6 samples are frozen for released app versions. Check their file
-/// list and hashes; the live replies are pinned in v11.
+/// list and hashes; the live replies are pinned in v12.
 #[test]
 fn owner_commands_check_frozen_v6_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
@@ -2451,11 +2451,11 @@ fn owner_commands_check_frozen_session_samples() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn owner_commands_record_v11_samples() {
+async fn owner_commands_record_v12_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    // Generate each reply from its current handler, then check the union of
-    // the released sets' filenames below.
-    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v10"));
+    // Generate each reply from its current handler, then check below that no
+    // case of the released set before is missing.
+    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v11"));
     let mut samples = BTreeMap::new();
     let mut handler_samples = real_handler_samples().await;
     handler_samples.extend(archive_left_alone_samples().await);
@@ -2491,13 +2491,10 @@ async fn owner_commands_record_v11_samples() {
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
     let mut names: std::collections::BTreeSet<_> = previous.keys().cloned().collect();
-    names.extend(
-        recorded_samples(&testdata.join("mc-user-commands-samples-v1"))
-            .into_keys()
-            .filter(|name| !name.starts_with("status-preview")),
-    );
-    names.extend(recorded_samples(&testdata.join("mc-user-commands-flush-memory-v1")).into_keys());
-    names.insert("flush-preview-new-summaries.json".into());
+    names.extend([
+        "flush-preview-new-summaries-and-memory.json".into(),
+        "flush-preview-new-summaries-memory-and-drops.json".into(),
+    ]);
     assert_eq!(
         samples
             .keys()
@@ -2505,9 +2502,9 @@ async fn owner_commands_record_v11_samples() {
             .collect::<std::collections::BTreeSet<_>>(),
         names
     );
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V11_DIR")
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V12_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v11"));
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v12"));
     check_sample_dir(&dir, &samples);
 }
 
@@ -2535,7 +2532,7 @@ async fn not_ready_sample() -> BTreeMap<String, String> {
 }
 
 #[test]
-fn owner_commands_check_frozen_v8_v9_v10_samples() {
+fn owner_commands_check_frozen_v8_to_v11_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     for version in [8, 9, 10] {
         let dir = testdata.join(format!("mc-user-commands-samples-v{version}"));
@@ -2551,4 +2548,8 @@ fn owner_commands_check_frozen_v8_v9_v10_samples() {
         assert_eq!(samples.len(), previous.len() + added);
         check_sample_bytes(&dir, &samples, false);
     }
+    let dir = testdata.join("mc-user-commands-samples-v11");
+    let samples = recorded_samples(&dir);
+    assert_eq!(samples.len(), 70);
+    check_sample_bytes(&dir, &samples, false);
 }

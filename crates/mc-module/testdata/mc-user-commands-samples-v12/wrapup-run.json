@@ -1,0 +1,27 @@
+{
+  "facts": [
+    {
+      "label": "To summarize",
+      "noun": "messages",
+      "unit": "count",
+      "value": 4.0
+    },
+    {
+      "approx": true,
+      "label": "Raw history",
+      "unit": "tokens",
+      "value": 400.0
+    },
+    {
+      "label": "Stay raw",
+      "noun": "messages",
+      "unit": "count",
+      "value": 20.0
+    },
+    {
+      "label": "Summarizer",
+      "state": "ready"
+    }
+  ],
+  "outcome": "scheduled"
+}

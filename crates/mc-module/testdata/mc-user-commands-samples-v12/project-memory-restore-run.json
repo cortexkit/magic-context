@@ -1,0 +1,11 @@
+{
+  "facts": [
+    {
+      "label": "Memories restored",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    }
+  ],
+  "outcome": "applied"
+}

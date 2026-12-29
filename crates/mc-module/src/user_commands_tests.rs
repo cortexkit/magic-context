@@ -138,11 +138,11 @@ async fn user_commands_describe_omits_status_and_preserves_flush_and_wrapup() {
             .map(|command| serde_json::to_vec(command).unwrap())
             .collect::<Vec<_>>()
     };
-    let v11 = serde_json::from_str(include_str!(
-        "../testdata/mc-user-commands-samples-v11/describe.json"
+    let v12 = serde_json::from_str(include_str!(
+        "../testdata/mc-user-commands-samples-v12/describe.json"
     ))
     .unwrap();
-    assert_eq!(session_commands(&described), session_commands(&v11));
+    assert_eq!(session_commands(&described), session_commands(&v12));
 }
 
 async fn status_refusal() -> Value {
@@ -225,11 +225,16 @@ async fn user_commands_flush_preview_does_not_drain_and_run_lands_exactly_counte
     let before = session.durable();
     let p = preview(&mut session, &client, &settings, "flush").await;
     assert!(p.available, "{p:?}");
-    assert_eq!(p.facts.as_ref().unwrap()[0].data.value, Some(1.0));
     // 4,800 ASCII bytes cost 1,200 estimated tokens; the placeholder costs
-    // six. These fixed numbers catch counting the removed text twice.
-    assert_eq!(p.facts.as_ref().unwrap()[1].data.value, Some(1194.0));
-    assert_eq!(p.facts.as_ref().unwrap()[2].data.value, Some(0.0));
+    // six. These fixed numbers catch counting the removed text twice. There
+    // is no line for cleanup, because it removes nothing.
+    let listed: Vec<_> = p.facts.iter().flatten().collect();
+    assert_eq!(
+        listed.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+        ["Queued drops", "Drops remove", "Rewrites once"]
+    );
+    assert_eq!(listed[0].data.value, Some(1.0));
+    assert_eq!(listed[1].data.value, Some(1194.0));
     assert_eq!(
         before,
         session.durable(),
@@ -722,7 +727,10 @@ async fn user_commands_published_summary_lands_with_drops_without_pressure_refol
     let client = Client::default();
     let p = preview(&mut session, &client, &settings, "flush").await;
     assert!(p.available, "{p:?}");
-    assert_eq!(p.facts.as_ref().unwrap()[0].data.value, Some(1.0));
+    let facts = p.facts.as_ref().unwrap();
+    assert_eq!(facts[0].label, "Summaries replace");
+    assert_eq!(facts[1].label, "Queued drops");
+    assert_eq!(facts[1].data.value, Some(1.0));
     let request =
         wire::ModuleRunRequest::new(preview_request(&session, "flush"), p.version, "summary");
     assert_eq!(
@@ -945,12 +953,10 @@ async fn user_commands_removal_facts_do_not_subtract_new_delta_tokens() {
             .unwrap()
             .iter()
             .find(|fact| fact.label == label)
-            .unwrap()
-            .data
-            .value
+            .and_then(|fact| fact.data.value)
     };
     assert_eq!(value("Drops remove"), Some(6.0));
-    assert_eq!(value("Cleanup removes"), Some(0.0));
+    assert_eq!(value("Cleanup removes"), None, "nothing to clean up");
     assert!(p.figure.as_ref().unwrap().value > p.figure.as_ref().unwrap().was.unwrap());
     let request =
         wire::ModuleRunRequest::new(preview_request(&session, "flush"), p.version, "net-growth");

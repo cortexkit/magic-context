@@ -1,0 +1,31 @@
+{
+  "available": true,
+  "effect": "Lands queued drops in one rebuild",
+  "facts": [
+    {
+      "label": "Queued drops",
+      "noun": "part",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "approx": true,
+      "label": "Drops remove",
+      "unit": "tokens",
+      "value": 1194.0
+    },
+    {
+      "approx": true,
+      "label": "Rewrites once",
+      "unit": "tokens",
+      "value": 1203.0
+    }
+  ],
+  "figure": {
+    "label": "Context after",
+    "unit": "ratio",
+    "value": 0.08894949494949494,
+    "was": 0.10101010101010101
+  },
+  "version": "d3cea53e122e9a50893002d9a6510ee64cd5ef063b7f52215905d34750120466"
+}

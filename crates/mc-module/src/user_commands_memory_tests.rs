@@ -26,16 +26,18 @@ fn fact_labels(shown: &wire::Preview) -> Vec<&str> {
         .collect()
 }
 
-fn assert_one_memory_change(shown: &wire::Preview) {
+fn assert_one_memory_change(shown: &wire::Preview, queued: bool) {
     assert_eq!(
         fact_labels(shown),
         [
-            "Memory changes",
-            "Queued drops",
-            "Drops remove",
-            "Cleanup removes",
-            "Rewrites once",
+            ("Memory changes", true),
+            ("Queued drops", queued),
+            ("Drops remove", queued),
+            ("Rewrites once", true),
         ]
+        .into_iter()
+        .filter_map(|(label, listed)| listed.then_some(label))
+        .collect::<Vec<_>>()
     );
     assert_eq!(
         serde_json::to_value(&shown.facts.as_ref().unwrap()[0]).unwrap(),
@@ -100,7 +102,7 @@ async fn flush_counts_each_corrected_new_or_archived_memory_until_its_view_is_ap
         execute(&session, change);
 
         let shown = preview(&mut session, &client, &settings, "flush").await;
-        assert_one_memory_change(&shown);
+        assert_one_memory_change(&shown, false);
         assert_eq!(
             shown.effect.as_deref(),
             Some("Shows the changed memories in one rebuild")
@@ -118,7 +120,7 @@ async fn flush_counts_each_corrected_new_or_archived_memory_until_its_view_is_ap
         // waiting to be applied. Its review compares with the applied head.
         session.queued.insert(("old".into(), "p".into()));
         let pending = preview(&mut session, &client, &settings, "flush").await;
-        assert_one_memory_change(&pending);
+        assert_one_memory_change(&pending, true);
         assert_eq!(
             pending.effect.as_deref(),
             Some("Shows the changed memories and lands queued drops in one rebuild")
@@ -127,12 +129,7 @@ async fn flush_counts_each_corrected_new_or_archived_memory_until_its_view_is_ap
         let already_shown = preview(&mut session, &client, &settings, "flush").await;
         assert_eq!(
             fact_labels(&already_shown),
-            [
-                "Queued drops",
-                "Drops remove",
-                "Cleanup removes",
-                "Rewrites once"
-            ]
+            ["Queued drops", "Drops remove", "Rewrites once"]
         );
         assert_eq!(
             already_shown.effect.as_deref(),
@@ -152,13 +149,13 @@ async fn flush_confirmation_stales_when_memory_text_changes_without_changing_the
     confirm(&mut session, &initial);
     execute(&session, PROJECT_MEMORY);
     let shown = preview(&mut session, &client, &settings, "flush").await;
-    assert_one_memory_change(&shown);
+    assert_one_memory_change(&shown, true);
     execute(
         &session,
         "UPDATE memories SET content = 'Run the new gate.' WHERE id = 1;",
     );
     let changed = preview(&mut session, &client, &settings, "flush").await;
-    assert_one_memory_change(&changed);
+    assert_one_memory_change(&changed, true);
     assert_eq!(
         run(&mut session, &client, &settings, &shown).await.outcome,
         "preview_stale"
@@ -180,12 +177,7 @@ async fn flush_of_a_chat_with_current_memories_ignores_hidden_edits_byte_for_byt
     let before = preview(&mut session, &client, &settings, "flush").await;
     assert_eq!(
         fact_labels(&before),
-        [
-            "Queued drops",
-            "Drops remove",
-            "Cleanup removes",
-            "Rewrites once"
-        ]
+        ["Queued drops", "Drops remove", "Rewrites once"]
     );
     assert_eq!(
         before.effect.as_deref(),
@@ -208,7 +200,7 @@ async fn flush_of_a_chat_with_current_memories_ignores_hidden_edits_byte_for_byt
     );
 }
 
-/// Current flush-memory and wrap-up replies for the version 11 sample set.
+/// Current flush-memory and wrap-up replies for the version 12 sample set.
 pub(super) async fn flush_memory_samples() -> BTreeMap<String, String> {
     let mut samples = BTreeMap::new();
     for (name, queued) in [
@@ -266,10 +258,18 @@ pub(super) async fn flush_memory_samples() -> BTreeMap<String, String> {
         samples.insert(name, serde_json::to_value(shown).unwrap());
     }
 
-    samples.insert(
-        "flush-preview-new-summaries.json",
-        serde_json::to_value(first_baseline::later_summaries().await).unwrap(),
-    );
+    for (name, memory, queued) in [
+        ("flush-preview-new-summaries.json", false, false),
+        ("flush-preview-new-summaries-and-memory.json", true, false),
+        (
+            "flush-preview-new-summaries-memory-and-drops.json",
+            true,
+            true,
+        ),
+    ] {
+        let shown = first_baseline::later_summaries(memory, queued).await;
+        samples.insert(name, serde_json::to_value(shown).unwrap());
+    }
 
     // Its preview, made from the saved state of a chat that isn't in memory,
     // could still say `available`.
