@@ -150,6 +150,45 @@ fn no_question(_: String, _: &'static str) -> crate::user_commands::delete_appro
 }
 
 #[tokio::test]
+async fn project_leftovers_checks_the_resolution_form_and_id() {
+    let f = Leftovers::new().await;
+    let client = f.handler.module.runner_client();
+    for (name, via, gone, returned_id, expected) in [
+        ("current project", "current", false, PROJECT, Some(true)),
+        ("renamed project", "alias", false, "pj-new-name", Some(true)),
+        ("confirmed absent", "gone", true, PROJECT, Some(false)),
+        ("unknown form", "unknown", true, PROJECT, None),
+        ("contradictory form", "current", true, PROJECT, None),
+        (
+            "absent different project",
+            "gone",
+            true,
+            "pj-other-id",
+            None,
+        ),
+    ] {
+        f.entorhinal.answer(
+            RESOLVE,
+            json!({"result": {
+                "projectId": returned_id, "via": via, "gone": gone,
+                "generation": 4, "incarnation": "0123456789abcdef",
+            }}),
+        );
+        assert_eq!(
+            leftovers::project_exists(client, PROJECT).await,
+            expected,
+            "{name}"
+        );
+    }
+    assert_eq!(f.entorhinal.calls(RESOLVE).len(), 6);
+    assert!(f
+        .entorhinal
+        .calls(RESOLVE)
+        .iter()
+        .all(|call| call["params"] == json!({"projectId": PROJECT})));
+}
+
+#[tokio::test]
 async fn deletes_only_reviewed_groups_and_keeps_revised_memory() {
     let f = Leftovers::new().await;
     let params = f.review("memories_local,notes").await;
@@ -447,6 +486,130 @@ async fn resumes_durable_approval_and_rechecks_after_restart() {
 
 const BLOCK_NOTES: &str = "CREATE TRIGGER leftovers_test_hold BEFORE DELETE ON notes
     BEGIN SELECT RAISE(ABORT, 'notes temporarily unavailable'); END;";
+
+#[tokio::test]
+async fn project_leftovers_conflicts_neither_replay_nor_delete() {
+    let f = Leftovers::new().await;
+    let original = f.review("notes").await;
+    let mut other_groups = original.clone();
+    other_groups["args"]["groups"] = json!("answers_local");
+    let other_review = f.review("notes").await;
+    assert_ne!(
+        other_review["args"]["review_digest"],
+        original["args"]["review_digest"]
+    );
+    let mut runs = Vec::new();
+    for params in [original, other_groups, other_review] {
+        let preview = f.preview(params.clone()).await;
+        assert_eq!(preview["available"], true);
+        runs.push(run_params(params, &preview, REQUEST));
+    }
+    f.sql(BLOCK_NOTES);
+    let started = f.run(runs[0].clone(), &yes).await;
+    assert_eq!(started["outcome"], "started");
+    f.sql("DROP TRIGGER leftovers_test_hold");
+
+    for expected in ["pending", "done"] {
+        let status = f.status(REQUEST).await;
+        assert_eq!(group(&status, "notes")["status"], expected);
+        let before = f.state();
+        for conflict in &runs[1..] {
+            assert_eq!(
+                f.run(conflict.clone(), &no_question).await,
+                json!({"outcome":"request_conflict"})
+            );
+            assert_eq!(f.state(), before);
+            assert_eq!(f.status(REQUEST).await, status);
+        }
+        assert_eq!(f.run(runs[0].clone(), &no_question).await, started);
+        if expected == "pending" {
+            f.handler.module.test_removal_round(COMPUTER, vec![]).await;
+            assert!(f.state()[1] < before[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn project_leftovers_approval_is_only_loaded_or_resumed_on_its_computer() {
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+    let mut f = Leftovers::new().await;
+    f.handler.removal_inputs.as_mut().unwrap().computer = OTHER.into();
+    let params = f.review("notes").await;
+    let preview = f.preview(params.clone()).await;
+    f.sql(BLOCK_NOTES);
+    let answer = f.run(run_params(params, &preview, REQUEST), &yes).await;
+    assert_eq!(answer["outcome"], "started");
+
+    let loaded = leftovers::load(f.db(), OTHER, REQUEST).unwrap().unwrap();
+    assert_eq!(loaded.computer(), OTHER);
+    assert!(loaded.state() == leftovers::State::Running);
+    assert!(
+        leftovers::load(f.db(), COMPUTER, REQUEST)
+            .unwrap()
+            .is_none(),
+        "a foreign approval cannot answer here"
+    );
+
+    let jobs = leftovers::unfinished(f.db(), OTHER).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].request_id(), REQUEST);
+    assert!(
+        leftovers::unfinished(f.db(), COMPUTER).unwrap().is_empty(),
+        "a foreign approval cannot resume here"
+    );
+}
+
+#[tokio::test]
+async fn project_leftovers_reports_only_groups_with_changed_rows_kept() {
+    for changed in [None, Some("notes"), Some("answers_local")] {
+        let f = Leftovers::new().await;
+        let params = f.review("notes,answers_local").await;
+        let preview = f.preview(params.clone()).await;
+        let expected = match changed {
+            Some("notes") => {
+                f.fixture
+                    .context()
+                    .execute(
+                        "UPDATE notes SET content = 'Changed note' WHERE id = (
+                     SELECT MIN(id) FROM notes WHERE project_path = ?1 AND type <> 'session')",
+                        [PROJECT],
+                    )
+                    .unwrap();
+                vec![
+                    json!({"label":"Project notes kept because they changed","unit":"count","value":1.0}),
+                ]
+            }
+            Some("answers_local") => {
+                f.fixture
+                    .context()
+                    .execute(
+                        "UPDATE primers SET answer = 'Changed answer' WHERE project_path = ?1",
+                        [PROJECT],
+                    )
+                    .unwrap();
+                vec![
+                    json!({"label":"Local stored answers kept because they changed","unit":"count","value":1.0}),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        let answer = f.run(run_params(params, &preview, REQUEST), &yes).await;
+        assert_eq!(answer["outcome"], "applied");
+        let kept: Vec<_> = answer["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| {
+                fact["label"]
+                    .as_str()
+                    .unwrap()
+                    .contains("kept because they changed")
+            })
+            .cloned()
+            .collect();
+        assert_eq!(kept, expected, "changed group: {changed:?}");
+    }
+}
 
 #[tokio::test]
 async fn started_answer_replays_even_after_a_receipt_round_finishes_the_work() {

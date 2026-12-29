@@ -18,6 +18,10 @@ use super::mapping::{
 };
 use super::*;
 
+#[cfg(test)]
+#[path = "memory_writes_person_tests.rs"]
+mod memory_writes_person_tests;
+
 /// The writer name history and the journal record for the person.
 pub(crate) const WRITER: &str = "person";
 
