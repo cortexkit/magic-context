@@ -481,19 +481,18 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// off, ask Engram for the discards still due, then read Entorhinal's
     /// list and act on it ([`round`]).
     pub(crate) async fn check(self: &Arc<Self>) {
-        let search_owners = Arc::new(delete::SearchOwnerWarnings::default());
+        let deletion = Arc::new(delete::DeleteRound::default());
         let known = self.store_known().await;
         if known {
-            self.resume_spaced(true, &search_owners).await;
+            self.resume_spaced(true, &deletion).await;
             self.discard_pending().await;
         }
         self.first_read.store(true, Ordering::SeqCst);
         let started = tokio::time::Instant::now();
         let listing = self.source.read().await;
         let ended = tokio::time::Instant::now();
-        self.decide(listing, known, started, ended, &search_owners)
-            .await;
-        search_owners.log();
+        self.decide(listing, known, started, ended, &deletion).await;
+        deletion.log();
     }
 
     /// Whether both stores are ones this build fully knows. When one is not,
@@ -548,18 +547,14 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// finished without asking again.
     #[cfg(test)]
     pub(crate) async fn resume(self: &Arc<Self>) {
-        let search_owners = Arc::new(delete::SearchOwnerWarnings::default());
-        self.resume_spaced(false, &search_owners).await;
-        search_owners.log();
+        let deletion = Arc::new(delete::DeleteRound::default());
+        self.resume_spaced(false, &deletion).await;
+        deletion.log();
     }
 
     /// [`Self::resume`]; with `spaced`, a chat whose last attempt in this
     /// process failed waits for its retry time ([`ATTEMPT_RETRY`]).
-    async fn resume_spaced(
-        self: &Arc<Self>,
-        spaced: bool,
-        search_owners: &Arc<delete::SearchOwnerWarnings>,
-    ) {
+    async fn resume_spaced(self: &Arc<Self>, spaced: bool, deletion: &Arc<delete::DeleteRound>) {
         let deleting = match on_writer(&self.host, |conn| {
             rows::deleting(conn).map_err(|e| e.to_string())
         })
@@ -590,7 +585,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             }
             let records = move_records.as_ref().expect("there is a delete to retry");
             finished |= self
-                .finish_counting(&agent, &session, records, search_owners)
+                .finish_counting(&agent, &session, records, deletion)
                 .await
                 .is_ok();
         }
@@ -623,17 +618,17 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                 return false;
             }
         };
-        let search_owners = Arc::new(delete::SearchOwnerWarnings::default());
+        let deletion = Arc::new(delete::DeleteRound::default());
         let finished = self
             .finish_counting(
                 &agent,
                 session,
                 &self.move_record_snapshot().await,
-                &search_owners,
+                &deletion,
             )
             .await
             .is_ok();
-        search_owners.log();
+        deletion.log();
         finished
     }
 
@@ -690,9 +685,9 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         agent: &str,
         session: &str,
         move_records: &Result<Arc<move_records::MoveRecords>, String>,
-        search_owners: &Arc<delete::SearchOwnerWarnings>,
+        deletion: &Arc<delete::DeleteRound>,
     ) -> Result<(), String> {
-        self.finish_counting_with_harnesses(agent, session, move_records, None, search_owners)
+        self.finish_counting_with_harnesses(agent, session, move_records, None, deletion)
             .await
     }
 
@@ -702,7 +697,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         session: &str,
         move_records: &Result<Arc<move_records::MoveRecords>, String>,
         harnesses: Option<BTreeSet<String>>,
-        search_owners: &Arc<delete::SearchOwnerWarnings>,
+        deletion: &Arc<delete::DeleteRound>,
     ) -> Result<(), String> {
         let finished = match move_records {
             Ok(records) => {
@@ -711,7 +706,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                     session,
                     Arc::clone(records),
                     harnesses,
-                    Arc::clone(search_owners),
+                    Arc::clone(deletion),
                 )
                 .await
             }
@@ -787,7 +782,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         session: &str,
         named: &std::collections::BTreeSet<String>,
     ) -> Result<Done, String> {
-        let search_owners = Arc::new(delete::SearchOwnerWarnings::default());
+        let deletion = Arc::new(delete::DeleteRound::default());
         let decided = {
             let session = session.to_owned();
             on_writer(&self.host, move |conn| {
@@ -801,7 +796,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                     agent,
                     session,
                     &self.move_record_snapshot().await,
-                    &search_owners,
+                    &deletion,
                 )
                 .await?;
                 self.reset_logs().await;
@@ -857,7 +852,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                     agent,
                     session,
                     &self.move_record_snapshot().await,
-                    &search_owners,
+                    &deletion,
                 )
                 .await?;
                 self.reset_logs().await;
@@ -881,7 +876,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         session: &str,
         move_records: Arc<move_records::MoveRecords>,
         harnesses: Option<BTreeSet<String>>,
-        search_owners: Arc<delete::SearchOwnerWarnings>,
+        deletion: Arc<delete::DeleteRound>,
     ) -> Result<(), String> {
         let started = Instant::now();
         self.host.hold(session, Retired::Deleting);
@@ -930,7 +925,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                     },
                     &move_records,
                     harnesses,
-                    &search_owners,
+                    &deletion,
                 )
             })
             .await?

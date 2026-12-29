@@ -439,7 +439,7 @@ async fn project_removal_finishes_a_retired_chat_that_keeps_only_identity_eviden
                 },
                 &records,
                 std::collections::BTreeSet::from(["opencode".to_owned()]),
-                &crate::retire::delete::SearchOwnerWarnings::default(),
+                &crate::retire::delete::DeleteRound::default(),
             )
             .unwrap();
             assert_eq!(

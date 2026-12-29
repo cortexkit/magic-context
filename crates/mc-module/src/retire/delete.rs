@@ -43,14 +43,22 @@ pub(crate) use crate::search::retired_text::message_secure_delete;
 use crate::search::retired_text::set_message_secure_delete;
 use crate::storage_name::{self, StorageId};
 
-/// A retired-chat check may walk the legacy search table for several chats.
-/// Count a malformed owner by rowid so those walks do not count it twice.
+/// Discovery shared by the chats deleted during one round.
 #[derive(Default)]
-pub(crate) struct SearchOwnerWarnings(Mutex<BTreeSet<i64>>);
+pub(crate) struct DeleteRound {
+    /// Count malformed search owners by rowid, once even if several chats
+    /// walk the same legacy search table.
+    search_owners: Mutex<BTreeSet<i64>>,
+    restores: Mutex<super::scrub::RestoreEdges>,
+}
 
-impl SearchOwnerWarnings {
+impl DeleteRound {
     pub(crate) fn log(&self) {
-        let rows = self.0.lock().expect("retire search owners").len();
+        let rows = self
+            .search_owners
+            .lock()
+            .expect("retire search owners")
+            .len();
         if rows > 0 {
             tracing::warn!(
                 rows,
@@ -205,13 +213,7 @@ pub(crate) fn delete_with_move_records(
             );
         }
     }
-    delete_with_harnesses(
-        conn,
-        target,
-        records,
-        harnesses,
-        &SearchOwnerWarnings::default(),
-    )
+    delete_with_harnesses(conn, target, records, harnesses, &DeleteRound::default())
 }
 
 pub(crate) fn delete_with_harnesses(
@@ -219,7 +221,7 @@ pub(crate) fn delete_with_harnesses(
     target: Target,
     records: &MoveRecords,
     harnesses: BTreeSet<String>,
-    search_owners: &SearchOwnerWarnings,
+    deletion: &DeleteRound,
 ) -> Result<Removed, String> {
     delete_chat_rows(
         conn,
@@ -227,7 +229,7 @@ pub(crate) fn delete_with_harnesses(
         Purpose::Retire(target.agent),
         records,
         harnesses,
-        search_owners,
+        deletion,
     )
 }
 
@@ -240,7 +242,7 @@ pub(crate) fn erase_chat(
     stamp: Option<&Stamp>,
 ) -> Result<(), String> {
     let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
-    let warnings = SearchOwnerWarnings::default();
+    let warnings = DeleteRound::default();
     delete_chat_rows(
         conn,
         session,
@@ -261,7 +263,7 @@ pub(crate) fn erase_project_chat(
     harness: String,
 ) -> Result<(), String> {
     let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
-    let warnings = SearchOwnerWarnings::default();
+    let warnings = DeleteRound::default();
     delete_chat_rows(
         conn,
         session,
@@ -287,7 +289,7 @@ fn delete_chat_rows(
     purpose: Purpose<'_>,
     records: &MoveRecords,
     mut harnesses: BTreeSet<String>,
-    search_owners: &SearchOwnerWarnings,
+    deletion: &DeleteRound,
 ) -> Result<Removed, String> {
     // A resumed retire can use a fresh connection. Deleting its compartments
     // also deletes their postings, which requires the same CJK tokenizer.
@@ -304,7 +306,7 @@ fn delete_chat_rows(
                 .into_iter()
                 .map(|(_, harness, _)| harness),
         );
-        delete_overwriting(conn, session, purpose, records, &harnesses, search_owners)
+        delete_overwriting(conn, session, purpose, records, &harnesses, deletion)
     })();
     let restored = conn
         .pragma_update(None, "secure_delete", before)
@@ -321,7 +323,7 @@ fn delete_overwriting(
     purpose: Purpose<'_>,
     records: &MoveRecords,
     harnesses: &BTreeSet<String>,
-    search_owners: &SearchOwnerWarnings,
+    deletion: &DeleteRound,
 ) -> Result<Removed, String> {
     // An empty id is what observations copied from another computer carry;
     // it never names a chat of this one.
@@ -406,7 +408,7 @@ fn delete_overwriting(
                 Owner::Chat(_) | Owner::LeftBehind => Vec::new(),
             }
         } else {
-            discover(conn, &step, &owner, search_owners)?
+            discover(conn, &step, &owner, deletion)?
         };
         if step.scope == Scope::MessageText {
             // FTS5 otherwise keeps a deleted row's words in the index's
@@ -555,8 +557,12 @@ fn delete_overwriting(
         // The words kept memories' revisions quoted from the chat as
         // evidence: removed from the history and journal of decisions on
         // the chat's facts, with the text around them.
-        let (history, journal, memories) = super::scrub::evidence_rows(conn, &material)
-            .map_err(|error| format!("finding quoted evidence: {error}"))?;
+        let (history, journal, memories) = super::scrub::evidence_rows(
+            conn,
+            &material,
+            &mut deletion.restores.lock().expect("retire restore links"),
+        )
+        .map_err(|error| format!("finding quoted evidence: {error}"))?;
         let quoted = batched(
             conn,
             "retire/history_evidence",
@@ -909,7 +915,7 @@ fn discover(
     conn: &Connection,
     step: &Step,
     owner: &Owner<'_>,
-    search_owners: &SearchOwnerWarnings,
+    deletion: &DeleteRound,
 ) -> Result<Vec<i64>, String> {
     let Some(session) = owner.key() else {
         return Ok(Vec::new());
@@ -935,8 +941,8 @@ fn discover(
             };
             let (rows, unowned) =
                 message_rowids_for_retire(conn, id).map_err(|error| error.to_string())?;
-            search_owners
-                .0
+            deletion
+                .search_owners
                 .lock()
                 .expect("retire search owners")
                 .extend(unowned);

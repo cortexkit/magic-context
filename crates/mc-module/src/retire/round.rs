@@ -160,7 +160,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         known: bool,
         started: tokio::time::Instant,
         ended: tokio::time::Instant,
-        search_owners: &Arc<super::delete::SearchOwnerWarnings>,
+        deletion: &Arc<super::delete::DeleteRound>,
     ) {
         let (chats, caught_up) = match listing {
             Listing::Complete { chats, caught_up } => (chats, caught_up),
@@ -311,7 +311,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             }
         }
         if !due.is_empty() {
-            waiting |= self.delete_round_observing(due, search_owners).await;
+            waiting |= self.delete_round_observing(due, deletion).await;
         }
         // Remove the stored reasons for chats the list no longer names.
         let gone: Vec<String> = stored

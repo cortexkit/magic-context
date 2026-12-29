@@ -232,16 +232,16 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
     /// transaction could not complete its decision.
     #[cfg(test)]
     pub(crate) async fn delete_round(self: &Arc<Self>, due: Vec<Due>) -> bool {
-        let search_owners = Arc::new(super::delete::SearchOwnerWarnings::default());
-        let waiting = self.delete_round_observing(due, &search_owners).await;
-        search_owners.log();
+        let deletion = Arc::new(super::delete::DeleteRound::default());
+        let waiting = self.delete_round_observing(due, &deletion).await;
+        deletion.log();
         waiting
     }
 
     pub(crate) async fn delete_round_observing(
         self: &Arc<Self>,
         due: Vec<Due>,
-        search_owners: &Arc<super::delete::SearchOwnerWarnings>,
+        deletion: &Arc<super::delete::DeleteRound>,
     ) -> bool {
         let mut waiting = false;
         // 1. Hold every chat of the round before anything is read or deleted.
@@ -385,7 +385,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                     &session,
                     &move_records,
                     Some(harnesses),
-                    search_owners,
+                    deletion,
                 )
                 .await
             {

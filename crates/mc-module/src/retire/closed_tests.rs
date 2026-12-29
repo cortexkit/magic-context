@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::fixture_tests::{store, PROJECT};
 use crate::retire::rows;
-use crate::retire::scrub::{evidence_rows, scrub_history, scrub_journal, Material};
+use crate::retire::scrub::{evidence_rows, scrub_history, scrub_journal, Material, RestoreEdges};
 
 /// Every non-test source file of the module, with its path below `src`
 /// (components joined with `/`) and its text with LF line ends.
@@ -118,6 +118,64 @@ fn history(conn: &Connection, key: &str, evidence: &serde_json::Value, revision:
     .unwrap();
 }
 
+#[test]
+fn a_delete_round_reuses_its_journal_scan_and_finds_restores_written_between_chats() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    receipt(&conn, "first", Some(42));
+    receipt(&conn, "second", Some(43));
+    history(&conn, "first", &json!([{"text":"first quote"}]), 1);
+    history(&conn, "second", &json!([{"text":"second quote"}]), 2);
+    conn.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+        SELECT 'other','other'||i,'edit','{}',1,'{}','{}' FROM n").unwrap();
+    let mut restores = RestoreEdges::default();
+    let steps = Arc::new(AtomicU64::new(0));
+    let count = steps.clone();
+    conn.progress_handler(
+        100,
+        Some(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let first = Material {
+        facts: [42].into(),
+        ..Material::default()
+    };
+    let (h, j, _) = evidence_rows(&conn, &first, &mut restores).unwrap();
+    assert_eq!((h.len(), j.len()), (1, 1));
+    assert!(
+        steps.load(Ordering::Relaxed) > 100,
+        "the first lookup reads the journal"
+    );
+    // The restore link can appear only in the journal's receipt.
+    conn.execute(
+        "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at)
+        VALUES (?1,'late','restore','{\"restoredDecisionKey\":\"second\"}',1)",
+        [PROJECT],
+    )
+    .unwrap();
+    steps.store(0, Ordering::Relaxed);
+    let second = Material {
+        facts: [43].into(),
+        ..Material::default()
+    };
+    let (h, j, _) = evidence_rows(&conn, &second, &mut restores).unwrap();
+    assert_eq!((h.len(), j.len()), (1, 2));
+    assert!(
+        steps.load(Ordering::Relaxed) < 10,
+        "the second lookup does not read old journal rows"
+    );
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+}
+
 /// A restore of a revision copies its quotes into a wrapper under a new
 /// decision key that names no fact; a restore of that nests the wrapper,
 /// and an undo records the key it undid. The quotes go from every one of
@@ -182,7 +240,8 @@ fn quotes_copied_by_restores_and_restores_of_restores_go_with_the_chat() {
         facts: [42].into(),
         ..Material::default()
     };
-    let (history_rows, journal_rows, _) = evidence_rows(&conn, &material).unwrap();
+    let (history_rows, journal_rows, _) =
+        evidence_rows(&conn, &material, &mut RestoreEdges::default()).unwrap();
     assert_eq!(history_rows.len(), 5);
     assert_eq!(journal_rows.len(), 5);
     for rowid in history_rows {

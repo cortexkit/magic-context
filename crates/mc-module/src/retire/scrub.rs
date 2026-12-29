@@ -23,7 +23,7 @@
 //! a delete cut off after the facts went must still find their copies when
 //! it runs again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -322,14 +322,14 @@ fn carriers<T: rusqlite::types::FromSql>(
 /// decision key whose receipt names no fact; a restore of a restore nests
 /// the wrapper, and the module's own undo records the key it undid. So the
 /// keys are followed from the chat's decisions through every row that
-/// names one of them as restored, until no new key turns up. One read of
-/// each table for its restore rows; nothing is indexed by the restored key.
+/// names one of them as restored, until no new key turns up.
 ///
 /// Returns the rowids of `memory_history` and of `memory_journal`, and the
 /// memories the history rows are of. Read without the write lock.
 pub(crate) fn evidence_rows(
     conn: &Connection,
     material: &Material,
+    restores: &mut RestoreEdges,
 ) -> rusqlite::Result<(Vec<i64>, Vec<i64>, BTreeSet<i64>)> {
     if material.facts.is_empty() {
         return Ok((Vec::new(), Vec::new(), BTreeSet::new()));
@@ -342,47 +342,8 @@ pub(crate) fn evidence_rows(
         )?
         .query_map([&facts], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    // Every restore row: its own decision key and the keys it restored.
-    let mut restores: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for sql in [
-        "SELECT decision_key, evidence_json FROM memory_history
-          WHERE decision_key IS NOT NULL AND evidence_json LIKE '%restoredDecisionKey%'",
-        "SELECT decision_key, before_json FROM memory_journal
-          WHERE decision_key IS NOT NULL AND before_json LIKE '%restoredDecisionKey%'",
-        "SELECT decision_key, after_json FROM memory_journal
-          WHERE decision_key IS NOT NULL AND after_json LIKE '%restoredDecisionKey%'",
-        "SELECT decision_key, receipt_json FROM memory_journal
-          WHERE decision_key IS NOT NULL AND receipt_json LIKE '%restoredDecisionKey%'",
-    ] {
-        let mut statement = conn.prepare(sql)?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let text: Option<String> = row.get(1)?;
-            let Some(value) = text.and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            else {
-                continue;
-            };
-            let mut restored = BTreeSet::new();
-            restored_keys(&value, &mut restored);
-            if !restored.is_empty() {
-                restores.push((key, restored));
-            }
-        }
-    }
-    loop {
-        let more: Vec<String> = restores
-            .iter()
-            .filter(|(key, restored)| {
-                !keys.contains(key) && restored.iter().any(|one| keys.contains(one))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        keys.extend(more);
-    }
+    restores.refresh(conn)?;
+    restores.follow(&mut keys);
     let keys = serde_json::to_string(&keys).expect("keys are JSON");
     let mut history = Vec::new();
     let mut memories = BTreeSet::new();
@@ -405,6 +366,79 @@ pub(crate) fn evidence_rows(
         .query_map([&keys], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok((history, journal, memories))
+}
+
+/// Restore links for one round, with the highest row id already read in
+/// each table. A restore appends history and its journal decision in the
+/// same transaction. Read the new rows before each chat so a restore made
+/// while the round is running is also found, without rereading older rows.
+#[derive(Default)]
+pub(crate) struct RestoreEdges {
+    history: i64,
+    journal: i64,
+    by_original: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl RestoreEdges {
+    fn refresh(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        for (table, after, fields) in [
+            ("memory_history", &mut self.history, &["evidence_json"][..]),
+            (
+                "memory_journal",
+                &mut self.journal,
+                &["before_json", "after_json", "receipt_json"][..],
+            ),
+        ] {
+            let end: i64 = conn
+                .prepare_cached(&format!("SELECT COALESCE(max(id), 0) FROM {table}"))?
+                .query_row([], |row| row.get(0))?;
+            if end <= *after {
+                continue;
+            }
+            let filter = fields
+                .iter()
+                .map(|field| format!("{field} LIKE '%restoredDecisionKey%'"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let mut statement = conn.prepare_cached(&format!(
+                "SELECT decision_key, {} FROM {table}
+                  WHERE id > ?1 AND id <= ?2 AND ({filter})",
+                fields.join(", "),
+            ))?;
+            let mut rows = statement.query([*after, end])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let mut originals = BTreeSet::new();
+                for column in 1..=fields.len() {
+                    let text: Option<String> = row.get(column)?;
+                    if let Some(value) =
+                        text.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    {
+                        restored_keys(&value, &mut originals);
+                    }
+                }
+                for original in originals {
+                    self.by_original
+                        .entry(original)
+                        .or_default()
+                        .insert(key.clone());
+                }
+            }
+            *after = end;
+        }
+        Ok(())
+    }
+
+    fn follow(&self, keys: &mut BTreeSet<String>) {
+        let mut pending: Vec<_> = keys.iter().cloned().collect();
+        while let Some(key) = pending.pop() {
+            for restore in self.by_original.get(&key).into_iter().flatten() {
+                if keys.insert(restore.clone()) {
+                    pending.push(restore.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Every `restoredDecisionKey` anywhere in `value`.
