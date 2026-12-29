@@ -135,6 +135,7 @@ const OWN_KEYS: &[&str] = &[
 
 /// Whether the parsed user file `value` holds a setting only the 0.49 plugin
 /// has. Someone wrote it for the plugin, which reads the same file.
+#[cfg(feature = "managed-settings")]
 pub(crate) fn holds_plugin_settings(value: &Value) -> bool {
     PLUGIN_KEYS
         .iter()
