@@ -309,6 +309,32 @@ it.each([
     }
 });
 
+// Setup may have moved a Pi that never had a settings file. The repair must not
+// create one just to register this plugin again.
+it("Pi doctor --fix creates no settings file for a Pi that CortexKit Setup owns", async () => {
+    const root = makeTempRoot();
+    const cwd = join(root, "project");
+    const agent = setEnv(root, cwd);
+    const settings = join(agent, "settings.json");
+    rmSync(settings, { force: true });
+    const records = join(root, ".local", "share", "cortexkit", "setup", "own-apps");
+    mkdirSync(records, { recursive: true });
+    writeFileSync(
+        join(records, "pi.json"),
+        JSON.stringify({
+            schema: "ck.own-app/v1",
+            app: "pi",
+            state: "new_plugin",
+            parts: ["magic-context"],
+            config_dirs: [agent],
+            since_ms: Date.now(),
+        }),
+    );
+    const prompts = new MockPrompts();
+    await runDoctor({ ...baseOptions(root, cwd, prompts), fix: true });
+    expect(existsSync(settings)).toBe(false);
+});
+
 afterEach(() => {
     restoreTempDir?.();
     restoreTempDir = undefined;

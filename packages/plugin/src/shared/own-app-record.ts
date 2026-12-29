@@ -115,21 +115,16 @@ export function ownAppRecord({
             state,
             parts,
             config_dirs,
-            since_ms,
             until_ms,
         } = value as Record<string, unknown>;
-        if (schema !== "ck.own-app/v1" || owner !== app || !isTimestamp(since_ms)) return "none";
-        if (
-            !Array.isArray(parts) ||
-            !parts.includes("magic-context") ||
-            !parts.every((part) => part === "magic-context" || part === "aft")
-        )
-            return "none";
-        if (
-            !Array.isArray(config_dirs) ||
-            !config_dirs.every((dir) => typeof dir === "string" && isAbsolute(dir))
-        )
-            return "none";
+        if (schema !== "ck.own-app/v1" || owner !== app) return "none";
+        // Only what decides is checked. Setup may add parts and members later, and a
+        // reader that refused those would start this plugin beside the new one.
+        if (!Array.isArray(parts) || !parts.includes("magic-context")) return "none";
+        if (!Array.isArray(config_dirs)) return "none";
+        const dirs = config_dirs.filter(
+            (dir): dir is string => typeof dir === "string" && isAbsolute(dir),
+        );
         if (state === "moving") {
             if (
                 !Number.isFinite(now) ||
@@ -138,10 +133,10 @@ export function ownAppRecord({
                 until_ms - now > MAX_MOVE_MS
             )
                 return "none";
-        } else if (state !== "new_plugin" || until_ms !== undefined) {
+        } else if (state !== "new_plugin") {
             return "none";
         }
-        return namesConfigDir(config_dirs, configDir, platform) ? state : "none";
+        return namesConfigDir(dirs, configDir, platform) ? state : "none";
     } catch {
         return "none";
     }
