@@ -828,8 +828,7 @@ impl Session {
         }) {
             let changed = changed.get(entry.mid.as_str());
             visibility.record(entry, |part| {
-                crate::neutral::carries_part(part)
-                    && !changed.is_some_and(|parts| parts.contains(part.id.as_str()))
+                changed.is_some_and(|parts| parts.contains(part.id.as_str()))
             });
         }
         Some(visibility)

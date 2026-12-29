@@ -160,48 +160,44 @@ impl Visibility {
         }
     }
 
+    /// `edited` says whether the view took a part of `entry` away or changed
+    /// it. A part that was never sent to the model (an omitted one) belongs
+    /// to neither side: without it the message is judged as if it had never
+    /// had that part.
     pub fn record(
         &mut self,
         entry: &Entry,
-        shows: impl Fn(&cortexkit_role_compaction::part::Part) -> bool,
+        edited: impl Fn(&cortexkit_role_compaction::part::Part) -> bool,
     ) {
         let number = entry.ordinal as i64;
-        if entry.parts.is_empty() {
+        let (gone, shown): (Vec<_>, Vec<_>) =
+            crate::neutral::carried_parts(entry).partition(|part| edited(part));
+        if shown.is_empty() {
             return;
         }
-        if entry.parts.iter().all(&shows) {
+        if gone.is_empty() {
             self.whole.insert(number, entry.mid.clone());
             return;
         }
-        if !entry.parts.iter().any(&shows) {
-            return;
-        }
-        let shown_parts: BTreeSet<_> = entry
-            .parts
-            .iter()
-            .filter(|part| shows(part))
-            .map(|part| part.id.as_str())
-            .collect();
         let (parts, separator) = indexed_parts(entry);
-        let (shown, hidden): (Vec<_>, Vec<_>) = parts
-            .into_iter()
-            .partition(|(id, _)| shown_parts.contains(id));
+        let join = |of: &[&cortexkit_role_compaction::part::Part]| {
+            parts
+                .iter()
+                .filter(|(id, _)| of.iter().any(|part| part.id == *id))
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(separator)
+        };
+        let (hidden, shown) = (join(&gone), join(&shown));
         if hidden.is_empty() {
             self.whole.insert(number, entry.mid.clone());
         } else if !shown.is_empty() {
-            let join = |parts: Vec<(&str, String)>| {
-                parts
-                    .into_iter()
-                    .map(|(_, text)| text)
-                    .collect::<Vec<_>>()
-                    .join(separator)
-            };
             self.partial.insert(
                 number,
                 PartialMessage {
                     id: entry.mid.clone(),
-                    hidden: join(hidden),
-                    shown: join(shown),
+                    hidden,
+                    shown,
                 },
             );
         }

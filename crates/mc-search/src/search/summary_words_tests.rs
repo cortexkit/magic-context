@@ -379,7 +379,13 @@ fn a_visible_summary_cannot_take_a_meaning_search_slot_but_its_raw_passage_can()
         ],
     );
     let mut visibility = super::super::messages::Visibility::from_whole([(5, "m5".into())]);
-    visibility.record(&entry, |part| part.id == "shown");
+    // A message whose only other part was never sent is seen as a whole.
+    let mut never_sent = words("never-sent", "A failed fragment.");
+    never_sent.omitted = true;
+    let parts = vec![words("shown", "Visible magnolia."), never_sent];
+    visibility.record(&Entry::new(6, "m6", Role::User, 6000, parts), |_| false);
+    assert_eq!(visibility.whole.get(&6).map(String::as_str), Some("m6"));
+    visibility.record(&entry, |part| part.id != "shown");
     scope.visible_messages = Some(visibility);
     let search = |query| prepare(&conn, &mut Default::default(), &scope, &query, Some(10)).unwrap();
     let result = search(json!({"query":"hawthorn", "sources":["message"], "limit":1}));
