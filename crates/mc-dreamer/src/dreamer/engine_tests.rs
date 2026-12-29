@@ -1808,7 +1808,10 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
             .unwrap();
         assert_eq!(outcome, "failed", "{state}");
         assert_eq!(class, "model", "{state}");
-        let child = format!("mc-dream:{run_id}.0:0.0");
+        let run_name = db
+            .with_connection(|conn| store::runner_name(conn, &run_id.to_string()))
+            .unwrap();
+        let child = format!("mc-dream:{run_name}.0:0.0");
         assert_eq!(
             error,
             format!("the run did not finish in time (child {child})"),

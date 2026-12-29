@@ -2,14 +2,13 @@
 # platforms so byte-compare drift checks (and any byte-level fixture assertions)
 # behave identically on Windows. Mirrors the producer-side .gitattributes that
 # pins ck_wire_golden.json to LF.
-crates/mc-module/testdata/** text=auto eol=lf
+crates/*/testdata/** text=auto eol=lf
 crates/mc-module/testdata/*.json text eol=lf
 crates/mc-module/testdata/broca-run-errors-1129/* text eol=lf
 crates/mc-module/testdata/plan-note-writer-1201/**/*.json text eol=lf
 crates/mc-module/testdata/plan-note-writer-1201/SHA256SUMS text eol=lf
 crates/mc-module/testdata/tool-routes-1201/* text eol=lf
 crates/mc-module/testdata/thalamus/omitted-parts-v1/*.json text eol=lf
-crates/mc-module/testdata/role-lease-v1.2/*.json text eol=lf
 crates/mc-module/testdata/fleet-epoch-magic-context-v1.1/* text eol=lf
 crates/mc-module/testdata/entorhinal-fleet-epoch-current-v1/* text eol=lf
 crates/mc-module/testdata/config-settings-v1/* text eol=lf
@@ -40,6 +39,9 @@ crates/mc-module/src/memory_profile/history.json text eol=lf
 crates/mc-module/doctor-manifest.json text eol=lf
 crates/mc-module/src/health-summary/*.txt text eol=lf
 
+# The token estimator embeds its vocabulary.
+crates/mc-tokenizer/assets/claude.tiktoken text eol=lf
+
 # ck-mc embeds these shared calibration and schema inputs. Its parity tests
 # also read the reference seeds and the plugin's turn-two scoring SQL.
 packages/plugin/src/hooks/magic-context/tokenizer-calibration-seeds.json text eol=lf
@@ -53,10 +55,9 @@ packages/plugin/src/features/magic-context/memory/turn-two-scoring.ts text eol=l
 crates/mc-dreamer/src/dreamer/lab/fixtures/PERSONA.md text eol=lf
 crates/mc-dreamer/src/dreamer/lab/fixtures/first-message.md text eol=lf
 crates/mc-module/src/summary/stretch/print/no-text-history-f5c471da89.json text eol=lf
-crates/mc-module/src/summary/two_pass/envelope_goldens.json text eol=lf
-crates/mc-module/src/summary/two_pass/text_goldens.json text eol=lf
-crates/mc-module/tests/fixtures/chunk-embedding.json text eol=lf
-crates/mc-module/tests/fixtures/turn-one-anchor-goldens.json text eol=lf
+crates/mc-summary/src/summary/two_pass/envelope_goldens.json text eol=lf
+crates/mc-summary/src/summary/two_pass/text_goldens.json text eol=lf
+crates/*/tests/fixtures/** text=auto eol=lf
 tests/fixtures/calibration-resolver.json text eol=lf
 tests/fixtures/decision-calibration.json text eol=lf
 /ARCHITECTURE.md text eol=lf
