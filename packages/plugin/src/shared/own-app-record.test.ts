@@ -61,7 +61,7 @@ test.each([
     // The sample user's real settings are represented by a folder in the isolated root.
     write(
         pathFor(data, app),
-        raw.replace(/"\/home\/sam\/[^"\n]+"/, () => JSON.stringify(configDir)),
+        raw.replace(/"\/home\/example\/[^"\n]+"/, () => JSON.stringify(configDir)),
     );
     expect(read(app)).toBe(expected);
 });

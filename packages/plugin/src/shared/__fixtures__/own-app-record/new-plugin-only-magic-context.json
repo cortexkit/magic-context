@@ -3,6 +3,6 @@
   "app": "pi",
   "state": "new_plugin",
   "parts": ["magic-context"],
-  "config_dirs": ["/home/sam/.pi/agent"],
+  "config_dirs": ["/home/example/.pi/agent"],
   "since_ms": 1798556400000
 }
