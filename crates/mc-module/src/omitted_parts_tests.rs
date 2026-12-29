@@ -293,9 +293,11 @@ fn omitted_guard_10_search_already_visible() {
     on_both(&entries, |entries| {
         let (mut session, _, _, _, settings) = fixture();
         session.index.extend(entries.iter().cloned());
-        session
+        let visible = session
             .search_scope(&settings, &BTreeMap::new())
-            .visible_messages
+            .visible_messages;
+        assert!(visible.is_some());
+        visible
     });
 }
 

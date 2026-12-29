@@ -38,19 +38,26 @@ async fn search_after_a_cut_returns_only_the_dropped_parts_of_a_message() {
     session.accept(view.clone());
     session.runner_holds(view.version);
     let visible_query = serde_json::json!({"query":"rhododendron", "sources":["message"]});
-    let pending = session
+    let query = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    // Until the runner confirms its first view, a request may be rendered
+    // with it or without it: only what both show is hidden from a search.
+    let both = session
         .tool(&client, &settings, "ctx_search", &visible_query)
         .await
         .unwrap();
     assert!(
-        pending.contains("ordinal=61"),
-        "an unconfirmed view cannot hide a hit: {pending}"
+        !both.contains("ordinal=61") && both.contains("already in your context"),
+        "{both}"
     );
+    let dropped = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(dropped.contains("ordinal=61"), "{dropped}");
     session.settle_unconfirmed(Some(&AppliedView::new(view.version, view.checksum)), &[]);
     assert_eq!(session.cut, Some(12));
     assert!(session.edited(session.cut).covers("wisteria", "p"));
 
-    let query = serde_json::json!({"query":"wisteria", "sources":["message"]});
     let dropped = session
         .tool(&client, &settings, "ctx_search", &query)
         .await
@@ -91,6 +98,40 @@ async fn search_after_a_cut_returns_only_the_dropped_parts_of_a_message() {
         summarized.contains("ordinal=1 "),
         "the summary does not contain the raw message: {summarized}"
     );
+}
+
+/// A young chat, or a worker that never needed a clean-up, has every message
+/// in its requests. A search that returned them would answer with the very
+/// question it was asked for.
+#[tokio::test]
+async fn search_in_a_chat_without_a_view_returns_none_of_its_own_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([text(1, "where is the wisteria?")]);
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap();
+    });
+    session.db = Some(Arc::new(db));
+    let query = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    let mut found = vec![];
+    let unknown: [fn(&mut Session, bool); 5] = [
+        |_, _| (),
+        |session, on| session.marker_possible = on,
+        |session, on| session.latest_unknown = on,
+        |session, on| session.suspended = on,
+        |session, on| session.tools_only = on,
+    ];
+    for state in unknown {
+        state(&mut session, true);
+        let reply = session
+            .tool(&client, &settings, "ctx_search", &query)
+            .await
+            .unwrap();
+        state(&mut session, false);
+        found.push(reply.contains("ordinal=1"));
+    }
+    assert_eq!(found, [false, true, true, true, true]);
 }
 
 #[tokio::test]

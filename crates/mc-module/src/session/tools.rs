@@ -9,8 +9,10 @@ use crate::search::stop::Stop;
 #[path = "message_words_tests.rs"]
 mod message_words_tests;
 
+/// What the chat's requests hold, as far as a search can rely on it.
 struct AppliedSearchView<'a> {
-    view: std::borrow::Cow<'a, View>,
+    /// `None` when no edit changes the transcript.
+    view: Option<std::borrow::Cow<'a, View>>,
     cut: Option<u64>,
     baseline: Option<&'a crate::summary::head::Baseline>,
 }
@@ -665,7 +667,11 @@ impl Session {
     }
 
     /// The transcript cut and head must describe the same confirmed view.
+    /// `None` when it is unknown what the requests hold.
     fn search_applied_view(&self) -> Option<AppliedSearchView<'_>> {
+        if self.newest_applied == 0 {
+            return self.search_before_a_view();
+        }
         let view = self.applied_copy()?;
         let rendered = self.rendered_view(Some(view))?;
         let is_applied = |candidate: &View| std::ptr::eq(candidate, view);
@@ -683,22 +689,39 @@ impl Session {
             (before.cut, before.baseline.as_deref())
         };
         Some(AppliedSearchView {
-            view: rendered,
+            view: Some(rendered),
             cut,
             baseline,
         })
     }
 
+    /// A chat whose runner has applied no view yet, such as a young one or a
+    /// worker that has needed no clean-up: its requests hold the whole
+    /// transcript. A first view that is still unconfirmed may be applied
+    /// already, so only the messages it shows, too, are certain; its head
+    /// is not. Nothing is known about a chat without a compaction runner,
+    /// one that lost its view, or one whose host may start at a marker.
+    fn search_before_a_view(&self) -> Option<AppliedSearchView<'_>> {
+        if self.tools_only || self.suspended || self.latest_unknown || self.marker_possible {
+            return None;
+        }
+        Some(AppliedSearchView {
+            view: self.rendered_view(self.latest.as_ref()),
+            cut: self.latest.as_ref().and(self.cut),
+            baseline: None,
+        })
+    }
+
     fn search_message_visibility(
         &self,
-        view: &View,
+        view: Option<&View>,
         cut: Option<u64>,
     ) -> Option<crate::search::messages::Visibility> {
         use std::collections::{BTreeMap, BTreeSet};
         let mut cut = cut;
         let mut dropped = BTreeSet::new();
         let mut changed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for edit in &view.edits {
+        for edit in view.into_iter().flat_map(|view| &view.edits) {
             match &edit.op {
                 EditOp::Cut { through } if cut.is_none() => {
                     // A restored view can name a cut without a saved ordinal.
@@ -768,9 +791,9 @@ impl Session {
                 self.memory_context.as_ref(),
             ),
             cutoff: i64::MAX,
-            visible_messages: applied
-                .as_ref()
-                .and_then(|applied| self.search_message_visibility(&applied.view, applied.cut)),
+            visible_messages: applied.as_ref().and_then(|applied| {
+                self.search_message_visibility(applied.view.as_deref(), applied.cut)
+            }),
             visible_summaries: baseline
                 .into_iter()
                 .flat_map(|head| head.summary_items.iter())
