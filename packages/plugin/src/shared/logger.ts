@@ -202,11 +202,11 @@ function scheduleFlush(): void {
     );
 }
 
-function appendLine(line: string): void {
+function appendLine(line: string, immediate = false): void {
     buffer.push(line);
     bufferedBytes += Buffer.byteLength(line);
     boundBuffer();
-    if (syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush();
+    if (immediate || syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush();
     else scheduleFlush();
 }
 
@@ -234,6 +234,15 @@ export function writeForwardedLogLine(line: string): void {
 }
 
 export function log(message: string, data?: unknown): void {
+    writeLog(message, data, false);
+}
+
+/** Record a startup decision without scheduling the logger's background flush. */
+export function logImmediately(message: string): void {
+    writeLog(message, undefined, true);
+}
+
+function writeLog(message: string, data: unknown, immediate: boolean): void {
     try {
         let diagnostic = stalePluginBuildDiagnostic(data);
         if (diagnostic === undefined) diagnostic = stalePluginBuildDiagnostic(message);
@@ -257,7 +266,7 @@ export function log(message: string, data?: unknown): void {
             lineForwarder(line);
             return;
         }
-        appendLine(line);
+        appendLine(line, immediate);
     } catch {
         // Intentional: logging must never throw
     }

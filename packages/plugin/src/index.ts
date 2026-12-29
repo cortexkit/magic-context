@@ -132,9 +132,8 @@ function warnStorageBackupOnce(storageDir: string): void {
     }
 }
 
-registerStandalonePluginMarker(packageMetadata.version);
-
 const server: Plugin = async (ctx) => {
+    registerStandalonePluginMarker(packageMetadata.version);
     bindStaleBuildNotice(ctx.client, import.meta.url);
     const bootStartedAt = performance.now();
     const bootBudget = createBootBudget(BOOT_SERVER_DEADLINE_MS, bootStartedAt);

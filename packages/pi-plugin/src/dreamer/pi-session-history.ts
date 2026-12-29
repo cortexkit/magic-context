@@ -1,10 +1,12 @@
 import type { Dirent, Stats } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { getHarness } from "@magic-context/core/shared/harness";
 import { log } from "@magic-context/core/shared/logger";
+import {
+	getPiAgentSettingsDir,
+	normalizePiPath,
+} from "../pi-agent-settings-dir";
 import {
 	asyncSessionEntries,
 	asyncSessionHeaders,
@@ -17,37 +19,13 @@ import {
 const SESSION_FOLDER = "sessions";
 const reportedMissingSessionDirs = new Set<string>();
 
-function normalizePiPath(input: string): string {
-	if (
-		process.platform === "win32" &&
-		!input.startsWith("//") &&
-		!input.includes("\\")
-	) {
-		const drive = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(input);
-		if (drive)
-			return `${drive[1].toUpperCase()}:\\${drive[2]?.replaceAll("/", "\\") ?? ""}`;
-	}
-	if (input === "~") return homedir();
-	if (
-		input.startsWith("~/") ||
-		(process.platform === "win32" && input.startsWith("~\\"))
-	) {
-		return join(homedir(), input.slice(2));
-	}
-	return input.startsWith("file://") ? fileURLToPath(input) : input;
-}
-
 function fileHistoryDirectory(sdkError: unknown): string {
 	// This is the running host's history, not subagent settings. A Pi child can
 	// intentionally ignore the parent's agent override; in-host discovery cannot.
 	// Oh My Pi is left on the SDK alone: it keeps sessions per profile under its
 	// data folder, and a file listing here was not proven to match its SDK's.
 	if (getHarness() !== "pi") throw sdkError;
-	const override = process.env.PI_CODING_AGENT_DIR;
-	return join(
-		override ? normalizePiPath(override) : join(homedir(), ".pi", "agent"),
-		SESSION_FOLDER,
-	);
+	return join(getPiAgentSettingsDir(), SESSION_FOLDER);
 }
 
 async function readHistoryRoot(directory: string): Promise<Dirent[]> {

@@ -219,6 +219,14 @@
             "hosts": ["omp"]
         },
         {
+            "path": "tests/pi-own-app.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real Pi sends an unmodified turn after handoff and refuses to call the provider during a move, without opening the Magic Context database.",
+            "contract_refs": ["S2-MIGRATION"],
+            "hosts": ["pi"]
+        },
+        {
             "path": "tests/pi-context-tool-surface.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -2294,6 +2302,14 @@
             "hosts": [
                 "opencode2"
             ]
+        },
+        {
+            "path": "tests/opencode2/own-app.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 sends an unmodified turn after handoff and interrupts before dispatch during a move, without opening the Magic Context database.",
+            "contract_refs": ["S2-MIGRATION", "OC2-S1"],
+            "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/storage-refusal-reason.test.ts",

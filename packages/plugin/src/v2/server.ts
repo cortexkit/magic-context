@@ -1,5 +1,6 @@
 import packageMetadata from "../../package.json";
 import { loadPluginConfigDetailed } from "../config";
+import { isCompactionEnabled } from "../config/agent-disable";
 import { bindStaleBuildNotice } from "../plugin/stale-build-notice";
 import {
     claimStorageBackupWarningCheck,
@@ -7,13 +8,14 @@ import {
     isMagicContextStorageOutsideEngram,
 } from "../shared/data-path";
 import { setHarness } from "../shared/harness";
-import { flushLogger, log } from "../shared/logger";
+import { flushLogger, log, logImmediately } from "../shared/logger";
+import { getOpenCodeConfigDir } from "../shared/opencode-config-dir";
+import { ownAppNotice, ownAppStartup } from "../shared/own-app-record";
 import { registerStandalonePluginMarker } from "../standalone-plugin-marker";
+import { interruptBeforeProvider, V2ContextRefusal } from "./hooks/refusal";
 import type { V2Context } from "./hooks/types";
 import { startUpdateChecks } from "./hooks/update-check";
 import { SHUTDOWN_WAIT_MS, shutdownTurn } from "./shutdown-budget";
-
-registerStandalonePluginMarker(packageMetadata.version);
 
 /**
  * Only an OpenCode 2 host hands `setup` a context carrying `session.hook`.
@@ -54,6 +56,36 @@ export async function setup(context: V2Context) {
         );
         return async () => {};
     }
+    const ownership = ownAppStartup("opencode2", getOpenCodeConfigDir());
+    if (ownership.state !== "none") {
+        const message = ownAppNotice[ownership.state];
+        if (!ownership.logged) {
+            ownership.logged = true;
+            setHarness("opencode2");
+            logImmediately(`[magic-context] ${message}`);
+        }
+        if (
+            ownership.state === "moving" &&
+            isCompactionEnabled(loadPluginConfigDetailed(context.location.directory, false).config)
+        ) {
+            const refuse = async ({ sessionID }: { sessionID: string }) => {
+                try {
+                    await interruptBeforeProvider(context.session, sessionID);
+                } catch (cause) {
+                    throw new V2ContextRefusal(message, { cause });
+                }
+            };
+            await context.session.hook("context", refuse);
+            await context.session.hook("compaction", async (draft) => {
+                // Native compaction can bypass the context hook. Do not supply
+                // a summary: the refusal must not become a checkpoint row.
+                await refuse(draft);
+                throw new V2ContextRefusal(message);
+            });
+        }
+        return async () => {};
+    }
+    registerStandalonePluginMarker(packageMetadata.version);
     const storageDir = getMagicContextStorageDir();
     if (claimStorageBackupWarningCheck() && isMagicContextStorageOutsideEngram(storageDir)) {
         log(
