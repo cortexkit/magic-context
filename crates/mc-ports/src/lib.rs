@@ -21,9 +21,11 @@ pub mod stop_session;
 pub mod vault;
 pub mod workspace_members;
 
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
+use mc_base::content_language;
 use mc_base::{
-    bus_subject, content_language, cron, model_family, neutral, sqlite_checkpoint, storage_paths,
-    synapse_catalog, tls, tokens, wall_clock, MODULE_ID,
+    bus_subject, cron, model_family, neutral, sqlite_checkpoint, storage_paths, synapse_catalog,
+    tls, tokens, wall_clock, MODULE_ID,
 };
 #[cfg(test)]
 use mc_base::{private_permissions, test_log};
