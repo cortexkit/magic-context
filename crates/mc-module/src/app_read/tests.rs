@@ -492,6 +492,62 @@ fn search_screened_and_fallback_pages_have_identical_bytes() {
 }
 
 #[test]
+fn search_continues_after_the_anchor_when_another_chat_rescores_the_page() {
+    let (dir, conn) = search_db();
+    let mut replica = replica(Some(conn));
+    let mut request = json!({"query":"needle","scope":{"session":key()}});
+    let first = replica.read("context.search", &request).unwrap();
+    assert_eq!(first["hits"][49]["ordinal"], 50);
+    request["cursor"] = first["next_cursor"].clone();
+
+    let mut db =
+        crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
+            .unwrap();
+    let part = Part::new("p", PartBody::Text { text: "yes".into() });
+    let entry = Entry::new(1, "other-1", Role::User, 1, vec![part]);
+    crate::search::messages::index(&mut db, "opencode2", "other", &[entry]).unwrap();
+
+    let next = replica.read("context.search", &request).unwrap();
+    let ordinals: Vec<_> = next["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["ordinal"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ordinals, [51, 52, 53, 54, 55]);
+    assert!(next["next_cursor"].is_null());
+}
+
+#[test]
+fn search_continues_from_the_saved_rank_if_the_anchor_is_gone() {
+    let (dir, conn) = search_db();
+    let mut replica = replica(Some(conn));
+    let mut request = json!({"query":"needle","scope":{"session":key()}});
+    let first = replica.read("context.search", &request).unwrap();
+    assert_eq!(first["hits"][49]["message_id"], "m50");
+    request["cursor"] = first["next_cursor"].clone();
+
+    let writer =
+        crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
+            .unwrap();
+    writer
+        .execute(
+            "DELETE FROM message_history_fts WHERE session_id='s' AND message_id='m50'",
+            [],
+        )
+        .unwrap();
+    let next = replica.read("context.search", &request).unwrap();
+    let ids: Vec<_> = next["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["m51", "m52", "m53", "m54", "m55"]);
+    assert!(next["next_cursor"].is_null());
+}
+
+#[test]
 fn search_reuses_message_index_paginates_and_returns_utf8_byte_ranges() {
     let (_dir, conn) = search_db();
     let mut replica = replica(Some(conn));
@@ -572,7 +628,7 @@ fn search_cursor_resumes_after_tied_hits_when_a_match_is_added_ahead() {
 }
 
 #[test]
-fn search_cursor_keeps_the_saved_boundary_when_the_shared_corpus_rescores_hits() {
+fn search_cursor_can_pass_a_hit_that_moved_ahead_of_its_anchor() {
     let (_dir, path, conn) = summary_db(1);
     let writer = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
     let insert = |session: &str, ordinal: i64, content: &str| {
@@ -596,7 +652,7 @@ fn search_cursor_keeps_the_saved_boundary_when_the_shared_corpus_rescores_hits()
     assert_eq!(first["hits"][49]["message_id"], "m50");
 
     // Only another session changed. Its new rows make beta the rare term,
-    // so m51 moves ahead of m50 and before the saved cursor boundary.
+    // so m51 moves ahead of m50, after which the cursor continues.
     for i in 71..=270 {
         insert("other", i, "alpha alpha alpha alpha x x x x");
     }

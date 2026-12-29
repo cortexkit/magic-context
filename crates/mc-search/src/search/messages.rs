@@ -1586,7 +1586,25 @@ fn query_raw_after(
             visible.into(),
         ];
         if let Some(after) = after {
-            values.extend([after.bm25.into(), after.ordinal.into(), after.rowid.into()]);
+            // FTS ranks against the whole corpus, not just this chat. Seek
+            // using the anchor's score in the same snapshot as this page.
+            let current: Option<f64> = conn
+                .prepare_cached(
+                    "SELECT bm25(message_history_fts) FROM message_history_fts
+                      WHERE rowid = ?1 AND session_id = ?2
+                        AND CAST(message_ordinal AS INTEGER) = ?3
+                        AND message_history_fts MATCH ?4",
+                )?
+                .query_row(
+                    params![after.rowid, within.id, after.ordinal, &values[1]],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            values.extend([
+                current.unwrap_or(after.bm25).into(),
+                after.ordinal.into(),
+                after.rowid.into(),
+            ]);
         }
         values.extend(unmapped_rowids(within.reach));
         let mut recheck = None;

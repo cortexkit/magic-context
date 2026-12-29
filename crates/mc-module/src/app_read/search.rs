@@ -140,9 +140,8 @@ impl Replica {
             }
             None => Vec::new(),
         };
-        // A new match ahead of the cursor no longer shifts the next page.
-        // The ranking score depends on the shared corpus, though: rescoring
-        // may still move a hit across the boundary, making it repeat or disappear.
+        // Continue after the last returned hit at its rank in the next page's
+        // snapshot. Keep its saved rank for when that hit no longer matches.
         let next_cursor = (hits.len() > PAGE_SIZE).then(|| {
             let (_, position) = hits[PAGE_SIZE - 1];
             format!(
