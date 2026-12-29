@@ -12,15 +12,15 @@ async fn sample_source() -> Fixture {
     fixture
 }
 
-pub(in super::super) async fn sample_snapshot_at_123(cut: &str) -> snapshot::Encoded {
+pub(in super::super) async fn sample_snapshot_at(cut: &str, version: i64) -> snapshot::Encoded {
     let fixture = sample_source().await;
     fixture.prepare(cut, &["sample-head"]).await.unwrap();
     let session = key("sample-head");
     let file = source::snapshot_file(&fixture.db, cut, &source::session_ref(&session));
     let current = snapshot::decode(&std::fs::read(file).unwrap()).unwrap();
-    // Migration 124 did not change carried rows. The published digest checks
-    // that encoding those rows with the 123 header recreates the old payload.
-    snapshot::encode(&session, 123, &current.rows)
+    // Neither 124 nor 125 changed carried rows. The published digests check
+    // that writing the old headers recreates the actual exported payloads.
+    snapshot::encode(&session, version, &current.rows)
 }
 
 #[tokio::test]

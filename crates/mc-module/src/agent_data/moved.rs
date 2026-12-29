@@ -645,9 +645,19 @@ const fn keeper_local(name: &'static str) -> NotMoved {
     }
 }
 
-/// The tables a move leaves behind. Each holds a column named for a
-/// session or for a moved row, or a foreign key to a moved table.
+/// Local tables an agent-data move does not carry. An install either leaves
+/// them alone or drops rows that describe the replaced chat's old lineage.
 pub const NOT_MOVED: &[NotMoved] = &[
+    NotMoved {
+        name: "app_moves",
+        reason: "the account and progress of an offline move on the originating computer",
+        install: Install::Untouched(NO_MOVED_ROWS),
+    },
+    NotMoved {
+        name: "app_move_units",
+        reason: "the original app chats and project keys as the originating computer saw them",
+        install: Install::Untouched("app move checkpoints do not belong to the incoming chat"),
+    },
     NotMoved {
         name: "attribution_facts",
         reason: "what the child sessions this machine started were for, Astrocyte's record of this machine's spend; a receiver records its own children",

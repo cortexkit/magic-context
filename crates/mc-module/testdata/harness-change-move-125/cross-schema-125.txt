@@ -1,0 +1,8 @@
+a.journal 3808c80738064d5a9cd9145370ed617ef02fec2a35618b1e86e170f4faa9fa06
+a.table cortexkit_schema_needed 1:a9f02ba85fbfb000
+b.journal 6d8cecc76ef0d82f3f7609025f44d76e1a07624d2940031348b2b487cc820c1d
+b.table cortexkit_schema_needed 1:a9f02ba85fbfb000
+back.import {"items":[{"digest":"9ab1a74809fc789adbc84221d97d9902a619b63403c15542a7a58ba37af7c194","endOffset":7376,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+back.prepare {"external":[],"items":[{"digest":"9ab1a74809fc789adbc84221d97d9902a619b63403c15542a7a58ba37af7c194","endOffset":7376,"format":"mc-agent-data-session/1+context.db/125","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
+out.import {"items":[{"digest":"f57dbb710e4fc5510b2569ad523e61d49cdd6594570a603396b7be39443ea58e","endOffset":3688,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+out.prepare {"external":[],"items":[{"digest":"f57dbb710e4fc5510b2569ad523e61d49cdd6594570a603396b7be39443ea58e","endOffset":3688,"format":"mc-agent-data-session/1+context.db/125","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}

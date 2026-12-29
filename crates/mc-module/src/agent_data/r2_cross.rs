@@ -229,6 +229,7 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
     // Schema 122 adds the numbers line and its table. Schema 123 changes the
     // snapshot header and builds a local word index from the moved summaries.
     // Schema 124 changes the header again and adds local marks and indexes.
+    // Schema 125 adds a local compatibility mark and changes the header.
     // Keep every line of the original expected output these changes did not affect.
     // A table's line names the table before its rows' count and hash.
     let key = |line: &str| {
@@ -244,6 +245,7 @@ async fn r2_cross_plain_move_back_over_closed_copy() {
         include_str!("../../testdata/harness-change-move-124/cross-schema-124.txt"),
         // The late-vector sweep adds one install batch and advances the retirement plan epoch once more.
         include_str!("../../testdata/harness-change-move-124/cross-late-vectors.txt"),
+        include_str!("../../testdata/harness-change-move-125/cross-schema-125.txt"),
     ];
     for line in changes.into_iter().flat_map(str::lines) {
         match expected.iter_mut().find(|old| key(old) == key(line)) {

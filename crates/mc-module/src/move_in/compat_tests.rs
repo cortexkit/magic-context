@@ -76,7 +76,7 @@ fn runner_name_change_with_same_ids_matches_base_except_the_reply_receipt() {
     // with the schema-113 mover is checked separately by its projected pin.
     compare_pin(
         "MC_CAPTURE_MOVE_COMPAT",
-        include_str!("../../testdata/harness-change-move-124/same-id-bytes.sha256"),
+        include_str!("../../testdata/harness-change-move-125/same-id-bytes.sha256"),
         [
             ("context.db rows", canonical_context(&context, false)),
             (

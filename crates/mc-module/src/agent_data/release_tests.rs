@@ -287,11 +287,11 @@ async fn move_release_journal_matches_the_legacy_bytes() {
     // with the chat's memory and note numbers, changing its length and both
     // digests. No other journal bytes should differ from the legacy witness.
     let expected = old
-        .replace("context.db/119", "context.db/124")
+        .replace("context.db/119", "context.db/125")
         .replace("2872", "2960")
         .replace(
             "3b7990fab921039df430dfa91de863ef262e297c8323d55497526bdbe09a444f",
-            "bf2bd56f3acd4594d9593c37d26727ead6d837c4cf63e0e7e3e6941ab20288ea",
+            "112439dd0a380fedb516763427e4f2908c038cbfc60091e1cf20a988cfc076c7",
         )
         .replace(
             "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015",

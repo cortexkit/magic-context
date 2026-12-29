@@ -22,21 +22,39 @@ fn snapshot_at_123(cut: &str, seed: impl FnOnce(&Connection)) -> snapshot::Encod
 
 #[tokio::test]
 async fn imports_and_installs_the_published_v4_move_from_schema_123() {
-    let reply: Value = serde_json::from_str(include_str!(
-        "../../testdata/mc-agent-data-samples-v4/source-prepare-reply.json"
-    ))
-    .unwrap();
+    install_published_move(
+        123,
+        include_str!("../../testdata/mc-agent-data-samples-v4/source-prepare-reply.json"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn imports_and_installs_the_published_v5_move_from_schema_124() {
+    install_published_move(
+        124,
+        include_str!("../../testdata/harness-change-move-125/source-prepare-at-124.json"),
+    )
+    .await;
+}
+
+async fn install_published_move(version: i64, reply: &str) {
+    let reply: Value = serde_json::from_str(reply).unwrap();
     let request: Value = serde_json::from_str(include_str!(
         "../../testdata/mc-agent-data-samples-v4/source-prepare-request.json"
     ))
     .unwrap();
     let params = &request["params"];
     let cut = params["cutId"].as_str().unwrap();
-    let old = super::super::agent_data_source_tests::samples::sample_snapshot_at_123(cut).await;
+    let old =
+        super::super::agent_data_source_tests::samples::sample_snapshot_at(cut, version).await;
     let item = &reply["items"][0];
     assert_eq!(item["digest"], sha256(&old.bytes));
     assert_eq!(item["endOffset"], old.bytes.len());
-    assert_eq!(item["format"], "mc-agent-data-session/1+context.db/123");
+    assert_eq!(
+        item["format"],
+        format!("mc-agent-data-session/1+context.db/{version}")
+    );
     let (_, receiver) = machines(&[SESSION]);
     seal_snapshot(&receiver.shared, cut, SESSION, &old.bytes);
     let imported = receiver

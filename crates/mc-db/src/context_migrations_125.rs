@@ -115,7 +115,7 @@ mod tests {
         db.with_connection(|conn| {
             conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
+                .collect::<rusqlite::Result<_>>()
         })
         .unwrap()
     }
@@ -138,7 +138,7 @@ mod tests {
                     schema_compat::compare(conn, schema_compat::CONTEXT, version, 124),
                     schema_compat::Compatibility::TooNew
                 );
-                Ok(())
+                Ok::<_, rusqlite::Error>(())
             })
             .unwrap();
     }
