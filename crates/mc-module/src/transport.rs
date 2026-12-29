@@ -1407,38 +1407,11 @@ impl RunnerClient for SubcRunnerClient {
         }
     }
 
-    /// On Entorhinal's management surface under this module's own principal
-    /// (`reserved:magic-context`): Entorhinal admits a catalog read by that
-    /// caller and the catalog consumer capability the module declares, so
-    /// the bind identity grants nothing and only says what the call is for.
     async fn catalog_call(
         &self,
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
-        let consumer = self.consumer().await.ok()?;
-        let reply = consumer
-            .call(
-                RouteTarget::ManagementSurface {
-                    module_id: "entorhinal".to_owned(),
-                },
-                BindIdentity::new("magic-context", "catalog"),
-                body,
-                CallOptions {
-                    timeout: crate::memory_pack_service::entorhinal_packs::READ_DEADLINE,
-                    ..CallOptions::default()
-                },
-            )
-            .await;
-        match reply {
-            Ok(bytes) => Some(Ok(bytes)),
-            Err(error) => error.established_refusal().map(|body| {
-                Err(crate::client::EntorhinalRefusal {
-                    code: body.code.clone(),
-                    message: body.message.clone(),
-                    detail: body.detail.clone(),
-                })
-            }),
-        }
+        self.entorhinal_catalog(body).await
     }
 
     /// The modules in the daemon's catalog that claim `capability` and are

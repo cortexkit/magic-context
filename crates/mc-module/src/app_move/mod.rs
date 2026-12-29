@@ -20,6 +20,7 @@ mod tests;
 use cortexkit_role_compaction::wire::Refusal;
 
 pub(crate) use engine::Engine;
+pub(crate) use unmanaged::{lookup_root, UnmanagedRoot};
 pub(crate) const SERVICE_ID: &str = "mc-app-move/v1";
 pub(crate) const OPS: [&str; 6] = wire::OPS;
 

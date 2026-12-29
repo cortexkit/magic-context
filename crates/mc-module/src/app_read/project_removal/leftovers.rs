@@ -32,10 +32,13 @@ pub(crate) async fn project_exists(client: &impl RunnerClient, project: &str) ->
         project_id: String,
         via: String,
         gone: bool,
+        unmanaged: Option<bool>,
     }
+    // The registry otherwise hides personal projects. Versions that predate
+    // personal projects ignore the flag and return their ordinary resolution.
     let request = cortexkit_agent_identity::Request::new(
         "resolve_project_id",
-        serde_json::json!({"projectId": project}),
+        serde_json::json!({"projectId": project, "include_unmanaged": true}),
     );
     let bytes = serde_json::to_vec(&request).ok()?;
     let identity = crate::agent_data::resolve::lookup_identity();
@@ -49,9 +52,18 @@ pub(crate) async fn project_exists(client: &impl RunnerClient, project: &str) ->
     let reply: Reply = serde_json::from_slice(&answer).ok()?;
     let resolution = reply.result;
     match (resolution.via.as_str(), resolution.gone) {
-        ("gone", true) if resolution.project_id == project => Some(false),
+        ("gone", true)
+            if resolution.project_id == project && resolution.unmanaged != Some(true) =>
+        {
+            Some(false)
+        }
         ("current", false) if resolution.project_id == project => Some(true),
         ("alias", false) if resolution.project_id.starts_with("pj-") => Some(true),
+        ("unmanaged", false)
+            if resolution.project_id == project && resolution.unmanaged == Some(true) =>
+        {
+            Some(true)
+        }
         _ => None,
     }
 }
