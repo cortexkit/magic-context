@@ -517,3 +517,266 @@ async fn app_accepts_a_model_choice_with_an_unfamiliar_or_missing_source() {
         );
     }
 }
+
+fn running_task(params: &Value) -> Value {
+    json!({"result":{"task_id":params["task_id"],"state":"running"}})
+}
+
+fn answered_task(params: &Value) -> Value {
+    json!({"result":{"task_id":params["task_id"],"state":"done","text":"fictitious answer\n","cut":false}})
+}
+
+#[tokio::test]
+async fn app_rejects_a_new_send_to_an_ended_conversation() {
+    let owner = Arc::new(Owner::new(|method, params| match method {
+        wire::MODEL => Ok(fixture("1-model-summary.reply")),
+        wire::RUN => Ok(running_task(params)),
+        wire::RESULT => Ok(answered_task(params)),
+        wire::END => Ok(json!({"result":{"ended":true}})),
+        _ => panic!("unexpected call {method}"),
+    }));
+    let app = adapter(owner.clone());
+    let choice = app.select(select()).await.unwrap();
+    let child = child();
+    let first = app
+        .send_child(&child, request(&choice, "one", "First question."))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    app.child_result(&child, RunResultRequest::new(first))
+        .await
+        .unwrap();
+    app.child_done(&child).await;
+    let prior = owner.calls();
+    assert_eq!(prior.last().unwrap().0, wire::END);
+
+    // A fresh send ID is not a fresh conversation when the child is the same.
+    let refused = app
+        .send_child(&child, request(&choice, "two", "Another question."))
+        .await;
+    assert_eq!(owner.calls(), prior, "a send escaped after task_end");
+    assert_eq!(refused.unwrap_err().code.as_deref(), Some(NEVER_STARTED));
+}
+
+#[tokio::test]
+async fn app_rejects_and_can_close_a_continuation_without_its_prefix() {
+    let owner = Arc::new(Owner::new(|method, params| match method {
+        wire::MODEL => Ok(fixture("1-model-summary.reply")),
+        wire::RUN => Ok(running_task(params)),
+        wire::RESULT => Ok(answered_task(params)),
+        wire::END => Ok(json!({"result":{"ended":true}})),
+        _ => panic!("unexpected call {method}"),
+    }));
+    let child = child();
+    let app = adapter(owner.clone());
+    let choice = app.select(select()).await.unwrap();
+    let first = app
+        .send_child(&child, request(&choice, "one", "First question."))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    app.child_result(&child, RunResultRequest::new(first))
+        .await
+        .unwrap();
+    drop(app);
+
+    // The caller already saved the first answer. It need not read it again
+    // just to tell the new adapter that an old conversation needs closing.
+    let app = adapter(owner.clone());
+    let prior = owner.calls();
+    let refused = app
+        .send_child_task(&child, request(&choice, "two", "Compare."), false, None)
+        .await;
+    assert_eq!(
+        owner.calls(),
+        prior,
+        "the continuation escaped without its prefix"
+    );
+    assert_eq!(refused.unwrap_err().code.as_deref(), Some(NEVER_STARTED));
+    app.child_done(&child).await;
+    let calls = owner.calls();
+    assert_eq!(
+        calls.len(),
+        prior.len() + 1,
+        "refusing the continuation forgot to close the old conversation"
+    );
+    assert_eq!(
+        calls.last().unwrap(),
+        &(
+            wire::END.to_owned(),
+            json!({"conversation": prior[1].1["conversation"]})
+        )
+    );
+}
+
+#[tokio::test]
+async fn app_recovers_a_lost_send_receipt_by_reading_the_submitted_id() {
+    let owner = Arc::new(Owner::new(|method, params| match method {
+        wire::MODEL => Ok(fixture("1-model-summary.reply")),
+        wire::RUN => Err(ClientError::unanswered(
+            "the owner accepted the made-up task but its reply was lost",
+        )),
+        wire::RESULT => Ok(answered_task(params)),
+        _ => panic!("unexpected call {method}"),
+    }));
+    let app = adapter(owner.clone());
+    let choice = app.select(select()).await.unwrap();
+    let child = child();
+    let receipt = app
+        .send_child(&child, request(&choice, "one", "First question."))
+        .await
+        .expect("lost receipt must leave the original task readable");
+    let task = receipt
+        .run_id
+        .expect("the send must name the task for recovery");
+    assert_eq!(owner.calls()[1].1["task_id"], task);
+
+    let result = app
+        .child_result(&child, RunResultRequest::new(&task))
+        .await
+        .unwrap();
+    assert_eq!(result.final_message.unwrap().text, "fictitious answer\n");
+    let calls = owner.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].0, wire::RESULT);
+    assert_eq!(calls[2].1["task_id"], task);
+}
+
+#[tokio::test]
+async fn app_rechecks_authority_before_reentering_transport_after_a_busy_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let mut sends = 0;
+    let mut busy = false;
+    let owner = Arc::new(Owner::new({
+        let allowed = allowed.clone();
+        move |method, params| match method {
+            wire::MODEL => Ok(fixture("1-model-summary.reply")),
+            wire::RUN => {
+                sends += 1;
+                if sends == 2 {
+                    busy = true;
+                    Err(ClientError::refused(
+                        "conversation_busy",
+                        "the earlier question is still open",
+                    ))
+                } else {
+                    Ok(running_task(params))
+                }
+            }
+            wire::RESULT => {
+                if busy {
+                    allowed.store(false, Ordering::Relaxed);
+                }
+                Ok(answered_task(params))
+            }
+            _ => panic!("unexpected call {method}"),
+        }
+    }));
+    let app = adapter(owner.clone());
+    let choice = app.select(select()).await.unwrap();
+    let child = child();
+    let first = app
+        .send_child(&child, request(&choice, "one", "First question."))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    app.child_result(&child, RunResultRequest::new(&first))
+        .await
+        .unwrap();
+
+    let before = owner.transport_entries();
+    let check = Arc::new(move || allowed.load(Ordering::Relaxed));
+    let error = app
+        .send_child_task(
+            &child,
+            request(&choice, "two", "Compare."),
+            false,
+            Some(check),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some(INPUT_NOT_ADMITTED));
+    let calls = owner.calls();
+    assert_eq!(calls.last().unwrap().0, wire::RESULT);
+    assert_eq!(calls.last().unwrap().1["task_id"], first);
+    // The transport also checks authority before writing. Count its entries
+    // so the test detects a retry attempted at that boundary, even if refused.
+    assert_eq!(
+        owner.transport_entries() - before,
+        2,
+        "reentered transport after losing input authority"
+    );
+}
+
+#[tokio::test]
+async fn app_refuses_a_result_for_a_different_task_id() {
+    let owner = Arc::new(Owner::new(|method, params| match method {
+        wire::MODEL => Ok(fixture("1-model-summary.reply")),
+        wire::RUN => Ok(running_task(params)),
+        wire::RESULT => {
+            let mut answer = answered_task(params);
+            answer["result"]["task_id"] = json!("task-of-a-different-fictional-question");
+            Ok(answer)
+        }
+        _ => panic!("unexpected call {method}"),
+    }));
+    let app = adapter(owner.clone());
+    let choice = app.select(select()).await.unwrap();
+    let child = child();
+    let sent = app
+        .send_child(&child, request(&choice, "one", "First question."))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    let error = app
+        .child_result(&child, RunResultRequest::new(&sent))
+        .await
+        .expect_err("a result naming another task must not be used");
+    assert!(error.outcome_unknown);
+    assert!(error.message.contains("task ID differs"));
+    assert_eq!(owner.calls()[2].1["task_id"], sent);
+}
+
+#[tokio::test]
+async fn app_refuses_to_reuse_a_task_id_with_a_different_sign_in() {
+    let mut sign_ins = ["fixture/first:account", "fixture/second:account"].into_iter();
+    let owner = Arc::new(Owner::new(move |method, params| match method {
+        wire::MODEL => {
+            let mut reply = fixture("1-model-summary.reply");
+            reply["result"]["choice"]["sign_in"] = json!(sign_ins.next().unwrap());
+            Ok(reply)
+        }
+        wire::RUN => Ok(running_task(params)),
+        _ => panic!("unexpected call {method}"),
+    }));
+    let app = adapter(owner.clone());
+    let first = app.select(select()).await.unwrap();
+    let second = app.select(select()).await.unwrap();
+    assert_eq!(first.route, second.route);
+    let child = child();
+    app.send_child(&child, request(&first, "one", "Same question."))
+        .await
+        .unwrap();
+
+    // Only the sign-in changes; the child, send ID, prompt, and sizing do not.
+    let prior = owner.calls();
+    let refused = app
+        .send_child(&child, request(&second, "one", "Same question."))
+        .await;
+    assert_eq!(
+        owner.calls(),
+        prior,
+        "the same paid task ID escaped under a different account"
+    );
+    assert_eq!(refused.unwrap_err().code.as_deref(), Some("task_id_reuse"));
+    assert_eq!(
+        prior.last().unwrap().1["entry"]["sign_in"],
+        "fixture/first:account"
+    );
+}
