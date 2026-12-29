@@ -20,9 +20,10 @@ import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-
 import { writeFileAtomic } from "../lib/atomic-write";
 import {
     assertMigrationParentChain,
-    type MigrationPendingRow,
+    formatMigrationOutcome,
     migrateOpenCodeSessionToPi,
     migrationKeyFor,
+    type MigrationPendingRow,
     parseMigrateArgs,
     projectPathToPiDirSlug,
     runMigrateCli,
@@ -1248,6 +1249,97 @@ describe("migration journal — crash-safe lifecycle", () => {
                 .get(piSessionId) as { n: number }
         ).n;
     }
+
+    it("publishes nothing when an entry cannot be reached", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        insertCompartment(ck, sessionId);
+        const sessionsRoot = join(tempDir(), "sessions");
+        let draws = 0;
+        expect(() =>
+            migrateOpenCodeSessionToPi({
+                db,
+                sessionId,
+                cortexkitDb: ck,
+                piSessionsRoot: sessionsRoot,
+                // The first entry gets no ID at all.
+                drawEntryId: () => (draws++ === 0 ? "" : draws.toString(16).padStart(8, "0")),
+            }),
+        ).toThrow("invalid ID");
+        const [row] = readJournalRows(ck);
+        expect(existsSync(row.final_path)).toBe(false);
+        expect(existsSync(row.stage_path)).toBe(false);
+        expect(countPiCompartments(ck, row.pi_session_id)).toBe(0);
+        expect(sweepPendingMigrations(ck).rolledBack).toBe(1);
+    });
+
+    it("commits nothing over a stage that another migration put in its place", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        insertCompartment(ck, sessionId);
+        const sessionsRoot = join(tempDir(), "sessions");
+        const disk = { writeFileAtomic, unlinkSync, existsSync, renameSync, mkdirSync };
+        expect(() =>
+            migrateOpenCodeSessionToPi({
+                db,
+                sessionId,
+                cortexkitDb: ck,
+                piSessionsRoot: sessionsRoot,
+                fs: {
+                    ...disk,
+                    writeFileAtomic(path, data) {
+                        writeFileAtomic(path, data);
+                        ck.exec(
+                            "UPDATE migration_pending SET stage_path = stage_path || '.other', content_sha256 = 'other'",
+                        );
+                    },
+                },
+            }),
+        ).toThrow("changed in another process");
+        const [row] = readJournalRows(ck);
+        expect(row).toMatchObject({ phase: "staged", content_sha256: "other" });
+        expect(countPiCompartments(ck, row.pi_session_id)).toBe(0);
+        expect(existsSync(row.final_path)).toBe(false);
+    });
+
+    it("calls a rebuilt copy new, not lost", () => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        insertCompartment(ck, sessionId);
+        const opts = {
+            db,
+            sessionId,
+            cortexkitDb: ck,
+            piSessionsRoot: join(tempDir(), "sessions"),
+        };
+        const disk = { writeFileAtomic, unlinkSync, existsSync, renameSync, mkdirSync };
+        const interrupted = () =>
+            migrateOpenCodeSessionToPi({
+                ...opts,
+                fs: {
+                    ...disk,
+                    renameSync() {
+                        throw new Error("interrupted");
+                    },
+                },
+            });
+        expect(interrupted).toThrow("interrupted");
+        const recovered = migrateOpenCodeSessionToPi(opts);
+        const lines = formatMigrationOutcome(recovered, "Pi").join("\n");
+        expect(lines).toContain(`Recovered Pi session JSONL: ${recovered.outputPath}`);
+        expect(lines).not.toContain("Re-run");
+
+        expect(interrupted).toThrow("interrupted");
+        unlinkSync(readJournalRows(ck)[0].stage_path);
+        const rebuilt = migrateOpenCodeSessionToPi(opts);
+        const told = formatMigrationOutcome(rebuilt, "Pi").join("\n");
+        expect(told).toContain("was lost before it was finished; a new copy was made");
+        expect(told).toContain(rebuilt.outputPath);
+        expect(told).not.toContain("LOST session migration content");
+    });
 
     it.each([
         ["intact stage", "matches"],

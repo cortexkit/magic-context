@@ -2006,6 +2006,41 @@ export function formatMigrationSweepLines(report: MigrationSweepReport): string[
     return lines;
 }
 
+/** What became of interrupted runs, and where the copy that this run leaves behind is. */
+export function formatMigrationOutcome(
+    result: MigrationResult | RecoveredMigrationResult,
+    target: "Pi" | "OMP",
+): string[] {
+    const rebuiltKey = !result.recovered && result.journalResumed ? result.migrationKey : undefined;
+    // The copy that this run rebuilt is reported below, not as lost content.
+    const lines = result.recovery
+        ? formatMigrationSweepLines({
+              ...result.recovery,
+              lost: result.recovery.lost.filter((row) => row.migration_key !== rebuiltKey),
+          })
+        : [];
+    if (result.recovered) {
+        lines.push(`Recovered ${target} session JSONL: ${result.outputPath}`);
+        if (result.recovered !== "matches") {
+            const reason =
+                result.recovered === "differs"
+                    ? "The source or migration options differ from the interrupted run."
+                    : "The interrupted run's source and options could not be verified.";
+            lines.push(`${reason} Re-run the migration command to make another copy.`);
+        }
+        return lines;
+    }
+    if (rebuiltKey) {
+        lines.push(
+            `The earlier ${target} copy was lost before it was finished; a new copy was made from the current chat at ${result.outputPath}.`,
+        );
+        return lines;
+    }
+    const action = result.dryRun ? "Would write" : "Wrote";
+    lines.push(`${action} ${target} session JSONL:`, `  path: ${result.outputPath}`);
+    return lines;
+}
+
 export async function runMigrateCli(args: string[]): Promise<number> {
     try {
         const parsed = parseMigrateArgs(args);
@@ -2018,40 +2053,8 @@ export async function runMigrateCli(args: string[]): Promise<number> {
             piSessionsRoot: parsed.to === "omp" ? getOmpSessionsRoot() : undefined,
             targetHarness: parsed.to === "omp" ? "omp" : "pi",
         });
-        const rebuiltKey = result.recovered
-            ? undefined
-            : result.journalResumed
-              ? result.migrationKey
-              : undefined;
-        if (result.recovery) {
-            const report = {
-                ...result.recovery,
-                lost: result.recovery.lost.filter((row) => row.migration_key !== rebuiltKey),
-            };
-            for (const line of formatMigrationSweepLines(report)) {
-                console.log(line);
-            }
-        }
-        if (result.recovered) {
-            console.log(`Recovered ${target} session JSONL: ${result.outputPath}`);
-            if (result.recovered !== "matches") {
-                const reason =
-                    result.recovered === "differs"
-                        ? "The source or migration options differ from the interrupted run."
-                        : "The interrupted run's source and options could not be verified.";
-                console.log(`${reason} Re-run the migration command to make another copy.`);
-            }
-            return 0;
-        }
-        if (rebuiltKey) {
-            console.log(
-                `The earlier ${target} copy was lost before it was finished; a new copy was made from the current chat at ${result.outputPath}.`,
-            );
-        } else {
-            const action = result.dryRun ? "Would write" : "Wrote";
-            console.log(`${action} ${target} session JSONL:`);
-            console.log(`  path: ${result.outputPath}`);
-        }
+        for (const line of formatMigrationOutcome(result, target)) console.log(line);
+        if (result.recovered) return 0;
         console.log(`  pi-compatible session id: ${result.piSessionId}`);
         console.log(`  source messages: ${result.sourceMessageCount}`);
         if (result.undoneMessageCount > 0) {
