@@ -143,6 +143,7 @@ pub(super) fn failure_code(code: &str) -> &str {
         | "not_runnable"
         | "tried_out"
         | "unknown_chat"
+        | "chat_deleted"
         | "conversation_busy"
         | "task_id_reuse" => code,
         _ => "failed",
@@ -202,7 +203,9 @@ impl TaskReply {
                     FAILED_CLASS
                 };
                 let mut error = RunError::new(class, message, code);
-                error.retry_after_secs = retry_after_ms.map(|ms| ms as f64 / 1_000.0);
+                if code != "chat_deleted" {
+                    error.retry_after_secs = retry_after_ms.map(|ms| ms as f64 / 1_000.0);
+                }
                 let mut result = RunResult::new(id, states::ERROR);
                 result.error = Some(error);
                 Ok(result)

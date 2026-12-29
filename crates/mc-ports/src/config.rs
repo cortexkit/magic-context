@@ -386,11 +386,24 @@ impl Config {
         // The managed translation removes an explicit true, where true and
         // absent mean the same thing. Check the original file first.
         let path = loader.user_path();
-        let mut settings = loader.with_cached_file(path, &mut config_warning, |value| {
+        let settings = loader.with_cached_file(path, &mut config_warning, |value| {
             let value = value?;
             (value.pointer("/dreamer/enabled").and_then(Value::as_bool) == Some(true))
                 .then(|| read_dreamer_settings(Some(UserTier::from_file(value, path).value())))
         })?;
+        Some(Self::project_only_dreamer(settings))
+    }
+
+    /// Explicit commands use the person's own settings without enabling a round.
+    pub fn personal_manual_dreamer(&self) -> DreamerSettings {
+        let user = match self {
+            Self::Files(loader) => loader.user_file_tier(),
+            Self::Fixed(_) => None,
+        };
+        Self::project_only_dreamer(read_dreamer_settings(user.as_ref().map(UserTier::value)))
+    }
+
+    fn project_only_dreamer(mut settings: DreamerSettings) -> DreamerSettings {
         for task in [
             "maintain-docs",
             "keeper",
@@ -399,7 +412,7 @@ impl Config {
         ] {
             settings.schedules.entry(task.into()).or_default();
         }
-        Some(settings)
+        settings
     }
 
     /// Manual memory proposal answers use the project list from the dreamer

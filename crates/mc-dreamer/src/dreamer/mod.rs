@@ -8,6 +8,7 @@
 //! nothing it proposes is written until it passes the task's own checks.
 
 pub mod branches;
+mod chat_filter;
 pub mod checkout;
 pub use mc_base::cron;
 pub mod dropped;

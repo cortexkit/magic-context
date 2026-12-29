@@ -141,7 +141,8 @@ where
     let now = crate::memory_writes::now_ms();
     let owner = OwnerKey::project(&project);
     // Recovery can move the due time, which is part of the preview version.
-    if context.dreamer_settings.is_some()
+    if context.personal_chat.is_none()
+        && context.dreamer_settings.is_some()
         && context.dreamer.is_some_and(|engine| !engine.start(db, now))
     {
         return Ok(Plan::unavailable(
@@ -158,6 +159,14 @@ where
             "dreamer_off",
         ));
     };
+    if context.personal_chat.is_some() && crate::dreamer::engine::Engine::personal_tools_task(&kind)
+    {
+        let reason = "own_app_tools_hold";
+        let mut plan = Plan::unavailable(stamp(json!({"state": state, "reason": reason})), reason);
+        plan.preview.effect =
+            Some("This task does not run in your app yet because it needs tools.".into());
+        return Ok(plan);
+    }
     let checked = engine.run_now_check(db, &project, &kind, now);
     let reason = match &checked {
         Ok(_) => None,
@@ -180,6 +189,9 @@ where
         }
     };
     let continuing = slot.retry.is_some();
+    if let Some(seed) = &slot.seed {
+        stamp_state["schedule_seed"] = json!(seed);
+    }
     if let Some(retry) = slot.retry {
         stamp_state["restart_retry"] = json!(retry);
     }
@@ -201,7 +213,17 @@ where
     Ok(Plan::available(
         preview,
         Box::new(move || {
-            match engine.run_now(db, client, &settings, &project, &kind, Some(&slot)) {
+            let started = if let Some(chat) = context.personal_chat {
+                let app = Arc::new(mc_ports::own_app::OwnApp::new(
+                    client.clone(),
+                    mc_ports::own_app::Target::Chat(chat.clone()),
+                    crate::routing::dream_consumer(&kind),
+                ));
+                engine.run_now(db, &app, &settings, &project, &kind, Some(&slot))
+            } else {
+                engine.run_now(db, client, &settings, &project, &kind, Some(&slot))
+            };
+            match started {
                 Ok((_, run)) => {
                     let mut reply = RunReply::new("started");
                     let mut facts = vec![Fact::new("Dreamer run", plain(run))];
@@ -249,11 +271,14 @@ where
                 return Ok(Plan::unavailable(stamp(json!({"reason":reason})), reason));
             }
         };
-    let mut state = json!({"state": approved.state, "tasks": approved.tasks});
+    let mut stamp_state = json!({"state": approved.state, "tasks": approved.tasks});
     if !approved.restarts.is_empty() {
-        state["restarts"] = json!(approved.restarts);
+        stamp_state["restarts"] = json!(approved.restarts);
     }
-    let mut preview = Preview::new(stamp(state), true);
+    if let Some(seed) = &approved.seed {
+        stamp_state["schedule_seed"] = json!(seed);
+    }
+    let mut preview = Preview::new(stamp(stamp_state), true);
     let count = approved.tasks.len();
     let label = if count == 1 { "task" } else { "tasks" };
     preview.effect = Some(format!("Checks {count} nightly {label} for work and runs them as scheduled using the models chosen for nightly work."));
@@ -275,7 +300,12 @@ where
     Ok(Plan::available(
         preview,
         Box::new(move || {
-            match engine.run_all(db, context.client, &settings, &project, &approved) {
+            let started = if let Some(chat) = context.personal_chat {
+                engine.run_all_on_app(db, context.client, &settings, &project, &approved, chat)
+            } else {
+                engine.run_all(db, context.client, &settings, &project, &approved)
+            };
+            match started {
                 Ok(()) => Ok(RunReply::new("started")),
                 Err(refused) => match refused_reason(&refused) {
                     Some(reason) => Err(Refused::Reply(RunReply::new(reason))),

@@ -501,6 +501,9 @@ async fn run_inner<C: RunnerClient + Router>(
             match selected {
                 Ok(answer) => answer,
                 Err(error) => {
+                    if app.is_some() && error.code == "chat_deleted" {
+                        return Err(TaskError::Cancelled(total));
+                    }
                     if paid_failure.is_none() {
                         if let Some(wait) = app_account_wait.take().or_else(|| {
                             app.and_then(|app| {
@@ -1498,6 +1501,9 @@ async fn run_inner<C: RunnerClient + Router>(
             Err(AttemptError::Wait(wait)) => {
                 report(Outcome::Cancelled, &reports).await;
                 total = batch_usage(usage);
+                if app.is_some() && wait.code == "chat_deleted" {
+                    return Err(TaskError::Cancelled(total));
+                }
                 if app.is_some() && wait.code == "model_unavailable_now" {
                     if fresh_app_selections >= 3 {
                         return Err(TaskError::account_wait(wait, total.map(Box::new)));

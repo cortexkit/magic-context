@@ -1258,8 +1258,7 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
             "personal.task_model" => {
                 assert_eq!(
                     params,
-                    &json!({"task":"magic-context.dream.curate","harness":"pi",
-                "profile_id":"profile-fixture","project_id":PROJECT,"tried":[]})
+                    &json!({"task":"magic-context.dream.curate","chat":"nightly-fixture","tried":[]})
                 );
                 json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"fixture", "context":400_000,"output":4_000,"source":"configured"}}})
             }
@@ -1293,11 +1292,11 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
     }));
     let client = Arc::new(OwnApp::new(
         owner.clone(),
-        Target::Project {
-            harness: "pi".into(),
-            profile_id: "profile-fixture".into(),
-            project_id: PROJECT.into(),
-        },
+        Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+            "thalamus-harness",
+            "pi",
+            "nightly-fixture",
+        )),
         "magic-context.dream.curate",
     ));
     DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
@@ -1329,6 +1328,82 @@ async fn own_app_closed_does_not_poll_for_a_night_and_only_its_notice_rearms() {
     app_curate_waits("app_closed", &[0]).await;
 }
 
+#[tokio::test]
+async fn personal_nightly_cancellation_leaves_the_next_slot_and_does_not_open_a_role() {
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_ports::own_app::test_support::Owner;
+
+    let (_dir, db) = store();
+    let managed = own_app_curate_fixture(&db);
+    let engine = Arc::new(managed.for_personal_projects());
+    let settings = Settings::default();
+    let now = now_ms();
+    let chat = SessionRef::new("thalamus-harness", "pi", "deleted");
+    let targets = [(PROJECT.to_owned(), chat.clone())].into_iter().collect();
+    let client = Arc::new(Owner::new(|method, params| {
+        assert_eq!(method, "personal.task_model");
+        assert!(matches!(
+            params["chat"].as_str(),
+            Some("deleted" | "survivor")
+        ));
+        Ok(
+            json!({"result":{"none":{"code":"chat_deleted","message":"The chat was deleted.","retryable":false}}}),
+        )
+    }));
+    assert!(engine.learn_personal_project(&db, PROJECT, FOLDER, profile(), &settings, now));
+    make_due(&db);
+    let task = "swe:curate";
+    let owner = OwnerKey::project(PROJECT);
+    assert!(db
+        .with_connection(|conn| store::lock(conn, &owner, "other-process", task, now, now + 60_000))
+        .unwrap());
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    while !engine.running.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert!(client.calls().is_empty());
+    db.with_connection(|conn| store::unlock(conn, &owner, "other-process"))
+        .unwrap();
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !engine.running.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.calls().len(), 1);
+    assert_eq!(client.calls()[0].1["chat"], "deleted");
+    assert!(engine.app_chat_deleted(&db, &chat));
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("cancelled"));
+    let due = db
+        .with_connection(|conn| store::schedule_of(conn, &owner, task))
+        .unwrap()
+        .unwrap();
+    assert_eq!(due.failures, 0);
+    assert!(due.next_due_at > now);
+    engine.tick_personal(&db, &client, &settings, due.next_due_at, &targets);
+    assert!(engine.running.lock().unwrap().is_empty());
+    assert_eq!(client.calls().len(), 1);
+    let alternate = [(
+        PROJECT.to_owned(),
+        SessionRef::new("thalamus-harness", "opencode", "survivor"),
+    )]
+    .into_iter()
+    .collect();
+    engine.tick_personal(&db, &client, &settings, due.next_due_at, &alternate);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !engine.running.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.calls().len(), 2);
+    assert_eq!(client.calls()[1].1["chat"], "survivor");
+}
+
 async fn app_curate_waits(code: &'static str, expected: &[i64]) {
     use crate::summary::account_wait::TEST_NOW_MS;
     use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
@@ -1350,11 +1425,11 @@ async fn app_curate_waits(code: &'static str, expected: &[i64]) {
     }));
     let client = OwnApp::new(
         owner.clone(),
-        Target::Project {
-            harness: "pi".into(),
-            profile_id: "profile-fixture".into(),
-            project_id: PROJECT.into(),
-        },
+        Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+            "thalamus-harness",
+            "pi",
+            "nightly-fixture",
+        )),
         "magic-context.dream.curate",
     );
     let mut tried_at = Vec::new();
@@ -1391,17 +1466,23 @@ async fn app_curate_waits(code: &'static str, expected: &[i64]) {
         .iter()
         .all(|run| run.1.as_deref() == Some("waiting")));
     if code == "app_closed" {
-        db.with_connection(|conn| {
-            let at = start + window;
-            assert_eq!(store::rearm_own_app_waits(conn, "opencode2", true, at)?, 0);
-            assert_eq!(store::rearm_own_app_waits(conn, "opencode2", false, at)?, 0);
-            assert!(store::due(conn, at)?.is_empty());
-            assert_eq!(store::rearm_own_app_waits(conn, "pi", false, at)?, 1);
-            assert_eq!(store::rearm_own_app_waits(conn, "pi", false, at)?, 0);
-            assert_eq!(store::due(conn, at)?.len(), 1);
-            Ok::<_, rusqlite::Error>(())
-        })
-        .unwrap();
+        let at = start + window;
+        let reopened = engine.for_personal_projects();
+        reopened.load_app_waits(&db);
+        assert!(reopened.app_closed_waiting("pi"));
+        assert!(!reopened.app_closed_waiting("opencode2"));
+        reopened.app_activity(&db, "opencode2", true, at);
+        reopened.app_activity(&db, "opencode2", false, at);
+        assert!(db
+            .with_connection(|conn| store::due(conn, at))
+            .unwrap()
+            .is_empty());
+        reopened.app_activity(&db, "pi", false, at);
+        assert!(!reopened.app_closed_waiting("pi"));
+        reopened.app_activity(&db, "pi", false, at + 1);
+        let due = db.with_connection(|conn| store::due(conn, at)).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].next_due_at, at);
     }
 }
 

@@ -50,6 +50,20 @@ struct ScheduledRun {
     resume_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<Disposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_app: Option<AppDispatch>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AppDispatch {
+    Unsent,
+    MayHaveSent,
+}
+
+enum JournalStart {
+    Managed(Option<i64>),
+    OwnApp,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -102,7 +116,15 @@ pub(super) fn start_run_in(
         return store::start_run(conn, &due.owner, &due.task, kind, profile, now);
     }
     let predecessor = store::resume_predecessor(conn, due, None, true)?.map(Predecessor::id);
-    insert_journaled(conn, due, kind, profile, now, writer, predecessor)
+    insert_journaled(
+        conn,
+        due,
+        kind,
+        profile,
+        now,
+        writer,
+        JournalStart::Managed(predecessor),
+    )
 }
 
 pub(super) fn pending_retry(
@@ -145,11 +167,93 @@ pub(super) fn start_manual(
         return Ok(None);
     }
     let id = match retry {
-        Some(prior) => insert_journaled(&tx, due, kind, profile, now, writer, Some(prior))?,
+        Some(prior) => insert_journaled(
+            &tx,
+            due,
+            kind,
+            profile,
+            now,
+            writer,
+            JournalStart::Managed(Some(prior)),
+        )?,
         None => store::start_run(&tx, &due.owner, &due.task, kind, profile, now)?,
     };
     tx.commit()?;
     Ok(Some(id))
+}
+
+pub(super) fn start_own_app(
+    conn: &Connection,
+    due: &Due,
+    kind: &str,
+    profile: &str,
+    now: i64,
+    writer: (&str, u32),
+) -> rusqlite::Result<Option<i64>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // A slot that was settled while this run waited must not ask again. A
+    // task held for its app has no due time; a person can still start it.
+    let settled = due.next_due_at != 0 && !store::same_slot(&tx, due)?;
+    if !reconcile_own_app(&tx, due, now)? || settled {
+        tx.commit()?;
+        return Ok(None);
+    }
+    let id = insert_journaled(&tx, due, kind, profile, now, writer, JournalStart::OwnApp)?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// Used after taking the owner's lock. Do not start a slot that the previous
+/// holder may have asked in the person's app, even over the managed client.
+pub(super) fn reconcile_own_app(conn: &Connection, due: &Due, now: i64) -> rusqlite::Result<bool> {
+    let open = conn
+        .query_row(
+            "SELECT id, batches_json FROM dream_task_runs
+           WHERE level = ?1 AND owner_id = ?2 AND task = ?3 AND ended_at IS NULL
+             AND json_valid(batches_json)
+             AND json_extract(batches_json, '$[0].scheduled_run.own_app') IS NOT NULL
+           ORDER BY id DESC LIMIT 1",
+            params![due.owner.level, due.owner.owner_id, due.task],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, batches)) = open {
+        let Some(run) = header(Some(&batches)) else {
+            return Ok(false);
+        };
+        let Some(dispatch) = run.own_app else {
+            return Ok(false);
+        };
+        // The caller has the owner lock. An older holder whose expiry kept
+        // startup from settling this run no longer owns the right to send.
+        recover_own_app(
+            conn,
+            id,
+            &due.owner,
+            &due.task,
+            &run,
+            dispatch,
+            Liveness::Gone,
+            now,
+        )?;
+        return Ok(dispatch == AppDispatch::Unsent);
+    }
+    Ok(true)
+}
+
+/// A lost answer must not become another paid question. Record that dispatch
+/// may happen before calling the app; only a run still marked unsent can retry.
+pub(super) fn before_own_app_question(
+    conn: &Connection,
+    run: i64,
+    holder: &str,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE dream_task_runs SET batches_json = json_set(batches_json, '$[0].scheduled_run.own_app', 'may_have_sent')
+           WHERE id = ?1 AND ended_at IS NULL AND json_extract(batches_json, '$[0].scheduled_run.holder') = ?2
+             AND json_extract(batches_json, '$[0].scheduled_run.own_app') IS NOT NULL",
+        params![run, holder],
+    ).map(|changed| changed == 1)
 }
 
 fn insert_journaled(
@@ -159,8 +263,12 @@ fn insert_journaled(
     profile: &str,
     now: i64,
     (holder, pid): (&str, u32),
-    predecessor: Option<i64>,
+    start: JournalStart,
 ) -> rusqlite::Result<i64> {
+    let (predecessor, own_app) = match start {
+        JournalStart::Managed(predecessor) => (predecessor, None),
+        JournalStart::OwnApp => (None, Some(AppDispatch::Unsent)),
+    };
     let batches = serde_json::to_string(&[Header {
         scheduled_run: ScheduledRun {
             schedule: due.schedule.clone(),
@@ -171,6 +279,7 @@ fn insert_journaled(
             pid_namespace: pid_namespace(),
             resume_at: None,
             disposition: None,
+            own_app,
         },
     }])
     .expect("a scheduled run header contains only strings and integers");
@@ -423,10 +532,20 @@ pub fn recover(
     let mut retries = Vec::new();
     let mut limited = Vec::new();
     let mut alive = Vec::new();
+    let mut closed_app_runs = 0;
     for (id, kind, owner, task, batches, closed, superseded) in candidates {
         let Some(run) = header(Some(&batches)) else {
             continue;
         };
+        let writer = match (namespace, run.pid_namespace.as_deref(), run.pid) {
+            (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
+            _ => Liveness::Unknown,
+        };
+        if let Some(dispatch) = run.own_app {
+            closed_app_runs +=
+                recover_own_app(&tx, id, &owner, &task, &run, dispatch, writer, now)?;
+            continue;
+        }
         if !eligible(&kind) || superseded {
             if !closed {
                 let disposition = if superseded {
@@ -438,10 +557,6 @@ pub fn recover(
             }
             continue;
         }
-        let writer = match (namespace, run.pid_namespace.as_deref(), run.pid) {
-            (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
-            _ => Liveness::Unknown,
-        };
         if !closed && writer == Liveness::Alive {
             // A visible writer can still finish and settle the slot it took.
             if store::schedule_of(&tx, &owner, &task)?.is_some_and(|due| {
@@ -535,7 +650,7 @@ pub fn recover(
     if let Some(here) = namespace {
         release_gone_holders(&tx, here, &probe)?;
     }
-    let closed = store::close_interrupted(&tx, now)?;
+    let closed = closed_app_runs + store::close_interrupted(&tx, now)?;
     tx.commit()?;
     Ok(Recovery {
         closed,
@@ -543,6 +658,62 @@ pub fn recover(
         limited,
         alive,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_own_app(
+    conn: &Connection,
+    id: i64,
+    owner: &OwnerKey,
+    task: &str,
+    run: &ScheduledRun,
+    dispatch: AppDispatch,
+    writer: Liveness,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    if writer == Liveness::Alive
+        || (writer == Liveness::Unknown
+            && store::lock_holder(conn, owner, now)?
+                .is_some_and(|(holder, _)| holder == run.holder))
+    {
+        return Ok(0);
+    }
+    let closed = conn.execute(
+        "UPDATE dream_task_runs SET ended_at = ?2, outcome = 'interrupted', error = ?3
+           WHERE id = ?1 AND ended_at IS NULL",
+        params![
+            id,
+            now,
+            "Magic Context restarted before this app task finished."
+        ],
+    )?;
+    if closed == 0 {
+        return Ok(0);
+    }
+    if dispatch == AppDispatch::MayHaveSent {
+        // A manual run might have started before its regular slot. Preserve
+        // that future slot rather than skipping it as well.
+        let next = if run.due_at > now {
+            Some(run.due_at)
+        } else {
+            cron::next_due(&run.schedule, now)
+        };
+        conn.execute(
+            "UPDATE dream_schedules SET next_due_at = ?6
+               WHERE level = ?1 AND owner_id = ?2 AND task = ?3 AND schedule != ''
+                 AND schedule = ?4 AND coalesce(next_due_at, 0) = ?5",
+            params![
+                owner.level,
+                owner.owner_id,
+                task,
+                run.schedule,
+                run.due_at,
+                next
+            ],
+        )?;
+    }
+    mark(conn, id, Disposition::NotResumable, None)?;
+    Ok(closed)
 }
 
 /// How a process names itself in the locks it holds: its pid, a nonce that

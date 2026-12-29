@@ -125,25 +125,37 @@ impl Engine {
         }
         let folders = match roots {
             TaskRoots::One(root) => {
-                let end = self
-                    .run_task(
-                        db,
-                        client,
-                        settings,
-                        due,
-                        carrier,
-                        kind,
-                        declaration,
-                        root,
-                        profile,
-                        run_id,
-                        workspace,
-                        locks,
-                        reader,
-                        leases,
-                        &RootProgress::default(),
-                    )
-                    .await;
+                let sources = self
+                    .chat_sources
+                    .lock()
+                    .expect("dreamer chat sources")
+                    .clone();
+                let progress = RootProgress::default();
+                let work = self.run_task(
+                    db,
+                    client,
+                    settings,
+                    due,
+                    carrier,
+                    kind,
+                    declaration,
+                    root,
+                    profile,
+                    run_id,
+                    workspace,
+                    locks,
+                    reader,
+                    leases,
+                    &progress,
+                );
+                let end = match sources {
+                    Some(sources) => {
+                        crate::dreamer::chat_filter::READ_SOURCES
+                            .scope(sources, work)
+                            .await
+                    }
+                    None => work.await,
+                };
                 log_run_skip(run_id, due, &end);
                 return end;
             }
@@ -221,6 +233,11 @@ impl Engine {
         kind: &str,
         runner_folder: &str,
     ) -> Result<TaskRoots, SkipReason> {
+        if self.project_only {
+            // Text tasks run in the chat's own folder. Tool tasks stop
+            // before model selection, so they need no registered checkout.
+            return Ok(TaskRoots::One(runner_folder.to_owned()));
+        }
         self.roots
             .lock()
             .expect("dreamer roots")

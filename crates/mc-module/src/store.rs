@@ -64,6 +64,12 @@ pub struct SetupScope {
     pub agent_id: Option<String>,
 }
 
+pub(crate) struct PersonalNightlyChat {
+    pub(crate) project: Option<String>,
+    pub(crate) folder: Option<String>,
+    pub(crate) at: i64,
+}
+
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
@@ -1271,6 +1277,38 @@ impl Store {
             }
         }
         Ok(projects)
+    }
+
+    /// Include personal chats without a project: their observations are
+    /// still private. An unreadable row prevents a privacy-sensitive round
+    /// from treating a missing chat as managed.
+    pub(crate) fn personal_nightly_chats(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<SessionRef, PersonalNightlyChat>> {
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = conn.prepare(
+            "SELECT s.harness, s.session, json_extract(s.state, '$.chat_scope.project_id'),
+                    coalesce(json_extract(s.state, '$.setup_scope.workdir'),
+                             json_extract(s.state, '$.setup_scope.project.root')),
+                    coalesce((SELECT i.at_ms FROM app_read_message_index i
+                               WHERE i.runner = s.runner AND i.harness = s.harness AND i.session = s.session
+                               ORDER BY i.ordinal DESC LIMIT 1), 0)
+               FROM sessions s
+              WHERE s.runner = ?1 AND json_type(s.state, '$.chat_scope.personal') = 'true'",
+        )?;
+        let owner = crate::route::PERSONAL_OWNER;
+        let rows = query.query_map([owner], |row| {
+            Ok((
+                SessionRef::new(owner, row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                PersonalNightlyChat {
+                    project: row.get(2)?,
+                    folder: row.get(3)?,
+                    at: row.get(4)?,
+                },
+            ))
+        })?;
+        rows.collect()
     }
 
     /// The state saved for `key`, `None` only when the store has no row of

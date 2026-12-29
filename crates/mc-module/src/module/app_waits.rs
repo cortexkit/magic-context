@@ -35,6 +35,19 @@ pub(super) fn opened<C: RunnerClient + Router>(
     key: &SessionRef,
     setup: bool,
 ) {
+    let now = now_ms();
+    inner
+        .personal_activity
+        .lock()
+        .expect("personal activity")
+        .insert(key.clone(), now);
+    if let (Some(db), Some(dreamer)) = (&inner.db, &inner.app_dreamer) {
+        if (setup || dreamer.app_closed_waiting(&key.harness))
+            && inner.config.personal_dreamer().is_some()
+        {
+            dreamer.app_activity(db, &key.harness, setup, now);
+        }
+    }
     let chats = inner.app_summary_waits.take_other(key, setup);
     if chats.is_empty() {
         return;

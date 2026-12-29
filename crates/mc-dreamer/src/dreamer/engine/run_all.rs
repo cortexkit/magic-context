@@ -10,6 +10,7 @@ pub struct RunAll {
     pub tasks: Vec<(String, String)>,
     /// Interrupted runs by schedule id. Their due slots and spend carry over.
     pub restarts: BTreeMap<String, i64>,
+    pub seed: Option<ScheduleSeed>,
 }
 
 impl Engine {
@@ -22,7 +23,7 @@ impl Engine {
     ) -> Result<RunAll, RunNowRefused> {
         // The maintenance startup owns recovery. Preview never opens a write
         // transaction or asks a runner whether any task has work.
-        if !self.recovery.lock().expect("dreamer recovery").ready {
+        if !self.project_only && !self.recovery.lock().expect("dreamer recovery").ready {
             return Err(RunNowRefused::Recovering);
         }
         let owner = OwnerKey::project(project);
@@ -48,6 +49,11 @@ impl Engine {
         {
             return Err(RunNowRefused::Locked);
         }
+        let seed = if state["schedules"].as_array().is_some_and(Vec::is_empty) {
+            self.personal_seed(&profile, settings)
+        } else {
+            None
+        };
         let mut tasks: Vec<_> = self
             .declarations(&profile)
             .into_iter()
@@ -65,9 +71,10 @@ impl Engine {
                 if kind == keeper::KIND && !self.keeper_listed(project, settings) {
                     return None;
                 }
-                let on = state["schedules"].as_array()?.iter().any(|row| {
-                    row[0] == id && row[1].as_str().is_some_and(|cron| !cron.trim().is_empty())
-                });
+                let on = seed.is_some()
+                    || state["schedules"].as_array()?.iter().any(|row| {
+                        row[0] == id && row[1].as_str().is_some_and(|cron| !cron.trim().is_empty())
+                    });
                 on.then(|| (id.to_owned(), kind.to_owned()))
             })
             .collect();
@@ -75,8 +82,12 @@ impl Engine {
         if tasks.is_empty() {
             return Err(RunNowRefused::NotScheduled);
         }
-        let restarts = db
-            .with_connection(|conn| {
+        let restarts = if self.project_only {
+            // A question that may have reached the person's app is never
+            // continued; its slot moved on when the module started.
+            BTreeMap::new()
+        } else {
+            db.with_connection(|conn| {
                 let mut restarts = BTreeMap::new();
                 for (task, kind) in &tasks {
                     if let Some(slot) = store::schedule_of(conn, &owner, task)? {
@@ -87,11 +98,13 @@ impl Engine {
                 }
                 Ok::<_, rusqlite::Error>(restarts)
             })
-            .map_err(store_refused)?;
+            .map_err(store_refused)?
+        };
         Ok(RunAll {
             state,
             tasks,
             restarts,
+            seed,
         })
     }
 
@@ -103,7 +116,34 @@ impl Engine {
         project: &str,
         approved: &RunAll,
     ) -> Result<(), RunNowRefused> {
+        self.run_all_selected(db, client, settings, project, approved, None)
+    }
+
+    pub fn run_all_on_app<C: RunnerClient + Router>(
+        self: &Arc<Self>,
+        db: &Arc<ContextDb>,
+        client: &Arc<C>,
+        settings: &Settings,
+        project: &str,
+        approved: &RunAll,
+        chat: &cortexkit_role_compaction::read::SessionRef,
+    ) -> Result<(), RunNowRefused> {
+        self.run_all_selected(db, client, settings, project, approved, Some(chat.clone()))
+    }
+
+    fn run_all_selected<C: RunnerClient + Router>(
+        self: &Arc<Self>,
+        db: &Arc<ContextDb>,
+        client: &Arc<C>,
+        settings: &Settings,
+        project: &str,
+        approved: &RunAll,
+        chat: Option<cortexkit_role_compaction::read::SessionRef>,
+    ) -> Result<(), RunNowRefused> {
         let now = now_ms();
+        if self.project_only && !self.start(db, now) {
+            return Err(RunNowRefused::Recovering);
+        }
         let checked = self.run_all_check(db, settings, project, now)?;
         if &checked != approved {
             return Err(RunNowRefused::SlotChanged);
@@ -135,8 +175,9 @@ impl Engine {
         let restarts = approved.restarts.clone();
         let (engine, db, client, settings) =
             (self.clone(), db.clone(), client.clone(), settings.clone());
+        let kinds = approved.tasks.clone();
         self.spawn(async move {
-            for due in due {
+            for (due, (_, kind)) in due.into_iter().zip(kinds) {
                 // Keep the reservation across the list so the timer cannot
                 // start a second project task. Each still takes its own lease
                 // and lock and settles the now-due slot as usual.
@@ -145,18 +186,41 @@ impl Engine {
                     .lock()
                     .expect("dreamer runs")
                     .insert(owner.clone(), due.task.clone());
-                let restart = restarts.get(&due.task).copied();
-                let run = engine.run_due(
-                    &db,
-                    &*client,
-                    &settings,
-                    due,
-                    &owner.owner_id,
-                    &root,
-                    &profile,
-                    DueStart::RunAll { restart },
-                );
-                crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
+                if let Some(chat) = &chat {
+                    let app = mc_ports::own_app::OwnApp::new(
+                        client.clone(),
+                        mc_ports::own_app::Target::Chat(chat.clone()),
+                        crate::routing::dream_consumer(&kind),
+                    );
+                    let run = engine.run_due(
+                        &db,
+                        &app,
+                        &settings,
+                        due,
+                        &owner.owner_id,
+                        &root,
+                        &profile,
+                        DueStart::RunAll { restart: None },
+                    );
+                    crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
+                    app.finish_work().await;
+                    if app.chat_deleted() {
+                        break;
+                    }
+                } else {
+                    let restart = restarts.get(&due.task).copied();
+                    let run = engine.run_due(
+                        &db,
+                        &*client,
+                        &settings,
+                        due,
+                        &owner.owner_id,
+                        &root,
+                        &profile,
+                        DueStart::RunAll { restart },
+                    );
+                    crate::job_panic::caught(RUN_JOB, &owner.owner_id, run).await;
+                }
             }
             engine.release(std::slice::from_ref(&owner));
         });
@@ -181,6 +245,9 @@ fn make_due(
     }
     if state != approved.state {
         return Ok(Err(RunNowRefused::SlotChanged));
+    }
+    if let Some(seed) = &approved.seed {
+        Engine::seed_definitions(&tx, owner, &seed.definitions, now)?;
     }
     let mut due = Vec::new();
     for (task, kind) in &approved.tasks {
@@ -501,6 +568,7 @@ mod tests {
                 state: state.clone(),
                 tasks: vec![("one".into(), "one".into()), ("two".into(), "two".into())],
                 restarts: BTreeMap::new(),
+                seed: None,
             };
             conn.execute_batch(
                 "CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON dream_schedules

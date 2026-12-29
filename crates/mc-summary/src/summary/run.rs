@@ -3269,6 +3269,11 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                     send,
                     now_ms(),
                 ) {
+                    // A deleted chat is permanently unavailable whichever side
+                    // of dispatch the owner first noticed its deletion on.
+                    if wait.code == "chat_deleted" {
+                        return Err(SummaryError::NeverRan(wait).into());
+                    }
                     if error.class == mc_ports::own_app::NEVER_STARTED {
                         if let Some(observed) = reported.as_deref_mut() {
                             observed.never_delivered = true;

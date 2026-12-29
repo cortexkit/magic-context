@@ -15,6 +15,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return Ok(());
         };
         engine.bind_runtime(runtime);
+        if let Some(personal) = &self.inner.app_dreamer {
+            personal.bind_runtime(runtime);
+            if self.inner.config.personal_dreamer().is_some() {
+                personal.load_app_waits(&db);
+            }
+        }
         let (start_engine, start_db) = (engine.clone(), db.clone());
         // Recover interrupted runs before any request can start another one.
         engine
@@ -37,6 +43,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 } else {
                     engine.start(&db, now);
                 }
+                module.personal_dreamer_round(&db, now).await;
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
                 if let Some(notices) = module.inner.docs_notices.get() {
@@ -83,6 +90,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             &filtered
         };
         let checked = self.learn_dreamer_projects(db, engine, settings, now).await;
+        self.protect_dreamer_chat_sources(engine);
         engine.tick_checked(db, &self.inner.client, settings, now, Some(&checked));
         true
     }

@@ -72,6 +72,71 @@ fn due(conn: &Connection, owner: &OwnerKey, task: &str) -> Due {
     store::schedule_of(conn, owner, task).unwrap().unwrap()
 }
 
+fn own_app_crash(marked_before_question: bool, sent: bool, restart_twice: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = OwnerKey::project("local-project");
+    db.with_connection(|conn| {
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START - 1).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let run = start_own_app(
+            conn,
+            &due(conn, &owner, CLASSIFY),
+            CLASSIFY,
+            "swe",
+            START,
+            (HOLDER, DEAD_PID),
+        )
+        .unwrap()
+        .unwrap();
+        if marked_before_question {
+            assert!(before_own_app_question(conn, run, HOLDER).unwrap());
+        }
+        let recovery_at = START + 10;
+        let recovered = recover(conn, recovery_at, dead).unwrap();
+        assert_eq!(recovered.closed, 1);
+        assert!(recovered.retries.is_empty());
+        let after = due(conn, &owner, CLASSIFY);
+        assert_eq!(after.failures, 0);
+        let is_due = !store::due(conn, recovery_at).unwrap().is_empty();
+        assert_eq!(is_due, !marked_before_question);
+        assert!(usize::from(sent) + usize::from(is_due) <= 1);
+        assert!(
+            !before_own_app_question(conn, run, HOLDER).unwrap(),
+            "a superseded writer cannot send"
+        );
+        let (outcome, error): (String, String) = conn
+            .query_row(
+                "SELECT outcome,error FROM dream_task_runs WHERE id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "interrupted");
+        assert!(error.contains("restarted"));
+        if restart_twice {
+            assert_eq!(recover(conn, recovery_at + 1, dead).unwrap().closed, 0);
+            assert_eq!(due(conn, &owner, CLASSIFY), after);
+        }
+    });
+}
+
+#[test]
+fn own_app_nightly_restart_can_retry_only_a_certainly_unsent_slot() {
+    own_app_crash(false, false, false);
+    own_app_crash(true, false, false);
+}
+
+#[test]
+fn own_app_nightly_restart_does_not_repeat_an_already_sent_question() {
+    own_app_crash(true, true, false);
+}
+
+#[test]
+fn own_app_nightly_second_restart_leaves_the_next_regular_slot_unchanged() {
+    own_app_crash(true, true, true);
+}
+
 #[test]
 fn restart_allows_only_tasks_with_a_durable_position() {
     let enabled: Vec<_> = crate::dreamer::tasks()

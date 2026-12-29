@@ -204,6 +204,11 @@ pub trait RunnerClient: Send + Sync + 'static {
         None
     }
 
+    /// The app confirmed that this work's chat no longer exists.
+    fn own_app_deleted_chat(&self) -> Option<&SessionRef> {
+        None
+    }
+
     /// Setup can signal a runner restart without a consumer reconnect.
     fn runner_setup(&self, _runner: &str) {}
     fn note_chat_scope(

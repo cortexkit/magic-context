@@ -240,10 +240,11 @@ pub(crate) fn read_events(
            FROM compartment_events e
            JOIN session_projects p ON p.session_id = e.session_id AND p.harness = e.harness
           WHERE p.project_path = ?1 AND e.kind IN (SELECT value FROM json_each(?2))
-            AND e.created_at >= ?3 AND NOT {} AND NOT {}
+            AND e.created_at >= ?3 AND NOT {} AND NOT {}{}
           ORDER BY e.id DESC",
         mc_db::closed_chats::closed_sql("e.session_id"),
         crate::preset::HistorySource::is_clean_slate("e"),
+        crate::dreamer::chat_filter::excluding("e.harness", "e.session_id"),
     ))?
     .query_map(
         params![
@@ -732,13 +733,15 @@ impl ReflectEvents {
             ));
         }
         let since = now - WINDOW_DAYS * DAY_MS;
-        let (watermark, mut events) = context
-            .db
-            .with_connection(|conn| {
-                let after = stored_watermark(conn, project, &task)?;
-                Ok::<_, rusqlite::Error>((after, read_events(conn, project, &kinds, since)?))
-            })
-            .map_err(|error| format!("reading the events of {project}: {error}"))?;
+        let (watermark, mut events) = crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| {
+                    let after = stored_watermark(conn, project, &task)?;
+                    Ok::<_, rusqlite::Error>((after, read_events(conn, project, &kinds, since)?))
+                })
+                .map_err(|error| format!("reading the events of {project}: {error}"))
+        })?;
         let after = watermark.event;
         let newest = if let Some(resume) = &watermark.resume {
             events.retain(|event| event.id <= resume.through);

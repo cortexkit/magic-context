@@ -300,6 +300,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "nightly_tests.rs"]
+mod nightly_tests;
+
 #[derive(Default)]
 pub(super) struct Routes(Mutex<HashMap<u16, (RouteHandle, PersonalRoute)>>);
 
@@ -390,7 +394,7 @@ impl Handler {
                         .config()
                         .personal_dreamer()
                         .is_some_and(|settings| settings.runs_for(&project));
-                    status["nightly"] = json!({"on":on,"last_run_ms":null,"next_run_ms":null,"running":null,"failing":[]});
+                    status["nightly"]["on"] = json!(on);
                 }
                 Ok(status)
             }
@@ -411,21 +415,39 @@ impl Handler {
                 self.module.erase_personal_chat(request).await
             }
             ("commands.preview" | "commands.run", Some(key)) => {
-                let request = window_command(method, params, key, route.project)?;
-                self.module
-                    .command_on_personal_chat(request)
-                    .await
-                    .map_err(|error| {
-                        Refusal::new(
-                            &error.code,
-                            "Magic Context could not run the chat command.",
-                            None,
-                        )
-                    })
+                run_window_command(&self.module, method, params, key, route.project).await
             }
             _ => Err(forbidden()),
         }
     }
+}
+
+async fn run_window_command<C: crate::client::RunnerClient + crate::routing::Router>(
+    module: &crate::module::Module<C>,
+    method: &str,
+    params: Value,
+    key: SessionRef,
+    project: Option<String>,
+) -> Result<Value, Refusal> {
+    let nightly = matches!(
+        params["id"].as_str(),
+        Some("dreamer_run_now" | "dreamer_run_all")
+    );
+    let request = window_command(method, params, key.clone(), project.clone())?;
+    let answer = if nightly {
+        module
+            .command_on_personal_project(request, &key, project.as_deref().ok_or_else(forbidden)?)
+            .await
+    } else {
+        module.command_on_personal_chat(request).await
+    };
+    answer.map_err(|error| {
+        Refusal::new(
+            &error.code,
+            "Magic Context could not run the chat command.",
+            None,
+        )
+    })
 }
 
 fn window_command(
@@ -436,18 +458,11 @@ fn window_command(
 ) -> Result<crate::user_commands::Request, Refusal> {
     let subject = match params["id"].as_str() {
         Some("flush" | "wrapup") => json!({"kind":"session", "session":key}),
-        Some("dreamer_run_now" | "dreamer_run_all") => {
-            project.ok_or_else(forbidden)?;
-            return Err(
-                match crate::personal::way(true, crate::personal::Work::Nightly) {
-                    crate::personal::Way::OwnApp => Refusal::new(
-                        "command_unavailable",
-                        "Nightly commands are not available in the app yet.",
-                        None,
-                    ),
-                    _ => forbidden(),
-                },
-            );
+        Some("dreamer_run_now" | "dreamer_run_all")
+            if crate::personal::way(true, crate::personal::Work::Nightly)
+                == crate::personal::Way::OwnApp =>
+        {
+            json!({"kind":"project", "project_id":project.ok_or_else(forbidden)?})
         }
         Some(id) if crate::user_commands::delete_approval::Command::from_id(id).is_some() => {
             return Err(Refusal::new(

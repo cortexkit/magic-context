@@ -66,12 +66,13 @@ fn preview_sums_match_every_copied_file() {
 }
 
 #[tokio::test]
-async fn preview_replays_all_four_calls_with_the_same_conversation() {
+async fn preview_replays_the_chat_calls_with_the_same_conversation() {
+    // The nightly and closed-app fixtures target projects directly, which
+    // the owner no longer accepts. Keep their recorded bytes, but only replay
+    // fixtures whose requests use the current chat target.
     let mut replay: VecDeque<_> = [
         ("1-model-summary", "1-model-summary"),
         ("2-model-second-try", "2-model-second-try"),
-        ("3-model-nightly", "3-model-nightly"),
-        ("4-model-app-closed", "4-model-app-closed"),
         ("5-run-first-question", "5-run-first-question"),
         ("6-result-still-running", "6-result-still-running"),
         ("7-result-done", "7-result-done"),
@@ -109,37 +110,6 @@ async fn preview_replays_all_four_calls_with_the_same_conversation() {
         .await
         .unwrap();
     assert_eq!(second.route.variant.as_deref(), Some("low"));
-    let mut nightly_select = select();
-    nightly_select.consumer = "magic-context.dream.importance".into();
-    let nightly = OwnApp::new(
-        owner.clone(),
-        Target::Project {
-            harness: "pi".into(),
-            profile_id: "prof-f2a96b30417de58c".into(),
-            project_id: "pj-0000000000000001".into(),
-        },
-        &nightly_select.consumer,
-    );
-    assert_eq!(
-        nightly.select(nightly_select).await.unwrap_err().code,
-        "cost_unknown"
-    );
-    let mut closed_select = select();
-    closed_select.consumer = "magic-context.dream.importance".into();
-    let closed = OwnApp::new(
-        owner.clone(),
-        Target::Project {
-            harness: "opencode2".into(),
-            profile_id: "prof-7c1e0a52d9b34f16".into(),
-            project_id: "pj-0000000000000001".into(),
-        },
-        &closed_select.consumer,
-    );
-    assert_eq!(
-        closed.select(closed_select).await.unwrap_err().code,
-        "app_closed"
-    );
-
     let child = child();
     let first = app
         .send_child(&child, request(&choice, "one", "Sum this up: …"))
@@ -169,9 +139,9 @@ async fn preview_replays_all_four_calls_with_the_same_conversation() {
     app.child_done(&child).await;
     app.child_done(&child).await;
     let all = owner.calls();
-    assert_eq!(all.len(), 10);
-    assert_eq!(all[4].1["conversation"], all[7].1["conversation"]);
-    assert_eq!(all[7].1["conversation"], all[9].1["conversation"]);
+    assert_eq!(all.len(), 8);
+    assert_eq!(all[2].1["conversation"], all[5].1["conversation"]);
+    assert_eq!(all[5].1["conversation"], all[7].1["conversation"]);
 }
 
 #[test]

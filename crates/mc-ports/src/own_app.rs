@@ -57,33 +57,18 @@ const MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Target {
     Chat(SessionRef),
-    Project {
-        harness: String,
-        profile_id: String,
-        project_id: String,
-    },
 }
 
 impl Target {
     fn harness(&self) -> &str {
         match self {
             Self::Chat(chat) => &chat.harness,
-            Self::Project { harness, .. } => harness,
         }
     }
 
     fn name_in(&self, params: &mut Value) {
         match self {
             Self::Chat(chat) => params["chat"] = json!(chat.session),
-            Self::Project {
-                harness,
-                profile_id,
-                project_id,
-            } => {
-                params["harness"] = json!(harness);
-                params["profile_id"] = json!(profile_id);
-                params["project_id"] = json!(project_id);
-            }
         }
     }
 }
@@ -95,6 +80,7 @@ pub struct OwnApp<C> {
     target: Target,
     task: String,
     conversations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Conversation>>>>,
+    chat_deleted: std::sync::atomic::AtomicBool,
 }
 
 impl<C> OwnApp<C> {
@@ -104,6 +90,24 @@ impl<C> OwnApp<C> {
             target,
             task: task.into(),
             conversations: Mutex::default(),
+            chat_deleted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn chat_deleted(&self) -> bool {
+        self.chat_deleted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_refusal(&self, code: Option<&str>) {
+        if code == Some("chat_deleted") {
+            self.chat_deleted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn note_ending(&self, reply: &TaskReply) {
+        if let TaskState::Failed { code, .. } = &reply.state {
+            self.note_refusal(Some(code));
         }
     }
 
@@ -246,12 +250,11 @@ impl<C: RunnerClient> OwnApp<C> {
         params: Value,
         timeout: Duration,
     ) -> Result<T, ClientError> {
-        wire::answer(
-            method,
-            self.client
-                .own_app_call(method, params, timeout, None)
-                .await?,
-        )
+        self.client
+            .own_app_call(method, params, timeout, None)
+            .await
+            .and_then(|payload| wire::answer(method, payload))
+            .inspect_err(|error| self.note_refusal(error.code.as_deref()))
     }
 
     async fn run_task(
@@ -259,12 +262,11 @@ impl<C: RunnerClient> OwnApp<C> {
         params: Value,
         check: Option<DispatchCheck>,
     ) -> Result<TaskReply, ClientError> {
-        wire::answer(
-            wire::RUN,
-            self.client
-                .own_app_call(wire::RUN, params, CALL_TIMEOUT, check)
-                .await?,
-        )
+        self.client
+            .own_app_call(wire::RUN, params, CALL_TIMEOUT, check)
+            .await
+            .and_then(|payload| wire::answer(wire::RUN, payload))
+            .inspect_err(|error| self.note_refusal(error.code.as_deref()))
     }
 
     async fn read_task(&self, task_id: &str, wait_ms: u64) -> Result<TaskReply, ClientError> {
@@ -279,6 +281,7 @@ impl<C: RunnerClient> OwnApp<C> {
         if reply.task_id != task_id {
             return Err(wire::bad_answer(wire::RESULT, "task ID differs"));
         }
+        self.note_ending(&reply);
         if matches!(&reply.state, TaskState::Failed { code, .. } if code == "task_id_reuse") {
             let _ = fault("task_id_reuse", &self.task);
         }
@@ -318,6 +321,7 @@ impl<C: RunnerClient> OwnApp<C> {
                 matches!(
                     *code,
                     "unknown_chat"
+                        | "chat_deleted"
                         | "tools_unsupported"
                         | "wrong_task"
                         | "app_closed"
@@ -377,15 +381,18 @@ impl<C: RunnerClient> Router for OwnApp<C> {
                     "selected by the app owner",
                 ))
             }
-            (None, Some(none)) => Err(RouteError {
-                code: wire::failure_code(&none.code).to_owned(),
-                message: none.message,
-                detail: Some(wire::wait_detail(
-                    self.target.harness(),
-                    none.retryable,
-                    none.retry_after_ms,
-                )),
-            }),
+            (None, Some(none)) => {
+                self.note_refusal(Some(&none.code));
+                Err(RouteError {
+                    code: wire::failure_code(&none.code).to_owned(),
+                    message: none.message,
+                    detail: Some(wire::wait_detail(
+                        self.target.harness(),
+                        none.retryable,
+                        none.retry_after_ms,
+                    )),
+                })
+            }
             _ => {
                 Err(self.route_error(wire::bad_answer(wire::MODEL, "expected one choice or none")))
             }
@@ -591,6 +598,7 @@ impl<C: RunnerClient> OwnApp<C> {
         if reply.task_id != task_id {
             return Err(wire::bad_answer(wire::RUN, "task ID differs"));
         }
+        self.note_ending(&reply);
         state.remember(&reply);
         Ok(reply.receipt())
     }
@@ -663,6 +671,11 @@ macro_rules! forward_async {
 impl<C: RunnerClient> RunnerClient for OwnApp<C> {
     fn own_app_harness(&self) -> Option<&str> {
         Some(self.target.harness())
+    }
+
+    fn own_app_deleted_chat(&self) -> Option<&SessionRef> {
+        let Target::Chat(chat) = &self.target;
+        self.chat_deleted().then_some(chat)
     }
 
     fn runner_setup(&self, runner: &str) {

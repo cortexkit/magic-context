@@ -132,10 +132,11 @@ pub(crate) fn orientation(conn: &Connection, primer: &Primer) -> rusqlite::Resul
             // A summary of a chat a retire closed is never shown.
             &format!(
                 "SELECT title, p1, content FROM compartments
-                  WHERE session_id = ?1 AND harness = ?2 AND start_message = ?3 AND NOT {} AND NOT {}
+                  WHERE session_id = ?1 AND harness = ?2 AND start_message = ?3 AND NOT {} AND NOT {}{}
                   ORDER BY sequence LIMIT 1",
                 mc_db::closed_chats::closed_sql("compartments.session_id"),
                 crate::preset::HistorySource::is_clean_slate("compartments"),
+                crate::dreamer::chat_filter::excluding("compartments.harness", "compartments.session_id"),
             ),
             params![candidate.session, candidate.harness, start],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -222,16 +223,21 @@ impl RefreshPrimers {
         model: Option<String>,
         now: i64,
     ) -> Result<(Option<PlanningWrite>, Option<AfterWrite>), String> {
-        let (expired, candidates) = context
-            .db
-            .with_connection(|conn| {
-                Ok::<_, rusqlite::Error>((
-                    promote::has_expired(conn, project, now)?,
-                    !promote::candidates_for_promotion(conn, project, now)?.is_empty(),
-                ))
-            })
-            .map_err(|error| format!("promoting the primers of {project}: {error}"))?;
-        if !expired && !candidates && vectors.is_empty() {
+        let (expired, candidates) = crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| {
+                    Ok::<_, rusqlite::Error>((
+                        promote::has_expired(conn, project, now)?,
+                        promote::candidates_for_promotion(conn, project, now)?
+                            .into_iter()
+                            .map(|candidate| candidate.id)
+                            .collect::<std::collections::HashSet<_>>(),
+                    ))
+                })
+                .map_err(|error| format!("promoting the primers of {project}: {error}"))
+        })?;
+        if !expired && candidates.is_empty() && vectors.is_empty() {
             log_promotion(project, &promote::Promoted::default());
             return Ok((None, None));
         }
@@ -247,7 +253,7 @@ impl RefreshPrimers {
                         .map_err(|error| format!("promoting the primers of {owner}: {error}"))?;
                 }
             }
-            let promoted = promote::promote_in(tx, &owner, now)
+            let promoted = promote::promote_read(tx, &owner, now, Some(&candidates))
                 .map_err(|error| format!("promoting the primers of {owner}: {error}"))?;
             let recorded = pruned + vectors.len() + promoted.promoted + promoted.updated;
             *written.lock().expect("primer promotion") = Some((pruned, promoted));
@@ -280,20 +286,22 @@ impl RefreshPrimers {
         project: &str,
         now: i64,
     ) -> Result<Vec<(i64, String)>, String> {
-        context
-            .db
-            .with_connection(|conn| {
-                Ok::<_, rusqlite::Error>(
-                    promote::candidates_for_promotion(conn, project, now)?
-                        .into_iter()
-                        .filter(|candidate| {
-                            candidate.embedding.is_none() || candidate.model.is_none()
-                        })
-                        .map(|candidate| (candidate.id, candidate.question))
-                        .collect(),
-                )
-            })
-            .map_err(|error| format!("pruning the primer candidates of {project}: {error}"))
+        crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| {
+                    Ok::<_, rusqlite::Error>(
+                        promote::candidates_for_promotion(conn, project, now)?
+                            .into_iter()
+                            .filter(|candidate| {
+                                candidate.embedding.is_none() || candidate.model.is_none()
+                            })
+                            .map(|candidate| (candidate.id, candidate.question))
+                            .collect(),
+                    )
+                })
+                .map_err(|error| format!("pruning the primer candidates of {project}: {error}"))
+        })
     }
 
     /// The run's messages once promotion is done: one per primer it
@@ -315,20 +323,37 @@ impl RefreshPrimers {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's primers only"));
         };
-        let chosen = context
-            .db
-            .with_connection(|conn| {
-                let chosen = select(
-                    &promote::active_primers(conn, project)?,
-                    &store::unsaved_primer_tries(conn, project, KIND)?,
-                    limit,
-                );
-                chosen
-                    .into_iter()
-                    .map(|primer| Ok((orientation(conn, &primer)?, primer)))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|error| format!("reading the primers of {project}: {error}"))?;
+        let chosen = crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| {
+                    let mut primers = promote::active_primers(conn, project)?;
+                    // A stored question or answer can carry the words of its
+                    // sources even if we omit the orientation summary.
+                    if crate::dreamer::chat_filter::restricted() {
+                        let mut visible = Vec::new();
+                        for primer in primers {
+                            if !primer.sources.is_empty()
+                                && promote::candidates_by_ids(conn, &primer.sources)?.len()
+                                    == primer.sources.len()
+                            {
+                                visible.push(primer);
+                            }
+                        }
+                        primers = visible;
+                    }
+                    let chosen = select(
+                        &primers,
+                        &store::unsaved_primer_tries(conn, project, KIND)?,
+                        limit,
+                    );
+                    chosen
+                        .into_iter()
+                        .map(|primer| Ok((orientation(conn, &primer)?, primer)))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(|error| format!("reading the primers of {project}: {error}"))
+        })?;
         let allowed = context.declaration["actions"]
             .as_array()
             .is_some_and(|actions| actions.iter().any(|action| action == ACTION));

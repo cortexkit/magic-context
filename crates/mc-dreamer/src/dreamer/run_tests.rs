@@ -1018,11 +1018,11 @@ async fn an_own_app_tool_task_waits_for_setup_without_even_selecting_a_model() {
     let owner = Arc::new(Owner::new(|method, _| {
         panic!("a tool task called the app owner: {method}")
     }));
-    let profile = Target::Project {
-        harness: "pi".into(),
-        profile_id: "profile-fixture".into(),
-        project_id: "pj-fixture".into(),
-    };
+    let profile = Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+        "thalamus-harness",
+        "pi",
+        "nightly-fixture",
+    ));
     let demand = DREAM_DEMANDS
         .iter()
         .find(|demand| demand.kind == "verify")

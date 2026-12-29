@@ -141,11 +141,12 @@ pub fn candidates_for_promotion(
     // delete may have left it stored.
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
-          WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed} AND NOT {clean_slate}
+          WHERE project_path = ?1 AND source_message_time >= ?2 AND NOT {closed} AND NOT {clean_slate}{personal}
           ORDER BY project_path, harness, session_id, source_start_message_id,
                    source_end_message_id, id",
         closed = mc_db::closed_chats::closed_sql("primer_candidates.session_id"),
         clean_slate = crate::preset::HistorySource::is_clean_slate("primer_candidates"),
+        personal = crate::dreamer::chat_filter::excluding("primer_candidates.harness", "primer_candidates.session_id"),
     ))?
     .query_map(params![project, now - CANDIDATE_TTL_MS], candidate)?
     .collect()
@@ -158,8 +159,12 @@ pub(crate) fn candidates_by_ids(
 ) -> rusqlite::Result<Vec<Candidate>> {
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
-          WHERE id IN (SELECT value FROM json_each(?1)) AND NOT {} ORDER BY id",
+          WHERE id IN (SELECT value FROM json_each(?1)) AND NOT {}{} ORDER BY id",
         crate::preset::HistorySource::is_clean_slate("primer_candidates"),
+        crate::dreamer::chat_filter::excluding(
+            "primer_candidates.harness",
+            "primer_candidates.session_id"
+        ),
     ))?
     .query_map(
         [serde_json::to_string(ids).expect("ids serialize")],
@@ -588,15 +593,23 @@ pub(crate) fn promote(
     now: i64,
 ) -> rusqlite::Result<Promoted> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let done = promote_in(&tx, project, now)?;
+    let done = promote_read(&tx, project, now, None)?;
     tx.commit()?;
     Ok(done)
 }
 
 /// [`promote`] inside a transaction the caller holds and commits: a nightly
 /// run's planning write, which the engine commits through its write gate.
-pub(crate) fn promote_in(tx: &Connection, project: &str, now: i64) -> rusqlite::Result<Promoted> {
-    let candidates = candidates_for_promotion(tx, project, now)?;
+pub(crate) fn promote_read(
+    tx: &Connection,
+    project: &str,
+    now: i64,
+    read: Option<&std::collections::HashSet<i64>>,
+) -> rusqlite::Result<Promoted> {
+    let mut candidates = candidates_for_promotion(tx, project, now)?;
+    if let Some(read) = read {
+        candidates.retain(|candidate| read.contains(&candidate.id));
+    }
     let mut done = Promoted {
         candidates: candidates.len(),
         ..Promoted::default()

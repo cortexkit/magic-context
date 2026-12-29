@@ -57,6 +57,7 @@ pub(crate) mod chat_erase;
 mod compaction;
 pub(crate) use compaction::SetupWait;
 mod dreamer;
+mod dreamer_personal;
 #[cfg(test)]
 mod dreamer_restart_tests;
 #[cfg(test)]
@@ -191,6 +192,8 @@ struct Inner<C> {
     /// The dreamer, which runs scheduled memory tasks for the projects this
     /// process has sessions of. `None` without `mc.db`.
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
+    app_dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
+    personal_activity: Mutex<HashMap<SessionRef, i64>>,
     /// Once the dreamer has learned a project, its last chat can go quiet
     /// without taking the project out of maintenance.
     dreamer_folders: Mutex<DreamerFolders>,
@@ -647,7 +650,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 project_checks: Default::default(),
                 active_projects: Mutex::new(HashMap::new()),
                 upkeep_wake: upkeep::WakeProjects::default(),
+                app_dreamer: dreamer
+                    .as_ref()
+                    .map(|engine| Arc::new(engine.for_personal_projects())),
                 dreamer,
+                personal_activity: Mutex::default(),
                 dreamer_folders: Mutex::default(),
                 labs: Arc::default(),
                 dreamer_enabled: AtomicBool::new(dreamer_enabled),

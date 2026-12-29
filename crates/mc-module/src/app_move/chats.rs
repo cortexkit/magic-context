@@ -270,6 +270,14 @@ async fn install(
         service
             .chat_checkpoint("target")
             .map_err(InstallError::Work)?;
+        // The destination is personal even before Setup. Publish the mark
+        // before any copied chat evidence can be seen by background readers.
+        store
+            .save(&chat, &Durable {
+                chat_scope: prepared.chat_scope.clone(),
+                ..Durable::default()
+            })
+            .map_err(|error| InstallError::Work(super::internal(error)))?;
         let mut receipt = ChatReceipt {
             source_version: plan.listed.source_version.clone(),
             list_id: plan.listed.list_id().to_owned(),

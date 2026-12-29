@@ -228,8 +228,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let slot = self
                 .worker_slot(&mut workers, &key)
                 .map_err(ModuleError::Gated)?;
-            self.running(slot, &key)
-                .map_err(ModuleError::Gated)?
+            let worker = self.running(slot, &key).map_err(ModuleError::Gated)?;
+            // A worker can start writing as soon as its Setup is queued.
+            // Publish the chat's provenance while the admission lock is held.
+            let prior = set_up.insert(key.clone(), record);
+            #[cfg(test)]
+            PERSONAL_MARK_BEFORE_SETUP.with(|mark| {
+                if let Some(mark) = mark.take() {
+                    mark.set(Some(set_up.get(&key).is_some_and(|setup| setup.personal)));
+                }
+            });
+            if worker
                 .send(Job::Setup(
                     Box::new(route),
                     request,
@@ -238,9 +247,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     view_seen,
                     done,
                 ))
-                .map_err(|_| ModuleError::Stopped)?;
+                .is_err()
+            {
+                if let Some(prior) = prior {
+                    set_up.insert(key.clone(), prior);
+                } else {
+                    set_up.remove(&key);
+                }
+                return Err(ModuleError::Stopped);
+            }
         }
-        set_up.insert(key, record);
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
@@ -427,4 +443,33 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .and_then(Result::ok)
             .unwrap_or_default()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PERSONAL_MARK_BEFORE_SETUP: std::cell::Cell<Option<PersonalMarkProbe>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+type PersonalMarkProbe = std::rc::Rc<std::cell::Cell<Option<bool>>>;
+
+#[cfg(test)]
+#[tokio::test]
+async fn personal_mark_is_visible_before_the_worker_can_write_at_setup() {
+    let temp = tempfile::tempdir().unwrap();
+    let client =
+        mc_ports::own_app::test_support::Owner::new(|method, _| panic!("unexpected call {method}"));
+    let module = Module::new(client, crate::pass::Settings::default(), None, None);
+    let route = crate::personal::tests::route(
+        temp.path(),
+        "new-personal",
+        true,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    let result = std::rc::Rc::new(std::cell::Cell::new(None));
+    PERSONAL_MARK_BEFORE_SETUP.set(Some(result.clone()));
+    module
+        .queue_setup(route, crate::personal::tests::setup("head"))
+        .unwrap();
+    assert_eq!(result.get(), Some(true));
 }

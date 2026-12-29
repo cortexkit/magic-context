@@ -42,6 +42,7 @@ pub(crate) struct Context<'a, C> {
     /// is set.
     pub dreamer_settings: Option<crate::dreamer::engine::Settings>,
     pub client: &'a Arc<C>,
+    pub personal_chat: Option<&'a cortexkit_role_compaction::read::SessionRef>,
     /// For a project subject: whether the app reads know the project.
     pub project_known: bool,
     /// The move journal's gate: a note command refuses a session note of a
@@ -536,7 +537,7 @@ pub(super) fn version(
 
 /// The refusal for a run that could not take its write now: nothing ran, so
 /// repeating the same request is safe.
-pub(super) fn unavailable_error() -> ErrorBody {
+pub(crate) fn unavailable_error() -> ErrorBody {
     ErrorBody::new(
         "unavailable",
         "The command could not run now; nothing changed. Retry with the same request_id.",

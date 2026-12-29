@@ -748,8 +748,16 @@ async fn interruption_after_target_partial_rows_state_or_before_checkpoint_repla
                 count(&f.dest(), "SELECT count(*) FROM compartments"),
                 i64::from(at != "target")
             );
+            let saved = f.store.read_state(&key).unwrap();
             assert_eq!(
-                f.store.read_state(&key).unwrap().is_some(),
+                saved
+                    .as_ref()
+                    .and_then(|state| state.chat_scope.as_ref())
+                    .is_some_and(|scope| scope.personal),
+                at != "target"
+            );
+            assert_eq!(
+                saved.is_some_and(|state| state.prepared_view.is_some()),
                 matches!(at, "state" | "before_checkpoint")
             );
             if at == "rows" {

@@ -218,9 +218,10 @@ fn pending_candidates_as(
     let binds: [&dyn rusqlite::ToSql; 2] = [&cutoff, &chain];
     conn.prepare(&format!(
         "SELECT id, content, proposed_category, session_id FROM memory_observations
-          WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {} {visibility}
+          WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {} {visibility}{}
           ORDER BY created_at, id",
-        mc_db::closed_chats::closed_sql("memory_observations.session_id")
+        mc_db::closed_chats::closed_sql("memory_observations.session_id"),
+        crate::dreamer::chat_filter::observation(),
     ))?
     .query_map(&binds[..if chain.is_some() { 2 } else { 1 }], |row| {
         Ok(Candidate {
@@ -520,20 +521,31 @@ fn decay_cutoff(now: i64) -> i64 {
 /// Take every observation that has waited longer than
 /// [`OBSERVATION_TTL_MS`] at `now` out of review, unreviewed: it is marked,
 /// not deleted. Returns how many left.
-pub(crate) fn decay(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+fn decay_read(conn: &Connection, now: i64, read: &HashSet<i64>) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE memory_observations SET consumed_at = ?1
-          WHERE consumed_at IS NULL AND created_at < ?2",
-        params![now, decay_cutoff(now)],
+          WHERE consumed_at IS NULL AND created_at < ?2
+            AND id IN (SELECT value FROM json_each(?3))",
+        params![
+            now,
+            decay_cutoff(now),
+            serde_json::to_string(read).expect("ids serialize")
+        ],
     )
+}
+
+#[cfg(test)]
+pub(crate) fn decay(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    decay_read(conn, now, &expired(conn, now)?)
 }
 
 /// The observations [`decay`] takes out of review at `now`.
 fn expired(conn: &Connection, now: i64) -> rusqlite::Result<HashSet<i64>> {
-    conn.prepare(
+    conn.prepare(&format!(
         "SELECT id FROM memory_observations
-          WHERE consumed_at IS NULL AND created_at < ?1",
-    )?
+          WHERE consumed_at IS NULL AND created_at < ?1{}",
+        crate::dreamer::chat_filter::observation()
+    ))?
     .query_map([decay_cutoff(now)], |row| row.get(0))?
     .collect()
 }
@@ -619,17 +631,19 @@ impl ReviewUserMemories {
         context: &TaskContext<'_>,
         now: i64,
     ) -> Result<(Option<PlanningWrite>, Option<AfterWrite>), String> {
-        let leaving = context
-            .db
-            .with_connection(|conn| expired(conn, now))
-            .map_err(|error| format!("reading the person's observations: {error}"))?;
+        let leaving = crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| expired(conn, now))
+                .map_err(|error| format!("reading the person's observations: {error}"))
+        })?;
         if leaving.is_empty() {
             return Ok((None, None));
         }
         let decayed = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&decayed);
         let write = Box::new(move |tx: &Transaction<'_>| {
-            let left = decay(tx, now)
+            let left = decay_read(tx, now, &leaving)
                 .map_err(|error| format!("taking old observations out of review: {error}"))?;
             counted.store(left, Ordering::SeqCst);
             Ok(left)
@@ -662,15 +676,17 @@ impl ReviewUserMemories {
             .as_u64()
             .filter(|threshold| *threshold > 0)
             .map_or(PROMOTION_THRESHOLD, |threshold| threshold as usize);
-        let (memories, candidates) = context
-            .db
-            .with_connection(|conn| {
-                Ok::<_, rusqlite::Error>((
-                    live_memories(conn, &context.memory_reader())?,
-                    pending_candidates_as(conn, now, Some(&context.memory_reader()))?,
-                ))
-            })
-            .map_err(|error| format!("reading the person's memories and observations: {error}"))?;
+        let (memories, candidates) = crate::dreamer::chat_filter::verified(|| {
+            context
+                .db
+                .with_connection(|conn| {
+                    Ok::<_, rusqlite::Error>((
+                        live_memories(conn, &context.memory_reader())?,
+                        pending_candidates_as(conn, now, Some(&context.memory_reader()))?,
+                    ))
+                })
+                .map_err(|error| format!("reading the person's memories and observations: {error}"))
+        })?;
         if candidates.len() < threshold && !memories.iter().any(Memory::unsorted) {
             return Ok(Vec::new());
         }

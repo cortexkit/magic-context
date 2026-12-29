@@ -298,9 +298,8 @@ impl AccountWait {
         now_ms: i64,
     ) -> Option<Self> {
         let (cause, until_ms) = match code {
-            "cost_unknown" | "not_runnable" | "tools_unsupported" | "unknown_chat" => {
-                (Cause::NoRoute, i64::MAX)
-            }
+            "cost_unknown" | "not_runnable" | "tools_unsupported" | "unknown_chat"
+            | "chat_deleted" => (Cause::NoRoute, i64::MAX),
             "app_closed" => (Cause::AppClosed, i64::MAX),
             "limit" => (Cause::AccountLimit, until(now_ms, retry_after_secs, None)),
             "sign_in" => (Cause::SignIn, until(now_ms, retry_after_secs, None)),
