@@ -115,7 +115,8 @@ fn payer_lost_send_admits_only_history_with_a_newer_message() {
 }
 
 fn append_new_work(chat: &mut Session) {
-    use cortexkit_role_compaction::read::{Entry, Part, PartBody, Role};
+    use cortexkit_role_compaction::part::{Part, PartBody};
+    use cortexkit_role_compaction::read::{Entry, Role};
     let newest = chat.index.entries().last().unwrap().ordinal;
     let mut part = Part::new(
         "p",
@@ -137,7 +138,8 @@ fn ready_for_an_automatic_summary(
     chat: &mut Session,
     runner: &crate::summary::follow::tests::Runner,
 ) {
-    use cortexkit_role_compaction::read::{Entry, Part, PartBody, Role};
+    use cortexkit_role_compaction::part::{Part, PartBody};
+    use cortexkit_role_compaction::read::{Entry, Role};
     let newest = chat.index.entries().last().unwrap().ordinal;
     // Keep a substantial older prompt to summarize after setting aside the latest reply.
     chat.index.extend(
