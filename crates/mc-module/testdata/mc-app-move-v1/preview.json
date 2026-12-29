@@ -1,0 +1,682 @@
+{
+  "give_up.done.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "given_up"
+    }
+  },
+  "give_up.request.json": {
+    "method": "app_move.give_up",
+    "params": {
+      "move_id": "mv_example_1"
+    }
+  },
+  "give_up.running.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "running",
+      "step": "removing",
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 120,
+        "total": 183
+      },
+      "messages": {
+        "done": 0,
+        "total": 0
+      }
+    }
+  },
+  "look_again.changed.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "running",
+      "step": "chats",
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 182,
+        "total": 183
+      },
+      "messages": {
+        "done": 1040018,
+        "total": 1042126
+      }
+    }
+  },
+  "look_again.request.json": {
+    "method": "app_move.look_again",
+    "params": {
+      "move_id": "mv_example_1"
+    }
+  },
+  "look_again.unchanged.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "ready",
+      "checked_at_ms": 1798560960000,
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 183,
+        "total": 183
+      },
+      "messages": {
+        "done": 1042118,
+        "total": 1042118
+      },
+      "account": [
+        {
+          "kind": "chat",
+          "old": 9631,
+          "brought": 183,
+          "left": 9448
+        },
+        {
+          "kind": "summary",
+          "old": 11633,
+          "brought": 11590,
+          "left": 43
+        },
+        {
+          "kind": "memory",
+          "old": 16439,
+          "brought": 16120,
+          "left": 319
+        },
+        {
+          "kind": "note",
+          "old": 3034,
+          "brought": 2988,
+          "left": 46
+        },
+        {
+          "kind": "primer",
+          "old": 210,
+          "brought": 204,
+          "left": 6
+        }
+      ],
+      "left": [
+        {
+          "kind": "chat",
+          "reason": "subagent",
+          "count": 9402
+        },
+        {
+          "kind": "chat",
+          "reason": "not_in_app",
+          "count": 41
+        },
+        {
+          "kind": "chat",
+          "reason": "other_app",
+          "count": 5
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_app",
+          "count": 31
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_chat",
+          "count": 12
+        },
+        {
+          "kind": "memory",
+          "reason": "folder_not_found",
+          "count": 302
+        },
+        {
+          "kind": "memory",
+          "reason": "already_there",
+          "count": 17
+        },
+        {
+          "kind": "note",
+          "reason": "not_in_app",
+          "count": 46
+        },
+        {
+          "kind": "primer",
+          "reason": "folder_not_found",
+          "count": 6
+        }
+      ]
+    }
+  },
+  "refusal.already_switched.json": {
+    "error": {
+      "code": "already_switched",
+      "message": "The new plugin already uses this data, so it stays."
+    }
+  },
+  "refusal.disk_full.json": {
+    "error": {
+      "code": "disk_full",
+      "message": "The move needs 13.2 GB of free disk space. 8.1 GB are free.",
+      "detail": {
+        "needs_bytes": 13139902464,
+        "free_bytes": 8100000000
+      }
+    }
+  },
+  "refusal.no_old_store.json": {
+    "error": {
+      "code": "no_old_store",
+      "message": "There is no Magic Context data to move."
+    }
+  },
+  "refusal.old_store_damaged.json": {
+    "error": {
+      "code": "old_store_damaged",
+      "message": "The old database is damaged, so it can't be moved."
+    }
+  },
+  "refusal.old_store_too_old.json": {
+    "error": {
+      "code": "old_store_too_old",
+      "message": "The old data comes from a version before 0.48. Update the old plugin once and start the app, then try again.",
+      "detail": {
+        "schema": 88,
+        "needs": 95
+      }
+    }
+  },
+  "refusal.other_move.json": {
+    "error": {
+      "code": "other_move",
+      "message": "Another move is not finished.",
+      "detail": {
+        "move_id": "mv_example_0"
+      }
+    }
+  },
+  "refusal.unknown_move.json": {
+    "error": {
+      "code": "unknown_move",
+      "message": "This move doesn't exist."
+    }
+  },
+  "report.reply.json": {
+    "left": [
+      {
+        "kind": "memory",
+        "reason": "folder_not_found",
+        "name": "git:3f1c…",
+        "folder": null,
+        "app": null,
+        "count": 302
+      },
+      {
+        "kind": "chat",
+        "reason": "not_in_app",
+        "name": "ses_example_gone",
+        "folder": "/Users/example/shop",
+        "app": "opencode2",
+        "count": 1
+      },
+      {
+        "kind": "summary",
+        "reason": "not_in_chat",
+        "name": "Checkout page",
+        "folder": "/Users/example/shop",
+        "app": "pi",
+        "count": 12
+      }
+    ],
+    "next": null
+  },
+  "report.request.json": {
+    "method": "app_move.report",
+    "params": {
+      "move_id": "mv_example_1",
+      "limit": 100
+    }
+  },
+  "start.after_switch.request.json": {
+    "method": "app_move.start",
+    "params": {
+      "move_id": "mv_example_2",
+      "apps": [
+        "opencode2"
+      ],
+      "after_switch": true
+    }
+  },
+  "start.request.json": {
+    "method": "app_move.start",
+    "params": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ]
+    }
+  },
+  "status.chats.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "running",
+      "step": "chats",
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 41,
+        "total": 183
+      },
+      "messages": {
+        "done": 612400,
+        "total": 1042118
+      }
+    }
+  },
+  "status.copying_store.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "running",
+      "step": "copying_store"
+    }
+  },
+  "status.failed.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "failed",
+      "step": "chats",
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 77,
+        "total": 183
+      },
+      "messages": {
+        "done": 700100,
+        "total": 1042118
+      },
+      "problem": {
+        "code": "chat_list_unreadable",
+        "message": "The messages of the chat \"Checkout page\" can't be read.",
+        "detail": {
+          "app": "opencode2",
+          "chat": "ses_example_1"
+        }
+      }
+    }
+  },
+  "status.projects.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "running",
+      "step": "projects",
+      "projects": {
+        "done": 12,
+        "total": 56
+      },
+      "chats": {
+        "done": 0,
+        "total": 183
+      },
+      "messages": {
+        "done": 0,
+        "total": 1042118
+      }
+    }
+  },
+  "status.ready.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "ready",
+      "checked_at_ms": 1798560912000,
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 183,
+        "total": 183
+      },
+      "messages": {
+        "done": 1042118,
+        "total": 1042118
+      },
+      "account": [
+        {
+          "kind": "chat",
+          "old": 9631,
+          "brought": 183,
+          "left": 9448
+        },
+        {
+          "kind": "summary",
+          "old": 11633,
+          "brought": 11590,
+          "left": 43
+        },
+        {
+          "kind": "memory",
+          "old": 16439,
+          "brought": 16120,
+          "left": 319
+        },
+        {
+          "kind": "note",
+          "old": 3034,
+          "brought": 2988,
+          "left": 46
+        },
+        {
+          "kind": "primer",
+          "old": 210,
+          "brought": 204,
+          "left": 6
+        }
+      ],
+      "left": [
+        {
+          "kind": "chat",
+          "reason": "subagent",
+          "count": 9402
+        },
+        {
+          "kind": "chat",
+          "reason": "not_in_app",
+          "count": 41
+        },
+        {
+          "kind": "chat",
+          "reason": "other_app",
+          "count": 5
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_app",
+          "count": 31
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_chat",
+          "count": 12
+        },
+        {
+          "kind": "memory",
+          "reason": "folder_not_found",
+          "count": 302
+        },
+        {
+          "kind": "memory",
+          "reason": "already_there",
+          "count": 17
+        },
+        {
+          "kind": "note",
+          "reason": "not_in_app",
+          "count": 46
+        },
+        {
+          "kind": "primer",
+          "reason": "folder_not_found",
+          "count": 6
+        }
+      ]
+    }
+  },
+  "status.request.json": {
+    "method": "app_move.status",
+    "params": {
+      "move_id": "mv_example_1"
+    }
+  },
+  "status.unexplained.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "failed",
+      "step": "checking",
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 183,
+        "total": 183
+      },
+      "messages": {
+        "done": 1042118,
+        "total": 1042118
+      },
+      "account": [
+        {
+          "kind": "memory",
+          "old": 16439,
+          "brought": 16119,
+          "left": 319,
+          "unexplained": 1
+        },
+        {
+          "kind": "chat",
+          "old": 9631,
+          "brought": 183,
+          "left": 9448
+        }
+      ],
+      "problem": {
+        "code": "account_open",
+        "message": "1 memory was neither moved nor left behind for a known reason."
+      }
+    }
+  },
+  "switched.reply.json": {
+    "move": {
+      "move_id": "mv_example_1",
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "started_at_ms": 1798560000000,
+      "old_store": {
+        "bytes": 6569951232,
+        "schema": 95
+      },
+      "state": "switched",
+      "checked_at_ms": 1798560912000,
+      "projects": {
+        "done": 56,
+        "total": 56
+      },
+      "chats": {
+        "done": 183,
+        "total": 183
+      },
+      "messages": {
+        "done": 1042118,
+        "total": 1042118
+      },
+      "account": [
+        {
+          "kind": "chat",
+          "old": 9631,
+          "brought": 183,
+          "left": 9448
+        },
+        {
+          "kind": "summary",
+          "old": 11633,
+          "brought": 11590,
+          "left": 43
+        },
+        {
+          "kind": "memory",
+          "old": 16439,
+          "brought": 16120,
+          "left": 319
+        },
+        {
+          "kind": "note",
+          "old": 3034,
+          "brought": 2988,
+          "left": 46
+        },
+        {
+          "kind": "primer",
+          "old": 210,
+          "brought": 204,
+          "left": 6
+        }
+      ],
+      "left": [
+        {
+          "kind": "chat",
+          "reason": "subagent",
+          "count": 9402
+        },
+        {
+          "kind": "chat",
+          "reason": "not_in_app",
+          "count": 41
+        },
+        {
+          "kind": "chat",
+          "reason": "other_app",
+          "count": 5
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_app",
+          "count": 31
+        },
+        {
+          "kind": "summary",
+          "reason": "not_in_chat",
+          "count": 12
+        },
+        {
+          "kind": "memory",
+          "reason": "folder_not_found",
+          "count": 302
+        },
+        {
+          "kind": "memory",
+          "reason": "already_there",
+          "count": 17
+        },
+        {
+          "kind": "note",
+          "reason": "not_in_app",
+          "count": 46
+        },
+        {
+          "kind": "primer",
+          "reason": "folder_not_found",
+          "count": 6
+        }
+      ]
+    }
+  },
+  "switched.request.json": {
+    "method": "app_move.switched",
+    "params": {
+      "move_id": "mv_example_1"
+    }
+  }
+}

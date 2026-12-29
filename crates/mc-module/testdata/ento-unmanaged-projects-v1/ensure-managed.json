@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:thalamus-harness","method":"project.ensure_unmanaged","params":{"path":"/fixture/managed"},"reply":{"result":{"created":false,"path":"/fixture/managed","project_id":"pj-managed","unmanaged":false}}}
+]

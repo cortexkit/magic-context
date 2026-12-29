@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:phone","method":"project.unmanaged_root","params":{"project_id":"pj-0000000000000001"},"reply":{"result":{"project_id":"pj-0000000000000001","root":"/fixture/repo","unmanaged":true}}}
+]

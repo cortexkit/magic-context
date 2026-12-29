@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:phone","method":"context.project","params":{"folder":"/fixture/repo","include_unmanaged":true},"reply":{"result":{"domain":null,"members_digest":null,"project_id":"pj-0000000000000001","stamp":{"generation":1,"incarnation":"0123456789abcdef","logPosition":0},"unmanaged":true,"via":"exact","workspace_id":null}}}
+]

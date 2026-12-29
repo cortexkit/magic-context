@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:magic-context","method":"project.ensure_unmanaged","params":{"path":"/fixture/repo"},"reply":{"result":{"created":true,"path":"/fixture/repo","project_id":"pj-0000000000000001","unmanaged":true}}}
+]

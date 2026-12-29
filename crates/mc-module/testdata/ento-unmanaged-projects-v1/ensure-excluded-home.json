@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:magic-context","method":"project.ensure_unmanaged","params":{"path":"/home/user"},"reply":{"code":"unmanaged_folder_excluded","detail":{"reason":"home"},"message":"this folder cannot have an unmanaged project"}}
+]

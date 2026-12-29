@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:magic-context","method":"project.remove_unmanaged","params":{"project_ids":["pj-0000000000000002","pj-0000000000000001","pj-managed","pj-missing"]},"reply":{"result":{"kept":[{"project_id":"pj-0000000000000001","reason":"opened"},{"project_id":"pj-managed","reason":"managed"},{"project_id":"pj-missing","reason":"not_found"}],"removed":["pj-0000000000000002"]}}}
+]
