@@ -180,6 +180,8 @@ pub enum ChildRetract {
 
 /// Each call concerns one session: the transport sends it on a route bound to
 /// that session, so the request itself never names it.
+// For each new method, decide whether OwnApp should forward it or use its
+// default. A default for a managed runner must not send work outside the app.
 pub trait RunnerClient: Send + Sync + 'static {
     /// One call to the app owner's management surface, outside any scope.
     fn own_app_call(

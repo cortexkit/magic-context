@@ -352,7 +352,13 @@ impl<C: RunnerClient> Router for OwnApp<C> {
                 route.variant = entry.effort;
                 let mut runner = RunnerRef::new(OWNER, route.clone());
                 runner.harness = Some(self.target.harness().to_owned());
-                tracing::debug!(target: "mc_module::own_app", task = %self.task, source = ?choice.source,
+                let source = choice
+                    .source
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|source| matches!(*source, "configured" | "chat" | "covered"))
+                    .unwrap_or("other");
+                tracing::debug!(target: "mc_module::own_app", task = %self.task, %source,
                     "ck-mc: own app selected the task model");
                 Ok(SelectAnswer::new(
                     decision_id(&entry.sign_in),

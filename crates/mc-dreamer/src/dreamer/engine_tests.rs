@@ -1221,11 +1221,7 @@ async fn route_retry_serializes_waits_sharing_an_owner() {
     assert!(client.sends.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
-    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
-
-    let (_dir, db) = store();
+fn own_app_curate_fixture(db: &ContextDb) -> Arc<Engine> {
     db.with_connection(|conn| {
         for id in 1..=4_i64 {
             let content = format!("Made-up rule {id}.");
@@ -1238,13 +1234,21 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
         }
         Ok::<(), rusqlite::Error>(())
     }).unwrap();
-    let engine = Arc::new(
+    Arc::new(
         Engine::new(
             "this",
             vec![Box::new(crate::dreamer::tasks::curate::Curate)],
         )
         .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
-    );
+    )
+}
+
+#[tokio::test]
+async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+
+    let (_dir, db) = store();
+    let engine = own_app_curate_fixture(&db);
     let settings = Settings::default();
     engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
     make_due(&db);
@@ -1313,6 +1317,61 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
         ]
     );
     assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
+}
+
+#[tokio::test]
+async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
+    use crate::summary::account_wait::TEST_NOW_MS;
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+
+    let (_dir, db) = store();
+    let engine = own_app_curate_fixture(&db);
+    let profile = profile();
+    let settings = Settings::default();
+    let start = now_ms();
+    engine.see_project(&db, PROJECT, FOLDER, profile.clone(), &settings, start);
+    make_due(&db);
+    db.with_connection(|conn| {
+        conn.execute("UPDATE dream_schedules SET schedule = '*/5 * * * *'", [])
+    })
+    .unwrap();
+    let owner = Arc::new(Owner::new(|method, _| {
+        assert_eq!(method, "personal.task_model");
+        Ok(
+            json!({"result":{"none":{"code":"app_closed","message":"Pi is closed","retryable":true}}}),
+        )
+    }));
+    let client = OwnApp::new(
+        owner.clone(),
+        Target::Project {
+            harness: "pi".into(),
+            profile_id: "profile-fixture".into(),
+            project_id: PROJECT.into(),
+        },
+        "magic-context.dream.curate",
+    );
+    let mut tried_at = Vec::new();
+    for offset in (0..60 * 60_000).step_by(30_000) {
+        let at = start + offset;
+        let due = db.with_connection(|conn| store::due(conn, at)).unwrap();
+        for due in due {
+            tried_at.push(offset);
+            assert!(tried_at.len() <= 4, "closed app was polled at {tried_at:?}");
+            TEST_NOW_MS
+                .scope(
+                    at,
+                    engine.run_due(
+                        &db, &client, &settings, due, PROJECT, FOLDER, &profile, None,
+                    ),
+                )
+                .await;
+        }
+    }
+    assert_eq!(tried_at, [0, 900_000, 1_800_000, 2_700_000]);
+    assert_eq!(owner.calls().len(), tried_at.len());
+    assert!(runs(&db)
+        .iter()
+        .all(|run| run.1.as_deref() == Some("waiting")));
 }
 
 #[tokio::test]

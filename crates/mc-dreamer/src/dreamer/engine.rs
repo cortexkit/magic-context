@@ -2051,25 +2051,27 @@ impl Engine {
             "skipped" => Settled::Skipped {
                 reason: end.skip_reason.clone().expect("a skipped run has a reason"),
             },
-            "waiting"
-                if end
-                    .batches
-                    .last()
-                    .is_some_and(|batch| batch["own_app_setup"].is_string()) =>
-            {
-                Settled::OwnAppHold {
-                    reason: end.error.clone().unwrap_or_default(),
+            "waiting" => {
+                let reason = end.error.clone().unwrap_or_default();
+                let last = end.batches.last();
+                if last.is_some_and(|batch| batch["own_app_setup"].is_string()) {
+                    Settled::OwnAppHold { reason }
+                } else if let Some(until) =
+                    last.and_then(|batch| batch["own_app_wait_until"].as_i64())
+                {
+                    Settled::OwnAppWait { until, reason }
+                } else {
+                    Settled::Waiting {
+                        until: end
+                            .batches
+                            .iter()
+                            .rev()
+                            .find_map(|batch| batch["wait_until"].as_i64())
+                            .unwrap_or_else(|| now_ms() + 5 * 60_000),
+                        reason,
+                    }
                 }
             }
-            "waiting" => Settled::Waiting {
-                until: end
-                    .batches
-                    .iter()
-                    .rev()
-                    .find_map(|batch| batch["wait_until"].as_i64())
-                    .unwrap_or_else(|| now_ms() + 5 * 60_000),
-                reason: end.error.clone().unwrap_or_default(),
-            },
             "pack_changed" => Settled::Waiting {
                 until: now_ms(),
                 reason: "pack changed".into(),
@@ -3059,6 +3061,11 @@ impl Engine {
                     if let Some(app) = wait.own_app_setup() {
                         if let Some(batch) = end.batches.last_mut() {
                             batch["own_app_setup"] = json!(app);
+                        }
+                    }
+                    if wait.own_app_unavailable() {
+                        if let Some(batch) = end.batches.last_mut() {
+                            batch["own_app_wait_until"] = json!(wait.until_ms);
                         }
                     }
                     return;

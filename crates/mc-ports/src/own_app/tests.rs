@@ -489,3 +489,31 @@ async fn app_send_rechecks_input_authority_at_the_transport_boundary() {
     assert_eq!(visits.load(Ordering::Relaxed), 2);
     assert_eq!(owner.calls().len(), 1);
 }
+
+#[tokio::test]
+async fn app_accepts_a_model_choice_with_an_unfamiliar_or_missing_source() {
+    let mut replies = [
+        Some(json!("future_source")),
+        None,
+        Some(json!({"future": true})),
+    ]
+    .into_iter();
+    let owner = Arc::new(Owner::new(move |method, _| {
+        assert_eq!(method, wire::MODEL);
+        let mut reply = fixture("1-model-summary.reply");
+        let choice = reply["result"]["choice"].as_object_mut().unwrap();
+        if let Some(source) = replies.next().unwrap() {
+            choice.insert("source".into(), source);
+        } else {
+            choice.remove("source");
+        }
+        Ok(reply)
+    }));
+    let app = adapter(owner);
+    for _ in 0..3 {
+        assert_eq!(
+            app.select(select()).await.unwrap().route.model,
+            "claude-haiku-5-5"
+        );
+    }
+}

@@ -79,6 +79,7 @@ const MAX_REFUSED_ROUTES: usize = 4;
 /// notice start a new summarizer run against the same accounts, with no
 /// failure ever counted to slow it down.
 pub const MIN_WAIT_MS: i64 = 60 * 1000;
+const NIGHTLY_APP_WAIT_MS: i64 = 15 * MIN_WAIT_MS;
 
 /// Which summarizer send met the refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +271,17 @@ impl AccountWait {
         self.no_model.as_deref()?.own_app_message()
     }
 
+    /// An unsent app task needs time for its owner to become reachable,
+    /// even if the schedule would otherwise become due sooner.
+    pub fn own_app_unavailable(&self) -> bool {
+        matches!(self.cause, Cause::RetryFloor | Cause::AppClosed)
+            && self
+                .no_model
+                .as_deref()
+                .and_then(NoModel::own_app_harness)
+                .is_some()
+    }
+
     pub fn own_app_wait(
         harness: &str,
         code: &str,
@@ -296,9 +308,13 @@ impl AccountWait {
                 } else {
                     Cause::RetryFloor
                 },
-                now_ms.saturating_add(
-                    super::run::backoff(super::run::MAX_RETRIES - 1).as_millis() as i64
-                ),
+                // A background app can stay closed for hours. Don't turn its
+                // night-long absence into a new entry every few seconds.
+                now_ms.saturating_add(if send == SendKind::Dream {
+                    NIGHTLY_APP_WAIT_MS
+                } else {
+                    MIN_WAIT_MS
+                }),
             ),
             _ => return None,
         };

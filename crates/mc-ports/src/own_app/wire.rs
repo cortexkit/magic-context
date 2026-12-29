@@ -23,21 +23,13 @@ pub(super) struct Entry {
     pub sign_in: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Source {
-    Configured,
-    Chat,
-    Covered,
-}
-
 #[derive(Deserialize)]
 pub(super) struct Choice {
     #[serde(flatten)]
     pub entry: Entry,
     pub context: u64,
     pub output: u64,
-    pub source: Source,
+    pub source: Option<Value>,
 }
 
 #[derive(Deserialize)]

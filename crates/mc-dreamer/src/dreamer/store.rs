@@ -185,18 +185,33 @@ pub(super) fn same_slot(conn: &Connection, due: &Due) -> rusqlite::Result<bool> 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
     /// It ran (whether or not it changed anything): due at the next slot.
-    Ran { status: &'static str },
+    Ran {
+        status: &'static str,
+    },
     /// It failed: due at the next slot, with one more failure counted.
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     /// An account or routing named a time to ask again: due then, or at the
     /// next slot if that comes first. Nothing is counted against the task.
-    Waiting { until: i64, reason: String },
+    Waiting {
+        until: i64,
+        reason: String,
+    },
+    OwnAppWait {
+        until: i64,
+        reason: String,
+    },
     /// There is nothing a timer can change; Setup can reopen the schedule.
-    OwnAppHold { reason: String },
+    OwnAppHold {
+        reason: String,
+    },
     /// It couldn't start here (its evidence is missing on this machine, or
     /// another computer holds the role): due at the next slot. A task that
     /// only finds its owner locked is not skipped: its slot stays due.
-    Skipped { reason: super::skip::Reason },
+    Skipped {
+        reason: super::skip::Reason,
+    },
 }
 
 /// Record how a run of `task` for `owner` ended, and when it is due next.
@@ -272,6 +287,12 @@ impl<'a> Settlement<'a> {
                 Some(reason.as_str().into()),
                 (!schedule.trim().is_empty())
                     .then(|| next_slot.map_or(*until, |slot| slot.min(*until))),
+                "failures",
+            ),
+            Settled::OwnAppWait { until, reason } => (
+                "waiting",
+                Some(reason.as_str().into()),
+                (!schedule.trim().is_empty()).then_some(*until),
                 "failures",
             ),
             Settled::OwnAppHold { reason } => {

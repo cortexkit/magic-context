@@ -85,6 +85,35 @@ fn cause(projection: &Projection) -> Option<Value> {
     projection.row(NOW)["summarizer"].get("cause").cloned()
 }
 
+#[test]
+fn a_lasting_own_app_hold_does_not_show_a_date_in_the_summary_row() {
+    use crate::summary::account_wait::{AccountWait, SendKind};
+
+    let wait = AccountWait::own_app_wait(
+        "pi",
+        "cost_unknown",
+        "The model's cost is unknown.",
+        None,
+        SendKind::TurnOne,
+        NOW,
+    )
+    .unwrap();
+    let projection = Projection {
+        wait: Some((wait.party(), wait.until_ms)),
+        saved: Saved {
+            no_model: wait.no_model.map(|note| *note),
+            ..Saved::default()
+        },
+        ..Projection::default()
+    };
+    let row = &projection.row(NOW)["summarizer"];
+    assert_eq!(row["state"], "waiting");
+    assert_eq!(row["on"], "capacity");
+    assert_eq!(row["cause"]["code"], "cost_unknown");
+    assert!(row.get("until_ms").is_none());
+    assert_eq!(projection.deadline(NOW), None);
+}
+
 fn placement() -> Projection {
     Projection {
         saved: Saved {

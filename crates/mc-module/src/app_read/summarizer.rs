@@ -213,6 +213,7 @@ impl Projection {
                 }
                 Party::Account => json!({"state":"waiting","on":"account","until_ms":until}),
                 Party::Person => json!({"state":"waiting","on":"person"}),
+                // A hold lifted by Setup, not a timer, has no date to show.
                 Party::Capacity if until == i64::MAX => json!({"state":"waiting","on":"capacity"}),
                 Party::Capacity => json!({"state":"waiting","on":"capacity","until_ms":until}),
             };

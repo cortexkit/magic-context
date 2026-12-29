@@ -219,7 +219,9 @@ async fn overload_retries_twice_and_only_then_excludes_the_entry() {
         run::run_tracked(&app, None, &job, None).await,
         Err(SummaryError::Failed(_))
     ));
-    assert!(before.elapsed() >= run::backoff(0) + run::backoff(1));
+    // Both pauses must happen. Sampled backoffs would use different jitter
+    // from the sleeps in the run; their documented bounds don't depend on it.
+    assert!(before.elapsed() >= std::time::Duration::from_secs(8));
     let all = owner.calls();
     let ids = all
         .iter()
@@ -379,6 +381,12 @@ async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_
         };
         assert_eq!(wait.code, code);
         assert_eq!(wait.until_ms == i64::MAX, lasting);
+        if !lasting {
+            assert_eq!(
+                wait.until_ms - wait.at_ms,
+                crate::summary::account_wait::MIN_WAIT_MS
+            );
+        }
         assert_eq!(
             wait.own_app_setup(),
             (lasting && code != "unknown_chat").then_some("opencode2")
