@@ -254,6 +254,7 @@ fn build_manifest(
         step::PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_owned(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_owned(),
+        "scope-personal/v1".to_owned(),
         // A flow's route is stamped with its flow, and admitted only to the
         // declared flow operations: ck-mc never
         // treats a call from a flow as a call from the agent that owns it.
@@ -348,4 +349,20 @@ fn build_manifest(
             },
         )
         .build()
+}
+
+#[cfg(test)]
+#[test]
+fn registration_manifest_advertises_personal_scope() {
+    for agent_data in [false, true] {
+        let manifest = serde_json::to_value(manifest_for(crate::MODULE_ID, agent_data)).unwrap();
+        let claims = manifest["capabilities"]["provides"].as_array().unwrap();
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| claim.as_str() == Some("scope-personal/v1"))
+                .count(),
+            1
+        );
+    }
 }
