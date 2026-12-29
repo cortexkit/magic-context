@@ -94,6 +94,166 @@ fn summary_only_does_not_authorize_reading_or_revising_a_project_neighbour() {
     }
 }
 
+#[ignore = "restart timing probe"]
+#[tokio::test]
+async fn restart_release_cost() {
+    for (closed, chats) in [
+        (2000, 0),
+        (2000, 1),
+        (2000, 8),
+        (8000, 0),
+        (8000, 1),
+        (8000, 8),
+    ] {
+        let (_dir, db, job) = store_with_candidates();
+        let facts = turn_facts(&db, &job).unwrap();
+        let sample = prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        db.with_connection(|conn| {
+            let mut request = stage_row(conn, &sample.stage).unwrap().unwrap().request;
+            request.as_object_mut().unwrap().remove("prompt");
+            request["visibilityProcess"] = json!("prior process");
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("DELETE FROM memory_pending_facts; DELETE FROM memory_stage_attempts;").unwrap();
+            let mut bytes = 0;
+            for n in 1..=closed+chats {
+                let key = format!("stage-{n:06}");
+                let publication = format!("pub-{n:06}");
+                tx.prepare_cached("INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
+                    VALUES(?1,'project',?2,?3,1)").unwrap()
+                    .execute(params![publication, format!("chat-{}", n%40), n+1]).unwrap();
+                let mut ids = serde_json::Map::new();
+                for id in n*5_i64..n*5+5 {
+                    ids.insert(id.to_string(), json!(0));
+                    if n > closed {
+                        tx.execute(
+                            "INSERT INTO memory_pending_facts(id, project_path, publication_id, fact_index, category, content, state, reserved_stage_key)
+                             VALUES (?1, 'project', ?2, ?3, 'CONSTRAINTS', 'test fact', 'in_flight', ?4)",
+                            params![id, publication, id%5, key],
+                        ).unwrap();
+                    }
+                }
+                request["factAttempts"] = Value::Object(ids);
+                let body = request.to_string();
+                if n <= closed { bytes += body.len(); }
+                tx.prepare_cached("INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt, stage, session_id, harness, carrier, state, request_json, started_at)
+                     VALUES(?1, 'project', ?2, 1, 'turn_two', ?3, 'pi', 'ck-mc:runner', ?4, ?5, 1)").unwrap()
+                    .execute(params![key, publication, format!("chat-{}", n%40), if n <= closed {"resolved"} else {"sending"}, body]).unwrap();
+            }
+            tx.commit().unwrap();
+            let start = std::time::Instant::now();
+            release_at_restart(conn).unwrap();
+            let elapsed = start.elapsed();
+            let count:i64 = conn.query_row("SELECT count(*) FROM memory_pending_facts WHERE state='retryable'",[], |r|r.get(0)).unwrap();
+            assert_eq!(count, chats * 5);
+            eprintln!("{closed} resolved stages ({bytes} bytes), {count} released facts: {elapsed:?}");
+        });
+    }
+}
+fn old_interruptions(conn: &Connection, project: &str, fact: i64) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(SUM((state = ?4) + COALESCE(json_extract(request_json, ?5), 0)), 0)
+         FROM memory_stage_attempts
+         WHERE project_path = ?1 AND stage = ?2
+           AND CASE WHEN typeof(request_json) = 'text' AND json_valid(request_json)
+                    THEN json_type(request_json, ?3) END IS NOT NULL",
+        params![
+            project,
+            STAGE,
+            format!("$.factAttempts.\"{fact}\""),
+            RELEASED_AT_RESTART,
+            TAKEN_UP
+        ],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn batch_interruptions_match_the_per_fact_count() {
+    let (_dir, db, _) = store_with_candidates();
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        for n in 0..192 {
+            let project = if n % 5 == 0 { "elsewhere" } else { "project" };
+            let stage = if n % 7 == 0 { "turn_one" } else { STAGE };
+            let state = if n % 3 == 0 { RELEASED_AT_RESTART } else { "resolved" };
+            let publication = format!("p{n}");
+            tx.execute(
+                "INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES (?1,?2,'test')",
+                params![publication, project],
+            ).unwrap();
+            let body = match n % 8 {
+                0 => Value::String("not JSON".into()),
+                1 => Value::String(r#"{"factAttempts":{"1":0,"1":2,"01":2,"-2":null},"replyTakenUp":3}"#.into()),
+                2 => Value::String(r#"{"factAttempts":[1,2,null],"replyTakenUp":2}"#.into()),
+                _ => {
+                    let mut attempts = serde_json::Map::new();
+                    for j in 0..4 {
+                        attempts.insert(((n * (j + 3) + j) % 17 - 3).to_string(), json!(j));
+                    }
+                    let mut request = json!({"factAttempts": attempts});
+                    if n % 4 != 0 {
+                        request["replyTakenUp"] = json!(n % 6);
+                    }
+                    Value::String(request.to_string())
+                }
+            };
+            let body = body.as_str().unwrap();
+            let data = if n % 11 == 0 {
+                rusqlite::types::Value::Blob(body.as_bytes().to_vec())
+            } else {
+                rusqlite::types::Value::Text(body.to_owned())
+            };
+            tx.execute(
+                "INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+                 VALUES(?1,?2,?1,1,?3,'test','pi','ck-mc:runner',?4,?5,1)",
+                params![publication, project, stage, state, data],
+            ).unwrap();
+        }
+        let ids = (-4_i64..=20).map(|id| id.to_string()).collect();
+        for project in ["project", "elsewhere", "empty"] {
+            let counts = interruptions(&tx, project, &ids).unwrap();
+            for fact in -4..=20 {
+                assert_eq!(counts[&fact.to_string()], old_interruptions(&tx, project, fact), "{project}, fact {fact}");
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn restart_counts_releases_earlier_in_the_same_transaction() {
+    let (_dir, db, job) = store_with_candidates();
+    let facts = turn_facts(&db, &job).unwrap();
+    let sample = prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    db.with_connection(|conn| {
+        let target = facts[0].id;
+        let request = json!({"factAttempts": {target.to_string(): 0}, "replyTakenUp": FREE_RESTARTS - 1});
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+             SELECT 'earlier',project_path,publication_id,run_attempt+1,stage,session_id,harness,carrier,'sending',?2,1
+             FROM memory_stage_attempts WHERE stage_key=?1",
+            params![sample.stage, request.to_string()],
+        ).unwrap();
+        conn.execute(
+            "UPDATE memory_stage_attempts SET request_json=json_remove(request_json, '$.visibilityProcess') WHERE stage_key=?1",
+            [&sample.stage],
+        ).unwrap();
+        assert_eq!(old_interruptions(conn, &job.project, target), FREE_RESTARTS - 1);
+        release_at_restart(conn).unwrap();
+        let attempts = |fact| conn.query_row("SELECT fact_attempts FROM memory_pending_facts WHERE id=?1", [fact], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(attempts(target), 1);
+        for other in facts.iter().skip(1) {
+            assert_eq!(attempts(other.id), 0);
+        }
+    });
+}
+
 fn other_choice_with_the_same_tags() -> crate::memory_profile::MemoryContext {
     let mut profile = crate::memory_profile::bundled_swe().unwrap();
     profile.name = "@test/memory-filing".into();

@@ -2905,11 +2905,14 @@ pub fn release_unclaimed(db: &ContextDb) -> rusqlite::Result<()> {
         let cutoff = unclaimed_before();
         // A younger reply was settled at the start and waits for its chat.
         // Settling it again would charge its facts for the same interruptions.
-        earlier_stages(tx)?
-            .iter()
-            .filter(|stage| stage.started_at <= cutoff)
-            .filter_map(|stage| release_earlier(tx, stage, cutoff).transpose())
-            .collect::<rusqlite::Result<Vec<_>>>()
+        release_earlier_stages(
+            tx,
+            earlier_stages(tx)?
+                .into_iter()
+                .filter(|stage| stage.started_at <= cutoff)
+                .collect(),
+            cutoff,
+        )
     })?;
     for facts in released {
         db.changed(mc_db::context_db::Change::project_memories(&facts.project));
@@ -3032,10 +3035,7 @@ struct EarlierRelease {
 
 fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierRelease>> {
     let cutoff = unclaimed_before();
-    earlier_stages(tx)?
-        .iter()
-        .filter_map(|stage| release_earlier(tx, stage, cutoff).transpose())
-        .collect()
+    release_earlier_stages(tx, earlier_stages(tx)?, cutoff)
 }
 
 /// A saved reply whose send started by then is no longer kept for its chat.
@@ -3097,27 +3097,80 @@ fn earlier_stages(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierStage>> {
     .collect()
 }
 
-/// How many module processes may have ended because of `fact`: they held it in
-/// a stage that a restart then released, or took up a saved reply that holds
-/// a decision about it.
-fn interruptions(conn: &Connection, project: &str, fact: i64) -> rusqlite::Result<i64> {
-    conn.prepare_cached(
-        "SELECT COALESCE(SUM((state = ?4) + COALESCE(json_extract(request_json, ?5), 0)), 0)
-         FROM memory_stage_attempts
-         WHERE project_path = ?1 AND stage = ?2
-           AND CASE WHEN typeof(request_json) = 'text' AND json_valid(request_json)
-                    THEN json_type(request_json, ?3) END IS NOT NULL",
-    )?
-    .query_row(
-        params![
-            project,
-            STAGE,
-            format!("$.factAttempts.\"{fact}\""),
-            RELEASED_AT_RESTART,
-            TAKEN_UP
-        ],
-        |row| row.get(0),
-    )
+type Interruptions = BTreeMap<String, BTreeMap<String, i64>>;
+
+fn release_earlier_stages(
+    tx: &Transaction<'_>,
+    stages: Vec<EarlierStage>,
+    cutoff: i64,
+) -> rusqlite::Result<Vec<EarlierRelease>> {
+    let mut ids = BTreeMap::<String, BTreeSet<String>>::new();
+    for stage in &stages {
+        let mut query = tx.prepare_cached(
+            "SELECT id, project_path FROM memory_pending_facts
+             WHERE state = 'in_flight' AND reserved_stage_key = ?1",
+        )?;
+        for row in query.query_map([&stage.key], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
+            let (fact, project) = row?;
+            ids.entry(project).or_default().insert(fact.to_string());
+        }
+    }
+    let mut counts = ids
+        .into_iter()
+        .map(|(project, ids)| Ok((project.clone(), interruptions(tx, &project, &ids)?)))
+        .collect::<rusqlite::Result<Interruptions>>()?;
+    let mut released = Vec::new();
+    for stage in stages {
+        released.extend(release_earlier(tx, &stage, cutoff, &counts)?);
+        // A stage just released may have carried a fact that is now held
+        // by a later stage. That later release counts this interruption too.
+        if let Some(project) = counts.get_mut(&stage.project) {
+            let mut query = tx.prepare_cached(&format!(
+                "SELECT DISTINCT j.key FROM memory_stage_attempts s, {FACT_ATTEMPTS} j
+                 WHERE s.stage_key = ?1 AND s.state = ?2 AND typeof(j.key) = 'text'",
+            ))?;
+            for key in query.query_map(params![stage.key, RELEASED_AT_RESTART], |r| {
+                r.get::<_, String>(0)
+            })? {
+                if let Some(count) = project.get_mut(&key?) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    Ok(released)
+}
+
+const FACT_ATTEMPTS: &str = "json_each(CASE WHEN typeof(s.request_json) = 'text'
+    AND json_valid(s.request_json) THEN s.request_json ELSE '{}' END, '$.factAttempts')";
+
+/// Count a release and each time another process adopted the saved reply,
+/// once per fact the stage carried.
+/// Read each project's request history once, even for many interrupted facts.
+fn interruptions(
+    conn: &Connection,
+    project: &str,
+    ids: &BTreeSet<String>,
+) -> rusqlite::Result<BTreeMap<String, i64>> {
+    let mut counts: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), 0)).collect();
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT fact, SUM(charge) FROM (
+            SELECT DISTINCT s.rowid, j.key AS fact,
+                   (s.state = ?4) + COALESCE(json_extract(s.request_json, ?5), 0) AS charge
+            FROM memory_stage_attempts s, {FACT_ATTEMPTS} j
+            WHERE s.project_path = ?1 AND s.stage = ?2
+              AND j.key IN (SELECT value FROM json_each(?3))
+         ) GROUP BY fact",
+    ))?;
+    let ids = serde_json::to_string(ids).expect("fact IDs are JSON strings");
+    for row in query.query_map(
+        params![project, STAGE, ids, RELEASED_AT_RESTART, TAKEN_UP],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )? {
+        let (fact, count) = row?;
+        counts.insert(fact, count);
+    }
+    Ok(counts)
 }
 
 /// Settle one stage of an earlier process: keep it while its saved reply can
@@ -3128,13 +3181,17 @@ fn release_earlier(
     tx: &Transaction<'_>,
     stage: &EarlierStage,
     cutoff: i64,
+    counts: &Interruptions,
 ) -> rusqlite::Result<Option<EarlierRelease>> {
     let costs = |project: &str, fact: i64| -> rusqlite::Result<bool> {
         Ok(stage
             .in_work
             .as_ref()
             .is_some_and(|facts| facts.contains(&fact))
-            || interruptions(tx, project, fact)? >= FREE_RESTARTS)
+            || counts
+                .get(project)
+                .and_then(|counts| counts.get(&fact.to_string()))
+                .is_some_and(|count| *count >= FREE_RESTARTS))
     };
     let of = |facts: Released, reason: &'static str| EarlierRelease {
         session: stage.session.clone(),
