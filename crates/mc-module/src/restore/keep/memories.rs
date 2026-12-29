@@ -217,6 +217,7 @@ fn children(conn: &Connection, old: i64, here: i64) -> Result<()> {
         ))?
         .execute(params![old, here])?;
     }
+    super::evidence::remove_unlinked_history(conn, here)?;
     Ok(())
 }
 

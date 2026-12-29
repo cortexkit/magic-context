@@ -19,6 +19,8 @@ const NOW: i64 = 1234567;
 const HARNESS: &str = "pi";
 const PROJECT: &str = "pj-restore";
 
+#[path = "evidence_tests.rs"]
+mod evidence_tests;
 #[path = "record_tests.rs"]
 mod record_tests;
 
@@ -332,12 +334,14 @@ fn restore_queues_new_primers_but_not_overlap_or_removals() {
              VALUES ('r','old','primers_local','this_computer','deleting',0,
                '[{\"kind\":\"primers\",\"id\":3,\"revision\":\"checked\"}]');",
     ).unwrap();
-    db(&f.backup).execute_batch(
-        "INSERT INTO primers(project_path,question,answer,created_at,updated_at)
+    db(&f.backup)
+        .execute_batch(
+            "INSERT INTO primers(project_path,question,answer,created_at,updated_at)
              VALUES ('pj-restore','Which?','Backup answer',2,2);
          INSERT INTO replica_ids(kind,global_id,deleted_at) VALUES ('primer','store.p4',5);
          UPDATE replica_state SET joined_at=1, box_id='joined';",
-    ).unwrap();
+        )
+        .unwrap();
     let (context, _) = f.finish();
     context.with_connection(|db| {
         assert_eq!(table(db, "primers").len(), 2);

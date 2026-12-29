@@ -101,6 +101,7 @@ const CONTEXT_TABLES: &[&str] = &[
     "memory_conflict_links",
     "memory_successor_links",
     "memory_observations",
+    "memory_decision_receipts",
 ];
 
 pub(super) struct Old {
