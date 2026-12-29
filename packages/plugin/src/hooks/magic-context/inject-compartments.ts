@@ -81,11 +81,13 @@ import {
     decodeCachedM0UpgradeIdentity,
     encodeCachedM0UpgradeIdentity,
     MEMORY_RENDER_FORMAT_EPOCH,
+    readCachedM0HostCompactionId,
     readCachedM0MemoryIds,
     readCachedM0ToolDefinitionsHash,
     renderBudgetIdentityChanged,
     renderedBudgetShrinkReason,
     renderedBudgetSnapshot,
+    withCachedM0HostCompactionId,
     withCachedM0MemoryIds,
     withCachedM0ToolDefinitionsHash,
 } from "./compartment-render-epoch";
@@ -2145,14 +2147,35 @@ export function mustMaterialize(args: {
     // summary now stands in for the history before its retained tail, and the
     // stored baseline boundary still points at a row the host no longer serves.
     // The compaction already changed everything after the cached prefix, so the
-    // re-anchoring fold rides that change. Self-consuming: after the fold,
-    // materializedAt is newer than the summary.
+    // re-anchoring fold rides that change. Once the baseline has recorded the
+    // host head, compare identities rather than the two clocks.
     const hostCompaction = hard.hostCompaction;
-    if (
-        hostCompaction !== undefined &&
-        hostCompaction.completedAt > (args.state.cachedM0MaterializedAt ?? 0)
-    ) {
-        return withToolSetHashComparison({ value: true, reason: "host_compaction" });
+    if (hostCompaction) {
+        const previousIdentity = args.state.cachedM0UpgradeState;
+        const previousId = readCachedM0HostCompactionId(previousIdentity);
+        const previousTime = args.state.cachedM0MaterializedAt;
+        if (
+            previousId === undefined
+                ? hostCompaction.completedAt > (previousTime ?? 0)
+                : hostCompaction.summaryMessageId !== previousId
+        ) {
+            return withToolSetHashComparison({ value: true, reason: "host_compaction" });
+        }
+        if (previousId === undefined) {
+            // A legacy baseline already accounted for this summary by time. Seed
+            // the ID without touching its bytes, unless a concurrent fold replaced it.
+            const adopted = withCachedM0HostCompactionId(
+                previousIdentity,
+                hostCompaction.summaryMessageId,
+            );
+            const changed = args.db
+                .prepare(
+                    `UPDATE session_meta SET cached_m0_upgrade_state = ?
+                 WHERE session_id = ? AND cached_m0_upgrade_state IS ? AND cached_m0_materialized_at IS ?`,
+                )
+                .run(adopted, args.sessionId, previousIdentity, previousTime);
+            if (changed.changes > 0) args.state.cachedM0UpgradeState = adopted;
+        }
     }
 
     // ── HARD: genuine m[0] CONTENT change (the rendered baseline bytes differ) ──
@@ -2654,6 +2677,7 @@ function applyMarkersToState(
     markers: M0SnapshotMarkers,
     m1Bytes: Buffer,
     renderedM0Ids: readonly number[],
+    hostCompactionId: string | null,
 ): void {
     state.cachedM0Bytes = m0Bytes;
     if (m1Bytes) state.cachedM1Bytes = m1Bytes;
@@ -2667,7 +2691,30 @@ function applyMarkersToState(
     state.cachedM0ProjectDocsHash = markers.projectDocsHash;
     state.cachedM0MaterializedAt = markers.materializedAt;
     state.cachedM0SessionFactsVersion = markers.sessionFactsVersion;
-    state.cachedM0UpgradeState = withCachedM0ToolDefinitionsHash(
+    state.cachedM0UpgradeState = encodeMaterializedM0UpgradeIdentity(
+        markers,
+        renderedM0Ids,
+        hostCompactionId,
+    );
+    // Runtime markers must be mirrored into flat state because the next
+    // mustMaterialize pass reads cachedM0SystemHash/ToolSetHash/ModelKey directly
+    // rather than snapshotMarkers. Omitting them leaves a stale baseline until a
+    // DB reload; for HARD triggers that would re-fire the same fold, while the
+    // tool-set marker would lose its comparison baseline.
+    state.cachedM0SystemHash = markers.systemHash;
+    state.cachedM0ToolSetHash = markers.toolSetHash;
+    state.cachedM0ModelKey = markers.modelKey;
+    state.cachedM0ProjectIdentity = markers.projectIdentity;
+    state.cachedM0MuralHash = markers.muralHash ?? null;
+    state.snapshotMarkers = markers;
+}
+
+function encodeMaterializedM0UpgradeIdentity(
+    markers: M0SnapshotMarkers,
+    renderedM0Ids: readonly number[],
+    hostCompactionId: string | null,
+): string {
+    const identity = withCachedM0ToolDefinitionsHash(
         withCachedM0MemoryIds(
             encodeCachedM0UpgradeIdentity(
                 markers.upgradeState,
@@ -2681,17 +2728,7 @@ function applyMarkersToState(
         ),
         markers.toolDefinitionsHash ?? null,
     );
-    // Runtime markers must be mirrored into flat state because the next
-    // mustMaterialize pass reads cachedM0SystemHash/ToolSetHash/ModelKey directly
-    // rather than snapshotMarkers. Omitting them leaves a stale baseline until a
-    // DB reload; for HARD triggers that would re-fire the same fold, while the
-    // tool-set marker would lose its comparison baseline.
-    state.cachedM0SystemHash = markers.systemHash;
-    state.cachedM0ToolSetHash = markers.toolSetHash;
-    state.cachedM0ModelKey = markers.modelKey;
-    state.cachedM0ProjectIdentity = markers.projectIdentity;
-    state.cachedM0MuralHash = markers.muralHash ?? null;
-    state.snapshotMarkers = markers;
+    return withCachedM0HostCompactionId(identity, hostCompactionId);
 }
 
 /**
@@ -2924,19 +2961,10 @@ export function materializeM0(
     options.beforePhase3ForTest?.();
 
     const steps = new WriteTransactionSteps();
-    const upgradeIdentity = withCachedM0ToolDefinitionsHash(
-        withCachedM0MemoryIds(
-            encodeCachedM0UpgradeIdentity(
-                snapshotMarkers.upgradeState,
-                snapshotMarkers.compartmentRenderEpoch,
-                snapshotMarkers.muralEnabled,
-                snapshotMarkers.renderBudgetIdentity,
-                snapshotMarkers.memoryRenderEpoch,
-                snapshotMarkers.renderedBudgets ?? null,
-            ),
-            renderedMemoryIds,
-        ),
-        snapshotMarkers.toolDefinitionsHash ?? null,
+    const upgradeIdentity = encodeMaterializedM0UpgradeIdentity(
+        snapshotMarkers,
+        renderedMemoryIds,
+        options.hardSignals?.hostCompaction?.summaryMessageId ?? null,
     );
     const baselineEndMessageId = lastCompartmentBoundaryId(compartments);
     const baselineEndPartial = compartments.some(
@@ -4613,6 +4641,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                 materialized.snapshotMarkers,
                 materialized.m1Bytes,
                 materialized.renderedMemoryIds,
+                options.hardSignals?.hostCompaction?.summaryMessageId ?? null,
             );
             m1Render = {
                 text: materialized.m1Text,
@@ -4793,6 +4822,7 @@ export function injectM0M1(options: M0M1RenderOptions): InjectM0M1Result {
                 refolded.snapshotMarkers,
                 refolded.m1Bytes,
                 refolded.renderedMemoryIds,
+                options.hardSignals?.hostCompaction?.summaryMessageId ?? null,
             );
             rematerialized = true;
             m0Text = decodeM0Bytes(options.state.cachedM0Bytes) ?? M0_EMPTY_BODY;

@@ -13,7 +13,12 @@ import { getOrCreateSessionMeta, queueMemoryMutation } from "../../features/magi
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { encodeCachedM0UpgradeIdentity, withCachedM0MemoryIds } from "./compartment-render-epoch";
+import {
+    encodeCachedM0UpgradeIdentity,
+    readCachedM0HostCompactionId,
+    readCachedM0MemoryIds,
+    withCachedM0MemoryIds,
+} from "./compartment-render-epoch";
 import {
     injectM0M1,
     materializeM0,
@@ -82,7 +87,8 @@ describe("OpenCode visible-memory manifest", () => {
                 "mre3",
                 "m8000-h60000",
             );
-            expect(markers.cachedM0UpgradeState).toBe(withCachedM0MemoryIds(legacyIdentity, [1]));
+            expect(readCachedM0HostCompactionId(markers.cachedM0UpgradeState)).toBeNull();
+            expect(readCachedM0MemoryIds(markers.cachedM0UpgradeState, [], 0)).toEqual([1]);
             f.db
                 .prepare("UPDATE session_meta SET cached_m0_upgrade_state = ? WHERE session_id = ?")
                 .run(legacyIdentity, f.options.sessionId);

@@ -8,6 +8,7 @@ const BUDGET_COMPONENT_PREFIX = "|render-budgets:";
 const RENDERED_BUDGETS_COMPONENT_PREFIX = "|rendered-budgets:";
 const M0_MEMORY_IDS_COMPONENT_PREFIX = "|m0-memory-ids:";
 const TOOL_DEFINITIONS_COMPONENT_PREFIX = "|request-tool-definitions:";
+const HOST_COMPACTION_COMPONENT_PREFIX = "|host-compaction:";
 
 export interface CachedM0UpgradeIdentity {
     upgradeState: string | null;
@@ -77,6 +78,7 @@ export function decodeCachedM0UpgradeIdentity(value: string | null): CachedM0Upg
         value.indexOf(RENDERED_BUDGETS_COMPONENT_PREFIX),
         value.indexOf(M0_MEMORY_IDS_COMPONENT_PREFIX),
         value.indexOf(TOOL_DEFINITIONS_COMPONENT_PREFIX),
+        value.indexOf(HOST_COMPACTION_COMPONENT_PREFIX),
     ].filter((index) => index >= 0);
     const identityEnd = componentIndexes.length > 0 ? Math.min(...componentIndexes) : value.length;
     const upgradeState = value.slice(0, identityEnd);
@@ -124,6 +126,23 @@ export function readCachedM0ToolDefinitionsHash(identity: string | null): string
     } catch {
         // Unreadable metadata has no reliable comparison baseline; adopt silently.
         return null;
+    }
+}
+
+export function withCachedM0HostCompactionId(identity: string | null, id: string | null): string {
+    const withoutId = (identity ?? "").replace(/\|host-compaction:[^|]*/g, "");
+    return `${withoutId}${HOST_COMPACTION_COMPONENT_PREFIX}${encodeURIComponent(JSON.stringify(id))}`;
+}
+
+/** Undefined denotes legacy metadata; null records a baseline with no host compaction. */
+export function readCachedM0HostCompactionId(identity: string | null): string | null | undefined {
+    const encoded = component(identity ?? "", HOST_COMPACTION_COMPONENT_PREFIX);
+    if (encoded === null) return undefined;
+    try {
+        const id: unknown = JSON.parse(decodeURIComponent(encoded));
+        return id === null || typeof id === "string" ? id : undefined;
+    } catch {
+        return undefined;
     }
 }
 

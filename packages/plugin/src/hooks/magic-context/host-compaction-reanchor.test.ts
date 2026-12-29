@@ -8,7 +8,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 // pass. The fold rides the cache loss the compaction already caused, so it must
 // fire once per compaction and never again for the same one.
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,10 @@ import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { CACHE_LOSING_FOLD_REASONS } from "./apply-operations";
 import { MARKER_SUMMARY_TEXT } from "./compaction-marker-manager";
+import {
+    readCachedM0HostCompactionId,
+    withCachedM0HostCompactionId,
+} from "./compartment-render-epoch";
 import {
     findHostCompactionWindow,
     type HostCompactionWindow,
@@ -97,6 +101,16 @@ function materializedAt(): number {
     return row?.at ?? 0;
 }
 
+function forgetCompactionIdentity(): void {
+    const meta = getOrCreateSessionMeta(db!, SESSION_ID);
+    db!
+        .prepare("UPDATE session_meta SET cached_m0_upgrade_state = ? WHERE session_id = ?")
+        .run(
+            meta.cachedM0UpgradeState?.replace(/\|host-compaction:[^|]*/g, "") ?? null,
+            SESSION_ID,
+        );
+}
+
 /** A baseline over compartment 0, then compartment 1 published but not yet folded. */
 function sessionWithUnfoldedCompartment(): string {
     db = new Database(":memory:");
@@ -146,21 +160,45 @@ describe("fold after a native host compaction", () => {
         expect(storedBoundary()).toBe("m1");
     });
 
-    it("folds once per compaction: the same compaction never folds again", () => {
+    it("folds once per compaction ID even when the clock moves across the baseline time", () => {
         const projectDirectory = sessionWithUnfoldedCompartment();
-        const hard = { ...BASE_HARD, hostCompaction: hostCompactionAfterLastFold() };
+        const hard = {
+            ...BASE_HARD,
+            hostCompaction: {
+                ...hostCompactionAfterLastFold(),
+                completedAt: Number.MAX_SAFE_INTEGER,
+            },
+        };
         const fold = pass(projectDirectory, false, hard);
         expect(fold.rematerialized).toBe(true);
+        const foldedAt = materializedAt();
+        expect(foldedAt).toBeLessThan(hard.hostCompaction.completedAt);
 
+        appendCompartments(db!, SESSION_ID, [compartment(2, "Gamma", "A new publication")]);
         const replay = pass(projectDirectory, false, hard);
         expect(replay.rematerialized).toBe(false);
         expect(replay.reason).not.toBe("host_compaction");
         expect(replay.m0).toBe(fold.m0);
         expect(replay.m1).toBe(fold.m1);
+        expect(materializedAt()).toBe(foldedAt);
+        expect(storedBoundary()).toBe("m1");
+
+        const next = pass(projectDirectory, false, {
+            ...hard,
+            hostCompaction: {
+                compactionMessageId: "msg_next_request",
+                summaryMessageId: "msg_next_summary",
+                completedAt: 1,
+            },
+        });
+        expect(next.reason).toBe("host_compaction");
+        expect(next.m0).toContain("A new publication");
+        expect(storedBoundary()).toBe("m2");
     });
 
-    it("does not fold for a compaction older than the cached baseline", () => {
+    it("adopts a legacy baseline's older compaction without rebuilding the head", () => {
         const projectDirectory = sessionWithUnfoldedCompartment();
+        forgetCompactionIdentity();
         const before = pass(projectDirectory, false, BASE_HARD);
         const hard = {
             ...BASE_HARD,
@@ -175,7 +213,76 @@ describe("fold after a native host compaction", () => {
         expect(after.m0).toBe(before.m0);
         expect(after.m1).toBe(before.m1);
         expect(storedBoundary()).toBe("m0");
+
+        const same = pass(projectDirectory, false, {
+            ...hard,
+            hostCompaction: { ...hard.hostCompaction, completedAt: Number.MAX_SAFE_INTEGER },
+        });
+        expect(same.rematerialized).toBe(false);
+        const next = pass(projectDirectory, false, {
+            ...hard,
+            hostCompaction: { ...hard.hostCompaction, summaryMessageId: "next", completedAt: 1 },
+        });
+        expect(next.reason).toBe("host_compaction");
     });
+
+    it("folds a newer legacy compaction once instead of adopting it silently", () => {
+        const projectDirectory = sessionWithUnfoldedCompartment();
+        forgetCompactionIdentity();
+        const hard = {
+            ...BASE_HARD,
+            hostCompaction: {
+                ...hostCompactionAfterLastFold(),
+                completedAt: Number.MAX_SAFE_INTEGER,
+            },
+        };
+        expect(pass(projectDirectory, false, hard).reason).toBe("host_compaction");
+        expect(storedBoundary()).toBe("m1");
+        expect(pass(projectDirectory, false, hard).rematerialized).toBe(false);
+    });
+
+    for (const replacement of ["time", "identity"] as const) {
+        it(`does not adopt a legacy compaction over a replacement baseline ${replacement}`, () => {
+            const projectDirectory = sessionWithUnfoldedCompartment();
+            forgetCompactionIdentity();
+            const database = db!;
+            const baseline = getOrCreateSessionMeta(database, SESSION_ID);
+            const hard = {
+                ...BASE_HARD,
+                hostCompaction: { ...hostCompactionAfterLastFold(), completedAt: 1 },
+            };
+            const prepare = database.prepare.bind(database);
+            const observed = spyOn(database, "prepare").mockImplementation((sql) => {
+                if (sql.includes("UPDATE session_meta SET cached_m0_upgrade_state = ?")) {
+                    if (replacement === "time") {
+                        prepare(
+                            "UPDATE session_meta SET cached_m0_materialized_at = ? WHERE session_id = ?",
+                        ).run(2, SESSION_ID);
+                    } else {
+                        prepare(
+                            "UPDATE session_meta SET cached_m0_upgrade_state = ? WHERE session_id = ?",
+                        ).run(
+                            withCachedM0HostCompactionId(
+                                baseline.cachedM0UpgradeState,
+                                "other-summary",
+                            ),
+                            SESSION_ID,
+                        );
+                    }
+                }
+                return prepare(sql);
+            });
+            try {
+                expect(pass(projectDirectory, false, hard).rematerialized).toBe(false);
+                const current = getOrCreateSessionMeta(database, SESSION_ID);
+                expect(readCachedM0HostCompactionId(current.cachedM0UpgradeState)).toBe(
+                    replacement === "time" ? undefined : "other-summary",
+                );
+            } finally {
+                observed.mockRestore();
+            }
+        });
+    }
 
     it("counts as a fold whose cache loss the host already caused", () => {
         expect(CACHE_LOSING_FOLD_REASONS.has("host_compaction")).toBe(true);

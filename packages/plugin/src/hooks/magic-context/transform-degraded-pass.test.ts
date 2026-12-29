@@ -39,6 +39,7 @@ import { openTestDatabase, openTestDb } from "../../shared/test-db";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import * as autoSearchRunner from "./auto-search-runner";
 import * as modeTransition from "./compaction-off-transition";
+import { readCachedM0HostCompactionId } from "./compartment-render-epoch";
 import { DegradedPassRefusalError } from "./degraded-pass-refusal";
 import * as staleReduce from "./drop-stale-reduce-calls";
 import * as injectCompartments from "./inject-compartments";
@@ -300,6 +301,47 @@ it("a warm defer serves the same bytes without rereading active tags for refusal
     } finally {
         trace.mockRestore();
     }
+});
+
+it("the transform folds a native host summary by identity even when its clock is behind", async () => {
+    const sessionId = "native-host-summary-id";
+    let raw: Message[] | undefined;
+    const { db, serve } = await sessionWithPersistedDrop(sessionId, "v1", undefined, (id) =>
+        structuredClone(raw ?? history(id)),
+    );
+    const recorded = () =>
+        readCachedM0HostCompactionId(getOrCreateSessionMeta(db, sessionId).cachedM0UpgradeState);
+    expect(recorded()).toBeNull();
+    const native = (requestId: string, summaryId: string, completed: number): Message[] => [
+        {
+            info: { id: requestId, sessionID: sessionId, role: "user", time: { created: 1 } },
+            parts: [{ type: "compaction", auto: false }],
+        },
+        {
+            info: {
+                id: summaryId,
+                sessionID: sessionId,
+                parentID: requestId,
+                role: "assistant",
+                summary: true,
+                finish: "stop",
+                time: { created: 1, completed },
+            },
+            parts: [{ type: "text", text: "Native summary of older messages." }],
+        },
+        ...history(sessionId).slice(2),
+    ];
+    const serveNative = async (requestId: string, summaryId: string, completed: number) => {
+        raw = native(requestId, summaryId, completed);
+        await serve(structuredClone(raw));
+    };
+    await serveNative("compact-one", "native-one", Number.MAX_SAFE_INTEGER);
+    expect(recorded()).toBe("native-one");
+    const first = getOrCreateSessionMeta(db, sessionId).cachedM0Bytes;
+    await serveNative("compact-one", "native-one", Number.MAX_SAFE_INTEGER);
+    expect(getOrCreateSessionMeta(db, sessionId).cachedM0Bytes).toEqual(first);
+    await serveNative("compact-two", "native-two", 1);
+    expect(recorded()).toBe("native-two");
 });
 
 function expectReplayOfManaged(served: Message[], managed: string, sessionId: string): void {

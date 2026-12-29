@@ -43,6 +43,7 @@ import {
     COMPARTMENT_RENDER_EPOCH,
     encodeCachedM0UpgradeIdentity,
     MEMORY_RENDER_FORMAT_EPOCH,
+    withCachedM0HostCompactionId,
     withCachedM0MemoryIds,
 } from "./compartment-render-epoch";
 import {
@@ -2940,16 +2941,19 @@ describe("m[0]/m[1] materialization", () => {
         expect(typeof row.cached_m0_materialized_at).toBe("number");
         expect(row.cached_m0_session_facts_version).toBe(0);
         expect(row.cached_m0_upgrade_state).toBe(
-            withCachedM0MemoryIds(
-                encodeCachedM0UpgradeIdentity(
-                    "ready",
-                    COMPARTMENT_RENDER_EPOCH,
-                    false,
-                    "m8000-h60000",
-                    MEMORY_RENDER_FORMAT_EPOCH,
-                    "m8000-h60000",
+            withCachedM0HostCompactionId(
+                withCachedM0MemoryIds(
+                    encodeCachedM0UpgradeIdentity(
+                        "ready",
+                        COMPARTMENT_RENDER_EPOCH,
+                        false,
+                        "m8000-h60000",
+                        MEMORY_RENDER_FORMAT_EPOCH,
+                        "m8000-h60000",
+                    ),
+                    [],
                 ),
-                [],
+                null,
             ),
         );
     });
@@ -3314,16 +3318,19 @@ describe("m[0]/m[1] materialization", () => {
         expect(typeof state.cachedM0MaterializedAt).toBe("number");
         expect(state.cachedM0SessionFactsVersion).toBe(0);
         expect(state.cachedM0UpgradeState).toBe(
-            withCachedM0MemoryIds(
-                encodeCachedM0UpgradeIdentity(
-                    "ready",
-                    COMPARTMENT_RENDER_EPOCH,
-                    false,
-                    "m8000-h60000",
-                    MEMORY_RENDER_FORMAT_EPOCH,
-                    "m8000-h60000",
+            withCachedM0HostCompactionId(
+                withCachedM0MemoryIds(
+                    encodeCachedM0UpgradeIdentity(
+                        "ready",
+                        COMPARTMENT_RENDER_EPOCH,
+                        false,
+                        "m8000-h60000",
+                        MEMORY_RENDER_FORMAT_EPOCH,
+                        "m8000-h60000",
+                    ),
+                    [],
                 ),
-                [],
+                null,
             ),
         );
         expect(state.snapshotMarkers?.maxMemoryId).toBe(0);

@@ -3,10 +3,12 @@ import { describe, expect, test } from "bun:test";
 import {
     decodeCachedM0UpgradeIdentity,
     encodeCachedM0UpgradeIdentity,
+    readCachedM0HostCompactionId,
     readCachedM0MemoryIds,
     readCachedM0ToolDefinitionsHash,
     renderedBudgetShrinkReason,
     renderedBudgetSnapshot,
+    withCachedM0HostCompactionId,
     withCachedM0MemoryIds,
     withCachedM0ToolDefinitionsHash,
 } from "./compartment-render-epoch";
@@ -30,6 +32,22 @@ describe("legacy upgrade-identity crossing (R3 F7)", () => {
         expect(decoded.muralEnabled).toBe(true);
         expect(decoded.renderBudgetIdentity).toBe("m15000-h96000");
     });
+});
+
+test("native compaction metadata distinguishes legacy, no compaction and a recorded summary", () => {
+    const legacy = encodeCachedM0UpgradeIdentity("ready");
+    expect(readCachedM0HostCompactionId(legacy)).toBeUndefined();
+    const empty = withCachedM0HostCompactionId(legacy, null);
+    expect(readCachedM0HostCompactionId(empty)).toBeNull();
+    const record = withCachedM0HostCompactionId(empty, "summary|with:separators%");
+    expect(readCachedM0HostCompactionId(record)).toBe("summary|with:separators%");
+    expect(decodeCachedM0UpgradeIdentity(record)).toEqual(decodeCachedM0UpgradeIdentity(legacy));
+    expect(withCachedM0HostCompactionId(record, null)).toBe(empty);
+    expect(readCachedM0HostCompactionId(`${legacy}|host-compaction:%broken`)).toBeUndefined();
+    expect(readCachedM0HostCompactionId(`${legacy}|host-compaction:42`)).toBeUndefined();
+    expect(
+        decodeCachedM0UpgradeIdentity(withCachedM0HostCompactionId(null, "s")).upgradeState,
+    ).toBeNull();
 });
 
 describe("rendered budget contraction", () => {
