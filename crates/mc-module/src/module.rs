@@ -178,6 +178,7 @@ struct Inner<C> {
     /// Projects with recent activity: folder and the last Setup or notice
     /// time, keyed by project id. Upkeep runs for these.
     active_projects: Mutex<HashMap<String, (String, i64)>>,
+    upkeep_wake: upkeep::WakeProjects,
     /// The dreamer, which runs scheduled memory tasks for the projects this
     /// process has sessions of. `None` without `mc.db`.
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
@@ -625,6 +626,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
                 active_projects: Mutex::new(HashMap::new()),
+                upkeep_wake: upkeep::WakeProjects::default(),
                 dreamer,
                 dreamer_folders: Mutex::default(),
                 labs: Arc::default(),

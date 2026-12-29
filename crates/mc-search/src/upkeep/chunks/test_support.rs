@@ -12,7 +12,7 @@ pub async fn drain_for_test(
     clock: &(impl Fn() -> i64 + Sync),
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
     (summaries, time): (usize, Duration),
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> std::time::Instant,
 ) -> Option<DrainReport> {
     super::drain(
         db,
@@ -21,7 +21,7 @@ pub async fn drain_for_test(
         clock,
         owned,
         Budget { summaries, time },
-        now,
+        || Instant::from_std(now()),
     )
     .await
 }

@@ -143,7 +143,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.inner
                 .app_read
                 .session_seen(&route.session, project, &request.preset);
-            self.touch(&route.session);
+            self.touch(&route.session, true);
             self.inner.legacy_wake.saw(&project.id);
         }
         project_packs::remember_folder(&self.inner, &route, true);
@@ -268,7 +268,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         drop(set_up);
         match sent {
             Ok(()) => {
-                self.touch(session);
+                self.touch(session, false);
                 Ok(NoticeAnswer::Received)
             }
             Err(ModuleError::UnknownSession) => Ok(NoticeAnswer::SetupRequired),

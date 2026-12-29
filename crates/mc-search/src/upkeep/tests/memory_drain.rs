@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::future::ready;
+use tokio::time::Instant;
 
 const MODEL: &str = "new-model";
 type Reply = Option<Vec<Option<Vec<f32>>>>;
@@ -55,6 +56,17 @@ impl Fixture {
         page_size: usize,
         respond: impl Fn(&[String]) -> Result<Vectors, DocumentsFailure>,
     ) -> usize {
+        let report = self.drain_report(project, page_size, respond).await;
+        report.log_budget(project.unwrap_or(WORKSPACE_SCOPE));
+        report.embedded
+    }
+
+    async fn drain_report(
+        &self,
+        project: Option<&str>,
+        page_size: usize,
+        respond: impl Fn(&[String]) -> Result<Vectors, DocumentsFailure>,
+    ) -> MemoryReport {
         drain_memories(
             &self.db,
             project,
@@ -493,4 +505,74 @@ async fn the_time_budget_holds_between_single_texts() {
     };
     assert_eq!(f.drain(Some(PROJECT), 10, respond).await, 2);
     assert_eq!(f.sizes(), [10, 1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn memory_backlog_requires_saves_and_a_budget_stop_with_missing_rows() {
+    let f = Fixture::new();
+    f.add(PROJECT, 3);
+    let clock = &f.clock;
+    let report = f
+        .drain_report(Some(PROJECT), 1, |texts| {
+            clock.set(clock.get() + MEMORY_DRAIN_DEADLINE);
+            Ok(all(texts).unwrap())
+        })
+        .await;
+    assert_eq!(report.embedded, 1);
+    assert!(report.backlog(), "a time budget can leave usable work");
+
+    // At the budget boundary, a failed request still ends on failure, not on
+    // the budget. A successful answer with no usable vector is not progress.
+    for failure in [
+        None,
+        Some(DocumentsFailure::Failed),
+        Some(DocumentsFailure::Refused),
+    ] {
+        let report = f
+            .drain_report(Some(PROJECT), 1, |texts| {
+                clock.set(clock.get() + MEMORY_DRAIN_DEADLINE);
+                failure.map_or_else(|| Ok(vec![None; texts.len()]), Err)
+            })
+            .await;
+        assert_eq!(report.embedded, 0);
+        assert!(!report.backlog(), "{failure:?}");
+    }
+    let report = f
+        .drain_report(Some(PROJECT), 2, |texts| {
+            clock.set(clock.get() + MEMORY_DRAIN_DEADLINE);
+            Ok(all(texts).unwrap())
+        })
+        .await;
+    assert_eq!(report.embedded, 2);
+    assert!(!report.backlog(), "the last batch can land on the deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_failure_after_saves_is_not_a_budget_stop() {
+    for failure in [DocumentsFailure::Refused, DocumentsFailure::Failed] {
+        let f = Fixture::new();
+        f.add(PROJECT, 5);
+        let report = f
+            .drain_report(Some(PROJECT), 2, |texts| {
+                if number(&texts[0]) < 2 {
+                    Ok(all(texts).unwrap())
+                } else {
+                    if f.calls
+                        .borrow()
+                        .last()
+                        .is_some_and(|request| request.len() == 1)
+                        || failure == DocumentsFailure::Failed
+                    {
+                        f.clock.set(f.clock.get() + MEMORY_DRAIN_DEADLINE);
+                    }
+                    Err(failure)
+                }
+            })
+            .await;
+        assert_eq!(report.embedded, 2);
+        assert!(
+            !report.backlog(),
+            "{failure:?} ends the round even at the deadline"
+        );
+    }
 }

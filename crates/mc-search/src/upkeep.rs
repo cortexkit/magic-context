@@ -120,17 +120,50 @@ impl Plan {
     }
 }
 
+/// A paired computer exports its module under a federated id. Only a plain
+/// module id runs on this computer; a private HTTP endpoint may still cost money.
+pub fn is_local_engine(provider: Option<&Provider>) -> bool {
+    matches!(provider, Some(Provider::Synapse(synapse)) if !synapse.module().starts_with("fed:"))
+}
+
 /// What one run did, for its log line and tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub memories_embedded: usize,
+    pub memory_backlog: bool,
     /// Vector windows saved; a long summary can have many windows.
     pub chunks_embedded: usize,
     /// Summaries whose complete set of windows was saved in the round.
     pub chunk_summaries_embedded: usize,
     /// Absent if the project had no eligible provider or owned sessions.
     pub chunk_stop: Option<ChunkStop>,
+    pub chunk_backlog: bool,
     pub sweep: Option<Sweep>,
+}
+
+/// The vector lanes to run for a project, independently of its git sweep.
+#[derive(Clone, Copy, Default)]
+pub struct VectorWork {
+    pub memories: bool,
+    pub chunks: bool,
+}
+
+impl VectorWork {
+    pub const ALL: Self = Self {
+        memories: true,
+        chunks: true,
+    };
+
+    pub fn pending(report: &Report) -> Self {
+        Self {
+            memories: report.memory_backlog,
+            chunks: report.chunk_backlog,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.memories || self.chunks
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,7 +218,6 @@ pub async fn run_project_scoped(
     clock: &(impl Fn() -> i64 + Sync),
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
 ) -> Report {
-    let mut report = Report::default();
     // A Synapse provider learns its lane before any id is read, so the ids
     // this run reads and the vectors it saves come from one lane. With no
     // lane serving, the run embeds nothing and commits are swept without
@@ -194,18 +226,61 @@ pub async fn run_project_scoped(
         Some(provider) if provider.prepare().await => Some(provider),
         _ => None,
     };
-    if let (true, Some(provider)) = (plan.memory, embedding) {
-        report.memories_embedded = embed_memories(db, Some(project), provider).await;
+    let mut report = match embedding {
+        Some(provider) => {
+            project_vectors(db, project, provider, plan.memory, clock, owned, None).await
+        }
+        None => Report::default(),
+    };
+    if let Some(git) = plan.git.filter(|_| !missing_root(project, root)) {
+        report.sweep = Some(sweep_commits(db, project, root, git, embedding, clock).await);
     }
-    if let Some(provider) = embedding {
+    report
+}
+
+/// A local catch-up or first-Setup round cannot reach the git sweep.
+pub async fn run_project_vectors(
+    db: &ContextDb,
+    project: &str,
+    plan: &Plan,
+    clock: &(impl Fn() -> i64 + Sync),
+    owned: &(impl Fn() -> Vec<(String, String)> + Sync),
+    work: VectorWork,
+) -> Report {
+    match &plan.embedding {
+        Some(provider) if is_local_engine(Some(provider)) && provider.prepare().await => {
+            project_vectors(db, project, provider, plan.memory, clock, owned, Some(work)).await
+        }
+        _ => Report::default(),
+    }
+}
+
+async fn project_vectors(
+    db: &ContextDb,
+    project: &str,
+    provider: &Provider,
+    memory: bool,
+    clock: &(impl Fn() -> i64 + Sync),
+    owned: &(impl Fn() -> Vec<(String, String)> + Sync),
+    work: Option<VectorWork>,
+) -> Report {
+    let mut report = Report::default();
+    let lanes = work.unwrap_or(VectorWork::ALL);
+    if memory && lanes.memories {
+        let memories = embed_memories(db, Some(project), provider).await;
+        if work.is_none() {
+            memories.log_budget(project);
+        }
+        report.memories_embedded = memories.embedded;
+        report.memory_backlog = memories.backlog();
+    }
+    if lanes.chunks {
         if let Some(chunks) = chunks::embed(db, project, provider, clock, owned).await {
             report.chunks_embedded = chunks.windows;
             report.chunk_summaries_embedded = chunks.summaries;
             report.chunk_stop = Some(chunks.stop);
+            report.chunk_backlog = chunks.backlog;
         }
-    }
-    if let Some(git) = plan.git.filter(|_| !missing_root(project, root)) {
-        report.sweep = Some(sweep_commits(db, project, root, git, embedding, clock).await);
     }
     report
 }
@@ -245,18 +320,59 @@ fn missing_root(project: &str, root: &Path) -> bool {
 /// without a project overlay, so the user's provider is the only one that
 /// receives them, as it is the one a chat without a project searches with.
 pub async fn run_workspace(db: &ContextDb, user: &crate::config::pass_settings::Settings) -> usize {
+    run_workspace_report(db, user, true).await.embedded
+}
+
+pub async fn run_workspace_report(
+    db: &ContextDb,
+    user: &crate::config::pass_settings::Settings,
+    full: bool,
+) -> MemoryReport {
     let Some(provider) = user.embedding.as_ref().filter(|_| user.memory_enabled) else {
-        return 0;
+        return MemoryReport::default();
     };
-    if !provider.prepare().await {
-        return 0;
+    if !(full || is_local_engine(Some(provider))) || !provider.prepare().await {
+        return MemoryReport::default();
     }
-    embed_memories(db, None, provider).await
+    let report = embed_memories(db, None, provider).await;
+    if full {
+        report.log_budget(WORKSPACE_SCOPE);
+    }
+    report
+}
+
+const WORKSPACE_SCOPE: &str = "workspace and agent memories";
+
+#[derive(Default)]
+pub struct MemoryReport {
+    pub embedded: usize,
+    // Checked only when the drain exhausted its budget, not after a refusal
+    // or when the scan ran out of rows.
+    remaining: i64,
+}
+
+impl MemoryReport {
+    pub fn backlog(&self) -> bool {
+        // Every short retry must have removed at least one missing vector.
+        // The rejected items alone cannot keep a catch-up running.
+        self.embedded > 0 && self.remaining > 0
+    }
+
+    fn log_budget(&self, scope: &str) {
+        if self.remaining > 0 {
+            tracing::info!(target: "mc_module::upkeep", %scope, embedded_count = %self.embedded, remaining_count = %self.remaining,
+                "ck-mc: memory embedding drain reached its round budget");
+        }
+    }
 }
 
 /// Embed missing vectors for this model: either one project's memories or
 /// the workspace and agent ones, never both in one request.
-async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provider) -> usize {
+async fn embed_memories(
+    db: &ContextDb,
+    project: Option<&str>,
+    provider: &Provider,
+) -> MemoryReport {
     let page_size = match provider {
         Provider::Http(_) => HTTP_MEMORY_PAGE,
         Provider::Synapse(_) => MEMORY_PAGE,
@@ -304,14 +420,14 @@ impl Asked {
 /// hours a day would stretch twelve hours to six days.
 #[derive(Clone, Copy)]
 struct Moment {
-    running: Instant,
+    running: tokio::time::Instant,
     wall_ms: i64,
 }
 
 impl Moment {
     fn now() -> Self {
         Self {
-            running: Instant::now(),
+            running: tokio::time::Instant::now(),
             wall_ms: crate::memory_writes::now_ms(),
         }
     }
@@ -578,7 +694,7 @@ async fn drain_memories<F>(
     page_size: usize,
     now: impl Fn() -> Moment,
     embed: impl Fn(Vec<String>) -> F,
-) -> usize
+) -> MemoryReport
 where
     F: Future<Output = Result<Vectors, DocumentsFailure>>,
 {
@@ -586,13 +702,14 @@ where
     let started = now();
     let deadline = started.running + MEMORY_DRAIN_DEADLINE;
     let mut splits = Splits::new(db, asked, started.wall_ms);
-    let scope = project.unwrap_or("workspace and agent memories");
+    let scope = project.unwrap_or(WORKSPACE_SCOPE);
     let select = format!(
         "SELECT m.id, m.content, m.normalized_hash {MISSING_MEMORIES}
          AND m.id > ?3 ORDER BY m.id LIMIT ?4"
     );
     let mut last_id = MEMORY_RESUME.get(db, scope, &asked.sent_as).unwrap_or(0);
-    let (mut attempted, mut saved) = (0, 0);
+    let mut attempted = 0;
+    let mut report = MemoryReport::default();
     // Let an in-flight page finish. Charge the row budget for every attempt,
     // not just vectors that were returned and are still valid at save time.
     while attempted < MEMORY_DRAIN_MAX && now().running < deadline {
@@ -613,11 +730,11 @@ where
             }
             Ok(_) => {
                 MEMORY_RESUME.set(db, scope, &asked.sent_as, None);
-                return saved;
+                return report;
             }
             Err(error) => {
                 tracing::warn!(target: "mc_module::upkeep", %scope, %error, "ck-mc: upkeep could not read memories");
-                return saved;
+                return report;
             }
         };
         // Even a row with no usable vector must not block later ids. The
@@ -637,10 +754,10 @@ where
         match db.with_connection(|conn| {
             save_memory_vectors(conn, project, model_id, &rows, page.vectors)
         }) {
-            Ok(count) => saved += count,
+            Ok(count) => report.embedded += count,
             Err(error) => {
                 tracing::warn!(target: "mc_module::upkeep", %scope, %error, "ck-mc: upkeep could not save memory vectors");
-                return saved;
+                return report;
             }
         }
         if let Some(stop) = page.stop {
@@ -649,21 +766,19 @@ where
                 Stop::AtPage => MEMORY_RESUME.set(db, scope, &asked.sent_as, Some(before)),
                 Stop::BehindPage => MEMORY_RESUME.set(db, scope, &asked.sent_as, Some(last_id)),
             }
-            return saved;
+            return report;
         }
     }
-    let remaining = db.with_connection(|conn| {
-        conn.query_row(
-            &format!("SELECT COUNT(*) {MISSING_MEMORIES}"),
-            params![model_id, project],
-            |row| row.get::<_, i64>(0),
-        )
-    });
-    if let Ok(remaining @ 1..) = remaining {
-        tracing::info!(target: "mc_module::upkeep", %scope, embedded_count = %saved, remaining_count = %remaining,
-            "ck-mc: memory embedding drain reached its round budget");
-    }
-    saved
+    report.remaining = db
+        .with_connection(|conn| {
+            conn.query_row(
+                &format!("SELECT COUNT(*) {MISSING_MEMORIES}"),
+                params![model_id, project],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap_or(0);
+    report
 }
 
 pub fn save_memory_vectors(
@@ -809,9 +924,8 @@ async fn embed_commits(
 ) -> usize {
     let asked = Asked::of(provider);
     let model_id = asked.model_id.as_str();
-    let started = Moment::now();
-    let deadline = started.running + COMMIT_DRAIN_DEADLINE;
-    let mut splits = Splits::new(db, &asked, started.wall_ms);
+    let deadline = Instant::now() + COMMIT_DRAIN_DEADLINE;
+    let mut splits = Splits::new(db, &asked, crate::memory_writes::now_ms());
     let embed = |texts: Vec<String>| async move { provider.try_embed_documents(&texts).await };
     let holds_lease = || {
         let renewed = db.with_connection(|conn| renew_lease(conn, project, holder, clock()));
@@ -855,7 +969,7 @@ async fn embed_commits(
         let page = embed_page(
             texts,
             &mut splits,
-            Moment::now().wall_ms,
+            crate::memory_writes::now_ms(),
             || Instant::now() < deadline && holds_lease(),
             &embed,
         )

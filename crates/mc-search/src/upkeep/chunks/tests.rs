@@ -89,6 +89,7 @@ async fn chunk_drain_budget_counts_attempts_not_just_saves() {
     .await
     .unwrap();
     assert_eq!(report.stop, ChunkStop::Budget);
+    assert!(report.backlog, "the forward scan has an unvisited summary");
     assert_eq!(report.summaries, 1);
     assert_eq!(inputs.lock().unwrap().len(), 2);
     assert!(row_dump(&db, first).is_empty());
@@ -108,6 +109,7 @@ async fn chunk_drain_budget_counts_attempts_not_just_saves() {
     .await
     .unwrap();
     assert_eq!(report.stop, ChunkStop::Done);
+    assert!(!report.backlog);
     assert_eq!(row_dump(&db, third).len(), 1);
     assert!(row_dump(&db, first).is_empty());
 }
@@ -142,11 +144,92 @@ async fn chunk_drain_deadline_stops_before_next_summary() {
         .await
         .unwrap();
     assert_eq!(report.stop, ChunkStop::Deadline);
+    assert!(report.backlog, "the forward scan ended on its deadline");
     assert_eq!(report.summaries, 1);
     assert_eq!(inputs.lock().unwrap().len(), 1);
     assert_eq!(row_dump(&db, first).len(), 1);
     assert!(row_dump(&db, second).is_empty());
     assert_eq!(cursor(&db, "project"), Some(first));
+}
+
+#[tokio::test]
+async fn unindexed_summaries_at_the_deadline_are_not_a_backlog() {
+    let (_dir, db) = database();
+    db.with_connection(|conn| {
+        conn.execute("DELETE FROM message_fts_rowid_map_backfill_state", [])
+            .unwrap();
+    });
+    for sequence in 0..3 {
+        summary_of_ten(&db, "unindexed", sequence, "Waiting for messages");
+    }
+    message(&db, "unindexed", 1, "Only the start has been indexed.");
+    let (provider, inputs) = endpoint(Box::new(|| {})).await;
+    let owned = || vec![("opencode".into(), "unindexed".into())];
+    let start = Instant::now();
+    let reads = std::cell::Cell::new(0);
+    let report = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 1,
+        &owned,
+        TEST_BUDGET,
+        || {
+            reads.set(reads.get() + 1);
+            if reads.get() < 4 {
+                start
+            } else {
+                start + TEST_BUDGET.time
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop, ChunkStop::Deadline);
+    assert_eq!(report.windows, 0);
+    assert!(!report.backlog);
+    assert!(inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn open_summaries_in_a_resting_lap_do_not_start_catch_up() {
+    let (_dir, db) = database();
+    for chat in ["first", "second", "third"] {
+        compartment(&db, chat, "Could get its vector later.");
+    }
+    let owned = || {
+        ["first", "second", "third"]
+            .map(|s| ("opencode".into(), s.into()))
+            .to_vec()
+    };
+    let mut replies = [Reply::Empty, Reply::Empty, Reply::Empty].into_iter();
+    let (provider, _) = endpoint_replies(move || replies.next().unwrap_or(Reply::Complete)).await;
+    let first = drain(
+        &db,
+        "project",
+        &provider,
+        &|| 1,
+        &owned,
+        TEST_BUDGET,
+        Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.stop, ChunkStop::Done);
+    assert_eq!(first.summaries, 0);
+    let one = Budget {
+        summaries: 1,
+        ..TEST_BUDGET
+    };
+    let retry = drain(&db, "project", &provider, &|| 2, &owned, one, Instant::now)
+        .await
+        .unwrap();
+    assert_eq!(retry.stop, ChunkStop::Budget);
+    assert_eq!(retry.summaries, 1);
+    assert!(
+        !retry.backlog,
+        "retrying a resting lap only runs on the full cadence"
+    );
 }
 
 /// A summary the endpoint can't take keeps only itself from getting vectors,

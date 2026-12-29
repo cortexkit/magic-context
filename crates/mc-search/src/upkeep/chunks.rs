@@ -5,6 +5,7 @@ use crate::chunk_embedding::{self, FtsRow, Window, SUMMARY_WINDOW};
 use crate::storage_name::{rows_through, storage_of, StorageId, StorageName};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use tokio::time::Instant;
 
 /// How many summaries a round reads before it stores its position again.
 const CURSOR_STEP: usize = 64;
@@ -268,6 +269,7 @@ pub struct DrainReport {
     pub windows: usize,
     pub summaries: usize,
     pub stop: ChunkStop,
+    pub backlog: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -347,6 +349,7 @@ async fn drain(
             windows: 0,
             summaries: 0,
             stop: ChunkStop::StoreError,
+            backlog: false,
         });
     };
     let model = provider.chunk_model_id();
@@ -395,6 +398,7 @@ async fn drain(
     let mut at_end = false;
     let (mut attempted, mut saved, mut summaries, mut read) = (0, 0, 0, 0_usize);
     let mut refused = 0;
+    let mut interrupted = false;
     let stop = 'scan: loop {
         if attempted >= budget.summaries {
             break ChunkStop::Budget;
@@ -535,6 +539,7 @@ async fn drain(
             let mut vectors = Vec::new();
             for batch in send.chunks(VECTOR_BATCH) {
                 if now() >= deadline {
+                    interrupted = !at_end;
                     break 'scan ChunkStop::Deadline;
                 }
                 if !owned().contains(&(snapshot.harness.clone(), snapshot.session.clone())) {
@@ -597,17 +602,25 @@ async fn drain(
     // look at, and the refused ones are open, so every round tries them
     // again. Otherwise an endpoint that always refuses the newest summaries
     // would make each round start a new lap.
-    let refused_at_end = stop == ChunkStop::Refusal && candidates.as_slice().is_empty();
+    let has_candidates = !candidates.as_slice().is_empty();
+    let refused_at_end = stop == ChunkStop::Refusal && !has_candidates;
     if stop == ChunkStop::Done || refused_at_end {
         if let Some(lap) = rounds.lap.take() {
             rounds.lapped = Some(lap);
         }
     }
     ROUNDS.set(db, project, &model, Some(rounds));
+    // Keep draining only while a budget-bound round saved vectors and the
+    // forward scan still has work. Old retries, including unindexed messages,
+    // are not a new lap. With no saved vectors the loop must rest.
+    let backlog = matches!(stop, ChunkStop::Budget | ChunkStop::Deadline)
+        && saved > 0
+        && (has_candidates || interrupted);
     Some(DrainReport {
         windows: saved,
         summaries,
         stop,
+        backlog,
     })
 }
 
