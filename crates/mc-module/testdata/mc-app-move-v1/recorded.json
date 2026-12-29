@@ -155,6 +155,12 @@
       "message": "This move was started with different options."
     }
   },
+  "refusal.settings_not_ready": {
+    "error": {
+      "code": "not_ready",
+      "message": "This move is not ready yet."
+    }
+  },
   "refusal.unknown_move": {
     "error": {
       "code": "unknown_move",
@@ -181,6 +187,134 @@
       }
     ],
     "next": null
+  },
+  "settings.before": {
+    "report": {
+      "choices": {
+        "apps": [
+          {
+            "app": "opencode2",
+            "choices": []
+          },
+          {
+            "app": "pi",
+            "choices": [
+              {
+                "consumer": "magic-context.summary",
+                "order": [
+                  {
+                    "model": "studio/review-small"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "left": [],
+        "projects": [],
+        "version": 1
+      },
+      "keys": [],
+      "lost": [
+        "local_embedding"
+      ],
+      "manages": "context",
+      "nightly": [
+        {
+          "app": "opencode2",
+          "model": "chat_model",
+          "on": false
+        },
+        {
+          "app": "pi",
+          "model": "chat_model",
+          "on": false
+        }
+      ],
+      "settings": {},
+      "summaries": true
+    }
+  },
+  "settings.none": {
+    "report": null
+  },
+  "settings.ready": {
+    "projects": [
+      {
+        "folders": [
+          "/synthetic/clockwork"
+        ],
+        "project_id": "pj-0000000000000001"
+      }
+    ],
+    "report": {
+      "choices": {
+        "apps": [
+          {
+            "app": "opencode2",
+            "choices": []
+          },
+          {
+            "app": "pi",
+            "choices": [
+              {
+                "consumer": "magic-context.summary",
+                "order": [
+                  {
+                    "model": "studio/review-small"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "left": [],
+        "projects": [
+          {
+            "app": "pi",
+            "choices": [
+              {
+                "consumer": "magic-context.dream",
+                "order": [
+                  {
+                    "model": "studio/nightly"
+                  }
+                ]
+              }
+            ],
+            "project_id": "pj-0000000000000001",
+            "set_by": "project_file"
+          }
+        ],
+        "version": 1
+      },
+      "keys": [],
+      "lost": [
+        "local_embedding"
+      ],
+      "manages": "context",
+      "nightly": [
+        {
+          "app": "opencode2",
+          "model": "chat_model",
+          "on": false
+        },
+        {
+          "app": "pi",
+          "model": "chat_model",
+          "on": false
+        }
+      ],
+      "settings": {},
+      "summaries": true
+    }
+  },
+  "settings.unreadable": {
+    "report": null,
+    "unreadable": {
+      "file": "/synthetic/config/cortexkit/magic-context.jsonc",
+      "reason": "not_json"
+    }
   },
   "start": {
     "move": {

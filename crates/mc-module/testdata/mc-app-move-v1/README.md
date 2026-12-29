@@ -31,6 +31,15 @@ Entorhinal's `not_found` means the project is already gone and is not counted.
 An unmanaged project that still has a memory or note is not sent for removal;
 it appears under `"kind":"project","reason":"changed_since"`.
 
+`app_move.settings` reads the person's old settings without changing files or
+stores. Omit `move_id` for the user's settings alone; a `ready` or `switched`
+move can also supply project choices. If the report names projects, the sibling
+`projects` array maps their IDs to the folders recorded by the move. An unreadable
+project file is omitted and appears as `project`/`no_counterpart` in `choices.left`:
+there were no settings that could be carried over from that file. No key,
+token, or `{env:…}` or `{file:…}` reference is returned; a vault entry's name can
+appear as a structured reference in `report.settings`.
+
 To regenerate, set `MC_APP_MOVE_SAMPLES_OUT` to the absolute path of
 `recorded.json` and run the `move_records_the_handlers_replies_and_refusals`
 library test in `mc-module`. Run `shasum -a 256 README.md preview.json

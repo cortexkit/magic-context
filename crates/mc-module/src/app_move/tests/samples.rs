@@ -53,9 +53,56 @@ fn stable(mut value: Value) -> Value {
     value
 }
 
+async fn record_settings(samples: &mut BTreeMap<&str, Value>) {
+    let f = Fixture::new();
+    let (engine, user) = settings::engine(&f);
+    let apps = ["opencode2", "pi"];
+    samples.insert(
+        "settings.none",
+        settings::settings(&engine, &apps, None).await,
+    );
+    settings::write(&user, "{\"enabled\":");
+    let mut unreadable = settings::settings(&engine, &apps, None).await;
+    assert_eq!(unreadable["unreadable"]["file"], json!(user));
+    unreadable["unreadable"]["file"] = json!("/synthetic/config/cortexkit/magic-context.jsonc");
+    samples.insert("settings.unreadable", unreadable);
+    settings::write(
+        &user,
+        r#"{"historian":{"pi":{"model":"studio/review-small"}}}"#,
+    );
+    samples.insert(
+        "settings.before",
+        settings::settings(&engine, &apps, None).await,
+    );
+
+    let old = f.legacy();
+    f.seed_one(&old, "0000000000000001", 1);
+    drop(old);
+    let folder = f.dir.path().join("0000000000000001");
+    settings::write(
+        &settings::project_file(&folder),
+        r#"{"dreamer":{"pi":{"model":"studio/nightly"}}}"#,
+    );
+    start(&engine).await;
+    samples.insert(
+        "refusal.settings_not_ready",
+        refusal(
+            request(&engine, "settings", json!({"apps":apps,"move_id":ID}))
+                .await
+                .unwrap_err(),
+        ),
+    );
+    assert_eq!(run(&engine).await["state"], "ready");
+    let mut ready = settings::settings(&engine, &apps, Some(ID)).await;
+    assert_eq!(ready["projects"][0]["folders"], json!([folder]));
+    ready["projects"][0]["folders"] = json!(["/synthetic/clockwork"]);
+    samples.insert("settings.ready", ready);
+}
+
 #[tokio::test]
 async fn move_records_the_handlers_replies_and_refusals() {
     let mut samples = BTreeMap::new();
+    record_settings(&mut samples).await;
     let f = Fixture::new();
     let engine = f.engine();
     let start_params = json!({"move_id":ID,"apps":["opencode2","pi"]});
