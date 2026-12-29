@@ -19,6 +19,8 @@ use crate::session::Session;
 use super::*;
 
 mod missing_guards;
+#[path = "moved_personal.rs"]
+mod moved_personal;
 
 macro_rules! preview {
     ($name:literal) => {
