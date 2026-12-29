@@ -63,7 +63,8 @@ async fn a_reached_limit_cancels_the_run_at_once_and_is_asked_again_every_hour()
             wait.spend_limit(),
             Some(SpendHold {
                 ends_ms: reset,
-                totals_unsynced: false
+                totals_unsynced: false,
+                covered_fallback: false,
             })
         );
         assert_eq!(client.cancel_calls.lock().unwrap().len(), 1);
@@ -80,7 +81,8 @@ async fn unreadable_totals_wait_five_minutes_and_not_for_the_limits_reset() {
         wait.spend_limit(),
         Some(SpendHold {
             ends_ms: NOW + 5 * MINUTE,
-            totals_unsynced: true
+            totals_unsynced: true,
+            covered_fallback: false,
         })
     );
 }
@@ -205,6 +207,201 @@ async fn another_route_writes_the_summary_and_only_the_limited_one_is_left_out()
     // The route key alone: the same model of another provider stays allowed.
     assert_eq!(requests[1].exclude, Some(vec!["test/model-1".to_owned()]));
     assert_eq!(requests[1].exclude_providers, None);
+}
+
+fn covered_summary(
+    answers: Vec<account_wait_send_tests::Answer>,
+) -> account_wait_send_tests::Client {
+    let mut client = account_wait_send_tests::Client::new(*answers.last().unwrap());
+    client.scripted_answers = answers;
+    client.covered_router = true;
+    client.covered_runner = true;
+    client
+}
+
+async fn run_on_clock<C: RunnerClient + Router>(client: &C) -> Result<bool, SummaryError> {
+    TEST_NOW_MS
+        .scope(NOW, run(client, None, &account_wait_send_tests::job()))
+        .await
+        .map(|summary| summary.is_some())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cost_restriction_requires_both_declared_groups() {
+    use account_wait_send_tests::Answer;
+    for (router, runner) in [(false, true), (true, false), (true, true)] {
+        let mut client = covered_summary(vec![Answer::RefuseSpend(NOW + HOUR), Answer::Completed]);
+        client.covered_router = router;
+        client.covered_runner = runner;
+        assert_eq!(run_on_clock(&client).await, Ok(true));
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].cost.is_none());
+        assert_eq!(
+            requests[1].cost.as_ref().map(|cost| cost.as_str()),
+            (router && runner).then_some("nothing_extra"),
+        );
+        let sent = client.sent.lock().unwrap();
+        let first = serde_json::to_value(&sent[0].1).unwrap();
+        assert_eq!(first["on_spend_limit"].as_str(), runner.then_some("refuse"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cost_restriction_reopens_only_limited_routes_and_stays_for_later_selects() {
+    use account_wait_send_tests::Answer;
+    let client = covered_summary(vec![
+        Answer::InvalidSummary,
+        Answer::RefuseSpend(NOW + HOUR),
+        Answer::InvalidSummary,
+        Answer::Completed,
+    ]);
+    assert_eq!(run_on_clock(&client).await, Ok(true));
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].cost.is_none());
+    for (request, excluded) in [
+        (&requests[2], vec!["test/model-1"]),
+        (&requests[3], vec!["test/model-1", "test/model-3"]),
+    ] {
+        assert_eq!(
+            request.cost.as_ref().map(|cost| cost.as_str()),
+            Some("nothing_extra")
+        );
+        assert_eq!(request.exclude.as_ref().unwrap(), &excluded);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cost_answer_without_the_echo_is_cancelled_without_a_send_or_retry() {
+    use account_wait_send_tests::Answer;
+    let mut client = Runner::ended(completed("unused"));
+    client.base = covered_summary(vec![Answer::Completed]);
+    client.base.echo_cost = false;
+    client
+        .send_answers
+        .get_mut()
+        .unwrap()
+        .push_back(Err(refused(NOW + HOUR)));
+    let Err(SummaryError::AccountWait(wait)) = run_on_clock(&client).await else {
+        panic!("expected the spending limit to hold");
+    };
+    assert_eq!(wait.code, "spend_limit");
+    assert_eq!(*client.sends.lock().unwrap(), 1);
+    assert_eq!(*client.selects.lock().unwrap(), 2);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        [Outcome::Cancelled, Outcome::Cancelled]
+    );
+    let reports = client.report_bytes.lock().unwrap();
+    let unused: Value = serde_json::from_str(&reports[1]).unwrap();
+    assert_eq!(unused["decision_id"], "decision-2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_exhausted_sign_in_limit_restricts_cost() {
+    use account_wait_send_tests::Answer;
+    for exhausted in [false, true] {
+        let mut client = Runner::ended(completed("unused"));
+        client.base = covered_summary(vec![Answer::Completed]);
+        let mut refusal = refused(NOW + HOUR);
+        let detail = refusal.detail.as_mut().unwrap();
+        detail["limit"]["scope"] = "sign_in".into();
+        detail["limit"]["id"] = "test-key".into();
+        if exhausted {
+            detail["keys_exhausted"] = true.into();
+        }
+        client
+            .send_answers
+            .get_mut()
+            .unwrap()
+            .push_back(Err(refusal));
+        // The base client records the second request before refusing it.
+        client.base = client.base.with_route_refusal_after(
+            1,
+            routing::RouteError {
+                code: "no_route".into(),
+                message: "no model".into(),
+                detail: None,
+            },
+        );
+        assert!(run_on_clock(&client).await.is_err());
+        let requests = client.base.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].cost.as_ref().map(|cost| cost.as_str()),
+            exhausted.then_some("nothing_extra")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_covered_route_keeps_the_limit_and_honors_an_earlier_routing_reset() {
+    use account_wait_send_tests::Answer;
+    let limit_end = NOW + 9 * HOUR;
+    for (code, reason, reset) in [
+        ("no_route", "none_without_extra_cost", None),
+        ("pin_unavailable", "costs_extra", None),
+        ("no_route", "concurrency_full", Some(NOW + 20 * MINUTE)),
+        ("no_route", "accounts_blocked", Some(NOW + 3 * HOUR)),
+    ] {
+        let client = covered_summary(vec![Answer::RefuseSpend(limit_end)])
+            .with_route_refusal_after(
+                1,
+                routing::RouteError {
+                    code: code.into(),
+                    message: "no covered model".into(),
+                    detail: Some(serde_json::json!({"reason": reason, "reset_at_ms": reset})),
+                },
+            );
+        let Err(SummaryError::AccountWait(wait)) = run_on_clock(&client).await else {
+            panic!("expected the spending limit to hold after {reason}");
+        };
+        assert_eq!(wait.code, "spend_limit");
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, limit_end);
+        assert_eq!(wait.until_ms, reset.unwrap_or(i64::MAX).min(NOW + HOUR));
+        assert_eq!(*client.sends.lock().unwrap(), 1);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].cost.as_ref().map(|cost| cost.as_str()),
+            Some("nothing_extra")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paid_and_unsynced_summary_limits_do_not_start_a_restricted_fallback() {
+    use account_wait_send_tests::Answer;
+    let reset = NOW + 9 * HOUR;
+    let mut ran = ended_at(reset);
+    let mut usage = cortexkit_role_llm_runner::usage::RunUsage::default();
+    usage.steps = 1;
+    usage.input_tokens = Some(8_000);
+    ran.usage = Some(usage);
+    let mut unreadable = refused(reset);
+    unreadable.detail.as_mut().unwrap()["limit"]["reason"] = "totals_unsynced".into();
+    for (result, refusal) in [(ran, None), (ended_at(reset), Some(unreadable))] {
+        let mut client = Runner::ended(result);
+        client.base = covered_summary(vec![Answer::Completed]).with_route_refusal_after(
+            1,
+            routing::RouteError {
+                code: "no_route".into(),
+                message: "no other model".into(),
+                detail: None,
+            },
+        );
+        client
+            .send_answers
+            .get_mut()
+            .unwrap()
+            .extend(refusal.map(Err));
+        assert!(run_on_clock(&client).await.is_err());
+        let requests = client.base.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.cost.is_none()));
+        assert_eq!(requests[1].exclude.as_ref().unwrap(), &["test/model-1"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

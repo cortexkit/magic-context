@@ -241,6 +241,10 @@ pub trait RunnerClient: Send + Sync + 'static {
     fn child_on_spend_limit(&self, _child: &Child) -> impl Future<Output = bool> + Send {
         async { false }
     }
+    /// Whether this runner and harness use only accounts granted for the decision.
+    fn decision_accounts_only(&self, _session: &SessionRef) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// Whether this child runner declares sampling temperature support.
     /// Older or undiscoverable runners keep their own sampling defaults.
     fn child_temperature(&self, _child: &Child) -> impl Future<Output = bool> + Send {

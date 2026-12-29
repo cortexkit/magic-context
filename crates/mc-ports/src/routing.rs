@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
+use cortexkit_role_routing::cost::Cost;
 use cortexkit_role_routing::report::{Outcome, ReportRequest, Usage};
 use cortexkit_role_routing::select::{Requirements, SelectAnswer, SelectRequest};
 
@@ -20,6 +21,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 /// The routing capability ck-mc requires.
 pub const CAPABILITY: &str = "routing/v1";
+pub const NOTHING_EXTRA: Cost = Cost::NothingExtra;
 /// The consumer name summaries are selected under. It is rooted at the
 /// module's id, and the module's manifest declares it with its defaults
 /// ([`consumer_declarations`]), so routing knows it even while ck-mc is
@@ -289,6 +291,10 @@ pub fn read_answer<T: DeserializeOwned>(method: &str, reply: &[u8]) -> Result<T,
 
 /// ck-mc's calls to the routing provider.
 pub trait Router: Send + Sync + 'static {
+    /// Whether the current routing provider declares cost-restricted selection.
+    fn cost_nothing_extra(&self) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// `route.select`.
     fn select(
         &self,
@@ -315,7 +321,13 @@ pub trait Router: Send + Sync + 'static {
     }
 }
 
-type Declaration = (u64, Arc<OnceCell<bool>>);
+#[derive(Clone, Copy, Default)]
+struct SelectFeatures {
+    harness: bool,
+    cost: bool,
+}
+
+type Declaration = (u64, Arc<OnceCell<SelectFeatures>>);
 
 /// Routing's optional select fields are opt-in. A provider's answer is cached
 /// per connection epoch, a missing capability included, so an older provider
@@ -335,6 +347,33 @@ impl Capabilities {
         mut request: SelectRequest,
         describe: impl Future<Output = Result<Value, RouteError>>,
     ) -> SelectRequest {
+        let declaration = self.declared(provider, connection_epoch, describe).await;
+        if !declaration.harness {
+            request.harness = None;
+        }
+        if !declaration.cost {
+            request.cost = None;
+        }
+        request
+    }
+
+    pub async fn cost_nothing_extra(
+        &self,
+        provider: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, RouteError>>,
+    ) -> bool {
+        self.declared(provider, connection_epoch, describe)
+            .await
+            .cost
+    }
+
+    async fn declared(
+        &self,
+        provider: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, RouteError>>,
+    ) -> SelectFeatures {
         let cell = {
             let mut providers = self.providers.lock().expect("routing capabilities");
             let declaration = providers
@@ -345,26 +384,28 @@ impl Capabilities {
             }
             Arc::clone(&declaration.1)
         };
-        let select_harness = cell
-            .get_or_try_init(|| async {
-                describe.await.map(|value| {
+        cell.get_or_try_init(|| async {
+            use cortexkit_role_routing::capabilities::{COST_NOTHING_EXTRA, SELECT_HARNESS};
+            describe.await.map(|value| {
+                let has = |group| {
                     value["capabilities"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|name| name.as_str() == Some(cortexkit_role_routing::capabilities::SELECT_HARNESS))
-                })
+                        .any(|name| name.as_str() == Some(group))
+                };
+                SelectFeatures {
+                    harness: has(SELECT_HARNESS),
+                    cost: has(COST_NOTHING_EXTRA),
+                }
             })
-            .await
-            .copied()
-            .unwrap_or_else(|error| {
-                tracing::warn!(target: "mc_module::routing", provider, reason = %error, "routing harness omitted: provider discovery failed");
-                false
-            });
-        if !select_harness {
-            request.harness = None;
-        }
-        request
+        })
+        .await
+        .copied()
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "mc_module::routing", provider, reason = %error, "routing optional select fields unavailable: provider discovery failed");
+            SelectFeatures::default()
+        })
     }
 }
 

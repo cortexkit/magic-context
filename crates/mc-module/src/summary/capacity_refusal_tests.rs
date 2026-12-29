@@ -117,6 +117,31 @@ async fn direct_admission_refusal_reselects_then_waits_one_minute() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tracker_unavailable_and_placement_change_do_not_restrict_cost() {
+    let tracker = ClientError::refused("spend_check_unavailable", "tracker unavailable");
+    let mut placement = ClientError::refused("account_selection_final", "placement changed");
+    placement.detail = Some(serde_json::json!({"cause": "spending_placement_changed"}));
+    for (error, code) in [
+        (tracker, "spend_check_unavailable"),
+        (placement, "spending_placement_changed"),
+    ] {
+        let mut client =
+            without_alternate_route(Runner::ended(RunResult::new("r1", states::ACTIVE)));
+        client.base.covered_router = true;
+        client.base.covered_runner = true;
+        client.refuses_at_limit = true;
+        client.send_answers.get_mut().unwrap().push_back(Err(error));
+        let result = run(&client, None, &account_wait_send_tests::job()).await;
+        assert!(
+            matches!(result, Err(SummaryError::NeverRan(wait) | SummaryError::AccountWait(wait)) if wait.code == code)
+        );
+        let requests = client.base.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].cost.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn ordered_admission_pending_replays_the_same_send_until_named() {
     let pending: SendReply = reply("admission-ordered.session.send.json");
     assert_eq!(pending.state, send_states::PENDING);

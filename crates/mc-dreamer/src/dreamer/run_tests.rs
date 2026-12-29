@@ -140,8 +140,11 @@ pub struct Client {
     pub(crate) retention: Option<SessionRetention>,
     pub(crate) ends: Mutex<VecDeque<Ends>>,
     pub selects: Mutex<Vec<SelectRequest>>,
+    covered_router: bool,
+    covered_runners: Vec<&'static str>,
     pub reports: Mutex<Vec<String>>,
     report_ids: Mutex<Vec<Option<String>>>,
+    report_inputs: Mutex<Vec<Option<u64>>>,
     pub sends: Mutex<Vec<(Child, SendRequest)>>,
     pub send_replies: Mutex<VecDeque<SendReply>>,
     pub send_errors: Mutex<VecDeque<ClientError>>,
@@ -239,8 +242,11 @@ impl Client {
             retention: None,
             ends: Mutex::new(ends.iter().cloned().collect()),
             selects: Mutex::default(),
+            covered_router: false,
+            covered_runners: Vec::new(),
             reports: Mutex::default(),
             report_ids: Mutex::default(),
+            report_inputs: Mutex::default(),
             sends: Mutex::default(),
             send_replies: Mutex::default(),
             send_errors: Mutex::default(),
@@ -323,6 +329,14 @@ pub(crate) fn without_start(child: &str) -> String {
 }
 
 impl RunnerClient for Client {
+    async fn decision_accounts_only(&self, session: &SessionRef) -> bool {
+        self.covered_runners.contains(&session.runner.as_str())
+    }
+
+    async fn child_on_spend_limit(&self, child: &Child) -> bool {
+        self.decision_accounts_only(&child.session).await
+    }
+
     async fn child_cache_policy(&self, _: &Child) -> bool {
         self.cache_policy
     }
@@ -849,6 +863,10 @@ pub(crate) fn completed(text: &str, finish: Option<Finish>) -> RunResult {
 }
 
 impl Router for Client {
+    async fn cost_nothing_extra(&self) -> bool {
+        self.covered_router
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
         self.selects.lock().unwrap().push(request.clone());
         if let Some(delay) = self.lab_select_delay {
@@ -880,7 +898,7 @@ impl Router for Client {
             runner.module.clone_from(module);
             runner.harness = Some(harness.clone());
         }
-        let answer = SelectAnswer::new(
+        let mut answer = SelectAnswer::new(
             format!("decision-{model}"),
             reference,
             runner,
@@ -889,6 +907,9 @@ impl Router for Client {
             u64::MAX,
             "test",
         );
+        if request.cost.is_some() && self.covered_router {
+            answer = answer.with_cost(routing::NOTHING_EXTRA);
+        }
         Ok(match &self.resolved_limits {
             Some(limits) => answer.with_limits(limits.clone()),
             None => answer,
@@ -896,6 +917,10 @@ impl Router for Client {
     }
     async fn report(&self, request: ReportRequest) {
         let outcome = serde_json::to_value(&request.outcome).unwrap();
+        self.report_inputs
+            .lock()
+            .unwrap()
+            .push(request.usage.as_ref().and_then(|usage| usage.input_tokens));
         self.report_ids
             .lock()
             .unwrap()
@@ -1519,6 +1544,74 @@ async fn a_send_refused_at_a_spending_limit_goes_to_another_route() {
     assert_eq!(
         *client.reports.lock().unwrap(),
         ["decision-m cancelled", "decision-m completed"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paid_nightly_run_ends_at_the_limit_and_its_usage_is_counted_once() {
+    let reset = now_ms() + 60_000;
+    let mut error = cortexkit_role_llm_runner::run::RunError::new(
+        "permanent",
+        "the limit is reached",
+        "spend_limit_reached",
+    );
+    error.detail = crate::summary::spend_limit_fixture::refused(reset).detail;
+    let mut ended = RunResult::new("run", states::ERROR).with_error(error);
+    let mut paid = cortexkit_role_llm_runner::usage::RunUsage::default();
+    paid.steps = 1;
+    paid.input_tokens = Some(8_000);
+    ended.usage = Some(paid);
+    let mut client = Client::new(
+        &[],
+        &[Ends::Result(Box::new(ended)), Ends::Spent("ok", 500)],
+    );
+    client.covered_router = true;
+    client.covered_runners = vec!["rpaid", "rfree"];
+    *client.route_script.get_mut().unwrap() = [Ok("metered/paid"), Ok("local/free")].into();
+    let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
+    assert_eq!(reply.model.provider, "local");
+    assert_eq!(reply.usage.unwrap().prompt_tokens, Some(8_500));
+    assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:1.0"]);
+    assert!(client.cancels.lock().unwrap().is_empty());
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        ["decision-paid cancelled", "decision-free completed"]
+    );
+    assert_eq!(
+        *client.report_inputs.lock().unwrap(),
+        [Some(8_000), Some(500)]
+    );
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 2);
+    assert!(selects[0].cost.is_none());
+    assert_eq!(
+        selects[1].cost.as_ref().map(|cost| cost.as_str()),
+        Some("nothing_extra")
+    );
+    assert!(selects[1].exclude.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_covered_nightly_decision_is_cancelled_if_its_runner_cannot_use_it() {
+    let mut client = Client::new(&[], &[Ends::Reply("not sent")]);
+    client.covered_router = true;
+    client.covered_runners = vec!["rpaid"];
+    *client.route_script.get_mut().unwrap() = [Ok("metered/paid"), Ok("local/free")].into();
+    client
+        .send_errors
+        .get_mut()
+        .unwrap()
+        .push_back(crate::summary::spend_limit_fixture::refused(
+            now_ms() + 60_000,
+        ));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TaskError::AccountWait { wait, .. } if wait.code == "spend_limit"));
+    assert_eq!(client.children(), ["mc-dream:17:0.0"]);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        ["decision-paid cancelled", "decision-free cancelled"]
     );
 }
 

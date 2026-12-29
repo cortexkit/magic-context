@@ -188,6 +188,18 @@ impl RunnerCapabilities {
             .contains(cortexkit_role_llm_runner::capabilities::ON_SPEND_LIMIT)
     }
 
+    pub async fn decision_accounts_only(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> bool {
+        self.declared(runner, connection_epoch, describe)
+            .await
+            .capabilities
+            .contains(cortexkit_role_llm_runner::capabilities::DECISION_ACCOUNTS_ONLY)
+    }
+
     pub async fn temperature(
         &self,
         runner: &str,

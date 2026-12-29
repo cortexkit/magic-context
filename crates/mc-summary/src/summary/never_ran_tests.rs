@@ -84,6 +84,14 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn decision_accounts_only(&self, runner: &SessionRef) -> bool {
+        self.base.decision_accounts_only(runner).await
+    }
+
+    async fn child_on_spend_limit(&self, child: &Child) -> bool {
+        self.base.child_on_spend_limit(child).await
+    }
+
     async fn send_status(
         &self,
         _: &SessionRef,
@@ -258,6 +266,10 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
+    async fn cost_nothing_extra(&self) -> bool {
+        self.base.cost_nothing_extra().await
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
         self.selections.lock().unwrap().push(request.clone());
         self.base.select(request).await
@@ -308,6 +320,33 @@ pub fn handover(cause: &str) -> RunResult {
 
 pub fn active() -> SendReply {
     SendReply::new(states::ACTIVE).with_run_id("run")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cost_restriction_after_non_delivery_is_new_for_each_summary() {
+    use cortexkit_role_llm_runner::errors::SPEND_LIMIT_REACHED;
+    use cortexkit_role_llm_runner::send::REASON_SPEND_LIMIT_REACHED;
+    let receipt = SendReply::new(send_states::NOT_DELIVERED)
+        .with_reason(REASON_SPEND_LIMIT_REACHED)
+        .with_run_id("refused-run");
+    let mut error = RunError::new("permanent", "the limit is reached", SPEND_LIMIT_REACHED);
+    error.detail = crate::summary::spend_limit_fixture::refused(now_ms() + 60_000).detail;
+    let ended = RunResult::new("refused-run", states::ERROR).with_error(error);
+    let mut client = Client::new(vec![receipt, active()], vec![ended]);
+    client.base.covered_router = true;
+    client.base.covered_runner = true;
+    let job = account_wait_send_tests::job();
+    assert!(run(&client, None, &job).await.unwrap().is_some());
+    assert!(run(&client, None, &job).await.unwrap().is_some());
+    let requests = client.selections.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].cost.is_none());
+    assert_eq!(
+        requests[1].cost.as_ref().map(|cost| cost.as_str()),
+        Some("nothing_extra")
+    );
+    assert!(requests[2].cost.is_none());
+    assert!(client.cancels.lock().unwrap().is_empty());
 }
 
 pub fn restart_reply() -> SendReply {

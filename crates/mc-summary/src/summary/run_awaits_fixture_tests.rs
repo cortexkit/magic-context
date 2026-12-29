@@ -112,6 +112,10 @@ impl Runner {
 }
 
 impl RunnerClient for Runner {
+    async fn decision_accounts_only(&self, session: &SessionRef) -> bool {
+        self.base.decision_accounts_only(session).await
+    }
+
     async fn child_cache_policy(&self, _: &Child) -> bool {
         self.cache_policy
     }
@@ -254,6 +258,10 @@ impl RunnerClient for Runner {
 }
 
 impl Router for Runner {
+    async fn cost_nothing_extra(&self) -> bool {
+        self.base.cost_nothing_extra().await
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
         let selection = {
             let mut selects = self.selects.lock().unwrap();

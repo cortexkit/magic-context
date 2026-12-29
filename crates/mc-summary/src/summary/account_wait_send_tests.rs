@@ -67,6 +67,7 @@ pub enum Answer {
     /// Starts a run the runner keeps paused for a spending limit that starts
     /// anew at the given time.
     PausedForSpendLimit(i64),
+    RefuseSpend(i64),
     /// Refuses the send because routing has no free model slot until the
     /// given time: `concurrency_full`, with routing's reset as `resets_at_ms`.
     RefuseSendCapacity(i64),
@@ -89,6 +90,7 @@ impl Answer {
             Self::RefuseSendFinal => Some(refused_send(
                 "4_account_selection_final_no_hint.new.plan.json",
             )),
+            Self::RefuseSpend(reset) => Some(crate::summary::spend_limit_fixture::refused(reset)),
             Self::RefuseSendCapacity(reset) => {
                 let mut error = ClientError::refused(
                     cortexkit_role_llm_runner::errors::CONCURRENCY_FULL,
@@ -157,6 +159,9 @@ pub struct Client {
     pub selected_answer: Option<SelectAnswer>,
     pub requests: Mutex<Vec<SelectRequest>>,
     pub sent: Mutex<Vec<(String, SendRequest)>>,
+    pub covered_router: bool,
+    pub covered_runner: bool,
+    pub echo_cost: bool,
     cancelled: Mutex<Vec<String>>,
 }
 
@@ -175,6 +180,9 @@ impl Client {
             selected_answer: None,
             requests: Mutex::default(),
             sent: Mutex::default(),
+            covered_router: false,
+            covered_runner: false,
+            echo_cost: true,
             cancelled: Mutex::default(),
         }
     }
@@ -199,6 +207,14 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn decision_accounts_only(&self, _: &SessionRef) -> bool {
+        self.covered_runner
+    }
+
+    async fn child_on_spend_limit(&self, _: &Child) -> bool {
+        self.covered_runner
+    }
+
     async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         if let Some(entries) = &self.entries {
             let Select::After { after_ordinal, .. } = request.select else {
@@ -304,6 +320,10 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
+    async fn cost_nothing_extra(&self) -> bool {
+        self.covered_router
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {
         self.requests.lock().unwrap().push(request.clone());
         let mut selects = self.selects.lock().unwrap();
@@ -334,7 +354,7 @@ impl Router for Client {
         if let Some(answer) = &self.selected_answer {
             return Ok(answer.clone());
         }
-        Ok(SelectAnswer::new(
+        let mut answer = SelectAnswer::new(
             format!("decision-{selects}"),
             route,
             runner,
@@ -342,7 +362,11 @@ impl Router for Client {
             32_000,
             u64::MAX,
             "test",
-        ))
+        );
+        if self.echo_cost && request.cost.is_some() {
+            answer = answer.with_cost(crate::routing::NOTHING_EXTRA);
+        }
+        Ok(answer)
     }
 
     async fn report(&self, request: ReportRequest) {

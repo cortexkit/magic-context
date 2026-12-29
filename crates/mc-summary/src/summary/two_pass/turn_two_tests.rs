@@ -2537,13 +2537,20 @@ async fn account_wait_turn_two_revokes_its_stage_without_spending_attempts() {
         Answer::RefuseSend,
         Answer::RunEndsRefused,
         Answer::PausedForSpendLimit(reset),
+        Answer::RefuseSpend(reset),
     ] {
         let (_dir, db, job) = store_with_candidates();
-        let client = Client::new(answer);
+        let mut client = Client::new(answer);
+        client.covered_runner = true;
+        client.covered_router = true;
         let outcome = run(&client, &db, &job).await;
         assert_eq!(outcome, Outcome::Requeued);
         assert_eq!(ledger(&db), (untouched(), vec!["revoked".to_owned()]));
         assert_eq!(*client.sends.lock().unwrap(), 1);
+        assert!(
+            client.requests.lock().unwrap().is_empty(),
+            "turn two must not select another model"
+        );
     }
 }
 

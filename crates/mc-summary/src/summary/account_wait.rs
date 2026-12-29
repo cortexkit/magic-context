@@ -24,15 +24,17 @@
 //! a card would ask the person about work that is long over. An older runner
 //! pauses the run before its next model step and would hold it until the limit
 //! starts anew; nothing is on its way to a provider then, so we cancel the
-//! run. Either way we ask routing for another route: a subscription or a local
-//! model may have no limit. The limited route counts as one of the ordinary fallbacks,
-//! not as a failure. Without another route the work waits. The person can
+//! run. The limited route counts as a fallback, not as a failure. Where the
+//! runner refuses at a known limit and both sides can restrict a decision to
+//! local models and subscriptions within allowance, the remaining selects ask
+//! for nothing extra. Without another route the work waits. The person can
 //! raise the limit at any time and nothing reports that, so it asks again
 //! every hour until the limit starts anew.
 
 use std::time::Duration;
 
-use cortexkit_role_budget::{RefuseReason, SpendLimitReached};
+use cortexkit_role_budget::{RefuseReason, Scope, SpendLimitReached};
+use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::live::run_reasons;
@@ -45,6 +47,7 @@ use tokio::time::{timeout_at, Instant};
 
 use super::no_model::NoModel;
 use super::run::CATALOG_WITHDRAWN;
+use crate::client::RunnerClient;
 use crate::routing::{self, Router};
 
 /// How long summaries wait when the runner names no time. The contract
@@ -142,6 +145,10 @@ pub struct SpendHold {
     /// What the other computers spent could not be read, so the limit may
     /// not be reached at all.
     pub totals_unsynced: bool,
+    /// The refusal names a wider limit or says no other key has room. This
+    /// evidence applies only in the invocation that received the refusal.
+    #[serde(skip)]
+    pub covered_fallback: bool,
 }
 
 /// What put the send on hold, independent of how the scheduler retries it.
@@ -501,7 +508,24 @@ impl AccountWait {
     /// out.
     pub(super) fn of_spend_limit(detail: Option<&Value>, send: SendKind, now_ms: i64) -> Self {
         let reached = detail.and_then(|detail| SpendLimitReached::deserialize(detail).ok());
-        Self::of_reached(reached.as_ref(), send, now_ms)
+        let mut wait = Self::of_reached(reached.as_ref(), send, now_ms);
+        if let Some(hold) = &mut wait.spend_limit {
+            hold.covered_fallback = reached.is_some_and(|reached| {
+                *reached.limit.effective_reason() == RefuseReason::LimitReached
+                    && match reached.limit.scope {
+                        Scope::Overall | Scope::Project | Scope::Alfonso => true,
+                        Scope::SignIn => reached.keys_exhausted,
+                        _ => false,
+                    }
+            });
+        }
+        wait
+    }
+
+    pub(super) fn disallow_covered_fallback(&mut self) {
+        if let Some(hold) = &mut self.spend_limit {
+            hold.covered_fallback = false;
+        }
     }
 
     /// Work held back by a spending limit. The limit's own reset is when the
@@ -532,6 +556,7 @@ impl AccountWait {
             spend_limit: Some(Box::new(SpendHold {
                 ends_ms,
                 totals_unsynced,
+                covered_fallback: false,
             })),
         }
     }
@@ -591,6 +616,8 @@ impl AccountWait {
 pub struct Reselect {
     refused: Vec<RefusedRoute>,
     excluded: Option<String>,
+    tried: Vec<(String, bool)>,
+    covered: Option<AccountWait>,
 }
 
 struct RefusedRoute {
@@ -599,6 +626,45 @@ struct RefusedRoute {
 }
 
 impl Reselect {
+    pub fn exclude(&mut self, model: String) {
+        self.tried.push((model, false));
+    }
+
+    /// A spending limit on a model says nothing about its other sign-ins.
+    /// Return true only on the transition, to allow one more select at the limit.
+    pub async fn after_spend_refusal<C: Router + RunnerClient>(
+        &mut self,
+        client: &C,
+        model: String,
+        wait: &AccountWait,
+        runner: Option<&SessionRef>,
+        deadline: Instant,
+    ) -> bool {
+        self.tried.push((model, true));
+        if let Some(covered) = self.covered.take() {
+            self.covered = Some(covered.or_sooner(Some(wait.clone())));
+            return false;
+        }
+        if let Some(runner) =
+            runner.filter(|_| wait.spend_limit().is_some_and(|hold| hold.covered_fallback))
+        {
+            if timeout_at(deadline, async {
+                client.decision_accounts_only(runner).await && client.cost_nothing_extra().await
+            })
+            .await
+            .unwrap_or(false)
+            {
+                self.covered = Some(wait.clone());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn covered_wait(&self) -> Option<&AccountWait> {
+        self.covered.as_ref()
+    }
+
     fn known_repeat(&self, model: &str, answer: &SelectAnswer) -> bool {
         credential(answer).is_some_and(|credential| {
             self.refused.iter().any(|prior| {
@@ -608,6 +674,17 @@ impl Reselect {
     }
 
     pub fn exclusions(&self, mut request: SelectRequest) -> SelectRequest {
+        if self.covered.is_some() {
+            request.cost = Some(routing::NOTHING_EXTRA);
+        }
+        for (model, spend_only) in &self.tried {
+            if self.covered.is_none() || !spend_only {
+                let exclude = request.exclude.get_or_insert_with(Vec::new);
+                if !exclude.contains(model) {
+                    exclude.push(model.clone());
+                }
+            }
+        }
         if let Some(model) = &self.excluded {
             let exclude = request.exclude.get_or_insert_with(Vec::new);
             if !exclude.contains(model) {
@@ -615,6 +692,68 @@ impl Reselect {
             }
         }
         request
+    }
+
+    pub async fn select_covered<C: Router>(
+        &self,
+        client: &C,
+        request: SelectRequest,
+        wait: &AccountWait,
+        deadline: Instant,
+    ) -> Result<SelectAnswer, AccountWait> {
+        if Instant::now() >= deadline {
+            return Err(wait.clone());
+        }
+        let consumer = request.consumer.clone();
+        tracing::info!(target: "mc_module::routing", %consumer, "ck-mc: selecting a route that costs nothing extra");
+        let (outcome, selected) = match timeout_at(deadline, client.select(request)).await {
+            Ok(Ok(answer))
+                if cortexkit_role_routing::cost::check_echo(
+                    Some(routing::NOTHING_EXTRA),
+                    answer.cost.as_deref(),
+                ) =>
+            {
+                ("selected".into(), Ok(answer))
+            }
+            Ok(Ok(answer)) => {
+                cancel_decision(client, &answer, deadline).await;
+                ("missing_cost_echo".into(), Err(wait.clone()))
+            }
+            Ok(Err(error)) => {
+                let reset = error
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("reset_at_ms"))
+                    .and_then(Value::as_u64);
+                let earlier =
+                    reset.and_then(|_| AccountWait::of_routing(&error, wait.send, now_ms()));
+                (error.code, Err(wait.clone().or_sooner(earlier)))
+            }
+            Err(_) => ("deadline".into(), Err(wait.clone())),
+        };
+        tracing::info!(target: "mc_module::routing", %consumer, %outcome, "ck-mc: selection for a route that costs nothing extra ended");
+        selected
+    }
+
+    /// The new decision can name a different runner from the one that refused.
+    pub async fn check_covered_runner<C: Router + RunnerClient>(
+        &self,
+        client: &C,
+        answer: &SelectAnswer,
+        runner: &SessionRef,
+        deadline: Instant,
+    ) -> Result<(), AccountWait> {
+        let Some(wait) = &self.covered else {
+            return Ok(());
+        };
+        if timeout_at(deadline, client.decision_accounts_only(runner))
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        cancel_decision(client, answer, deadline).await;
+        Err(wait.clone())
     }
 
     /// The caller has settled `refused`. An answer discarded without a send
@@ -658,7 +797,9 @@ impl Reselect {
             if self.refused.len() >= MAX_REFUSED_ROUTES {
                 return Err(wait);
             }
-            let fresh = select_again(client, request.clone(), &wait, deadline).await?;
+            let fresh = self
+                .select_account(client, request.clone(), &wait, deadline)
+                .await?;
             let model = fresh.route.route_key();
             if !self.known_repeat(&model, &fresh) {
                 return Ok(fresh);
@@ -667,13 +808,30 @@ impl Reselect {
             model
         };
         self.excluded = Some(model.clone());
-        let fresh = select_again(client, self.exclusions(request), &wait, deadline).await?;
+        let fresh = self
+            .select_account(client, self.exclusions(request), &wait, deadline)
+            .await?;
         let selected = fresh.route.route_key();
         if selected == model || self.known_repeat(&selected, &fresh) {
             cancel_decision(client, &fresh, deadline).await;
             return Err(wait);
         }
         Ok(fresh)
+    }
+
+    async fn select_account<C: Router>(
+        &self,
+        client: &C,
+        request: SelectRequest,
+        wait: &AccountWait,
+        deadline: Instant,
+    ) -> Result<SelectAnswer, AccountWait> {
+        if let Some(covered) = &self.covered {
+            self.select_covered(client, request, covered, deadline)
+                .await
+        } else {
+            select_again(client, request, wait, deadline).await
+        }
     }
 }
 

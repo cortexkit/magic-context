@@ -141,8 +141,8 @@ async fn write<C: RunnerClient + Router>(
     let prompt = prompts.first(job.input);
     let purpose = Purpose::summary(job.owner, job.agent_id, job.project);
     let child_harness = job.child_harness.unwrap_or(&job.owner.harness);
+    let child_runner = SessionRef::new(&job.owner.runner, child_harness, &job.owner.session);
     let mut reselect = Reselect::default();
-    let mut tried = Vec::new();
     let mut send_errors = Vec::new();
     let mut next = None;
     let mut selections_left = 1 + MAX_FALLBACKS;
@@ -163,10 +163,19 @@ async fn write<C: RunnerClient + Router>(
         let select = reselect.exclusions(routing::summary_select(
             &job.owner.runner,
             child_harness,
-            &tried,
+            &[],
         ));
         let answer = if let Some(answer) = next.take() {
             answer
+        } else if let Some(wait) = reselect.covered_wait() {
+            selections_left -= 1;
+            match reselect
+                .select_covered(client, select.clone(), wait, deadline)
+                .await
+            {
+                Ok(answer) => answer,
+                Err(_) => break,
+            }
         } else {
             selections_left -= 1;
             match timeout_at(deadline, client.select(select.clone())).await {
@@ -179,6 +188,13 @@ async fn write<C: RunnerClient + Router>(
                 }
             }
         };
+        if reselect
+            .check_covered_runner(client, &answer, &child_runner, deadline)
+            .await
+            .is_err()
+        {
+            break;
+        }
         let route = answer.route.route_key();
         let model = routing::model_of(&answer);
         let sized = routed_window(&answer, MAX_OUTPUT_TOKENS);
@@ -273,16 +289,26 @@ async fn write<C: RunnerClient + Router>(
                     break;
                 }
                 match failure {
-                    Failure::NotSent(_) => tried.push(route),
+                    Failure::NotSent(_) => reselect.exclude(route),
                     Failure::Failed(_) => {
                         send_errors.push(route.clone());
-                        tried.push(route);
+                        reselect.exclude(route);
                     }
-                    // Another route may be free or have no limit.
-                    Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. }
-                        if wait.spend_limit().is_some() =>
-                    {
-                        tried.push(route);
+                    Failure::AccountWait(wait) if wait.spend_limit().is_some() => {
+                        selections_left += usize::from(
+                            reselect
+                                .after_spend_refusal(
+                                    client,
+                                    route,
+                                    &wait,
+                                    usage.is_empty().then_some(&child_runner),
+                                    deadline,
+                                )
+                                .await,
+                        );
+                    }
+                    Failure::PaidThenWait { wait, .. } if wait.spend_limit().is_some() => {
+                        reselect.exclude(route);
                     }
                     Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. } => {
                         send_errors.push(route);
@@ -421,7 +447,7 @@ async fn write<C: RunnerClient + Router>(
                 if held {
                     break;
                 }
-                tried.push(route);
+                reselect.exclude(route);
             }
         }
     }

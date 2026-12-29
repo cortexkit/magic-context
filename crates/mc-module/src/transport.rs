@@ -816,6 +816,13 @@ impl SubcRunnerClient {
             )])),
             ..CallOptions::default()
         };
+        let options = if role == LLM_RUNNER_ROLE {
+            options
+                .with_consumer_capability(cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER)
+                .expect("a valid capability")
+        } else {
+            options
+        };
         let identity = BindIdentity::new(session.harness.clone(), session.session.clone());
         let body = request_body(role.0, method, params);
         let reply = match scope {
@@ -1091,8 +1098,22 @@ impl SubcRunnerClient {
 }
 
 impl crate::routing::Router for SubcRunnerClient {
+    async fn cost_nothing_extra(&self) -> bool {
+        let Ok((consumer, module_id)) = self.routing_provider().await else {
+            return false;
+        };
+        self.routing_capabilities
+            .cost_nothing_extra(
+                &module_id,
+                consumer.current_epoch(),
+                Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
+            )
+            .await
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {
         let (consumer, module_id) = self.routing_provider().await?;
+        let restricted = request.cost.is_some();
         // Discovery and selection must use the same provider: runner features
         // cannot authorize optional fields on routing's separate role.
         let request = self
@@ -1104,6 +1125,13 @@ impl crate::routing::Router for SubcRunnerClient {
                 Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
             )
             .await;
+        if restricted && request.cost.is_none() {
+            return Err(RouteError {
+                code: "routing_unavailable".into(),
+                message: "routing does not declare cost_nothing_extra".into(),
+                detail: None,
+            });
+        }
         Self::route_call_on(&consumer, &module_id, "route.select", &request).await
     }
 
@@ -1232,6 +1260,19 @@ impl RunnerClient for SubcRunnerClient {
                 &declarer(&child.session),
                 epoch,
                 self.child_call(child, "role.describe", &json!({})),
+            )
+            .await
+    }
+
+    async fn decision_accounts_only(&self, session: &SessionRef) -> bool {
+        let Ok(consumer) = self.consumer().await else {
+            return false;
+        };
+        self.runner_capabilities
+            .decision_accounts_only(
+                &declarer(session),
+                consumer.current_epoch(),
+                self.call(session, LLM_RUNNER_ROLE, "role.describe", &json!({})),
             )
             .await
     }

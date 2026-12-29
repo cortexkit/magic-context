@@ -30,6 +30,7 @@ enum Answer {
     Transient,
     /// Starts a run that a spending limit pauses.
     SpendLimited,
+    RefuseSpend,
 }
 
 struct Seen {
@@ -41,6 +42,7 @@ struct Seen {
 struct Client {
     db: Arc<ContextDb>,
     routes: usize,
+    covered: bool,
     /// The context window every route reports.
     window: u64,
     sends: Mutex<Vec<Seen>>,
@@ -50,6 +52,15 @@ struct Client {
 }
 
 impl RunnerClient for Client {
+    async fn decision_accounts_only(&self, runner: &SessionRef) -> bool {
+        assert_eq!(runner.harness, "child-harness");
+        self.covered
+    }
+
+    async fn child_on_spend_limit(&self, _: &Child) -> bool {
+        self.covered
+    }
+
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
         panic!("stretch writes do not read the raw transcript")
     }
@@ -113,6 +124,9 @@ impl RunnerClient for Client {
                 active.run_id = Some("run".into());
                 Ok(active)
             }
+            Answer::RefuseSpend => Err(crate::summary::spend_limit_fixture::refused(
+                crate::summary::account_wait::now_ms() + 60 * 60_000,
+            )),
             Answer::Uncertain => Err(ClientError::unanswered("lost receipt")),
             Answer::Transient => Err(ClientError::refused("transient", "retry the send")),
         }
@@ -138,6 +152,10 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
+    async fn cost_nothing_extra(&self) -> bool {
+        self.covered
+    }
+
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
         assert_eq!(request.consumer, "magic-context.summary");
         assert_eq!(request.harness.as_deref(), Some("child-harness"));
@@ -148,15 +166,17 @@ impl Router for Client {
             let route = RouteRef::new("test", format!("model-{i}"));
             if !excluded.contains(&route.route_key()) {
                 let runner = RunnerRef::new(&runners[0], route.clone());
-                return Ok(SelectAnswer::new(
-                    format!("decision-{i}"),
-                    route,
-                    runner,
-                    self.window,
-                    32_000,
-                    u64::MAX,
-                    "test",
-                ));
+                let id = if request.cost.is_some() {
+                    format!("covered-{i}")
+                } else {
+                    format!("decision-{i}")
+                };
+                let answer =
+                    SelectAnswer::new(id, route, runner, self.window, 32_000, u64::MAX, "test");
+                return Ok(match request.cost {
+                    Some(cost) => answer.with_cost(cost),
+                    None => answer,
+                });
             }
         }
         Err(routing::RouteError {
@@ -192,11 +212,22 @@ async fn write_stretch(
     answers: impl IntoIterator<Item = Answer>,
     rewrite: bool,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
+    write_with_coverage(window, routes, answers, rewrite, false).await
+}
+
+async fn write_with_coverage(
+    window: u64,
+    routes: usize,
+    answers: impl IntoIterator<Item = Answer>,
+    rewrite: bool,
+    covered: bool,
+) -> (WriteOutcome, Client, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     let client = Arc::new(Client {
         db: Arc::clone(&db),
         routes,
+        covered,
         window,
         answers: Mutex::new(answers.into_iter().collect()),
         sends: Mutex::new(Vec::new()),
@@ -263,6 +294,26 @@ async fn write_stretch(
     );
     let client = Arc::into_inner(client).expect("no runner left after telemetry flush");
     (outcome, client, dir)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_day_writer_can_use_a_covered_sign_in_on_the_same_model() {
+    let (outcome, client, _dir) = write_with_coverage(
+        400_000,
+        1,
+        [Answer::RefuseSpend, forms("5000-6000", "title")],
+        false,
+        true,
+    )
+    .await;
+    assert!(matches!(outcome, WriteOutcome::Written(text) if text.model == "test/model-1"));
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_ne!(sends[0].child, sends[1].child);
+    assert_eq!(
+        sends[1].request.route_decision_id.as_deref(),
+        Some("covered-1")
+    );
 }
 
 fn forms(first: &str, last: &str) -> Answer {

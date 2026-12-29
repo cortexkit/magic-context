@@ -36,6 +36,35 @@ async fn select_harness_requires_the_exact_declared_group() {
 }
 
 #[tokio::test]
+async fn select_cost_requires_the_routers_own_group_at_each_connection() {
+    let capabilities = Capabilities::default();
+    assert!(
+        capabilities
+            .cost_nothing_extra("routing", 1, async {
+                Ok(json!({"capabilities": ["cost_nothing_extra"]}))
+            })
+            .await
+    );
+    let mut restricted = request();
+    restricted.cost = Some(NOTHING_EXTRA);
+    let current = capabilities
+        .select_request("routing", 1, restricted.clone(), async {
+            panic!("the declaration is already cached")
+        })
+        .await;
+    let current = serde_json::to_value(current).unwrap();
+    assert_eq!(current["cost"], "nothing_extra");
+    assert!(current.get("harness").is_none());
+    let changed = capabilities
+        .select_request("routing", 2, restricted, async {
+            Ok(json!({"capabilities": ["select_harness"]}))
+        })
+        .await;
+    assert!(changed.cost.is_none());
+    assert_eq!(changed.harness.as_deref(), Some("claude-code"));
+}
+
+#[tokio::test]
 async fn declarations_are_shared_by_provider_and_connection_epoch() {
     let capabilities = Capabilities::default();
     let reads = AtomicUsize::new(0);

@@ -31,10 +31,12 @@
 //! twice. Every routing decision's outcome is reported back to routing. An
 //! account refusal from the runner re-selects on the same ladder, because the
 //! wait names one account, not the work. If the ladder is blocked, the engine
-//! schedules another try at routing's reset. A route that a spending limit
-//! holds back is left out like a failed one, but is no failure; without
-//! another route the run waits for the limit. Capacity and person-owned waits
-//! still park the run without counting a failure.
+//! schedules another try at routing's reset. A route held by a spending limit
+//! is not a failure. If routing can prove a selection costs nothing extra,
+//! another child can start on that decision, including on the same model's
+//! subscription within its allowance. Otherwise the ordinary ladder still
+//! applies. Capacity and person-owned waits still park the run without
+//! counting a failure.
 
 use std::time::Duration;
 
@@ -399,7 +401,6 @@ async fn run_inner<C: RunnerClient + Router>(
         },
         |lab| lab.deadline,
     );
-    let mut tried: Vec<String> = Vec::new();
     let mut failure: Option<String> = None;
     let mut paid_failure: Option<String> = None;
     let mut unusable_reply = false;
@@ -430,7 +431,7 @@ async fn run_inner<C: RunnerClient + Router>(
         if budget_spent(job.remaining_tokens, total) {
             return Err(TaskError::BudgetStopped(total));
         }
-        let mut select = reselect.exclusions(routing::dream_select(job.demand, &tried));
+        let mut select = reselect.exclusions(routing::dream_select(job.demand, &[]));
         if let Some(lab) = lab.as_deref() {
             lab.lab.route_select(&mut select);
         } else if keeper_bench {
@@ -438,6 +439,12 @@ async fn run_inner<C: RunnerClient + Router>(
         }
         let answer = if let Some(answer) = next.take() {
             answer
+        } else if let Some(wait) = reselect.covered_wait() {
+            selections_left -= 1;
+            reselect
+                .select_covered(client, select.clone(), wait, deadline)
+                .await
+                .map_err(|wait| TaskError::account_wait(wait, total.map(Box::new)))?
         } else {
             selections_left -= 1;
             let selected = if keeper.is_some() {
@@ -519,7 +526,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 answer.runner.module,
                 answer.route.route_key()
             ));
-            tried.push(answer.route.route_key());
+            reselect.exclude(answer.route.route_key());
             continue;
         };
         // The keeper uses the reply allowance measured in the lab. Other
@@ -544,6 +551,10 @@ async fn run_inner<C: RunnerClient + Router>(
             project_root: Some(job.project_root.to_owned()),
             payer: payer.clone(),
         };
+        reselect
+            .check_covered_runner(client, &answer, &first_child.session, deadline)
+            .await
+            .map_err(|wait| TaskError::account_wait(wait, total.map(Box::new)))?;
         if let Some(keeper_run) = keeper.as_deref_mut() {
             let keeper = keeper_run.session;
             if !tokio::time::timeout_at(deadline, client.child_plans(&first_child))
@@ -555,7 +566,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     "{} takes no fetch plan, so it can't run the keeper",
                     answer.runner.module
                 ));
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 continue;
             }
             let reader = job
@@ -748,8 +759,18 @@ async fn run_inner<C: RunnerClient + Router>(
                 Ok(Err(SummaryError::AccountWait(wait))) if spend_limited => {
                     report(Outcome::Cancelled, &reports).await;
                     only_request_failures = false;
+                    selections_left += usize::from(
+                        reselect
+                            .after_spend_refusal(
+                                client,
+                                answer.route.route_key(),
+                                &wait,
+                                (!keeper_bench).then_some(&first_child.session),
+                                deadline,
+                            )
+                            .await,
+                    );
                     spend_limit = Some(wait.or_sooner(spend_limit));
-                    tried.push(answer.route.route_key());
                     continue;
                 }
                 Ok(Err(
@@ -785,7 +806,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         Ok(Err(error)) => error.to_string(),
                         _ => "the keeper child hit its step or output limit".into(),
                     });
-                    tried.push(answer.route.route_key());
+                    reselect.exclude(answer.route.route_key());
                     continue;
                 }
             }
@@ -798,7 +819,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     "{} takes no fetch plan, so it can't run the lab",
                     answer.runner.module
                 ));
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 continue;
             }
             match lab
@@ -842,7 +863,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 "the task's input doesn't fit {}",
                 answer.route.route_key()
             ));
-            tried.push(answer.route.route_key());
+            reselect.exclude(answer.route.route_key());
             continue;
         };
         let system = prepared.as_ref().map_or_else(
@@ -872,7 +893,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     only_request_failures = false;
                     report(Outcome::Cancelled, &[]).await;
                     failure = Some(problem);
-                    tried.push(answer.route.route_key());
+                    reselect.exclude(answer.route.route_key());
                     continue;
                 }
                 // The tools are missing whichever model runs: no other
@@ -1380,7 +1401,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 report(Outcome::Failed, &reports).await;
                 total = batch_usage(usage);
                 paid_failure = Some(error);
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
             }
             Err(AttemptError::Wait(wait)) => {
                 report(Outcome::Cancelled, &reports).await;
@@ -1392,8 +1413,18 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 if wait.spend_limit().is_some() {
                     only_request_failures = false;
+                    selections_left += usize::from(
+                        reselect
+                            .after_spend_refusal(
+                                client,
+                                answer.route.route_key(),
+                                &wait,
+                                Some(&first_child.session),
+                                deadline,
+                            )
+                            .await,
+                    );
                     spend_limit = Some(wait.or_sooner(spend_limit));
-                    tried.push(answer.route.route_key());
                     continue;
                 }
                 let rerouting = wait.refusal.is_some();
@@ -1422,7 +1453,9 @@ async fn run_inner<C: RunnerClient + Router>(
             }
         }
     }
-    if let Some(wait) = spend_limit.filter(|_| paid_failure.is_none()) {
+    if let Some(wait) =
+        spend_limit.filter(|_| paid_failure.is_none() || reselect.covered_wait().is_some())
+    {
         return Err(TaskError::account_wait(wait, total.map(Box::new)));
     }
     Err(TaskError::Failed {

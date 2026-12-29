@@ -431,7 +431,7 @@ async fn run_inner<C: RunnerClient + Router>(
     // A runner may host several harnesses with different model support. Route
     // against the same harness that will receive every attempt's child send.
     let child_harness = job.child_harness.as_deref().unwrap_or(&job.session.harness);
-    let mut tried: Vec<String> = Vec::new();
+    let child_runner = SessionRef::new(&job.session.runner, child_harness, &job.session.session);
     let mut failure: Option<String> = None;
     let mut paid_failure: Option<String> = None;
     let mut person_ending: Option<AccountWait> = None;
@@ -467,10 +467,16 @@ async fn run_inner<C: RunnerClient + Router>(
         let select = reselect.exclusions(routing::summary_select(
             &job.session.runner,
             child_harness,
-            &tried,
+            &[],
         ));
         let answer = if let Some(answer) = next.take() {
             answer
+        } else if let Some(wait) = reselect.covered_wait() {
+            selections_left -= 1;
+            reselect
+                .select_covered(client, select.clone(), wait, deadline)
+                .await
+                .map_err(SummaryError::AccountWait)?
         } else {
             selections_left -= 1;
             match tokio::time::timeout_at(deadline, client.select(select.clone())).await {
@@ -525,6 +531,10 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
             }
         };
+        reselect
+            .check_covered_runner(client, &answer, &child_runner, deadline)
+            .await
+            .map_err(SummaryError::AccountWait)?;
         // Include the decision here so the runner's own route log can be matched.
         tracing::info!(target: "mc_module::summary::run",
             session = %job.session.session,
@@ -578,6 +588,7 @@ async fn run_inner<C: RunnerClient + Router>(
         if !matches!(&outcome, Err(Failure::Payer(_))) {
             settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
         }
+        let ran = !usage.is_empty();
         accounting
             .recorded_usage
             .extend(usage.into_iter().map(|(_, counts)| counts));
@@ -594,23 +605,33 @@ async fn run_inner<C: RunnerClient + Router>(
             // Sign-in on one provider does not prevent another route from
             // serving the summary. Walk the ordinary fallback ladder first.
             Err(Failure::AccountWait(wait)) if wait.person_ending.is_some() => {
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 person_ending = Some(wait);
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait }) if wait.person_ending.is_some() => {
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 paid_failure = Some(error);
                 person_ending = Some(wait);
                 continue;
             }
             Err(Failure::AccountWait(wait)) if wait.spend_limit().is_some() => {
-                tried.push(answer.route.route_key());
+                selections_left += usize::from(
+                    reselect
+                        .after_spend_refusal(
+                            client,
+                            answer.route.route_key(),
+                            &wait,
+                            (!ran).then_some(&child_runner),
+                            deadline,
+                        )
+                        .await,
+                );
                 spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait }) if wait.spend_limit().is_some() => {
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 paid_failure = Some(error);
                 spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;
@@ -674,12 +695,12 @@ async fn run_inner<C: RunnerClient + Router>(
                 return Err(error.interrupted_by_stop());
             }
             Err(Failure::NotSent(error)) => {
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 failure = Some(error);
                 continue;
             }
             Err(Failure::Failed(error)) => {
-                tried.push(answer.route.route_key());
+                reselect.exclude(answer.route.route_key());
                 paid_failure = Some(error);
                 continue;
             }
@@ -700,6 +721,9 @@ async fn run_inner<C: RunnerClient + Router>(
                 paid_failure = failed_on_route.or(paid_failure);
             }
             Err(wait) => {
+                if reselect.covered_wait().is_some() && wait.spend_limit().is_some() {
+                    return Err(SummaryError::AccountWait(wait));
+                }
                 let wait = match spend_limit {
                     Some(limit) => limit.or_sooner(Some(wait)),
                     None => wait,
@@ -725,7 +749,9 @@ async fn run_inner<C: RunnerClient + Router>(
     match spend_limit {
         // A failure of another model is what the person has to know, and it
         // backs off by itself.
-        Some(wait) if paid_failure.is_none() => Err(SummaryError::AccountWait(wait)),
+        Some(wait) if paid_failure.is_none() || reselect.covered_wait().is_some() => {
+            Err(SummaryError::AccountWait(wait))
+        }
         _ => Err(exhausted_routes(
             paid_failure.or(failure),
             person_ending,
@@ -3157,10 +3183,20 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         }
         // The stretch writer can reselect refused accounts, but has no
         // person-wait path. Keep its failure ladder for terminal errors.
-        if let Some(wait) = AccountWait::of_ended_run(&result, send, now_ms()).filter(|wait| {
+        if let Some(mut wait) = AccountWait::of_ended_run(&result, send, now_ms()).filter(|wait| {
             wait.person_ending.is_none()
                 || !matches!(send, SendKind::Stretch | SendKind::StretchShorten)
         }) {
+            // After accepting a summary's send, only a non-delivery receipt or
+            // a complete count of zero model steps proves it can start over.
+            if matches!(send, SendKind::TurnOne | SendKind::Stretch)
+                && !result
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.steps == 0 && usage.unreported_steps == 0)
+            {
+                wait.disallow_covered_fallback();
+            }
             if let Some(observed) = reported.as_deref_mut() {
                 observed.never_delivered = true;
                 observed.person_ending = wait.person_ending.is_some();

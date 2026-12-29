@@ -44,9 +44,10 @@ impl NoModel {
     /// about which models there are and what they may be used for, so it lasts
     /// until someone changes that, even when routing names a time to ask again.
     /// `quota_or_cooldown`, `accounts_blocked` and `concurrency_full` end by
-    /// themselves. A reason newer than the routing crate counts when routing
-    /// names no time at which it ends; a refusal without a reason says too
-    /// little to count.
+    /// themselves. `none_without_extra_cost` belongs to the spending hold,
+    /// not the chat's ordinary model availability. A reason newer than the
+    /// routing crate counts when routing names no time at which it ends; a
+    /// refusal without a reason says too little to count.
     ///
     /// Every other code is left out: routing that is still starting, a
     /// withdrawn model list, a request routing calls invalid, and the codes
@@ -66,7 +67,8 @@ impl NoModel {
             | NoRouteReason::ProjectSettings => true,
             NoRouteReason::QuotaOrCooldown
             | NoRouteReason::AccountsBlocked
-            | NoRouteReason::ConcurrencyFull => false,
+            | NoRouteReason::ConcurrencyFull
+            | NoRouteReason::NoneWithoutExtraCost => false,
             _ => detail.get("reset_at_ms").and_then(Value::as_u64).is_none(),
         };
         lasts.then(|| Self {
@@ -151,14 +153,19 @@ mod tests {
             "all_inadequate",
             "project_settings",
         ];
-        let passing = ["quota_or_cooldown", "accounts_blocked", "concurrency_full"];
+        let not_causes = [
+            "quota_or_cooldown",
+            "accounts_blocked",
+            "concurrency_full",
+            "none_without_extra_cost",
+        ];
         for reason in NoRouteReason::KNOWN {
             assert!(
-                lasting.contains(reason) != passing.contains(reason),
+                lasting.contains(reason) != not_causes.contains(reason),
                 "{reason} is not decided"
             );
         }
-        for (reasons, counts) in [(&lasting[..], true), (&passing[..], false)] {
+        for (reasons, counts) in [(&lasting[..], true), (&not_causes[..], false)] {
             for reason in reasons {
                 for detail in [
                     json!({"reason": reason}),
