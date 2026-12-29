@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use cortexkit_restore::answer::codes;
 use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
 use cortexkit_restore::What;
+use mc_db::restored_notices;
 
 use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
@@ -308,7 +309,8 @@ fn finish_at(
         }
         reached(Boundary::ContextTakenOver);
         check_stop()?;
-        let stopped = store.stop_restored_wrapups(now)?;
+        let first_start = db.with_connection(|conn| restored_notices::taken_over_at(conn))?;
+        let stopped = store.stop_restored_wrapups(now, first_start)?;
         if stopped > 0 {
             progress.worked(2, Some(2), What::CHATS);
         }

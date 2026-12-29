@@ -722,6 +722,32 @@ fn approved_backup_deletions_prevent_undo_from_bringing_back_the_closed_chat() {
     });
 }
 
+/// The rows of `sessions` without the number for the next reminder, and those
+/// numbers.
+fn split_reminder_numbers(rows: &[Vec<Value>]) -> (Vec<Vec<Value>>, Vec<u64>) {
+    let mut numbers = Vec::new();
+    let rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| {
+                    let Value::Text(text) = value else {
+                        return value.clone();
+                    };
+                    let Some((start, rest)) = text.split_once("\"reminder_counter\":") else {
+                        return value.clone();
+                    };
+                    let (number, end) = rest.split_once(',').unwrap();
+                    numbers.push(number.parse().unwrap());
+                    Value::Text(format!("{start}{end}"))
+                })
+                .collect()
+        })
+        .collect();
+    assert!(!numbers.is_empty());
+    (rows, numbers)
+}
+
 #[test]
 fn kept_rows_match_exactly_after_a_cut_between_each_pair_of_commits() {
     let original = Fixture::new();
@@ -760,7 +786,20 @@ fn kept_rows_match_exactly_after_a_cut_between_each_pair_of_commits() {
             expected.keys().collect::<Vec<_>>()
         );
         for (name, rows) in &expected {
-            assert_eq!(&actual[name], rows, "table {name}, cut at {boundary:?}");
+            let actual = &actual[name];
+            if name == "sessions" {
+                // The repeated start may raise the number for the next
+                // reminder of a chat that was already carried over.
+                let ((actual, now), (rows, before)) =
+                    (split_reminder_numbers(actual), split_reminder_numbers(rows));
+                assert_eq!(actual, rows, "table {name}, cut at {boundary:?}");
+                assert!(
+                    now.iter().zip(&before).all(|(now, before)| now >= before),
+                    "{now:?} after {before:?}, cut at {boundary:?}"
+                );
+            } else {
+                assert_eq!(actual, rows, "table {name}, cut at {boundary:?}");
+            }
         }
     }
 }

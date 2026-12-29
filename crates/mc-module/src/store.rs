@@ -1371,8 +1371,12 @@ impl Store {
         rows.collect()
     }
 
-    pub(crate) fn stop_restored_wrapups(&self, now: i64) -> rusqlite::Result<usize> {
-        crate::restore::stop_saved_wrapups(&mut self.lock(), now)
+    pub(crate) fn stop_restored_wrapups(
+        &self,
+        now: i64,
+        first_start: i64,
+    ) -> rusqlite::Result<usize> {
+        crate::restore::stop_saved_wrapups(&mut self.lock(), now, first_start)
     }
 
     pub(crate) fn with_connection_for_restore<T>(

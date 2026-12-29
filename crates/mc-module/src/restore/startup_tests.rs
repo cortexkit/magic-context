@@ -632,6 +632,41 @@ async fn a_restored_wrapup_does_not_start_but_the_same_wrapup_on_ordinary_start_
 }
 
 #[test]
+fn a_restored_chat_never_names_a_new_reminder_like_an_old_one() {
+    let first_start = NOW as u64;
+    let chats = [
+        ("reminded", 7),
+        ("first-came-later", 0),
+        // It went on after an earlier restore.
+        ("restored-before", first_start + 5),
+    ];
+    let key = |chat| SessionRef::new("runner", "opencode2", chat);
+    let counters = |restored: bool| {
+        let f = Fixture::new();
+        seed(&f);
+        let store = Store::open(&f.sessions()).unwrap();
+        for (chat, reminder_counter) in chats {
+            let state = Durable {
+                version: 44,
+                reminder_counter,
+                ..Default::default()
+            };
+            store.save(&key(chat), &state).unwrap();
+        }
+        drop(store);
+        if !restored {
+            fs::remove_file(f.marker()).unwrap();
+        }
+        let (_, store) = f.start(NOW, |_| ()).unwrap();
+        chats.map(|(chat, _)| store.load(&key(chat)).unwrap().reminder_counter)
+    };
+    assert_eq!(counters(false), chats.map(|(_, counter)| counter));
+    // The backup can lack a reminder 8, and the other chat's first one, that
+    // the runner has already seen.
+    assert_eq!(counters(true), [first_start, first_start, first_start + 5]);
+}
+
+#[test]
 fn a_waiting_wrapup_without_saved_progress_still_records_why_it_stopped() {
     let f = Fixture::new();
     let store = Store::open(&f.sessions()).unwrap();
@@ -672,7 +707,18 @@ fn a_wrapup_that_had_stopped_before_the_backup_keeps_its_state() {
     };
     let before = state();
     drop(f.start(NOW, |_| ()).unwrap());
-    assert_eq!(state(), before);
+    // Only the number for its next reminder moves on.
+    let expected: Vec<_> = before
+        .iter()
+        .map(|state| {
+            state.replace(
+                "\"reminder_counter\":0,",
+                &format!("\"reminder_counter\":{NOW},"),
+            )
+        })
+        .collect();
+    assert_ne!(expected, before);
+    assert_eq!(state(), expected);
 }
 
 #[test]
