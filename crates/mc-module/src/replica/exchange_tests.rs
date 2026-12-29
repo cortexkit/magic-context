@@ -196,6 +196,15 @@ async fn shared_archive_restores_a_permanent_memory_to_permanent() {
 
 #[tokio::test]
 async fn an_arriving_archive_corrects_the_restore_status_of_an_already_archived_memory() {
+    restore_after_concurrent_archives(1).await;
+}
+
+#[tokio::test]
+async fn the_winning_archive_restores_permanent_even_after_the_receivers_clock_goes_back() {
+    restore_after_concurrent_archives(i64::MAX).await;
+}
+
+async fn restore_after_concurrent_archives(local_archive_time: i64) {
     use crate::memory_writes::person::Status;
 
     let hub = InMemoryHub::new();
@@ -211,7 +220,9 @@ async fn an_arriving_archive_corrects_the_restore_status_of_an_already_archived_
                UPDATE memories SET status = 'active'",
     );
     set_status(&b, Status::Archive);
-    b.execute("DELETE FROM replica_applying; UPDATE memory_history SET applied_at = 1");
+    b.execute(&format!(
+        "DELETE FROM replica_applying; UPDATE memory_history SET applied_at = {local_archive_time}"
+    ));
     assert_eq!(b.value::<i64>("SELECT count(*) FROM replica_outbox"), 0);
     assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
     assert_eq!(
@@ -225,6 +236,9 @@ async fn an_arriving_archive_corrects_the_restore_status_of_an_already_archived_
     assert_eq!(b.texts("SELECT status FROM memories"), ["archived"]);
     set_status(&b, Status::Restore);
     assert_eq!(b.texts("SELECT status FROM memories"), ["permanent"]);
+    b.sync().await;
+    a.follow_all().await;
+    assert_eq!(a.texts("SELECT status FROM memories"), ["permanent"]);
 }
 
 #[tokio::test]

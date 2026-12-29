@@ -310,10 +310,11 @@ impl Status {
 /// The status a restored memory takes: the one it had before it was last
 /// archived, when its history says it was permanent; active otherwise.
 pub fn restored_status(conn: &Connection, id: i64) -> rusqlite::Result<&'static str> {
+    // Archive provenance follows the order of local writes, even when the clock goes back.
     let rows: Vec<(Option<String>, Option<String>)> = conn
         .prepare(
             "SELECT before_json, after_json FROM memory_history
-              WHERE memory_id = ?1 ORDER BY applied_at DESC, id DESC",
+              WHERE memory_id = ?1 ORDER BY id DESC",
         )?
         .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
