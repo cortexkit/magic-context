@@ -19,6 +19,8 @@ import ts from "typescript";
  * block every writer for the length of the read.
  */
 const READ_ONLY_DEFERRED_TRANSACTIONS: Record<string, string> = {
+    "packages/plugin/src/hooks/magic-context/inject-compartments.ts#readCurrentM0HardMarkers":
+        "Reads the workspace and the signatures that validate its fingerprint in one snapshot; never writes.",
     "packages/plugin/src/hooks/magic-context/historian-start-inputs.ts#readHistorianStartInputs":
         "Read the history revision and prompt inputs in one snapshot.",
     "packages/plugin/src/hooks/magic-context/historian-start-inputs.ts#readCurrentForeignMemories":

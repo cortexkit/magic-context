@@ -2118,6 +2118,92 @@ describe("m[0]/m[1] materialization", () => {
         expect(executions).toBe(1);
     });
 
+    it("does not query memory rows to decide whether a workspace head must fold", () => {
+        db = makeDb();
+        const foreign = "git:private-sibling";
+        db.exec(`INSERT INTO workspaces (id,name,share_categories,created_at,updated_at)
+                 VALUES (1,'Team','["CONSTRAINTS"]',1,1);
+                 INSERT INTO workspace_members (workspace_id,project_path,display_name,display_path,added_at)
+                 VALUES(1,'${PROJECT_PATH}','Own','${PROJECT_PATH}',1),(1,'${foreign}','Other','${foreign}',1);`);
+        insertMemory(db, {
+            projectPath: PROJECT_PATH,
+            category: "CONSTRAINTS",
+            content: "Own constraint.",
+        });
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state: readStateFromMeta(),
+            projectPath: PROJECT_PATH,
+            injectDocs: false,
+        };
+        const baseline = materializeM0(options);
+        for (let i = 0; i < 50; i++) {
+            insertMemory(db, {
+                projectPath: foreign,
+                category: "CONSTRAINTS",
+                content: `Private constraint ${i}.`,
+            });
+        }
+        const queries: string[] = [];
+        const observedDb = new Proxy(db, {
+            get(target, property) {
+                if (property === "prepare")
+                    return (sql: string) => {
+                        queries.push(sql);
+                        return target.prepare(sql);
+                    };
+                const value = Reflect.get(target, property);
+                return typeof value === "function" ? value.bind(target) : value;
+            },
+        });
+        const result = injectM0M1({
+            ...options,
+            db: observedDb,
+            state: readStateFromMeta(),
+            isCacheBustingPass: false,
+        });
+        expect(result.m0RematerializedThisPass).toBe(false);
+        expect(result.m0Bytes).toEqual(baseline.m0Bytes);
+        expect(result.m1Text).toBe(baseline.m1Text);
+        expect(queries.filter((sql) => /\bFROM\s+memories\b/i.test(sql))).toEqual([]);
+
+        const decide = () =>
+            mustMaterialize({ ...options, db: observedDb, state: readStateFromMeta() });
+        expect(decide().value).toBe(false);
+        queries.length = 0;
+        expect(decide().value).toBe(false);
+        expect(queries).toEqual([]);
+        db.prepare(
+            "INSERT INTO v22_identity_rekey_map (old_project_path, new_project_path, rekeyed_at) VALUES (?, ?, ?)",
+        ).run("git:old-sibling", foreign, 1);
+        expect(decide().value).toBe(false);
+        expect(queries.some((sql) => sql.includes("old_project_path AS oldProjectPath"))).toBe(
+            true,
+        );
+
+        setProjectState(db, foreign, { projectMemoryEpoch: 1 });
+        expect(decide()).toMatchObject({
+            value: true,
+            reason: "project_memory_epoch",
+        });
+        setProjectState(db, foreign, { projectMemoryEpoch: 0 });
+        expect(decide().value).toBe(false);
+        db.prepare("UPDATE workspaces SET share_categories = ? WHERE id = 1").run(
+            '["ARCHITECTURE"]',
+        );
+        expect(decide()).toMatchObject({ value: true, reason: "project_memory_epoch" });
+        db.prepare("UPDATE workspaces SET share_categories = ? WHERE id = 1").run(
+            '["CONSTRAINTS"]',
+        );
+        expect(decide().value).toBe(false);
+        db.prepare("DELETE FROM workspace_members WHERE project_path = ?").run(foreign);
+        expect(decide()).toMatchObject({
+            value: true,
+            reason: "project_memory_epoch",
+        });
+    });
+
     it("folds a legacy render epoch once, then replays m[0]/m[1] byte-identically", () => {
         db = makeDb();
         const projectDirectory = makeProjectDir();

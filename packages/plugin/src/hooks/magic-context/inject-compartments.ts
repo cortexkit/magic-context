@@ -1500,6 +1500,8 @@ const maxMemoryIdStatements = new WeakMap<Database, PreparedStatement>();
 const legacyCompartmentCountStatements = new WeakMap<Database, PreparedStatement>();
 const markerChangeProbeStatements = new WeakMap<Database, PreparedStatement>();
 const markerReadCaches = new WeakMap<Database, BoundedSessionMap<MarkerReadCacheEntry>>();
+const hardMarkerProbeStatements = new WeakMap<Database, PreparedStatement>();
+const hardWorkspaceCaches = new WeakMap<Database, BoundedSessionMap<HardWorkspaceCacheEntry>>();
 const m0CompartmentStatements = new WeakMap<Database, PreparedStatement>();
 const newCompartmentStatements = new WeakMap<Database, PreparedStatement>();
 
@@ -1632,7 +1634,7 @@ interface MarkerChangeProbeRow {
     alias_signature: string;
 }
 
-const MARKER_CHANGE_PROBE_SQL = `
+const MARKER_CHANGE_PROBE_PREFIX = `
     WITH
       expanded(project_path) AS (SELECT CAST(value AS TEXT) FROM json_each(?)),
       own(project_path) AS (SELECT CAST(value AS TEXT) FROM json_each(?)),
@@ -1673,7 +1675,11 @@ const MARKER_CHANGE_PROBE_SQL = `
         SELECT MAX(id)
           FROM memory_mutation_log
          WHERE project_path IN (SELECT project_path FROM expanded)
-      ), 0) AS max_memory_mutation_id,
+      ), 0) AS max_memory_mutation_id,`;
+
+// Rendering the head and checking whether its baseline needs a rebuild both
+// depend on the same workspace membership, member epochs and aliases.
+const WORKSPACE_SIGNATURE_SQL = `
       COALESCE((
         SELECT GROUP_CONCAT(signature, char(30))
           FROM (
@@ -1705,7 +1711,18 @@ const MARKER_CHANGE_PROBE_SQL = `
              WHERE alias.new_project_path IN (SELECT project_path FROM canonical)
              ORDER BY alias.old_project_path, alias.new_project_path
           )
-      ), '') AS alias_signature`;
+       ), '') AS alias_signature`;
+
+const HARD_MARKER_PROBE_SQL = `
+    WITH canonical(project_path) AS (SELECT CAST(value AS TEXT) FROM json_each(?))
+    SELECT
+      COALESCE((SELECT project_memory_epoch FROM project_state WHERE project_path = ?), 0)
+        AS project_memory_epoch,
+      EXISTS (SELECT 1 FROM compartments WHERE session_id = ? AND legacy = 1)
+        AS legacy_compartment_count,
+      COALESCE((SELECT MAX(id) FROM m0_mutation_log WHERE session_id = ?), 0)
+        AS max_mutation_id,
+      ${WORKSPACE_SIGNATURE_SQL}`;
 
 function workspaceIdentity(workspace: WorkspaceRenderContext): string {
     return JSON.stringify({
@@ -1738,6 +1755,92 @@ function getMarkerReadCache(db: Database): BoundedSessionMap<MarkerReadCacheEntr
     return cache;
 }
 
+type HardMarkerProbeRow = Pick<
+    MarkerChangeProbeRow,
+    | "project_memory_epoch"
+    | "legacy_compartment_count"
+    | "max_mutation_id"
+    | "workspace_signature"
+    | "workspace_epoch_signature"
+    | "alias_signature"
+>;
+
+interface HardWorkspaceCacheEntry {
+    identities: string;
+    probe: HardMarkerProbeRow;
+    fingerprint: string | null;
+}
+
+function readHardMarkerProbe(
+    args: M0SnapshotMarkerReadArgs,
+    identities: string,
+): HardMarkerProbeRow {
+    return cachedStatement(hardMarkerProbeStatements, args.db, HARD_MARKER_PROBE_SQL).get(
+        identities,
+        args.projectPath ?? "",
+        args.sessionId,
+        args.sessionId,
+        args.projectPath ?? "",
+    ) as HardMarkerProbeRow;
+}
+
+function readCurrentM0HardMarkers(args: M0SnapshotMarkerReadArgs) {
+    let cache = hardWorkspaceCaches.get(args.db);
+    if (!cache) {
+        cache = new BoundedSessionMap<HardWorkspaceCacheEntry>(100);
+        hardWorkspaceCaches.set(args.db, cache);
+    }
+    const key = markerReadCacheKey(args);
+    const cached = cache.get(key);
+    let fingerprint: string | null;
+    let probe = cached && readHardMarkerProbe(args, cached.identities);
+    if (
+        cached &&
+        probe &&
+        probe.workspace_signature === cached.probe.workspace_signature &&
+        probe.workspace_epoch_signature === cached.probe.workspace_epoch_signature &&
+        probe.alias_signature === cached.probe.alias_signature
+    ) {
+        fingerprint = cached.fingerprint;
+    } else {
+        // On a miss, the workspace and its signatures must come from the same
+        // read snapshot. On a hit, one fresh statement validates all signatures.
+        const fresh = args.db
+            .transaction(() => {
+                const workspace = resolveWorkspaceRenderContext(args);
+                const identities = JSON.stringify(workspace.identities);
+                return {
+                    identities,
+                    probe: readHardMarkerProbe(args, identities),
+                    fingerprint: workspace.isWorkspaced
+                        ? computeWorkspaceEpochFingerprint(args.db, workspace.identities)
+                        : null,
+                };
+            })
+            .deferred();
+        cache.set(key, fresh);
+        ({ probe, fingerprint } = fresh);
+    }
+    return {
+        projectMemoryEpoch: probe.project_memory_epoch,
+        workspaceFingerprint: fingerprint,
+        maxMutationId: probe.max_mutation_id,
+        upgradeState: probe.legacy_compartment_count ? "legacy" : "ready",
+        compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
+        projectIdentity: args.projectPath ?? null,
+        muralEnabled: args.memoryEnabled !== false && args.muralEnabled === true,
+        renderBudgetIdentity: renderBudgetIdentity(
+            args.memoryInjectionBudgetTokens,
+            args.historyBudgetTokens,
+            args.historyBudgetPolicyIdentity,
+        ),
+        renderedBudgets: renderedBudgetSnapshot(
+            args.memoryInjectionBudgetTokens ?? DEFAULT_MEMORY_BUDGET_TOKENS,
+            args.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS,
+        ),
+    };
+}
+
 function readMarkerChangeProbe(
     args: M0SnapshotMarkerReadArgs,
     workspace: WorkspaceRenderContext,
@@ -1745,7 +1848,7 @@ function readMarkerChangeProbe(
     const statement = cachedStatement(
         markerChangeProbeStatements,
         args.db,
-        MARKER_CHANGE_PROBE_SQL,
+        MARKER_CHANGE_PROBE_PREFIX + WORKSPACE_SIGNATURE_SQL,
     );
     const row = statement.get(
         JSON.stringify(workspace.expandedIdentities),
@@ -2009,10 +2112,10 @@ export function mustMaterialize(args: {
     if (!args.state.cachedM0Bytes) return { value: true, reason: "first_render" };
     if (!args.state.cachedM1Bytes) return { value: true, reason: "cached_m1_missing" };
     const hard = args.hardSignals ?? EMPTY_HARD_SIGNALS;
-    // `current.workspaceFingerprint` is resolved inside readCurrentM0SnapshotMarkers
-    // (it resolves its own workspace context); the later workspace-identity HARD
-    // gate compares it with the cached fingerprint, so no local context is needed.
-    const current = readCurrentM0SnapshotMarkers(args);
+    // The full marker read also looks up the delta's watermarks, including a
+    // filtered memory maximum that can walk a workspace's private rows. A new
+    // delta alone does not require rebuilding the baseline.
+    const current = readCurrentM0HardMarkers(args);
     const cachedUpgradeIdentity = decodeCachedM0UpgradeIdentity(args.state.cachedM0UpgradeState);
 
     // The system-prompt hook runs after the message transform, so its changed hash

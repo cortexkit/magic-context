@@ -1180,9 +1180,9 @@ function readCurrentMarkersFromCompartments(
 				)
 			: getMaxMemoryIdForProjects(db, [memPath])
 		: 0;
-	const projectState = memPath ? getProjectState(db, memPath) : undefined;
 	const globalState = getProjectState(db, GLOBAL_USER_PROFILE_PROJECT_PATH);
 	return {
+		...readCurrentHardMarkersPi(db, state, compartments, workspace),
 		// reduce, not Math.max(...spread): a project with very many
 		// compartments/memories (100K+) blows the call-stack arg limit and
 		// throws RangeError, breaking m[0]/m[1] rendering for that session.
@@ -1196,7 +1196,6 @@ function readCurrentMarkersFromCompartments(
 					)
 				: EMPTY_MAX_COMPARTMENT_SEQ,
 		maxMemoryId,
-		maxMutationId: getMaxM0MutationId(db, state.sessionId) ?? 0,
 		maxMemoryMutationId: memPath
 			? workspace.isWorkspaced
 				? (getMaxMemoryMutationIdForProjects(
@@ -1205,24 +1204,11 @@ function readCurrentMarkersFromCompartments(
 					) ?? 0)
 				: (getMaxMemoryMutationId(db, memPath) ?? 0)
 			: 0,
-		projectMemoryEpoch: projectState?.projectMemoryEpoch ?? 0,
-		workspaceFingerprint: workspace.isWorkspaced
-			? computeWorkspaceEpochFingerprint(db, workspace.identities)
-			: null,
 		projectUserProfileVersion: globalState?.projectUserProfileVersion ?? 0,
 		projectDocsHash:
 			projectDocsHash ?? readProjectDocsForPiM0(state).canonicalHash,
 		sessionFactsVersion: getSessionFactsVersion(db, state.sessionId),
 		materializedAt: Date.now(),
-		// Dynamic upgrade state (parity with OpenCode getUpgradeState): suffix
-		// "legacy" when any legacy=1 compartment remains, else "ready". A recomp
-		// that rebuilds legacy rows into tiered ones flips the marker so m[0]
-		// re-materializes with the rebuilt content. A static const would leave Pi
-		// serving stale legacy-rendered m[0] after the rebuild.
-		upgradeState: `${PI_M0_UPGRADE_STATE}:${
-			compartments.some((c) => c.legacy === 1) ? "legacy" : "ready"
-		}`,
-		compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
 		memoryRenderEpoch: MEMORY_RENDER_FORMAT_EPOCH,
 		lastBaselineEndMessageId: lastBaselineEndMessageId(compartments),
 		lastBaselineEndPartial: isPartialBoundary(
@@ -1234,6 +1220,30 @@ function readCurrentMarkersFromCompartments(
 			(state.hardSignals ?? EMPTY_PI_HARD_SIGNALS).modelKey,
 		),
 		projectIdentity: state.projectIdentity,
+	};
+}
+
+function readCurrentHardMarkersPi(
+	db: ContextDatabase,
+	state: PiM0M1State,
+	compartments: readonly PiCompartment[],
+	workspace = resolveWorkspaceRenderContextPi(state, db),
+) {
+	const memPath = memoryProjectPath(state);
+	return {
+		maxMutationId: getMaxM0MutationId(db, state.sessionId) ?? 0,
+		projectMemoryEpoch: memPath
+			? (getProjectState(db, memPath)?.projectMemoryEpoch ?? 0)
+			: 0,
+		workspaceFingerprint: workspace.isWorkspaced
+			? computeWorkspaceEpochFingerprint(db, workspace.identities)
+			: null,
+		// Recompilation can replace the last legacy row with a new-format compartment.
+		// Compare the format of the same compartment set used to check the cache.
+		upgradeState: `${PI_M0_UPGRADE_STATE}:${
+			compartments.some((c) => c.legacy === 1) ? "legacy" : "ready"
+		}`,
+		compartmentRenderEpoch: COMPARTMENT_RENDER_EPOCH,
 		muralEnabled: state.muralEnabled === true,
 		renderBudgetIdentity: renderBudgetIdentityPi(state),
 		renderedBudgets: renderedBudgetSnapshot(
@@ -1267,15 +1277,7 @@ export function mustMaterializePi(
 	// markers to null and escape to the unguarded re-materialize path.
 	const currentCompartments =
 		currentCompartmentsOverride ?? getRenderableCompartmentsPi(db, state);
-	const current = readCurrentMarkersFromCompartments(
-		db,
-		state,
-		currentCompartments,
-		// Project-doc edits are deliberately soft: they ride the next natural HARD
-		// fold. Reuse the persisted hash for the cache decision so defer passes do
-		// not synchronously read and fingerprint docs they cannot materialize.
-		meta.cachedM0ProjectDocsHash ?? undefined,
-	);
+	const current = readCurrentHardMarkersPi(db, state, currentCompartments);
 	const cached = getCachedMarkers(
 		db,
 		state,

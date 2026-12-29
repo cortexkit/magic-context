@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -464,6 +464,59 @@ describe("Pi render-to-commit concurrency", () => {
 });
 
 describe("workspace memory sharing", () => {
+	it("does not query memory rows to decide whether a workspace head must fold", () => {
+		const db = createTestDb();
+		try {
+			db.exec(`INSERT INTO workspaces (id,name,share_categories,created_at,updated_at)
+			         VALUES (1,'Team','["CONSTRAINTS"]',1,1);
+			         INSERT INTO workspace_members (workspace_id,project_path,display_name,display_path,added_at)
+			         VALUES (1,'git:own','Own','/own',1),(1,'git:other','Other','/other',1);`);
+			const state = {
+				sessionId: "pi-workspace-fold",
+				projectIdentity: "git:own",
+				projectDirectory: "",
+			};
+			insertMemory(db, {
+				projectPath: "git:own",
+				category: "CONSTRAINTS",
+				content: "Own constraint.",
+			});
+			materializeM0Pi(state, db);
+			insertMemory(db, {
+				projectPath: "git:other",
+				category: "CONSTRAINTS",
+				content: "Private constraint.",
+			});
+			const prepared = spyOn(db, "prepare");
+			try {
+				expect(mustMaterializePi(state, db).value).toBe(false);
+				expect(
+					prepared.mock.calls.filter(([sql]) =>
+						/\bFROM\s+memories\b/i.test(sql),
+					),
+				).toEqual([]);
+			} finally {
+				prepared.mockRestore();
+			}
+			setProjectState(db, "git:other", { projectMemoryEpoch: 1 });
+			expect(mustMaterializePi(state, db)).toMatchObject({
+				value: true,
+				reason: "project_memory_change",
+			});
+			setProjectState(db, "git:other", { projectMemoryEpoch: 0 });
+			expect(mustMaterializePi(state, db).value).toBe(false);
+			db.prepare("DELETE FROM workspace_members WHERE project_path = ?").run(
+				"git:other",
+			);
+			expect(mustMaterializePi(state, db)).toMatchObject({
+				value: true,
+				reason: "project_memory_change",
+			});
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
 	it("filters foreign categories consistently in Pi m[0] and status counts", () => {
 		const db = createTestDb();
 		const dir = createTestTempDirFromPath(join(tmpdir(), "mc-pi-share-"));
