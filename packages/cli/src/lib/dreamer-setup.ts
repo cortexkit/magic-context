@@ -14,11 +14,14 @@
  * Returns the `tasks` partial to write (or undefined when recommended defaults
  * are kept, so we never bloat the config with the default schedule of every task).
  */
+import { migrateLegacyExperimental } from "@magic-context/core/config/migrate-experimental";
 import { isValidCron } from "@magic-context/core/features/magic-context/dreamer/cron";
 import {
     CANONICAL_DREAM_TASKS,
     type DreamTaskName,
 } from "@magic-context/core/features/magic-context/dreamer/task-registry";
+import { editableChild } from "./jsonc-config";
+import { migrateDreamerV2ForDoctor } from "./migrate-dreamer-v2-doctor";
 import { pickModel } from "./model-picker";
 import type { PromptIO, SelectOption } from "./prompts";
 
@@ -96,6 +99,47 @@ export interface DreamerSetupResult {
      *  defaults (recommended path). Only `schedule` is set per task; everything
      *  else inherits dreamer-level + schema defaults. */
     tasks?: Record<string, { schedule: string }>;
+}
+
+export function applyDreamerSchedules(
+    config: Record<string, unknown>,
+    overrides: Record<string, { schedule: string }>,
+): void {
+    const dreamer = editableChild(config, "dreamer");
+    const experimental = config.experimental;
+    if (experimental && typeof experimental === "object" && "user_memories" in experimental) {
+        // Consume only the legacy setting that would otherwise override the
+        // schedule we write when the runtime migrates it on the next load.
+        const migrated = migrateLegacyExperimental(
+            {
+                dreamer,
+                experimental: { user_memories: experimental.user_memories },
+            },
+            [],
+        );
+        const { user_memories } = editableChild(migrated, "dreamer");
+        if (user_memories !== undefined) dreamer.user_memories = user_memories;
+        delete experimental.user_memories;
+        if (Object.keys(experimental).length === 0) delete config.experimental;
+    }
+    migrateDreamerV2ForDoctor(config);
+    const tasks = editableChild(dreamer, "tasks");
+    for (const [name, value] of Object.entries(tasks)) {
+        // The schedule migration can yield a legacy timeout on a shared task.
+        // The current schema keeps those timeouts in the harness task blocks.
+        if (!value || typeof value !== "object" || !("timeout_minutes" in value)) continue;
+        const timeout = value.timeout_minutes;
+        for (const harness of ["opencode", "pi", "omp"]) {
+            if (harness === "omp" && dreamer.omp == null) continue;
+            const block = editableChild(dreamer, harness);
+            const task = editableChild(editableChild(block, "tasks"), name);
+            if (!Object.hasOwn(task, "timeout_minutes")) task.timeout_minutes = timeout;
+        }
+        delete value.timeout_minutes;
+    }
+    for (const [task, { schedule }] of Object.entries(overrides)) {
+        editableChild(tasks, task).schedule = schedule;
+    }
 }
 
 /**

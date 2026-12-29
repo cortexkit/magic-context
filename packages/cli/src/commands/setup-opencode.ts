@@ -25,7 +25,7 @@ import {
     hasUserConfigLocationMigrationRefusal,
     migrateConfigLocationsForCli,
 } from "../lib/config-location-migration";
-import { runDreamerSetup } from "../lib/dreamer-setup";
+import { applyDreamerSchedules, runDreamerSetup } from "../lib/dreamer-setup";
 import {
     assertJsoncConfigsParseable,
     editableChild,
@@ -343,15 +343,10 @@ function planMagicContextConfig(configPath: string, options: MagicContextSetupCh
     const dreamer = editableChild(config, "dreamer");
     delete dreamer.enabled;
     if (options.dreamerEnabled) {
+        if (options.dreamerTasks) applyDreamerSchedules(config, options.dreamerTasks);
         delete dreamer.disable;
         if (options.dreamerModel) {
             editableChild(dreamer, "opencode").model = options.dreamerModel;
-        }
-        // Dreamer schedules are harness-independent and remain at dreamer.tasks.
-        // Only write explicit wizard overrides so an existing harness's schedule
-        // remains intact when this setup run accepts schema defaults.
-        if (options.dreamerTasks) {
-            dreamer.tasks = options.dreamerTasks;
         }
     } else {
         dreamer.disable = true;

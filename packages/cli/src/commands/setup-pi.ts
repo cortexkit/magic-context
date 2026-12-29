@@ -2,14 +2,14 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { stringify as stringifyJsonc } from "comment-json";
-import { findNodeAtLocation, parseTree } from "jsonc-parser/lib/esm/main.js";
+import { findNodeAtLocation, getNodeValue, parseTree } from "jsonc-parser/lib/esm/main.js";
 import type { PluginEntryResult } from "../adapters/types";
 import { writeFileAtomic } from "../lib/atomic-write";
 import {
     hasUserConfigLocationMigrationRefusal,
     migrateConfigLocationsForCli,
 } from "../lib/config-location-migration";
-import { runDreamerSetup } from "../lib/dreamer-setup";
+import { applyDreamerSchedules, runDreamerSetup } from "../lib/dreamer-setup";
 import {
     assertJsoncConfigsParseable,
     editableChild,
@@ -247,9 +247,16 @@ function retainPiBlocks(original: string, updated: string): string {
     const after = parseTree(updated, undefined, { allowTrailingComma: true });
     if (!before || !after) return updated;
     const edits = ["historian", "dreamer"].flatMap((key) => {
-        const old = findNodeAtLocation(before, [key, "pi"])?.parent;
-        const next = findNodeAtLocation(after, [key, "pi"])?.parent;
-        if (!old || !next) return [];
+        const oldValue = findNodeAtLocation(before, [key, "pi"]);
+        const newValue = findNodeAtLocation(after, [key, "pi"]);
+        const old = oldValue?.parent;
+        const next = newValue?.parent;
+        if (
+            !old ||
+            !next ||
+            JSON.stringify(getNodeValue(oldValue)) !== JSON.stringify(getNodeValue(newValue))
+        )
+            return [];
         return [
             {
                 offset: next.offset,
@@ -314,17 +321,12 @@ export function writeMagicContextConfig(
 
     const dreamer = editableChild(config, "dreamer");
     if (options.dreamerEnabled) {
+        if (options.dreamerTasks) applyDreamerSchedules(config, options.dreamerTasks);
         delete dreamer.disable;
         if (options.dreamerModel) {
             const model = toCanonical(options.dreamerModel);
             if (isOmp) setOmpPrimary(ompModelBlock(dreamer), model);
             else editableChild(dreamer, "pi").model = model;
-        }
-        // Dreamer schedules are harness-independent and remain at dreamer.tasks.
-        // Only write explicit wizard overrides so an existing harness's schedule
-        // remains intact when this setup run accepts schema defaults.
-        if (options.dreamerTasks) {
-            dreamer.tasks = options.dreamerTasks;
         }
     } else {
         dreamer.disable = true;
