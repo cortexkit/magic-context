@@ -293,6 +293,9 @@ pub(crate) fn paused(failure_hold: bool, retry: Option<&Retry>, now: i64) -> boo
 impl Session {
     pub(crate) fn wrapup_retry_deadline(&self) -> Option<Deadline> {
         self.summary_way().available().then_some(())?;
+        if !self.has_pending_publication() && self.own_app_wait_is_lasting() {
+            return None;
+        }
         self.wrapup_timer_ready.then_some(())?;
         // No timer while a run is in flight. A sent run clears the deadline
         // when it starts; a followed run leaves it as the restart left it
@@ -362,6 +365,7 @@ impl Session {
             return;
         }
         let publication = self.has_pending_publication();
+        let app_held = !publication && self.own_app_wait_is_lasting();
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
         // Once every summary is written, only the view is left to hand over.
@@ -370,7 +374,7 @@ impl Session {
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
-        if payer_paused || !retry.open(now) {
+        if app_held || payer_paused || !retry.open(now) {
             retry.next = None;
         } else if retry.next.is_none() {
             if publication {
@@ -399,6 +403,7 @@ impl Session {
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
         let payer_paused = self.payer_pauses_wrapup(now);
+        let app_held = self.own_app_wait_is_lasting();
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -419,7 +424,9 @@ impl Session {
             retry.waits = 0;
         }
         retry.set_wait(wait, spend_limit);
-        if !payer_paused && (!retry.spent() || charged) {
+        if app_held {
+            retry.next = None;
+        } else if !payer_paused && (!retry.spent() || charged) {
             retry.arm_model(now, cause);
         }
     }
@@ -439,8 +446,13 @@ impl Session {
         }
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
+        let app_held = self.own_app_wait_is_lasting();
         if let Some(retry) = &mut self.wrapup_retry {
             retry.set_wait(wait, spend_limit);
+            if app_held {
+                retry.next = None;
+                return;
+            }
             if let (Some(next), Some((_, until)), Some(expires)) =
                 (&mut retry.next, wait, retry.expires_ms)
             {

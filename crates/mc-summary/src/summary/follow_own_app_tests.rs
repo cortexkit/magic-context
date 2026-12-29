@@ -361,7 +361,7 @@ async fn app_cancellation_does_not_count_as_a_model_failure_or_choose_another_en
 #[tokio::test(start_paused = true)]
 async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_timer() {
     for (code, lasting) in [
-        ("app_closed", false),
+        ("app_closed", true),
         ("routing_unavailable", false),
         ("inventory_incomplete", false),
         ("cost_unknown", true),
@@ -392,11 +392,40 @@ async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_
             (lasting && code != "unknown_chat").then_some("opencode2")
         );
         if code == "app_closed" {
+            assert_eq!(wait.own_app_notice(), Some("opencode2"));
             assert_eq!(
                 wait.own_app_message(),
                 Some("Waits until OpenCode is open again.")
             );
         }
+        if code != "app_closed" {
+            assert_eq!(wait.own_app_notice(), None);
+        }
         assert_eq!(owner.calls().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn an_old_app_that_does_not_serve_task_model_waits_for_setup() {
+    let owner = Arc::new(
+        Owner::new(|method, _| {
+            assert_eq!(method, "personal.task_model");
+            Err(crate::client::ClientError::refused(
+                "unknown_method",
+                "Unknown method",
+            ))
+        })
+        .with_transcript(transcript()),
+    );
+    let mut job = job();
+    job.session.harness = "pi".into();
+    let Err(SummaryError::NeverRan(wait)) =
+        run::run_tracked(&app(&owner, &job), None, &job, None).await
+    else {
+        panic!("the old app did not leave an unsent wait");
+    };
+    assert_eq!(wait.own_app_setup(), Some("pi"));
+    assert_eq!(wait.own_app_notice(), None);
+    assert_eq!(wait.until_ms, i64::MAX);
+    assert_eq!(owner.calls().len(), 1);
 }

@@ -304,6 +304,13 @@ impl<C: RunnerClient> OwnApp<C> {
     }
 
     fn route_error(&self, error: ClientError) -> RouteError {
+        if error.code.as_deref() == Some("unknown_method") {
+            return RouteError {
+                code: "not_runnable".into(),
+                message: "This app does not support background tasks yet.".into(),
+                detail: None,
+            };
+        }
         let code = error
             .code
             .as_deref()

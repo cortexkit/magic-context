@@ -337,6 +337,28 @@ pub fn own_app_setup_wait(
     .map(Option::flatten)
 }
 
+/// A report from one app cannot release another app's hold. Only a closed
+/// app needs no settings change, so a notice can release just that hold.
+/// An unscheduled task can still be started by hand instead of at a tick.
+pub fn rearm_own_app_waits(
+    conn: &Connection,
+    harness: &str,
+    setup: bool,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE dream_schedules AS s SET next_due_at = ?3
+          WHERE s.level = 'project' AND s.last_status = 'waiting'
+            AND s.next_due_at IS NULL AND trim(s.schedule) <> ''
+            AND (SELECT CASE WHEN ?2 OR json_extract(r.batches_json, '$[#-1].code') = 'app_closed'
+                             THEN json_extract(r.batches_json, '$[#-1].own_app_setup') END
+                   FROM dream_task_runs r
+                  WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                  ORDER BY r.id DESC LIMIT 1) = ?1",
+        params![harness, setup, now],
+    )
+}
+
 /// [`settle`] the slot `due` was read at, in one conditional statement that
 /// names that slot: the owner, the task, the schedule and the due time it
 /// had. A slot is settled once: when it was settled since (a later round

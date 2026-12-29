@@ -1018,6 +1018,33 @@ impl Session {
         self.account_wait_admits_at(usage, crate::summary::account_wait::now_ms())
     }
 
+    pub(crate) fn waits_for_own_app(&self) -> Option<bool> {
+        if !self.personal() {
+            return None;
+        }
+        let refusal = &self.account_wait.as_ref()?.refusal;
+        (refusal.own_app_setup() == Some(self.key.harness.as_str()))
+            .then(|| refusal.own_app_notice().is_some())
+    }
+
+    pub(crate) fn release_own_app_wait(&mut self, setup: bool) -> bool {
+        if self
+            .waits_for_own_app()
+            .is_some_and(|notice| setup || notice)
+        {
+            self.account_wait = None;
+            self.set_no_model(None);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn own_app_wait_is_lasting(&self) -> bool {
+        self.account_wait
+            .as_ref()
+            .is_some_and(|wait| wait.refusal.own_app_lasting())
+    }
+
     pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
         self.account_wait_admits_for(usage, now, false)
     }

@@ -1320,7 +1320,16 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
 }
 
 #[tokio::test]
-async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
+async fn own_app_offline_for_an_hour_is_asked_at_most_four_times_for_curate() {
+    app_curate_waits("offline", [0, 900_000, 1_800_000, 2_700_000].as_slice()).await;
+}
+
+#[tokio::test]
+async fn own_app_closed_does_not_poll_for_a_night_and_only_its_notice_rearms() {
+    app_curate_waits("app_closed", &[0]).await;
+}
+
+async fn app_curate_waits(code: &'static str, expected: &[i64]) {
     use crate::summary::account_wait::TEST_NOW_MS;
     use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
 
@@ -1335,11 +1344,9 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
         conn.execute("UPDATE dream_schedules SET schedule = '*/5 * * * *'", [])
     })
     .unwrap();
-    let owner = Arc::new(Owner::new(|method, _| {
+    let owner = Arc::new(Owner::new(move |method, _| {
         assert_eq!(method, "personal.task_model");
-        Ok(
-            json!({"result":{"none":{"code":"app_closed","message":"Pi is closed","retryable":true}}}),
-        )
+        Ok(json!({"result":{"none":{"code":code,"message":"Pi is unavailable","retryable":true}}}))
     }));
     let client = OwnApp::new(
         owner.clone(),
@@ -1351,12 +1358,16 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
         "magic-context.dream.curate",
     );
     let mut tried_at = Vec::new();
-    for offset in (0..60 * 60_000).step_by(30_000) {
+    let window = if code == "app_closed" { 12 } else { 1 } * 60 * 60_000;
+    for offset in (0..window).step_by(30_000) {
         let at = start + offset;
         let due = db.with_connection(|conn| store::due(conn, at)).unwrap();
         for due in due {
             tried_at.push(offset);
-            assert!(tried_at.len() <= 4, "closed app was polled at {tried_at:?}");
+            assert!(
+                tried_at.len() <= expected.len(),
+                "app was polled at {tried_at:?}"
+            );
             TEST_NOW_MS
                 .scope(
                     at,
@@ -1374,11 +1385,24 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
                 .await;
         }
     }
-    assert_eq!(tried_at, [0, 900_000, 1_800_000, 2_700_000]);
+    assert_eq!(tried_at, expected);
     assert_eq!(owner.calls().len(), tried_at.len());
     assert!(runs(&db)
         .iter()
         .all(|run| run.1.as_deref() == Some("waiting")));
+    if code == "app_closed" {
+        db.with_connection(|conn| {
+            let at = start + window;
+            assert_eq!(store::rearm_own_app_waits(conn, "opencode2", true, at)?, 0);
+            assert_eq!(store::rearm_own_app_waits(conn, "opencode2", false, at)?, 0);
+            assert!(store::due(conn, at)?.is_empty());
+            assert_eq!(store::rearm_own_app_waits(conn, "pi", false, at)?, 1);
+            assert_eq!(store::rearm_own_app_waits(conn, "pi", false, at)?, 0);
+            assert_eq!(store::due(conn, at)?.len(), 1);
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    }
 }
 
 #[tokio::test]

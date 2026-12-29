@@ -52,6 +52,7 @@ use crate::summary::run;
 use crate::summary::stretch::write::{queue, schedule};
 
 mod app_reads;
+mod app_waits;
 pub(crate) mod chat_erase;
 mod compaction;
 pub(crate) use compaction::SetupWait;
@@ -160,6 +161,7 @@ struct Inner<C> {
     /// the `statement_order` module). In memory only: after a restart every
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
+    app_summary_waits: app_waits::Summaries,
     setup_count: AtomicUsize,
     old_database_unreadable: std::sync::OnceLock<bool>,
     /// The chats whose waiting jobs were dropped because their stores could
@@ -375,6 +377,9 @@ enum Job {
     /// A second turn met the runner's account wait: the session's summaries
     /// wait for the time it named, as after a first turn that met it.
     AccountWait(crate::summary::account_wait::AccountWait),
+    OwnAppOpened {
+        setup: bool,
+    },
     /// Entorhinal's answer, read again after a Setup, for the project and
     /// workspace the session's folder is in now
     /// ([`Session::follow_workspace`]).
@@ -622,6 +627,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 journal,
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
+                app_summary_waits: app_waits::Summaries::default(),
                 setup_count: AtomicUsize::new(0),
                 old_database_unreadable: std::sync::OnceLock::new(),
                 given_up: Default::default(),
@@ -1350,6 +1356,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::RetrySummaryRoutes(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
+                        | Job::OwnAppOpened { .. }
                 );
                 let starts = saved_state::needs(&job, session.as_ref(), !unread.is_empty());
                 let mut stored = None;
@@ -1508,6 +1515,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let mut wrapup_stop_reply = None;
                 let mut wrapup_launch = None;
                 let mut publication_settled = false;
+                let mirror_app_wait = matches!(
+                    &job,
+                    Job::SummaryFinished(..)
+                        | Job::AccountWait(_)
+                        | Job::OwnAppOpened { .. }
+                        | Job::Setup(..)
+                        | Job::Notice(_)
+                );
                 if on_summaries
                     && !matches!(&job, Job::SummaryFinished(..) | Job::RetrySummaryRoutes(_))
                 {
@@ -1932,6 +1947,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         wrapup_stop_reply = Some((mark, reply));
                     }
                     Job::Setup(route, request, features, management, view_seen, mut done) => {
+                        if route.personal() {
+                            app_waits::opened(&inner, &held_key, true);
+                        }
                         if let (Some(db), Some(project)) = (&inner.db, &route.project) {
                             if db
                                 .with_connection(|conn| {
@@ -1985,6 +2003,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         done,
                                     )
                                     .await;
+                                let app_released = existing.release_own_app_wait(true);
                                 if management != crate::management::Management::Nothing {
                                     crate::retire::record_setup(
                                         inner
@@ -2003,6 +2022,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     .setup_follow(settings, &inner.stop_sessions)
                                     .await
                                     .or_else(|| existing.host_setup_summary(settings))
+                                    .or_else(|| {
+                                        app_released
+                                            .then(|| existing.summary_due(settings))
+                                            .flatten()
+                                    })
                                 {
                                     start_summary(
                                         &inner,
@@ -2155,9 +2179,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             continue;
                         }
                         if let Some(session) = &mut session {
+                            let app_released = if session.personal() {
+                                app_waits::opened(&inner, &held_key, false);
+                                session.release_own_app_wait(false)
+                            } else {
+                                false
+                            };
                             if let Some(request) = session
                                 .notice(inner.client.as_ref(), settings, notice)
                                 .await
+                                .or_else(|| {
+                                    app_released
+                                        .then(|| session.summary_due(settings))
+                                        .flatten()
+                                })
                             {
                                 start_summary(
                                     &inner,
@@ -2252,6 +2287,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::AccountWait(wait) => {
                         if let Some(session) = &mut session {
                             session.account_refused(wait);
+                        }
+                    }
+                    Job::OwnAppOpened { setup } => {
+                        if let Some(session) = &mut session {
+                            if session.release_own_app_wait(setup) {
+                                if let Some(request) = session.summary_due(settings) {
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
+                                }
+                            }
                         }
                     }
                     Job::Workspace { project, workspace } => {
@@ -2541,6 +2591,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 }
                 if let Some(session) = &mut session {
                     session.finish_revert();
+                }
+                if mirror_app_wait {
+                    inner.app_summary_waits.record(
+                        &held_key,
+                        session.as_ref().and_then(Session::waits_for_own_app),
+                    );
                 }
                 if may_take_up_replies && inner.journal.gate().check(&held_key).is_ok() {
                     if let Some(session) = &mut session {
@@ -2895,6 +2951,7 @@ fn hold(
         | Job::WrapupRetry(..)
         | Job::WrapupStop(..)
         | Job::AccountWait(_)
+        | Job::OwnAppOpened { .. }
         | Job::Workspace { .. }
         | Job::ProjectPack(..) => {
             if held.is_empty() {
@@ -2989,6 +3046,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Stretch(_) => "history_stretch",
         Job::StretchOrdinaryEnded => "history_stretch_ordinary_ended",
         Job::AccountWait(_) => "account_wait",
+        Job::OwnAppOpened { .. } => "own_app_opened",
         Job::Workspace { .. } => "workspace",
         Job::ProjectPack(..) => "project_pack",
         Job::Recent { .. } => "recent",
