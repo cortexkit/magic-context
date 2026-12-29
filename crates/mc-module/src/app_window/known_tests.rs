@@ -155,7 +155,7 @@ async fn personal_erase_and_chat_known_require_the_same_certificate() {
     let absent = json!({"erased":false,"reason":"absent"});
     assert_eq!(
         f.module
-            .erase_personal_for(for_chat("personal"), proved_personal)
+            .erase_personal_chat(for_chat("personal"))
             .await
             .unwrap(),
         absent

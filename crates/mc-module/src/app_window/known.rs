@@ -30,6 +30,12 @@ impl KnownRequest {
     }
 }
 
+impl Request {
+    pub(crate) fn for_harness(&self, harness: &str) -> bool {
+        self.harness == harness
+    }
+}
+
 fn unreadable() -> Refusal {
     Refusal::new(
         "store_unavailable",
@@ -109,7 +115,10 @@ impl<C: RunnerClient + Router> Module<C> {
         self.known_for(request, proved_personal).await
     }
 
-    #[cfg(test)]
+    pub(crate) async fn erase_personal_chat(&self, request: Request) -> Result<Value, Refusal> {
+        self.erase_personal_for(request, proved_personal).await
+    }
+
     async fn erase_personal_for(&self, request: Request, proof: Proof) -> Result<Value, Refusal> {
         request.validate()?;
         let host = self.retire_host().ok_or_else(unreadable)?;

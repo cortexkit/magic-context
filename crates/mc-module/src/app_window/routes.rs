@@ -12,7 +12,7 @@ use subc_protocol::Principal;
 
 const STATUS: &str = "chat.status";
 const KNOWN: &str = "chat.known";
-use crate::module::chat_erase::KnownRequest;
+use crate::module::chat_erase::{KnownRequest, Request as EraseRequest, METHOD as ERASE};
 
 #[derive(Clone)]
 struct PersonalRoute {
@@ -161,6 +161,14 @@ impl Handler {
                     return Err(forbidden());
                 }
                 self.module.known_chats(request).await
+            }
+            (ERASE, None) => {
+                let request: EraseRequest =
+                    wire::params(params).map_err(|_| crate::app_read::invalid("params"))?;
+                if !request.for_harness(&route.harness) {
+                    return Err(forbidden());
+                }
+                self.module.erase_personal_chat(request).await
             }
             ("commands.preview" | "commands.run", Some(key)) => {
                 let request = window_command(method, params, key, route.project)?;
