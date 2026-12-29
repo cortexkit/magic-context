@@ -344,6 +344,96 @@ fn meaning_search_only_ranks_summaries_of_the_requested_harness() {
 }
 
 #[test]
+fn a_partial_message_matching_on_both_sides_is_not_counted_as_already_visible() {
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+
+    let conn = ContextDb::fresh_in_memory();
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    let hidden = "Wisteria roots need dry soil.";
+    let shown = "Wisteria flowers hang from the trellis.";
+    message(&conn, 1, &format!("{hidden} / {shown}"));
+    let words = |id, text: &str| Part::new(id, PartBody::Text { text: text.into() });
+    let entry = Entry::new(
+        1,
+        "m1",
+        Role::User,
+        1000,
+        vec![words("hidden", hidden), words("shown", shown)],
+    );
+    let mut visibility = super::super::messages::Visibility::default();
+    visibility.record(&entry, |part| part.id == "hidden");
+    scope.visible_messages = Some(visibility);
+    let search = |query| {
+        let input = json!({"query":query,"sources":["message"]});
+        let prepared = prepare(&conn, &mut Default::default(), &scope, &input, None).unwrap();
+        super::super::render_reply(None, &scope, prepared, "")
+    };
+
+    let both = search("wisteria");
+    assert!(both.contains(hidden) && !both.contains(shown), "{both}");
+    assert!(!both.contains("already in your context"), "{both}");
+    let visible_only = search("trellis");
+    assert!(
+        visible_only.contains("1 raw-message match is visible")
+            && !visible_only.contains("ordinal=1"),
+        "{visible_only}"
+    );
+}
+
+#[test]
+fn a_summary_vector_cannot_send_an_ambiguous_chat_index_to_the_reranker() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    message(
+        &conn,
+        5,
+        "Foreign transcript words not present in the summary.",
+    );
+    let vector = [1.0_f32, 0.0];
+    conn.execute("INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+      VALUES(41,'main','project','mock',0,1,9,'hash','model',2,?1,1)", [crate::embedding::encode(&vector)]).unwrap();
+    scope.semantic = Some(super::super::sources::Semantic {
+        vector: &vector,
+        model_id: "model",
+        chunk_model_id: "model",
+    });
+    let search = || {
+        prepare(
+            &conn,
+            &mut Default::default(),
+            &scope,
+            &json!({"query":"unmatched", "sources":["message"]}),
+            Some(rerank::POOL),
+        )
+        .unwrap()
+    };
+    let owned = search();
+    assert_eq!(owned.candidates().len(), 1);
+    assert!(owned.candidates()[0].contains("Foreign transcript words"));
+
+    conn.execute("INSERT INTO message_history_index
+      (session_id,harness,last_indexed_ordinal,dirty_floor_ordinal,updated_at) VALUES('main','pi',5,0,0)", []).unwrap();
+    let ambiguous = search();
+    assert_eq!(
+        ambiguous.hits.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:41"]
+    );
+    assert!(
+        ambiguous
+            .candidates()
+            .iter()
+            .all(|text| !text.contains("Foreign transcript words")),
+        "{:?}",
+        ambiguous.candidates()
+    );
+}
+
+#[test]
 fn a_visible_summary_cannot_take_a_meaning_search_slot_but_its_raw_passage_can() {
     let conn = two_summaries(&[]);
     let seen = BTreeMap::new();

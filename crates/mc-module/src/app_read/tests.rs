@@ -493,6 +493,31 @@ fn search_screened_and_fallback_pages_have_identical_bytes() {
 }
 
 #[test]
+fn search_rechecks_source_ownership_after_forgetting_a_runner() {
+    let (dir, conn) = search_db();
+    let mut replica = replica(Some(conn));
+    let request = json!({"query":"needle","scope":{"session":key()}});
+    assert!(!replica.read("context.search", &request).unwrap()["hits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    replica.forget_session(&key(), ForgetScope::Runner);
+    assert!(!replica.snapshots.contains_key(&key()));
+    let writer =
+        crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
+            .unwrap();
+    writer.execute(
+        "UPDATE message_history_source SET harness='pi' WHERE session_id='s' AND message_ordinal=1",
+        [],
+    ).unwrap();
+    // The next Setup can repopulate the app projection without an install.
+    replica.snapshots.insert(key(), fixture());
+    let error = replica.read("context.search", &request).unwrap_err();
+    assert_eq!(error.code, "session_ambiguous");
+}
+
+#[test]
 fn search_reuses_only_clean_source_checks_and_rechecks_after_install() {
     let (dir, conn) = search_db();
     let mut replica = replica(Some(conn));

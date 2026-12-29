@@ -402,6 +402,44 @@ fn a_probe_is_weighed_by_the_number_of_messages_under_the_current_name() {
 
 /// Messages a chat got after its switch join the ones it had.
 #[test]
+fn a_switched_chat_cannot_append_under_a_storage_id_owned_by_another_harness() {
+    let twins = Twins::new();
+    twins.moved.with_connection(|conn| {
+        // The current watermark is valid, but the ID the chat uses for its
+        // rows has acquired an owner other than the chat's storage harness.
+        conn.execute(
+            "INSERT INTO message_history_index
+                (session_id, harness, last_indexed_ordinal, dirty_floor_ordinal, updated_at)
+             VALUES (?1, 'mock', 8, 0, 0)",
+            [LEFT.1],
+        )
+        .unwrap();
+        let last = |conn: &Connection| {
+            conn.query_row(
+                "SELECT MAX(message_ordinal) FROM message_history_source WHERE session_id=?1",
+                [LEFT.1],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        messages::index(conn, NOW.0, NOW.1, &entries(9..=9)).unwrap();
+        assert_eq!(last(conn), 8);
+
+        conn.execute(
+            "DELETE FROM message_history_index WHERE session_id=?1",
+            [LEFT.1],
+        )
+        .unwrap();
+        messages::index(conn, NOW.0, NOW.1, &entries(9..=9)).unwrap();
+        assert_eq!(
+            last(conn),
+            9,
+            "the switched chat can write once the foreign owner is gone"
+        );
+    });
+}
+
+#[test]
 fn a_chat_that_switched_harness_is_written_and_truncated_as_its_twin() {
     let twins = Twins::new();
     let write = |what: &str, write: &dyn Fn(&mut Connection)| {

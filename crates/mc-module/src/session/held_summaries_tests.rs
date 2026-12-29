@@ -9,6 +9,142 @@ use super::head_bytes_tests::{add_summary, execute, head};
 use super::*;
 
 #[tokio::test]
+async fn search_uses_the_old_cut_until_the_runner_applies_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = head(dir.path());
+    session.preset = crate::catalog::Preset::Head;
+    let (_, client, _, _, _) = fixture();
+    session.db.as_ref().unwrap().with_connection(|conn| {
+        crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap();
+    });
+    let applied = build(&mut session, &settings).unwrap();
+    assert_eq!(session.cut, Some(12));
+
+    publish(&mut session, 4, "Newer work on the reader.");
+    session.fold_due = true;
+    let pending = session.build(&settings, None, false, None).0.unwrap();
+    session.accept(pending.clone());
+    session.runner_holds(pending.version);
+    assert_eq!(session.cut, Some(16));
+    assert_eq!(session.applied_copy().unwrap().version, applied.version);
+    assert!(session
+        .index
+        .entries()
+        .iter()
+        .any(|entry| entry.ordinal == 16));
+
+    let input = serde_json::json!({"query":"m16", "sources":["message"]});
+    let before = session
+        .tool(&client, &settings, "ctx_search", &input)
+        .await
+        .unwrap();
+    assert!(
+        !before.contains("ordinal=16") && before.contains("1 raw-message match is visible"),
+        "{before}"
+    );
+    session.settle_unconfirmed(
+        Some(&AppliedView::new(pending.version, pending.checksum)),
+        &[],
+    );
+    let after = session
+        .tool(&client, &settings, "ctx_search", &input)
+        .await
+        .unwrap();
+    assert!(
+        after.contains("ordinal=16") && !after.contains("already in your context"),
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn search_counts_spoken_tool_words_as_visible_after_only_its_attachment_is_removed() {
+    use cortexkit_role_compaction::part::{
+        Attachment, AttachmentItem, FileMedia, ToolPart, ToolStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, _, _, settings) = fixture();
+    let body = ToolPart::new(
+        "say-1",
+        "say",
+        serde_json::json!({"text":"The wisteria is flowering."}),
+        ToolStatus::Completed,
+    )
+    .with_attachments(vec![Attachment::new(
+        "image",
+        AttachmentItem::File(FileMedia::inline("image/png", Some(10))),
+    )]);
+    let entry = Entry::new(
+        1,
+        "spoken",
+        Role::Assistant,
+        1,
+        vec![Part::new("p", PartBody::Tool(body))],
+    );
+    let expect = entry.parts[0].digest.clone();
+    set_search_transcript(&mut session, dir.path(), [entry, text(2, "next")]);
+    let view = session.seal_unchecked(vec![EditOp::Replace {
+        mid: "spoken".into(),
+        part: "p".into(),
+        field: "attachments".into(),
+        value: serde_json::json!([]),
+        expect,
+    }]);
+    session.accept(view.clone());
+    session.settle_unconfirmed(Some(&AppliedView::new(view.version, view.checksum)), &[]);
+    let input = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &input)
+        .await
+        .unwrap();
+    assert!(
+        !answer.contains("ordinal=1") && answer.contains("1 raw-message match is visible"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn search_finds_a_wholly_dropped_message_but_not_its_visible_neighbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, client, _, _, settings) = fixture();
+    let removed = assistant_text(1, "Wisteria roots need dry soil.");
+    let drop = EditOp::Drop {
+        mid: removed.mid.clone(),
+        part: None,
+    };
+    set_search_transcript(
+        &mut session,
+        dir.path(),
+        [removed, text(2, "Wisteria flowers hang from the trellis.")],
+    );
+    let view = session.seal_unchecked(vec![drop]);
+    session.accept(view.clone());
+    session.settle_unconfirmed(Some(&AppliedView::new(view.version, view.checksum)), &[]);
+    let input = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &input)
+        .await
+        .unwrap();
+    assert!(
+        answer.contains("ordinal=1") && !answer.contains("ordinal=2"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("1 raw-message match is visible"),
+        "{answer}"
+    );
+}
+
+fn set_search_transcript(session: &mut Session, directory: &std::path::Path, entries: [Entry; 2]) {
+    let db = ContextDb::create_for_tests(&directory.join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        crate::search::messages::index(conn, "mock", "s1", &entries).unwrap();
+    });
+    session.db = Some(Arc::new(db));
+    session.index.extend(entries);
+}
+
+#[tokio::test]
 async fn search_after_a_cut_returns_only_the_dropped_parts_of_a_message() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, settings) = head(dir.path());

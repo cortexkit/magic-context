@@ -650,6 +650,47 @@ mod tests {
     }
 
     #[test]
+    fn the_dismissed_filter_lists_only_dismissed_session_and_project_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let scope = NoteScope {
+            harness: "mock".into(),
+            session: "s1".into(),
+            project: Some("project".into()),
+        };
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "INSERT INTO notes (id,type,status,content,session_id,harness,created_at,updated_at)
+                 VALUES (11,'session','dismissed','Discarded session lead','s1','mock',7,7),
+                        (12,'session','active','Active session lead','s1','mock',8,8);
+                 INSERT INTO notes (id,type,status,content,project_path,created_at,updated_at)
+                 VALUES (21,'smart','dismissed','Discarded project lead','project',9,9),
+                        (22,'smart','ready','Ready project lead','project',10,10),
+                        (23,'smart','pending','Pending project lead','project',11,11);",
+            ).unwrap();
+        });
+        let answer = run(
+            &db,
+            &scope,
+            &serde_json::json!({"action":"read","filter":"dismissed"}),
+            None,
+            60_000,
+        )
+        .unwrap();
+        let rows: Vec<_> = answer
+            .lines()
+            .filter(|line| line.starts_with('#') && !line.starts_with("##"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "#21 · 0m · Discarded project lead · dismissed",
+                "#11 · 0m · Discarded session lead · dismissed"
+            ]
+        );
+    }
+
+    #[test]
     fn receipts_and_single_note_pages_do_not_return_the_backlog_from_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
