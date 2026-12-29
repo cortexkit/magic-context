@@ -103,7 +103,10 @@ impl RunnerClient for Client {
             _ => usize::MAX,
         };
         let mut selected: Vec<_> = selected.take(limit).cloned().collect();
-        if let Some(reads) = &self.fork_entry_reads {
+        // The search index reads the whole chat on a thread of its own, at a
+        // time of its own. These records are about the copy and Setup.
+        let indexing = std::thread::current().name() == Some("mc-message-index");
+        if let Some(reads) = self.fork_entry_reads.as_ref().filter(|_| !indexing) {
             let label = if key.session == "fork-origin" {
                 "origin"
             } else {
