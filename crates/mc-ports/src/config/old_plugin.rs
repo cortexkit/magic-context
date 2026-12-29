@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+mod settings;
+
 const SUMMARY: &str = "magic-context.summary";
 const DREAM: &str = "magic-context.dream";
 
@@ -41,6 +43,10 @@ pub struct Report {
     pub keys: Vec<Key>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<Plugin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Left>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -236,6 +242,7 @@ pub enum Reason {
 /// are carried over, and settings that only one folder sets are not disputed.
 pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
     let safety = SafeText::new(user, projects);
+    let (settings, settings_left) = settings::document(user, &safety);
     let profiles = user
         .get("profiles")
         .filter(|profiles| valid_profiles(profiles));
@@ -383,6 +390,8 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
             || plugin.pi_subagent_extensions.is_some()
             || !plugin.projects.is_empty())
         .then_some(plugin),
+        settings,
+        left: settings_left,
     }
 }
 
@@ -1087,13 +1096,20 @@ fn losses(user: &Value) -> Vec<Loss> {
 }
 
 fn keys(user: &Value) -> Vec<Key> {
-    [("embedding", Key::Embedding), ("rerank", Key::Rerank)]
-        .into_iter()
-        .filter(|(section, _)| {
-            text(&user[section]["api_key"]).is_some_and(|key| !key.contains('{'))
-        })
-        .map(|(_, kind)| kind)
-        .collect()
+    let needs_key = |section: &str| {
+        let value = &user[section]["api_key"];
+        text(value).is_some_and(|key| super::vault_reference(key).is_none())
+            || value.get("env").is_some()
+            || value.get("file").is_some()
+    };
+    let mut keys = Vec::new();
+    if needs_key("embedding") {
+        keys.push(Key::Embedding);
+    }
+    if needs_key("rerank") || needs_key("rerank_backend") {
+        keys.push(Key::Rerank);
+    }
+    keys
 }
 
 /// A report is an allow-list of model references and qualifiers, not a copy

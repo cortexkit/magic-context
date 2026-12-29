@@ -171,6 +171,13 @@ fn keys_tokens_and_unrelated_values_never_appear_in_report_or_debug() {
         serde_json::to_value(&report.keys).unwrap(),
         json!(["embedding", "rerank"])
     );
+    // Setup can carry over a user-authored endpoint in the settings document,
+    // but no endpoint belongs in the model choices passed on to Routing.
+    assert_eq!(
+        report.settings.as_ref().unwrap()["embedding"]["endpoint"],
+        "https://private.example"
+    );
+    assert!(!format!("{:?}", report.choices).contains("private.example"));
     for output in [
         serde_json::to_string(&report).unwrap(),
         format!("{report:?}"),
@@ -179,7 +186,6 @@ fn keys_tokens_and_unrelated_values_never_appear_in_report_or_debug() {
             "literal-embedding-key",
             "literal-rerank-key",
             "private-historian-prompt",
-            "private.example",
             "123456789",
             "PRIVATE_TOKEN",
         ] {
@@ -190,6 +196,114 @@ fn keys_tokens_and_unrelated_values_never_appear_in_report_or_debug() {
         }
     }
 }
+
+#[test]
+fn a_module_shaped_file_needs_no_settings_document() {
+    let user = json!({
+        "execute_threshold_percentage": {"default": 76},
+        "project_docs": {"enabled": false},
+        "dreamer": {"enabled": false},
+        "memory": {"enabled": false}
+    });
+    let result = serde_json::to_value(report(&user, &[])).unwrap();
+    assert!(result.get("settings").is_none());
+    assert!(result.get("left").is_none());
+}
+
+#[test]
+fn settings_document_keeps_explicit_offs_and_names_invalid_values_as_authored() {
+    let user = json!({
+        "enabled": false,
+        "compaction":{"enabled": false},
+        "historian":{"disable":true,"opencode":{"model":"example/summary"}},
+        "dreamer":{"disable":true,"maxTokens":9007199254740992_u64,"inject_docs":false,"tasks": {
+            "retrospective":{"schedule":""}, "promote-primers":{"schedule":""},
+            "verify":{"schedule":""}, "verify-broad":{"schedule":""}
+        }},
+        "memory":{"enabled":false,"auto_search":{"enabled":false}},
+        "embedding":{"provider":"off","dimensions":9000},
+        "rerank":{"provider":"off","endpoint":"{env:PRIVATE_ENDPOINT}"},
+        "keep_subagents":false
+    });
+    let report = report(&user, &[]);
+    assert!(matches!(report.manages, Manages::Nothing));
+    assert!(!report.summaries);
+    let settings = report.settings.as_ref().unwrap();
+    for (path, expected) in [
+        ("/dreamer/enabled", json!(false)),
+        ("/project_docs/enabled", json!(false)),
+        ("/memory/enabled", json!(false)),
+        ("/memory/auto_search/enabled", json!(false)),
+        ("/embedding/provider", json!("off")),
+        ("/rerank/enabled", json!(false)),
+        ("/dreamer/tasks/reflect-events/schedule", json!("")),
+        ("/dreamer/tasks/refresh-primers/schedule", json!("")),
+        ("/dreamer/tasks/keeper/schedule", json!("")),
+    ] {
+        assert_eq!(settings.pointer(path), Some(&expected), "{path}");
+    }
+    assert!(settings.get("historian").is_none());
+    assert!(settings.get("execute_threshold_percentage").is_none());
+    assert!(settings["embedding"].get("dimensions").is_none());
+    assert!(settings["rerank"].get("endpoint").is_none());
+    assert_eq!(
+        serde_json::to_value(&report.left).unwrap(),
+        json!([
+            {"setting":"dreamer.maxTokens","reason":"no_counterpart"},
+            {"setting":"embedding.dimensions","reason":"no_counterpart"},
+            {"setting":"rerank.endpoint","reason":"no_counterpart"}
+        ])
+    );
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(!serialized.contains("PRIVATE_ENDPOINT"));
+    assert!(!serialized.contains("9007199254740992"));
+}
+
+#[test]
+fn settings_do_not_forward_expansion_keys_or_credentials_in_other_values() {
+    for (embedding, rerank) in [
+        (
+            json!("{env:PRIVATE_EMBEDDING}"),
+            json!("{file:PRIVATE_RERANK}"),
+        ),
+        (
+            json!({"env":"PRIVATE_EMBEDDING"}),
+            json!({"file":"PRIVATE_RERANK"}),
+        ),
+        (json!("PRIVATE_EMBEDDING"), json!("PRIVATE_RERANK")),
+    ] {
+        let report = report(
+            &json!({
+                "enabled": true,
+                "embedding":{"api_key":embedding,"endpoint":"https://api.example/PRIVATE_EMBEDDING"},
+                "rerank":{"api_key":rerank},
+            }),
+            &[],
+        );
+        assert_eq!(
+            serde_json::to_value(&report.keys).unwrap(),
+            json!(["embedding", "rerank"])
+        );
+        let settings = report.settings.as_ref().unwrap();
+        for section in ["embedding", "rerank", "rerank_backend"] {
+            assert!(settings[section].get("api_key").is_none());
+        }
+        for printable in [
+            serde_json::to_string(&report).unwrap(),
+            format!("{report:?}"),
+        ] {
+            assert!(!printable.contains("PRIVATE_RERANK"));
+            // A literal credential duplicated into an ordinary setting must not leak there either.
+            if embedding.is_string() && embedding == "PRIVATE_EMBEDDING" {
+                assert!(!printable.contains("PRIVATE_EMBEDDING"));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "managed-settings")]
+#[path = "old_plugin_full_settings_tests.rs"]
+mod full_settings;
 
 #[test]
 fn projects_cannot_choose_summary_models_extensions_or_report_an_unresolved_id() {

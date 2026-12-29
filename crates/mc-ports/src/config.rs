@@ -1,7 +1,8 @@
 //! Magic Context's configuration, read the way the plugin reads it.
 //!
-//! Two files: the user's (`MAGIC_CONTEXT_CONFIG_PATH`, else `magic-context.jsonc`
-//! in the shared CortexKit config directory) and the project's
+//! Two files: the user's (`MAGIC_CONTEXT_CONFIG_PATH`, else
+//! `magic-context.module.jsonc` if present, or `magic-context.jsonc` in the
+//! shared CortexKit config directory) and the project's
 //! (`.cortexkit/magic-context.jsonc` in the project folder). Both may be JSON
 //! with comments.
 //!
@@ -708,6 +709,14 @@ pub struct Loader {
     installed_tasks: Option<BTreeSet<String>>,
 }
 
+const MODULE_USER_FILE: &str = "magic-context.module.jsonc";
+
+#[cfg(feature = "managed-settings")]
+fn is_module_user_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == MODULE_USER_FILE)
+}
+
 impl Loader {
     /// Choose the user file from the shared config directory unless overridden.
     pub fn from_environment() -> Self {
@@ -738,7 +747,7 @@ impl Loader {
                 let folder = cortexkit_paths::with_env(env)
                     .cortexkit_config_dir()
                     .map_err(|error| error.to_string())?;
-                detect_config_file(&folder)
+                detect_user_file(&folder)
             }
         };
         Ok(Self::with_user_path(path))
@@ -823,8 +832,9 @@ impl Loader {
 
     /// The user file, read the way this build reads it ([`UserTier::from_file`]).
     fn user_file_tier(&self) -> Option<UserTier> {
-        self.with_cached_file(&self.user_path, &mut config_warning, |value| {
-            let user = value.map(|value| UserTier::from_file(value, &self.user_path));
+        let path = self.user_path();
+        self.with_cached_file(path, &mut config_warning, |value| {
+            let user = value.map(|value| UserTier::from_file(value, path));
             register_vault_keys(user.as_ref(), &self.vault);
             user
         })
@@ -913,7 +923,7 @@ impl Loader {
         catalog_config(
             tiers.user.as_ref().map(UserTier::value),
             &tiers.overlays.iter().flatten().collect::<Vec<_>>(),
-            &self.user_path,
+            self.user_path(),
         )
     }
 
@@ -1018,7 +1028,7 @@ impl Loader {
                     }
                     // Each line once per file for the process's life, so an
                     // edit that leaves the key as it was logs nothing again.
-                    for note in setting_notes(&parsed.value, path == self.user_path) {
+                    for note in setting_notes(&parsed.value, path == self.user_path()) {
                         if entry.warned.insert(note.clone()) {
                             warn(format!("{}: {note}", path.display()));
                         }
@@ -1961,6 +1971,17 @@ fn expand_user_value(
         _ => {}
     }
     value
+}
+
+/// Choose once per loader so a running module never changes which file it
+/// declares or falls back to when Setup adds or removes its separate file.
+/// A symlink is supported for a separate dotfiles target, not as an alias of the plugin's file.
+fn detect_user_file(folder: &Path) -> PathBuf {
+    let own = folder.join(MODULE_USER_FILE);
+    if own.is_file() {
+        return own;
+    }
+    detect_config_file(folder)
 }
 
 /// `magic-context.jsonc`, or `magic-context.json` when only that exists.

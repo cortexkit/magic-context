@@ -282,6 +282,7 @@ pub struct Managed {
     saved_projects: Mutex<BTreeMap<String, SavedLayers>>,
     fit_refresh: FitRefresh,
     projects_unsupported: AtomicBool,
+    own_path_refusal_logged: AtomicBool,
     projects_advertised: AtomicBool,
     // Health probes cannot wait for settings resolution or view delivery.
     source: AtomicU8,
@@ -344,6 +345,7 @@ impl Managed {
             saved_projects: Mutex::new(saved_projects),
             fit_refresh: FitRefresh::default(),
             projects_unsupported: AtomicBool::new(false),
+            own_path_refusal_logged: AtomicBool::new(false),
             projects_advertised: AtomicBool::new(false),
             changed: Condvar::new(),
             project_changed: tokio::sync::Notify::new(),
@@ -881,8 +883,14 @@ impl Managed {
                 ..
             }
         );
+        if refused {
+            self.use_defaults_if_waiting();
+        }
+    }
+
+    fn use_defaults_if_waiting(&self) {
         let mut current = self.lock();
-        if refused && matches!(*current, State::Waiting { .. }) {
+        if matches!(*current, State::Waiting { .. }) {
             self.set_state(
                 &mut current,
                 State::Defaults {
@@ -1046,9 +1054,11 @@ fn rewrite_file(
     data_dir: &Path,
     installed: &std::collections::BTreeSet<String>,
 ) -> Rewrite {
-    let plugin_store = data_dir
-        .join(crate::storage_paths::PREVIOUS_CONTEXT_DB)
-        .exists();
+    let shared_file = !super::is_module_user_file(user_path);
+    let plugin_store = shared_file
+        && data_dir
+            .join(crate::storage_paths::PREVIOUS_CONTEXT_DB)
+            .exists();
     // A user file that is a link (a dotfiles checkout) is rewritten where
     // it points, so the link stays a link.
     let target = match fs::canonicalize(user_path) {
@@ -1070,7 +1080,8 @@ fn rewrite_file(
     };
     let parsed = super::jsonc::parse(&text);
     // The setup can write plugin-only settings before its first run creates a store.
-    let plugin = plugin_store || super::convert::holds_plugin_settings(&parsed.value);
+    let plugin =
+        plugin_store || (shared_file && super::convert::holds_plugin_settings(&parsed.value));
     if let Some(issue) = parsed.issue {
         if plugin {
             return Rewrite::LeftToThePlugin;
@@ -1199,7 +1210,7 @@ impl Loader {
         if self.reads_plugin_opt_outs() {
             if let Some(opt_outs) =
                 self.plugin_opt_outs
-                    .read(&self.user_path, false, self.installed_tasks.as_ref())
+                    .read(self.user_path(), false, self.installed_tasks.as_ref())
             {
                 return Some(UserTier::with_opt_outs(user, opt_outs));
             }
@@ -1222,14 +1233,14 @@ impl Loader {
         }
         Some(ConfigDeclareRequest::new(
             super::review::schema_value().clone(),
-            self.user_path.to_string_lossy(),
+            self.user_path().to_string_lossy(),
             vec![],
         ))
     }
 
     /// Review a proposal ([`super::review::review`]).
     pub fn config_review(&self, request: &ConfigReviewRequest) -> ConfigReviewReply {
-        super::review::review(request, &self.user_path)
+        super::review::review(request, self.user_path())
     }
 
     /// Take a delivered user or project view. The SDK acknowledges delivery
@@ -1343,7 +1354,22 @@ impl Loader {
 
     pub fn on_config_error(&self, error: &ConfigError) {
         if let Some(managed) = &self.managed {
-            managed.config_error(error);
+            if super::is_module_user_file(self.user_path())
+                && matches!(error, ConfigError::Refused(body) if body.code == "path_invalid")
+            {
+                if !managed
+                    .own_path_refusal_logged
+                    .swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        target: "mc_module::config::managed", path = %self.user_path().display(),
+                        "ck-mc: the module's settings file needs CortexKit core 0.25.66 or later; keeping the last approved settings or defaults"
+                    );
+                }
+                managed.use_defaults_if_waiting();
+            } else {
+                managed.config_error(error);
+            }
         }
     }
 

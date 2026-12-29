@@ -824,6 +824,9 @@ fn a_linked_user_file_is_rewritten_where_it_points() {
 const PLUGIN_FILE: &str =
     include_str!("../../../mc-module/testdata/plugin-user-settings/magic-context.jsonc");
 
+#[path = "managed_own_file_tests.rs"]
+mod own_file;
+
 #[test]
 fn a_plugin_users_file_stays_byte_for_byte_and_nothing_is_declared() {
     let home = home(&json!({}));

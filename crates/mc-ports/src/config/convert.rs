@@ -26,7 +26,7 @@
 //! On macOS and Linux the plugin reads the same file, in its own shape. Where
 //! the plugin is installed, the rewrite makes no edit it would notice.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
@@ -135,7 +135,6 @@ const OWN_KEYS: &[&str] = &[
 
 /// Whether the parsed user file `value` holds a setting only the 0.49 plugin
 /// has. Someone wrote it for the plugin, which reads the same file.
-#[cfg(feature = "managed-settings")]
 pub(crate) fn holds_plugin_settings(value: &Value) -> bool {
     PLUGIN_KEYS
         .iter()
@@ -177,8 +176,31 @@ pub fn convert_0_49(value: &Value) -> (Vec<Edit>, Vec<String>) {
 /// [`convert_0_49`] for a computer whose declared schema names the nightly
 /// task kinds `installed`.
 pub fn convert_with_tasks(value: &Value, installed: &BTreeSet<String>) -> (Vec<Edit>, Vec<String>) {
+    let converter = plan(value, installed, None);
+    (converter.edits, converter.notes)
+}
+
+/// Keep authored names for the report without reusing the conversion's log
+/// prose, which can include values and is not part of the handover contract.
+#[derive(Default)]
+pub(super) struct SettingsNotes {
+    pub rejected: BTreeSet<String>,
+    pub origins: BTreeMap<String, String>,
+}
+
+pub(super) fn plan_for_report(value: &Value) -> (Vec<Edit>, SettingsNotes) {
+    let converter = plan(
+        value,
+        &super::review::declared_task_kinds(),
+        Some(SettingsNotes::default()),
+    );
+    (converter.edits, converter.report.unwrap_or_default())
+}
+
+fn plan(value: &Value, installed: &BTreeSet<String>, report: Option<SettingsNotes>) -> Converter {
     let mut converter = Converter {
         installed: installed.clone(),
+        report,
         ..Converter::default()
     };
     match value.as_object() {
@@ -187,7 +209,7 @@ pub fn convert_with_tasks(value: &Value, installed: &BTreeSet<String>) -> (Vec<E
             .notes
             .push("the file's top level is not an object; nothing was converted".into()),
     }
-    (converter.edits, converter.notes)
+    converter
 }
 
 #[derive(Default)]
@@ -196,6 +218,7 @@ struct Converter {
     notes: Vec<String>,
     /// The nightly task kinds whose settings stay under `dreamer.tasks`.
     installed: BTreeSet<String>,
+    report: Option<SettingsNotes>,
 }
 
 /// What one value needs.
@@ -276,8 +299,11 @@ impl Converter {
                 .and_then(|dreamer| dreamer.get("inject_docs"))
                 .and_then(Value::as_bool)
             {
-                self.edits
-                    .push(Edit::set("/project_docs/enabled", json!(enabled)));
+                self.set_from(
+                    "/dreamer/inject_docs",
+                    "/project_docs/enabled".into(),
+                    json!(enabled),
+                );
                 self.notes
                     .push("/dreamer/inject_docs: now /project_docs/enabled".into());
             }
@@ -306,10 +332,24 @@ impl Converter {
     }
 
     fn drop_value(&mut self, at: &str, why: &str) {
+        if let Some(report) = self.report.as_mut() {
+            report.rejected.insert(at.to_owned());
+        }
         self.edits.push(Edit::remove(at));
         self.notes.push(format!(
             "{at}: {why}; ck-mc ignored it, so it is removed and the default applies"
         ));
+    }
+
+    fn record_origin(&mut self, source: &str, target: &str) {
+        if let Some(report) = self.report.as_mut() {
+            report.origins.insert(target.to_owned(), source.to_owned());
+        }
+    }
+
+    fn set_from(&mut self, source: &str, target: String, value: Value) {
+        self.record_origin(source, &target);
+        self.edits.push(Edit::set(target, value));
     }
 
     fn unknown(&mut self, at: &str) {
@@ -517,7 +557,7 @@ impl Converter {
                 this.edits.truncate(start);
                 this.edits.push(Edit::remove(at));
                 if backend.and_then(|section| section.get(key)).is_none() {
-                    this.edits.push(Edit::set(child("/rerank_backend", key), converted));
+                    this.set_from(at, child("/rerank_backend", key), converted);
                 }
             }
             "enabled" => {
@@ -737,14 +777,18 @@ impl Converter {
                             "{projects_at}: not a list of project ids, so the dreamer ran for no project; now no project is switched on"
                         ));
                     }
-                    self.edits
-                        .push(Edit::set(child(at, "maintenance_default"), json!("listed")));
+                    self.set_from(
+                        &projects_at,
+                        child(at, "maintenance_default"),
+                        json!("listed"),
+                    );
                     for id in listed.into_iter().flatten() {
                         if project_key(&id) {
-                            self.edits.push(Edit::set(
+                            self.set_from(
+                                &projects_at,
                                 child(&child(&settings_at, &id), "maintenance"),
                                 json!("on"),
-                            ));
+                            );
                         } else {
                             self.notes.push(format!(
                                 "{projects_at}: {id:?} is not a project id (pj- and 16 lowercase hex digits), so no project has it; left out"
@@ -779,10 +823,11 @@ impl Converter {
                         child(&branches_at, project)
                     ));
                 } else if !names.is_empty() {
-                    self.edits.push(Edit::set(
+                    self.set_from(
+                        &child(&branches_at, project),
                         child(&child(&settings_at, id), "branches"),
                         json!(names),
-                    ));
+                    );
                 }
             }
             self.notes.push(format!(
@@ -794,11 +839,13 @@ impl Converter {
     /// Move the member at `at` to `to` in the same object with `value`:
     /// renamed in place when `to` is free, else written there and removed.
     fn renamed(&mut self, at: &str, to: &str, target_exists: bool, value: Value) {
+        let (parent, _) = at.rsplit_once('/').expect("a pointer to a member");
+        let target = child(parent, to);
         if target_exists {
-            let (parent, _) = at.rsplit_once('/').expect("a pointer to a member");
             self.edits.push(Edit::remove(at));
-            self.edits.push(Edit::set(child(parent, to), value));
+            self.set_from(at, target, value);
         } else {
+            self.record_origin(at, &target);
             self.edits.push(Edit::rename_and_set(at, to, value));
         }
     }
@@ -906,7 +953,7 @@ impl Converter {
             let target = child(&child(at, new), "schedule");
             self.notes
                 .push(format!("{at}/{old}/schedule: now {target}"));
-            self.edits.push(Edit::set(target, json!(schedule)));
+            self.set_from(&child(&child(at, old), "schedule"), target, json!(schedule));
         }
     }
 }
