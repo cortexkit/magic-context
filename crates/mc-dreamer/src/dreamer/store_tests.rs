@@ -7,6 +7,40 @@ use crate::context_db::ContextDb;
 const HOUR: i64 = 3_600_000;
 
 #[test]
+fn a_chat_in_a_started_project_removal_does_not_make_its_project_recent() {
+    let conn = ContextDb::fresh_in_memory();
+    let now = local(10, 4);
+    let project = OwnerKey::project("pj-a");
+    ensure_schedule(&conn, &project, "swe:curate", "0 4 * * *", now).unwrap();
+    conn.execute(
+        "INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+         VALUES ('chat-a', 'mock', ?1, ?2)",
+        params![project.owner_id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_removal_chats(removal_id, computer, session, state)
+         VALUES ('removal-a', 'computer-a', 'chat-a', 'started')",
+        [],
+    )
+    .unwrap();
+
+    assert!(recently_used_projects(&conn, now - HOUR)
+        .unwrap()
+        .is_empty());
+
+    conn.execute(
+        "UPDATE project_removal_chats SET state = 'kept' WHERE session = 'chat-a'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        recently_used_projects(&conn, now - HOUR).unwrap(),
+        BTreeSet::from([project.owner_id])
+    );
+}
+
+#[test]
 fn only_successful_task_settlement_with_accepted_model_work_removes_the_restriction() {
     use mc_db::spend_restrictions::{Limit, Record};
     for (outcome, accepted, clears) in [

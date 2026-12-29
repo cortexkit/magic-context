@@ -359,6 +359,103 @@ async fn unanswered_first_pack_read_is_not_a_refusal() {
 }
 
 #[tokio::test]
+async fn withdrawing_approval_stops_pack_reads_before_the_project_is_verified() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.saved_work(db, f.now);
+    f.approve();
+    f.fixture.folder_reply(f.root(), None);
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(f.fixture.folder_reads(), [f.root()]);
+
+    f.registry(&[(PROJECT, &[(f.root(), false)])]);
+    f.fixture.clear_folder_reply(f.root());
+    f.round(&module, &engine, f.now + 60_000).await;
+    assert_eq!(f.fixture.folder_reads(), [f.root()]);
+    assert_eq!(next_due(db), f.now);
+    f.project_runs(PROJECT, &[]);
+}
+
+#[tokio::test]
+async fn an_unverified_folder_keeps_its_mismatches_until_the_registry_replaces_it() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.saved_work(db, f.now);
+    f.approve();
+    let mut wrong = Reply::NoPin.project().unwrap();
+    wrong["result"]["project_id"] = json!("another-project");
+    f.fixture.folder_reply(f.root(), Some(wrong));
+    f.round(&module, &engine, f.now).await;
+    f.round(&module, &engine, f.now + 60_000).await;
+    assert_eq!(
+        module.inner.dreamer_folders.lock().unwrap().learned[PROJECT].mismatches,
+        2,
+        "picking the same approved folder again must not restart its mismatch count"
+    );
+
+    let replacement = f.fixture.dir.path().join("replacement");
+    std::fs::create_dir(&replacement).unwrap();
+    let replacement = replacement.to_str().unwrap();
+    f.registry(&[(PROJECT, &[(f.root(), false), (replacement, true)])]);
+    f.round(&module, &engine, f.now + 120_000).await;
+    assert_eq!(f.fixture.folder_reads(), [f.root(), f.root(), replacement]);
+    f.project_runs(PROJECT, &[replacement]);
+}
+
+#[tokio::test]
+async fn a_discovered_projects_answered_pack_makes_a_later_unanswered_read_a_refusal() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    let due = f.now + 60_000;
+    f.saved_work(db, due);
+    f.approve();
+    f.round(&module, &engine, f.now).await;
+    assert!(engine.run_now_check(db, PROJECT, CLASSIFY, f.now).is_ok());
+
+    f.fixture.folder_reply(f.root(), None);
+    f.round(&module, &engine, due).await;
+    assert_eq!(f.fixture.folder_reads(), [f.root(); 2]);
+    assert_ne!(next_due(db), due, "the known project's due slot is skipped");
+    assert!(matches!(
+        engine.run_now_check(db, PROJECT, CLASSIFY, due),
+        Err(RunNowRefused::NotSeen)
+    ));
+    f.project_runs(PROJECT, &[]);
+}
+
+#[tokio::test]
+async fn setup_in_the_same_folder_ends_registry_discovery() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.saved_work(db, f.now);
+    f.approve();
+    f.fixture.folder_reply(f.root(), None);
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(next_due(db), f.now);
+
+    f.fixture.clear_folder_reply(f.root());
+    f.fixture.setup(&module).await;
+    f.fixture.folder_reply(f.root(), None);
+    let before_round = f.fixture.folder_reads().len();
+    f.round(&module, &engine, f.now + 60_000).await;
+    assert_eq!(&f.fixture.folder_reads()[before_round..], [f.root()]);
+    assert_ne!(
+        next_due(db),
+        f.now,
+        "the chat's folder is no longer on trial"
+    );
+    f.project_runs(PROJECT, &[]);
+}
+
+#[tokio::test]
 async fn a_registered_folder_that_has_changed_project_is_forgotten_after_three_mismatches() {
     let f = Restart::new();
     let module = f.fixture.start();
@@ -481,6 +578,29 @@ async fn a_later_chat_moves_tasks_to_its_folder() {
     );
     f.round(&module, &engine, f.now + 60_000).await;
     f.project_runs(PROJECT, &[f.root(), chat]);
+}
+
+#[tokio::test]
+async fn a_chat_folder_wins_when_the_registry_lists_a_different_folder_in_the_same_round() {
+    let f = Restart::new();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.saved_work(db, f.now);
+    f.approve();
+
+    let chat = f.fixture.dir.path().join("chat-checkout");
+    std::fs::create_dir(&chat).unwrap();
+    let chat = chat.to_str().unwrap();
+    let mut route = f.fixture.route.clone();
+    route.project.as_mut().unwrap().root = chat.into();
+    route.workdir = Some(chat.into());
+    f.fixture.setup_route(&module, &route).await;
+
+    let before_round = f.fixture.folder_reads().len();
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(&f.fixture.folder_reads()[before_round..], [chat]);
+    f.project_runs(PROJECT, &[chat]);
 }
 
 #[tokio::test]
