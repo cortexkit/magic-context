@@ -3,10 +3,182 @@
 //! lost, so the error has to say so.
 
 use super::*;
+use crate::routing::Router;
 use cortexkit_role_tool_provider::{
     catalog::{check_capability_guides, CatalogRequest, SystemTextItem},
     vectors::CAPABILITY_GUIDES_JSON,
 };
+
+/// A loopback daemon that records outgoing binds and serves only the small
+/// set of replies needed to exercise the real consumer transport.
+struct RouteWire {
+    scratch: tempfile::TempDir,
+    listener: tokio::net::TcpListener,
+    info: subc_transport::ConnectionInfo,
+}
+
+impl RouteWire {
+    async fn start() -> Self {
+        use subc_transport::{ConnectionInfo, Endpoint};
+        let scratch = tempfile::tempdir().unwrap();
+        crate::private_permissions::tighten_tree(scratch.path());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let info = ConnectionInfo {
+            schema: 1,
+            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: vec![42; 32],
+            daemon_id: [43; 16],
+            pid: std::process::id(),
+            daemon_ver: "0.54.0".into(),
+        };
+        subc_transport::connection_file::write_atomic(
+            scratch.path().join("connection.json"),
+            &info,
+        )
+        .unwrap();
+        Self {
+            scratch,
+            listener,
+            info,
+        }
+    }
+
+    fn client(&self) -> SubcRunnerClient {
+        SubcRunnerClient::new(
+            self.scratch.path().join("connection.json"),
+            Arc::new(ChildScopes::new("test-consumer")),
+        )
+    }
+
+    async fn observe<T>(
+        &self,
+        call: impl std::future::Future<Output = T>,
+    ) -> (T, Vec<Value>, Vec<Value>) {
+        use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
+        use subc_transport::{authenticate_server, read_frame, write_frame};
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::pin!(call);
+            let (mut stream, _) = tokio::select! {
+                accepted = self.listener.accept() => accepted.unwrap(),
+                _ = &mut call => panic!("the call ended before connecting"),
+            };
+            let authenticated = authenticate_server(&mut stream, &self.info.key, &self.info.daemon_id, &self.info.daemon_ver, Duration::from_secs(5));
+            tokio::select! {
+                result = authenticated => { result.unwrap(); }
+                _ = &mut call => panic!("the call ended before authentication"),
+            }
+            let mut binds = Vec::new();
+            let mut calls = Vec::new();
+            loop {
+                let request = tokio::select! {
+                    result = &mut call => return (result, binds, calls),
+                    frame = read_frame(&mut stream) => frame.unwrap().unwrap(),
+                };
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let response = if request.header.channel == 0 {
+                    match body["op"].as_str() {
+                        Some("server.describe") => json!({"op":"server.describe", "protocol_ver":PROTOCOL_VERSION, "subc_ops":[], "capabilities":[], "connected_clients":1}),
+                        Some("catalog.list") => json!({
+                            "op":"catalog.list", "generation":1, "catalog_complete":true,
+                            "modules":[{"module_id":"test-router", "state":"running", "ready":true,
+                                "nonce_verified":true, "roles":[], "control_ops":[],
+                                "capabilities":{"provides":["routing/v1"]}}], "subc_ops":[],
+                        }),
+                        Some("route.open") => {
+                            binds.push(body);
+                            json!({"op":"route.open", "route_channel":binds.len(), "route_epoch":1})
+                        }
+                        _ => panic!("unexpected control request: {body}"),
+                    }
+                } else {
+                    let response = match body["method"].as_str() {
+                        Some("role.describe") => json!({"result":{"capabilities":["select_harness"]}}),
+                        Some("route.select") => {
+                            use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
+                            let route = RouteRef::new("provider", "model");
+                            let runner = RunnerRef::new("test-runner", route.clone());
+                            json!({"result": SelectAnswer::new("test-decision", route, runner, 100_000, 10_000, u64::MAX, "test")})
+                        }
+                        _ => json!({}),
+                    };
+                    calls.push(body);
+                    response
+                };
+                let flags = Flags::new(false, Priority::Interactive, false).with_daemon_origin();
+                let reply = Frame::build(FrameType::Response, flags, request.header.channel,
+                    request.header.epoch, request.header.corr, serde_json::to_vec(&response).unwrap()).unwrap();
+                write_frame(&mut stream, &reply).await.unwrap();
+            }
+        }).await.expect("the consumer and loopback daemon should finish")
+    }
+}
+
+#[tokio::test]
+async fn restricted_routing_is_refused_locally_if_the_router_does_not_declare_it() {
+    let wire = RouteWire::start().await;
+    let client = wire.client();
+    let request = crate::routing::summary_select("test-runner", "test-harness", &[]);
+    let ((unrestricted, restricted), _, calls) = wire
+        .observe(async {
+            let ordinary = client.select(request.clone()).await;
+            let restricted = client
+                .select(request.with_cost(crate::routing::NOTHING_EXTRA))
+                .await;
+            (ordinary, restricted)
+        })
+        .await;
+    assert_eq!(unrestricted.unwrap().decision_id, "test-decision");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["role.describe", "route.select"]
+    );
+    let error = restricted.unwrap_err();
+    assert_eq!(error.code, "routing_unavailable");
+    assert!(error.message.contains("cost_nothing_extra"));
+}
+
+#[tokio::test]
+async fn only_the_llm_runner_route_advertises_spend_keys_exhausted() {
+    let wire = RouteWire::start().await;
+    let client = wire.client();
+    let session = SessionRef::new("test-runner", "test-harness", "test-session");
+    let roles = [
+        (LLM_RUNNER_ROLE, ops::SESSION_SEND),
+        (COMPACTION_RUNNER_ROLE, ops::SESSION_ENTRIES),
+        (
+            (cortexkit_role_tool_provider::ROLE, "v1"),
+            cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+        ),
+    ];
+    let ((), binds, calls) = wire
+        .observe(async {
+            for (role, method) in roles {
+                client
+                    .call_raw(&session, role, method, &json!({}), None)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    assert_eq!(calls.len(), roles.len());
+    assert_eq!(binds.len(), roles.len());
+    for (bind, ((role, version), _)) in binds.iter().zip(roles) {
+        assert_eq!(bind["role_versions"], json!({(role): version}));
+        let names = bind["consumer_capabilities"].as_array();
+        let advertised =
+            names.is_some_and(|names| names.contains(&json!("spend-keys-exhausted/v1")));
+        assert_eq!(advertised, role == "llm-runner", "{role}: {bind}");
+    }
+}
 
 pub(crate) fn sidekick_catalog_refusal_from_wire(body: &[u8]) -> ClientError {
     let refusal = serde_json::from_slice(body).expect("a typed module error body");

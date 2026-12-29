@@ -3,7 +3,7 @@
 use super::super::never_ran_tests::{child, completed, direct_model};
 use super::*;
 use crate::summary::account_wait::{SpendHold, TEST_NOW_MS};
-use crate::summary::spend_limit_fixture::{paused, refused};
+use crate::summary::spend_limit_fixture::{paused, refused, stopped_step_at_limit};
 use cortexkit_role_budget::RefuseReason;
 use cortexkit_role_llm_runner::run::RunStatus;
 
@@ -333,6 +333,140 @@ async fn only_an_exhausted_sign_in_limit_restricts_cost() {
             exhausted.then_some("nothing_extra")
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn project_and_fonso_limits_but_not_unknown_scopes_restrict_cost() {
+    use account_wait_send_tests::Answer;
+    let reset = NOW + 9 * HOUR;
+    for (scope, is_covered) in [("project", true), ("alfonso", true), ("new_scope", false)] {
+        let mut client = runner(completed("unused"));
+        client.refuses_at_limit = true;
+        client.selection_limit = usize::MAX;
+        client.base = covered_summary(vec![Answer::Completed]).with_route_refusal_after(
+            1,
+            routing::RouteError {
+                code: "no_route".into(),
+                message: "no alternate model".into(),
+                detail: None,
+            },
+        );
+        let mut refusal = refused(reset);
+        let detail = refusal.detail.as_mut().unwrap();
+        detail["limit"]["scope"] = scope.into();
+        detail["limit"]["id"] = "test-limit".into();
+        client
+            .send_answers
+            .get_mut()
+            .unwrap()
+            .push_back(Err(refusal));
+        let Err(SummaryError::AccountWait(wait)) = run_on_clock(&client).await else {
+            panic!("expected a spending hold for {scope}");
+        };
+        let requests = client.base.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].cost.map(|cost| cost.as_str()),
+            is_covered.then_some("nothing_extra"),
+            "{scope}"
+        );
+        assert_eq!(wait.code, "spend_limit");
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_proven_unused_summary_run_can_switch_after_a_terminal_limit() {
+    use account_wait_send_tests::Answer;
+    use cortexkit_role_llm_runner::usage::RunUsage;
+    let reset = NOW + 9 * HOUR;
+    let with_usage = |usage| {
+        let mut result = ended_at(reset);
+        result.usage = Some(usage);
+        result
+    };
+    let mut completed_step = RunUsage::new();
+    completed_step.steps = 1;
+    completed_step.input_tokens = Some(500);
+    for (case, result, eligible, paid) in [
+        (
+            "complete zero count",
+            with_usage(RunUsage::new()),
+            true,
+            false,
+        ),
+        ("absent step count", ended_at(reset), false, false),
+        ("completed step", with_usage(completed_step), false, true),
+        (
+            "tokens from a stopped step",
+            stopped_step_at_limit(reset),
+            false,
+            true,
+        ),
+    ] {
+        let mut client = Runner::ended(result);
+        client.refuses_at_limit = true;
+        client.base = covered_summary(vec![Answer::Completed]).with_route_refusal_after(
+            1,
+            routing::RouteError {
+                code: "no_route".into(),
+                message: "no alternate model".into(),
+                detail: None,
+            },
+        );
+        let wait = match run_on_clock(&client).await {
+            Err(SummaryError::AccountWait(wait)) if !paid => wait,
+            Err(SummaryError::PaidThenWait { wait, .. }) if paid => wait,
+            other => panic!("expected a spending hold for {case}, got {other:?}"),
+        };
+        assert_eq!(wait.code, "spend_limit", "{case}");
+        let requests = client.base.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{case}");
+        assert_eq!(
+            requests[1].cost.map(|cost| cost.as_str()),
+            eligible.then_some("nothing_extra"),
+            "{case}"
+        );
+        assert_eq!(*client.sends.lock().unwrap(), 1, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paid_failure_does_not_hide_the_limit_when_summary_selects_run_out() {
+    use account_wait_send_tests::Answer;
+    use cortexkit_role_llm_runner::usage::RunUsage;
+    let reset = NOW + 9 * HOUR;
+    let mut failed = RunResult::new("r1", states::ERROR).with_error(RunError::new(
+        "permanent",
+        "first model failed",
+        "request_invalid",
+    ));
+    let mut usage = RunUsage::new();
+    usage.steps = 1;
+    usage.input_tokens = Some(100);
+    failed.usage = Some(usage);
+    let mut client = Runner::ended(failed);
+    client.refuses_at_limit = true;
+    client.base = covered_summary(vec![Answer::Completed]);
+    let sends = client.send_answers.get_mut().unwrap();
+    sends.push_back(Ok(SendReply::new(states::ACTIVE).with_run_id("r1")));
+    sends.extend((0..1 + MAX_FALLBACKS).map(|_| Err(refused(reset))));
+    let result = run_on_clock(&client).await;
+    let Err(SummaryError::PaidThenWait { wait, .. }) = result else {
+        panic!("expected the limit after exhausting selects, got {result:?}");
+    };
+    assert_eq!(wait.code, "spend_limit");
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+    let requests = client.base.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2 + MAX_FALLBACKS);
+    assert!(requests[1].cost.is_none());
+    assert!(requests[2..]
+        .iter()
+        .all(|request| request.cost == Some(routing::NOTHING_EXTRA)));
+    assert!(client.send_answers.lock().unwrap().is_empty());
+    let first: Value = serde_json::from_str(&client.report_bytes.lock().unwrap()[0]).unwrap();
+    assert_eq!(first["outcome"], "failed");
+    assert_eq!(first["usage"]["input_tokens"], 100);
 }
 
 #[tokio::test(start_paused = true)]

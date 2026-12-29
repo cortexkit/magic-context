@@ -29,3 +29,24 @@ pub fn refused(resets_at_ms: i64) -> ClientError {
     error.detail = Some(serde_json::to_value(reached(resets_at_ms, None)).unwrap());
     error
 }
+
+/// A stopped step can report tokens even when no step completed.
+#[cfg(test)]
+pub(super) fn stopped_step_at_limit(resets_at_ms: i64) -> RunResult {
+    use cortexkit_role_llm_runner::run::RunError;
+    let mut error = RunError::new("permanent", "the limit is reached", SPEND_LIMIT_REACHED);
+    error.detail = refused(resets_at_ms).detail;
+    let mut result = RunResult::new("r1", states::ERROR).with_error(error);
+    result.usage = Some(
+        serde_json::from_value(serde_json::json!({
+            "steps": 0, "unreported_steps": 0, "stopped_steps": 1,
+            "input_tokens": 8000,
+            "by_model": [{
+                "provider": "test", "model": "model-1", "steps": 0,
+                "unreported_steps": 0, "stopped_steps": 1, "input_tokens": 8000
+            }]
+        }))
+        .unwrap(),
+    );
+    result
+}

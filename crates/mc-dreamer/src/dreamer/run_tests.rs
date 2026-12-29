@@ -141,6 +141,7 @@ pub struct Client {
     pub(crate) ends: Mutex<VecDeque<Ends>>,
     pub selects: Mutex<Vec<SelectRequest>>,
     covered_router: bool,
+    no_cost_echo: Option<&'static str>,
     covered_runners: Vec<&'static str>,
     pub reports: Mutex<Vec<String>>,
     report_ids: Mutex<Vec<Option<String>>>,
@@ -243,6 +244,7 @@ impl Client {
             ends: Mutex::new(ends.iter().cloned().collect()),
             selects: Mutex::default(),
             covered_router: false,
+            no_cost_echo: None,
             covered_runners: Vec::new(),
             reports: Mutex::default(),
             report_ids: Mutex::default(),
@@ -907,7 +909,7 @@ impl Router for Client {
             u64::MAX,
             "test",
         );
-        if request.cost.is_some() && self.covered_router {
+        if request.cost.is_some() && self.covered_router && self.no_cost_echo != Some(*route) {
             answer = answer.with_cost(routing::NOTHING_EXTRA);
         }
         Ok(match &self.resolved_limits {
@@ -1612,6 +1614,95 @@ async fn a_covered_nightly_decision_is_cancelled_if_its_runner_cannot_use_it() {
     assert_eq!(
         *client.reports.lock().unwrap(),
         ["decision-paid cancelled", "decision-free cancelled"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paid_failure_does_not_hide_the_limit_when_nightly_selects_run_out() {
+    let reset = now_ms() + 120_000;
+    let mut client = Client::new(&[], &[Ends::Spent("bad first reply", 8_000)]);
+    client.covered_router = true;
+    client.covered_runners = vec!["rlimited", "rsecond", "rthird"];
+    *client.route_script.get_mut().unwrap() = [
+        Ok("metered/failed"),
+        Ok("metered/limited"),
+        Ok("subscription/second"),
+        Ok("local/third"),
+    ]
+    .into();
+    client.send_error_at = 2;
+    client
+        .send_errors
+        .get_mut()
+        .unwrap()
+        .extend((0..3).map(|_| crate::summary::spend_limit_fixture::refused(reset)));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    let TaskError::AccountWait {
+        wait,
+        usage: Some(usage),
+        pre_admission_no_model: false,
+    } = error
+    else {
+        panic!("expected a spending hold with the first route's usage, got {error:?}");
+    };
+    assert_eq!(wait.code, "spend_limit");
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+    assert_eq!(usage.prompt_tokens, Some(8_000));
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 4);
+    assert!(selects[1].cost.is_none());
+    assert!(selects[2..]
+        .iter()
+        .all(|request| request.cost == Some(routing::NOTHING_EXTRA)));
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        [
+            "decision-failed failed",
+            "decision-limited cancelled",
+            "decision-second cancelled",
+            "decision-third cancelled"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_nightly_selection_still_requires_the_cost_echo() {
+    let mut client = Client::new(
+        &[],
+        &[Ends::Spent("bad covered reply", 500), Ends::Reply("ok")],
+    );
+    client.covered_router = true;
+    client.covered_runners = vec!["rpaid", "rfirst", "rsecond"];
+    client.no_cost_echo = Some("local/second");
+    *client.route_script.get_mut().unwrap() =
+        [Ok("metered/paid"), Ok("local/first"), Ok("local/second")].into();
+    client
+        .send_errors
+        .get_mut()
+        .unwrap()
+        .push_back(crate::summary::spend_limit_fixture::refused(
+            now_ms() + 120_000,
+        ));
+    let error = run(&client, &job(), &Task { fits: true })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TaskError::AccountWait { wait, .. } if wait.code == "spend_limit"));
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 3);
+    assert!(selects[0].cost.is_none());
+    assert!(selects[1..]
+        .iter()
+        .all(|request| request.cost == Some(routing::NOTHING_EXTRA)));
+    assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:1.0"]);
+    assert_eq!(
+        *client.reports.lock().unwrap(),
+        [
+            "decision-paid cancelled",
+            "decision-first failed",
+            "decision-second cancelled"
+        ]
     );
 }
 

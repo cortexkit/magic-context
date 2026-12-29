@@ -31,6 +31,7 @@ enum Answer {
     /// Starts a run that a spending limit pauses.
     SpendLimited,
     RefuseSpend,
+    SpentAtLimit,
 }
 
 struct Seen {
@@ -39,26 +40,33 @@ struct Seen {
     attribution: Value,
 }
 
+#[derive(Default)]
+struct Coverage {
+    declared: bool,
+    omit_echo_on_route: Option<usize>,
+}
+
 struct Client {
     db: Arc<ContextDb>,
     routes: usize,
-    covered: bool,
+    coverage: Coverage,
     /// The context window every route reports.
     window: u64,
     sends: Mutex<Vec<Seen>>,
     reports: Mutex<Vec<ReportRequest>>,
+    selects: Mutex<Vec<SelectRequest>>,
     answers: Mutex<VecDeque<Answer>>,
-    result: Mutex<Option<String>>,
+    result: Mutex<Option<RunResult>>,
 }
 
 impl RunnerClient for Client {
     async fn decision_accounts_only(&self, runner: &SessionRef) -> bool {
         assert_eq!(runner.harness, "child-harness");
-        self.covered
+        self.coverage.declared
     }
 
     async fn child_on_spend_limit(&self, _: &Child) -> bool {
-        self.covered
+        self.coverage.declared
     }
 
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
@@ -105,7 +113,14 @@ impl RunnerClient for Client {
             .expect("unexpected extra send")
         {
             Answer::Reply(text) => {
-                *self.result.lock().unwrap() = Some(text);
+                let mut result = RunResult::new("run", states::COMPLETED);
+                // A terminal reply without usage can still fail validation.
+                result.final_message = Some(FinalMessage {
+                    ordinal: 1,
+                    mid: "answer".into(),
+                    text,
+                });
+                *self.result.lock().unwrap() = Some(result);
                 let mut active = SendReply::new(states::ACTIVE);
                 active.run_id = Some("run".into());
                 Ok(active)
@@ -127,23 +142,22 @@ impl RunnerClient for Client {
             Answer::RefuseSpend => Err(crate::summary::spend_limit_fixture::refused(
                 crate::summary::account_wait::now_ms() + 60 * 60_000,
             )),
+            Answer::SpentAtLimit => {
+                let reset = crate::summary::account_wait::now_ms() + 60 * 60_000;
+                *self.result.lock().unwrap() = Some(
+                    crate::summary::spend_limit_fixture::stopped_step_at_limit(reset),
+                );
+                Ok(SendReply::new(states::ACTIVE).with_run_id("r1"))
+            }
             Answer::Uncertain => Err(ClientError::unanswered("lost receipt")),
             Answer::Transient => Err(ClientError::refused("transient", "retry the send")),
         }
     }
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
-        let Some(text) = self.result.lock().unwrap().take() else {
+        let Some(result) = self.result.lock().unwrap().take() else {
             let reset = crate::summary::account_wait::now_ms() + 60 * 60_000;
             return Ok(crate::summary::spend_limit_fixture::paused(reset, None));
         };
-        let mut result = RunResult::new("run", states::COMPLETED);
-        // No usage: an accepted terminal reply alone is enough to count a
-        // failed validation as an attempt.
-        result.final_message = Some(FinalMessage {
-            ordinal: 1,
-            mid: "answer".into(),
-            text,
-        });
         Ok(result)
     }
     async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
@@ -153,10 +167,11 @@ impl RunnerClient for Client {
 
 impl Router for Client {
     async fn cost_nothing_extra(&self) -> bool {
-        self.covered
+        self.coverage.declared
     }
 
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
+        self.selects.lock().unwrap().push(request.clone());
         assert_eq!(request.consumer, "magic-context.summary");
         assert_eq!(request.harness.as_deref(), Some("child-harness"));
         let runners = request.runners.unwrap();
@@ -174,8 +189,10 @@ impl Router for Client {
                 let answer =
                     SelectAnswer::new(id, route, runner, self.window, 32_000, u64::MAX, "test");
                 return Ok(match request.cost {
-                    Some(cost) => answer.with_cost(cost),
-                    None => answer,
+                    Some(cost) if self.coverage.omit_echo_on_route != Some(i) => {
+                        answer.with_cost(cost)
+                    }
+                    _ => answer,
                 });
             }
         }
@@ -212,7 +229,7 @@ async fn write_stretch(
     answers: impl IntoIterator<Item = Answer>,
     rewrite: bool,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
-    write_with_coverage(window, routes, answers, rewrite, false).await
+    write_with_coverage(window, routes, answers, rewrite, Coverage::default()).await
 }
 
 async fn write_with_coverage(
@@ -220,18 +237,19 @@ async fn write_with_coverage(
     routes: usize,
     answers: impl IntoIterator<Item = Answer>,
     rewrite: bool,
-    covered: bool,
+    coverage: Coverage,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     let client = Arc::new(Client {
         db: Arc::clone(&db),
         routes,
-        covered,
+        coverage,
         window,
         answers: Mutex::new(answers.into_iter().collect()),
         sends: Mutex::new(Vec::new()),
         reports: Mutex::new(Vec::new()),
+        selects: Mutex::new(Vec::new()),
         result: Mutex::new(None),
     });
     let writer = Background::new(client.clone(), db.path.clone(), db.message_index.clone());
@@ -303,7 +321,10 @@ async fn the_day_writer_can_use_a_covered_sign_in_on_the_same_model() {
         1,
         [Answer::RefuseSpend, forms("5000-6000", "title")],
         false,
-        true,
+        Coverage {
+            declared: true,
+            omit_echo_on_route: None,
+        },
     )
     .await;
     assert!(matches!(outcome, WriteOutcome::Written(text) if text.model == "test/model-1"));
@@ -314,6 +335,54 @@ async fn the_day_writer_can_use_a_covered_sign_in_on_the_same_model() {
         sends[1].request.route_decision_id.as_deref(),
         Some("covered-1")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tokens_from_a_stopped_day_writer_step_prevent_a_cost_switch() {
+    let (_, client, _dir) = write_with_coverage(
+        400_000,
+        1,
+        [Answer::SpentAtLimit],
+        false,
+        Coverage {
+            declared: true,
+            omit_echo_on_route: None,
+        },
+    )
+    .await;
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 2);
+    assert!(selects[1].cost.is_none());
+    assert_eq!(selects[1].exclude.as_ref().unwrap(), &["test/model-1"]);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    let reports = client.reports.lock().unwrap();
+    assert_eq!(reports[0].usage.as_ref().unwrap().input_tokens, Some(8000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_day_writer_selection_still_requires_the_cost_echo() {
+    let (outcome, client, _dir) = write_with_coverage(
+        400_000,
+        2,
+        [Answer::RefuseSpend, forms("5000-6001", "invalid")],
+        false,
+        Coverage {
+            declared: true,
+            omit_echo_on_route: Some(2),
+        },
+    )
+    .await;
+    assert!(matches!(outcome, WriteOutcome::FailedAttempt));
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 3);
+    assert!(selects[0].cost.is_none());
+    assert!(selects[1..]
+        .iter()
+        .all(|request| request.cost == Some(routing::NOTHING_EXTRA)));
+    assert_eq!(client.sends.lock().unwrap().len(), 2);
+    let reports = client.reports.lock().unwrap();
+    assert_eq!(reports.last().unwrap().decision_id, "covered-2");
+    assert_eq!(reports.last().unwrap().outcome, Outcome::Cancelled);
 }
 
 fn forms(first: &str, last: &str) -> Answer {
