@@ -258,7 +258,7 @@ impl Session {
         if !self.short_of_numbers_floor() {
             return None;
         }
-        if !self.summary_way().agents() {
+        if !self.summary_way().available() {
             return Some(None);
         }
         let floor = self.numbers_floor()?;

@@ -2,6 +2,8 @@ use super::*;
 use crate::client::{Child, ClientError};
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
 
+#[path = "user_commands_wrapup_own_app_tests.rs"]
+mod own_app;
 #[path = "wrapup_timer_tests.rs"]
 mod retry;
 
@@ -16,6 +18,7 @@ struct Trace {
     retry: Option<Arc<retry::Script>>,
     fleet: Mutex<Option<Value>>,
     fleet_reads: std::sync::atomic::AtomicUsize,
+    app: Option<mc_ports::own_app::test_support::Owner>,
 }
 
 struct SummaryClient(Arc<Trace>);
@@ -69,6 +72,21 @@ async fn wrapup_bring_up_reuses_the_workers_transcript_read_wait() {
 }
 
 impl RunnerClient for SummaryClient {
+    async fn own_app_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<Value, ClientError> {
+        self.0
+            .app
+            .as_ref()
+            .expect("a managed summary never calls the app")
+            .own_app_call(method, params, timeout, check)
+            .await
+    }
+
     async fn read(
         &self,
         session: &SessionRef,

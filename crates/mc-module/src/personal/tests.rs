@@ -243,7 +243,7 @@ async fn personal_setup_never_enters_child_scope_bookkeeping() {
             assert!(session.wrapup_retry_deadline().is_none());
             assert_eq!(
                 session.wrapup_preview(&settings, 0).reason.as_deref(),
-                Some("summarizer_disabled")
+                Some("nothing_to_summarize")
             );
         }
     }

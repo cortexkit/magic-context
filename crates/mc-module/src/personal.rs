@@ -37,6 +37,10 @@ impl Way {
     pub(crate) fn agents(self) -> bool {
         self == Self::Agents
     }
+
+    pub(crate) fn available(self) -> bool {
+        self != Self::Unavailable
+    }
 }
 
 /// A provider cannot register a child under another module's personal scope.

@@ -115,7 +115,7 @@ impl Session {
         settings: &Settings,
         refused: bool,
     ) -> Option<run::Request> {
-        if !self.management.managed() || !self.summary_way().agents() {
+        if !self.management.managed() || !self.summary_way().available() {
             return None;
         }
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
@@ -702,7 +702,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
-        self.summary_way().agents().then_some(())?;
+        self.summary_way().available().then_some(())?;
         if self.payer_gate() == Some(crate::summary::payer::Gate::Setup) {
             if let Some(db) = &self.db {
                 crate::summary::follow::clear_payer_gate(db, &self.key);
@@ -716,11 +716,14 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
-        self.summary_way().agents().then_some(())?;
+        let way = self.summary_way();
+        way.available().then_some(())?;
         if !self.management.managed() {
             return None;
         }
-        if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
+        if way == crate::personal::Way::OwnApp {
+            self.restart_follow_for(settings, stops)
+        } else if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
             self.wake_payer_follow(settings, stops, false).await
         } else {
             self.restart_follow(settings, stops)
@@ -733,7 +736,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
-        self.summary_way().agents().then_some(())?;
+        self.summary_way().available().then_some(())?;
         if matches!(
             self.payer_gate(),
             Some(crate::summary::payer::Gate::Resting | crate::summary::payer::Gate::Setup)
@@ -1817,7 +1820,7 @@ impl Session {
         settings: &Settings,
         continuation: run::Continuation,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
-        self.summary_way().agents().then_some(())?;
+        self.summary_way().available().then_some(())?;
         Some(crate::summary::two_pass::turn_two::Job {
             owner: self.key.clone(),
             project: self.writable_memory_level()?,
@@ -1840,7 +1843,7 @@ impl Session {
         settings: &Settings,
         payer_wake: bool,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
-        self.summary_way().agents().then_some(())?;
+        self.summary_way().available().then_some(())?;
         if !self.management.managed() {
             return None;
         }

@@ -738,7 +738,11 @@ async fn a_summarizer_run_counts_for_its_session_until_its_result_is_handled() {
     f.module
         .send(
             &f.key,
-            Job::SummaryFinished(Box::new(Err("the summarizer stopped".into())), counted),
+            Job::SummaryFinished(
+                Box::new(Err("the summarizer stopped".into())),
+                counted,
+                None,
+            ),
         )
         .unwrap();
     f.module.idle(&f.key).await.unwrap();

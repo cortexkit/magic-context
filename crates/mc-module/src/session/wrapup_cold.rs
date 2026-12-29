@@ -105,7 +105,7 @@ pub(crate) fn cold_wrapup_preview(
         .chat_scope
         .as_ref()
         .is_some_and(|scope| scope.personal);
-    let reason = (!crate::personal::way(personal, crate::personal::Work::Summary).agents()
+    let reason = (!crate::personal::way(personal, crate::personal::Work::Summary).available()
         || !summarizer_on(saved))
     .then_some("summarizer_disabled");
     let mut preview = Preview::new(
