@@ -2350,6 +2350,7 @@ const TEMPLATE_DATA = [
 "ck-mc: session: search index stops at a gap in the messages",
 "ck-mc: session: skipping undecodable state during migration",
 "ck-mc: session: updating the background search index failed",
+"ck-mc: turn two: ignoring a payer wake after the rest ended",
 "committed revert tag cleanup skipped: host database changed",
 "compartment agent: failed to remove historian response dump",
 "historian publish skipped: compartment lease no longer held",
