@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
 import { stringify as stringifyJsonc } from "comment-json";
+import { findNodeAtLocation, parseTree } from "jsonc-parser/lib/esm/main.js";
 import type { PluginEntryResult } from "../adapters/types";
 import { writeFileAtomic } from "../lib/atomic-write";
 import {
@@ -13,6 +14,7 @@ import {
     assertJsoncConfigsParseable,
     editableChild,
     readJsoncConfigForUpdate,
+    readJsoncTextForEdit,
     readMagicContextConfigForSetup,
 } from "../lib/jsonc-config";
 import { pickModel } from "../lib/model-picker";
@@ -57,6 +59,7 @@ export interface PiCompatibleSetupHost {
     versionWarning?: (version: string, minimum: string) => string;
     /** Convert this host's model selector to the shared canonical config form. */
     modelRefToCanonical?: (ref: string) => string;
+    modelConfigHarness?: "pi" | "omp";
     ensurePluginEntry: (settingsPath: string) => Promise<PluginEntryResult>;
     beforeWrite?: (options: {
         binaryPath: string;
@@ -214,6 +217,55 @@ export function removePiSettingsPackage(
     return true;
 }
 
+function ompModelBlock(agent: Record<string, unknown>): Record<string, unknown> {
+    // OMP stops inheriting the entire Pi block as soon as its own exists.
+    // Copy first so a model choice does not discard fallbacks or task overrides.
+    if (agent.omp == null && agent.pi && typeof agent.pi === "object" && !Array.isArray(agent.pi)) {
+        agent.omp = structuredClone(agent.pi);
+    }
+    return editableChild(agent, "omp");
+}
+
+function setOmpPrimary(
+    block: Record<string, unknown>,
+    model: string,
+    thinkingLevel?: string,
+): void {
+    const previous = block.model;
+    if (previous && typeof previous === "object" && !Array.isArray(previous)) {
+        const entry = editableChild(block, "model");
+        entry.model = model;
+        if (thinkingLevel) entry.thinking_level = thinkingLevel;
+    } else {
+        block.model = model;
+    }
+    if (thinkingLevel) block.thinking_level = thinkingLevel;
+}
+
+function retainPiBlocks(original: string, updated: string): string {
+    const before = parseTree(original, undefined, { allowTrailingComma: true });
+    const after = parseTree(updated, undefined, { allowTrailingComma: true });
+    if (!before || !after) return updated;
+    const edits = ["historian", "dreamer"].flatMap((key) => {
+        const old = findNodeAtLocation(before, [key, "pi"])?.parent;
+        const next = findNodeAtLocation(after, [key, "pi"])?.parent;
+        if (!old || !next) return [];
+        return [
+            {
+                offset: next.offset,
+                length: next.length,
+                text: original.slice(old.offset, old.offset + old.length),
+            },
+        ];
+    });
+    // Serializing the shared file normally reflows inline JSONC. Restore the
+    // original Pi properties, including the whitespace and comments inside them.
+    for (const { offset, length, text } of edits.sort((a, b) => b.offset - a.offset)) {
+        updated = updated.slice(0, offset) + text + updated.slice(offset + length);
+    }
+    return updated;
+}
+
 export function writeMagicContextConfig(
     configPath: string,
     options: {
@@ -225,9 +277,12 @@ export function writeMagicContextConfig(
         dreamerTasks?: Record<string, { schedule: string }>;
         embedding: EmbeddingChoice;
         modelRefToCanonical?: (ref: string) => string;
+        modelConfigHarness?: "pi" | "omp";
     },
 ): void {
     const config = readMagicContextConfigForSetup(configPath);
+    const isOmp = options.modelConfigHarness === "omp";
+    const original = isOmp && existsSync(configPath) ? readJsoncTextForEdit(configPath) : undefined;
     ensureDir(dirname(configPath));
 
     if (!config.$schema) {
@@ -240,19 +295,30 @@ export function writeMagicContextConfig(
     // are edited in place so the comments comment-json attached to them are
     // written back unchanged.
     const toCanonical = options.modelRefToCanonical ?? piModelRefToCanonical;
-    const piHistorian = editableChild(editableChild(config, "historian"), "pi");
-    piHistorian.model = toCanonical(options.historianModel);
-    if (options.historianThinkingLevel) {
-        piHistorian.thinking_level = options.historianThinkingLevel;
+    const historian = editableChild(config, "historian");
+    if (isOmp) {
+        setOmpPrimary(
+            ompModelBlock(historian),
+            toCanonical(options.historianModel),
+            options.historianThinkingLevel,
+        );
     } else {
-        delete piHistorian.thinking_level;
+        const piHistorian = editableChild(historian, "pi");
+        piHistorian.model = toCanonical(options.historianModel);
+        if (options.historianThinkingLevel) {
+            piHistorian.thinking_level = options.historianThinkingLevel;
+        } else {
+            delete piHistorian.thinking_level;
+        }
     }
 
     const dreamer = editableChild(config, "dreamer");
     if (options.dreamerEnabled) {
         delete dreamer.disable;
         if (options.dreamerModel) {
-            editableChild(dreamer, "pi").model = toCanonical(options.dreamerModel);
+            const model = toCanonical(options.dreamerModel);
+            if (isOmp) setOmpPrimary(ompModelBlock(dreamer), model);
+            else editableChild(dreamer, "pi").model = model;
         }
         // Dreamer schedules are harness-independent and remain at dreamer.tasks.
         // Only write explicit wizard overrides so an existing harness's schedule
@@ -265,7 +331,12 @@ export function writeMagicContextConfig(
     }
 
     Object.assign(editableChild(config, "embedding"), options.embedding);
-    writeFileAtomic(configPath, `${stringifyJsonc(config, null, 2)}\n`, { ownerOnly: true });
+    const updated = `${stringifyJsonc(config, null, 2)}\n`;
+    writeFileAtomic(
+        configPath,
+        original ? original.bom + retainPiBlocks(original.text, updated) : updated,
+        { ownerOnly: true },
+    );
 }
 
 async function chooseEmbedding(prompts: PromptIO): Promise<EmbeddingChoice> {
@@ -461,6 +532,7 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<number> {
                 dreamerTasks,
                 embedding,
                 modelRefToCanonical: host.modelRefToCanonical,
+                modelConfigHarness: host.modelConfigHarness,
             });
             prompts.log.success(`Config written to ${configPath}`);
         }

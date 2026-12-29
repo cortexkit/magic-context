@@ -77,6 +77,7 @@ function createOmpHost(deps: OmpSetupDeps): PiCompatibleSetupHost {
             `OMP ${version} is older than the tested minimum ${minimum}. ` +
             "Upgrade with `omp update` before enabling Magic Context.",
         modelRefToCanonical: ompModelRefToCanonical,
+        modelConfigHarness: "omp",
         ensurePluginEntry: async () => new OmpAdapter(adapterDeps).ensurePluginEntry(),
         beforeWrite: async ({ binaryPath, cwd, prompts, dryRun, configureHost }) => {
             if (!configureHost && !new OmpAdapter(adapterDeps).hasPluginEntry()) {

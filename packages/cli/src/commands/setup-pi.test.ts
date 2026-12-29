@@ -2,9 +2,14 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+    resolveDreamerTaskModel,
+    resolveHistorianModel,
+} from "@magic-context/core/shared/model-resolution";
 import { parse as parseJsonc } from "comment-json";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import type { PromptIO, PromptSpinner, SelectOption } from "../lib/prompts";
+import { runSetup as runOmpSetup } from "./setup-omp";
 import {
     removePiSettingsPackage,
     runSetup,
@@ -142,6 +147,82 @@ describe("Pi settings rollback", () => {
 });
 
 describe("setup-pi per-harness config", () => {
+    it.each([
+        "inherited",
+        "existing",
+        "legacy",
+    ])("sets OMP models without changing Pi settings (%s config)", async (kind) => {
+        const hasOmp = kind === "existing";
+        const root = makeTempRoot();
+        const agentDir = join(root, "agent");
+        setConfigEnv(root, agentDir);
+        const path = join(root, "magic-context.jsonc");
+        const piHistorian =
+            '"pi" : { "model": { "model":"test/pi", "thinking_level":"high" }, /* keep */ "fallback_models":["test/pi-hist-backup"] }';
+        const piDreamer =
+            '"pi": {"model":{"model":"test/pi","thinking_level":"low"},"fallback_models":["test/pi-dream-backup"],"tasks":{"verify":{"model":"test/pi-verify","timeout_minutes":7}}}';
+        const ompHistorian =
+            ', "omp": {"model":"test/old","fallback_models":["test/omp-hist-backup"]}';
+        const ompDreamer =
+            ', "omp": {"model":"test/old","fallback_models":["test/omp-dream-backup"],"tasks":{"verify":{"model":"test/omp-verify","timeout_minutes":9}}}';
+        writeFileSync(
+            path,
+            kind === "legacy"
+                ? '{"historian":{"model":"test/pi","thinking_level":"high","fallback_models":["test/pi-hist-backup"]},"dreamer":{"model":"test/pi","thinking_level":"low","fallback_models":["test/pi-dream-backup"],"tasks":{"verify":{"model":"test/pi-verify","timeout_minutes":7}}}}\n'
+                : `{"historian":{${piHistorian}${hasOmp ? ompHistorian : ""}},"dreamer":{${piDreamer}${hasOmp ? ompDreamer : ""}}}\n`,
+        );
+
+        const detectBinary = () => ({ path: join(root, "bin", "omp"), source: "path" as const });
+        const env: SetupEnvironment = {
+            detectPiBinary: detectBinary,
+            getPiVersion: () => "17.1.7",
+            getAvailableModels: () => ["test/selected"],
+            paths: {
+                getPiAgentConfigDir: () => agentDir,
+                getPiUserConfigPath: () => path,
+                getPiUserExtensionsPath: () => join(agentDir, "plugins.lock"),
+            },
+        };
+        const code = await runOmpSetup({
+            env,
+            prompts: new MockPrompts({ confirms: [false, true, true] }),
+            deps: { detectOmpBinary: detectBinary, listOmpPlugins: () => [] },
+        });
+        expect(code).toBe(0);
+        const text = readFileSync(path, "utf-8");
+        const config = parseJsonc(text);
+        const oldHost = hasOmp ? "omp" : "pi";
+        const historian = resolveHistorianModel(config, "omp");
+        expect(historian.primary?.model).toBe("test/selected");
+        expect(historian.primary?.qualifier).toBe(hasOmp ? undefined : "high");
+        expect(historian.fallbacks.map((entry) => entry.model)).toEqual([
+            `test/${oldHost}-hist-backup`,
+        ]);
+        const curate = resolveDreamerTaskModel({ config, harness: "omp", task: "curate" });
+        expect(curate.primary?.model).toBe("test/selected");
+        expect(curate.primary?.qualifier).toBe(hasOmp ? undefined : "low");
+        expect(curate.fallbacks.map((entry) => entry.model)).toEqual([
+            `test/${oldHost}-dream-backup`,
+        ]);
+        const verify = resolveDreamerTaskModel({ config, harness: "omp", task: "verify" });
+        expect(verify.primary?.model).toBe(`test/${oldHost}-verify`);
+        expect(verify.timeoutMinutes).toBe(hasOmp ? 9 : 7);
+        if (kind === "legacy") {
+            const pi = resolveHistorianModel(config, "pi");
+            expect(pi.primary).toMatchObject({ model: "test/pi", qualifier: "high" });
+            expect(pi.fallbacks.map((entry) => entry.model)).toEqual(["test/pi-hist-backup"]);
+            const piVerify = resolveDreamerTaskModel({ config, harness: "pi", task: "verify" });
+            expect(piVerify.primary).toMatchObject({ model: "test/pi-verify", qualifier: "low" });
+            expect(piVerify.timeoutMinutes).toBe(7);
+            expect(piVerify.fallbacks.map((entry) => entry.model)).toEqual([
+                "test/pi-dream-backup",
+            ]);
+        } else {
+            expect(text).toContain(piHistorian);
+            expect(text).toContain(piDreamer);
+        }
+    });
+
     it("migrates flat fields through the shared raw loader before writing Pi choices", () => {
         const path = join(makeTempRoot(), "magic-context.jsonc");
         writeFileSync(
