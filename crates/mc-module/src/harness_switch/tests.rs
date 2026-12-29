@@ -1373,7 +1373,7 @@ async fn the_recorded_samples_are_what_the_code_answers() {
     let fixture = Fixture::new();
     let slow = forward("switch-10");
     assert_eq!(settle(&fixture, MOVE_CHECK, &slow).await, Ok(ok_check()));
-    let (reached, release) = stop_worker_save(destination());
+    let (reached, release) = fixture.module.stop_worker_save(&destination());
     fixture
         .module
         .setup(route(destination()), setup_request())
@@ -1692,23 +1692,6 @@ where
     }
 }
 
-/// Stop the next end-of-job save of `chat`'s worker; the first receiver
-/// fires when the worker got there, the sender lets it go on.
-fn stop_worker_save(
-    chat: SessionRef,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    let (reached, here) = tokio::sync::oneshot::channel();
-    let (release, until) = tokio::sync::oneshot::channel();
-    crate::module::BEFORE_WORKER_SAVE
-        .lock()
-        .unwrap()
-        .push((chat, reached, until));
-    (here, release)
-}
-
 /// Regression test: a worker save that comes after the
 /// mover saved the new chat's state must not erase the move's saved reply.
 /// The save goes through the store that serves chats, as a worker's does.
@@ -1758,7 +1741,7 @@ async fn a_move_waits_for_a_running_destination_job_and_then_refuses_the_occupie
         fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let (reached, release) = stop_worker_save(destination());
+    let (reached, release) = fixture.module.stop_worker_save(&destination());
     fixture
         .module
         .setup(route(destination()), setup_request())
@@ -1837,7 +1820,7 @@ async fn a_move_refuses_when_a_job_does_not_finish_in_time() {
         settle(&fixture, MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let (reached, release) = stop_worker_save(destination());
+    let (reached, release) = fixture.module.stop_worker_save(&destination());
     fixture
         .module
         .setup(route(destination()), setup_request())
@@ -2420,7 +2403,7 @@ async fn closing_1205_a_worker_started_while_the_move_waits_outlives_the_move() 
         fixture.settle(MOVE_CHECK, &forward("s1")).await,
         Ok(ok_check())
     );
-    let (reached, release) = stop_worker_save(source());
+    let (reached, release) = fixture.module.stop_worker_save(&source());
     let busy = fixture.module.clone();
     let _busy = tokio::spawn(async move {
         busy.tool_at(
@@ -2511,7 +2494,7 @@ async fn a_move_refuses_when_workers_keep_starting_until_the_budget_ends() {
 async fn a_worker_whose_save_is_fenced_stops_and_leaves_no_slot() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new();
-    let (reached, release) = stop_worker_save(source());
+    let (reached, release) = fixture.module.stop_worker_save(&source());
     let busy = fixture.module.clone();
     let job = tokio::spawn(async move {
         busy.tool_at(

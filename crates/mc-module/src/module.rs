@@ -217,6 +217,11 @@ struct Inner<C> {
     wrapup_retries_run: Mutex<Vec<SessionRef>>,
     #[cfg(test)]
     worker_stretches_quiet: std::sync::atomic::AtomicBool,
+    /// Gates of this module's workers only: tests that run at the same time
+    /// use the same chat ids, so one list for all would stop another test's
+    /// worker.
+    #[cfg(test)]
+    before_worker_save: Mutex<Vec<WorkerSaveGate>>,
 }
 
 #[derive(Default)]
@@ -633,6 +638,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 wrapup_retries_run: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 worker_stretches_quiet: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                before_worker_save: Mutex::default(),
             }),
             stretch_lifetime: Some(Arc::new(stretch_lifetime)),
         };
@@ -2225,7 +2232,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let mut marks_saved = false;
                 if let Some(session) = session.as_mut().filter(|_| marks_before_switch) {
                     #[cfg(test)]
-                    wait_before_worker_save(&held_key).await;
+                    wait_before_worker_save(&inner.before_worker_save, &held_key).await;
                     session.refresh_witness();
                     marks_saved = checkpoint_after_worker_job(session, &mut saved);
                 }
@@ -2264,7 +2271,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 // A tools-only session has nothing to keep across a restart.
                 #[cfg(test)]
                 if !marks_before_switch {
-                    wait_before_worker_save(&held_key).await;
+                    wait_before_worker_save(&inner.before_worker_save, &held_key).await;
                 }
                 if let Some(session) = session.as_mut() {
                     session.refresh_witness();
@@ -2379,13 +2386,28 @@ pub(crate) static WHILE_QUIESCING: std::sync::Mutex<Option<QuiesceHook>> =
 type WorkerSaveGate = (SessionRef, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(test)]
-pub(crate) static BEFORE_WORKER_SAVE: std::sync::Mutex<Vec<WorkerSaveGate>> =
-    std::sync::Mutex::new(Vec::new());
+impl<C> Module<C> {
+    /// Stop the next end-of-job save of `chat`'s worker: the receiver fires
+    /// when the worker got there, the sender lets it go on.
+    pub(crate) fn stop_worker_save(
+        &self,
+        chat: &SessionRef,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, here) = oneshot::channel();
+        let (release, until) = oneshot::channel();
+        self.inner
+            .before_worker_save
+            .lock()
+            .unwrap()
+            .push((chat.clone(), reached, until));
+        (here, release)
+    }
+}
 
 #[cfg(test)]
-async fn wait_before_worker_save(held_key: &SessionRef) {
+async fn wait_before_worker_save(gates: &Mutex<Vec<WorkerSaveGate>>, held_key: &SessionRef) {
     let hook = {
-        let mut hooks = BEFORE_WORKER_SAVE.lock().unwrap();
+        let mut hooks = gates.lock().unwrap();
         hooks
             .iter()
             .position(|(key, ..)| key == held_key)

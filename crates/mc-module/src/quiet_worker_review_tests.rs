@@ -98,25 +98,12 @@ async fn quiet_worker_is_released_after_its_app_checkpoint_retries_the_save() {
         let db = fail_durable_checkpoint(&f);
         f.notice(3, Some(text(5, "new message")), Some(3_000)).await;
         // Drain the index without flushing the snapshot that must retry on its timer.
-        // A finished index sends the worker one more job, so go around twice.
-        // Any job left over would save the state once the write works again,
-        // before the app's timer does.
+        f.module.search_idle(f.key()).await.unwrap();
         let worker = f.running_worker().unwrap();
-        for _ in 0..2 {
-            f.module.search_idle(f.key()).await.unwrap();
-            let (reply, answer) = oneshot::channel();
-            worker.send(Job::Recent { budget: 100, reply }).unwrap();
-            answer.await.unwrap().unwrap();
-        }
         assert_eq!(saved_prompt_size(&f), Some(2_000));
         db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
 
-        let (reached, here) = oneshot::channel();
-        let (release, until) = oneshot::channel();
-        crate::module::BEFORE_WORKER_SAVE
-            .lock()
-            .unwrap()
-            .push((f.key().clone(), reached, until));
+        let (here, release) = f.module.stop_worker_save(f.key());
         tokio::time::advance(Duration::from_secs(61)).await;
         here.await
             .expect("the app timer reached the worker's checkpoint");
@@ -141,6 +128,24 @@ async fn quiet_worker_is_released_after_its_app_checkpoint_retries_the_save() {
         );
     })
     .await;
+}
+
+/// A test that stops a worker before its save must get its own worker, not
+/// that of a test beside it whose chat has the same id.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_save_is_the_one_of_its_own_module() {
+    let f = Fixture::new("worker", false).await;
+    let beside = Fixture::new("worker", false).await;
+    assert_eq!(f.key(), beside.key());
+    let (mut here, release) = f.module.stop_worker_save(f.key());
+    drop(release);
+    beside.notice(1, None, Some(2_000)).await;
+    assert!(
+        here.try_recv().is_err(),
+        "another module's worker was stopped"
+    );
+    f.notice(1, None, Some(2_000)).await;
+    assert!(here.try_recv().is_ok());
 }
 
 #[tokio::test(start_paused = true)]

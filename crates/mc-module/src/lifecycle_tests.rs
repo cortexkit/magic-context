@@ -2903,13 +2903,7 @@ async fn changed_transcript_marks_are_saved_before_the_tool_replies() {
         ),
     ] {
         let before = load();
-        let (reached, here) = tokio::sync::oneshot::channel();
-        let (release, until) = tokio::sync::oneshot::channel();
-        crate::module::BEFORE_WORKER_SAVE.lock().unwrap().push((
-            route.session.clone(),
-            reached,
-            until,
-        ));
+        let (here, release) = module.stop_worker_save(&route.session);
         let call = module.tool(&route, name, input.clone());
         tokio::pin!(call);
         let early = tokio::select! {
@@ -2934,13 +2928,7 @@ async fn changed_transcript_marks_are_saved_before_the_tool_replies() {
             assert!(after.pending_keep.unwrap().contains(&key));
         }
 
-        let (reached, here) = tokio::sync::oneshot::channel();
-        let (release, until) = tokio::sync::oneshot::channel();
-        crate::module::BEFORE_WORKER_SAVE.lock().unwrap().push((
-            route.session.clone(),
-            reached,
-            until,
-        ));
+        let (here, release) = module.stop_worker_save(&route.session);
         let repeat = module.tool(&route, name, input);
         tokio::pin!(repeat);
         let reply = tokio::select! {
