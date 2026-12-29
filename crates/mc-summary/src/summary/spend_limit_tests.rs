@@ -305,10 +305,12 @@ async fn exhausted_key_keeps_other_paid_keys_out_across_quota_reset_and_restart(
         if at > NOW + HOUR {
             *client.spend_status.lock().unwrap() = Some(key_room(reset, 10));
         }
-        assert!(matches!(
-            try_with_store(&client, &db, &job, at).await,
-            Err(SummaryError::AccountWait(_))
-        ));
+        let Err(SummaryError::AccountWait(wait)) = try_with_store(&client, &db, &job, at).await
+        else {
+            panic!("expected a spending wait");
+        };
+        // The person is shown when the limit starts anew, not the next try.
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
         assert_eq!(selected_costs(&client), [Some("nothing_extra")]);
         assert_eq!(*client.sends.lock().unwrap(), 0);
         assert_eq!(*client.spend_status_calls.lock().unwrap(), questions);
@@ -391,6 +393,32 @@ async fn restarting_only_treats_a_readable_missing_declaration_as_ordinary_routi
         try_with_store(&client, &db, &job, NOW + 2 * MINUTE).await,
         Ok(true)
     );
+    assert_eq!(selected_costs(&client), [None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restriction_that_cannot_be_saved_waits_instead_of_being_lost() {
+    use account_wait_send_tests::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER no_restriction BEFORE INSERT ON context_store_meta
+             WHEN NEW.key GLOB 'ck_mc_spend_restriction:*'
+             BEGIN SELECT RAISE(FAIL, 'the test refuses this write'); END;",
+        )
+    })
+    .unwrap();
+    let job = account_wait_send_tests::job();
+    let reset = NOW + 9 * HOUR;
+    let client = covered_summary(vec![
+        Answer::RefuseKeySpend { reset, room: 10 },
+        Answer::Completed,
+    ]);
+    let Err(SummaryError::AccountWait(wait)) = try_with_store(&client, &db, &job, NOW).await else {
+        panic!("expected a spending wait");
+    };
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
     assert_eq!(selected_costs(&client), [None]);
 }
 

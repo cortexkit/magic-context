@@ -77,6 +77,38 @@ fn only_successful_task_settlement_with_accepted_model_work_removes_the_restrict
 }
 
 #[test]
+fn a_finished_one_time_task_removes_its_spending_restriction() {
+    use mc_db::spend_restrictions::{Key, Limit, Record};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = OwnerKey::project("pj-a");
+    let task = crate::dreamer::tasks::lift_workspace::KIND;
+    let start = local(10, 4);
+    let key = Key::nightly(&owner.level, &owner.owner_id, task);
+    let record = Record {
+        limit: Limit {
+            scope: "overall".into(),
+            id: None,
+            period: "day".into(),
+            resets_at_ms: (start + HOUR) as u64,
+            room_nanos: 0,
+        },
+        asked_at_ms: Some(start),
+    };
+    key.save(&db, &record, start).unwrap();
+    let end = RunEnd {
+        outcome: "applied".into(),
+        batches: vec![json!({"child": "a-completed-batch"})],
+        ..RunEnd::default()
+    };
+    db.with_connection(|conn| {
+        let run = start_run(conn, &owner, task, task, "test", start).unwrap();
+        finish_once(conn, &owner, task, "workspace", run, &end, start).unwrap();
+    });
+    assert!(key.get(&db).unwrap().is_none());
+}
+
+#[test]
 fn finishing_after_a_clock_setback_does_not_repeat_the_scheduled_slot() {
     let mut conn = ContextDb::fresh_in_memory();
     let owner = OwnerKey::project("pj-a");

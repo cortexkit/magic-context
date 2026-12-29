@@ -90,3 +90,24 @@ fn only_definite_absence_releases_without_a_readable_status() {
     }));
     assert!(Status::TrackerAbsent.releases(&limit));
 }
+
+/// A refused run can be larger than the whole limit. The default for all
+/// agents then gives no more room than before, although nothing is spent.
+#[test]
+fn an_agent_without_a_row_has_the_default_limit() {
+    let reply = |default: Value| {
+        Status::Reply(json!({
+            "overall": {"day": {"resets_at_ms": 100, "priced_nanos": 0, "held_nanos": 0, "estimated_nanos": 0}},
+            "alfonso": {},
+            "alfonso_default": default,
+        }))
+    };
+    let limit = Limit {
+        scope: "alfonso".into(),
+        ..project()
+    };
+    assert!(!reply(json!({"day_nanos": 2})).releases(&limit));
+    assert!(reply(json!({"day_nanos": 3})).releases(&limit));
+    assert!(reply(json!({"month_nanos": 2})).releases(&limit));
+    assert!(!reply(json!({"day_nanos": "3"})).releases(&limit));
+}

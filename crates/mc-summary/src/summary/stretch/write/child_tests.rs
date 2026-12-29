@@ -363,7 +363,12 @@ async fn a_stretch_first_selects_at_no_extra_cost_after_reopening_the_store() {
         },
     )
     .await;
-    assert!(matches!(outcome, WriteOutcome::SpendHold { .. }));
+    let WriteOutcome::SpendHold { until_ms } = outcome else {
+        panic!("expected a spending wait");
+    };
+    // The limit starts anew an hour after the refusal, and the next try is then.
+    let wait = until_ms - crate::summary::account_wait::now_ms();
+    assert!((50 * 60_000..=60 * 60_000).contains(&wait), "{wait}");
     drop(client);
     let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
     let (outcome, client) = write_on_db(
