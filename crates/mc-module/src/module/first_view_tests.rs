@@ -559,7 +559,7 @@ async fn fork_discards_a_first_view_that_is_still_refused_on_the_third_offer() {
                 .read_state(&route.session)
                 .unwrap()
                 .unwrap()
-                .fork_view
+                .prepared_view
                 .unwrap()
                 .tries,
             1
@@ -584,7 +584,7 @@ async fn fork_discards_a_first_view_that_is_still_refused_on_the_third_offer() {
                 .read_state(&route.session)
                 .unwrap()
                 .unwrap()
-                .fork_view
+                .prepared_view
                 .is_none(),
             "a refusal on the third offer must release the fork-specific view"
         );
