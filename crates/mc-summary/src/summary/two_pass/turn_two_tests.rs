@@ -490,7 +490,7 @@ async fn only_lost_facts_cannot_start_a_second_turn_but_can_ride_with_other_fact
     for (other, selected) in [
         (None, vec![]),
         (Some("new"), vec![3, 1, 2]),
-        (Some("revoked"), vec![1, 2]),
+        (Some("revoked"), vec![2, 1]),
     ] {
         let (_dir, db, mut job) = store_with_candidates();
         job.continuation.publication_id.push_str("-next");

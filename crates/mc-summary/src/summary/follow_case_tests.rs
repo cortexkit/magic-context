@@ -47,7 +47,9 @@ async fn lowering_a_lost_gate_keeps_the_memory_boundary_even_if_the_write_fails(
     let runner = Runner::new(End::Completed);
     send_and_stop(&runner, &db, &job).await;
     let sql = |sql: &str| db.with_connection(|conn| conn.execute_batch(sql)).unwrap();
-    sql("UPDATE memory_stage_attempts SET state = 'sending' WHERE stage = 'turn_one'");
+    sql("UPDATE memory_stage_attempts
+         SET state = 'sending', request_json = json_set(request_json, '$.newestAtSend', 6)
+         WHERE stage = 'turn_one'");
     read_at_start(&db);
     let bound = |newest| {
         Some(Gate::Lost {
@@ -55,7 +57,7 @@ async fn lowering_a_lost_gate_keeps_the_memory_boundary_even_if_the_write_fails(
             by_person: false,
         })
     };
-    assert_eq!(payer_gate(&db, &job.session), bound(job.newest_at_send));
+    assert_eq!(payer_gate(&db, &job.session), bound(6));
     let save = lower_lost_gate(&db, &job.session, 3).unwrap();
     assert_eq!(payer_gate(&db, &job.session), bound(2));
     save.await.unwrap();

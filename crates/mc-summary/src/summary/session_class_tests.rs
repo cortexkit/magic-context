@@ -3,6 +3,7 @@ use crate::client::ClientError;
 use crate::runner_capabilities::SessionRetention;
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
+use cortexkit_role_llm_runner::run::FinalMessage;
 use cortexkit_role_llm_runner::send::SendReply;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -14,7 +15,7 @@ pub struct Client {
     /// Declares `session_retention` with these limits when set.
     pub retention: Option<SessionRetention>,
     pub sends: Mutex<Vec<(Child, SendRequest)>>,
-    /// The text every run ends with; none when unset.
+    /// The text every run ends with; empty when unset.
     pub reply: Option<String>,
     /// Entorhinal's answer to every read, as the reply's JSON; none when
     /// unset, as without Entorhinal.
@@ -84,16 +85,13 @@ impl RunnerClient for Client {
         Ok(reply)
     }
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
-        let mut result = RunResult::new("run", states::COMPLETED);
-        if let Some(text) = &self.reply {
-            result.final_message = Some(
-                serde_json::from_value(
-                    serde_json::json!({"ordinal": 2, "mid": "m2", "text": text}),
-                )
-                .expect("a final message"),
-            );
-        }
-        Ok(result)
+        Ok(
+            RunResult::new("run", states::COMPLETED).with_final_message(FinalMessage {
+                ordinal: 2,
+                mid: "m2".into(),
+                text: self.reply.clone().unwrap_or_default(),
+            }),
+        )
     }
     async fn entorhinal_call(
         &self,

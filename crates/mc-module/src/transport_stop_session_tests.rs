@@ -161,12 +161,21 @@ impl RunnerClient for Runner {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         let prior = self.reads.fetch_add(1, Ordering::SeqCst);
         self.read.notify_one();
+        let completed = || {
+            RunResult::new(&self.id, states::COMPLETED).with_final_message(
+                cortexkit_role_llm_runner::run::FinalMessage {
+                    ordinal: 1,
+                    mid: "answer".into(),
+                    text: String::new(),
+                },
+            )
+        };
         if matches!(self.answer, ReplyMode::Late) {
             self.result_release.notified().await;
-            return Ok(RunResult::new(&self.id, states::COMPLETED));
+            return Ok(completed());
         }
         if prior > 0 && matches!(self.answer, ReplyMode::Finished | ReplyMode::NotActive) {
-            return Ok(RunResult::new(&self.id, states::COMPLETED));
+            return Ok(completed());
         }
         std::future::pending().await
     }

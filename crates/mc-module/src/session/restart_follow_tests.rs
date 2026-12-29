@@ -516,6 +516,11 @@ async fn payer_switch_wrapup_reads_then_closes_a_resting_run_without_waiting_for
             let dir = tempfile::tempdir().unwrap();
             let (mut chat, settings) = session(dir.path());
             keep_dispatched(&chat);
+            let newest = chat.index.entries().last().unwrap().ordinal;
+            chat.db.as_ref().unwrap().with_connection(|conn| conn.execute(
+                "UPDATE memory_stage_attempts SET request_json = json_set(request_json, '$.newestAtSend', json(?1))",
+                [newest.to_string()],
+            )).unwrap();
             keep_payer_gate(&chat, Gate::Resting);
             with_wrapup(&mut chat);
             assert!(chat.wrapup_retry_deadline().is_none());

@@ -58,12 +58,11 @@ impl RunnerClient for Client {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.read.notify_one();
-        let state = if self.ended.load(Ordering::SeqCst) {
-            states::COMPLETED
+        Ok(if self.ended.load(Ordering::SeqCst) {
+            never_ran_tests::completed("")
         } else {
-            states::ACTIVE
-        };
-        Ok(RunResult::new("run", state))
+            RunResult::new("run", states::ACTIVE)
+        })
     }
 }
 
