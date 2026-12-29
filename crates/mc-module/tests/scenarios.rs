@@ -4044,9 +4044,7 @@ async fn search_chat(ahead: bool) {
         outputs[0]
     );
     assert!(
-        outputs[0].contains(
-            "Message history: 1 raw-message match is newer than the last compartment boundary"
-        ),
+        outputs[0].contains("Message history: 1 raw-message match is visible in the applied view"),
         "{}",
         outputs[0]
     );

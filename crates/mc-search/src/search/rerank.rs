@@ -237,6 +237,18 @@ pub(super) fn candidate_texts(
     reader: &super::MemoryReader,
     pool: &[Hit],
 ) -> Vec<Option<String>> {
+    candidate_texts_with_view(conn, session, stored, project, reader, pool, None)
+}
+
+pub(super) fn candidate_texts_with_view(
+    conn: &Connection,
+    session: &str,
+    stored: Option<&StorageId>,
+    project: &str,
+    reader: &super::MemoryReader,
+    pool: &[Hit],
+    view: Option<&super::messages::Visibility>,
+) -> Vec<Option<String>> {
     pool.iter()
         .map(|hit| {
             let id = key(hit);
@@ -306,7 +318,8 @@ pub(super) fn candidate_texts(
                     (first_line(&body).to_owned(), body)
                 }
                 Hit::Message(message) => {
-                    let body: Option<String> = conn
+                    let hidden = view.and_then(|view| view.hidden_text(message.number, &message.message_id));
+                    let indexed = || conn
                         .query_row(
                             "SELECT f.content FROM message_fts_rowid_map m
                                JOIN message_history_fts f ON f.rowid = m.fts_rowid
@@ -317,7 +330,8 @@ pub(super) fn candidate_texts(
                         .optional()
                         .ok()
                         .flatten();
-                    let body = body.map(crate::cjk::restore).unwrap_or_else(|| message.content.clone());
+                    let body = hidden.map(str::to_owned).or_else(|| indexed().map(crate::cjk::restore))
+                        .unwrap_or_else(|| message.content.clone());
                     let body = if message.role == "user" {
                         mc_base::hint_text::without_normalized_hint(&body).into_owned()
                     } else {
@@ -339,7 +353,7 @@ pub(super) fn candidate_texts(
                     } else {
                         (
                             chunk.title.clone(),
-                            chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end)),
+                            chunk_text(conn, stored, chunk.window.0.max(chunk.start), chunk.window.1.min(chunk.end), view),
                         )
                     }
                 }
@@ -363,17 +377,29 @@ fn source_name(hit: &Hit) -> &'static str {
 /// `buildCanonicalChunkTextFromFts`: the summarized messages as lines of
 /// `[ordinals] U:` or `A:`, consecutive messages of one role joined with
 /// ` / `.
-fn chunk_text(conn: &Connection, stored: Option<&StorageId>, start: i64, end: i64) -> String {
+fn chunk_text(
+    conn: &Connection,
+    stored: Option<&StorageId>,
+    start: i64,
+    end: i64,
+    view: Option<&super::messages::Visibility>,
+) -> String {
     if end < start {
         return String::new();
     }
-    let read = || -> rusqlite::Result<Vec<(i64, String, String)>> {
+    struct Line {
+        ordinal: i64,
+        id: String,
+        role: String,
+        content: String,
+    }
+    let read = || -> rusqlite::Result<Vec<Line>> {
         let end = match stored {
             Some(stored) => end.min(crate::storage_name::rows_through_id(conn, stored)?),
             None => end,
         };
         let mut statement = conn.prepare_cached(
-            "SELECT map.message_ordinal, fts.role, fts.content
+            "SELECT map.message_ordinal, CAST(fts.message_id AS TEXT), fts.role, fts.content
                FROM message_fts_rowid_map AS map
               CROSS JOIN message_history_fts AS fts ON fts.rowid = map.fts_rowid
               WHERE map.session_id = ?1 AND map.message_ordinal BETWEEN ?2 AND ?3
@@ -381,7 +407,12 @@ fn chunk_text(conn: &Connection, stored: Option<&StorageId>, start: i64, end: i6
               ORDER BY map.message_ordinal ASC",
         )?;
         let rows = statement.query_map(params![stored, start, end], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok(Line {
+                ordinal: row.get(0)?,
+                id: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+            })
         })?;
         rows.collect()
     };
@@ -399,13 +430,27 @@ fn chunk_text(conn: &Connection, stored: Option<&StorageId>, start: i64, end: i6
             }
         }
     };
-    for (ordinal, role, content) in read().unwrap_or_default() {
+    for Line {
+        ordinal,
+        id,
+        role,
+        content,
+    } in read().unwrap_or_default()
+    {
+        if view.is_some_and(|view| view.whole.get(&ordinal) == Some(&id)) {
+            continue;
+        }
         let prefix = match role.as_str() {
             "user" => 'U',
             "assistant" => 'A',
             _ => continue,
         };
-        let content = crate::cjk::original(&content);
+        let content = view
+            .and_then(|view| view.hidden_text(ordinal, &id))
+            .map_or_else(
+                || crate::cjk::original(&content),
+                std::borrow::Cow::Borrowed,
+            );
         let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
         if ordinal <= 0 || content.is_empty() {
             continue;

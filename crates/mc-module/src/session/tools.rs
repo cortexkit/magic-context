@@ -9,6 +9,12 @@ use crate::search::stop::Stop;
 #[path = "message_words_tests.rs"]
 mod message_words_tests;
 
+struct AppliedSearchView<'a> {
+    view: std::borrow::Cow<'a, View>,
+    cut: Option<u64>,
+    baseline: Option<&'a crate::summary::head::Baseline>,
+}
+
 impl Session {
     /// A `ctx_*` tool call.
     pub async fn tool<C: RunnerClient>(
@@ -658,31 +664,87 @@ impl Session {
         Ok(answer)
     }
 
-    /// The head in the view the runner confirmed, not the head of a view
-    /// that it can still hold for a later step.
-    fn search_applied_baseline(&self) -> Option<&crate::summary::head::Baseline> {
+    /// The transcript cut and head must describe the same confirmed view.
+    fn search_applied_view(&self) -> Option<AppliedSearchView<'_>> {
         let view = self.applied_copy()?;
-        if self.serves_no_view(Some(view)) {
-            return None;
-        }
-        if self.latest.as_ref().is_some_and(|latest| latest == view) {
-            return self.baseline.as_deref();
-        }
-        self.unconfirmed
-            .iter()
-            .find_map(|pending| {
-                (pending.before.latest.as_ref() == Some(view)).then_some(&pending.before)
-            })?
-            .baseline
-            .as_deref()
+        let rendered = self.rendered_view(Some(view))?;
+        let is_applied = |candidate: &View| std::ptr::eq(candidate, view);
+        let (cut, baseline) = if self.latest.as_ref().is_some_and(is_applied) {
+            (self.cut, self.baseline.as_deref())
+        } else {
+            let before = self.unconfirmed.iter().find_map(|pending| {
+                pending
+                    .before
+                    .latest
+                    .as_ref()
+                    .is_some_and(is_applied)
+                    .then_some(&pending.before)
+            })?;
+            (before.cut, before.baseline.as_deref())
+        };
+        Some(AppliedSearchView {
+            view: rendered,
+            cut,
+            baseline,
+        })
     }
 
-    /// What a search may read for this session: messages up to the last
-    /// summary (later ones are in the model's view), and the memories of its
-    /// project and of its current workspace other than those the history head
-    /// shows in full. The head is the two messages a
-    /// view inserts at the start of the request: the baseline of summaries,
-    /// docs and memories, and what changed since that baseline.
+    fn search_message_visibility(
+        &self,
+        view: &View,
+        cut: Option<u64>,
+    ) -> Option<crate::search::messages::Visibility> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut cut = cut;
+        let mut dropped = BTreeSet::new();
+        let mut changed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for edit in &view.edits {
+            match &edit.op {
+                EditOp::Cut { through } if cut.is_none() => {
+                    // A restored view can name a cut without a saved ordinal.
+                    // Without either, no transcript row is proven visible.
+                    cut = Some(
+                        self.index
+                            .entries()
+                            .iter()
+                            .find(|entry| &entry.mid == through)?
+                            .ordinal,
+                    );
+                }
+                EditOp::Drop { mid, part: None } => {
+                    dropped.insert(mid.as_str());
+                }
+                EditOp::Drop {
+                    mid,
+                    part: Some(part),
+                } => {
+                    changed.entry(mid).or_default().insert(part);
+                }
+                EditOp::Replace {
+                    mid, part, field, ..
+                } if field == "text" || field == "input" || field.starts_with("input.") => {
+                    // Search indexes text and the words in tool arguments,
+                    // not tool outputs or attachments. A trimmed result can
+                    // still carry the original searchable arguments.
+                    changed.entry(mid).or_default().insert(part);
+                }
+                _ => {}
+            }
+        }
+        let mut visibility = crate::search::messages::Visibility::default();
+        for entry in self.index.entries().iter().filter(|entry| {
+            entry.ordinal > cut.unwrap_or(0) && !dropped.contains(entry.mid.as_str())
+        }) {
+            let changed = changed.get(entry.mid.as_str());
+            visibility.record(entry, |part| {
+                crate::neutral::carries_part(part)
+                    && !changed.is_some_and(|parts| parts.contains(part.id.as_str()))
+            });
+        }
+        Some(visibility)
+    }
+
+    /// Search history and knowledge not already in the confirmed view.
     pub(super) fn search_scope<'a>(
         &'a self,
         settings: &Settings,
@@ -692,7 +754,8 @@ impl Session {
             .project
             .as_ref()
             .map(|project| std::path::Path::new(&project.root));
-        let baseline = self.search_applied_baseline();
+        let applied = self.search_applied_view();
+        let baseline = applied.as_ref().and_then(|applied| applied.baseline);
         crate::search::Scope {
             harness: &self.key.harness,
             session: &self.key.session,
@@ -704,22 +767,10 @@ impl Session {
             memory_reader: crate::memory_profile::visibility::Reader::for_session(
                 self.memory_context.as_ref(),
             ),
-            cutoff: self
-                .summaries
-                .last()
-                .map_or(i64::MAX, |summary| summary.end_message),
-            visible_messages: (self.summaries.is_empty() && !self.tools_only).then(|| {
-                let edited = self.edited(self.cut);
-                self.index
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        crate::neutral::carried_parts(entry)
-                            .any(|part| !edited.covers(&entry.mid, &part.id))
-                    })
-                    .map(|entry| entry.ordinal as i64)
-                    .collect()
-            }),
+            cutoff: i64::MAX,
+            visible_messages: applied
+                .as_ref()
+                .and_then(|applied| self.search_message_visibility(&applied.view, applied.cut)),
             visible_summaries: baseline
                 .into_iter()
                 .flat_map(|head| head.summary_items.iter())

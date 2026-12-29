@@ -74,12 +74,10 @@ pub struct Scope<'a> {
     pub workspace: Option<&'a str>,
     pub agent: Option<&'a str>,
     pub memory_reader: MemoryReader,
-    /// Messages after this number are in the model's view already and are
-    /// not returned.
+    /// Optional upper bound for reading history. Session tools use the
+    /// applied view below, not the last published summary, for visibility.
     pub cutoff: i64,
-    /// Without summaries, visibility follows the applied part edits rather
-    /// than a single history boundary.
-    pub visible_messages: Option<BTreeSet<i64>>,
+    pub visible_messages: Option<messages::Visibility>,
     /// The summaries that the applied view shows in full, by sequence; not
     /// those of an unconfirmed view.
     pub visible_summaries: Vec<i64>,
@@ -120,7 +118,7 @@ pub struct OwnedScope {
     pub agent: Option<String>,
     memory_reader: MemoryReader,
     pub cutoff: i64,
-    pub visible_messages: Option<BTreeSet<i64>>,
+    pub visible_messages: Option<messages::Visibility>,
     /// The summaries that the applied view shows in full, by sequence.
     pub visible_summaries: Vec<i64>,
     pub seen: BTreeMap<i64, String>,
@@ -492,7 +490,7 @@ fn format_hit(hit: &Hit, index: usize, session: &str, now: i64) -> String {
 fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
     let mut lines = Vec::new();
     if diagnostics.message_index_ambiguous {
-        lines.push("Message history: older messages can't be searched for this chat because the index contains or belongs to another harness.".into());
+        lines.push("Message history: older messages can't be searched for this chat because the index has another harness's rows under the same chat id.".into());
     }
     let visible = &diagnostics.suppressed_visible;
     if !visible.is_empty() {
@@ -1007,7 +1005,7 @@ pub fn read_message_words(
         limit: request.tier(),
         probes: &probes,
         dates: request.dates,
-        visible: scope.visible_messages.as_ref(),
+        visible: None,
     };
     read_words(
         conn,
@@ -1087,6 +1085,16 @@ fn read_words(
     go_on()?;
     let live_message_matches = if explicit {
         let count = name.storage().map_or(0, |name| {
+            if let Some(view) = &scope.visible_messages {
+                return messages::count_visible_matches(
+                    conn,
+                    name.id(),
+                    wanted.text,
+                    wanted.dates,
+                    &reach,
+                    view,
+                );
+            }
             messages::count_live_matches(
                 conn,
                 name.id(),
@@ -1111,7 +1119,19 @@ fn read_words(
     };
     let mut hits = name
         .storage()
-        .map(|name| messages::search_at(conn, name, wanted, depths, scope.cutoff, explicit, &reach))
+        .map(|name| {
+            messages::search_with_visibility(
+                conn,
+                name,
+                wanted,
+                depths,
+                scope.cutoff,
+                explicit,
+                &reach,
+                None,
+                scope.visible_messages.as_ref(),
+            )
+        })
         .unwrap_or_default()
         .into_iter();
     stamps.mark_detail("message_fts", probes_detail(wanted.probes.len()));
@@ -1186,7 +1206,7 @@ fn collect(
         limit: tier,
         probes: &probes,
         dates,
-        visible: scope.visible_messages.as_ref(),
+        visible: None,
     };
     if active("git_commit") && scope.git_repository == Some(false) {
         diagnostics.no_git_repository = true;
@@ -1494,15 +1514,20 @@ pub fn prepare_stamped(
     };
     let texts = match scope.project {
         Some(project) if !candidates.is_empty() => {
-            let name = storage_of(conn, scope.harness, scope.session)
-                .map_err(|error| format!("Error: could not read the message index: {error}"))?;
-            let texts = rerank::candidate_texts(
+            let name = if diagnostics.message_index_ambiguous {
+                None
+            } else {
+                storage_of(conn, scope.harness, scope.session)
+                    .map_err(|error| format!("Error: could not read the message index: {error}"))?
+            };
+            let texts = rerank::candidate_texts_with_view(
                 conn,
                 scope.session,
                 name.as_ref().map(StorageName::id),
                 project,
                 &scope.memory_reader,
                 &candidates,
+                scope.visible_messages.as_ref(),
             );
             let mut docs = texts.iter();
             candidates.retain(|_| docs.next().is_some_and(Option::is_some));

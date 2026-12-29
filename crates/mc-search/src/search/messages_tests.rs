@@ -552,6 +552,7 @@ fn ranked_refill_loads_each_stored_match_once() {
         cutoff: 100,
         dates: None,
         visible: None,
+        view: None,
         reach: &Reach::Paired,
         lab_role: None,
     };

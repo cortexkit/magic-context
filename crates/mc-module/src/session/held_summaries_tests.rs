@@ -9,6 +9,91 @@ use super::head_bytes_tests::{add_summary, execute, head};
 use super::*;
 
 #[tokio::test]
+async fn search_after_a_cut_returns_only_the_dropped_parts_of_a_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = head(dir.path());
+    session.preset = crate::catalog::Preset::Head;
+    let (_, client, _, _, _) = fixture();
+    let mut entry = assistant_text(61, "wisteria");
+    let mut visible = Part::new(
+        "visible",
+        PartBody::Text {
+            text: "rhododendron".into(),
+        },
+    );
+    visible.tag = Some(63);
+    entry.parts.push(visible);
+    session.index.extend([entry, text(62, "next")]);
+    session.db.as_ref().unwrap().with_connection(|conn| {
+        crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap();
+    });
+    assert_eq!(
+        session
+            .ctx_reduce(&client, &serde_json::json!({"drop":"61"}))
+            .await
+            .unwrap(),
+        "1 tag stamped."
+    );
+    let view = session.build(&settings, None, false, None).0.unwrap();
+    session.accept(view.clone());
+    session.runner_holds(view.version);
+    let visible_query = serde_json::json!({"query":"rhododendron", "sources":["message"]});
+    let pending = session
+        .tool(&client, &settings, "ctx_search", &visible_query)
+        .await
+        .unwrap();
+    assert!(
+        pending.contains("ordinal=61"),
+        "an unconfirmed view cannot hide a hit: {pending}"
+    );
+    session.settle_unconfirmed(Some(&AppliedView::new(view.version, view.checksum)), &[]);
+    assert_eq!(session.cut, Some(12));
+    assert!(session.edited(session.cut).covers("wisteria", "p"));
+
+    let query = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    let dropped = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(dropped.contains("ordinal=61"), "{dropped}");
+    assert!(
+        !dropped.contains("rhododendron") && !dropped.contains("already in your context"),
+        "{dropped}"
+    );
+
+    let empty = std::collections::BTreeMap::new();
+    let scope = session.search_scope(&settings, &empty);
+    let prepared = session.db.as_ref().unwrap().with_connection(|conn| {
+        crate::search::prepare(conn, &mut Default::default(), &scope, &query, Some(10)).unwrap()
+    });
+    assert_eq!(prepared.candidates().len(), 1);
+    assert!(!prepared.candidates()[0].contains("rhododendron"));
+
+    let shown = session
+        .tool(&client, &settings, "ctx_search", &visible_query)
+        .await
+        .unwrap();
+    assert!(!shown.contains("ordinal=61"), "{shown}");
+    assert!(
+        shown.contains("1 raw-message match is visible in the applied view"),
+        "{shown}"
+    );
+    let summarized = session
+        .tool(
+            &client,
+            &settings,
+            "ctx_search",
+            &serde_json::json!({"query":"m1", "sources":["message"]}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        summarized.contains("ordinal=1 "),
+        "the summary does not contain the raw message: {summarized}"
+    );
+}
+
+#[tokio::test]
 async fn search_suppresses_a_memory_only_after_the_runner_applies_its_head() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, mut settings) = head(dir.path());
@@ -43,6 +128,40 @@ async fn search_suppresses_a_memory_only_after_the_runner_applies_its_head() {
         .unwrap();
     assert!(!applied.contains("Files are kebab-case."), "{applied}");
     assert!(applied.contains("already visible"), "{applied}");
+
+    execute(&session, "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,importance,first_seen_at,created_at,updated_at,last_seen_at)
+        VALUES(101,'project','own','swe:naming','NAMING','Use wisteria for fixtures.','h101',70,1,1,1,1)");
+    publish(&mut session, 4, "Work that landed after the prior view.");
+    let next = session.build(&settings, None, false, None).0.unwrap();
+    session.accept(next.clone());
+    session.runner_holds(next.version);
+    let already = session
+        .tool(&client, &settings, "ctx_search", &query)
+        .await
+        .unwrap();
+    assert!(
+        already.contains("already visible") && !already.contains("Files are kebab-case."),
+        "{already}"
+    );
+    let new_query = serde_json::json!({"query":"wisteria", "sources":["memory"]});
+    let new_memory = session
+        .tool(&client, &settings, "ctx_search", &new_query)
+        .await
+        .unwrap();
+    assert!(
+        new_memory.contains("Use wisteria for fixtures."),
+        "{new_memory}"
+    );
+    session.settle_unconfirmed(Some(&AppliedView::new(next.version, next.checksum)), &[]);
+    let new_memory = session
+        .tool(&client, &settings, "ctx_search", &new_query)
+        .await
+        .unwrap();
+    assert!(
+        !new_memory.contains("Use wisteria for fixtures.")
+            && new_memory.contains("already visible"),
+        "{new_memory}"
+    );
 }
 
 #[tokio::test]
@@ -56,20 +175,27 @@ async fn search_reports_an_index_owned_by_a_different_harness_without_reading_it
         crate::search::messages::index(conn, "pi", "s1", &other).unwrap();
     });
     session.db = Some(Arc::new(db));
-    let reply = session
-        .tool(
-            &client,
-            &settings,
-            "ctx_search",
-            &serde_json::json!({"query":"wisteria", "sources":["message"]}),
-        )
-        .await
-        .unwrap();
-    assert!(!reply.contains("contract wording"), "{reply}");
-    assert!(
-        reply.contains("older messages can't be searched for this chat"),
-        "{reply}"
-    );
+    let query = serde_json::json!({"query":"wisteria", "sources":["message"]});
+    for owner in ["pi", "mock"] {
+        // The progress record can still name this harness when an old writer
+        // mixed source rows from another one into the index.
+        session.db.as_ref().unwrap().with_connection(|conn| {
+            conn.execute(
+                "UPDATE message_history_index SET harness=?1 WHERE session_id='s1'",
+                [owner],
+            )
+            .unwrap();
+        });
+        let reply = session
+            .tool(&client, &settings, "ctx_search", &query)
+            .await
+            .unwrap();
+        assert!(!reply.contains("contract wording"), "{reply}");
+        assert!(
+            reply.contains("older messages can't be searched for this chat"),
+            "{reply}"
+        );
+    }
 }
 
 #[test]
@@ -85,10 +211,40 @@ fn indexing_a_chat_does_not_replace_the_rows_owned_by_a_different_harness() {
     assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
     append(&mut conn, "mock", "different words");
     assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
+    crate::search::messages::reconcile_for_move_test(
+        &mut conn,
+        "mock",
+        "s1",
+        &[text(1, "reconciled words")],
+    )
+    .unwrap();
+    assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
+    crate::search::messages::forget_from(&mut conn, "mock", "s1", 1).unwrap();
+    assert_eq!(indexed(&conn), ("pi".into(), "original words".into()));
     append(&mut conn, "pi", "original chat can still write");
     assert_eq!(
         indexed(&conn),
         ("pi".into(), "original chat can still write".into())
+    );
+
+    conn.execute(
+        "DELETE FROM message_history_index WHERE session_id='s1'",
+        [],
+    )
+    .unwrap();
+    append(&mut conn, "mock", "attempted claim of an ownerless row");
+    assert_eq!(
+        crate::search::messages::index_owner(&conn, "s1").unwrap(),
+        None
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT content FROM message_history_fts WHERE session_id='s1'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "original chat can still write"
     );
 }
 

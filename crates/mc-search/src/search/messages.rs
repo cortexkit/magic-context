@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,13 +70,22 @@ fn role_name(entry: &Entry) -> &str {
 
 /// What `entry` adds to the index, or empty.
 pub fn content_of(entry: &Entry) -> String {
+    let (parts, separator) = indexed_parts(entry);
+    parts
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn indexed_parts(entry: &Entry) -> (Vec<(&str, String)>, &'static str) {
     let mut frames = crate::neutral::verified_host_frames(entry).peekable();
     if frames.peek().is_some() {
         let ordinary_user =
             entry.role == Role::User && entry.notice.is_none() && entry.speaks_for.is_none();
         // The search index holds one row per stored message, not per part, so
         // every frame's words go into that one row.
-        return crate::neutral::all_parts(entry)
+        let parts = crate::neutral::all_parts(entry)
             .filter_map(|part| {
                 let text = if frames.peek().is_some_and(|(id, _)| *id == part.id) {
                     let (_, words) = frames.next().expect("peeked frame");
@@ -89,13 +98,18 @@ pub fn content_of(entry: &Entry) -> String {
                 } else {
                     return None;
                 };
-                (!text.is_empty()).then(|| excerpt::indexed_fragment(text, part.omitted))
+                (!text.is_empty()).then(|| {
+                    (
+                        part.id.as_str(),
+                        excerpt::indexed_fragment(text, part.omitted),
+                    )
+                })
             })
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect();
+        return (parts, " ");
     }
     if entry.notice.is_some() || entry.speaks_for.is_some() {
-        return String::new();
+        return (Vec::new(), " / ");
     }
     let texts: Vec<_> = crate::neutral::authored_parts(entry)
         .filter_map(|part| {
@@ -106,14 +120,99 @@ pub fn content_of(entry: &Entry) -> String {
                 }
                 _ => return None,
             };
-            Some((text, part.omitted))
+            Some((text, part))
         })
         .collect();
     let borrowed: Vec<_> = texts.iter().map(|(text, _)| text.as_ref()).collect();
-    indexable_fragments(entry.role == Role::User, &borrowed)
-        .map(|(i, text)| excerpt::indexed_fragment(text, texts[i].1))
-        .collect::<Vec<_>>()
-        .join(" / ")
+    let parts = indexable_fragments(entry.role == Role::User, &borrowed)
+        .map(|(i, text)| {
+            let part = texts[i].1;
+            (
+                part.id.as_str(),
+                excerpt::indexed_fragment(text, part.omitted),
+            )
+        })
+        .collect();
+    (parts, " / ")
+}
+
+/// Indexed words that are still visible, or only partly visible, after
+/// applying the runner's confirmed edits. Ids prevent an old row at a
+/// reused ordinal from being mistaken for the message that is in view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Visibility {
+    pub whole: BTreeMap<i64, String>,
+    partial: BTreeMap<i64, PartialMessage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartialMessage {
+    id: String,
+    hidden: String,
+    shown: String,
+}
+
+impl Visibility {
+    pub fn from_whole(messages: impl IntoIterator<Item = (i64, String)>) -> Self {
+        Self {
+            whole: messages.into_iter().collect(),
+            partial: BTreeMap::new(),
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        entry: &Entry,
+        shows: impl Fn(&cortexkit_role_compaction::part::Part) -> bool,
+    ) {
+        let number = entry.ordinal as i64;
+        if entry.parts.is_empty() {
+            return;
+        }
+        if entry.parts.iter().all(&shows) {
+            self.whole.insert(number, entry.mid.clone());
+            return;
+        }
+        if !entry.parts.iter().any(&shows) {
+            return;
+        }
+        let shown_parts: BTreeSet<_> = entry
+            .parts
+            .iter()
+            .filter(|part| shows(part))
+            .map(|part| part.id.as_str())
+            .collect();
+        let (parts, separator) = indexed_parts(entry);
+        let (shown, hidden): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|(id, _)| shown_parts.contains(id));
+        if hidden.is_empty() {
+            self.whole.insert(number, entry.mid.clone());
+        } else if !shown.is_empty() {
+            let join = |parts: Vec<(&str, String)>| {
+                parts
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            };
+            self.partial.insert(
+                number,
+                PartialMessage {
+                    id: entry.mid.clone(),
+                    hidden: join(hidden),
+                    shown: join(shown),
+                },
+            );
+        }
+    }
+
+    pub(super) fn hidden_text(&self, number: i64, id: &str) -> Option<&str> {
+        self.partial
+            .get(&number)
+            .filter(|part| part.id == id)
+            .map(|part| part.hidden.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -1489,6 +1588,7 @@ struct Within<'a> {
     cutoff: i64,
     dates: Option<DateRange>,
     visible: Option<&'a BTreeSet<i64>>,
+    view: Option<&'a Visibility>,
     reach: &'a Reach,
     /// Set only by the dreamer lab's history search. `None`, which every
     /// other caller passes, adds nothing to the query.
@@ -1589,12 +1689,20 @@ fn ranked_sql(within: &Within, after: bool) -> String {
     };
     let screen = screen(within.reach, screen_start);
     let role_filter = LabRole::filter(within.lab_role);
+    let visible = if within.view.is_some() {
+        format!(
+            "({number}, CAST(message_history_fts.message_id AS TEXT)) NOT IN
+          (SELECT CAST(key AS INTEGER), value FROM json_each(?6))"
+        )
+    } else {
+        format!("{number} NOT IN (SELECT value FROM json_each(?6))")
+    };
     format!(
         "SELECT bm25(message_history_fts), {number}, message_history_fts.rowid
            FROM message_history_fts {join}
           WHERE {screen} {owned} AND message_history_fts MATCH ?2
             AND {number} <= ?3 {date_filter}
-            AND {number} NOT IN (SELECT value FROM json_each(?6))
+            AND {visible}
             {after_filter} {role_filter}
           ORDER BY bm25(message_history_fts), {number} ASC, message_history_fts.rowid ASC"
     )
@@ -1620,8 +1728,11 @@ fn query_raw_after(
             "SELECT message_ordinal, message_id, role, content FROM message_history_fts
               WHERE rowid = ?1 AND session_id = ?2 AND CAST(message_ordinal AS INTEGER) = ?3",
         )?;
-        let visible = serde_json::to_string(&within.visible.cloned().unwrap_or_default())
-            .expect("ordinals serialize");
+        let visible = match within.view {
+            Some(view) => serde_json::to_string(&view.whole),
+            None => serde_json::to_string(&within.visible.cloned().unwrap_or_default()),
+        }
+        .expect("visible messages serialize");
         let mut values: Vec<rusqlite::types::Value> = vec![
             within.id.as_str().to_owned().into(),
             // The table also indexes `role`, so restrict matching to the content.
@@ -1662,10 +1773,14 @@ fn query_raw_after(
         while counted || found.rows.len() < page.0 {
             let Some(next) = ranked.next()? else { break };
             found.count += 1;
-            if found.rows.len() == page.0 {
+            let number: i64 = next.get(1)?;
+            let partial = within
+                .view
+                .is_some_and(|view| view.partial.contains_key(&number));
+            if found.rows.len() == page.0 && !partial {
                 continue;
             }
-            let (bm25, number, rowid): (f64, i64, i64) = (next.get(0)?, next.get(1)?, next.get(2)?);
+            let (bm25, rowid): (f64, i64) = (next.get(0)?, next.get(2)?);
             let row = stored
                 .query_row(params![rowid, within.id, number], |row| {
                     let number = match row.get::<_, rusqlite::types::Value>(0)? {
@@ -1684,11 +1799,24 @@ fn query_raw_after(
                 })
                 .optional()?;
             let Some(mut row) = row else { continue };
+            if let Some(hidden) = within
+                .view
+                .and_then(|view| view.hidden_text(row.number, &row.message_id))
+            {
+                if !matches_projected_text(&mut recheck, hidden, fts)? {
+                    found.count -= 1;
+                    continue;
+                }
+                row.content = hidden.to_owned();
+            }
+            if found.rows.len() == page.0 {
+                continue;
+            }
             if row.role == "user" {
                 if let Cow::Owned(cleaned) =
                     mc_base::hint_text::without_normalized_hint(&row.content)
                 {
-                    if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                    if !matches_projected_text(&mut recheck, &cleaned, fts)? {
                         continue;
                     }
                     row.content = cleaned;
@@ -1711,10 +1839,10 @@ fn query_raw_after(
     }
 }
 
-/// Only candidates with old hints need a second MATCH. Use the same FTS
-/// tokenizer and query syntax; approximating with substrings would keep
-/// false phrase matches or lose real stemmed/Unicode matches.
-fn matches_without_hint(
+/// A whole-message match may disappear after removing an old search hint
+/// or the parts still in view. Use the same tokenizer and query syntax to
+/// test the remaining text, including phrase and stemmed matches.
+fn matches_projected_text(
     index: &mut Option<Connection>,
     content: &str,
     fts: &str,
@@ -1813,6 +1941,7 @@ fn app_rows(
         cutoff: rows_through_id(conn, id)?,
         dates: None,
         visible: None,
+        view: None,
         reach,
         lab_role: None,
     };
@@ -1838,7 +1967,7 @@ fn app_rows(
 
 /// The statement of [`count_live_matches`]. A match comes with its text only
 /// when it is a person's message with a search hint in it.
-fn live_sql(reach: &Reach, dated: bool) -> String {
+fn live_sql(reach: &Reach, dated: bool, view: bool) -> String {
     let screen = if *reach == Reach::Paired {
         LIVE_SCREEN.to_owned()
     } else {
@@ -1849,6 +1978,14 @@ fn live_sql(reach: &Reach, dated: bool) -> String {
     } else {
         ("", "")
     };
+    let visible = if view {
+        format!(
+            "({STORED_NUMBER}, CAST(message_history_fts.message_id AS TEXT)) IN
+          (SELECT CAST(key AS INTEGER), value FROM json_each(?7))"
+        )
+    } else {
+        format!("{STORED_NUMBER} IN (SELECT value FROM json_each(?7))")
+    };
     format!(
         "SELECT CASE WHEN message_history_fts.role = 'user'
                       AND instr(message_history_fts.content, '<ctx-search-hint>') > 0
@@ -1856,7 +1993,7 @@ fn live_sql(reach: &Reach, dated: bool) -> String {
            FROM message_history_fts {join}
           WHERE {screen} message_history_fts.session_id = ?1 AND message_history_fts MATCH ?2
             {date_filter} AND {STORED_NUMBER} <= ?5
-            AND ({STORED_NUMBER} > ?6 OR {STORED_NUMBER} IN (SELECT value FROM json_each(?7)))"
+            AND ({STORED_NUMBER} > ?6 OR {visible})"
     )
 }
 
@@ -1874,14 +2011,74 @@ pub fn count_live_matches(
     visible: Option<&BTreeSet<i64>>,
     reach: &Reach,
 ) -> u64 {
+    let visible = visible.filter(|visible| !visible.is_empty());
+    count_live_matches_inner(
+        conn,
+        id,
+        query,
+        cutoff,
+        dates,
+        reach,
+        visible.map(|numbers| serde_json::to_string(numbers).expect("ordinals serialize")),
+        false,
+    )
+}
+
+pub(super) fn count_visible_matches(
+    conn: &Connection,
+    id: &StorageId,
+    query: &str,
+    dates: Option<DateRange>,
+    reach: &Reach,
+    view: &Visibility,
+) -> u64 {
+    let fts = sanitize_fts_query(query.trim());
+    if fts.is_empty() || *reach == Reach::Nothing {
+        return 0;
+    }
+    let mut visible = view.whole.clone();
+    let mut recheck = None;
+    for (number, part) in &view.partial {
+        if matches!(
+            matches_projected_text(&mut recheck, &part.shown, &fts),
+            Ok(true)
+        ) && matches!(
+            matches_projected_text(&mut recheck, &part.hidden, &fts),
+            Ok(false)
+        ) {
+            visible.insert(*number, part.id.clone());
+        }
+    }
+    count_live_matches_inner(
+        conn,
+        id,
+        query,
+        i64::MAX,
+        dates,
+        reach,
+        (!visible.is_empty()).then(|| serde_json::to_string(&visible).expect("messages serialize")),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_live_matches_inner(
+    conn: &Connection,
+    id: &StorageId,
+    query: &str,
+    cutoff: i64,
+    dates: Option<DateRange>,
+    reach: &Reach,
+    visible: Option<String>,
+    view: bool,
+) -> u64 {
     let fts = sanitize_fts_query(query.trim());
     let through = current_rows(rows_through_id(conn, id));
-    let visible = visible.filter(|visible| !visible.is_empty());
     if fts.is_empty() || *reach == Reach::Nothing || (cutoff >= through && visible.is_none()) {
         return 0;
     }
     let count = || -> rusqlite::Result<u64> {
-        let mut statement = conn.prepare_cached(&live_sql(reach, dates.is_some()))?;
+        let mut statement = conn.prepare_cached(&live_sql(reach, dates.is_some(), view))?;
         let mut values: Vec<rusqlite::types::Value> = vec![
             id.as_str().to_owned().into(),
             format!("content : ({fts})").into(),
@@ -1889,9 +2086,7 @@ pub fn count_live_matches(
             dates.map(|dates| dates.to).into(),
             through.into(),
             cutoff.into(),
-            serde_json::to_string(&visible.cloned().unwrap_or_default())
-                .expect("ordinals serialize")
-                .into(),
+            visible.unwrap_or_else(|| "[]".into()).into(),
         ];
         values.extend(unmapped_rowids(reach));
         let mut recheck = None;
@@ -1902,7 +2097,7 @@ pub fn count_live_matches(
             if let Some(content) = content? {
                 let content = crate::cjk::original(&content);
                 if let Cow::Owned(cleaned) = mc_base::hint_text::without_normalized_hint(&content) {
-                    if !matches_without_hint(&mut recheck, &cleaned, &fts)? {
+                    if !matches_projected_text(&mut recheck, &cleaned, &fts)? {
                         continue;
                     }
                 }
@@ -1988,15 +2183,34 @@ pub(super) fn search_at_with_role(
     reach: &Reach,
     lab_role: Option<LabRole>,
 ) -> Vec<Vec<MessageHit>> {
-    search_ranked(conn, name, wanted, limits, cutoff, relaxed, reach, lab_role)
-        .into_iter()
-        .map(|ranked| {
-            ranked
-                .into_iter()
-                .map(|row| row.into_hit(wanted.text))
-                .collect()
-        })
-        .collect()
+    search_with_visibility(
+        conn, name, wanted, limits, cutoff, relaxed, reach, lab_role, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_with_visibility(
+    conn: &Connection,
+    name: &StorageName,
+    wanted: &Query,
+    limits: &[usize],
+    cutoff: i64,
+    relaxed: bool,
+    reach: &Reach,
+    lab_role: Option<LabRole>,
+    view: Option<&Visibility>,
+) -> Vec<Vec<MessageHit>> {
+    search_ranked(
+        conn, name, wanted, limits, cutoff, relaxed, reach, lab_role, view,
+    )
+    .into_iter()
+    .map(|ranked| {
+        ranked
+            .into_iter()
+            .map(|row| row.into_hit(wanted.text))
+            .collect()
+    })
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2009,6 +2223,7 @@ fn search_ranked(
     relaxed: bool,
     reach: &Reach,
     lab_role: Option<LabRole>,
+    view: Option<&Visibility>,
 ) -> Vec<Vec<RankedMessage>> {
     if *reach == Reach::Nothing {
         return limits.iter().map(|_| Vec::new()).collect();
@@ -2018,6 +2233,7 @@ fn search_ranked(
         cutoff: cutoff.min(current_rows(rows_through(conn, name))),
         dates: wanted.dates,
         visible: wanted.visible,
+        view,
         reach,
         lab_role,
     };
@@ -2050,6 +2266,7 @@ pub(super) fn rank_chat(
         true,
         reach,
         Some(role),
+        None,
     )
     .pop()
     .unwrap_or_default()
@@ -2328,7 +2545,7 @@ fn deal_matches(
         let mut text = crate::cjk::restore(text);
         if role == "user" {
             if let Cow::Owned(cleaned) = mc_base::hint_text::without_normalized_hint(&text) {
-                if !matches_without_hint(&mut recheck, &cleaned, fts)? {
+                if !matches_projected_text(&mut recheck, &cleaned, fts)? {
                     continue;
                 }
                 text = cleaned;

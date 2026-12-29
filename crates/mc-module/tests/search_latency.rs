@@ -631,7 +631,13 @@ fn scope<'a>(
         agent: None,
         memory_reader: Default::default(),
         cutoff: case.cutoff,
-        visible_messages: case.visible.clone(),
+        visible_messages: case.visible.as_ref().map(|ordinals| {
+            messages::Visibility::from_whole(
+                ordinals
+                    .iter()
+                    .map(|ordinal| (*ordinal, format!("msg_{ordinal:06}"))),
+            )
+        }),
         visible_summaries: Vec::new(),
         seen,
         memory_enabled: true,

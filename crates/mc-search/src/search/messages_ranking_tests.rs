@@ -226,7 +226,7 @@ fn wide_rows(
                 if let Cow::Owned(cleaned) =
                     mc_base::hint_text::without_normalized_hint(&row.content)
                 {
-                    if !matches_without_hint(&mut recheck, &cleaned, fts).unwrap() {
+                    if !matches_projected_text(&mut recheck, &cleaned, fts).unwrap() {
                         return None;
                     }
                     row.content = cleaned;
@@ -276,7 +276,7 @@ fn wide_count(conn: &Connection, within: Within, fts: &str, outside_hints: bool)
             return true;
         }
         match mc_base::hint_text::without_normalized_hint(&crate::cjk::original(content)) {
-            Cow::Owned(cleaned) => matches_without_hint(&mut recheck, &cleaned, fts).unwrap(),
+            Cow::Owned(cleaned) => matches_projected_text(&mut recheck, &cleaned, fts).unwrap(),
             Cow::Borrowed(_) => true,
         }
     })
@@ -289,6 +289,7 @@ fn within<'a>(id: &'a StorageId, reach: &'a Reach) -> Within<'a> {
         cutoff: i64::MAX,
         dates: None,
         visible: None,
+        view: None,
         reach,
         lab_role: None,
     }
@@ -332,6 +333,7 @@ fn ranking_by_numbers_and_one_live_count_answer_as_the_reads_of_whole_messages_d
                             cutoff,
                             dates,
                             visible: visible.as_ref(),
+                            view: None,
                             ..within(&id, &Reach::Mapped)
                         };
                         let expected: Vec<Vec<MessageHit>> = rank_at(
@@ -557,7 +559,7 @@ fn an_analysed_store_runs_the_full_text_query_once() {
         &"[1,2]",
     ];
     for dated in [false, true] {
-        let plan = plan(&conn, &live_sql(&Reach::Paired, dated), &live);
+        let plan = plan(&conn, &live_sql(&Reach::Paired, dated, false), &live);
         let matches = position(&plan, MATCHES);
         for step in [
             "(session_id=? AND message_ordinal>? AND message_ordinal<?)",

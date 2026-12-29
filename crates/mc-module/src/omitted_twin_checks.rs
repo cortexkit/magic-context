@@ -817,7 +817,8 @@ pub(crate) fn session_checks(entries: &[Entry], summary_ends: &[String]) -> Chec
         .search_scope(&settings, &empty)
         .visible_messages
         .map(|set| {
-            set.into_iter()
+            set.whole
+                .into_keys()
                 .map(|o| mid_of(entries, o as u64))
                 .collect::<Vec<_>>()
         });

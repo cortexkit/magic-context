@@ -227,6 +227,68 @@ fn dated_search_uses_only_timed_messages_inside_each_summary() {
 }
 
 #[test]
+fn summary_dates_ignore_timed_rows_from_outside_the_storage_harness() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let scope = scope(&seen);
+    let storage = StorageName::own("previous", "main");
+    message(
+        &conn,
+        5,
+        "Inside the range, but stored by a different harness.",
+    );
+    conn.execute("INSERT INTO message_history_source(session_id,message_id,message_ordinal,source_version,normalized_content_hash,role,harness,updated_at)
+      VALUES('main','m5',5,'d','h','user','mock',0)", []).unwrap();
+    let dates = Some(DateRange {
+        from: 4500,
+        to: 5500,
+    });
+    assert!(search(&conn, &scope, Some(&storage), "hawthorn", dates, 10).is_empty());
+    conn.execute(
+        "UPDATE message_history_source SET harness='previous' WHERE session_id='main'",
+        [],
+    )
+    .unwrap();
+    let own = search(&conn, &scope, Some(&storage), "hawthorn", dates, 10);
+    assert_eq!(
+        own.iter().map(|hit| hit.compartment_id).collect::<Vec<_>>(),
+        [41]
+    );
+}
+
+#[test]
+fn search_does_not_hide_an_indexed_message_at_a_reused_ordinal() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    message(&conn, 25, "Wisteria words in the stored message.");
+    let query = json!({"query":"wisteria", "sources":["message"]});
+    let search = |scope: &Scope| {
+        let prepared = prepare(&conn, &mut Default::default(), scope, &query, None).unwrap();
+        super::super::render_reply(None, scope, prepared, "")
+    };
+    scope.visible_messages = Some(super::super::messages::Visibility::from_whole([(
+        25,
+        "new-id".into(),
+    )]));
+    let not_the_same = search(&scope);
+    assert!(
+        not_the_same.contains("ordinal=25") && !not_the_same.contains("already in your context"),
+        "{not_the_same}"
+    );
+    scope.visible_messages = Some(super::super::messages::Visibility::from_whole([(
+        25,
+        "m25".into(),
+    )]));
+    let same = search(&scope);
+    assert!(
+        !same.contains("ordinal=25")
+            && same.contains("1 raw-message match is visible in the applied view"),
+        "{same}"
+    );
+}
+
+#[test]
 fn meaning_search_only_ranks_summaries_of_the_requested_harness() {
     let conn = two_summaries(&[]);
     let seen = BTreeMap::new();
@@ -253,6 +315,32 @@ fn meaning_search_only_ranks_summaries_of_the_requested_harness() {
     scope.harness = "pi";
     let reply = search(&scope);
     assert!(reply.hits.is_empty() && reply.candidates().is_empty());
+
+    conn.execute(
+        "UPDATE compartment_chunk_embeddings SET harness='pi' WHERE compartment_id=41",
+        [],
+    )
+    .unwrap();
+    // The embedding now claims pi, but its summary does not.
+    assert!(search(&scope).hits.is_empty());
+    scope.harness = "mock";
+    // A summary in the right harness does not admit a foreign embedding.
+    assert!(search(&scope).hits.is_empty());
+
+    conn.execute(
+        "UPDATE compartment_chunk_embeddings SET harness='mock' WHERE compartment_id=41",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE compartments SET session_id='elsewhere' WHERE id=41",
+        [],
+    )
+    .unwrap();
+    assert!(
+        search(&scope).hits.is_empty(),
+        "the summary must belong to this chat too"
+    );
 }
 
 #[test]
@@ -273,6 +361,26 @@ fn a_visible_summary_cannot_take_a_meaning_search_slot_but_its_raw_passage_can()
         model_id: "model",
         chunk_model_id: "model",
     });
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+    message(&conn, 4, "Unseen wisteria. Visible rhododendron.");
+    message(&conn, 5, "Visible magnolia.");
+    let words = |id, text: &str| Part::new(id, PartBody::Text { text: text.into() });
+    let entry = Entry::new(
+        4,
+        "m4",
+        Role::User,
+        4000,
+        vec![
+            words("hidden", "Unseen wisteria."),
+            words("shown", "Visible rhododendron."),
+        ],
+    );
+    let mut visibility = super::super::messages::Visibility::from_whole([(5, "m5".into())]);
+    visibility.record(&entry, |part| part.id == "shown");
+    scope.visible_messages = Some(visibility);
     let search = |query| prepare(&conn, &mut Default::default(), &scope, &query, Some(10)).unwrap();
     let result = search(json!({"query":"hawthorn", "sources":["message"], "limit":1}));
     assert_eq!(
@@ -289,6 +397,12 @@ fn a_visible_summary_cannot_take_a_meaning_search_slot_but_its_raw_passage_can()
     assert_eq!(
         raw.hits.iter().map(rerank::key).collect::<Vec<_>>(),
         ["compartment:41"]
+    );
+    let passage = &raw.candidates()[0];
+    assert!(passage.contains("Unseen wisteria."), "{passage}");
+    assert!(
+        !passage.contains("Visible rhododendron.") && !passage.contains("Visible magnolia."),
+        "{passage}"
     );
 }
 
@@ -381,7 +495,6 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
         .iter()
         .any(|line| line.contains("SEARCH c USING INTEGER PRIMARY KEY")));
     assert!(!plan.iter().any(|line| line.starts_with("SCAN c ")));
-}
     assert_eq!(
         plan.iter()
             .filter(|line| line.contains("SEARCH map USING")
@@ -390,3 +503,4 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
         2,
         "both date bounds must seek within the indexed summary range: {plan:?}"
     );
+}
