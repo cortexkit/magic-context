@@ -1060,15 +1060,7 @@ impl Session {
             }
         }
         let freed = freed_tokens(&context, &renderable_covered);
-        let bookmark = pressure_pass.then(|| {
-            self.index
-                .entries()
-                .iter()
-                .flat_map(crate::neutral::carried_parts)
-                .filter_map(|part| part.tag)
-                .max()
-                .unwrap_or(0)
-        });
+        let bookmark = pressure_pass.then(|| lanes::pressure_bookmark(&self.index));
         // The existing lanes have first pick, and a result they remove on
         // this pass cannot stand in for an older call.
         let ride_context = lanes::Context {

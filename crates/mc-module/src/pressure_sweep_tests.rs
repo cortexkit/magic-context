@@ -1,4 +1,5 @@
 use super::*;
+use cortexkit_role_compaction::part::ToolStatus;
 use serde_json::json;
 
 const HIGH: u64 = 65_000;
@@ -24,6 +25,15 @@ fn tool_key(n: u64) -> lanes::PartKey {
 
 fn covered(session: &Session, n: u64) -> bool {
     session.next_covered.contains(&tool_key(n))
+}
+
+fn unfinished(part: &mut Part) {
+    let PartBody::Tool(tool) = &mut part.body else {
+        panic!("expected a tool call");
+    };
+    tool.status = ToolStatus::Running;
+    tool.output_bytes = None;
+    tool.output = None;
 }
 
 fn low(session: &mut Session, settings: &Settings) {
@@ -65,6 +75,105 @@ fn first_pass_only_marks_small_results_and_next_stay_sweeps_them_together() {
     assert!(freed >= 5 * 20);
     apply(&mut session, view);
     assert_eq!(session.reclaim_bookmark, 9);
+}
+
+async fn sweep_parallel_calls(restart: bool) {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    session.index.extend(tools(1, 5));
+    let small_tool = |id, tag| {
+        let mut part = output_part(id, tag);
+        if let PartBody::Tool(tool) = &mut part.body {
+            tool.output_bytes = Some(80);
+        }
+        part
+    };
+    let finished = Entry::new(
+        6,
+        "parallel",
+        Role::Assistant,
+        6,
+        vec![
+            small_tool("before", 6),
+            small_tool("waiting", 7),
+            small_tool("after", 8),
+        ],
+    );
+    let mut pending = finished.clone();
+    unfinished(&mut pending.parts[1]);
+    pending.digest = "running-tool-call".into();
+    session.index.extend([pending]);
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    session.queued.insert(tool_key(1));
+    let first = session.build(&settings, None, false, None).0.unwrap();
+    assert!(!view_edits_message(&first, "parallel"));
+    apply(&mut session, first.clone());
+
+    // The pending result first appears at below-threshold usage.
+    assert_eq!(session.index.extend([finished]), Extend::Continued);
+    // Three later calls put every parallel result outside the protected tail.
+    session.index.extend(tools(7, 9).map(|mut entry| {
+        entry.parts[0].tag = Some(entry.ordinal + 2);
+        entry
+    }));
+    if restart {
+        let saved = serde_json::to_string(&session.durable()).unwrap();
+        *client.entries.lock().unwrap() = session.index.entries().to_vec();
+        let mut held = AppliedViewAnswer::new();
+        held.view = Some(first.clone());
+        *client.applied.lock().unwrap() = Some(held);
+        setup.newest = session.index.cursor();
+        setup.applied_view = Some(first.applied());
+        let features = session.features;
+        session = Session::new(&route, &setup, features, None);
+        session.restore(serde_json::from_str(&saved).unwrap());
+        session
+            .setup(&client, &settings, &route, &setup, features)
+            .await;
+    }
+    low(&mut session, &settings);
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    let second = session.build(&settings, None, false, None).0.unwrap();
+    assert!(covered(&session, 2));
+    let parallel = |part: &str| ("parallel".to_owned(), part.to_owned());
+    assert!(session.next_covered.contains(&parallel("before")));
+    assert!(!session.next_covered.contains(&parallel("waiting")));
+    assert!(!session.next_covered.contains(&parallel("after")));
+    apply(&mut session, second);
+
+    low(&mut session, &settings);
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    let third = session.build(&settings, None, false, None).0.unwrap();
+    assert!(view_edits_message(&third, "parallel"));
+    assert!(session.next_covered.contains(&parallel("waiting")));
+    assert!(session.next_covered.contains(&parallel("after")));
+}
+
+#[tokio::test]
+async fn a_running_call_and_later_parallel_calls_wait_for_a_complete_pressure_view() {
+    sweep_parallel_calls(false).await;
+}
+
+#[tokio::test]
+async fn restarting_does_not_age_the_result_of_a_previously_unfinished_call() {
+    sweep_parallel_calls(true).await;
+}
+
+#[test]
+fn an_interrupted_older_call_does_not_hold_the_pressure_mark() {
+    let (mut session, _, _, _, settings) = fixture();
+    let mut interrupted = tool(1, 80);
+    unfinished(&mut interrupted.parts[0]);
+    session.index.extend([interrupted]);
+    session.index.extend(tools(2, 5));
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    assert!(session.build(&settings, None, false, None).0.is_none());
+    assert_eq!(session.reclaim_bookmark, 5);
+    low(&mut session, &settings);
+    session.index.extend(tools(6, 9));
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    let view = session.build(&settings, None, false, None).0.unwrap();
+    assert!(covered(&session, 2));
+    assert!(!view_edits_message(&view, "tool-1"));
 }
 
 #[test]
