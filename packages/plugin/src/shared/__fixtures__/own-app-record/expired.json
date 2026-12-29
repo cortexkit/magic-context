@@ -3,7 +3,7 @@
   "app": "opencode2",
   "state": "moving",
   "parts": ["aft", "magic-context"],
-  "config_dirs": ["/home/sam/.config/opencode"],
+  "config_dirs": ["/home/example/.config/opencode"],
   "since_ms": 1798559100000,
   "until_ms": 1798559999999
 }
