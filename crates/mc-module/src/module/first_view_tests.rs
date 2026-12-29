@@ -117,9 +117,7 @@ impl RunnerClient for Client {
             .is_ok()
         {
             return Ok(ApplyViewAnswer::Refused {
-                refusal: cortexkit_role_compaction::view::ViewRefusal::UnsupportedEdit {
-                    index: 0,
-                },
+                refusal: cortexkit_role_compaction::view::ViewRefusal::UnsupportedEdit { index: 0 },
             });
         }
         Ok(ApplyViewAnswer::Accepted)
