@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "mc-module"
-version = "1.0.0-alpha6"
+version = "1.0.0-alpha7"
 dependencies = [
  "async-nats",
  "async-trait",
