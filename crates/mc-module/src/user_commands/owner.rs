@@ -376,6 +376,14 @@ pub(super) fn declarations() -> Vec<Command> {
         "reversible",
     ));
     commands.push(command(
+        super::dreamer::RUN_ALL.into(),
+        "Run all project dreamer tasks now".into(),
+        "Checks each enabled nightly task in this project for work and counts each as its scheduled run.".into(),
+        SubjectKind::Project,
+        vec![],
+        "reversible",
+    ));
+    commands.push(command(
         "dreamer_undo_run".into(),
         "Undo dreamer run".into(),
         "Reverts every memory change a dreamer run made, as one undo. A memory changed again since the run is left as it is.".into(),
@@ -642,9 +650,10 @@ fn plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Syn
     args: &Map<String, Value>,
 ) -> Result<Plan<'a>, ErrorBody> {
     let project = match id {
-        "dreamer_run_now" | "dreamer_undo_run" | "docs_proposal_dismiss" => {
-            Some(project_of(subject, context.project_known)?)
-        }
+        "dreamer_run_now"
+        | super::dreamer::RUN_ALL
+        | "dreamer_undo_run"
+        | "docs_proposal_dismiss" => Some(project_of(subject, context.project_known)?),
         "note_edit" | "note_dismiss" | "note_delete" => {
             let known = context.project_known
                 || match (subject, context.db) {
@@ -684,6 +693,9 @@ fn plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Syn
         ("observation_dismiss", _) => super::memories::dismiss(db, args, &stamp),
         ("dreamer_run_now", Some(project)) => {
             super::dreamer::run_now(context, db, project, args, &stamp)
+        }
+        (super::dreamer::RUN_ALL, Some(project)) => {
+            super::dreamer::run_all(context, db, project, &stamp)
         }
         ("dreamer_undo_run", Some(project)) => super::dreamer::undo_run(db, project, args, &stamp),
         ("docs_proposal_dismiss", Some(project)) => super::docs::dismiss(db, project, args, &stamp),

@@ -841,6 +841,34 @@ pub fn lock_holder(
     .optional()
 }
 
+/// Version inputs shared by a manual run of one task or all project tasks.
+pub fn manual_run_state(conn: &Connection, owner: &OwnerKey, now: i64) -> rusqlite::Result<Value> {
+    let held = lock_holder(conn, owner, now)?.is_some();
+    let newest: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM dream_task_runs WHERE level = ?1 AND owner_id = ?2
+              ORDER BY id DESC LIMIT 1",
+            params![owner.level, owner.owner_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let schedules: Vec<Value> = conn
+        .prepare(
+            "SELECT task, schedule, next_due_at, failures FROM dream_schedules
+              WHERE level = ?1 AND owner_id = ?2 ORDER BY task",
+        )?
+        .query_map(params![owner.level, owner.owner_id], |row| {
+            Ok(serde_json::json!([
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, i64>(3)?,
+            ]))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(serde_json::json!({"held":held, "newest":newest, "schedules":schedules}))
+}
+
 /// How a run ended, for its record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunEnd {

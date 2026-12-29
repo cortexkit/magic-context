@@ -718,6 +718,16 @@ async fn leftovers_command_samples_from_the_handler() {
         .unwrap()
         .iter()
         .any(|entry| entry["id"] == COMMAND && entry["subject"] == "project"));
+    // Keep the command listing as it was when these replies were published.
+    let mut original: cortexkit_role_user_commands::DescribeReply =
+        serde_json::from_value(described).unwrap();
+    original
+        .commands
+        .retain(|entry| entry.id != crate::user_commands::dreamer::RUN_ALL);
+    let described = serde_json::to_value(
+        cortexkit_role_user_commands::DescribeReply::new(original.commands).unwrap(),
+    )
+    .unwrap();
     answer_project(&f.entorhinal, PROJECT, true);
     let exists = f.preview(preview_args.clone()).await;
     answer_project(&f.entorhinal, PROJECT, false);

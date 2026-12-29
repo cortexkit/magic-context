@@ -151,32 +151,7 @@ where
     }
     // The version covers what decides whether and how the task starts: the
     // project's lock, its newest run and its schedules.
-    let state = read(db, |conn| {
-        let held = dream_store::lock_holder(conn, &owner, now)?.is_some();
-        let newest: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM dream_task_runs WHERE level = 'project' AND owner_id = ?1
-                  ORDER BY id DESC LIMIT 1",
-                [&project],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let schedules: Vec<Value> = conn
-            .prepare(
-                "SELECT task, schedule, next_due_at, failures FROM dream_schedules
-                  WHERE level = 'project' AND owner_id = ?1 ORDER BY task",
-            )?
-            .query_map([&project], |row| {
-                Ok(json!([
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, i64>(3)?
-                ]))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(json!({"held": held, "newest": newest, "schedules": schedules}))
-    })?;
+    let state = read(db, |conn| dream_store::manual_run_state(conn, &owner, now))?;
     let (Some(engine), Some(settings)) = (context.dreamer, context.dreamer_settings.clone()) else {
         return Ok(Plan::unavailable(
             stamp(json!({"state": state, "reason": "dreamer_off"})),
@@ -242,6 +217,60 @@ where
                         "dreamer_run_now",
                         &format!("{refused:?}"),
                     )),
+                },
+            }
+        }),
+    ))
+}
+
+pub(crate) const RUN_ALL: &str = "dreamer_run_all";
+
+pub(super) fn run_all<'a, C>(
+    context: &'a Context<'a, C>,
+    db: &'a Arc<ContextDb>,
+    project: String,
+    stamp: Stamp<'_>,
+) -> Result<Plan<'a>, ErrorBody>
+where
+    C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
+{
+    let (Some(engine), Some(settings)) = (context.dreamer, context.dreamer_settings.clone()) else {
+        return Ok(Plan::unavailable(
+            stamp(json!({"reason":"dreamer_off"})),
+            "dreamer_off",
+        ));
+    };
+    let approved =
+        match engine.run_all_check(db, &settings, &project, crate::memory_writes::now_ms()) {
+            Ok(approved) => approved,
+            Err(refused) => {
+                let reason =
+                    refused_reason(&refused).ok_or_else(super::owner::unavailable_error)?;
+                return Ok(Plan::unavailable(stamp(json!({"reason":reason})), reason));
+            }
+        };
+    let mut preview = Preview::new(
+        stamp(json!({"state": approved.state, "tasks": approved.tasks})),
+        true,
+    );
+    let count = approved.tasks.len();
+    let label = if count == 1 { "task" } else { "tasks" };
+    preview.effect = Some(format!("Checks {count} nightly {label} for work and runs them as scheduled using the models chosen for nightly work."));
+    preview.facts = Some(
+        approved
+            .tasks
+            .iter()
+            .map(|(_, kind)| Fact::new(task_title(kind), FactValue::state("ready")))
+            .collect(),
+    );
+    Ok(Plan::available(
+        preview,
+        Box::new(move || {
+            match engine.run_all(db, context.client, &settings, &project, &approved) {
+                Ok(()) => Ok(RunReply::new("started")),
+                Err(refused) => match refused_reason(&refused) {
+                    Some(reason) => Err(Refused::Reply(RunReply::new(reason))),
+                    None => Err(super::owner::store_failed(RUN_ALL, &format!("{refused:?}"))),
                 },
             }
         }),

@@ -1,0 +1,11 @@
+{
+  "args": [],
+  "effects": [
+    "reversible"
+  ],
+  "id": "dreamer_run_all",
+  "run": {},
+  "subject": "project",
+  "summary": "Checks each enabled nightly task in this project for work and counts each as its scheduled run.",
+  "title": "Run all project dreamer tasks now"
+}

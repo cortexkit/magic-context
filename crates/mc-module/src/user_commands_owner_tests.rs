@@ -4,6 +4,9 @@
 //! and a `sessions.db` that keeps their answers.
 
 use super::*;
+
+#[path = "user_commands/run_all_tests.rs"]
+mod run_all_tests;
 use crate::context_db::ContextDb;
 use crate::memory_writes::{history_json, history_snapshot, record_history, History};
 use cortexkit_role_user_commands as wire;
@@ -335,6 +338,7 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
         "observation_promote",
         "observation_dismiss",
         "dreamer_run_now",
+        "dreamer_run_all",
         "dreamer_undo_run",
         "docs_proposal_dismiss",
         "note_edit",
@@ -2479,9 +2483,12 @@ async fn owner_commands_record_v12_samples() {
     // The full declaration now lives with the leftovers samples. Keep
     // regenerating the earlier list without adding the later command to it.
     let mut original_list: wire::DescribeReply = serde_json::from_value(described).unwrap();
-    original_list
-        .commands
-        .retain(|command| command.id != crate::user_commands::leftovers::ID);
+    original_list.commands.retain(|command| {
+        !matches!(
+            command.id.as_str(),
+            crate::user_commands::leftovers::ID | crate::user_commands::dreamer::RUN_ALL
+        )
+    });
     let described =
         serde_json::to_value(wire::DescribeReply::new(original_list.commands).unwrap()).unwrap();
     let refusal = super::status_refusal().await;
