@@ -59,7 +59,7 @@ fn a_full_plugin_file_produces_a_safe_document_equivalent_to_rewriting_it() {
         assert!(!printable.contains("full-schema-embedding-key"));
         assert!(!printable.contains("full-schema-rerank-key"));
     }
-    let document = report.settings.unwrap();
+    let document = report.settings;
     assert_eq!(document["execute_threshold_percentage"]["default"], 78);
     review::schema()
         .review_tuple(

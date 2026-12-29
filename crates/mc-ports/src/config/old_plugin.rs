@@ -43,8 +43,8 @@ pub struct Report {
     pub keys: Vec<Key>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<Plugin>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<Value>,
+    /// The person's settings in the module's own form, for its own file.
+    pub settings: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Left>,
 }

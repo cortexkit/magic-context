@@ -7,7 +7,7 @@ fn choices_and_nightly_match_the_handover_examples() {
             (
                 $name,
                 include_str!(concat!(
-                    "../../testdata/old-model-choices-v1/",
+                    "../../testdata/old-plugin-report-v1/",
                     $name,
                     ".json"
                 )),
@@ -22,6 +22,7 @@ fn choices_and_nightly_match_the_handover_examples() {
         fixture!("project-file-names-a-nightly-model"),
         fixture!("project-uses-a-named-profile"),
         fixture!("mixed-sources-and-empty-overrides"),
+        fixture!("settings-with-keys-and-offs"),
     ] {
         let fixture: Value = serde_json::from_str(fixture).unwrap();
         let old = &fixture["old_settings"];
@@ -38,6 +39,8 @@ fn choices_and_nightly_match_the_handover_examples() {
         let actual = serde_json::to_value(report(&old["user"], &projects)).unwrap();
         assert_eq!(actual["choices"], fixture["choices"], "{name}");
         assert_eq!(actual["nightly"], fixture["nightly"], "{name}");
+        assert_eq!(actual["settings"], fixture["settings"], "{name}");
+        assert_eq!(actual.get("left"), fixture.get("left"), "{name}");
     }
 }
 
@@ -174,7 +177,7 @@ fn keys_tokens_and_unrelated_values_never_appear_in_report_or_debug() {
     // Setup can carry over a user-authored endpoint in the settings document,
     // but no endpoint belongs in the model choices passed on to Routing.
     assert_eq!(
-        report.settings.as_ref().unwrap()["embedding"]["endpoint"],
+        report.settings["embedding"]["endpoint"],
         "https://private.example"
     );
     assert!(!format!("{:?}", report.choices).contains("private.example"));
@@ -198,16 +201,20 @@ fn keys_tokens_and_unrelated_values_never_appear_in_report_or_debug() {
 }
 
 #[test]
-fn a_module_shaped_file_needs_no_settings_document() {
+fn every_file_gets_a_settings_document_also_an_empty_or_a_module_shaped_one() {
     let user = json!({
         "execute_threshold_percentage": {"default": 76},
         "project_docs": {"enabled": false},
         "dreamer": {"enabled": false},
         "memory": {"enabled": false}
     });
-    let result = serde_json::to_value(report(&user, &[])).unwrap();
-    assert!(result.get("settings").is_none());
-    assert!(result.get("left").is_none());
+    // Beside the plugin's old store nothing in the shared file counts for the
+    // module, so a missing document would mean its defaults.
+    for user in [user, json!({})] {
+        let result = serde_json::to_value(report(&user, &[])).unwrap();
+        assert_eq!(result["settings"], user);
+        assert!(result.get("left").is_none());
+    }
 }
 
 #[test]
@@ -228,7 +235,7 @@ fn settings_document_keeps_explicit_offs_and_names_invalid_values_as_authored() 
     let report = report(&user, &[]);
     assert!(matches!(report.manages, Manages::Nothing));
     assert!(!report.summaries);
-    let settings = report.settings.as_ref().unwrap();
+    let settings = &report.settings;
     for (path, expected) in [
         ("/dreamer/enabled", json!(false)),
         ("/project_docs/enabled", json!(false)),
@@ -284,7 +291,7 @@ fn settings_do_not_forward_expansion_keys_or_credentials_in_other_values() {
             serde_json::to_value(&report.keys).unwrap(),
             json!(["embedding", "rerank"])
         );
-        let settings = report.settings.as_ref().unwrap();
+        let settings = &report.settings;
         for section in ["embedding", "rerank", "rerank_backend"] {
             assert!(settings[section].get("api_key").is_none());
         }
@@ -474,4 +481,40 @@ fn folders_with_one_project_id_agree_per_consumer_and_plugin_setting() {
             "project_id":id,"set_by":"project_file","skip_signatures":[]
         }]})
     );
+}
+
+/// Write the whole report beside each example's old settings:
+/// `OLD_PLUGIN_REPORT_OUT=<folder> cargo test -p mc-ports record_old_plugin_reports -- --ignored`.
+#[test]
+#[ignore = "recorder"]
+fn record_old_plugin_reports() {
+    let out = std::path::PathBuf::from(std::env::var_os("OLD_PLUGIN_REPORT_OUT").unwrap());
+    let from =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/old-plugin-report-v1");
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|kind| kind != "json") {
+            continue;
+        }
+        let fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let old = &fixture["old_settings"];
+        let projects = old["projects"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(folder, settings)| Project {
+                folder,
+                project_id: Some("pj-0000000000000001"),
+                settings,
+            })
+            .collect::<Vec<_>>();
+        let mut recorded = serde_json::Map::from_iter([("old_settings".to_owned(), old.clone())]);
+        let Value::Object(whole) = serde_json::to_value(report(&old["user"], &projects)).unwrap()
+        else {
+            unreachable!("a report is an object")
+        };
+        recorded.extend(whole);
+        let text = format!("{}\n", serde_json::to_string_pretty(&recorded).unwrap());
+        std::fs::write(out.join(path.file_name().unwrap()), text).unwrap();
+    }
 }

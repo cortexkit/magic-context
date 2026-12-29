@@ -6,15 +6,15 @@ use subc_client_rs::config::{parse_layer, Layer, ValidationContext};
 use super::{Left, Reason, SafeText};
 use crate::config::{convert, edit, review};
 
-pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Option<Value>, Vec<Left>) {
-    if !convert::holds_plugin_settings(user) {
-        return (None, Vec::new());
-    }
+/// The document is there for every file, also one without a plugin setting:
+/// beside the plugin's old store the module leaves the shared file alone
+/// (`rewrite_file`), so without a document of its own nothing in it would count.
+pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Value, Vec<Left>) {
     let (edits, mut notes) = convert::plan_for_report(user);
     // The parsed input has unique members. Reuse the text editor's conversion
     // so the handover and the in-place rewrite apply the same edits.
     let Ok(converted) = edit::apply(&user.to_string(), &edits) else {
-        return (Some(json!({})), vec![left("settings".into())]);
+        return (json!({}), vec![left("settings".into())]);
     };
     let mut document = crate::config::jsonc::parse(&converted).value;
     for section in ["embedding", "rerank", "rerank_backend"] {
@@ -35,7 +35,7 @@ pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Option<Value>, V
         // The validator reports one problem at a time. Drop that member, not
         // its valid siblings. An invalid array is dropped as a single value.
         let Some(removed) = remove(&mut document, &refusal.path) else {
-            return (Some(json!({})), vec![left("settings".into())]);
+            return (json!({}), vec![left("settings".into())]);
         };
         notes.rejected.insert(removed);
     }
@@ -62,7 +62,7 @@ pub(super) fn document(user: &Value, safety: &SafeText<'_>) -> (Option<Value>, V
         .into_iter()
         .map(left)
         .collect();
-    (Some(document), left)
+    (document, left)
 }
 
 fn left(setting: String) -> Left {
