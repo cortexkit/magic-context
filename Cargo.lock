@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "mc-module"
-version = "1.0.0-alpha4"
+version = "1.0.0-alpha5"
 dependencies = [
  "async-nats",
  "async-trait",
