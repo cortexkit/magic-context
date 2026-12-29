@@ -774,7 +774,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Where the module's settings come from.
-    #[cfg(feature = "managed-settings")]
     pub fn config(&self) -> &Config {
         &self.inner.config
     }
