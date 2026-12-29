@@ -74,15 +74,25 @@ impl<C: RunnerClient + Router> Module<C> {
     }
 
     fn nightly_chats(inner: &Inner<C>) -> Option<HashMap<SessionRef, PersonalNightlyChat>> {
-        let setups = inner.set_up.lock().expect("setup sessions");
+        // Copy the open chats first: every Setup and notice needs this lock,
+        // and the store read can take a while. A chat is saved before it is
+        // closed, so the store has each one that left in between; one that
+        // opened in between is seen by the caller's look after its read.
+        let setups: Vec<(SessionRef, bool)> = inner
+            .set_up
+            .lock()
+            .expect("setup sessions")
+            .iter()
+            .map(|(chat, setup)| (chat.clone(), setup.personal))
+            .collect();
         let mut chats = match &inner.store {
             Some(store) => store.personal_nightly_chats().ok()?,
             None => HashMap::new(),
         };
         let projects = inner.session_projects.lock().expect("session projects");
         let activity = inner.personal_activity.lock().expect("personal activity");
-        for (chat, setup) in &*setups {
-            if setup.personal {
+        for (chat, personal) in &setups {
+            if *personal {
                 let project = projects.get(chat);
                 let at = activity
                     .get(chat)
