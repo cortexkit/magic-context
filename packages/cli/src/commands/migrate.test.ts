@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import {
     existsSync,
     mkdirSync,
+    readdirSync,
     readFileSync,
     renameSync,
     rmSync,
@@ -1331,9 +1333,7 @@ describe("migration journal — crash-safe lifecycle", () => {
         expect(existsSync(result.outputPath)).toBe(true);
         expect(result.outputPath.startsWith(sessionsRoot)).toBe(true);
         // The staged file was renamed away, not copied.
-        expect(existsSync(join(root, ".mc-migrations", `${result.migrationKey}.jsonl`))).toBe(
-            false,
-        );
+        expect(readdirSync(join(root, ".mc-migrations"))).toEqual([]);
         expect(readJournalRows(ck)).toEqual([]);
         expect(countPiCompartments(ck, result.piSessionId)).toBe(1);
     });
@@ -1475,6 +1475,122 @@ describe("migration journal — crash-safe lifecycle", () => {
         expect(readJournalRows(ck)).toEqual([]);
         expect(existsSync(result.outputPath)).toBe(true);
         expect(result.outputPath).toBe(crashed[0].final_path);
+    });
+
+    it.each([
+        ["before replacement stage is written", false, false],
+        ["after replacement stage is written", false, false],
+        ["before replacement transaction commits", false, false],
+        ["before replacement rename", true, false],
+        ["after replacement rename", true, true],
+    ] as const)("keeps file and summary IDs paired when interrupted %s", (step, committed, renamed) => {
+        for (const observer of ["doctor", "migrate"]) {
+            const db = makeDb();
+            const { sessionId } = insertSyntheticSession(db);
+            const ck = makeCortexkitDb();
+            insertCompartment(ck, sessionId);
+            const opts = {
+                db,
+                sessionId,
+                cortexkitDb: ck,
+                piSessionsRoot: join(tempDir(), "sessions"),
+            };
+            const disk = { writeFileAtomic, unlinkSync, existsSync, renameSync, mkdirSync };
+            let originalId = 0;
+            const fail = () => {
+                throw new Error(step);
+            };
+            expect(() =>
+                migrateOpenCodeSessionToPi({
+                    ...opts,
+                    drawEntryId: () => (originalId++).toString(16).padStart(8, "0"),
+                    fs: { ...disk, renameSync: fail },
+                }),
+            ).toThrow(step);
+            const [old] = readJournalRows(ck);
+            const range = () =>
+                ck
+                    .prepare(
+                        "SELECT start_message_id, end_message_id FROM compartments WHERE session_id = ?",
+                    )
+                    .get(old.pi_session_id);
+            const oldRange = range();
+            unlinkSync(old.stage_path);
+
+            let replacementId = 0x100;
+            const retry = {
+                ...opts,
+                drawEntryId: () => (replacementId++).toString(16).padStart(8, "0"),
+            };
+            let candidate: string | undefined;
+            const interruptedDb = {
+                prepare: ck.prepare.bind(ck),
+                close: ck.close.bind(ck),
+                exec(sql: string) {
+                    if (sql === "COMMIT" && step === "before replacement transaction commits")
+                        fail();
+                    return ck.exec(sql);
+                },
+            };
+            expect(() =>
+                migrateOpenCodeSessionToPi({
+                    ...retry,
+                    cortexkitDb: interruptedDb,
+                    fs: {
+                        ...disk,
+                        writeFileAtomic(path, data) {
+                            candidate = path;
+                            if (step === "before replacement stage is written") fail();
+                            writeFileAtomic(path, data);
+                            if (step === "after replacement stage is written") fail();
+                        },
+                        renameSync(from, to) {
+                            if (step === "before replacement rename") fail();
+                            renameSync(from, to);
+                            if (step === "after replacement rename") fail();
+                        },
+                    },
+                }),
+            ).toThrow(step);
+
+            const [pending] = readJournalRows(ck);
+            expect(existsSync(old.final_path)).toBe(renamed);
+            if (committed) {
+                expect(pending).toMatchObject({ stage_path: candidate, phase: "db_committed" });
+                const bytes = readFileSync(renamed ? pending.final_path : pending.stage_path);
+                expect(pending.content_sha256).toBe(
+                    createHash("sha256").update(bytes).digest("hex"),
+                );
+                expect(pending.content_sha256).not.toBe(old.content_sha256);
+                expect(range()).not.toEqual(oldRange);
+            } else {
+                expect(pending).toEqual(old);
+                expect(range()).toEqual(oldRange);
+            }
+            expect(candidate).not.toBe(old.stage_path);
+
+            if (observer === "doctor") {
+                const sweep = sweepPendingMigrations(ck);
+                expect(sweep.lost).toEqual(committed ? [] : [old]);
+                expect(sweep.completed + sweep.rolledForward).toBe(committed ? 1 : 0);
+                if (!committed) {
+                    expect(existsSync(old.final_path)).toBe(false);
+                    expect(readJournalRows(ck)).toEqual([old]);
+                    migrateOpenCodeSessionToPi(retry);
+                }
+            } else {
+                const result = migrateOpenCodeSessionToPi(retry);
+                expect(result.outputPath).toBe(old.final_path);
+                expect(result.piSessionId).toBe(old.pi_session_id);
+            }
+            expect(
+                rangesThatPiAccepts(ck, {
+                    outputPath: old.final_path,
+                    piSessionId: old.pi_session_id,
+                }),
+            ).toHaveLength(1);
+            expect(readJournalRows(ck)).toEqual([]);
+        }
     });
 
     it("the next run rolls back a staged-only crash and migrates with a fresh identity", () => {

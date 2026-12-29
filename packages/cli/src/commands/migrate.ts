@@ -446,21 +446,24 @@ function requestTokenFromStage(path: string): string | undefined {
     return /^(v1-[0-9a-f]{32})(?:-[0-9a-f]+)?\.jsonl$/.exec(basename(path))?.[1];
 }
 
+function newStagePath(directory: string, requestToken: string): string {
+    return join(directory, `${requestToken}-${randomBytes(8).toString("hex")}.jsonl`);
+}
+
 /**
  * Claim the journal identity for this migration key BEFORE building the
  * session content: mint the Pi uuid on first attempt and persist it in a
  * phase=staged row, or reuse the persisted row on retry. The content embeds
  * the identity (session entry + filename), so the identity must be settled
- * first — and a re-run must never mint a second identity for the same key.
+ * first — and a re-run must never mint a second identity for the same pending key.
  *
  * The checksum is still unknown at claim time (the bytes are built after);
  * the row lands with an empty placeholder and `commitStagedChecksum` fills it
  * once the content exists, before the stage file is written. A crash in that
  * window leaves a plain staged row, which the sweep rolls back safely.
  *
- * The insert is upsert-shaped (ON CONFLICT DO NOTHING + re-read) so two
- * racing first attempts converge on ONE identity: the loser adopts the
- * winner's persisted row instead of carrying a second uuid into the content.
+ * The insert is upsert-shaped (ON CONFLICT DO NOTHING + re-read) so a caller
+ * can distinguish a new claim from a row another migration already owns.
  */
 function claimJournalIdentity(args: {
     db: DatabaseLike;
@@ -491,11 +494,10 @@ function claimJournalIdentity(args: {
         args.targetHarness,
         piSessionId,
         args.finalPathFor(piSessionId),
-        join(args.stageDir, `${args.requestToken}.jsonl`),
+        newStagePath(args.stageDir, args.requestToken),
         args.now,
     );
-    // Re-read: a concurrent writer may have won the insert race, in which case
-    // THEIR identity is authoritative (this attempt resumes it).
+    // Re-read: a concurrent writer may have won the insert race.
     const row = readPendingMigration(args.db, args.migrationKey);
     if (!row) {
         throw new Error("migration journal row disappeared during insert; aborting migration");
@@ -504,17 +506,32 @@ function claimJournalIdentity(args: {
 }
 
 /**
- * Step (1) completion: record the checksum of the bytes about to be staged.
- * For a resumed row this refreshes the checksum to describe THIS attempt's
- * content; the phase is deliberately left untouched — a row that already
- * reached db_committed must never regress to staged, because sweep roll-back
- * trusts staged to mean "no shared state was committed".
+ * Complete a new claim, before writing the stage. A replacement for a lost
+ * committed stage must instead leave the entire old journal row intact until
+ * the shared-state transaction is ready to commit the new pair.
  */
-function commitStagedChecksum(db: DatabaseLike, migrationKey: string, contentSha256: string): void {
-    stmt(db, "UPDATE migration_pending SET content_sha256 = ? WHERE migration_key = ?").run(
-        contentSha256,
-        migrationKey,
-    );
+function commitStagedChecksum(
+    db: DatabaseLike,
+    row: MigrationPendingRow,
+    checksum: string,
+): MigrationPendingRow {
+    const updated = stmt(
+        db,
+        `UPDATE migration_pending SET content_sha256 = ?
+        WHERE migration_key = ? AND pi_session_id = ? AND phase = 'staged' AND stage_path = ?`,
+    ).run(checksum, row.migration_key, row.pi_session_id, row.stage_path) as {
+        changes?: number | bigint;
+    };
+    ensureJournalRowUpdated(updated);
+    return { ...row, content_sha256: checksum };
+}
+
+function ensureJournalRowUpdated(updated: { changes?: number | bigint }): void {
+    if (Number(updated.changes ?? 0) !== 1) {
+        throw new Error(
+            "The migration journal row changed in another process; nothing was committed. Re-run doctor migrate for this session.",
+        );
+    }
 }
 
 function parseJsonObject<T>(text: string): T {
@@ -1158,9 +1175,9 @@ interface RemappedNote extends CortexkitNoteRow {
  * interruption never leaves orphaned shared-DB rows with no usable session
  * file.
  *
- * Pass the journal's `migration_key` to `commit()` to advance that row's phase
- * to `db_committed` INSIDE the same transaction as the state writes — the
- * ordering the crash-recovery sweep relies on.
+ * The journal update and state writes commit together, so the sweep only
+ * publishes a file with the same entry IDs that the database records as the
+ * start and end of each copied summary.
  */
 interface CopyMagicContextStatePlan extends CopyMagicContextStateResult {
     /**
@@ -1172,7 +1189,11 @@ interface CopyMagicContextStatePlan extends CopyMagicContextStateResult {
     remappedCompartments: RemappedCompartment[];
     /** Notes awaiting `anchor_ordinal` in the same way. */
     remappedNotes: RemappedNote[];
-    commit: (journalKey?: string) => void;
+    commit: (journal: {
+        previous: MigrationPendingRow;
+        stagePath: string;
+        checksum: string;
+    }) => void;
 }
 
 interface CompactionMarkerResult {
@@ -1390,7 +1411,7 @@ function copyMagicContextState(args: {
     // (harness=<target>, session_id=<new>). The shared DB schema includes
     // `harness TEXT NOT NULL DEFAULT 'opencode'` on these tables, and
     // (session_id, sequence) is UNIQUE on compartments.
-    const commit = (journalKey?: string) => {
+    const commit: CopyMagicContextStatePlan["commit"] = ({ previous, stagePath, checksum }) => {
         const insertCompartment = stmt(
             args.cortexkitDb,
             `INSERT INTO compartments (
@@ -1480,24 +1501,24 @@ function copyMagicContextState(args: {
                     );
                 }
             }
-            if (journalKey !== undefined) {
-                // Advance the journal phase INSIDE this transaction: the sweep's
-                // roll-forward arm (db_committed ⇒ shared state committed) is
-                // only true because the two writes commit atomically.
-                const advanced = stmt(
-                    args.cortexkitDb,
-                    "UPDATE migration_pending SET phase = 'db_committed' WHERE migration_key = ?",
-                ).run(journalKey) as { changes?: number | bigint };
-                // A journal sweep in another process (plain `doctor`, or a second
-                // `doctor migrate`) may have rolled this staged row back, and its
-                // stage file with it, after this run staged. Committing anyway
-                // would leave shared state for a session file that never lands.
-                if (Number(advanced.changes ?? 0) !== 1) {
-                    throw new Error(
-                        "The migration journal row was reconciled by another process (a concurrent doctor or doctor migrate run) while this migration was running; nothing was committed. Re-run doctor migrate for this session.",
-                    );
-                }
-            }
+            // If another migration replaced this stage or a sweep rolled it
+            // back, this attempt must not commit its entry IDs over theirs.
+            const updated = stmt(
+                args.cortexkitDb,
+                `UPDATE migration_pending
+                SET phase = 'db_committed', stage_path = ?, content_sha256 = ?
+                WHERE migration_key = ? AND pi_session_id = ? AND phase = ?
+                  AND stage_path = ? AND content_sha256 = ?`,
+            ).run(
+                stagePath,
+                checksum,
+                previous.migration_key,
+                previous.pi_session_id,
+                previous.phase,
+                previous.stage_path,
+                previous.content_sha256,
+            ) as { changes?: number | bigint };
+            ensureJournalRowUpdated(updated);
             args.cortexkitDb.exec("COMMIT");
         } catch (error) {
             args.cortexkitDb.exec("ROLLBACK");
@@ -1779,8 +1800,10 @@ export function migrateOpenCodeSessionToPi(
         let journalResumed = false;
         let piSessionId: string;
         let finalPath: string;
-        let stagePath: string;
+        let journalRow: MigrationPendingRow | undefined;
+        let stagePath = "";
         if (migrationKey !== undefined && cortexkitDb !== null && state !== null) {
+            const token = requestToken(chat, state);
             const claimed = claimJournalIdentity({
                 db: cortexkitDb,
                 migrationKey,
@@ -1792,17 +1815,32 @@ export function migrateOpenCodeSessionToPi(
                 // scans for session files, on the same filesystem so the
                 // stage→final rename stays atomic.
                 stageDir: join(dirname(piSessionsRoot), MIGRATION_STAGE_DIRNAME),
-                requestToken: requestToken(chat, state),
+                requestToken: token,
                 now: now.getTime(),
             });
             piSessionId = claimed.row.pi_session_id;
             finalPath = claimed.row.final_path;
-            stagePath = claimed.row.stage_path;
+            journalRow = claimed.row;
             journalResumed = claimed.resumed;
+            stagePath = journalRow.stage_path;
+            if (journalResumed) {
+                if (
+                    journalRow.phase !== "db_committed" ||
+                    fs.existsSync(finalPath) ||
+                    fs.existsSync(stagePath)
+                ) {
+                    throw new Error(
+                        "Another process changed this migration after recovery checked it. Re-run doctor migrate for this session.",
+                    );
+                }
+                // A sweep must still see the old stage as lost until the new
+                // file and its remapped state are both ready. Keep the candidate
+                // on the filesystem of the previous stage and final path.
+                stagePath = newStagePath(dirname(stagePath), token);
+            }
         } else {
             piSessionId = generateUuidV7(now);
             finalPath = join(outputDir, `${formatPiFilenameTimestamp(now)}_${piSessionId}.jsonl`);
-            stagePath = "";
         }
 
         const buildResult = buildPiEntries({
@@ -1856,28 +1894,23 @@ export function migrateOpenCodeSessionToPi(
         const jsonl = `${buildResult.entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
 
         if (!opts.dryRun) {
-            if (journalActive && cortexkitDb !== null && migrationKey !== undefined && plan) {
+            if (cortexkitDb !== null && journalRow && plan) {
                 const contentSha256 = createHash("sha256").update(jsonl, "utf8").digest("hex");
-                // (1) journal row committed at phase=staged with the checksum of
-                //     the bytes about to be staged (row + identity were claimed
-                //     before content build).
-                commitStagedChecksum(cortexkitDb, migrationKey, contentSha256);
-                // (2) stage the JSONL outside the sessions root.
+                const previous = journalResumed
+                    ? journalRow
+                    : commitStagedChecksum(cortexkitDb, journalRow, contentSha256);
+                // A replacement is not discoverable by recovery until commit.
+                // If interrupted beforehand, its unreferenced file stays
+                // outside the sessions root and cannot shadow the lost stage.
                 fs.writeFileAtomic(stagePath, jsonl);
-                // (3) shared-DB state transaction, advancing phase→db_committed
-                //     INSIDE the same transaction.
-                // (4) rename stage→final (same filesystem ⇒ atomic).
-                // A failure between (2) and (4) leaves a journal row the sweep
-                // reconciles by phase: staged rolls back (shared state provably
-                // absent), db_committed rolls forward. No same-run cleanup —
-                // one reconciliation code path for crashes and for retries.
-                plan.commit(migrationKey);
+                plan.commit({ previous, stagePath, checksum: contentSha256 });
                 fs.mkdirSync(dirname(finalPath), { recursive: true });
                 fs.renameSync(stagePath, finalPath);
-                // (5) delete the journal row.
-                stmt(cortexkitDb, "DELETE FROM migration_pending WHERE migration_key = ?").run(
-                    migrationKey,
-                );
+                stmt(
+                    cortexkitDb,
+                    `DELETE FROM migration_pending
+                    WHERE migration_key = ? AND pi_session_id = ? AND stage_path = ?`,
+                ).run(journalRow.migration_key, piSessionId, stagePath);
             } else {
                 // No journal (JSONL-only migration without a cortexkit DB):
                 // write the session file directly.
@@ -1985,8 +2018,17 @@ export async function runMigrateCli(args: string[]): Promise<number> {
             piSessionsRoot: parsed.to === "omp" ? getOmpSessionsRoot() : undefined,
             targetHarness: parsed.to === "omp" ? "omp" : "pi",
         });
+        const rebuiltKey = result.recovered
+            ? undefined
+            : result.journalResumed
+              ? result.migrationKey
+              : undefined;
         if (result.recovery) {
-            for (const line of formatMigrationSweepLines(result.recovery)) {
+            const report = {
+                ...result.recovery,
+                lost: result.recovery.lost.filter((row) => row.migration_key !== rebuiltKey),
+            };
+            for (const line of formatMigrationSweepLines(report)) {
                 console.log(line);
             }
         }
@@ -2001,9 +2043,15 @@ export async function runMigrateCli(args: string[]): Promise<number> {
             }
             return 0;
         }
-        const action = result.dryRun ? "Would write" : "Wrote";
-        console.log(`${action} ${target} session JSONL:`);
-        console.log(`  path: ${result.outputPath}`);
+        if (rebuiltKey) {
+            console.log(
+                `The earlier ${target} copy was lost before it was finished; a new copy was made from the current chat at ${result.outputPath}.`,
+            );
+        } else {
+            const action = result.dryRun ? "Would write" : "Wrote";
+            console.log(`${action} ${target} session JSONL:`);
+            console.log(`  path: ${result.outputPath}`);
+        }
         console.log(`  pi-compatible session id: ${result.piSessionId}`);
         console.log(`  source messages: ${result.sourceMessageCount}`);
         if (result.undoneMessageCount > 0) {
