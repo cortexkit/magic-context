@@ -10,8 +10,6 @@ pub(crate) mod projects;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) const OWNER_WAY_MISSING: &str = "owner_way_missing";
-
 pub(crate) fn setup_required() -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new(
         "setup_required",
@@ -19,13 +17,35 @@ pub(crate) fn setup_required() -> subc_protocol::ErrorBody {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Work {
+    Summary,
+    Stretch,
+    SummaryLab,
+    ManagedPayerFollow,
+    Nightly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Way {
+    Agents,
+    OwnApp,
+    Unavailable,
+}
+
+impl Way {
+    pub(crate) fn agents(self) -> bool {
+        self == Self::Agents
+    }
+}
+
 /// A provider cannot register a child under another module's personal scope.
-/// Keep one admission decision for jobs belonging to a chat or a project.
-pub(crate) fn background_way(personal: bool) -> Result<(), &'static str> {
-    if personal {
-        Err(OWNER_WAY_MISSING)
-    } else {
-        Ok(())
+/// Work that cannot run through the app must never fall back to an agent.
+pub(crate) fn way(personal: bool, work: Work) -> Way {
+    match (personal, work) {
+        (false, _) => Way::Agents,
+        (true, Work::Summary | Work::Nightly) => Way::OwnApp,
+        (true, Work::Stretch | Work::SummaryLab | Work::ManagedPayerFollow) => Way::Unavailable,
     }
 }
 

@@ -243,11 +243,25 @@ async fn personal_setup_never_enters_child_scope_bookkeeping() {
             assert!(session.wrapup_retry_deadline().is_none());
             assert_eq!(
                 session.wrapup_preview(&settings, 0).reason.as_deref(),
-                Some(OWNER_WAY_MISSING)
+                Some("summarizer_disabled")
             );
         }
     }
     assert_eq!(client.chat_scopes.lock().unwrap().as_slice(), ["managed"]);
+}
+
+#[test]
+fn personal_background_work_never_uses_agents() {
+    for (work, personal) in [
+        (Work::Summary, Way::OwnApp),
+        (Work::Nightly, Way::OwnApp),
+        (Work::Stretch, Way::Unavailable),
+        (Work::SummaryLab, Way::Unavailable),
+        (Work::ManagedPayerFollow, Way::Unavailable),
+    ] {
+        assert_eq!(way(true, work), personal);
+        assert_eq!(way(false, work), Way::Agents);
+    }
 }
 
 fn notes_fixture(db: &ContextDb) {

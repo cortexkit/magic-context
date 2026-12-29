@@ -26,8 +26,6 @@ pub struct Saved {
     // bytes; an older build ignores the member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) no_model: Option<NoModel>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) owner_way_missing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -190,19 +188,11 @@ impl Projection {
     }
 
     pub(crate) fn is_idle(&self, now: i64) -> bool {
-        !self.saved.owner_way_missing
-            && !self.running
-            && self.wait(now).is_none()
-            && !self.paused(now)
+        !self.running && self.wait(now).is_none() && !self.paused(now)
     }
 
     fn watch_row(&self, now: i64) -> Value {
-        let mut row = if self.saved.owner_way_missing {
-            json!({"state":"paused", "cause": {
-                "code":crate::personal::OWNER_WAY_MISSING,
-                "message":"Summaries must run through the app that owns this chat."
-            }})
-        } else if self.running {
+        let mut row = if self.running {
             json!({"state":"running"})
         } else if let Some(until_ms) = self.placement_hold(now) {
             // A changed spending approval is neither a person's limit nor a

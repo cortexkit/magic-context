@@ -391,10 +391,6 @@ impl Handler {
                         .personal_dreamer()
                         .is_some_and(|settings| settings.runs_for(&project));
                     status["nightly"] = json!({"on":on,"last_run_ms":null,"next_run_ms":null,"running":null,"failing":[]});
-                    if on {
-                        status["nightly"]["waiting"] = json!({"code":crate::personal::OWNER_WAY_MISSING,
-                            "text":"Nightly work must run through the app that owns the chat."});
-                    }
                 }
                 Ok(status)
             }
@@ -442,13 +438,16 @@ fn window_command(
         Some("flush" | "wrapup") => json!({"kind":"session", "session":key}),
         Some("dreamer_run_now" | "dreamer_run_all") => {
             project.ok_or_else(forbidden)?;
-            let code = crate::personal::background_way(true)
-                .expect_err("personal work requires its owner");
-            return Err(Refusal::new(
-                code,
-                "Nightly work must run through the app that owns the chat.",
-                None,
-            ));
+            return Err(
+                match crate::personal::way(true, crate::personal::Work::Nightly) {
+                    crate::personal::Way::OwnApp => Refusal::new(
+                        "command_unavailable",
+                        "Nightly commands are not available in the app yet.",
+                        None,
+                    ),
+                    _ => forbidden(),
+                },
+            );
         }
         Some(id) if crate::user_commands::delete_approval::Command::from_id(id).is_some() => {
             return Err(Refusal::new(

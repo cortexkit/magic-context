@@ -73,11 +73,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         } else {
             filtered = {
                 let mut settings = settings.clone();
-                settings.excluded_projects.extend(
-                    personal
-                        .into_iter()
-                        .filter(|_| crate::personal::background_way(true).is_err()),
-                );
+                settings
+                    .excluded_projects
+                    .extend(personal.into_iter().filter(|_| {
+                        !crate::personal::way(true, crate::personal::Work::Nightly).agents()
+                    }));
                 settings
             };
             &filtered

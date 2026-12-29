@@ -1161,9 +1161,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // the idle clock that decides when a session is unloaded.
                         let input = match session.as_ref().filter(|session| session.compacting()) {
                             Some(session)
-                                if crate::personal::background_way(session.personal()).is_err() =>
+                                if !crate::personal::way(
+                                    session.personal(),
+                                    crate::personal::Work::SummaryLab,
+                                )
+                                .agents() =>
                             {
-                                Err(crate::personal::OWNER_WAY_MISSING.into())
+                                Err("the summary lab cannot run in a personal chat".into())
                             }
                             Some(session) if inner.journal.gate().check(&held_key).is_ok() => {
                                 let (root, model, usable) = session.config_inputs_for(None);

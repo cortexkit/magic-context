@@ -1131,13 +1131,6 @@ impl Session {
         // separate fact from this call's bind and can let a waiting summary
         // retrieve its result.
         let kind_changed = self.remember_chat_scope(route);
-        if self.personal() || kind_changed {
-            self.summarizer_status
-                .get_or_insert_default()
-                .owner_way_missing = features.summarizer
-                && self.management.managed()
-                && crate::personal::background_way(self.personal()).is_err();
-        }
         if let Some(scope) = self.chat_scope.as_ref().filter(|scope| !scope.personal) {
             client.note_chat_scope(&self.key, scope).await;
         }

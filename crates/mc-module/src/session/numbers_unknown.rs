@@ -258,7 +258,7 @@ impl Session {
         if !self.short_of_numbers_floor() {
             return None;
         }
-        if crate::personal::background_way(self.personal()).is_err() {
+        if !self.summary_way().agents() {
             return Some(None);
         }
         let floor = self.numbers_floor()?;

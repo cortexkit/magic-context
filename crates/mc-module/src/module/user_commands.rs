@@ -375,9 +375,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .nightly_personal_projects(now_ms())
                     .await
                     .contains(project_id);
-                if let Err(code) = crate::personal::background_way(personal) {
+                if !crate::personal::way(personal, crate::personal::Work::Nightly).agents() {
                     return Err(subc_protocol::ErrorBody::new(
-                        code,
+                        "app_required",
                         "Nightly work must run through the app that owns the chat.",
                     ));
                 }
