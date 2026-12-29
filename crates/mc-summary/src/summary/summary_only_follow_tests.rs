@@ -94,9 +94,16 @@ async fn summary_only_discards_unsolicited_facts_observations_and_primer_questio
     // Keep the whole reply so lookahead pruning does not independently drop
     // the two side channels this test sends alongside the fact.
     job.emergency = true;
-    for project in [Some(PROJECT.to_owned()), None] {
+    // With the review of what is known about the person switched off, only the
+    // observations go: facts and primer questions belong to the project.
+    for (project, reviewed) in [
+        (Some(PROJECT.to_owned()), true),
+        (Some(PROJECT.to_owned()), false),
+        (None, true),
+    ] {
         let (_dir, db) = store();
         job.project = project;
+        job.observes_person = reviewed;
         let owned = job.project.is_some();
         let runner = Runner::new(End::Completed);
         send_and_stop(&runner, &db, &job).await;
@@ -119,7 +126,10 @@ async fn summary_only_discards_unsolicited_facts_observations_and_primer_questio
             .unwrap()
             .unwrap();
         assert_eq!(answer.validated.facts.len(), usize::from(owned));
-        assert_eq!(answer.validated.user_observations.len(), usize::from(owned));
+        assert_eq!(
+            answer.validated.user_observations.len(),
+            usize::from(owned && reviewed)
+        );
         assert_eq!(answer.validated.primer_candidates.len(), usize::from(owned));
     }
 }

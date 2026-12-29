@@ -258,3 +258,43 @@ async fn a_session_with_memory_switched_off_keeps_its_primer_candidate() {
         "primer candidates and observations kept"
     );
 }
+
+/// A summary asks for observations about the person only while the nightly
+/// review that reads them can run, and a reply that carries some anyway leaves
+/// none in the store. For its first eight weeks this module told every summary
+/// that no review ran, although it did.
+#[tokio::test]
+async fn a_summary_notes_what_it_learns_about_the_person_only_for_a_running_review() {
+    const SKIP: &str = "<user_observation_extraction>disabled";
+    for (memory, review) in [(true, true), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut settings) = session_with(dir.path(), desk_tests::context());
+        settings.memory_enabled = memory;
+        settings.observes_person = review;
+        let db = Arc::clone(session.db.as_ref().unwrap());
+        let before = count(&db, "memory_observations");
+        let job = session.begin_summary(&settings, 1, 5, true, false);
+        let (result, prompt) =
+            crate::memory_desk_tests::first_turn_with_observation_and_prompt(&db, &job).await;
+        let asked = memory && review;
+        assert_eq!(prompt.contains(SKIP), !asked, "{memory} {review}");
+        let recall = session.publication_recall(&result.validated, 1_000);
+        session
+            .store_publication(
+                &PendingPublication {
+                    result,
+                    recall,
+                    error: String::new(),
+                    previous_through: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(count(&db, "compartments") > 0);
+        assert_eq!(
+            count(&db, "memory_observations") - before,
+            i64::from(asked),
+            "{memory} {review}"
+        );
+    }
+}

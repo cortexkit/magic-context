@@ -421,6 +421,7 @@ pub fn job() -> Request {
         language: None,
         memory_enabled: false,
         auto_promote: false,
+        observes_person: true,
         emergency: false,
         force_keep_last_compartment: false,
         memory_context: None,

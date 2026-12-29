@@ -656,6 +656,17 @@ fn keeper_apply_min_confidence(dreamer: Option<&Value>) -> u64 {
     }
 }
 
+/// Whether the nightly review of what is known about the person can run. It
+/// is on by default; an empty schedule or `dreamer.disable` switches it off.
+/// Only the user's file decides, as for every nightly task.
+fn person_review_runs(user: &Value) -> bool {
+    dreamer_enabled(Some(user))
+        && user
+            .pointer("/dreamer/tasks/review-user-memories/schedule")
+            .and_then(Value::as_str)
+            .is_none_or(|schedule| !schedule.trim().is_empty())
+}
+
 fn dreamer_enabled(user: Option<&Value>) -> bool {
     user.and_then(|user| user.pointer("/dreamer/disable"))
         .and_then(Value::as_bool)
@@ -1110,6 +1121,7 @@ fn resolve_layers(
     let mut settings = Settings {
         execute_threshold_percentage,
         execute_threshold_source,
+        observes_person: person_review_runs(user),
         ..Settings::default()
     };
 

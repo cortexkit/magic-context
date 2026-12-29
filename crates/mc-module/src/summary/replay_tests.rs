@@ -669,6 +669,7 @@ fn turn_one_prompt(case: &Case, prompts: &SummaryPrompts, system: &str) -> Strin
                 references: &[],
                 memories: &[],
                 memory_enabled: true,
+                user_observations_requested: false,
                 anchored_facts: true,
                 system_prompt: system,
                 prompts,

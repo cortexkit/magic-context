@@ -44,6 +44,11 @@ pub struct Settings {
     pub git_max_commits: u64,
     /// `memory.auto_promote`: facts a summary finds become project memories.
     pub auto_promote: bool,
+    /// The nightly review of what is known about the person can run: the
+    /// dreamer is on and `dreamer.tasks.review-user-memories` has a schedule.
+    /// Only then is a summary asked for observations about the person, and
+    /// only then are they stored: without the review nobody would read them.
+    pub observes_person: bool,
     /// The embedding provider `ctx_search` scores by meaning with; `None`
     /// leaves search to word-based matching.
     pub embedding: Option<crate::embedding::Provider>,
@@ -123,6 +128,7 @@ impl Default for Settings {
             git_since_days: 365,
             git_max_commits: 2000,
             auto_promote: true,
+            observes_person: true,
             embedding: None,
             invalid_remote_embedding: false,
             rerank: super::rerank::Reranker::local_synapse(),

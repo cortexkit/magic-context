@@ -1202,6 +1202,26 @@ fn a_dreamer_schedule_that_cannot_match_a_date_keeps_the_default() {
     assert_eq!(settings.schedules["maintain-docs"], "0 0 31 2 5");
 }
 
+/// A summary notes what it learns about the person only for a review that
+/// can run, and only the person's own file decides that.
+#[test]
+fn the_person_is_observed_while_the_review_has_a_schedule() {
+    let observes = |user: Value, project: Value| {
+        resolve_for_test(user, project, OPUS, 100_000).observes_person
+    };
+    let scheduled = |schedule: &str| json!({"dreamer": {"tasks": {"review-user-memories": {"schedule": schedule}}}});
+    assert!(observes(json!({}), json!({})));
+    assert!(observes(scheduled("0 3 * * 0"), json!({})));
+    assert!(!observes(scheduled(""), json!({})));
+    assert!(!observes(scheduled("  "), json!({})));
+    assert!(!observes(json!({"dreamer": {"disable": true}}), json!({})));
+    // A schedule that can never run keeps the default one, so the review runs.
+    assert!(observes(scheduled("0 0 31 2 *"), json!({})));
+    // A project's file neither switches it off nor back on.
+    assert!(observes(json!({}), scheduled("")));
+    assert!(!observes(scheduled(""), scheduled("0 3 * * *")));
+}
+
 #[test]
 fn clock_note_defaults_to_thirty_minutes_and_only_the_user_sets_it() {
     let interval =

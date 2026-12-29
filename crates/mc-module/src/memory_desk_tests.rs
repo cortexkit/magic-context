@@ -524,16 +524,26 @@ pub(crate) async fn first_turn_with_observation(
     db: &ContextDb,
     job: &crate::summary::run::Request,
 ) -> crate::summary::run::Summarized {
+    first_turn_with_observation_and_prompt(db, job).await.0
+}
+
+/// As [`first_turn_with_observation`], with the prompt the turn was sent.
+pub(crate) async fn first_turn_with_observation_and_prompt(
+    db: &ContextDb,
+    job: &crate::summary::run::Request,
+) -> (crate::summary::run::Summarized, String) {
     let client = Summarizer {
         runner: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
         facts: "<facts><ARCHITECTURE>\n* [at_compartment=1 messages=MESSAGES] The desk has two drawers.\n</ARCHITECTURE></facts>\n<user_observations><COMMUNICATION>\n* (origin_compartment=1) The person asks for progress every Friday.\n</COMMUNICATION></user_observations>",
         prompts: Mutex::new(Vec::new()),
         systems: Mutex::new(Vec::new()),
     };
-    crate::summary::run::run(&client, Some(db), job)
+    let summarized = crate::summary::run::run(&client, Some(db), job)
         .await
         .expect("the run succeeds")
-        .expect("the run has messages to summarize")
+        .expect("the run has messages to summarize");
+    let prompt = client.prompts.lock().unwrap().last().cloned().unwrap();
+    (summarized, prompt)
 }
 
 /// Run a first turn for `job` whose reply carries, besides its summary, a
@@ -801,6 +811,7 @@ fn the_summarizers_memory_block_lists_the_desk_categories_in_the_profiles_order(
         references: &[],
         memories: &memories,
         memory_enabled: true,
+        user_observations_requested: false,
         anchored_facts: false,
         system_prompt: "",
         prompts: &prompts,

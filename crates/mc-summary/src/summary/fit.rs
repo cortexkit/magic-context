@@ -169,6 +169,9 @@ pub struct Input<'a> {
     pub references: &'a [ReferenceCompartment],
     pub memories: &'a [StoredMemory],
     pub memory_enabled: bool,
+    /// The prompt asks for observations about the person. Without them it
+    /// carries a line that says so, which counts here too.
+    pub user_observations_requested: bool,
     /// The two-pass historian's first turn: no memory block, and the anchor
     /// instruction instead.
     pub anchored_facts: bool,
@@ -299,7 +302,7 @@ pub fn fit(input: &Input<'_>) -> Result<Fit, String> {
             project_memory: &project_memory,
             input_source: &header,
             memory_enabled: input.memory_enabled,
-            user_observations_requested: false,
+            user_observations_requested: input.user_observations_requested,
             extraction_free: false,
             anchored_facts: input.anchored_facts,
             turn_one_instruction: &input.prompts.turn_one,
@@ -491,6 +494,7 @@ mod tests {
             references,
             memories,
             memory_enabled: true,
+            user_observations_requested: false,
             anchored_facts: false,
             system_prompt: "system",
             prompts: prompts(),

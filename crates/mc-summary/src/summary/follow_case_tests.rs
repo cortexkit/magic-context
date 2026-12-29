@@ -1325,8 +1325,8 @@ async fn ordinary_coding_sends_keep_their_prompt_and_request_bytes() {
     assert_eq!(sends[1].0, sends[0].0);
     let expected = [
         (
-            "d04506845c328388ebe40afb1c5d4ee31a68202b09c70be0e342450769bc3793",
-            "dc3dd525c8ed91fd7cd788f5eede6023ed2a787e10cfdcffa10e962b936d7b47",
+            "a64be00f679d164ab7779f767f4fd33f86693217327b68ffa88e33ef1fa97901",
+            "dacb35c47cc65445dc7be67b5546d5237556ee18dc6a81455d912aba231d737d",
         ),
         (
             "1467cea63e2197a4c674d9c2bcc7e629f6d64847a258f42f76d722e0d575a969",

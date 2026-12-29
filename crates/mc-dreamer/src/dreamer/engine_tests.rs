@@ -2782,3 +2782,11 @@ pub async fn a_spending_placement_wait_for_a_nightly_task_runs_at_its_next_sched
         assert_ne!(sends[0], sends[1], "fresh send id at next slot");
     }
 }
+
+/// Summaries ask for observations about the person while this review runs,
+/// and take it to run when no schedule is set (`Settings::observes_person`).
+/// Without a default schedule here, they would collect what nobody reads.
+#[test]
+fn a_review_that_summaries_count_on_runs_by_default() {
+    assert!(!default_schedule("review-user-memories").is_empty());
+}

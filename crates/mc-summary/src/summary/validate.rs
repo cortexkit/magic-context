@@ -101,9 +101,6 @@ pub struct ValidateOptions {
     /// Facts are also gated by the explicit auto-promote switch.
     #[serde(default = "default_true")]
     pub auto_promote: bool,
-    /// Privacy gate for historian user-behavior observations.
-    #[serde(default)]
-    pub user_memory_collection_enabled: bool,
     /// Explicit wrapup runs retain their final compartment instead of deleting it during cleanup.
     #[serde(default)]
     pub force_keep_last_compartment: bool,
@@ -120,7 +117,6 @@ impl Default for ValidateOptions {
             in_emergency: false,
             memory_enabled: true,
             auto_promote: true,
-            user_memory_collection_enabled: false,
             force_keep_last_compartment: false,
         }
     }

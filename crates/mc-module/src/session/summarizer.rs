@@ -672,6 +672,7 @@ impl Session {
             language: settings.language.clone(),
             memory_enabled,
             auto_promote: settings.auto_promote,
+            observes_person: settings.observes_person,
             emergency,
             force_keep_last_compartment,
             memory_context: self.memory_context.clone(),

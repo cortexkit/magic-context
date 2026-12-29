@@ -116,6 +116,9 @@ pub struct Request {
     pub memory_enabled: bool,
     /// `memory.auto_promote`: the facts it reports are kept.
     pub auto_promote: bool,
+    /// The nightly review of what is known about the person can run, so the
+    /// summarizer may report observations about them.
+    pub observes_person: bool,
     /// The run started in the force band. Its reply keeps every summary,
     /// the last one included, as the plugin's emergency recovery does: the
     /// session needs the relief now.
@@ -169,6 +172,12 @@ impl Request {
     fn extracts_facts(&self) -> bool {
         self.memory_enabled
             && self.first_turn_scope() != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY
+    }
+
+    /// Observations need a chat that may store memories, as facts do, and a
+    /// review that will read them.
+    fn extracts_observations(&self) -> bool {
+        self.extracts_facts() && self.observes_person
     }
 }
 
@@ -1413,6 +1422,7 @@ pub fn build_turn_one_with_budget(
         // facts with them.
         memories: &[],
         memory_enabled: anchored,
+        user_observations_requested: job.extracts_observations(),
         anchored_facts: anchored,
         system_prompt: system,
         prompts: call.prompts,
@@ -1439,7 +1449,7 @@ pub fn build_turn_one_with_budget(
         project_memory: &fitted.project_memory,
         input_source: &input,
         memory_enabled: anchored,
-        user_observations_requested: false,
+        user_observations_requested: job.extracts_observations(),
         extraction_free: false,
         anchored_facts: anchored,
         turn_one_instruction: &call.prompts.turn_one,
@@ -1720,12 +1730,15 @@ pub(super) fn use_reply(
             }
         })?;
     super::hashes::sanitize(&mut validated.compartments, &hashes);
-    if !anchored {
+    if !anchored || !job.extracts_observations() {
         // The request asked for no observations, but a reply can carry them
         // anyway. With memory admissions off (memory switched off, or the
-        // session's memory pack refused) the session stores nothing about
-        // the person either, so they go before anything is published.
+        // session's memory pack refused), or with the review of what is
+        // known about the person switched off, the session stores nothing
+        // about the person, so they go before anything is published.
         validated.user_observations.clear();
+    }
+    if !anchored {
         // A session whose memory pack was refused keeps no primer candidate
         // either: a stored candidate is input the nightly primer tasks recall
         // and promote later, and nothing of the session's memory is kept
@@ -1819,7 +1832,6 @@ pub fn validation_inputs(
         auto_promote: job.auto_promote,
         in_emergency: job.emergency,
         force_keep_last_compartment: job.force_keep_last_compartment && !chunk.has_more,
-        ..ValidateOptions::default()
     };
     (prior, options)
 }
