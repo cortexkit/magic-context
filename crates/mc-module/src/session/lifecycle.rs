@@ -673,7 +673,7 @@ impl Session {
             // A view whose delivery was not confirmed belongs to the old
             // kind of chat. Never replay it on the new scope.
             self.unconfirmed.clear();
-            self.fork_view = None;
+            self.prepared_view = None;
             self.latest = None;
             self.latest_unknown = self.version > 0;
             self.baseline = None;
