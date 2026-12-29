@@ -121,7 +121,11 @@ impl Router for Client {
         &self,
         _: cortexkit_role_routing::select::SelectRequest,
     ) -> Result<cortexkit_role_routing::select::SelectAnswer, crate::routing::RouteError> {
-        unreachable!()
+        Err(crate::routing::RouteError {
+            code: "no_route".into(),
+            message: "The test runner has no summary model.".into(),
+            detail: None,
+        })
     }
 
     async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {

@@ -475,6 +475,7 @@ async fn host_head_only_sends_additions_and_rejects_a_drop() {
         root: dir.display().to_string(),
     });
     let mut setup = setup_request(entries.last().unwrap(), None);
+    setup.preset = crate::catalog::Preset::Head.as_str().into();
     setup.host_can_compact = Some(true);
     let features = session.features;
     session.take_management(Management::HeadOnly);
@@ -499,6 +500,7 @@ async fn host_head_only_sends_additions_and_rejects_a_drop() {
     assert!(!session.publish(&client, candidate).await);
     assert_eq!(offered_since(&client, before).len(), 1);
     assert!(session.search_enabled());
+    assert!(!session.search_mark().is_subagent);
 
     session.take_management(Management::Managed);
     assert_eq!(session.summarized_through(), Some(18));
