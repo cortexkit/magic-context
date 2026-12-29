@@ -91,10 +91,13 @@ export function getUserMemoryCandidates(db: Database): UserMemoryCandidate[] {
     }));
 }
 
-export function deleteUserMemoryCandidates(db: Database, ids: number[]): void {
-    if (ids.length === 0) return;
+export function deleteUserMemoryCandidates(db: Database, ids: number[]): number {
+    if (ids.length === 0) return 0;
     const placeholders = ids.map(() => "?").join(",");
-    db.prepare(`DELETE FROM user_memory_candidates WHERE id IN (${placeholders})`).run(...ids);
+    return Number(
+        db.prepare(`DELETE FROM user_memory_candidates WHERE id IN (${placeholders})`).run(...ids)
+            .changes,
+    );
 }
 
 /**
@@ -213,19 +216,21 @@ export function getActiveUserMemories(db: Database): UserMemory[] {
     return rows.map(parseUserMemoryRow);
 }
 
-export function updateUserMemoryContent(db: Database, id: number, content: string): void {
-    db.prepare("UPDATE user_memories SET content = ?, updated_at = ? WHERE id = ?").run(
-        content,
-        Date.now(),
-        id,
-    );
+export function updateUserMemoryContent(db: Database, id: number, content: string): number {
+    const result = db
+        .prepare("UPDATE user_memories SET content = ?, updated_at = ? WHERE id = ?")
+        .run(content, Date.now(), id);
+    return Number(result.changes);
 }
 
-export function dismissUserMemory(db: Database, id: number): void {
+export function dismissUserMemory(db: Database, id: number): number {
     // Only active-to-dismissed transitions should rewrite the timestamp; repeats leave the profile unchanged.
-    db.prepare(
-        "UPDATE user_memories SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
-    ).run(Date.now(), id);
+    const result = db
+        .prepare(
+            "UPDATE user_memories SET status = 'dismissed', updated_at = ? WHERE id = ? AND status = 'active'",
+        )
+        .run(Date.now(), id);
+    return Number(result.changes);
 }
 
 export function restoreUserMemory(db: Database, id: number): void {

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 
 import { DREAMER_REVIEWER_AGENT } from "../../../agents/dreamer";
+import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
 import { _resetKeepSubagentsForTesting, setKeepSubagents } from "../../../shared/keep-subagents";
 import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
@@ -9,6 +10,8 @@ import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { reviewUserMemories } from "./review-user-memories";
 import {
+    deleteUserMemoryCandidates,
+    getActiveUserMemories,
     getUserMemoryCandidates,
     insertUserMemory,
     insertUserMemoryCandidates,
@@ -28,6 +31,132 @@ afterEach(() => {
 });
 
 describe("reviewUserMemories", () => {
+    for (const transport of ["child session", "completion carrier"] as const) {
+        test(`uses only observations shown to the ${transport} reviewer and counts rows written`, async () => {
+            const leaseKey = "review-snapshot";
+            const db = freshDb(leaseKey);
+            try {
+                insertUserMemoryCandidates(db, [
+                    { sessionId: "s1", content: "Prefers short replies." },
+                    { sessionId: "s2", content: "Checks diffs." },
+                    { sessionId: "s3", content: "Expects tests." },
+                    { sessionId: "s4", content: "Reads test logs." },
+                    { sessionId: "s5", content: "Keep for later." },
+                ]);
+                const existing = insertUserMemory(db, "Checks code.", []);
+                const missing = insertUserMemory(db, "A memory removed during review.", []);
+                const dismiss = insertUserMemory(db, "An obsolete stable memory.", []);
+                const offered = getUserMemoryCandidates(db);
+                const [promoted, updated, consumed, removed, keep] = offered.map(({ id }) => id);
+                const lateContents = ["Late explicit", "Late promotion", "Late update"];
+                let answer = "";
+                const respond = (prompt: string) => {
+                    for (const candidate of offered) expect(prompt).toContain(candidate.content);
+                    for (const content of lateContents) expect(prompt).not.toContain(content);
+                    deleteUserMemoryCandidates(db, [removed]);
+                    db.prepare("DELETE FROM user_memories WHERE id = ?").run(missing);
+                    insertUserMemoryCandidates(
+                        db,
+                        lateContents.map((content) => ({ sessionId: "late", content })),
+                    );
+                    const lateIds = new Map(
+                        getUserMemoryCandidates(db).map(({ content, id }) => [content, id]),
+                    );
+                    const lateStable = insertUserMemory(db, "New stable memory.", []);
+                    answer = JSON.stringify({
+                        promote: [
+                            {
+                                content: "Prefers concise replies.",
+                                candidate_ids: [promoted, lateIds.get("Late promotion")],
+                            },
+                        ],
+                        update_existing: [
+                            {
+                                memory_id: existing,
+                                content: "Checks diffs carefully.",
+                                candidate_ids: [updated, lateIds.get("Late update")],
+                            },
+                            {
+                                memory_id: lateStable,
+                                content: "Wrong target.",
+                                candidate_ids: [keep],
+                            },
+                            { memory_id: missing, content: "This row is gone." },
+                        ],
+                        dismiss_existing: [
+                            { memory_id: lateStable },
+                            { memory_id: missing },
+                            { memory_id: dismiss },
+                        ],
+                        consume_candidate_ids: [consumed, removed, lateIds.get("Late explicit")],
+                    });
+                };
+                const client = {
+                    session: {
+                        create: async () => ({ id: "review" }),
+                        prompt: async ({ body }: { body: { parts: { text: string }[] } }) => {
+                            respond(body.parts[0].text);
+                            return {};
+                        },
+                        messages: async () => ({
+                            data: [
+                                {
+                                    info: { role: "assistant", time: { created: 1 } },
+                                    parts: [{ type: "text", text: answer }],
+                                },
+                            ],
+                        }),
+                        delete: async () => ({}),
+                    },
+                };
+                const hiddenCompletionExecutor = {
+                    capabilities: { tools: false, harness: "opencode2" },
+                    open: async () => ({ id: "review" }),
+                    attempt: async (_handle, request) =>
+                        respond(request.body?.parts?.[0]?.text ?? ""),
+                    collect: async () => ({ text: answer, reasoning: null, lengthCapped: false }),
+                    close: async () => {},
+                } satisfies HiddenCompletionExecutor;
+                const result = await reviewUserMemories({
+                    db,
+                    ...(transport === "child session"
+                        ? { client: client as never }
+                        : { hiddenCompletionExecutor }),
+                    parentSessionId: "ses-parent",
+                    sessionDirectory: "/repo/project",
+                    holderId: "holder",
+                    leaseKey,
+                    deadline: Date.now() + 60_000,
+                    promotionThreshold: 3,
+                });
+
+                expect(
+                    getUserMemoryCandidates(db)
+                        .map(({ content }) => content)
+                        .sort(),
+                ).toEqual(["Keep for later.", ...lateContents]);
+                const active = getActiveUserMemories(db);
+                expect(
+                    active.find(({ content }) => content === "Prefers concise replies.")
+                        ?.sourceCandidateIds,
+                ).toEqual([promoted]);
+                expect(active.map(({ content }) => content).sort()).toEqual([
+                    "Checks diffs carefully.",
+                    "New stable memory.",
+                    "Prefers concise replies.",
+                ]);
+                expect(result).toEqual({
+                    promoted: 1,
+                    merged: 1,
+                    dismissed: 1,
+                    candidatesConsumed: 3,
+                });
+            } finally {
+                db.close();
+            }
+        });
+    }
+
     test("archives but does not delete an unsettled child and logs its sweep handoff", async () => {
         const db = freshDb("review-user-memories");
         insertUserMemoryCandidates(db, [

@@ -120,6 +120,10 @@ export async function reviewUserMemories(args: ReviewUserMemoriesArgs): Promise<
     }
 
     const stableMemories = getActiveUserMemories(args.db);
+    const offered = {
+        candidateIds: new Set(candidates.map(({ id }) => id)),
+        memoryIds: new Set(stableMemories.map(({ id }) => id)),
+    };
     log(
         `[dreamer] user-memories: reviewing ${candidates.length} candidate(s) against ${stableMemories.length} stable memorie(s)`,
     );
@@ -266,7 +270,7 @@ If no promotions are warranted, return empty arrays. Always consume reviewed can
                           ...(run.completion.modelId ? { modelId: run.completion.modelId } : {}),
                       }),
             });
-            return applyReviewVerdict(args, leaseKey, run.validated, result);
+            return applyReviewVerdict(args, leaseKey, run.validated, offered, result);
         }
         const client = args.client;
         if (!client) {
@@ -331,7 +335,7 @@ If no promotions are warranted, return empty arrays. Always consume reviewed can
         promptSettled = true;
 
         recordInvocation({ status: "completed", messages: reviewRun.output });
-        return applyReviewVerdict(args, leaseKey, reviewRun.validated, result);
+        return applyReviewVerdict(args, leaseKey, reviewRun.validated, offered, result);
     } catch (error) {
         const errorDescription = describeError(error);
         log(
@@ -372,76 +376,78 @@ function applyReviewVerdict(
     args: ReviewUserMemoriesArgs,
     leaseKey: string,
     parsed: ReviewVerdict,
+    offered: { candidateIds: ReadonlySet<number>; memoryIds: ReadonlySet<number> },
     result: ReviewResult,
 ): ReviewResult {
+    // History summaries can add observations while the reviewer is answering. Only
+    // IDs in the prompt may be consumed or serve as promotion provenance.
+    const offeredCandidates = (ids?: number[]) =>
+        (ids ?? []).filter((id) => offered.candidateIds.has(id));
     const promotions = (parsed.promote ?? [])
         .map((p) => ({
             content: p.content?.trim() ?? "",
-            candidateIds: p.candidate_ids ?? [],
+            candidateIds: offeredCandidates(p.candidate_ids),
         }))
         .filter((p) => p.content.length > 0);
     const updates = (parsed.update_existing ?? [])
         .map((u) => ({
             memoryId: u.memory_id,
             content: u.content?.trim() ?? "",
+            candidateIds: offeredCandidates(u.candidate_ids),
         }))
-        .filter((u) => Boolean(u.memoryId) && u.content.length > 0);
-    const dismissals = (parsed.dismiss_existing ?? []).filter((d) => Boolean(d.memory_id));
+        .filter((u) => offered.memoryIds.has(u.memoryId) && u.content.length > 0);
+    const dismissals = (parsed.dismiss_existing ?? []).filter((d) =>
+        offered.memoryIds.has(d.memory_id),
+    );
     // A candidate behind a promotion or merge has been used even when the
     // reviewer forgets to list it for consumption; leaving it in the pool lets
     // the next review promote the same trait again.
     const consumeCandidateIds = [
         ...new Set([
-            ...(parsed.consume_candidate_ids ?? []),
+            ...offeredCandidates(parsed.consume_candidate_ids),
             ...promotions.flatMap((promotion) => promotion.candidateIds),
-            ...(parsed.update_existing ?? []).flatMap((update) =>
-                update.memory_id && update.content?.trim() ? (update.candidate_ids ?? []) : [],
-            ),
+            ...updates.flatMap((update) => update.candidateIds),
         ]),
     ];
 
     // Re-check the lease only after BEGIN IMMEDIATE has serialized writers.
     // A lost lease throws so the executor hot-retries instead of recording
     // completion and advancing next_due_at past unprocessed work.
-    runLeaseGuardedWrite(args.db, args.holderId, leaseKey, () => {
+    const written = runLeaseGuardedWrite(args.db, args.holderId, leaseKey, () => {
         for (const promotion of promotions) {
             insertUserMemory(args.db, promotion.content, promotion.candidateIds);
         }
 
-        for (const update of updates) {
-            updateUserMemoryContent(args.db, update.memoryId, update.content);
-        }
+        const merged = updates.filter(
+            ({ memoryId, content }) => updateUserMemoryContent(args.db, memoryId, content) > 0,
+        );
+        const dismissed = dismissals.filter(
+            ({ memory_id }) => dismissUserMemory(args.db, memory_id) > 0,
+        );
 
-        for (const dismissal of dismissals) {
-            dismissUserMemory(args.db, dismissal.memory_id);
-        }
+        result.candidatesConsumed = deleteUserMemoryCandidates(args.db, consumeCandidateIds);
 
-        if (consumeCandidateIds.length > 0) {
-            deleteUserMemoryCandidates(args.db, consumeCandidateIds);
-        }
-
-        if (promotions.length > 0 || updates.length > 0 || dismissals.length > 0) {
+        if (promotions.length > 0 || merged.length > 0 || dismissed.length > 0) {
             bumpProjectUserProfileVersion(args.db);
         }
+        return { merged, dismissed };
     });
 
     result.promoted = promotions.length;
-    result.merged = updates.length;
-    result.dismissed = dismissals.length;
-    result.candidatesConsumed = consumeCandidateIds.length;
-
+    result.merged = written.merged.length;
+    result.dismissed = written.dismissed.length;
     for (const promotion of promotions) {
         log(`[dreamer] user-memories: promoted "${promotion.content.slice(0, 60)}..."`);
     }
-    for (const update of updates) {
+    for (const update of written.merged) {
         log(`[dreamer] user-memories: updated memory #${update.memoryId}`);
     }
-    for (const dismissal of dismissals) {
+    for (const dismissal of written.dismissed) {
         log(
             `[dreamer] user-memories: dismissed memory #${dismissal.memory_id} — ${dismissal.reason ?? "no reason"}`,
         );
     }
-    if (consumeCandidateIds.length > 0) {
+    if (result.candidatesConsumed > 0) {
         log(`[dreamer] user-memories: consumed ${result.candidatesConsumed} candidate(s)`);
     }
 
