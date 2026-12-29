@@ -177,6 +177,8 @@ impl Engine {
             params![id, encode(&request.apps).map_err(super::database)?, request.after_switch,
                 encode(&observed).map_err(super::database)?, now()],
         ).map_err(super::database)?;
+        // A program without this ledger must not serve the store any more.
+        crate::context_db::need_app_move_ledger(&tx).map_err(super::database)?;
         let answer = reply(&tx, &id, true)?;
         tx.commit().map_err(super::database)?;
         Ok(answer)
