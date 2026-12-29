@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::child_scopes::WorkerScope;
 use crate::client::{
-    Child, ChildCancel, ChildRetract, ClientError, CoreRefusal, DoorRefusal, EntorhinalRefusal,
-    RunnerClient,
+    Child, ChildCancel, ChildRetract, ClientError, CoreRefusal, DispatchCheck, DoorRefusal,
+    EntorhinalRefusal, RunnerClient,
 };
 use crate::context_db::ContextDb;
 use crate::dreamer::{
@@ -101,6 +101,10 @@ macro_rules! forward_async {
 // Forward even the methods that have trait defaults: a dispatch fence must
 // not change what the fixture answers. Forward new trait methods here too.
 impl<C: RunnerClient> RunnerClient for DispatchClient<C> {
+    fn own_app_harness(&self) -> Option<&str> {
+        self.client.own_app_harness()
+    }
+
     fn runner_setup(&self, runner: &str) {
         self.client.runner_setup(runner);
     }
@@ -118,6 +122,9 @@ impl<C: RunnerClient> RunnerClient for DispatchClient<C> {
     }
 
     forward_async! {
+        fn own_app_call(method: &str, params: Value, timeout: Duration, check: Option<DispatchCheck>) -> Result<Value, ClientError>;
+        fn send_child_task(child: &Child, request: SendRequest, creates_child: bool, check: Option<DispatchCheck>) -> Result<SendReply, ClientError>;
+        fn child_done(child: &Child);
         fn notice_keep(session: &SessionRef) -> bool;
         fn turn_system_cleared(session: &SessionRef) -> bool;
         fn clock_note_delivery(session: &SessionRef) -> Option<Vec<cortexkit_role_llm_runner::delivery_order::Mode>>;

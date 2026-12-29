@@ -1,0 +1,159 @@
+[
+  {
+    "when": "Between the two calls the app got another sign-in or lost the model. Ask personal.task_model again; the entry doesn't belong into tried.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "model_unavailable_now",
+        "message": "OpenCode has another sign-in or model now."
+      }
+    }
+  },
+  {
+    "when": "The plan or the key has no room. retry_after_ms only if the provider said it.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "limit",
+        "message": "usage limit reached",
+        "retry_after_ms": 5400000
+      }
+    }
+  },
+  {
+    "when": "The person has to sign in again.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "sign_in",
+        "message": "invalid credentials"
+      }
+    }
+  },
+  {
+    "when": "The request is larger than the model takes.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "too_long",
+        "message": "prompt is too long"
+      }
+    }
+  },
+  {
+    "when": "The provider's filter stopped the request or the answer.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "maybe",
+        "code": "content_refused",
+        "message": "blocked by the provider's safety filter"
+      }
+    }
+  },
+  {
+    "when": "The provider refused the request for another reason. Sending it again gives the same.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "refused",
+        "message": "unknown field"
+      }
+    }
+  },
+  {
+    "when": "No connection to the provider.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "offline",
+        "message": "getaddrinfo ENOTFOUND"
+      }
+    }
+  },
+  {
+    "when": "The provider has too much to do.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "overloaded",
+        "message": "overloaded"
+      }
+    }
+  },
+  {
+    "when": "timeout_ms is over.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "maybe",
+        "code": "timed_out",
+        "message": "The model took too long."
+      }
+    }
+  },
+  {
+    "when": "The app closed before the task began.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "no",
+        "code": "app_closed",
+        "message": "OpenCode was closed."
+      }
+    }
+  },
+  {
+    "when": "The app closed or died in the middle.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "maybe",
+        "code": "interrupted",
+        "message": "OpenCode was closed while the model worked."
+      }
+    }
+  },
+  {
+    "when": "You called personal.task_end while it ran.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "maybe",
+        "code": "ended",
+        "message": "The task was taken back."
+      }
+    }
+  },
+  {
+    "when": "Everything else.",
+    "reply": {
+      "result": {
+        "task_id": "task-0000000000000003",
+        "state": "failed",
+        "started": "maybe",
+        "code": "failed",
+        "message": "stream ended"
+      }
+    }
+  }
+]

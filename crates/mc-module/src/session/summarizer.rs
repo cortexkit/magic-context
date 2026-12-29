@@ -1042,6 +1042,7 @@ impl Session {
             && waiting.emergency_at != newest
             && waiting.refusal.code != crate::summary::account_wait::ROUTING_NOT_READY
             && waiting.refusal.person_ending.is_none()
+            && !waiting.refusal.own_app_lasting()
         {
             return Some(AccountAdmit::Emergency(newest));
         }

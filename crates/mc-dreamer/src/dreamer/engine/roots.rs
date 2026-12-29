@@ -120,6 +120,9 @@ impl Engine {
         reader: Option<&crate::dreamer::plan::Reader>,
         leases: &[Lease],
     ) -> RunEnd {
+        if let Some(hold) = own_app_tools_hold(client, kind) {
+            return hold;
+        }
         let folders = match roots {
             TaskRoots::One(root) => {
                 let end = self

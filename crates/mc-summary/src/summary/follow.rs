@@ -1387,6 +1387,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
         Some(Err(StateRead::GiveUp(reason))) => {
             if given_up(reason) {
+                client.child_done(&child).await;
                 return Ok(None);
             }
             None
@@ -1445,6 +1446,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 .await;
             }
             if given_up(reason) {
+                client.child_done(&child).await;
                 return Ok(None);
             }
         }
@@ -1556,9 +1558,25 @@ pub(super) async fn run<C: RunnerClient + Router>(
             return Err(error.interrupted_by_stop());
         }
         Err(CallError::Summary(SummaryError::OutcomeUnknown(_))) => {
+            client.child_done(&child).await;
             return after.give_up(client, Why::Unread).await;
         }
+        Err(CallError::Summary(error)) if error.own_app_cancelled() => {
+            after.stopped(client).await;
+            client.child_done(&child).await;
+            return Err(error.interrupted_by_stop());
+        }
+        Err(CallError::Summary(
+            error @ (SummaryError::NeverRan(_)
+            | SummaryError::AccountWait(_)
+            | SummaryError::PaidThenWait { .. }),
+        )) if client.own_app_harness().is_some() => {
+            let result = after.give_up(client, Why::RunNotCompleted).await;
+            client.child_done(&child).await;
+            return result.and(Err(error));
+        }
         Err(error) => {
+            client.child_done(&child).await;
             return match stopped(error) {
                 Some(error) => {
                     after.stopped(client).await;
@@ -1581,6 +1599,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
             })
             .await
         } else {
+            client.child_done(child_ref).await;
             after.give_up(client, reason).await
         }
     };
@@ -1663,6 +1682,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
     }
     Ok(Some(summarized))
 }
+
+#[cfg(test)]
+#[path = "follow_own_app_tests.rs"]
+mod own_app_tests;
 
 /// The error a followed run that a stop of its chat ended returns, as an
 /// ordinary run's: `None` when the stop did not end it.

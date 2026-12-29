@@ -1,0 +1,7 @@
+{
+  "method": "personal.task_result",
+  "params": {
+    "task_id": "task-0000000000000001",
+    "wait_ms": 25000
+  }
+}

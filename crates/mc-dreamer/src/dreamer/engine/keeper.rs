@@ -551,6 +551,10 @@ impl Engine {
                 end.outcome = "budget_stopped".into();
                 return true;
             }
+            Err(TaskError::Cancelled(usage)) => {
+                record_usage(end, usage.as_ref());
+                return true;
+            }
             Err(TaskError::PackChanged(usage)) => {
                 record_usage(end, usage.as_ref());
                 end.skip(SkipReason::new(

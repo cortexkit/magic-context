@@ -1,0 +1,10 @@
+{
+  "method": "personal.task_model",
+  "params": {
+    "task": "magic-context.dream.importance",
+    "harness": "opencode2",
+    "profile_id": "prof-7c1e0a52d9b34f16",
+    "project_id": "pj-0000000000000001",
+    "tried": []
+  }
+}

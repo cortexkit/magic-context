@@ -105,6 +105,40 @@ fn snapshot(session: &Session) -> serde_json::Value {
 }
 
 #[test]
+fn an_own_app_hold_blocks_emergency_summaries_until_setup_releases_it() {
+    let mut session = fixture(96_000, true);
+    let now = account_wait::now_ms();
+    let wait = AccountWait::own_app_wait(
+        "pi",
+        "cost_unknown",
+        "No model was configured.",
+        None,
+        SendKind::TurnOne,
+        now,
+    )
+    .unwrap();
+    session.account_refused(wait);
+    let last = session.index.entries().last().unwrap().clone();
+    session.index.extend_counted(
+        [Entry::new(
+            last.ordinal + 1,
+            "new-user-message",
+            Role::User,
+            last.ordinal + 1,
+            last.parts.clone(),
+        )],
+        Some("test/model"),
+    );
+    assert!(session.account_wait_admits_at(96.0, now + 60_000).is_none());
+
+    // Setup from the matching app clears only that app's lasting hold.
+    let waiting = session.account_wait.as_ref().unwrap();
+    assert_eq!(waiting.refusal.own_app_setup(), Some("pi"));
+    session.account_wait = None;
+    assert!(session.account_wait_admits_at(96.0, now + 60_000).is_some());
+}
+
+#[test]
 fn stretch_probe_agrees_with_ordinary_automatic_admission_and_leaves_state_unchanged() {
     let settings = Settings::default();
     let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;

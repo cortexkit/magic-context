@@ -1,0 +1,12 @@
+{
+  "result": {
+    "choice": {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "sign_in": "si-41d2c6b0e9a7f358",
+      "context": 200000,
+      "output": 64000,
+      "source": "configured"
+    }
+  }
+}

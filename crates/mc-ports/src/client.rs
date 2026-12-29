@@ -181,6 +181,27 @@ pub enum ChildRetract {
 /// Each call concerns one session: the transport sends it on a route bound to
 /// that session, so the request itself never names it.
 pub trait RunnerClient: Send + Sync + 'static {
+    /// One call to the app owner's management surface, outside any scope.
+    fn own_app_call(
+        &self,
+        _method: &str,
+        _params: serde_json::Value,
+        _timeout: std::time::Duration,
+        _check: Option<DispatchCheck>,
+    ) -> impl Future<Output = Result<serde_json::Value, ClientError>> + Send {
+        async {
+            Err(ClientError::refused(
+                "unavailable",
+                "no app owner available",
+            ))
+        }
+    }
+
+    /// The app that runs this work, when it does not use a managed runner.
+    fn own_app_harness(&self) -> Option<&str> {
+        None
+    }
+
     /// Setup can signal a runner restart without a consumer reconnect.
     fn runner_setup(&self, _runner: &str) {}
     fn note_chat_scope(
@@ -408,6 +429,26 @@ pub trait RunnerClient: Send + Sync + 'static {
             }
             self.send_child(child, request).await
         }
+    }
+    /// Whether a send creates its conversation is significant to an app that
+    /// needs the earlier texts to continue it. Managed runners keep them.
+    fn send_child_task(
+        &self,
+        child: &Child,
+        request: SendRequest,
+        _creates_child: bool,
+        check: Option<DispatchCheck>,
+    ) -> impl Future<Output = Result<SendReply, ClientError>> + Send {
+        async move {
+            match check {
+                Some(check) => self.send_child_guarded(child, request, check).await,
+                None => self.send_child(child, request).await,
+            }
+        }
+    }
+    /// The caller has saved the final answer or has abandoned the child.
+    fn child_done(&self, _child: &Child) -> impl Future<Output = ()> + Send {
+        async {}
     }
     /// Discover and read send status under the same child scope as the send.
     /// `None` means the runner did not declare the capability.

@@ -1222,6 +1222,100 @@ async fn route_retry_serializes_waits_sharing_an_owner() {
 }
 
 #[tokio::test]
+async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        for id in 1..=4_i64 {
+            let content = format!("Made-up rule {id}.");
+            conn.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                                      first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES (?1, 'project', ?2, 'swe:project-rules', 'PROJECT_RULES', ?3, ?4, 0, 0, 0, 0)",
+                params![id, PROJECT, content, crate::memory_writes::normalized_hash(&content)],
+            )?;
+        }
+        Ok::<(), rusqlite::Error>(())
+    }).unwrap();
+    let engine = Arc::new(
+        Engine::new(
+            "this",
+            vec![Box::new(crate::dreamer::tasks::curate::Curate)],
+        )
+        .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    let written = db.clone();
+    let owner = Arc::new(Owner::new(move |method, params| {
+        Ok(match method {
+            "personal.task_model" => {
+                assert_eq!(
+                    params,
+                    &json!({"task":"magic-context.dream.curate","harness":"pi",
+                "profile_id":"profile-fixture","project_id":PROJECT,"tried":[]})
+                );
+                json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"fixture", "context":400_000,"output":4_000,"source":"configured"}}})
+            }
+            "personal.task_run" => {
+                assert_eq!(params["max_output_tokens"], 4_000);
+                assert!(params["messages"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Made-up rule 1."));
+                assert!(params.get("tools").is_none());
+                json!({"result":{"task_id":params["task_id"],"state":"running"}})
+            }
+            "personal.task_result" => json!({"result":{"task_id":params["task_id"],"state":"done",
+            "text":"<curate><archive id=\"1\" reason=\"one-off\" why=\"one fictitious room\"/></curate>","cut":false}}),
+            "personal.task_end" => {
+                let status: String = written
+                    .with_connection(|conn| {
+                        conn.query_row("SELECT status FROM memories WHERE id = 1", [], |row| {
+                            row.get(0)
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(
+                    status, "archived",
+                    "the conversation was deleted before the batch committed"
+                );
+                json!({"result":{"ended":true}})
+            }
+            _ => panic!("unexpected call {method}"),
+        })
+    }));
+    let client = Arc::new(OwnApp::new(
+        owner.clone(),
+        Target::Project {
+            harness: "pi".into(),
+            profile_id: "profile-fixture".into(),
+            project_id: PROJECT.into(),
+        },
+        "magic-context.dream.curate",
+    ));
+    DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
+        .settled(&engine)
+        .await;
+    assert_eq!(
+        owner
+            .calls()
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "personal.task_model",
+            "personal.task_run",
+            "personal.task_result",
+            "personal.task_end",
+        ]
+    );
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("applied"));
+}
+
+#[tokio::test]
 async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
     let (_dir, db) = store();
     // Sixty-one rules make two parts of their category; one name makes a

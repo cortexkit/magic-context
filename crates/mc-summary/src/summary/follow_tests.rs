@@ -382,7 +382,7 @@ impl Runner {
 }
 
 /// Four messages, each saying `topic`.
-fn entries(topic: &str) -> Vec<Entry> {
+pub(super) fn entries(topic: &str) -> Vec<Entry> {
     (1..=4)
         .map(|ordinal| {
             let mut part = Part::new(
@@ -786,7 +786,7 @@ async fn start_and_stop(runner: &Runner, db: &ContextDb, job: &Request) {
 
 /// Mark every first turn as an earlier process's, and start a new process:
 /// it reads which chats have one open ([`read_at_start`]).
-fn as_earlier_process(db: &ContextDb) {
+pub(super) fn as_earlier_process(db: &ContextDb) {
     by_earlier_process(db);
     read_at_start(db);
 }

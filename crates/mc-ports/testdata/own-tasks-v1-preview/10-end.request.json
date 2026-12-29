@@ -1,0 +1,6 @@
+{
+  "method": "personal.task_end",
+  "params": {
+    "conversation": "conv-0000000000000001"
+  }
+}

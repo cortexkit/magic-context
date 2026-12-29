@@ -450,6 +450,9 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut failure: Option<String> = None;
     let mut paid_failure: Option<String> = None;
     let mut person_ending: Option<AccountWait> = None;
+    let app = client.own_app_harness();
+    let mut app_account_wait = None;
+    let mut fresh_app_selections = 0;
     // Every child the run creates is attributed to this session, its agent
     // and its project, before the child's first send.
     let purpose = crate::attribution::Purpose::summary(
@@ -510,6 +513,7 @@ async fn run_inner<C: RunnerClient + Router>(
             match tokio::time::timeout_at(deadline, client.select(select.clone())).await {
                 Ok(Ok(answer)) if tokio::time::Instant::now() < deadline => answer,
                 Ok(Ok(_)) | Err(_) => break,
+                Ok(Err(_)) if app_account_wait.is_some() => break,
                 Ok(Err(error)) if spend_limit.is_some() && paid_failure.is_none() => {
                     // Routing's own time for the other routes only moves the
                     // next try forward.
@@ -523,6 +527,11 @@ async fn run_inner<C: RunnerClient + Router>(
                     // Waiting charges no failure, so a fallback refusal must not
                     // erase the route failure that made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() && person_ending.is_none() {
+                        if let Some(wait) = app.and_then(|app| {
+                            AccountWait::own_app_selection(app, &error, SendKind::TurnOne)
+                        }) {
+                            return Err(SummaryError::NeverRan(wait));
+                        }
                         if let Some(wait) =
                             AccountWait::of_routing_unready(&error, SendKind::TurnOne, now_ms())
                         {
@@ -620,7 +629,9 @@ async fn run_inner<C: RunnerClient + Router>(
             Ok(None)
                 if failure.is_none()
                     && paid_failure.is_none()
-                    && (person_ending.is_some() || spend_limit.is_some()) =>
+                    && (person_ending.is_some()
+                        || spend_limit.is_some()
+                        || app_account_wait.is_some()) =>
             {
                 break;
             }
@@ -632,15 +643,40 @@ async fn run_inner<C: RunnerClient + Router>(
                     person_ending.as_ref(),
                 )));
             }
+            Err(Failure::NeverRan(wait))
+                if app.is_some() && wait.code == "model_unavailable_now" =>
+            {
+                if fresh_app_selections >= 3 {
+                    return Err(SummaryError::NeverRan(wait));
+                }
+                fresh_app_selections += 1;
+                selections_left += 1;
+                continue;
+            }
+            Err(Failure::AccountWait(wait))
+                if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
+            {
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
+                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                continue;
+            }
+            Err(Failure::PaidThenWait { error, wait })
+                if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
+            {
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
+                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                paid_failure = Some(error);
+                continue;
+            }
             // Sign-in on one provider does not prevent another route from
             // serving the summary. Walk the ordinary fallback ladder first.
             Err(Failure::AccountWait(wait)) if wait.person_ending.is_some() => {
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 person_ending = Some(wait);
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait }) if wait.person_ending.is_some() => {
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 paid_failure = Some(error);
                 person_ending = Some(wait);
                 continue;
@@ -650,7 +686,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     reselect
                         .after_spend_refusal(
                             client,
-                            answer.route.route_key(),
+                            mc_ports::own_app::exclusion_key(&answer),
                             &wait,
                             (!ran).then_some(&child_runner),
                             deadline,
@@ -662,7 +698,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait }) if wait.spend_limit().is_some() => {
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 paid_failure = Some(error);
                 spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;
@@ -726,12 +762,12 @@ async fn run_inner<C: RunnerClient + Router>(
                 return Err(error.interrupted_by_stop());
             }
             Err(Failure::NotSent(error)) => {
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 failure = Some(error);
                 continue;
             }
             Err(Failure::Failed(error)) => {
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 paid_failure = Some(error);
                 continue;
             }
@@ -776,6 +812,12 @@ async fn run_inner<C: RunnerClient + Router>(
                 });
             }
         }
+    }
+    if let Some(wait) = app_account_wait {
+        return Err(match paid_failure {
+            Some(error) => SummaryError::PaidThenWait { error, wait },
+            None => SummaryError::AccountWait(wait),
+        });
     }
     match spend_limit {
         // A failure of another model is what the person has to know, and it
@@ -977,7 +1019,7 @@ impl SummaryError {
     /// asked a model and then found no other ended because of that model.
     pub fn no_model(&self) -> Option<&NoModel> {
         match self.bookkeeping() {
-            Self::AccountWait(wait) => wait.no_model.as_deref(),
+            Self::AccountWait(wait) | Self::NeverRan(wait) => wait.no_model.as_deref(),
             Self::NoModel { refusal, .. } => Some(refusal),
             _ => None,
         }
@@ -1000,6 +1042,9 @@ impl SummaryError {
             Self::RetryableSend { floor, .. } => *floor,
             Self::RunFailed(failure) => {
                 let error = failure.policy_error()?;
+                if app_failure(error) && error.provider_code == "overloaded" {
+                    return Some(backoff(retry));
+                }
                 if error.class != "transient" {
                     return None;
                 }
@@ -1016,6 +1061,26 @@ impl SummaryError {
             _ => None,
         }
     }
+
+    /// These endings are not permission to ask the same question elsewhere.
+    pub fn own_app_terminal(&self) -> bool {
+        self.own_app_cancelled()
+            || self
+                .run_policy_error()
+                .is_some_and(|error| app_failure(error) && error.provider_code == "task_id_reuse")
+    }
+
+    pub fn own_app_cancelled(&self) -> bool {
+        matches!(self, Self::RunFailed(failure) if failure.state == states::CANCELLED
+            && failure.reason.as_deref() == Some("own_app_ended"))
+    }
+}
+
+fn app_failure(error: &RunError) -> bool {
+    matches!(
+        error.class.as_str(),
+        mc_ports::own_app::FAILED_CLASS | mc_ports::own_app::NEVER_STARTED
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1652,6 +1717,7 @@ async fn summarize_on<C: RunnerClient>(
         prompts: call.prompts,
         keep_child: call.keep_child,
     };
+    let child = asked.child.clone();
     let project = records.map(|records| records.project);
     // An invalid reply fails this model; the run moves on to the next one.
     match use_reply(
@@ -1668,6 +1734,7 @@ async fn summarize_on<C: RunnerClient>(
         Ok(summarized) => Ok(Some(summarized)),
         Err(error) => {
             release();
+            client.child_done(&child).await;
             Err(Failure::Failed(format!("invalid turn-one reply: {error}")))
         }
     }
@@ -1966,6 +2033,9 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             dispatch,
         )
         .await;
+        if result.is_err() {
+            client.child_done(&child).await;
+        }
         let paid = spent.is_some();
         if let Some((accepted, observed)) = accepted_send.as_deref_mut().zip(observed.as_ref()) {
             // A receipt for a send that never reached the host is not an
@@ -2078,6 +2148,12 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             }
             // The child names the run to the runner's owner, who can match it
             // against the runner's own records.
+            Err(CallError::Summary(error)) if error.own_app_cancelled() => {
+                return Err(Failure::Stopped(Box::new(error)));
+            }
+            Err(CallError::Summary(error)) if error.own_app_terminal() => {
+                return Err(Failure::HostRefused(error.to_string()));
+            }
             Err(CallError::Summary(
                 error @ (SummaryError::Failed(_)
                 | SummaryError::RetryableSend { .. }
@@ -2709,10 +2785,14 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
         let sent = tokio::select! {
             biased;
             sent = tokio::time::timeout_at(how.deadline, async {
-                if let Some(fence) = &fence {
-                    client.send_child_guarded(child, request.clone(), fence.authorize.clone()).await
+                if client.own_app_harness().is_some() && fence.as_ref().is_some_and(|fence| fence.reattach) {
+                    // A persisted second turn may already have run. Ask only
+                    // for the original ID; its conversation is not rebuilt.
+                    client.child_send_status(child, SendStatusRequest::new(&request.send_id)).await
+                        .unwrap_or_else(|| Err(ClientError::refused(crate::client::OUTCOME_UNKNOWN, "no receipt for the app task")))
                 } else {
-                    client.send_child(child, request.clone()).await
+                    client.send_child_task(child, request.clone(), how.creates_child,
+                        fence.as_ref().map(|fence| fence.authorize.clone())).await
                 }
             }) => sent,
             _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
@@ -2835,6 +2915,33 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             Ok(Err(error)) => {
                 if let Some(observed) = reported.as_deref_mut() {
                     observed.never_delivered = true;
+                }
+                if let Some(app) = client.own_app_harness() {
+                    let code = error.code.as_deref().unwrap_or("failed");
+                    let hint = error
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail["retry_after_ms"].as_u64());
+                    if let Some(wait) = AccountWait::own_app_wait(
+                        app,
+                        code,
+                        &error.message,
+                        hint.map(|ms| ms as f64 / 1_000.0),
+                        how.send,
+                        now_ms(),
+                    ) {
+                        return Err(SummaryError::NeverRan(wait).into());
+                    }
+                    return Err(SummaryError::RunFailed(RunFailure {
+                        state: states::ERROR.into(),
+                        error: Some(Box::new(RunError::new(
+                            mc_ports::own_app::NEVER_STARTED,
+                            error.message,
+                            code,
+                        ))),
+                        reason: None,
+                    })
+                    .into());
                 }
                 return Err(send_refused(&error, how.send).into());
             }
@@ -3152,6 +3259,35 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
             Some(serde_json::to_value(&result).expect("run status serializes"));
     }
     if result.state != states::COMPLETED {
+        if let Some(app) = client.own_app_harness() {
+            if let Some(error) = result.error.as_ref().filter(|error| app_failure(error)) {
+                if let Some(wait) = AccountWait::own_app_wait(
+                    app,
+                    &error.provider_code,
+                    &error.message,
+                    error.retry_after_secs,
+                    send,
+                    now_ms(),
+                ) {
+                    if error.class == mc_ports::own_app::NEVER_STARTED {
+                        if let Some(observed) = reported.as_deref_mut() {
+                            observed.never_delivered = true;
+                        }
+                        let error = if matches!(wait.code.as_str(), "limit" | "sign_in") {
+                            SummaryError::AccountWait(wait)
+                        } else {
+                            SummaryError::NeverRan(wait)
+                        };
+                        return Err(error.into());
+                    }
+                    return Err(SummaryError::PaidThenWait {
+                        error: error.message.clone(),
+                        wait,
+                    }
+                    .into());
+                }
+            }
+        }
         if let Some(code) = super::payer::terminal(client, child, &result).await {
             let ids = super::payer::SendIds::new(child, send_id, Some(&run_id));
             let receipt = timeout_at(

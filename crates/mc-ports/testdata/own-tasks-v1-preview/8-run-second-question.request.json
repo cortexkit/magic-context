@@ -1,0 +1,31 @@
+{
+  "method": "personal.task_run",
+  "params": {
+    "task_id": "task-0000000000000002",
+    "conversation": "conv-0000000000000001",
+    "task": "magic-context.summary",
+    "chat": "own-7c1f0a52d9e84b36-ses_00000000000000000000000000000001",
+    "entry": {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "sign_in": "si-41d2c6b0e9a7f358"
+    },
+    "system": "You write summaries.",
+    "messages": [
+      {
+        "role": "user",
+        "text": "Sum this up: …"
+      },
+      {
+        "role": "assistant",
+        "text": "A summary."
+      },
+      {
+        "role": "user",
+        "text": "Compare it with these memories: …"
+      }
+    ],
+    "max_output_tokens": 32000,
+    "timeout_ms": 600000
+  }
+}

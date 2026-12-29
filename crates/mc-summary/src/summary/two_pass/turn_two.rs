@@ -2388,7 +2388,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     .send_guarded(
                         self.client,
                         self.db,
-                        child,
+                        child.clone(),
                         &key,
                         gates::render_input(check).as_str(),
                         &system,
@@ -2421,6 +2421,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
+                        self.client.child_done(&child).await;
                         reply
                     }
                     Err((
@@ -2428,6 +2429,10 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         by_stop,
                     )) => return Ok(Err(Stopped::Unknown { by_stop })),
                     Err((SummaryError::StoppedBeforeSend | SummaryError::PackChanged, _)) => {
+                        return Ok(Err(Stopped::Session));
+                    }
+                    Err((error, _)) if error.own_app_cancelled() => {
+                        self.client.child_done(&child).await;
                         return Ok(Err(Stopped::Session));
                     }
                     // This check won't be reattached. The caller revokes the
@@ -2447,6 +2452,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 )
                             })
                             .map_err(|error| error.to_string())?;
+                        self.client.child_done(&child).await;
                         return Ok(Err(Stopped::AccountWait(wait)));
                     }
                     Err((error, by_stop)) => {
@@ -2464,6 +2470,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
+                        self.client.child_done(&child).await;
                         return Ok(Ok(Err((
                             if by_stop {
                                 "stopped"
@@ -3969,9 +3976,10 @@ async fn reattach<C: RunnerClient>(
             .await;
         match result.map_err(SummaryError::split_stop) {
             Ok(reply) => {
-                if accept_reply(db, stage, &carrier, &reply, &expected, digest, generation)?
-                    .is_some()
-                {
+                let released =
+                    accept_reply(db, stage, &carrier, &reply, &expected, digest, generation)?;
+                client.child_done(&carrier.child(&carrier.child)).await;
+                if released.is_some() {
                     return Ok(None);
                 }
             }
@@ -3982,6 +3990,7 @@ async fn reattach<C: RunnerClient>(
                 _,
             )) => {
                 revoke_for_account(db, stage)?;
+                client.child_done(&carrier.child(&carrier.child)).await;
                 return Ok(Some(wait));
             }
             Err((
@@ -3995,6 +4004,7 @@ async fn reattach<C: RunnerClient>(
                     write(db, |tx, _| count_visit(tx, stage)).map_err(|error| error.to_string())?;
                 if visits >= UNKNOWN_MAX_VISITS {
                     give_up(if by_stop { "stopped" } else { OUTCOME_UNKNOWN }, "expired")?;
+                    client.child_done(&carrier.child(&carrier.child)).await;
                 }
                 return Ok(None);
             }
@@ -4002,6 +4012,11 @@ async fn reattach<C: RunnerClient>(
                 return Ok(payer_exit(db, stage, &job.owner, &exit)?)
             }
             Err((SummaryError::StoppedBeforeSend, _)) => return Ok(None),
+            Err((error, _)) if error.own_app_cancelled() => {
+                revoke_for_account(db, stage)?;
+                client.child_done(&carrier.child(&carrier.child)).await;
+                return Ok(None);
+            }
             Err((SummaryError::PackChanged, _)) => {
                 // The input authority changed before the send went out again.
                 release_on_pack_change(db, stage, &carrier.owner, None)?;
@@ -4016,6 +4031,7 @@ async fn reattach<C: RunnerClient>(
                     },
                     "transport_failed",
                 )?;
+                client.child_done(&carrier.child(&carrier.child)).await;
                 return Ok(None);
             }
         }
@@ -4064,12 +4080,20 @@ async fn reattach<C: RunnerClient>(
 /// memories in the first turn's conversation.
 pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outcome {
     if let Some(ended) = run_recovery(client, db, job).await {
+        client.child_done(&job.continuation.child).await;
         return ended;
     }
-    match send(client, db, job).await {
+    let result = match send(client, db, job).await {
         Ok(outcome) => outcome,
         Err(error) => Outcome::Failed(error),
+    };
+    if matches!(
+        result,
+        Outcome::NothingToSend | Outcome::Skipped(_) | Outcome::Requeued | Outcome::AccountWait(_)
+    ) {
+        client.child_done(&job.continuation.child).await;
     }
+    result
 }
 
 /// Recover the chat's open sends, if its pack and settings let it write
@@ -4645,6 +4669,11 @@ async fn send_claimed<C: RunnerClient>(
             return Ok(payer_exit(db, &reserved.stage, &job.owner, &exit)?
                 .map_or(Outcome::InFlight, Outcome::after_wait));
         }
+        Err((error, _)) if error.own_app_cancelled() => {
+            revoke_for_account(db, &reserved.stage)?;
+            client.child_done(&carrier.child(&carrier.child)).await;
+            return Ok(Outcome::Stopped);
+        }
         Err((
             SummaryError::AccountWait(wait)
             | SummaryError::NeverRan(wait)
@@ -4668,6 +4697,7 @@ async fn send_claimed<C: RunnerClient>(
                 "transport_failed",
             )
             .map_err(|error| error.to_string())?;
+            client.child_done(&carrier.child(&carrier.child)).await;
             if stopped {
                 return Ok(Outcome::Stopped);
             }
@@ -4676,7 +4706,7 @@ async fn send_claimed<C: RunnerClient>(
             )));
         }
     };
-    if accept_reply(
+    let released = accept_reply(
         db,
         &reserved.stage,
         &carrier,
@@ -4684,9 +4714,11 @@ async fn send_claimed<C: RunnerClient>(
         &expected,
         reserved.reader_digest.as_deref(),
         reserved.generation,
-    )?
-    .is_some()
-    {
+    )?;
+    // Checks use separate children; after this reply is saved nobody needs
+    // the first turn's conversation again.
+    client.child_done(&carrier.child(&carrier.child)).await;
+    if released.is_some() {
         // A prompt already reached the runner. Only pre-dispatch changes
         // may rebuild a prompt in this child; the next turn takes these facts.
         return Ok(Outcome::Skipped(RELEASED_ON_PACK_CHANGE));

@@ -48,7 +48,7 @@ use tokio::time::{timeout_at, Instant};
 use super::no_model::NoModel;
 use super::run::CATALOG_WITHDRAWN;
 use crate::client::RunnerClient;
-use crate::routing::{self, Router};
+use crate::routing::{self, RouteError, Router};
 
 mod restriction;
 pub use mc_db::spend_restrictions::Key as WorkKey;
@@ -173,6 +173,8 @@ pub enum Cause {
     NoRoute,
     InitialRouteUnavailable,
     RetryFloor,
+    /// The app has to be open before its owner can hand it background work.
+    AppClosed,
     /// The runner refused to spend under the request's earlier spending
     /// approval; a new request after a pause checks the current cost.
     PlacementChanged,
@@ -241,11 +243,110 @@ fn awaits_person(run: &RunResult) -> bool {
 }
 
 impl AccountWait {
+    /// A nearly full chat cannot make work available if the app still needs
+    /// a change to its settings.
+    pub fn own_app_lasting(&self) -> bool {
+        self.until_ms == i64::MAX
+            && self
+                .no_model
+                .as_deref()
+                .and_then(NoModel::own_app_harness)
+                .is_some()
+    }
+
+    /// There is no timer for a setting that must change in the app. A Setup
+    /// from that app can clear the hold without changing other account waits.
+    pub fn own_app_setup(&self) -> Option<&str> {
+        if !matches!(
+            self.code.as_str(),
+            "cost_unknown" | "not_runnable" | "tools_unsupported"
+        ) {
+            return None;
+        }
+        self.no_model.as_deref()?.own_app_harness()
+    }
+
+    pub fn own_app_message(&self) -> Option<&str> {
+        self.no_model.as_deref()?.own_app_message()
+    }
+
+    pub fn own_app_wait(
+        harness: &str,
+        code: &str,
+        message: &str,
+        retry_after_secs: Option<f64>,
+        send: SendKind,
+        now_ms: i64,
+    ) -> Option<Self> {
+        let (cause, until_ms) = match code {
+            "cost_unknown" | "not_runnable" | "tools_unsupported" | "unknown_chat" => {
+                (Cause::NoRoute, i64::MAX)
+            }
+            "limit" => (Cause::AccountLimit, until(now_ms, retry_after_secs, None)),
+            "sign_in" => (Cause::SignIn, until(now_ms, retry_after_secs, None)),
+            "app_closed"
+            | "offline"
+            | "routing_unavailable"
+            | "inventory_incomplete"
+            | "model_unavailable_now"
+            | "conversation_busy"
+            | mc_ports::own_app::NEVER_STARTED => (
+                if code == "app_closed" {
+                    Cause::AppClosed
+                } else {
+                    Cause::RetryFloor
+                },
+                now_ms.saturating_add(
+                    super::run::backoff(super::run::MAX_RETRIES - 1).as_millis() as i64
+                ),
+            ),
+            _ => return None,
+        };
+        let app = match harness {
+            "opencode" | "opencode2" => "OpenCode",
+            "pi" => "Pi",
+            other => other,
+        };
+        let message = if code == "app_closed" {
+            format!("Waits until {app} is open again.")
+        } else {
+            message.to_owned()
+        };
+        Some(Self {
+            code: code.to_owned(),
+            until_ms,
+            at_ms: now_ms,
+            send,
+            cause,
+            refusal: None,
+            person_ending: (code == "sign_in").then(|| message.clone()),
+            no_model: Some(Box::new(NoModel::own_app(harness, code, &message))),
+            spend_limit: None,
+        })
+    }
+
+    pub fn own_app_selection(harness: &str, error: &RouteError, send: SendKind) -> Option<Self> {
+        let hint = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("retry_after_ms"))
+            .and_then(Value::as_u64);
+        Self::own_app_wait(
+            harness,
+            &error.code,
+            &error.message,
+            hint.map(|ms| ms as f64 / 1_000.0),
+            send,
+            now_ms(),
+        )
+    }
+
     pub fn party(&self) -> Party {
         match self.cause {
             Cause::AccountLimit | Cause::SpendLimit | Cause::PlacementChanged => Party::Account,
             Cause::SignIn => Party::Person,
             Cause::RunnerCapacity
+            | Cause::AppClosed
             | Cause::RoutingNotReady
             | Cause::NoRoute
             | Cause::InitialRouteUnavailable
@@ -808,7 +909,7 @@ impl Reselect<'_> {
             // The exclusion already gave the ladder one last chance.
             return Err(wait);
         }
-        let model = refused.route.route_key();
+        let model = mc_ports::own_app::exclusion_key(refused);
         let refused_credential = refusal
             .credential_id
             .as_deref()
@@ -835,7 +936,7 @@ impl Reselect<'_> {
             let fresh = self
                 .select_account(client, request.clone(), &wait, deadline)
                 .await?;
-            let model = fresh.route.route_key();
+            let model = mc_ports::own_app::exclusion_key(&fresh);
             if !self.known_repeat(&model, &fresh) {
                 return Ok(fresh);
             }
@@ -846,7 +947,7 @@ impl Reselect<'_> {
         let fresh = self
             .select_account(client, self.exclusions(request), &wait, deadline)
             .await?;
-        let selected = fresh.route.route_key();
+        let selected = mc_ports::own_app::exclusion_key(&fresh);
         if selected == model || self.known_repeat(&selected, &fresh) {
             cancel_decision(client, &fresh, deadline).await;
             return Err(wait);

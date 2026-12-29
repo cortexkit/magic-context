@@ -191,6 +191,8 @@ pub enum Settled {
     /// An account or routing named a time to ask again: due then, or at the
     /// next slot if that comes first. Nothing is counted against the task.
     Waiting { until: i64, reason: String },
+    /// There is nothing a timer can change; Setup can reopen the schedule.
+    OwnAppHold { reason: String },
     /// It couldn't start here (its evidence is missing on this machine, or
     /// another computer holds the role): due at the next slot. A task that
     /// only finds its owner locked is not skipped: its slot stays due.
@@ -272,6 +274,9 @@ impl<'a> Settlement<'a> {
                     .then(|| next_slot.map_or(*until, |slot| slot.min(*until))),
                 "failures",
             ),
+            Settled::OwnAppHold { reason } => {
+                ("waiting", Some(reason.as_str().into()), None, "failures")
+            }
             Settled::Skipped { reason } => (
                 "skipped",
                 Some(reason.person().into()),
@@ -287,6 +292,28 @@ impl<'a> Settlement<'a> {
             ran: matches!(settled, Settled::Ran { .. } | Settled::Failed { .. }),
         }
     }
+}
+
+/// If this task is held without a retry timer, which app's Setup can release
+/// it. A later settled slot supersedes a hold from an older run.
+pub fn own_app_setup_wait(
+    conn: &Connection,
+    owner: &OwnerKey,
+    task: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT (SELECT json_extract(r.batches_json, '$[#-1].own_app_setup')
+                   FROM dream_task_runs r
+                  WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                  ORDER BY r.id DESC LIMIT 1)
+           FROM dream_schedules s
+          WHERE s.level = ?1 AND s.owner_id = ?2 AND s.task = ?3
+            AND s.last_status = 'waiting' AND s.next_due_at IS NULL",
+        params![owner.level, owner.owner_id, task],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 /// [`settle`] the slot `due` was read at, in one conditional statement that

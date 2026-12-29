@@ -2,6 +2,18 @@ use chrono::{Local, TimeZone};
 use serde_json::json;
 
 use super::*;
+
+#[test]
+fn own_app_setup_hold_does_not_schedule_a_timer_or_count_as_a_failure() {
+    let hold = Settled::OwnAppHold {
+        reason: "not_runnable".into(),
+    };
+    let settlement = Settlement::of("0 2 * * *", &hold, 1_800_000_000_000);
+    assert_eq!(settlement.status, "waiting");
+    assert_eq!(settlement.next_due, None);
+    assert_eq!(settlement.failures, "failures");
+    assert!(!settlement.ran);
+}
 use crate::context_db::ContextDb;
 
 const HOUR: i64 = 3_600_000;

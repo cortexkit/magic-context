@@ -9,6 +9,7 @@ pub mod clock_note;
 pub mod config;
 pub mod embedding;
 pub mod memory_context;
+pub mod own_app;
 pub mod prefrontal;
 pub mod reads;
 pub mod role_leases;

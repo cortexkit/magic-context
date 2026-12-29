@@ -1010,6 +1010,33 @@ pub fn job() -> TaskRun<'static> {
     }
 }
 
+#[tokio::test]
+async fn an_own_app_tool_task_waits_for_setup_without_even_selecting_a_model() {
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+    use std::sync::Arc;
+
+    let owner = Arc::new(Owner::new(|method, _| {
+        panic!("a tool task called the app owner: {method}")
+    }));
+    let profile = Target::Project {
+        harness: "pi".into(),
+        profile_id: "profile-fixture".into(),
+        project_id: "pj-fixture".into(),
+    };
+    let demand = DREAM_DEMANDS
+        .iter()
+        .find(|demand| demand.kind == "verify")
+        .unwrap();
+    let client = OwnApp::new(owner.clone(), profile, routing::dream_consumer(demand.kind));
+    let result = run(&client, &TaskRun { demand, ..job() }, &Task { fits: true }).await;
+    let Err(TaskError::AccountWait { wait, .. }) = result else {
+        panic!("a task with tools should not run in the app: {result:?}");
+    };
+    assert_eq!(wait.code, "tools_unsupported");
+    assert_eq!(wait.own_app_setup(), Some("pi"));
+    assert!(owner.calls().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn broca_drain_send_classify_follows_finished_retry_on_the_original_send() {
     use cortexkit_role_llm_runner::wire::read_reply;

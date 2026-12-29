@@ -32,6 +32,14 @@ pub struct NoModel {
     /// Routing's reasons as codes, which an app says in the person's language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     causes: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<Box<AppHold>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AppHold {
+    harness: String,
+    code: String,
 }
 
 impl NoModel {
@@ -75,12 +83,35 @@ impl NoModel {
             message: one_line(&error.message),
             waits: false,
             causes: causes::passed_on(detail, ROUTING),
+            app: None,
         })
+    }
+
+    pub(super) fn own_app(harness: &str, code: &str, message: &str) -> Self {
+        Self {
+            message: one_line(message),
+            waits: true,
+            causes: Vec::new(),
+            app: Some(Box::new(AppHold {
+                harness: harness.to_owned(),
+                code: code.to_owned(),
+            })),
+        }
+    }
+
+    pub(super) fn own_app_harness(&self) -> Option<&str> {
+        Some(&self.app.as_ref()?.harness)
+    }
+
+    pub(super) fn own_app_message(&self) -> Option<&str> {
+        self.own_app_harness()?;
+        self.message.as_deref()
     }
 
     /// The `cause` member of the summarizer's row.
     pub fn cause(&self) -> Value {
-        let mut cause = json!({"code": "no_model"});
+        let mut cause =
+            json!({"code": self.app.as_ref().map_or("no_model", |app| app.code.as_str())});
         if let Some(message) = &self.message {
             cause["message"] = json!(message);
         }

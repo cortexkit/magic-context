@@ -12,6 +12,11 @@ impl<'a> Reselect<'a> {
         ask_now: bool,
         deadline: Instant,
     ) -> Result<Self, AccountWait> {
+        if client.own_app_harness().is_some() {
+            // A previous managed run's spending restriction doesn't apply to
+            // a question paid for by a person's own app.
+            return Ok(Self::default());
+        }
         let mut reselect = Self {
             work,
             ..Self::default()

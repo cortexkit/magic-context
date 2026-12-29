@@ -1542,6 +1542,57 @@ impl RunnerClient for SubcRunnerClient {
         .await
     }
 
+    async fn own_app_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<Value, ClientError> {
+        let consumer = self.consumer().await.map_err(ClientError::new)?;
+        let target = RouteTarget::ManagementSurface {
+            module_id: "thalamus-harness".to_owned(),
+        };
+        let identity = BindIdentity::new("magic-context", "personal-tasks");
+        let body = wire::encode(method, &params);
+        let options = CallOptions {
+            timeout,
+            ..CallOptions::default()
+        };
+        let map_error = |error| call_error(method, &error);
+        let reply = match check {
+            None => consumer.call(target, identity, body, options).await.map_err(map_error)?,
+            Some(check) => consumer.on_wire(|consumer| async move {
+                let route = consumer.open_route(target, identity, options.clone()).await?;
+                let deadline = tokio::time::Instant::now() + options.timeout;
+                let mut delay = Duration::from_millis(25);
+                loop {
+                    if let Err(refusal) = check_dispatch(Some(&check)) {
+                        return Ok(Err(refusal));
+                    }
+                    // Recheck before each send, including after a daemon says
+                    // the route was too busy to forward the previous try.
+                    let mut options = options.clone();
+                    options.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let (_, reply) = consumer.request_cancellable_with_reply(&route, body.clone(), false, options);
+                    match reply.await {
+                        Err(error) if matches!(error.not_sent_cause(),
+                            Some(subc_client_rs::NotSentCause::DaemonRefusedBeforeForward { code }) if code == "route_busy")
+                            && tokio::time::Instant::now() + delay < deadline =>
+                        {
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(1));
+                        }
+                        reply => return reply.map(|answer| Ok(answer.into_body())),
+                    }
+                }
+            }).await.map_err(map_error)??,
+        };
+        serde_json::from_slice(&reply).map_err(|error| {
+            ClientError::unanswered(format!("{method} answer is not JSON: {error}"))
+        })
+    }
+
     fn door_stream(&self) -> String {
         format!("reserved:{}", self.child_scopes.module_id())
     }

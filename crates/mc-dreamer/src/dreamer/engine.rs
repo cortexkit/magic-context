@@ -1790,7 +1790,13 @@ impl Engine {
         };
         // Check a single-folder task before recording a run. Docs record a
         // separate outcome for each folder, including those they can't read.
-        let reader = match roots.reader(client, &kind, &declaration).await {
+        let reader = match if client.own_app_harness().is_some() {
+            // Text tasks need no list of available tools. Tasks that need them are held
+            // by the app runner before it can select or send a question.
+            Ok(None)
+        } else {
+            roots.reader(client, &kind, &declaration).await
+        } {
             Ok(reader) => reader,
             Err(missing) => {
                 skip(missing);
@@ -2045,6 +2051,16 @@ impl Engine {
             "skipped" => Settled::Skipped {
                 reason: end.skip_reason.clone().expect("a skipped run has a reason"),
             },
+            "waiting"
+                if end
+                    .batches
+                    .last()
+                    .is_some_and(|batch| batch["own_app_setup"].is_string()) =>
+            {
+                Settled::OwnAppHold {
+                    reason: end.error.clone().unwrap_or_default(),
+                }
+            }
             "waiting" => Settled::Waiting {
                 until: end
                     .batches
@@ -2401,6 +2417,9 @@ impl Engine {
         leases: &[Lease],
         progress: &RootProgress,
     ) -> RunEnd {
+        if let Some(hold) = own_app_tools_hold(client, kind) {
+            return hold;
+        }
         if kind == keeper::KIND {
             return self
                 .run_keeper(keeper::Run {
@@ -2910,6 +2929,9 @@ impl Engine {
                 if let Some(reason) = gone {
                     record_batch(end, reply);
                     refused(end, reason);
+                    if let Some(child) = reply.own_app_child(client) {
+                        client.child_done(&child).await;
+                    }
                     return;
                 }
             }
@@ -2932,6 +2954,11 @@ impl Engine {
                     lease.refresh().await;
                 }
             }
+            let app_child = result
+                .as_ref()
+                .ok()
+                .and_then(|reply| reply.own_app_child(client));
+            let mut accepted = result.is_ok();
             let window = || still_acting(leases, &gens, &self.clock);
             let gate = Gate {
                 owner: &due.owner,
@@ -2941,7 +2968,7 @@ impl Engine {
                 gens: &gens,
                 window: &window,
             };
-            let write_panicked = std::cell::Cell::new(false);
+            let write_panicked = std::sync::atomic::AtomicBool::new(false);
             let write = |reply: Option<&TaskReply>| {
                 // The transaction of a write that panics rolls back.
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2953,13 +2980,12 @@ impl Engine {
                 }))
                 .unwrap_or_else(|_| {
                     crate::job_panic::log(BATCH_JOB, &due.owner.owner_id);
-                    write_panicked.set(true);
+                    write_panicked.store(true, std::sync::atomic::Ordering::Relaxed);
                     Gated::Failed(BATCH_PANICKED.into())
                 })
             };
             // The project the run runs with may lose its pack between the
             // check above and the write; the gate then discards the answer.
-            let mut accepted = result.is_ok();
             let written = match result {
                 Ok(reply) => {
                     answered += 1;
@@ -3009,7 +3035,7 @@ impl Engine {
                     end.error = Some(if placement_hold {
                         crate::summary::placement::task_error_text()
                     } else {
-                        match wait.person_ending.as_deref() {
+                        match wait.own_app_message().or(wait.person_ending.as_deref()) {
                             Some(message) if !message.is_empty() => {
                                 format!("{}: {message}", wait.code)
                             }
@@ -3030,6 +3056,11 @@ impl Engine {
                         "input_tokens": input, "output_tokens": output,
                         "resumed_run": resumed_run,
                     }));
+                    if let Some(app) = wait.own_app_setup() {
+                        if let Some(batch) = end.batches.last_mut() {
+                            batch["own_app_setup"] = json!(app);
+                        }
+                    }
                     return;
                 }
                 Err(TaskError::BudgetStopped(usage)) => {
@@ -3044,6 +3075,12 @@ impl Engine {
                         index + 1,
                         total,
                     ));
+                    return;
+                }
+                Err(TaskError::Cancelled(usage)) => {
+                    let (input, output) = record_usage(end, usage.as_ref());
+                    end.batches
+                        .push(json!({"input_tokens": input, "output_tokens": output}));
                     return;
                 }
                 Err(TaskError::PackChanged(usage)) => {
@@ -3181,7 +3218,7 @@ impl Engine {
                 // The other batches don't build on this one's write, so they
                 // go on; a later run sends this one behind them.
                 Gated::Failed(error)
-                    if write_panicked.get()
+                    if write_panicked.load(std::sync::atomic::Ordering::Relaxed)
                         && (stands_alone || can_defer || batch.primer_id().is_some()) =>
                 {
                     let ids = batch.memory_ids();
@@ -3198,20 +3235,27 @@ impl Engine {
                     answered -= 1;
                     first_put_aside.get_or_insert(error);
                     if again {
-                        continue;
+                        None
+                    } else {
+                        if batch.tried_again() {
+                            order.push((at, true));
+                        }
+                        // Without this the write of a batch behind it would move a
+                        // task's saved place past the lost answer.
+                        Some(self.commit(db, &gate, |tx| {
+                            batch.pass_over(tx)?;
+                            Ok(Default::default())
+                        }))
                     }
-                    if batch.tried_again() {
-                        order.push((at, true));
-                    }
-                    // Without this the write of a batch behind it would move a
-                    // task's saved place past the lost answer.
-                    self.commit(db, &gate, |tx| {
-                        batch.pass_over(tx)?;
-                        Ok(Default::default())
-                    })
                 }
-                written => written,
+                written => Some(written),
             };
+            if let Some(child) = app_child {
+                // A committed batch or an abandoned write needs no further
+                // answers from the app. Before the write a restart may need it.
+                client.child_done(&child).await;
+            }
+            let Some(written) = written else { continue };
             match written {
                 Gated::Written((applied, cue_writes)) => {
                     if !cue_writes.is_empty() {
@@ -3311,7 +3355,7 @@ struct Gate<'a> {
     locks: &'a [OwnerKey],
     run_id: i64,
     gens: &'a [(String, i64)],
-    window: &'a dyn Fn() -> Result<(), String>,
+    window: &'a (dyn Fn() -> Result<(), String> + Sync),
 }
 
 type RefusedSlots = std::collections::BTreeMap<(String, String), (SkipReason, Vec<store::Due>)>;
@@ -3622,6 +3666,16 @@ fn whose(owner: &OwnerKey) -> &'static str {
 
 fn demand(kind: &str) -> Option<&'static crate::routing::DreamDemand> {
     DREAM_DEMANDS.iter().find(|demand| demand.kind == kind)
+}
+
+fn own_app_tools_hold<C: RunnerClient>(client: &C, kind: &str) -> Option<RunEnd> {
+    let app = client.own_app_harness()?;
+    (kind == keeper::KIND || demand(kind).is_some_and(|demand| demand.reads_code)).then(|| RunEnd {
+        outcome: "waiting".into(),
+        error: Some("tools_unsupported: This app can't run a task with tools.".into()),
+        batches: vec![json!({"own_app_setup": app, "until_ms": i64::MAX})],
+        ..RunEnd::default()
+    })
 }
 
 /// The tool provider a task of `kind` reads code with in `root`

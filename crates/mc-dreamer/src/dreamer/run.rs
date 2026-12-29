@@ -168,6 +168,16 @@ pub struct TaskReply {
     pub has_tool_result: bool,
 }
 
+impl TaskReply {
+    pub(super) fn own_app_child<C: RunnerClient>(&self, client: &C) -> Option<Child> {
+        client.own_app_harness().map(|harness| Child {
+            session: SessionRef::new(&self.runner, harness, &self.child),
+            project_root: None,
+            payer: crate::client::Payer::Unnamed,
+        })
+    }
+}
+
 /// Why a run ended without a usable reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskError {
@@ -180,6 +190,7 @@ pub enum TaskError {
     },
     /// A send spent the balance, leaving none for a retry, fallback or finalize.
     BudgetStopped(Option<StepUsage>),
+    Cancelled(Option<StepUsage>),
     PackChanged(Option<StepUsage>),
     Failed {
         error: String,
@@ -242,6 +253,7 @@ impl std::fmt::Display for TaskError {
                 None => write!(f, "waiting on an account: {}", wait.code),
             },
             Self::BudgetStopped(_) => f.write_str("the task's token budget is spent"),
+            Self::Cancelled(_) => f.write_str("the app task was cancelled"),
             Self::PackChanged(_) => f.write_str("pack changed"),
             Self::Failed { error, .. } => f.write_str(error),
             Self::Skipped(skipped) => write!(f, "skipped at the step cap: {}", skipped.reason),
@@ -279,6 +291,7 @@ pub(super) fn task_usage(result: &Result<TaskReply, TaskError>) -> Option<&StepU
         Err(TaskError::AccountWait { usage, .. }) => usage.as_deref(),
         Err(
             TaskError::BudgetStopped(usage)
+            | TaskError::Cancelled(usage)
             | TaskError::PackChanged(usage)
             | TaskError::Failed { usage, .. },
         ) => usage.as_ref(),
@@ -404,6 +417,19 @@ async fn run_inner<C: RunnerClient + Router>(
         crate::summary::account_wait::WorkKey,
     )>,
 ) -> Result<TaskReply, TaskError> {
+    let app = client.own_app_harness();
+    if let Some(app) = app.filter(|_| job.demand.reads_code || keeper.is_some() || lab.is_some()) {
+        let wait = AccountWait::own_app_wait(
+            app,
+            "tools_unsupported",
+            "This app can't run a task with tools.",
+            None,
+            SendKind::Dream,
+            now_ms(),
+        )
+        .expect("tools are a lasting app refusal");
+        return Err(TaskError::account_wait(wait, None));
+    }
     let deadline = lab.as_ref().map_or_else(
         || {
             keeper.as_ref().map_or_else(
@@ -425,6 +451,8 @@ async fn run_inner<C: RunnerClient + Router>(
         .await
         .map_err(|wait| TaskError::account_wait(wait, None))?;
     let mut spend_limit = reselect.covered_wait().cloned();
+    let mut app_account_wait = None;
+    let mut fresh_app_selections = 0;
     let mut next = None;
     let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
     let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
@@ -473,6 +501,15 @@ async fn run_inner<C: RunnerClient + Router>(
             match selected {
                 Ok(answer) => answer,
                 Err(error) => {
+                    if paid_failure.is_none() {
+                        if let Some(wait) = app_account_wait.take().or_else(|| {
+                            app.and_then(|app| {
+                                AccountWait::own_app_selection(app, &error, SendKind::Dream)
+                            })
+                        }) {
+                            return Err(TaskError::account_wait(wait, total.map(Box::new)));
+                        }
+                    }
                     // A wait after a failed model would hide the failure that
                     // made the fallback necessary.
                     if paid_failure.is_none() && (failure.is_none() || spend_limit.is_some()) {
@@ -540,7 +577,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 answer.runner.module,
                 answer.route.route_key()
             ));
-            reselect.exclude(answer.route.route_key());
+            reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
             continue;
         };
         // The keeper uses the reply allowance measured in the lab. Other
@@ -580,7 +617,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     "{} takes no fetch plan, so it can't run the keeper",
                     answer.runner.module
                 ));
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 continue;
             }
             let reader = job
@@ -823,7 +860,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         Ok(Err(error)) => error.to_string(),
                         _ => "the keeper child hit its step or output limit".into(),
                     });
-                    reselect.exclude(answer.route.route_key());
+                    reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                     continue;
                 }
             }
@@ -836,7 +873,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     "{} takes no fetch plan, so it can't run the lab",
                     answer.runner.module
                 ));
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 continue;
             }
             match lab
@@ -880,7 +917,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 "the task's input doesn't fit {}",
                 answer.route.route_key()
             ));
-            reselect.exclude(answer.route.route_key());
+            reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
             continue;
         };
         let system = prepared.as_ref().map_or_else(
@@ -910,7 +947,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     only_request_failures = false;
                     report(Outcome::Cancelled, &[]).await;
                     failure = Some(problem);
-                    reselect.exclude(answer.route.route_key());
+                    reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                     continue;
                 }
                 // The tools are missing whichever model runs: no other
@@ -1168,6 +1205,7 @@ async fn run_inner<C: RunnerClient + Router>(
             };
             if let Err(error) = &sent {
                 if let Some(delay) = error.retry_delay(retry) {
+                    client.child_done(&child).await;
                     let used = batch_usage(usage);
                     if budget_spent(job.remaining_tokens, used) {
                         report(Outcome::Failed, &reports).await;
@@ -1381,11 +1419,25 @@ async fn run_inner<C: RunnerClient + Router>(
                     return Err(TaskError::PackChanged(batch_usage(usage)));
                 }
                 Err(SummaryError::Uncertain(error) | SummaryError::OutcomeUnknown(error)) => {
+                    client.child_done(&child).await;
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::Failed {
                         error,
                         usage: batch_usage(usage),
                         unusable_reply,
+                        request_specific: false,
+                    });
+                }
+                Err(error) if error.own_app_cancelled() => {
+                    client.child_done(&child).await;
+                    return Err(TaskError::Cancelled(batch_usage(usage)));
+                }
+                Err(error) if error.own_app_terminal() => {
+                    client.child_done(&child).await;
+                    return Err(TaskError::Failed {
+                        error: error.to_string(),
+                        usage: batch_usage(usage),
+                        unusable_reply: false,
                         request_specific: false,
                     });
                 }
@@ -1415,6 +1467,18 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
             }
         };
+        if app.is_some() && outcome.is_err() {
+            let child = Child {
+                session: SessionRef::new(
+                    &answer.runner.module,
+                    &harness,
+                    child_session(job.run_id, attempt, retry),
+                ),
+                project_root: Some(job.project_root.to_owned()),
+                payer: payer.clone(),
+            };
+            client.child_done(&child).await;
+        }
         match outcome {
             Ok(mut reply) => {
                 report(Outcome::Completed, &reports).await;
@@ -1429,11 +1493,24 @@ async fn run_inner<C: RunnerClient + Router>(
                 report(Outcome::Failed, &reports).await;
                 total = batch_usage(usage);
                 paid_failure = Some(error);
-                reselect.exclude(answer.route.route_key());
+                reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
             }
             Err(AttemptError::Wait(wait)) => {
                 report(Outcome::Cancelled, &reports).await;
                 total = batch_usage(usage);
+                if app.is_some() && wait.code == "model_unavailable_now" {
+                    if fresh_app_selections >= 3 {
+                        return Err(TaskError::account_wait(wait, total.map(Box::new)));
+                    }
+                    fresh_app_selections += 1;
+                    selections_left += 1;
+                    continue;
+                }
+                if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") {
+                    reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
+                    app_account_wait = Some(wait.or_sooner(app_account_wait));
+                    continue;
+                }
                 // A spend limit on an earlier model does not permit a new
                 // attempt after the current request's approval was refused.
                 if wait.is_placement_changed() {
@@ -1445,7 +1522,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         reselect
                             .after_spend_refusal(
                                 client,
-                                answer.route.route_key(),
+                                mc_ports::own_app::exclusion_key(&answer),
                                 &wait,
                                 Some(&first_child.session),
                                 deadline,
@@ -1483,6 +1560,9 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
             }
         }
+    }
+    if let Some(wait) = app_account_wait.filter(|_| paid_failure.is_none()) {
+        return Err(TaskError::account_wait(wait, total.map(Box::new)));
     }
     if let Some(wait) =
         spend_limit.filter(|_| paid_failure.is_none() || reselect.covered_wait().is_some())
@@ -1538,6 +1618,10 @@ fn request_refusal(error: &SummaryError) -> bool {
     error.run_policy_error().is_some_and(|error| {
         error.class == "context_overflow"
             || REQUEST_REFUSALS.contains(&error.provider_code.as_str())
+            || (matches!(
+                error.class.as_str(),
+                mc_ports::own_app::FAILED_CLASS | mc_ports::own_app::NEVER_STARTED
+            ) && matches!(error.provider_code.as_str(), "too_long" | "content_refused"))
     })
 }
 
