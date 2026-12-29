@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Database } from "../../shared/sqlite";
 import {
     computeProtectionWindow,
@@ -14,7 +14,7 @@ const generated = (count: number): SeedRow[] =>
         tokens: i % 7 === 0 ? null : i % 5 === 0 ? 0 : 100,
     }));
 
-function compareWithReference(seeds: SeedRow[], floor: number) {
+function compareWithReference(seeds: SeedRow[], floor: number, expectedPageRows?: number[]) {
     const db = new Database(":memory:");
     try {
         // Legacy chronology can contain duplicate tag numbers; the current migration
@@ -63,7 +63,28 @@ function compareWithReference(seeds: SeedRow[], floor: number) {
             WHERE session_id = ? AND type = 'tool' ORDER BY tag_number ASC, id ASC`)
             .all("paged") as ProtectionWindowRow[];
         const expected = computeProtectionWindow(allRows, floor);
+        const pageRows: number[] = [];
+        let pageStatements = 0;
+        const prepare = db.prepare.bind(db);
+        const observer = spyOn(db, "prepare").mockImplementation((sql) => {
+            const statement = prepare(sql);
+            if (sql.includes("FROM tags") && sql.includes("LIMIT")) {
+                pageStatements++;
+                const all = statement.all.bind(statement);
+                spyOn(statement, "all").mockImplementation((...bindings) => {
+                    const rows = all(...bindings);
+                    pageRows.push(rows.length);
+                    return rows;
+                });
+            }
+            return statement;
+        });
         const actual = getProtectionWindowForSession(db, "paged", floor);
+        observer.mockRestore();
+        if (expectedPageRows) {
+            expect(pageRows).toEqual(expectedPageRows);
+            expect(pageStatements).toBe(Math.min(2, expectedPageRows.length));
+        }
         const { isProtected: expectedPredicate, ...expectedFields } = expected;
         const { isProtected: actualPredicate, ...actualFields } = actual;
         expect(actualFields).toEqual(expectedFields);
@@ -75,6 +96,14 @@ function compareWithReference(seeds: SeedRow[], floor: number) {
 }
 
 describe("paged protection-window differential", () => {
+    it("bounds the first tool page in a text-heavy session", () => {
+        const text = generated(5_000).map((row) => ({ ...row, type: "message" }));
+        compareWithReference(text, 4_000, [0]);
+        const tools = generated(20).map((row) => ({ tag: row.tag + text.length, tokens: 1_024 }));
+        compareWithReference([...text, ...tools], 4_000, [8]);
+        compareWithReference([...text, ...tools.slice(0, 3)], 4_000, [3]);
+    });
+
     it("completes a duplicate tag group across the 256-row page boundary", () => {
         const seeds = generated(27);
         for (let i = 0; i < 300; i++) seeds.push({ tag: 28, tokens: 100 });
@@ -97,6 +126,11 @@ describe("paged protection-window differential", () => {
             generated(600).map((row, i) => ({ ...row, tokens: i % 2 ? 0 : null })),
             4000,
         );
+    });
+
+    it("only grows continuation pages when tiny tools cannot yet meet the floor", () => {
+        const tiny = generated(600).map((row) => ({ ...row, tokens: 1 }));
+        compareWithReference(tiny, 200, [8, 32, 128, 256]);
     });
 
     it("retains complete ties with fewer than three distinct tool tags", () => {

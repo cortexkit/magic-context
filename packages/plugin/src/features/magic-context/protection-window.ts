@@ -1,4 +1,4 @@
-import type { Database } from "../../shared/sqlite";
+import type { Database, Statement } from "../../shared/sqlite";
 import { sessionDecisionCalibration } from "./session-decision-calibration";
 import { TAG_SELECT_COLUMNS } from "./storage-tags";
 
@@ -280,13 +280,16 @@ export function getProtectionWindowForSession(
             : (readEpochFloorSnapshot(db, sessionId) ?? 0);
 
     const toolsRatio = sessionDecisionCalibration(db, sessionId).toolsRatio;
-    const pageSize = 256;
+    let pageSize = 8;
     // Exclude the tool-owner partial index from planning: without ANALYZE it can
     // win over chronology and force a whole-session sort before each small page.
     const projection = `SELECT ${TAG_SELECT_COLUMNS} FROM tags
         WHERE session_id = ? AND +type = 'tool'`;
-    const order = `ORDER BY tag_number DESC, id DESC LIMIT ${pageSize}`;
-    let page = db.prepare(`${projection} ${order}`).all(sessionId) as ProtectionWindowRow[];
+    const order = "ORDER BY tag_number DESC, id DESC LIMIT ?";
+    let page = db
+        .prepare(`${projection} ${order}`)
+        .all(sessionId, pageSize) as ProtectionWindowRow[];
+    let continuation: Statement | undefined;
     const rows: ProtectionWindowRow[] = [];
     let mass = 0;
     let distinctTags = 0;
@@ -307,9 +310,16 @@ export function getProtectionWindowForSession(
         }
         if (page.length < pageSize) break;
         const last = page[page.length - 1];
-        page = db
-            .prepare(`${projection} AND (tag_number, id) < (?, ?) ${order}`)
-            .all(sessionId, getRowTagNumber(last), getRowIdentity(last)) as ProtectionWindowRow[];
+        // Most windows stop in the small first page. Grow only when more of the
+        // suffix is needed so tiny or zero-mass tools still page efficiently.
+        pageSize = Math.min(pageSize * 4, 256);
+        continuation ??= db.prepare(`${projection} AND (tag_number, id) < (?, ?) ${order}`);
+        page = continuation.all(
+            sessionId,
+            getRowTagNumber(last),
+            getRowIdentity(last),
+            pageSize,
+        ) as ProtectionWindowRow[];
     }
 
     return computeProtectionWindow(rows, effectiveFloor, toolsRatio);
