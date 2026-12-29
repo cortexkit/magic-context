@@ -465,3 +465,65 @@ async fn setup_reconciles_an_older_changed_tool_even_when_the_tip_id_did_not_cha
         "tool-only output remains excluded from FTS, with one source row per entry"
     );
 }
+
+#[tokio::test]
+async fn module_setup_makes_a_restored_sealed_part_searchable_again() {
+    use crate::{module::Module, pass::Settings, route::Route, search::messages};
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+
+    let f = Fixture::new(4);
+    f.client.seal(1..=2, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    drop(worker);
+
+    let conn = Connection::open(&f.path).unwrap();
+    let matches = || {
+        let mut numbers = messages::app_page(
+            &conn,
+            &crate::storage_name::StorageId::own(&f.key.session),
+            "searchable",
+            0,
+            10,
+        )
+        .into_iter()
+        .map(|hit| hit.number)
+        .collect::<Vec<_>>();
+        numbers.sort_unstable();
+        numbers
+    };
+    assert_eq!(matches(), [3, 4]);
+    f.client.restore_sealed_parts();
+
+    let module = Module::new(
+        (*f.client).clone(),
+        Settings::default(),
+        Some(ContextDb::open(&f.path).unwrap()),
+        None,
+    );
+    let route = Route {
+        session: f.key.clone(),
+        project: None,
+        workdir: None,
+        paying_agent: None,
+        chat_scope: None,
+        agent_id: None,
+    };
+    let setup = SetupRequest::new(
+        "head",
+        ModelRef::new("test", "model"),
+        1_000_000,
+        128_000,
+        ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        vec![],
+        1,
+    )
+    .with_newest(f.client.cursor().unwrap());
+    module.setup(route, setup).unwrap();
+    module.idle_foreground(&f.key).await.unwrap();
+    module.search_idle(&f.key).await.unwrap();
+
+    assert_eq!(matches(), [1, 2, 3, 4]);
+}

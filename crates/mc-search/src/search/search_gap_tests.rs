@@ -9,10 +9,7 @@ fn refusal(detail: Value) -> ClientError {
 }
 
 fn seal(f: &Fixture, first: u64, through: u64, reason: &str) {
-    f.client.sealed.lock().unwrap().push((
-        first..=through,
-        refusal(json!({"through": through, "reason": reason})),
-    ));
+    f.client.seal(first..=through, reason);
 }
 
 fn index_state(f: &Fixture) -> (i64, Vec<Gap>, Vec<i64>) {
@@ -106,7 +103,7 @@ async fn an_untrusted_refusal_stays_dirty_and_retries_the_same_page() {
         f.client.read_ranges.lock().unwrap().as_slice(),
         vec![(None, Some(4)); count]
     );
-    f.client.sealed.lock().unwrap().clear();
+    f.client.restore_sealed_parts();
     worker.mark(&f.key, f.client.mark(None));
     worker.idle(&f.key).await.unwrap();
     f.assert_rows(4);
@@ -256,7 +253,7 @@ async fn setup_only_probes_one_message_and_rebuilds_if_it_is_restored() {
         vec![(Some(2), Some(1))]
     );
     f.client.read_ranges.lock().unwrap().clear();
-    f.client.sealed.lock().unwrap().clear();
+    f.client.restore_sealed_parts();
 
     worker.mark_setup(&f.key, f.client.mark(None));
     worker.idle(&f.key).await.unwrap();
@@ -292,4 +289,107 @@ async fn undo_below_inside_and_above_a_gap_updates_its_record() {
         worker.idle(&f.key).await.unwrap();
         assert_eq!(index_state(&f), (from as i64 - 1, gaps, rows));
     }
+}
+
+#[tokio::test]
+async fn reconcile_does_not_make_part_of_a_recorded_gap_searchable() {
+    let f = Fixture::new(4);
+    seal(&f, 1, 2, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+
+    // The runner's cached window now includes the last message of the gap.
+    let mut mark = f.client.mark(None);
+    mark.base = 2;
+    mark.reconcile = Some(2);
+    mark.entries = Arc::new(entries(4, "refreshed").split_off(1));
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+
+    let hit = answer(&f, &f.key.session, "refreshed", "message");
+    assert!(hit.contains("Found 2 results"), "{hit}");
+    assert!(hit.contains("Messages 1 to 2"), "{hit}");
+}
+
+#[tokio::test]
+async fn skipped_messages_do_not_dilute_probe_ranking() {
+    let f = Fixture::new(130);
+    seal(&f, 1, 128, "missing");
+    {
+        let mut transcript = f.client.entries.lock().unwrap();
+        for (number, word) in [(129, "watermelon"), (130, "pomegranate")] {
+            transcript[number as usize - 1] = Entry::new(
+                number,
+                format!("fruit-{number}"),
+                Role::User,
+                number,
+                vec![Part::new("text", PartBody::Text { text: word.into() })],
+            );
+        }
+    }
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+
+    let conn = Connection::open(&f.path).unwrap();
+    let name = crate::storage_name::StorageName::own(&f.key.harness, &f.key.session);
+    let hits = messages::search(
+        &conn,
+        &name,
+        &messages::Query {
+            text: "watermelon",
+            limit: 2,
+            probes: &["pomegranate".into()],
+            dates: None,
+            visible: None,
+        },
+        i64::MAX,
+        true,
+        &messages::Reach::Mapped,
+    );
+    // A probe that matches half the searchable chat should not outrank the query.
+    assert_eq!(
+        hits.iter().map(|hit| hit.number).collect::<Vec<_>>(),
+        [129, 130]
+    );
+}
+
+#[tokio::test]
+async fn replacing_the_index_boundary_shortens_the_reported_gap() {
+    let f = Fixture::new(4);
+    seal(&f, 1, 4, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+
+    let mut conn = Connection::open(&f.path).unwrap();
+    messages::index(
+        &mut conn,
+        &f.key.harness,
+        &f.key.session,
+        &entries(5, "replacement")[3..],
+    )
+    .unwrap();
+
+    let hit = answer(&f, &f.key.session, "replacement", "message");
+    assert!(hit.contains("Found 2 results"), "{hit}");
+    assert!(hit.contains("Messages 1 to 3"), "{hit}");
+}
+
+#[tokio::test]
+async fn forgetting_a_suffix_removes_its_gap_from_search_answers() {
+    let f = Fixture::new(4);
+    seal(&f, 1, 2, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    let before = answer(&f, &f.key.session, "searchable", "message");
+    assert!(before.contains("Messages 1 to 2"), "{before}");
+
+    let mut conn = Connection::open(&f.path).unwrap();
+    messages::forget_from(&mut conn, &f.key.harness, &f.key.session, 1).unwrap();
+    let miss = answer(&f, &f.key.session, "searchable", "message");
+    assert!(!miss.contains("stored copy"), "{miss}");
+    assert!(miss.starts_with("No results found"), "{miss}");
 }

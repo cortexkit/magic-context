@@ -32,3 +32,56 @@ fn import_retry_clears_its_orphaned_fts_rows_by_rowid() {
         15
     );
 }
+
+#[tokio::test]
+async fn clearing_a_partial_import_removes_its_unreadable_search_warning() {
+    use crate::search::{self, background::test_support::Fixture};
+    use serde_json::json;
+
+    let f = Fixture::new(4);
+    let mut conn = crate::context_db::open_connection(&f.path, Default::default()).unwrap();
+    let target = Destination {
+        session: f.key.session.clone(),
+        harness: f.key.harness.clone(),
+        runner: f.key.runner.clone(),
+        session_ref: "fixture".into(),
+    };
+    conn.execute(
+        "INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state)
+            VALUES('pi','old',?1,?2,'in_progress')",
+        params![target.harness, target.session],
+    )
+    .unwrap();
+
+    // An indexer left running elsewhere can still write against the old copy.
+    f.client.seal(1..=2, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+
+    let scope = search::Scope {
+        harness: &target.harness,
+        session: &target.session,
+        project: None,
+        workspace: None,
+        agent: None,
+        memory_reader: Default::default(),
+        cutoff: i64::MAX,
+        visible_messages: None,
+        visible_summaries: Vec::new(),
+        seen: &Default::default(),
+        memory_enabled: false,
+        git_commits_enabled: false,
+        git_repository: None,
+        semantic: None,
+    };
+    let query = json!({"query": "searchable", "sources": ["message"]});
+    let before = search::run(&mut conn, &scope, &query).unwrap();
+    assert!(before.contains("Messages 1 to 2"), "{before}");
+
+    clear_partial(&mut conn, &target).unwrap();
+
+    let after = search::run(&mut conn, &scope, &query).unwrap();
+    assert!(!after.contains("stored copy"), "{after}");
+    assert!(after.starts_with("No results found"), "{after}");
+}

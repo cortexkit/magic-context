@@ -17,7 +17,6 @@ mod search_gap_tests;
 
 type ReadRange = (Option<u64>, Option<u64>);
 /// A closed part's messages and how the runner refuses to read them.
-#[cfg(test)]
 type SealedPart = (std::ops::RangeInclusive<u64>, ClientError);
 
 #[derive(Clone, Default)]
@@ -31,7 +30,6 @@ pub struct Fake {
     active: Arc<Mutex<std::collections::HashSet<SessionRef>>>,
     pub pause: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     pub started: Arc<Notify>,
-    #[cfg(test)]
     sealed: Arc<Mutex<Vec<SealedPart>>>,
 }
 
@@ -55,6 +53,16 @@ pub fn entries(count: u64, prefix: &str) -> Vec<Entry> {
 }
 
 impl Fake {
+    pub fn seal(&self, range: std::ops::RangeInclusive<u64>, reason: &str) {
+        let mut error = ClientError::refused("sealed_part_unreadable", "the page can't be read");
+        error.detail = Some(serde_json::json!({"through": range.end(), "reason": reason}));
+        self.sealed.lock().unwrap().push((range, error));
+    }
+
+    pub fn restore_sealed_parts(&self) {
+        self.sealed.lock().unwrap().clear();
+    }
+
     pub fn cursor(&self) -> Option<Cursor> {
         self.entries
             .lock()
@@ -281,7 +289,6 @@ impl RunnerClient for Fake {
         if let Some(limit) = limit {
             assert!((1..=PAGE_ENTRIES).contains(&limit));
         }
-        #[cfg(test)]
         {
             let after = after_ordinal.unwrap_or(0);
             let end = limit.map_or(u64::MAX, |limit| after + limit);

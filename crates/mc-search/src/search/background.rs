@@ -1004,5 +1004,5 @@ pub use tests::{
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    pub use super::tests::{entries, last_active, Fixture};
+    pub use super::tests::{entries, last_active, Fake, Fixture};
 }

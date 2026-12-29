@@ -21,6 +21,7 @@ type MoveHook = Box<dyn FnOnce()>;
 #[cfg(test)]
 thread_local! {
     pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(super) static AFTER_SEARCH_GAP_READ: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(super) static BETWEEN_RESUME_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(super) static BEFORE_RUNNER_STATE_SAVE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(crate) static AFTER_READY_HOLD_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
@@ -1028,6 +1029,10 @@ fn run(
                 Ok::<_, String>(numbering.search_gap_floor(first))
             })
             .transpose()?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_SEARCH_GAP_READ.with_borrow_mut(Option::take) {
+            hook();
+        }
         move_batches::transaction_measured(conn, "fence", |tx| {
             if guarded {
                 if let Some(existing) = move_batches::record(tx, from_fence)?

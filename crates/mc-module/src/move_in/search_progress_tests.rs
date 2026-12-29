@@ -27,6 +27,70 @@ fn progress(conn: &Connection, session: &str) -> (i64, i64, i64) {
     ).unwrap()
 }
 
+#[test]
+fn runner_move_refuses_to_finalize_if_a_search_gap_appeared_after_its_read() {
+    use crate::search::background::{test_support::Fake, Background};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let path = fixture.path("context.db");
+
+    // The move holds the source harness and name, but a search gap is keyed
+    // by the bare session ID. Another harness can still claim the unused key.
+    runner::AFTER_SEARCH_GAP_READ.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let key = SessionRef::new("other-runner", "pi", SOURCE);
+            let client = Arc::new(Fake::default());
+            client.entries.lock().unwrap().push(entry(1, "other-1"));
+            client.seal(1..=1, "missing");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let index = Background::new(client.clone(), path.clone(), Arc::default());
+                    index.mark(&key, client.mark(None));
+                    index.idle(&key).await.unwrap();
+                });
+            assert_eq!(progress(&Connection::open(path).unwrap(), SOURCE).0, 1);
+        }));
+    });
+
+    let error = fixture.run(&req).unwrap_err();
+    assert!(
+        error.contains("move_source_changed: the first unreadable search message"),
+        "{error}"
+    );
+    assert_eq!(fixture.fence("opencode2", SOURCE)["state"], "moving");
+}
+
+#[tokio::test]
+async fn runner_move_restarts_search_at_the_renumbered_gap_floor() {
+    use crate::search::background::{test_support::Fake, Background};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let key = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    let client = Arc::new(Fake::default());
+    *client.entries.lock().unwrap() = (1..=6).map(|n| entry(n, &format!("oc-{n}"))).collect();
+    client.seal(3..=3, "missing");
+    let index = Background::new(client.clone(), fixture.path("context.db"), Arc::default());
+    let mut mark = client.mark(None);
+    mark.limits.page_entries = Some(2);
+    index.mark(&key, mark);
+    index.idle(&key).await.unwrap();
+    drop(index);
+
+    fixture.run(&req).unwrap();
+
+    // The destination adds message 3 before unreadable source message 3,
+    // which is now message 4. Catch-up must start at 4, not 3.
+    let (last, dirty, _) = progress(&fixture.context(), &req.session.session);
+    assert_eq!((last, dirty), (3, 4));
+}
+
 fn setup_window() -> Vec<Entry> {
     vec![entry(6, "cc-d.2"), entry(7, "cc-new")]
 }
