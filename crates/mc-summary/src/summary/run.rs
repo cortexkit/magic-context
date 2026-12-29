@@ -2222,7 +2222,6 @@ pub struct Reply {
 /// The run a send started, as it ended: completed with its reply, or
 /// stopped at its step limit.
 pub struct Ended {
-    pub(super) has_final_message: bool,
     /// The runner's id for the send, usable for another read on this child.
     run_id: String,
     /// The completed run's reply. For a run stopped at its step limit, the
@@ -3311,7 +3310,6 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         }
         if failure.state == states::MAX_STEPS {
             return Ok(Ended {
-                has_final_message: result.final_message.is_some(),
                 run_id,
                 reply: Reply {
                     length_capped: false,
@@ -3327,12 +3325,18 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         }
         return Err(SummaryError::RunFailed(failure).into());
     }
-    Ok(completed_result(result))
+    completed_result(result).map_err(CallError::from)
 }
 
-fn completed_result(result: RunResult) -> Ended {
-    Ended {
-        has_final_message: result.final_message.is_some(),
+fn completed_result(result: RunResult) -> Result<Ended, SummaryError> {
+    // A reply without text still has an empty final message. Only a missing
+    // reply, not an unusable one, can leave the outcome unknown.
+    if result.final_message.is_none() && result.structured_output.is_none() {
+        return Err(SummaryError::OutcomeUnknown(
+            "the completed run has no final message".into(),
+        ));
+    }
+    Ok(Ended {
         run_id: result.run_id,
         reply: Reply {
             length_capped: result.finish == Some(Finish::Length),
@@ -3344,7 +3348,7 @@ fn completed_result(result: RunResult) -> Ended {
         },
         step_capped: false,
         failure: None,
-    }
+    })
 }
 
 pub(super) fn payer_reply(
@@ -3358,7 +3362,7 @@ pub(super) fn payer_reply(
             if let Some(reported) = reported {
                 *usage = Some(reported);
             }
-            Ok(completed_result(*result))
+            completed_result(*result).map_err(CallError::from)
         }
         super::payer::Read::Exit(exit) => Err(SummaryError::Payer(exit).into()),
     }
@@ -4142,11 +4146,6 @@ async fn wait_for<C: RunnerClient>(
             _ = Reading::requested(reading) => break,
         };
         let result = match answer {
-            Ok(Ok(result)) if recorded_state.is_some() && result.state == "unknown" => {
-                return Err(SummaryError::OutcomeUnknown(
-                    "the runner does not know the run".into(),
-                ));
-            }
             Ok(Ok(result)) => {
                 payer_pending_until = None;
                 result
@@ -4177,13 +4176,10 @@ async fn wait_for<C: RunnerClient>(
                     }
                 }
             }
-            Ok(Err(error))
-                if recorded_state.is_some()
-                    && matches!(
-                        error.code.as_deref(),
-                        Some(crate::client::OUTCOME_UNKNOWN | "unknown_run" | "unknown_session")
-                    ) =>
-            {
+            Ok(Err(error)) if lost_run_refusal(&error) => {
+                if let Some(reported) = reported {
+                    *usage = Some(add_usage(usage.take(), &reported));
+                }
                 return Err(SummaryError::OutcomeUnknown(error.to_string()));
             }
             // A lost read does not end a named run. Retry the same run on
@@ -4198,6 +4194,12 @@ async fn wait_for<C: RunnerClient>(
             Ok(Err(_)) | Err(_) => break,
         };
         remember_usage(&result, observed.as_deref_mut(), &mut reported);
+        if result.state == "unknown" {
+            if let Some(reported) = reported {
+                *usage = Some(add_usage(usage.take(), &reported));
+            }
+            return Err(unknown_run());
+        }
         let runner_wait = result
             .awaits
             .as_ref()
@@ -4260,6 +4262,30 @@ async fn wait_for<C: RunnerClient>(
         *usage = Some(add_usage(usage.take(), &reported));
     }
     result
+}
+
+fn unknown_run() -> SummaryError {
+    SummaryError::OutcomeUnknown("the runner does not know the run".into())
+}
+
+fn lost_run_refusal(error: &ClientError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(crate::client::OUTCOME_UNKNOWN | "unknown_run" | "unknown_session")
+    )
+}
+
+fn known_run_result(
+    result: Result<RunResult, ClientError>,
+) -> Result<Option<RunResult>, SummaryError> {
+    match result {
+        Ok(result) if result.state == "unknown" => Err(unknown_run()),
+        Err(error) if lost_run_refusal(&error) => {
+            Err(SummaryError::OutcomeUnknown(error.to_string()))
+        }
+        Ok(result) => Ok(Some(result)),
+        Err(_) => Ok(None),
+    }
 }
 
 fn remember_usage(
@@ -4337,10 +4363,8 @@ async fn stop_waiting<C: RunnerClient>(
     }
     let stop_deadline = reading.and_then(Reading::deadline);
     let status_state = status.as_ref().map(|status| status.state.as_str());
-    if recorded_state.is_some() && status_state == Some("unknown") && stop_deadline.is_none() {
-        return Err(SummaryError::OutcomeUnknown(
-            "the runner does not know the run".into(),
-        ));
+    if status_state == Some("unknown") && stop_deadline.is_none() {
+        return Err(unknown_run());
     }
     let run_state = status_state.or(recorded_state);
     let unread = recorded_state.is_some() && status.is_none() && last.is_none();
@@ -4373,8 +4397,10 @@ async fn stop_waiting<C: RunnerClient>(
             client.child_result(child, RunResultRequest::new(run_id)),
         )
         .await;
-        if let Ok(Ok(result)) = result {
-            if !still_running(&result.state) && result.state != "unknown" {
+        if let Ok(result) = result {
+            if let Some(result) =
+                known_run_result(result)?.filter(|result| !still_running(&result.state))
+            {
                 return Ok(result);
             }
         }
@@ -4439,8 +4465,10 @@ async fn stop_waiting<C: RunnerClient>(
             if outcome == Outcome::Finished {
                 // The limit was raised meanwhile and the run has ended.
                 let read = client.child_result(child, RunResultRequest::new(run_id));
-                if let Ok(Ok(result)) = tokio::time::timeout(CLEANUP_GRACE, read).await {
-                    if !still_running(&result.state) && result.state != "unknown" {
+                if let Ok(result) = tokio::time::timeout(CLEANUP_GRACE, read).await {
+                    if let Some(result) =
+                        known_run_result(result)?.filter(|result| !still_running(&result.state))
+                    {
                         return Ok(result);
                     }
                 }
@@ -4474,15 +4502,17 @@ async fn finished_before_cancel<C: RunnerClient>(
     // A person stopping work does not discard a result that already finished.
     // The stop reply need not wait for local bookkeeping of the result.
     reading.completed(crate::stop_session::Outcome::Finished);
-    match tokio::time::timeout_at(
+    if let Ok(result) = tokio::time::timeout_at(
         deadline,
         client.child_result(child, RunResultRequest::new(run_id)),
     )
     .await
     {
-        Ok(Ok(result)) => Ok(result),
-        _ => Err(SummaryError::Uncertain(TIMED_OUT.into()).interrupted_by_stop()),
+        if let Some(result) = known_run_result(result)? {
+            return Ok(result);
+        }
     }
+    Err(SummaryError::Uncertain(TIMED_OUT.into()).interrupted_by_stop())
 }
 
 /// Cancel a run whose caller has stopped waiting, when the runner

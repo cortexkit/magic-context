@@ -247,9 +247,8 @@ pub(in crate::summary) fn source_digest(
 ///
 /// The record stays `sending` until the runner names the send's run
 /// ([`Dispatch::record`]), then `dispatched`. A record in `sending` from an
-/// earlier module process is superseded here and the chunk sent again; one
-/// in `dispatched` is followed by its run's id instead
-/// ([`super::super::follow`]).
+/// earlier process holds new automatic sends until the chat has new work.
+/// A `dispatched` record can be followed by its run's id instead.
 pub fn allocate(
     conn: &mut Connection,
     input: &SendInput<'_>,
@@ -496,7 +495,28 @@ fn lose_in(
     Ok(true)
 }
 
-fn lost_gate(request: &Value) -> crate::summary::payer::Gate {
+pub(in crate::summary) fn lower_lost(
+    conn: &mut Connection,
+    stage: &str,
+    gate: &crate::summary::payer::Gate,
+    newest: u64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !lose_in(&tx, stage, gate)? {
+        // Notice writes can finish out of order. Never raise a saved boundary.
+        tx.execute(
+            "UPDATE memory_stage_attempts
+             SET request_json = json_set(request_json, '$.payerGate.newest', json(?2))
+             WHERE stage_key = ?1 AND json_valid(request_json)
+               AND json_extract(request_json, '$.payerGate.state') = 'lost'
+               AND json_extract(request_json, '$.payerGate.newest') > CAST(?2 AS NUMERIC)",
+            params![stage, newest.to_string()],
+        )?;
+    }
+    tx.commit()
+}
+
+pub(in crate::summary) fn lost_gate(request: &Value) -> crate::summary::payer::Gate {
     crate::summary::payer::Gate::Lost {
         // Older builds stored the newest message ordinal only after the runner
         // named the run. Fall back to a boundary the older record actually kept.
@@ -507,25 +527,6 @@ fn lost_gate(request: &Value) -> crate::summary::payer::Gate {
             .unwrap_or_default(),
         by_person: request["wrapup"].as_bool().unwrap_or_default(),
     }
-}
-
-/// These sends have no named run to follow. Close them before loading the gates.
-pub(in crate::summary) fn close_sending_at_start(conn: &mut Connection) -> rusqlite::Result<()> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let rows = tx
-        .prepare(
-            "SELECT stage_key, request_json FROM memory_stage_attempts
-                  WHERE stage = 'turn_one' AND state = 'sending' AND carrier LIKE 'ck-mc:%'",
-        )?
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (stage, request) in rows {
-        let request = serde_json::from_str(&request).unwrap_or(Value::Null);
-        lose_in(&tx, &stage, &lost_gate(&request))?;
-    }
-    tx.commit()
 }
 
 /// A first turn whose run an earlier module process started and never read.

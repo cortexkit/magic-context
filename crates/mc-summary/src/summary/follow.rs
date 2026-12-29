@@ -68,7 +68,7 @@
 //! let one of them publish, and routing would still count each run once.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cortexkit_role_compaction::read::{Entry, SessionRef, StepUsage};
@@ -152,19 +152,54 @@ pub(super) async fn save_lost_send(
     let stage = stage.to_owned();
     remember_gate(db, session, stage.clone(), gate.clone());
     let path = db.path.clone();
-    let saved = tokio::task::spawn_blocking(move || {
-        use rusqlite::OpenFlags;
-        let conn = crate::context_db::open_connection(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
-        turn_one::lose(&conn, &stage, &gate)
-    })
-    .await;
+    let saved =
+        tokio::task::spawn_blocking(move || turn_one::lose(&gate_writer(&path)?, &stage, &gate))
+            .await;
     if !matches!(saved, Ok(Ok(true))) {
         log_gate_save_failed(session);
     }
+}
+
+fn gate_writer(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    let conn = crate::context_db::open_connection(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// A replacement suffix is new work. Keep the unchanged prefix held, even
+/// if the write to preserve that boundary for a restart fails.
+pub fn lower_lost_gate(
+    db: &ContextDb,
+    session: &SessionRef,
+    from_ordinal: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let newest = from_ordinal.saturating_sub(1);
+    let (stage, gate) = {
+        let mut gates = gates().lock().expect("summary payer gates");
+        let (stage, gate) = gates.get_mut(&db.path)?.get_mut(&chat_of(session))?;
+        let Gate::Lost { newest: old, .. } = gate else {
+            return None;
+        };
+        if *old <= newest {
+            return None;
+        }
+        *old = newest;
+        (stage.clone(), gate.clone())
+    };
+    let path = db.path.clone();
+    let session = session.clone();
+    Some(tokio::task::spawn_blocking(move || {
+        if gate_writer(&path)
+            .and_then(|mut conn| turn_one::lower_lost(&mut conn, &stage, &gate, newest))
+            .is_err()
+        {
+            log_gate_save_failed(&session);
+        }
+    }))
 }
 
 /// A Setup ends only holds that proved the old request was not sent.
@@ -281,42 +316,71 @@ pub fn read_at_start(db: &ContextDb) {
         tracing::warn!(target: "mc_module::summary::follow", %error,
             "ck-mc: history stretch: reading payer holds after restart failed");
     }
-    // Its own step: a write that fails must not cost the chats the gates that
-    // are already saved.
-    if let Err(error) = db.with_connection(turn_one::close_sending_at_start) {
-        log_start_read_failed(&error);
-    }
     let stored = db.with_connection(|conn| -> rusqlite::Result<_> {
         let mut query = conn.prepare(
-            "SELECT a.session_id, a.harness, a.carrier, a.stage_key, a.state, json_extract(a.request_json, '$.payerGate')
+            "SELECT a.session_id, a.harness, a.carrier, a.stage_key, a.state, a.request_json,
+                    NOT EXISTS (SELECT 1 FROM memory_stage_attempts newer
+                        WHERE newer.stage = a.stage AND newer.session_id = a.session_id
+                          AND newer.carrier = a.carrier AND newer.harness = a.harness
+                          AND (newer.started_at, newer.rowid) > (a.started_at, a.rowid))
              FROM memory_stage_attempts a WHERE a.stage = 'turn_one' AND a.carrier LIKE 'ck-mc:%'
-               AND CASE WHEN json_valid(a.request_json) THEN json_type(a.request_json, '$.payerGate') END IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM memory_stage_attempts newer
-                   WHERE newer.stage = a.stage AND newer.session_id = a.session_id
-                     AND newer.carrier = a.carrier AND newer.harness = a.harness
-                     AND (newer.started_at, newer.rowid) > (a.started_at, a.rowid))",
+               AND (a.state = 'sending' OR CASE WHEN json_valid(a.request_json)
+                      THEN json_type(a.request_json, '$.payerGate') END IS NOT NULL)",
         )?;
-        let rows = query.query_map([], |row| Ok((
-            (row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?),
-            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-        )))?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ),
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(6)?,
+            ))
+        })?;
         let mut latest = HashMap::new();
+        let mut cut_off = Vec::new();
         for row in rows {
-            let (chat, stage, state, gate) = row?;
-            match gate.and_then(|json| serde_json::from_str::<super::payer::Gate>(&json).ok()) {
-                Some(super::payer::Gate::Resting) if state != "dispatched" => { latest.remove(&chat); }
-                Some(gate) => { latest.insert(chat, (stage, gate)); }
-                None => { latest.remove(&chat); }
+            let (chat, stage, state, request, is_latest) = row?;
+            if !is_latest && state != "sending" {
+                continue;
+            }
+            let request: Value = request
+                .as_deref()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or(Value::Null);
+            if state == "sending" {
+                let gate = turn_one::lost_gate(&request);
+                cut_off.push((stage.clone(), gate.clone()));
+                if is_latest {
+                    latest.insert(chat, (stage, gate));
+                }
+            } else {
+                if let Ok(gate) = serde_json::from_value::<Gate>(request["payerGate"].clone()) {
+                    if gate != Gate::Resting || state == "dispatched" {
+                        latest.insert(chat, (stage, gate));
+                    }
+                }
             }
         }
-        Ok(latest)
+        Ok((latest, cut_off))
     });
     match stored {
-        Ok(stored) => {
+        Ok((stored, cut_off)) => {
             gates()
                 .lock()
                 .expect("summary payer gates")
                 .insert(db.path.clone(), stored);
+            // Keep the gates even if a close fails. Each chat's write is
+            // independent so a bad row cannot roll back the other closes.
+            for (stage, gate) in cut_off {
+                if let Err(error) = db.with_connection(|conn| turn_one::lose(conn, &stage, &gate)) {
+                    tracing::warn!(target: "mc_module::summary::follow", %error, %stage,
+                        "ck-mc: historian: could not close a cut-off send; its chat stays held");
+                }
+            }
         }
         Err(error) => log_start_read_failed(&error),
     }
@@ -703,7 +767,6 @@ enum Why {
     MemoryChanged,
     RunNotCompleted,
     ReplyCutOff,
-    ReplyMissing,
     ReplyEmpty,
     ReplyInvalid,
     PlacementChanged,
@@ -728,7 +791,6 @@ impl Why {
             Self::MemoryChanged => "memory_changed",
             Self::RunNotCompleted => "run_not_completed",
             Self::ReplyCutOff => "reply_cut_off",
-            Self::ReplyMissing => "reply_missing",
             Self::ReplyEmpty => "reply_empty",
             Self::ReplyInvalid => "reply_invalid",
             Self::PlacementChanged => placement::CODE,
@@ -745,8 +807,7 @@ impl Why {
             | Self::TooManyVisits
             | Self::TooOld
             | Self::RecordIncomplete
-            | Self::PromptsUnavailable
-            | Self::ReplyMissing => Some(Gate::Lost { newest, by_person }),
+            | Self::PromptsUnavailable => Some(Gate::Lost { newest, by_person }),
             Self::ChunkMoved
             | Self::ChunkChanged
             | Self::PromptsChanged
@@ -1138,9 +1199,6 @@ pub(super) async fn run<C: RunnerClient + Router>(
             _ => {}
         }
         save_payer_exit(Some(db), Some(stage), session, &exit, record.newest_at_send).await;
-        if follow.person && matches!(exit, super::payer::Exit::Unreachable { .. }) {
-            clear_payer_gate(db, session);
-        }
         Err(SummaryError::Payer(exit))
     };
     let mut recovered = None;
@@ -1449,7 +1507,6 @@ pub(super) async fn run<C: RunnerClient + Router>(
         newest: record.newest_at_send,
         by_person,
     };
-    let has_final_message = result.as_ref().is_ok_and(|ended| ended.has_final_message);
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
         Err(CallError::Summary(SummaryError::Payer(exit))) => return save_payer(exit).await,
@@ -1529,11 +1586,6 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     if reply.length_capped {
         return give_up_reply(Why::ReplyCutOff).await;
-    }
-    // Completion without a final message does not tell us what the model
-    // answered. An empty message did arrive, but is not a usable reply.
-    if !has_final_message {
-        return give_up_reply(Why::ReplyMissing).await;
     }
     if reply.text.trim().is_empty() {
         return give_up_reply(Why::ReplyEmpty).await;

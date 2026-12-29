@@ -82,6 +82,7 @@ pub enum Gate {
     Resting,
     Lost {
         newest: u64,
+        // Kept for stored rows. The current wrap-up target, not this flag, grants a retry.
         #[serde(default)]
         by_person: bool,
     },
@@ -114,10 +115,7 @@ impl Gate {
         match *self {
             Self::Timed { until_ms } => now < until_ms,
             Self::Setup | Self::Resting => true,
-            Self::Lost {
-                newest: lost,
-                by_person,
-            } => !by_person && newest <= lost,
+            Self::Lost { newest: lost, .. } => newest <= lost,
         }
     }
 

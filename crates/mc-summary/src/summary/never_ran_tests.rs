@@ -18,6 +18,7 @@ pub struct Client {
     replies: Mutex<VecDeque<SendReply>>,
     pub lose_ack_at: Option<usize>,
     pub refuse_first: Option<ClientError>,
+    pub first_result_refusal: Option<ClientError>,
     refuse_second: Option<ClientError>,
     pub confirms_cancel: bool,
     pub reports_usage: bool,
@@ -56,6 +57,7 @@ impl Client {
             replies: Mutex::new(replies.into()),
             lose_ack_at: None,
             refuse_first: None,
+            first_result_refusal: None,
             refuse_second: None,
             confirms_cancel: false,
             reports_usage: false,
@@ -219,6 +221,11 @@ impl RunnerClient for Client {
     ) -> Result<RunResult, ClientError> {
         self.reads.lock().unwrap().push(request.run_id.clone());
         self.read_started.notify_one();
+        if self.sends.lock().unwrap().len() == 1 {
+            if let Some(error) = &self.first_result_refusal {
+                return Err(error.clone());
+            }
+        }
         if self.terminal_error_at == Some(self.sends.lock().unwrap().len()) {
             if self.terminal_error_after_status && !self.status_read.load(Ordering::SeqCst) {
                 return Ok(RunResult::new(request.run_id, states::ACTIVE));

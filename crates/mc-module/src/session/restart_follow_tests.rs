@@ -134,6 +134,77 @@ fn append_new_work(chat: &mut Session) {
     )]);
 }
 
+#[tokio::test]
+async fn replacing_a_suffix_opens_a_lost_gate_but_only_after_a_new_message() {
+    use crate::summary::follow::tests::{End, Runner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    let lost_at = chat.index.entries().last().unwrap().ordinal;
+    keep_dispatched(&chat);
+    keep_payer_gate(
+        &chat,
+        crate::summary::payer::Gate::Lost {
+            newest: lost_at,
+            by_person: false,
+        },
+    );
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    // The branch point still leaves the paid chunk in messages 1 to 4.
+    assert!(lost_at >= 6);
+    let from_ordinal = lost_at - 1;
+    let held = chat
+        .index
+        .entries()
+        .iter()
+        .filter(|entry| entry.ordinal < from_ordinal);
+    let mut undo = NoticeRequest::new(chat.seq + 1, chat.conditions.clone());
+    undo.entries = held.cloned().collect();
+    let last = undo.entries.last().unwrap();
+    undo.newest = Some(Cursor::new(
+        last.ordinal,
+        last.mid.clone(),
+        last.digest.clone(),
+    ));
+    undo.events.push(Event::TranscriptChanged { from_ordinal });
+    let runner = Runner::new(End::Completed);
+    runner.set_entries(&undo.entries);
+    assert!(chat.notice(&runner, &settings, undo).await.is_none());
+    assert_eq!(
+        chat.index.entries().last().unwrap().ordinal,
+        from_ordinal - 1
+    );
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    append_new_work(&mut chat);
+    assert_eq!(chat.index.entries().last().unwrap().mid, "new-work");
+    assert!(chat.index.entries().last().unwrap().ordinal < lost_at);
+    assert!(
+        chat.account_wait_admits_at(100.0, NOW).is_some(),
+        "new history was held only because the transcript rewound from {lost_at}"
+    );
+}
+
+#[test]
+fn a_finished_wrapup_does_not_authorize_an_automatic_resend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, _) = session(dir.path());
+    keep_dispatched_as(&chat, true, None);
+    keep_payer_gate(
+        &chat,
+        crate::summary::payer::Gate::Lost {
+            newest: chat.index.entries().last().unwrap().ordinal,
+            by_person: true,
+        },
+    );
+    assert!(
+        chat.wrapup_target.is_none(),
+        "the person has no pending wrap-up"
+    );
+    assert!(
+        chat.account_wait_admits_at(100.0, NOW).is_none(),
+        "an old lost wrap-up admitted an automatic summary without new work"
+    );
+}
+
 fn ready_for_an_automatic_summary(
     chat: &mut Session,
     runner: &crate::summary::follow::tests::Runner,
@@ -407,7 +478,7 @@ async fn the_wrapup_timer_continues_behind_a_lost_gate_but_pauses_for_a_resting_
 }
 
 #[tokio::test]
-async fn a_persons_wrapup_opens_a_saved_lost_answer_gate() {
+async fn a_persons_wrapup_can_pass_a_saved_lost_gate_without_clearing_it() {
     use crate::summary::payer::Gate;
     let dir = tempfile::tempdir().unwrap();
     let (mut chat, settings) = session(dir.path());
@@ -425,7 +496,9 @@ async fn a_persons_wrapup_opens_a_saved_lost_answer_gate() {
         .payer_person_follow(&settings, &Arc::default())
         .await
         .is_none());
-    assert!(chat.payer_gate().is_none());
+    assert!(matches!(chat.payer_gate(), Some(Gate::Lost { .. })));
+    assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
+    assert!(chat.account_wait_admits_for(100.0, NOW, true).is_some());
 
     // An ordinary restart reloads the gate and restores the pending wrap-up's target.
     crate::summary::follow::read_at_start(chat.db.as_deref().unwrap());
@@ -470,7 +543,8 @@ async fn payer_switch_wrapup_reads_then_closes_a_resting_run_without_waiting_for
             ));
             chat.summary_finished(&runner, &settings, result, NOW).await;
             assert_eq!(runner.sends(), 0, "waking the resting summary is read-only");
-            assert!(chat.payer_gate().is_none());
+            assert!(matches!(chat.payer_gate(), Some(Gate::Lost { .. })));
+            assert!(chat.account_wait_admits_at(100.0, NOW).is_none());
             crate::summary::follow::read_at_start(chat.db.as_deref().unwrap());
             assert!(matches!(
                 chat.payer_gate(),

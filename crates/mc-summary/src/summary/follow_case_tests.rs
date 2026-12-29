@@ -1,5 +1,81 @@
 use super::*;
 
+#[test]
+fn a_failed_startup_write_keeps_its_gate_and_does_not_block_other_closes() {
+    let (_dir, db) = store();
+    let job = job();
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+              stage, session_id, harness, carrier, state, request_json, started_at)
+             VALUES ('cutoff', 'p', 'p1', 1, 'turn_one', ?1, ?2, ?3, 'sending',
+                 '{\"chunkStart\":1,\"chunkEnd\":4,\"newestAtSend\":6}', 1)",
+            rusqlite::params![job.session.session, job.session.harness, format!("ck-mc:{}", job.session.runner)],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+              stage, session_id, harness, carrier, state, request_json, started_at)
+             SELECT 'other', project_path, 'p2', 1, stage, 'other', harness, carrier,
+                    state, request_json, started_at FROM memory_stage_attempts WHERE stage_key = 'cutoff';"
+        )?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_lost BEFORE UPDATE OF state ON memory_stage_attempts
+             WHEN OLD.stage_key = 'cutoff'
+             BEGIN SELECT RAISE(ABORT, 'could not close send'); END;",
+        )
+    })
+    .unwrap();
+    read_at_start(&db);
+    assert_eq!(states_of(&db), ["sending", "superseded"]);
+    assert!(following(&db, &job).is_none());
+    assert!(
+        payer_gate(&db, &job.session).is_some_and(|gate| gate.blocks(10, 6)),
+        "no gate protects the possibly delivered work after the startup write failed"
+    );
+    let other = SessionRef::new(&job.session.runner, &job.session.harness, "other");
+    assert!(payer_gate(&db, &other).is_some_and(|gate| gate.blocks(10, 6)));
+    db.with_connection(|conn| conn.execute_batch("DROP TRIGGER reject_lost"))
+        .unwrap();
+    read_at_start(&db);
+    assert_eq!(states_of(&db), ["superseded", "superseded"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lowering_a_lost_gate_keeps_the_memory_boundary_even_if_the_write_fails() {
+    let (_dir, db) = store();
+    let job = job();
+    let runner = Runner::new(End::Completed);
+    send_and_stop(&runner, &db, &job).await;
+    let sql = |sql: &str| db.with_connection(|conn| conn.execute_batch(sql)).unwrap();
+    sql("UPDATE memory_stage_attempts SET state = 'sending' WHERE stage = 'turn_one'");
+    read_at_start(&db);
+    let bound = |newest| {
+        Some(Gate::Lost {
+            newest,
+            by_person: false,
+        })
+    };
+    assert_eq!(payer_gate(&db, &job.session), bound(job.newest_at_send));
+    let save = lower_lost_gate(&db, &job.session, 3).unwrap();
+    assert_eq!(payer_gate(&db, &job.session), bound(2));
+    save.await.unwrap();
+    read_at_start(&db);
+    assert_eq!(payer_gate(&db, &job.session), bound(2));
+    assert!(lower_lost_gate(&db, &job.session, 4).is_none());
+
+    sql(
+        "CREATE TRIGGER reject_boundary BEFORE UPDATE OF request_json ON memory_stage_attempts
+          BEGIN SELECT RAISE(ABORT, 'could not save the boundary'); END;",
+    );
+    lower_lost_gate(&db, &job.session, 2)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(payer_gate(&db, &job.session), bound(1));
+    read_at_start(&db);
+    assert_eq!(payer_gate(&db, &job.session), bound(2));
+}
+
 #[tokio::test(start_paused = true)]
 async fn turn_one_publishes_with_recoverable_reply_framing() {
     for shape in ReplyShape::ALL {
@@ -283,7 +359,7 @@ async fn an_unusable_reply_is_given_up_unreported() {
     for (end, reason, lost) in [
         (End::Invalid, "reason=reply_invalid", false),
         (End::Empty, "reason=reply_empty", false),
-        (End::Missing, "reason=reply_missing", true),
+        (End::Missing, "reason=unread", true),
     ] {
         let (_dir, db) = store();
         let runner = Runner::new(end);
@@ -342,7 +418,6 @@ fn every_follow_give_up_reason_classifies_whether_it_lost_the_answer() {
         MemoryChanged => false,
         RunNotCompleted => false,
         ReplyCutOff => false,
-        ReplyMissing => true,
         ReplyEmpty => false,
         ReplyInvalid => false,
         PlacementChanged => false,

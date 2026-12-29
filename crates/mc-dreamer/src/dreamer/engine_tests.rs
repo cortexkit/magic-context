@@ -676,6 +676,35 @@ async fn a_nightly_send_refused_outcome_unknown_is_not_due_until_the_next_slot()
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_lost_named_nightly_run_waits_for_the_next_slot() {
+    use cortexkit_role_llm_runner::run::RunResult;
+
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let client = Arc::new(Client::new(
+        &["p/a", "p/b"],
+        &[
+            Ends::Result(Box::new(RunResult::new("run", "unknown"))),
+            Ends::Reply("ok"),
+        ],
+    ));
+    let settings = Settings::default();
+    let now = now_ms();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, now);
+    make_due(&db);
+    DispatchFence::tick(&engine, &db, &client, &settings, now)
+        .settled(&engine)
+        .await;
+    assert_eq!(
+        client.children().len(),
+        1,
+        "no other route repeats the batch after the accepted run was lost: {:?}",
+        client.children()
+    );
+    assert_eq!(schedule(&db).1.as_deref(), Some("failed"));
+}
+
 /// A memory task whose one batch journals a decision about a memory of
 /// [`PROJECT`], as every memory task's apply does.
 struct Journaling;

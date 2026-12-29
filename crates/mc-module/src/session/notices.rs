@@ -198,6 +198,13 @@ impl Session {
             match event {
                 Event::TranscriptChanged { from_ordinal } => {
                     self.forget_refusal();
+                    if let Some(db) = &self.db {
+                        drop(crate::summary::follow::lower_lost_gate(
+                            db,
+                            &self.key,
+                            *from_ordinal,
+                        ));
+                    }
                     self.note_keep_transcript_change(*from_ordinal);
                     self.search_dirty_from = Some(
                         self.search_dirty_from

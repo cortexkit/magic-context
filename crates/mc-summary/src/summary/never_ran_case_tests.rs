@@ -1,6 +1,72 @@
 use super::*;
 use cortexkit_role_llm_runner::send::REASON_HOST_REFUSED;
 
+#[tokio::test(start_paused = true)]
+async fn an_unknown_named_summary_run_is_not_sent_again() {
+    let client = Client::new(vec![active()], vec![RunResult::new("run", "unknown")]);
+    let result = run(&client, None, &account_wait_send_tests::job()).await;
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(
+        sends.len(),
+        1,
+        "an accepted run was lost; fresh decision/send IDs: {:?}; result: {result:?}",
+        sends
+            .iter()
+            .map(|(_, send)| (&send.route_decision_id, &send.send_id))
+            .collect::<Vec<_>>()
+    );
+    assert!(matches!(result, Err(SummaryError::OutcomeUnknown(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completed_summary_without_a_final_message_is_not_sent_again() {
+    let client = Client::new(
+        vec![active()],
+        vec![RunResult::new("run", states::COMPLETED)],
+    );
+    let result = run(&client, None, &account_wait_send_tests::job()).await;
+    assert_eq!(
+        client.sends.lock().unwrap().len(),
+        1,
+        "a completed run's reply could not be read: {result:?}"
+    );
+    assert!(matches!(result, Err(SummaryError::OutcomeUnknown(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_named_result_refusals_do_not_start_another_send() {
+    for code in [
+        crate::client::OUTCOME_UNKNOWN,
+        "unknown_run",
+        "unknown_session",
+    ] {
+        let mut client = Client::new(vec![active()], vec![]);
+        client.first_result_refusal = Some(ClientError::refused(code, "the result is gone"));
+        let result = run(&client, None, &account_wait_send_tests::job()).await;
+        assert_eq!(client.sends.lock().unwrap().len(), 1, "{code}: {result:?}");
+        assert!(
+            matches!(result, Err(SummaryError::OutcomeUnknown(_))),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_and_structured_replies_keep_the_known_reply_fallback() {
+    let structured = serde_json::from_value(serde_json::json!({
+        "mode": "json_schema", "enforcement": "enforced", "validation": "passed", "value": {"done": true}
+    })).unwrap();
+    for reply in [
+        completed(""),
+        RunResult::new("run", states::COMPLETED).with_structured_output(structured),
+    ] {
+        let client = Client::new(vec![active()], vec![reply]);
+        let result = run(&client, None, &account_wait_send_tests::job()).await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(client.sends.lock().unwrap().len(), 2);
+    }
+}
+
 async fn direct(client: &Client, send: SendKind) -> Result<Reply, SummaryError> {
     send_and_wait(
         client,

@@ -737,12 +737,6 @@ impl Session {
         use crate::summary::payer::Gate;
         match self.payer_gate()? {
             Gate::Resting => self.wake_payer_follow(settings, stops, true).await,
-            Gate::Lost { .. } => {
-                if let Some(db) = &self.db {
-                    crate::summary::follow::clear_payer_gate(db, &self.key);
-                }
-                None
-            }
             _ => None,
         }
     }
