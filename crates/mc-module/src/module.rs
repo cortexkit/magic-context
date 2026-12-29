@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::client::RunnerClient;
 use crate::config::Config;
 use crate::context_db::ContextDb;
-pub use crate::dreamer::runtime::build as build_dreamer_runtime;
+pub use crate::dreamer::runtime::{build as build_dreamer_runtime, stop as stop_dreamer_runtime};
 use crate::entorhinal_changes;
 pub use crate::entorhinal_changes::MarkerTask;
 use crate::pass::Settings;
