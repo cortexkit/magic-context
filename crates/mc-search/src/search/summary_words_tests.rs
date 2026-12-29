@@ -180,6 +180,53 @@ fn found(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
+fn dated_search_uses_only_timed_messages_inside_each_summary() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    // Neither summary has a timed boundary. Only the first has any timed
+    // messages; the next summary cannot borrow their day.
+    message(&conn, 4, "Interior message with other words.");
+    message(&conn, 5, "Another interior message.");
+    conn.execute(
+        "UPDATE message_fts_rowid_map SET message_time_ms = 86401000 WHERE message_ordinal = 5",
+        [],
+    )
+    .unwrap();
+    let search = |scope: &Scope, query| {
+        prepare(&conn, &mut Default::default(), scope, &query, None)
+            .unwrap()
+            .hits
+            .iter()
+            .map(rerank::key)
+            .collect::<Vec<_>>()
+    };
+    let mut query = json!({"query":"hawthorn", "sources":["message"]});
+    assert_eq!(
+        search(&scope, query.clone()),
+        ["compartment:41", "compartment:42"]
+    );
+    query["from"] = json!("1970-01-02");
+    query["to"] = json!("1970-01-02");
+    assert_eq!(search(&scope, query.clone()), ["compartment:41"]);
+
+    let vector = [1.0_f32, 0.0];
+    conn.execute(
+        "INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+         VALUES(41,'main','project','mock',0,1,9,'first','model',2,?1,1),
+               (42,'main','project','mock',0,10,19,'second','model',2,?1,1)",
+        [crate::embedding::encode(&vector)],
+    ).unwrap();
+    scope.semantic = Some(super::super::sources::Semantic {
+        vector: &vector,
+        model_id: "model",
+        chunk_model_id: "model",
+    });
+    query["query"] = json!("unmatched");
+    assert_eq!(search(&scope, query), ["compartment:41"]);
+}
+
+#[test]
 fn history_is_ranked_by_words_and_messages_together() {
     assert_eq!(
         found(&two_summaries(&[])),
@@ -250,9 +297,10 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
                 "[]",
                 "main",
                 30,
-                None::<i64>,
-                None::<i64>,
-                25
+                1000,
+                9000,
+                25,
+                "mock",
             ],
             |row| row.get(3),
         )
@@ -268,3 +316,11 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
         .any(|line| line.contains("SEARCH c USING INTEGER PRIMARY KEY")));
     assert!(!plan.iter().any(|line| line.starts_with("SCAN c ")));
 }
+    assert_eq!(
+        plan.iter()
+            .filter(|line| line.contains("SEARCH map USING")
+                && line.contains("session_id=? AND message_ordinal>? AND message_ordinal<?"))
+            .count(),
+        2,
+        "both date bounds must seek within the indexed summary range: {plan:?}"
+    );

@@ -1303,6 +1303,7 @@ struct ChunkSession<'a> {
     id: &'a str,
     /// Where the session's message times are; `None` when it has none.
     stored: Option<&'a StorageId>,
+    stored_harness: Option<&'a str>,
     check_harness: bool,
     tie: Option<ChunkTie<'a>>,
 }
@@ -1327,6 +1328,35 @@ pub fn search_chunks(
         ChunkSession {
             id: session,
             stored,
+            stored_harness: None,
+            check_harness: false,
+            tie: None,
+        },
+        project,
+        limit,
+        cutoff,
+        dates,
+        semantic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_chunks_in_chat(
+    conn: &Connection,
+    session: &str,
+    stored: Option<&crate::storage_name::StorageName>,
+    project: &str,
+    limit: usize,
+    cutoff: i64,
+    dates: Option<DateRange>,
+    semantic: Semantic<'_>,
+) -> Vec<ChunkHit> {
+    search_chunks_scoped(
+        conn,
+        ChunkSession {
+            id: session,
+            stored: stored.map(crate::storage_name::StorageName::id),
+            stored_harness: stored.map(crate::storage_name::StorageName::harness),
             check_harness: false,
             tie: None,
         },
@@ -1354,6 +1384,7 @@ pub(super) fn search_chunks_in_project(
         ChunkSession {
             id: session,
             stored,
+            stored_harness: None,
             check_harness: true,
             tie,
         },
@@ -1453,7 +1484,9 @@ fn search_chunks_scoped(
         // and the dates are conditions of the query: a chunk they leave out
         // costs no vector. Nothing stored after `vector` is selected, since
         // SQLite would walk all of the vector's pages to reach it.
-        let mut statement = conn.prepare_cached(
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let overlap = super::summary_words::date_overlap("?9");
+            format!(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
                     e.vector, e.start_ordinal, e.end_ordinal,
                     CASE WHEN c.start_message=0 AND c.end_message=0
@@ -1461,18 +1494,16 @@ fn search_chunks_scoped(
                          THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
-               LEFT JOIN message_fts_rowid_map start_map
-                 ON start_map.session_id = ?5 AND start_map.message_ordinal = c.start_message
-               LEFT JOIN message_fts_rowid_map end_map
-                 ON end_map.session_id = ?5 AND end_map.message_ordinal = c.end_message
                WHERE e.session_id = ?1 AND +e.project_path = ?2 AND e.model_id = ?3
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
                          AND p.harness = c.harness AND p.project_path = ?2)))
                  AND c.end_message <= ?6
-                 AND (?7 IS NULL OR (start_map.message_time_ms <= ?8 AND end_map.message_time_ms >= ?7))
+                  AND {overlap}
               ORDER BY e.id ASC",
-        )?;
+            )
+        });
+        let mut statement = conn.prepare_cached(&SQL)?;
         let rows = statement.query_map(
             params![
                 session.id,
@@ -1482,7 +1513,8 @@ fn search_chunks_scoped(
                 session.stored,
                 cutoff.min(through),
                 dates.map(|dates| dates.from),
-                dates.map(|dates| dates.to)
+                dates.map(|dates| dates.to),
+                session.stored_harness,
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((

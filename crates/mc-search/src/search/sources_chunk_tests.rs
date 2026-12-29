@@ -215,7 +215,12 @@ fn chunk_search_matches_collecting_reference() {
     );
     let ids: Vec<_> = dated.iter().map(|hit| hit.compartment_id).collect();
     assert!(ids.contains(&1) && ids.contains(&200));
-    assert!(!ids.contains(&7) && !ids.contains(&8) && !ids.contains(&201));
+    assert!(ids.contains(&8), "its first timed message is also its last");
+    assert!(!ids.contains(&7) && !ids.contains(&201));
+    let tie_dates = DateRange {
+        to: (2 * stride + CHUNKS) * 1000,
+        ..dates
+    };
     let project_first = |tie| {
         search_chunks_in_project(
             &conn,
@@ -223,7 +228,7 @@ fn chunk_search_matches_collecting_reference() {
             Some(&StorageId::own(SESSION)),
             PROJECT,
             1,
-            Some(dates),
+            Some(tie_dates),
             semantic,
             tie,
         )[0]
@@ -661,7 +666,8 @@ fn measure_chunk_search() {
     assert_eq!(hits.len(), 25);
 }
 
-// This copy of the old collecting body checks that streaming preserves the rankings.
+// Score after collecting every vector. Filter dates from the message
+// timestamps in memory, independently of the streaming SQL query.
 fn search_chunks_collecting_reference(
     conn: &Connection,
     session: ChunkSession<'_>,
@@ -674,29 +680,15 @@ fn search_chunks_collecting_reference(
     if limit == 0 {
         return Vec::new();
     }
-    type Row = (
-        i64,
-        String,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Vec<u8>,
-        (i64, i64),
-        Option<String>,
-    );
+    type Row = (i64, String, i64, i64, Vec<u8>, (i64, i64), Option<String>);
     let read = || -> rusqlite::Result<Vec<Row>> {
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
-                    start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal,
+                    e.vector, e.start_ordinal, e.end_ordinal,
                     CASE WHEN c.start_message=0 AND c.end_message=0
                          THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
-               LEFT JOIN message_fts_rowid_map start_map
-                 ON start_map.session_id = c.session_id AND start_map.message_ordinal = c.start_message
-               LEFT JOIN message_fts_rowid_map end_map
-                 ON end_map.session_id = c.session_id AND end_map.message_ordinal = c.end_message
                WHERE e.session_id = ?1 AND e.project_path = ?2 AND e.model_id = ?3
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
@@ -717,10 +709,8 @@ fn search_chunks_collecting_reference(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    (row.get(7)?, row.get(8)?),
-                    row.get(9)?,
+                    (row.get(5)?, row.get(6)?),
+                    row.get(7)?,
                 ))
             },
         )?;
@@ -733,17 +723,32 @@ fn search_chunks_collecting_reference(
             crate::storage_name::rows_through_id(conn, stored).unwrap()
         });
     let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
-    for (id, title, start, end, start_time, end_time, blob, window, snippet) in
-        read().unwrap_or_default()
+    let times: BTreeMap<i64, i64> = if let Some(stored) = session.stored.filter(|_| dates.is_some())
     {
+        conn.prepare(
+            "SELECT message_ordinal, message_time_ms FROM message_fts_rowid_map
+                      WHERE session_id = ?1 AND message_time_ms > 0",
+        )
+        .unwrap()
+        .query_map([stored], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    } else {
+        BTreeMap::new()
+    };
+    for (id, title, start, end, blob, window, snippet) in read().unwrap_or_default() {
         if end > cutoff {
             continue;
         }
         if let Some(dates) = dates {
-            match (start_time, end_time) {
-                (Some(start_time), Some(end_time))
-                    if end <= through && start_time <= dates.to && end_time >= dates.from => {}
-                _ => continue,
+            let mut inside = times.range(start..=end);
+            let Some((_, first)) = inside.next() else {
+                continue;
+            };
+            let last = inside.next_back().map_or(first, |(_, last)| last);
+            if end > through || *first > dates.to || *last < dates.from {
+                continue;
             }
         }
         let Some(vector) = embedding::decode(&blob) else {

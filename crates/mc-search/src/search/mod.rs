@@ -1223,10 +1223,10 @@ fn collect(
         };
         let chunks = match (scope.semantic, project) {
             (Some(semantic), Some(project)) => {
-                let chunks = sources::search_chunks(
+                let chunks = sources::search_chunks_in_chat(
                     conn,
                     scope.session,
-                    name.as_ref().map(StorageName::id),
+                    name.as_ref(),
                     project,
                     lane_tier,
                     scope.cutoff,
