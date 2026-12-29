@@ -21,6 +21,53 @@ use super::wire::{self, decode, encode};
 const README: &str = include_str!("../../testdata/fleet-epoch-magic-context-v1.1/README.md");
 const CASES: &str = include_str!("../../testdata/fleet-epoch-magic-context-v1.1/cases.json");
 const SUMS: &str = include_str!("../../testdata/fleet-epoch-magic-context-v1.1/SHA256SUMS");
+const BODY_EXTENSIONS: &str = include_str!("../../testdata/replica-memory-body-extensions.json");
+
+#[test]
+fn the_original_and_extended_bodies_use_the_same_wire_format() {
+    // The Body reader that shipped before either optional field was added.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct OriginalBody {
+        kind: String,
+        global_id: String,
+        revision: i64,
+        base_revision: i64,
+        change: String,
+        writer: wire::Writer,
+        #[serde(default)]
+        snapshot: Option<serde_json::Map<String, Value>>,
+    }
+
+    let samples: Value = serde_json::from_str(BODY_EXTENSIONS).unwrap();
+    let original: wire::Body = serde_json::from_value(samples["original"].clone()).unwrap();
+    let extended: wire::Body = serde_json::from_value(samples["extended"].clone()).unwrap();
+    assert_eq!(
+        (
+            original.person_edited,
+            original.status_before_archive.as_deref()
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        (
+            extended.person_edited,
+            extended.status_before_archive.as_deref()
+        ),
+        (Some(true), Some("permanent"))
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original.to_bytes()).unwrap(),
+        samples["original"]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&extended.to_bytes()).unwrap(),
+        samples["extended"]
+    );
+    assert_eq!(
+        serde_json::from_slice::<OriginalBody>(&extended.to_bytes()).unwrap(),
+        serde_json::from_slice::<OriginalBody>(&original.to_bytes()).unwrap(),
+    );
+}
 
 /// The memory change the samples seal: a project memory of `pj-example`
 /// under the global id `0123456789abcdef0123456789abcdef.42`. The samples

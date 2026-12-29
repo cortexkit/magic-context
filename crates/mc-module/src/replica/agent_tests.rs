@@ -195,6 +195,7 @@ async fn send_agent_snapshot(hub: &InMemoryHub, owner: &str) {
             dreamer_epoch: None,
         },
         status_before_archive: None,
+        person_edited: None,
         snapshot: json!({
             "level": "agent", "owner_id": owner, "category": "swe:architecture",
             "origin_category": "ARCHITECTURE", "content": "An agent's private fact.",

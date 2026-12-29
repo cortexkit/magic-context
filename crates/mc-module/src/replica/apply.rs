@@ -1863,6 +1863,7 @@ fn reconcile(
                     dreamer_epoch: target.epoch,
                 },
                 status_before_archive: wire::take_archive_status(&mut snapshot),
+                person_edited: wire::take_person_edit(&mut snapshot),
                 snapshot,
             };
             let changes = apply_snapshot(tx, table, local, &undone_body, 0, UNDONE)?;
@@ -2143,7 +2144,8 @@ fn insert(
         if let Some(fact) = fact_of(tx, local)? {
             settle_fact(tx, &fact)?;
         }
-        if status_before_archive(body).is_some() {
+        let person_edit = note_person_edit(tx, local, body)?;
+        if status_before_archive(body).is_some() || person_edit {
             let after = crate::memory_writes::history_snapshot(tx, local)?;
             superseded(tx, local, body, None, after, String::new(), FROM_ANOTHER)?;
         }
@@ -2281,7 +2283,8 @@ fn update(
                 }
                 None => false,
             };
-            if text_changed || archive_changed {
+            let person_edit = note_person_edit(tx, local, body)?;
+            if text_changed || archive_changed || person_edit {
                 let after = crate::memory_writes::history_snapshot(tx, local)?;
                 superseded(
                     tx,
@@ -2368,6 +2371,30 @@ fn superseded(
 
 fn decision_key(body: &Body) -> String {
     format!("replica:{}@{}", body.global_id, body.revision)
+}
+
+/// Keep the sender's protection as journal provenance, not as the row's
+/// original source. Both nightly checks can then recognize it even after
+/// another writer has edited the row. The caller records matching history.
+fn note_person_edit(tx: &Connection, local: i64, body: &Body) -> rusqlite::Result<bool> {
+    if body.person_edited != Some(true) {
+        return Ok(false);
+    }
+    let protected: bool = tx
+        .prepare_cached(&format!(
+            "SELECT {} FROM memories m WHERE m.id = ?1",
+            mc_db::keeper_protect::PERSON_EDIT,
+        ))?
+        .query_row([local], |row| row.get(0))?;
+    if protected {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at)
+         SELECT owner_id, ?2, 'person_replica_edit', '{}', ?3 FROM memories WHERE id = ?1",
+        params![local, decision_key(body), now_ms()],
+    )?;
+    Ok(true)
 }
 
 /// A text-free journal entry for an applied memory arrival, so the change

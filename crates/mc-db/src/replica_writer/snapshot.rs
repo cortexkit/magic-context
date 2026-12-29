@@ -160,6 +160,7 @@ pub fn assign(conn: &Connection, kind: &str, id: i64, global: &str) -> rusqlite:
 
 /// Field kept with the frozen snapshot until the publisher builds its body.
 pub const STATUS_BEFORE_ARCHIVE: &str = "status_before_archive";
+pub const PERSON_EDITED: &str = "person_edited";
 
 /// The snapshot of local row `id` of `kind`, as it is now. `None` when the
 /// row is gone.
@@ -170,11 +171,20 @@ pub fn read(
     id: i64,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
     let mut snapshot = read_with_links(conn, kind, id, |local| link_target(conn, store_id, local))?;
-    if let Some(fields) = snapshot.as_mut().filter(|fields| {
-        kind == MEMORIES.kind && fields.get("status").and_then(Value::as_str) == Some("archived")
-    }) {
-        let status = crate::memory_writes::person::restored_status(conn, id)?;
-        fields.insert(STATUS_BEFORE_ARCHIVE.into(), json!(status));
+    if let Some(fields) = snapshot.as_mut().filter(|_| kind == MEMORIES.kind) {
+        if fields.get("status").and_then(Value::as_str) == Some("archived") {
+            let status = crate::memory_writes::person::restored_status(conn, id)?;
+            fields.insert(STATUS_BEFORE_ARCHIVE.into(), json!(status));
+        }
+        let edited: bool = conn
+            .prepare_cached(&format!(
+                "SELECT {} FROM memories m WHERE m.id = ?1",
+                crate::keeper_protect::PERSON_EDIT,
+            ))?
+            .query_row([id], |row| row.get(0))?;
+        if edited {
+            fields.insert(PERSON_EDITED.into(), json!(true));
+        }
     }
     Ok(snapshot)
 }

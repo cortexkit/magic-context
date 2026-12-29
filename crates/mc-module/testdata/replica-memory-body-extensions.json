@@ -1,0 +1,46 @@
+{
+  "original": {
+    "kind": "memory",
+    "global_id": "0123456789abcdef0123456789abcdef.m42",
+    "revision": 3,
+    "base_revision": 2,
+    "change": "archive",
+    "writer": {"box_id": "fixture-box", "store_id": "fixture-store", "actor": "ck-mc"},
+    "snapshot": {
+      "level": "project",
+      "owner_id": "pj-example",
+      "category": "swe:architecture",
+      "origin_category": "ARCHITECTURE",
+      "content": "Keep the checked-in defaults.",
+      "normalized_hash": "fixture-hash",
+      "first_seen_at": 1,
+      "created_at": 1,
+      "updated_at": 3,
+      "last_seen_at": 1,
+      "status": "archived"
+    }
+  },
+  "extended": {
+    "kind": "memory",
+    "global_id": "0123456789abcdef0123456789abcdef.m42",
+    "revision": 3,
+    "base_revision": 2,
+    "change": "archive",
+    "writer": {"box_id": "fixture-box", "store_id": "fixture-store", "actor": "ck-mc"},
+    "snapshot": {
+      "level": "project",
+      "owner_id": "pj-example",
+      "category": "swe:architecture",
+      "origin_category": "ARCHITECTURE",
+      "content": "Keep the checked-in defaults.",
+      "normalized_hash": "fixture-hash",
+      "first_seen_at": 1,
+      "created_at": 1,
+      "updated_at": 3,
+      "last_seen_at": 1,
+      "status": "archived"
+    },
+    "person_edited": true,
+    "status_before_archive": "permanent"
+  }
+}

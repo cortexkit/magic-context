@@ -108,6 +108,9 @@ pub struct Body {
     /// What an archived memory returns to when it is restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_before_archive: Option<String>,
+    /// The sender's history protects this memory as edited by the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_edited: Option<bool>,
 }
 
 /// The body's text is memory content: never printed.
@@ -137,6 +140,13 @@ pub(super) fn take_archive_status(snapshot: &mut Option<Map<String, Value>>) -> 
         .remove(mc_db::replica_writer::snapshot::STATUS_BEFORE_ARCHIVE)?
         .as_str()
         .map(str::to_owned)
+}
+
+pub(super) fn take_person_edit(snapshot: &mut Option<Map<String, Value>>) -> Option<bool> {
+    snapshot
+        .as_mut()?
+        .remove(mc_db::replica_writer::snapshot::PERSON_EDITED)?
+        .as_bool()
 }
 
 /// What the hub stores for one message: the ids that rebuild the seal's

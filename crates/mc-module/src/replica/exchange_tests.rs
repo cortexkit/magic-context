@@ -7,6 +7,75 @@ use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
 use super::wire;
 
+fn nightly_protection(c: &Computer) -> (bool, bool) {
+    let check = |sql| c.value::<bool>(&format!("SELECT {sql} FROM memories m WHERE m.id=1"));
+    (
+        check(crate::memory_writes::PROTECTED),
+        check(mc_db::keeper_protect::PROTECTED),
+    )
+}
+
+#[tokio::test]
+async fn person_edit_protection_reaches_a_peer_even_when_a_later_change_joins_the_send() {
+    use crate::memory_writes::person::*;
+
+    for shared_unedited_first in [true, false] {
+        let hub = InMemoryHub::new();
+        let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+        memory(&a, "pj-a", "Automatic fact");
+        if shared_unedited_first {
+            a.sync().await;
+            b.sync().await;
+            assert_eq!(nightly_protection(&b), (false, false));
+        }
+        let owner = OwnerRef {
+            level: "project".into(),
+            owner_id: "pj-a".into(),
+        };
+        let target = Target {
+            id: 1,
+            revision: a.value("SELECT revision FROM memories WHERE id=1"),
+        };
+        a.db.with_connection(|db| {
+            edit(
+                db,
+                &owner,
+                target,
+                &Edit {
+                    content: Some("Person correction".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        a.execute("UPDATE memories SET content='Agent follow-up', normalized_hash='follow-up'");
+        assert_eq!(nightly_protection(&a), (true, true));
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(
+            hub.messages().len(),
+            if shared_unedited_first { 2 } else { 1 }
+        );
+        assert_eq!(b.live(), ["Agent follow-up"]);
+        assert_eq!(nightly_protection(&b), (true, true));
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_undo_does_not_send_person_edit_protection() {
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    memory(&a, "pj-a", "Undone automatic fact");
+    a.execute("INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at)
+               VALUES ('pj-a','undo','person_undo','{}',1);
+               INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+               VALUES (1,0,'Automatic edit',1,'Undo','[]','[]','undo');");
+    assert_eq!(nightly_protection(&a), (true, false));
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(nightly_protection(&b), (false, false));
+}
+
 #[tokio::test]
 async fn shared_archive_restores_a_permanent_memory_to_permanent() {
     use crate::memory_writes::person::*;

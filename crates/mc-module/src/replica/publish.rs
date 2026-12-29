@@ -590,6 +590,7 @@ fn claim(
                     dreamer_epoch: row.epoch,
                 },
                 status_before_archive: wire::take_archive_status(&mut fixed.snapshot),
+                person_edited: wire::take_person_edit(&mut fixed.snapshot),
                 snapshot: fixed.snapshot,
             },
         });
