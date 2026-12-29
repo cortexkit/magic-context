@@ -230,6 +230,35 @@ async fn health_remains_healthy_while_a_statement_holds_the_setup_lock() {
 }
 
 #[tokio::test]
+async fn health_names_an_unreadable_old_database_until_it_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("context.db");
+    std::fs::write(&old, b"not sqlite").unwrap();
+    let module = test_module(
+        Settings::default(),
+        Some(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap()),
+        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+    );
+    let line = |report: subc_client_rs::HealthReport| {
+        assert_eq!(report.status, HealthStatus::Ok);
+        let metrics = report.metrics.unwrap();
+        let shown = metrics["headline"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("old_database"));
+        assert_eq!(shown, metrics.get("old_database").is_some());
+        metrics
+            .get("old_database")
+            .map(|line| line.as_str().unwrap().to_owned())
+    };
+    for _ in 0..2 {
+        assert!(line(module.health(None)).unwrap().contains("can't be read"));
+    }
+    std::fs::remove_file(&old).unwrap();
+    assert_eq!(line(module.health(None)), None);
+}
+
+#[tokio::test]
 async fn health_hook_degrades_when_a_store_was_not_opened() {
     let dir = tempfile::tempdir().unwrap();
     assert!(ContextDb::open(&dir.path().join("missing.db")).is_err());

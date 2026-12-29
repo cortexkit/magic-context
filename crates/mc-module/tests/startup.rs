@@ -612,6 +612,21 @@ fn startup_does_not_create_a_wal_for_a_closed_plugin_store() {
     assert!(data.join("mc.db").exists());
 }
 
+/// A damaged plugin database once ended every start, and with it the whole
+/// installation of CortexKit.
+#[test]
+fn startup_goes_on_without_a_plugin_store_it_cannot_read() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/cortexkit/magic-context");
+    std::fs::create_dir_all(&data).unwrap();
+    let old = data.join("context.db");
+    std::fs::write(&old, b"not sqlite").unwrap();
+    start_through_store_open(root.path());
+    assert!(data.join("mc.db").exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"not sqlite");
+    assert!(!data.join("context.db-wal").exists());
+}
+
 #[test]
 fn startup_with_mc_db_does_not_open_the_legacy_file() {
     let root = tempfile::tempdir().unwrap();
