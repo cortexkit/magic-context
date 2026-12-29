@@ -29,30 +29,34 @@ fn original_key<'a>(value: &'a Value, key: &'a str) -> &'a str {
         .map_or(key, |inner| original_key(inner, key))
 }
 
-pub(super) fn remove_unlinked_history(conn: &Connection, memory: i64) -> rusqlite::Result<()> {
-    let mut statement = conn.prepare_cached(
-        "SELECT id, decision_key, evidence_json FROM memory_history
-          WHERE memory_id=?1 AND evidence_json <> '[]'",
-    )?;
-    let rows = statement
-        .query_map([memory], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, key, text) in rows {
-        let linked = serde_json::from_str::<Value>(&text)
-            .ok()
-            .map(|value| linked_in_backup(conn, original_key(&value, &key)))
-            .transpose()?
-            .unwrap_or(false);
-        if !linked {
-            conn.prepare_cached("UPDATE memory_history SET evidence_json='[]' WHERE id=?1")?
-                .execute([id])?;
+pub(super) fn retained_key(
+    conn: &Connection,
+    key: &str,
+    value: &Value,
+) -> rusqlite::Result<Option<String>> {
+    let original = original_key(value, key);
+    if linked_in_backup(conn, original)? {
+        return Ok(Some(original.to_owned()));
+    }
+    // An earlier restore may have renamed the decision while leaving the
+    // chat receipt under its original key.
+    let alias = conn
+        .prepare_cached(
+            "SELECT receipt_json FROM import_source.memory_journal
+          WHERE decision_key=?1 AND typeof(receipt_json)='text'",
+        )?
+        .query_row([original], |row| row.get::<_, String>(0))
+        .optional()?;
+    let alias = alias
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    if let Some(alias) = alias
+        .as_ref()
+        .and_then(|value| value["restoredDecisionKey"].as_str())
+    {
+        if linked_in_backup(conn, alias)? {
+            return Ok(Some(alias.to_owned()));
         }
     }
-    Ok(())
+    Ok(None)
 }

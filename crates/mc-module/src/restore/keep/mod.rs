@@ -4,6 +4,7 @@ mod baseline;
 mod context;
 mod deleted;
 mod evidence;
+mod history;
 mod memories;
 mod overlap;
 mod plan;

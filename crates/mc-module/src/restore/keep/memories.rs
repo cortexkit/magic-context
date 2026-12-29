@@ -87,7 +87,8 @@ pub(super) fn restore(
                 cortexkit_restore::What::MEMORIES,
             );
         }
-        links(&tx, &numbers.map, &copied)?;
+        let decisions = super::history::carry(&tx, &key, &copied)?;
+        links(&tx, &numbers.map, &copied, &decisions)?;
     }
     numbers.skipped += super::context::project_rows(
         &mut tx,
@@ -217,11 +218,15 @@ fn children(conn: &Connection, old: i64, here: i64) -> Result<()> {
         ))?
         .execute(params![old, here])?;
     }
-    super::evidence::remove_unlinked_history(conn, here)?;
     Ok(())
 }
 
-fn links(conn: &Connection, numbers: &Numbers, copied: &Numbers) -> Result<()> {
+fn links(
+    conn: &Connection,
+    numbers: &Numbers,
+    copied: &Numbers,
+    decisions: &BTreeMap<String, String>,
+) -> Result<()> {
     let mut source = conn.prepare_cached(
         "SELECT superseded_by_memory_id, overrides_memory_id, overrides_revision, merged_from
          FROM import_source.memories WHERE id = ?1",
@@ -264,6 +269,7 @@ fn links(conn: &Connection, numbers: &Numbers, copied: &Numbers) -> Result<()> {
     }
     let ids = serde_json::to_string(numbers)?;
     let fresh = serde_json::to_string(copied)?;
+    let decisions = serde_json::to_string(decisions)?;
     for (table, left, right, order) in [
         (
             "memory_successor_links",
@@ -280,14 +286,16 @@ fn links(conn: &Connection, numbers: &Numbers, copied: &Numbers) -> Result<()> {
     ] {
         conn.execute(&format!(
             "WITH ids AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS old, value FROM json_each(?1)),
-                  fresh AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS old FROM json_each(?2))
+                  fresh AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS old FROM json_each(?2)),
+                  keys AS MATERIALIZED (SELECT key, value FROM json_each(?3))
              INSERT INTO main.{table} ({left}, {right}, decision_key)
-             SELECT {order}, link.decision_key FROM import_source.{table} link
+              SELECT {order}, COALESCE(keys.value, link.decision_key) FROM import_source.{table} link
              JOIN ids l ON l.old = link.{left} JOIN ids r ON r.old = link.{right}
+              LEFT JOIN keys ON keys.key = link.decision_key
              WHERE l.value <> r.value
                AND (l.old IN (SELECT old FROM fresh) OR r.old IN (SELECT old FROM fresh))
              ON CONFLICT({left}, {right}) DO NOTHING",
-        ), params![ids, fresh])?;
+        ), params![ids, fresh, decisions])?;
     }
     Ok(())
 }

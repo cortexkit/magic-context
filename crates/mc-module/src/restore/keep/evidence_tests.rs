@@ -40,26 +40,103 @@ fn carried_quotes_require_a_chat_link_that_survives_restore() {
             "INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
              VALUES (?1,0,'',10,'write',?2,'[]',?3)", params![id, QUOTE, key],
         ).unwrap();
+        old.execute(
+            "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+             VALUES ('pj-restore',?1,'write','{}',10,?2,?2)", params![key, json!({
+                "writer":"ctx_memory", "operation":"write", "evidence":serde_json::from_str::<serde_json::Value>(QUOTE).unwrap()
+             }).to_string()],
+        ).unwrap();
     }
+    backup.execute(
+        "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at)
+         VALUES ('pj-restore','linked quote','write','{}',10)", [],
+    ).unwrap();
     drop((old, backup));
 
     let (context, _) = f.finish();
     context.with_connection(|db| {
-        let quote = |rule| db.query_row(
+        let quote = |db: &Connection, rule| db.query_row(
             "SELECT h.evidence_json FROM memory_history h JOIN memories m ON m.id=h.memory_id WHERE m.content=?1",
             [rule], |row| row.get::<_, String>(0),
         ).unwrap();
-        assert_eq!(quote("Local rule"), "[]");
-        assert_eq!(quote("Linked rule"), QUOTE);
+        assert_eq!(quote(db, "Local rule"), "[]");
+        assert_eq!(quote(db, "Linked rule"), QUOTE);
+        let journal_quote = |db: &Connection, rule| db.query_row(
+            "SELECT json_extract(j.after_json,'$.evidence') FROM memory_history h
+             JOIN memories m ON m.id=h.memory_id JOIN memory_journal j USING(decision_key) WHERE m.content=?1",
+            [rule], |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(journal_quote(db, "Local rule"), "[]");
+        assert!(journal_quote(db, "Linked rule").contains("verbatim words"));
+        let linked_id = db.query_row("SELECT id FROM memories WHERE content='Linked rule'", [], |row| row.get::<_, i64>(0)).unwrap();
+        db.execute("UPDATE memories SET status='archived' WHERE id=?1", [linked_id]).unwrap();
+        let reader = mc_db::memory_profile::visibility::Reader::for_session(None);
+        let error = crate::memory_writes::restore::restore(
+            crate::memory_writes::immediate(db).unwrap(), PROJECT, linked_id, None, &reader,
+        ).unwrap_err();
+        assert!(error.contains("no record of who archived it"), "{error}");
         for session in ["local chat", "backup chat"] {
-            let count = || db.query_row("SELECT count(*) FROM compartments WHERE session_id=?1", [session], |r| r.get::<_, usize>(0)).unwrap();
-            assert_eq!(count(), 1);
+            let count = |db: &Connection| db.query_row("SELECT count(*) FROM compartments WHERE session_id=?1", [session], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count(db), 1);
             crate::retire::delete::erase_chat(db, session, HARNESS.into(), None).unwrap();
-            assert_eq!(count(), 0);
+            assert_eq!(count(db), 0);
         }
-        let after = quote("Linked rule");
+        let after = quote(db, "Linked rule");
         assert!(!after.contains("verbatim words"));
         assert!(!after.contains("surrounding words"));
+        let journal = journal_quote(db, "Linked rule");
+        assert!(!journal.contains("verbatim words"));
+        assert!(!journal.contains("surrounding words"));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&after).unwrap(), json!([{"ordinal":1}]));
+    });
+}
+
+#[test]
+fn a_prior_restore_alias_and_nested_evidence_still_lead_to_the_original_chat() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    fact(&old, "backup chat", "linked quote", 6);
+    fact(&db(&f.backup), "backup chat", "linked quote", 12);
+    let nested = json!({
+        "restoredDecisionKey":"earlier undo",
+        "originalEvidence": {
+            "restoredDecisionKey":"linked quote",
+            "originalEvidence": serde_json::from_str::<serde_json::Value>(QUOTE).unwrap()
+        }
+    })
+    .to_string();
+    for (id, key, quote) in [
+        (1, "prior carried key", QUOTE),
+        (2, "nested undo", nested.as_str()),
+    ] {
+        memory(&old, id, ("project", PROJECT), key, 2);
+        old.execute(
+            "INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+             VALUES (?1,0,'',10,'write',?2,'[]',?3)", params![id, quote, key],
+        ).unwrap();
+    }
+    old.execute(
+        "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at)
+         VALUES ('pj-restore','prior carried key','write','{\"restoredDecisionKey\":\"linked quote\"}',10)", [],
+    ).unwrap();
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let quotes = |db: &Connection| {
+            db.prepare("SELECT evidence_json FROM memory_history ORDER BY memory_id")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(quotes(db), [QUOTE, nested.as_str()]);
+        crate::retire::delete::erase_chat(db, "backup chat", HARNESS.into(), None).unwrap();
+        for quote in quotes(db) {
+            assert!(quote.contains("ordinal"));
+            assert!(!quote.contains("verbatim words"));
+            assert!(!quote.contains("surrounding words"));
+        }
     });
 }
