@@ -98,8 +98,16 @@ async fn quiet_worker_is_released_after_its_app_checkpoint_retries_the_save() {
         let db = fail_durable_checkpoint(&f);
         f.notice(3, Some(text(5, "new message")), Some(3_000)).await;
         // Drain the index without flushing the snapshot that must retry on its timer.
-        f.module.search_idle(f.key()).await.unwrap();
+        // A finished index sends the worker one more job, so go around twice.
+        // Any job left over would save the state once the write works again,
+        // before the app's timer does.
         let worker = f.running_worker().unwrap();
+        for _ in 0..2 {
+            f.module.search_idle(f.key()).await.unwrap();
+            let (reply, answer) = oneshot::channel();
+            worker.send(Job::Recent { budget: 100, reply }).unwrap();
+            answer.await.unwrap().unwrap();
+        }
         assert_eq!(saved_prompt_size(&f), Some(2_000));
         db.execute_batch("DROP TRIGGER fail_checkpoint").unwrap();
 
