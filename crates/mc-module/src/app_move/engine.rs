@@ -5,24 +5,75 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cortexkit_role_compaction::wire::Refusal;
+use cortexkit_role_compaction::{read::SessionRef, wire::Refusal};
 use serde_json::Value;
 
+use crate::agent_data::gate::import_holds::{ImportClaim, ImportGuard};
+use crate::client::ClientError;
 use crate::context_db::ContextDb;
 use crate::import::copies::{Copies, PreparedCopy};
 use crate::import::scan::{Feed, ListingPages, MoveListing};
 use crate::module::Module;
+use crate::store::Store;
 use crate::transport::SubcRunnerClient;
 
+use super::personal::{self, Personal};
 use super::source::{self, Observed};
 use super::state::{self, Move};
 use super::units::Key;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
 
-pub(super) trait Backend: ListingPages + Unmanaged + Send + Sync {}
-impl<T: ListingPages + Unmanaged + Send + Sync> Backend for T {}
+pub(super) trait Backend: ListingPages + Unmanaged + Personal + Send + Sync {}
+impl<T: ListingPages + Unmanaged + Personal + Send + Sync> Backend for T {}
 
 struct Production(Module<SubcRunnerClient>);
+
+#[async_trait::async_trait]
+impl Personal for Production {
+    async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
+        self.0
+            .runner_client()
+            .import_management(personal::RUNNER, method, params)
+            .await
+    }
+
+    fn hold(
+        &self,
+        source: (String, String),
+        move_id: &str,
+        claim: ImportClaim,
+    ) -> Result<Option<ImportGuard>, Refusal> {
+        self.0
+            .with_import_workers(|live| {
+                self.0.journal().admit_import(source, move_id, || {
+                    if live(&claim) {
+                        return Err(Refusal::new(
+                            "already_open",
+                            "The chat already has a worker.",
+                            None,
+                        ));
+                    }
+                    Ok(((), Some(claim)))
+                })
+            })
+            .map(|(_, guard)| guard)
+            .map_err(|error| {
+                if error.code == "chat_held" {
+                    super::busy()
+                } else {
+                    error
+                }
+            })
+    }
+
+    fn installed(&self, key: &SessionRef) {
+        self.0.app_installed(key);
+    }
+
+    fn removed(&self, key: &SessionRef) {
+        self.0.app_move_removed(key);
+    }
+}
 
 #[async_trait::async_trait]
 impl ListingPages for Production {
@@ -45,6 +96,7 @@ impl Unmanaged for Production {
 pub(crate) struct Engine {
     pub(super) db: Arc<ContextDb>,
     pub(super) old: PathBuf,
+    pub(super) store: Arc<Store>,
     pub(super) admission: std::sync::Mutex<()>,
     pub(super) free_bytes: fn(&std::path::Path) -> std::io::Result<u64>,
     #[cfg(test)]
@@ -67,13 +119,43 @@ pub(super) async fn blocking<T: Send + 'static>(
 impl Engine {
     pub(crate) fn for_module(module: Module<SubcRunnerClient>) -> Option<Arc<Self>> {
         let db = module.import_context()?;
+        let store = module.app_move_store()?;
         let old = crate::storage_paths::old_context_db_path().ok()?;
-        Some(Arc::new(Self::new(db, old, Arc::new(Production(module)))))
+        db.with_connection(|conn| {
+            if let Some(id) = state::open_id(conn)? {
+                for unit in super::units::chat_targets(conn, &id)? {
+                    if let Some(target) = unit
+                        .target
+                        .filter(|target| unit.state == "copying" && target != &unit.key.source)
+                    {
+                        module
+                            .journal()
+                            .gate()
+                            .load_orphan_import(super::chats::hold_name(&unit.key), target);
+                    }
+                }
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .map_err(super::database)
+        .ok()?;
+        Some(Arc::new(Self::new(
+            db,
+            store,
+            old,
+            Arc::new(Production(module)),
+        )))
     }
 
-    pub(super) fn new(db: Arc<ContextDb>, old: PathBuf, backend: Arc<dyn Backend>) -> Self {
+    pub(super) fn new(
+        db: Arc<ContextDb>,
+        store: Arc<Store>,
+        old: PathBuf,
+        backend: Arc<dyn Backend>,
+    ) -> Self {
         Self {
             db,
+            store,
             old,
             admission: Default::default(),
             free_bytes: crate::restore::available_disk_bytes,
@@ -318,9 +400,31 @@ impl Engine {
                 })
                 .await
             }
-            // The chat worker will consume the waiting chat units here. This
-            // slice leaves them untouched, including their saved result slot.
-            "chats" => retry(|| self.step(record, "checking")).await,
+            "chats" => {
+                retry(|| async {
+                    if !self.still_step(record).await? {
+                        return Ok(());
+                    }
+                    let (lookup, id) = (path.clone(), record.id.clone());
+                    let next =
+                        blocking(move || super::units::next_chat(&state::read(&lookup)?, &id))
+                            .await?;
+                    if let Some(unit) = next {
+                        super::chats::copy(
+                            path,
+                            self.store.clone(),
+                            &record.id,
+                            unit,
+                            snapshot.clone(),
+                            self.backend.clone(),
+                        )
+                        .await
+                    } else {
+                        self.step(record, "checking").await
+                    }
+                })
+                .await
+            }
             "checking" => {
                 retry(|| {
                     let (path, id, snapshot) = (path.clone(), record.id.clone(), snapshot.clone());
@@ -360,6 +464,13 @@ impl Engine {
     }
 
     async fn give_up(&self, record: &Move) -> Result<(), Refusal> {
+        let opened = super::chats::give_up(
+            &self.db.path,
+            &record.id,
+            self.store.clone(),
+            self.backend.as_ref(),
+        )
+        .await?;
         let (path, id) = (self.db.path.clone(), record.id.clone());
         let totals = blocking(move || {
             super::cleanup::remove_scope(&path, &id, None)?;
@@ -397,7 +508,10 @@ impl Engine {
             let totals = state::load(&state::read(&path)?, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?.totals;
             let kept: u64 = totals.left.iter().filter(|line| line.kind == "project").map(|line| line.count).sum();
             tracing::info!(move_id=%id, kept, unknown=totals.creation_unknown.len(), "ck-mc: app move project cleanup checked");
-            let totals = state::Totals { left: totals.left, ..Default::default() };
+            let mut totals = state::Totals { left: totals.left, ..Default::default() };
+            if opened > 0 {
+                totals.left.push(super::wire::Left { kind: "chat".into(), reason: "opened".into(), count: opened });
+            }
             state::finish(&path, &id, "removing", "given_up", &totals, None)
         }).await
     }

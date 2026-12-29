@@ -1,0 +1,17 @@
+{
+  "result": {
+    "harness": "opencode2",
+    "session": "own-7c1f0a52d9e84b36-ses_00000000000000000000000000000001",
+    "session_ref": "9d3d5c7c526a015397bdedf09cfc9570",
+    "folder": "/home/example/colours",
+    "tag_floor": 4821,
+    "tag_highest": 4832,
+    "source_version": "18c0fdbf9483c6c257ff32a33c75e8c2",
+    "list": {
+      "id": "own_3b18bebb4463cb296790d2762b6767fe57a3fd76a1985c0d1dd83fa083abc74f",
+      "bytes": 2002,
+      "messages": 8,
+      "sha256": "9686cf1bb885dae65a98d2c52a08498976827b74cb78b920cb84cc0f7b2064ed"
+    }
+  }
+}

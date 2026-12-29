@@ -414,8 +414,13 @@ impl RunEngine {
         let now = now_ms();
         context.with_connection(|db| {
             records::retirement(db, request).map_err(WriteFailure::at("retirement"))?;
-            require_vacant(db, &store, &request.destination, prior)
-                .map_err(WriteFailure::at("vacancy"))?;
+            require_vacant(
+                db,
+                &store,
+                &request.destination,
+                prior.map(|record| &record.target),
+            )
+            .map_err(WriteFailure::at("vacancy"))?;
             if let Some(record) = prior {
                 chat_copy::clear_partial(db, &record.target)
                     .map_err(db_error)
@@ -477,11 +482,11 @@ impl RunEngine {
 /// The legacy source lives in a different store. Only the unfinished record's
 /// exact payload is exempt; any other holder, even in another harness, is an
 /// existing destination. No session-store rows are owned by `in_progress`.
-fn require_vacant(
+pub(crate) fn require_vacant(
     db: &Connection,
     store: &Store,
     dest: &Destination,
-    prior: Option<&Record>,
+    prior: Option<&Destination>,
 ) -> Result<(), Refusal> {
     if !store
         .session_holders(&dest.session)
@@ -498,7 +503,7 @@ fn require_vacant(
     {
         return Err(target_exists());
     }
-    let own = prior.filter(|record| record.target.session == dest.session);
+    let own = prior.filter(|target| target.session == dest.session);
     for (table, column, has_harness) in crate::move_in::session_row_tables(db)
         .map_err(internal)?
         .into_iter()
@@ -541,7 +546,7 @@ fn require_vacant(
         if db
             .query_row(
                 &sql,
-                params![dest.session, own.map(|r| r.target.harness.as_str())],
+                params![dest.session, own.map(|target| target.harness.as_str())],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(db_error)?
@@ -591,7 +596,7 @@ fn matching(reply: service::StoredReply, digest: &str) -> Result<Vec<u8>, Refusa
     Ok(reply.bytes)
 }
 
-fn wire_refusal(error: super::wire::Refusal) -> Refusal {
+pub(crate) fn wire_refusal(error: super::wire::Refusal) -> Refusal {
     #[derive(serde::Deserialize)]
     struct Fields {
         code: String,

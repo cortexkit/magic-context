@@ -13,6 +13,7 @@ crates/mc-module/testdata/fleet-epoch-magic-context-v1.1/* text eol=lf
 crates/mc-module/testdata/entorhinal-fleet-epoch-current-v1/* text eol=lf
 crates/mc-module/testdata/ento-unmanaged-projects-v1/* text eol=lf
 crates/mc-module/testdata/mc-app-move-v1/* text eol=lf
+crates/mc-module/testdata/own-chat-list-v1-preview/* text eol=lf
 crates/mc-module/testdata/config-settings-v1/* text eol=lf
 crates/mc-module/testdata/synapse-embed-result-v1/* text eol=lf
 crates/mc-module/testdata/module-sidekick-catalog-v2/* text eol=lf

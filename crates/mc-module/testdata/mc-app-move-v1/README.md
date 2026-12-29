@@ -1,19 +1,29 @@
 # Offline Magic Context move, wire version 1
 
-`preview.json` preserves the original examples. The wire
-types decode them all, including chat progress that only a later implementation
-can produce. `recorded.json` is the project-only implementation's output from
-the real handler on synthetic stores. Status and report entries are unwrapped
+`preview.json` preserves the original examples. `recorded.json` is the real
+handler's output on synthetic stores, including an in-place chat copy and a
+chat the new plugin already opened. Status and report entries are unwrapped
 from the service's `result` envelope. Refusals use the `error` envelope.
 
 The recorder fixes the timestamps, reported file size and temporary folder so
 the examples can be checked byte for byte. It exercises missing, old, full and
 damaged stores, an error found while validating a private copy, both outcomes
 of a second look, progress, an incomplete account, switching, and giving up.
-Listed chats are never counted as brought in this implementation.
+A second look goes back to `running` even if the old database is unchanged:
+an app can undo messages without writing that database. The next `status`
+shows `ready` after the comparison. Chat and message progress advance with
+each finished eligible chat, even if the runner refuses it; the final account
+distinguishes what moved from what stayed behind. Report entries for unreadable
+chats can include `detail_code`, for example `list_mismatch`.
+Summaries of messages no longer in the chat are left as `not_in_chat`. A
+note's text still comes across if an anchor is missing: the copier clears
+only the anchor it cannot place.
+An after-switch move never replaces a chat from an earlier switched move.
+Old rows not present in that destination are left with reason `moved_before`.
 
-A successful give-up can include `{"kind":"project","reason":"opened","count":1}`
-in `move.left`. Projects that became managed use `"reason":"managed"` instead.
+A successful give-up can include `{"kind":"chat","reason":"opened","count":1}`
+in `move.left` for a chat that had its own Setup. The project service reports
+opened or managed projects separately under `"kind":"project"`.
 Entorhinal's `not_found` means the project is already gone and is not counted.
 An unmanaged project that still has a memory or note is not sent for removal;
 it appears under `"kind":"project","reason":"changed_since"`.

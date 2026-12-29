@@ -32,7 +32,7 @@ impl Session {
             command_answers: Default::default(),
             wrapup_target: None,
             host_compaction: None,
-            fork_view: None,
+            prepared_view: None,
             management: crate::management::Management::Managed,
             wrapup_retry: None,
             wrapup_timer_ready: false,
@@ -654,7 +654,7 @@ impl Session {
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
             host_compaction: self.host_compaction.clone(),
-            fork_view: self.fork_view.clone(),
+            prepared_view: self.prepared_view.clone(),
             management: self.management,
             wrapup_retry: self.wrapup_retry.clone(),
             summarizer_status: self.summarizer_status.clone(),
@@ -719,7 +719,7 @@ impl Session {
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
         self.host_compaction = durable.host_compaction;
-        self.fork_view = durable.fork_view;
+        self.prepared_view = durable.prepared_view;
         self.management = durable.management;
         self.wrapup_retry = durable.wrapup_retry;
         if self.wrapup_target.is_some() && self.wrapup_retry.is_none() {
@@ -959,7 +959,7 @@ impl Session {
         if !self.awaits_first_view() {
             self.note_setup_view();
         }
-        if (self.fork_view.is_none() && (!self.summaries.is_empty() || self.cut.is_some()))
+        if (self.prepared_view.is_none() && (!self.summaries.is_empty() || self.cut.is_some()))
             || self
                 .setup_view_seen
                 .as_ref()
@@ -1272,7 +1272,7 @@ impl Session {
         if let Some(view) = &self.latest {
             self.view_validation.prime(self.index.entries(), view);
         }
-        if self.offer_fork_view(client, settings).await {
+        if self.offer_prepared_view(client, settings).await {
             return;
         }
         let owner_changed = self.agent_head_owner_changed();

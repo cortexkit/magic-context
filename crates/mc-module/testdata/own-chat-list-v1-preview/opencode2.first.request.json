@@ -1,0 +1,12 @@
+{
+  "method": "personal.chat_list",
+  "params": {
+    "source": {
+      "harness": "opencode2",
+      "location": "/home/example/.local/share/opencode/opencode.db",
+      "session": "ses_00000000000000000000000000000001"
+    },
+    "tag_floor": 4821,
+    "parts_from": "msg_00000000000100000000000005"
+  }
+}

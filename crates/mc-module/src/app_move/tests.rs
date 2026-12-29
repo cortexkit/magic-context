@@ -7,15 +7,19 @@ use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use crate::client::ClientError;
 use crate::context_db::ContextDb;
 use crate::import::scan::{Feed, ListingPages};
 use crate::legacy_projects::key::{directory_key, with_git, GIT_TIMEOUT};
 
 use super::engine::Engine;
+use super::personal::{self, Personal};
 use super::state;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
 
+mod chats;
 mod entorhinal;
+mod lists;
 mod preservation;
 mod rehearsal;
 mod retries;
@@ -33,6 +37,34 @@ struct Fake {
     removal_reply: Mutex<Option<Removed>>,
     busy_checkpoint: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     listing_refused: AtomicBool,
+    personal: Mutex<Option<Arc<PersonalCall>>>,
+    interrupted: Mutex<Option<&'static str>>,
+}
+
+type PersonalCall = dyn Fn(&str, &Value) -> Result<Vec<u8>, ClientError> + Send + Sync;
+
+#[async_trait::async_trait]
+impl Personal for Fake {
+    async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
+        let response = self.personal.lock().unwrap().clone();
+        if let Some(response) = response {
+            response(method, params)
+        } else {
+            Err(ClientError::refused(
+                "not_in_app",
+                "The synthetic chat is missing.",
+            ))
+        }
+    }
+
+    fn chat_checkpoint(&self, stage: &str) -> Result<(), Refusal> {
+        let mut interrupted = self.interrupted.lock().unwrap();
+        if *interrupted == Some(stage) {
+            interrupted.take();
+            return Err(Refusal::new("internal", "Synthetic interruption.", None));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -58,7 +90,13 @@ impl Unmanaged for Fake {
         Ok(())
     }
     async fn ensure(&self, path: &str) -> Result<Ensured, Refusal> {
-        assert!(Path::new(path).is_dir());
+        if !Path::new(path).is_dir() {
+            return Err(Refusal::new(
+                "root_not_found",
+                "The synthetic folder is missing.",
+                None,
+            ));
+        }
         let name = Path::new(path).file_name().unwrap().to_str().unwrap();
         self.ensured.lock().unwrap().push(name.to_owned());
         if name == "home" {
@@ -98,6 +136,7 @@ struct Fixture {
     db: Arc<ContextDb>,
     old: PathBuf,
     fake: Arc<Fake>,
+    store: Arc<crate::store::Store>,
 }
 
 impl Fixture {
@@ -114,8 +153,17 @@ impl Fixture {
             removal_reply: Mutex::default(),
             busy_checkpoint: Mutex::default(),
             listing_refused: AtomicBool::default(),
+            personal: Mutex::default(),
+            interrupted: Mutex::default(),
         });
-        Self { dir, db, old, fake }
+        let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
+        Self {
+            dir,
+            db,
+            old,
+            fake,
+            store,
+        }
     }
 
     fn legacy(&self) -> Connection {
@@ -126,7 +174,12 @@ impl Fixture {
     }
 
     fn engine(&self) -> Arc<Engine> {
-        let mut engine = Engine::new(self.db.clone(), self.old.clone(), self.fake.clone());
+        let mut engine = Engine::new(
+            self.db.clone(),
+            self.store.clone(),
+            self.old.clone(),
+            self.fake.clone(),
+        );
         engine.auto_start = false;
         Arc::new(engine)
     }
@@ -334,7 +387,7 @@ async fn move_accounts_for_shared_projects_person_and_every_left_chat() {
         ("v1", "other_app", "chat"),
         ("gone-chat", "not_in_app", "chat"),
         ("Chat unsupported", "cannot_read", "chat"),
-        ("Chat shared-b", "not_moved_yet", "note"),
+        ("Chat shared-b", "not_in_app", "note"),
     ] {
         assert!(
             report.iter().any(|entry| entry["name"] == name
@@ -516,8 +569,10 @@ async fn move_looks_again_only_at_changed_units_and_matches_a_fresh_move() {
     let before = run(&engine).await;
     assert_eq!(before["state"], "ready", "{before}");
     let unchanged = ask(&engine, "look_again").await;
-    assert_eq!(unchanged["move"]["state"], "ready");
-    assert!(unchanged["move"]["checked_at_ms"].as_i64() > before["checked_at_ms"].as_i64());
+    assert_eq!(unchanged["move"]["state"], "running");
+    let unchanged = run(&engine).await;
+    assert_eq!(unchanged["state"], "ready");
+    assert!(unchanged["checked_at_ms"].as_i64() > before["checked_at_ms"].as_i64());
     let untouched = count(
         &f.dest(),
         "SELECT id FROM memories WHERE owner_id='pj-unchanged'",
@@ -566,7 +621,9 @@ async fn move_looks_again_only_at_changed_units_and_matches_a_fresh_move() {
     );
 
     let db = Arc::new(ContextDb::create(&f.dir.path().join("fresh.db")).unwrap());
-    let mut fresh = Engine::new(db.clone(), f.old.clone(), f.fake.clone());
+    let fresh_store =
+        Arc::new(crate::store::Store::open(&f.dir.path().join("fresh-sessions.db")).unwrap());
+    let mut fresh = Engine::new(db.clone(), fresh_store, f.old.clone(), f.fake.clone());
     fresh.auto_start = false;
     let fresh = Arc::new(fresh);
     start(&fresh).await;

@@ -93,20 +93,20 @@ impl Account {
                 old: row.old,
                 brought: row.brought,
                 left: row.left,
-                unexplained: (row.old - row.brought - row.left) as i64,
+                unexplained: row.old as i64 - row.brought as i64 - row.left as i64,
             })
             .collect();
-        let mut missing = totals.account.iter().filter(|row| row.unexplained > 0);
+        let mut missing = totals.account.iter().filter(|row| row.unexplained != 0);
         let first = missing.next()?;
         let second = missing.next();
         let message = if first.unexplained == 1 && second.is_none() {
             let name = first.kind.replace('_', " ");
             format!("1 {name} was neither moved nor left behind for a known reason.")
         } else {
-            let count = first.unexplained
-                + second.map_or(0, |row| row.unexplained)
-                + missing.map(|row| row.unexplained).sum::<i64>();
-            format!("{count} entries were neither moved nor left behind for a known reason.")
+            let count = first.unexplained.abs()
+                + second.map_or(0, |row| row.unexplained.abs())
+                + missing.map(|row| row.unexplained.abs()).sum::<i64>();
+            format!("The move could not reconcile the counts for {count} entries.")
         };
         Some(Refusal::new("account_open", &message, None).into())
     }
@@ -152,12 +152,13 @@ fn chat_result(unit: Option<&Unit>) -> Result<bool, &str> {
     let Some(unit) = unit else {
         return Ok(false);
     };
+    if unit.state == "done" && unit.info.switched_target.is_some() {
+        return Ok(true);
+    }
     if let Some(reason) = &unit.reason {
         return Err(reason);
     }
-    // Chat rows are deliberately not copied until the in-place chat runner is
-    // wired. A waiting chat and everything attached to it are reported as left.
-    Err("not_moved_yet")
+    Ok(unit.state == "done" && unit.receipt.is_some())
 }
 
 fn project_result<'a>(
@@ -218,6 +219,7 @@ fn project_result<'a>(
 
 fn chats(
     old: &Connection,
+    dest: &Connection,
     units: &BTreeMap<Key, Unit>,
     account: &mut Account,
 ) -> rusqlite::Result<()> {
@@ -230,7 +232,36 @@ fn chats(
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let unit = units.get(&Key::new("chat", row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-            account.row(kind, row.get::<_, i64>(2)? as u64, unit, chat_result(unit));
+            let old = row.get::<_, i64>(2)? as u64;
+            match (kind, unit, chat_result(unit)) {
+                (0, _, result) | (_, _, result @ (Err(_) | Ok(false))) => account.row(kind, old, unit, result),
+                (_, Some(unit), Ok(true)) => {
+                    let sql = match kind {
+                        1 => "SELECT count(*) FROM compartments WHERE session_id=?1 AND harness=?2",
+                        3 => "SELECT count(*) FROM notes WHERE session_id=?1 AND harness=?2 AND type='session' AND status<>'dismissed'",
+                        6 => "SELECT count(*) FROM notes WHERE session_id=?1 AND harness=?2 AND type='session' AND status='dismissed'",
+                        _ => unreachable!("only chat summaries and notes are counted here"),
+                    };
+                    let switched = unit.info.switched_target.as_deref();
+                    let target = switched.or(unit.target.as_deref());
+                    let brought = dest.prepare_cached(sql)?.query_row(params![target, unit.key.app], |r| r.get::<_, i64>(0))? as u64;
+                    let (brought, left, reason) = if switched.is_some() {
+                        // This move does not own those rows. Count what the
+                        // destination still has against the old store, and
+                        // report old rows it cannot add to a switched chat.
+                        (brought.min(old), old.saturating_sub(brought), "moved_before")
+                    } else {
+                        let left = unit.receipt.as_ref().filter(|_| kind == 1).map_or(0, |r| r.summaries_left_out);
+                        (brought, left, "not_in_chat")
+                    };
+                    if left > 0 {
+                        account.row(kind, left, Some(unit), Err(reason));
+                    }
+                    account.counts[kind].old = account.counts[kind].old - left + old;
+                    account.counts[kind].brought += brought;
+                }
+                (_, None, Ok(true)) => unreachable!("brought chats have a unit"),
+            }
         }
     }
     Ok(())
@@ -294,7 +325,7 @@ pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Re
     let tx = reader.transaction()?;
     let units = units::all(&tx, &record.id)?;
     let mut account = Account::new();
-    chats(old, &units, &mut account)?;
+    chats(old, &tx, &units, &mut account)?;
     projects(old, &tx, &units, &mut account, &record.id)?;
     tx.commit()?;
 

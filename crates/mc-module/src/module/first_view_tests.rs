@@ -31,7 +31,10 @@ struct Client {
     hold_offer: Option<Hold>,
     hold_read: Option<Hold>,
     hold_media: Option<Hold>,
+    fork_entry_reads: Option<Mutex<ForkEntryReads>>,
 }
+
+type ForkEntryReads = Vec<(&'static str, u64, usize)>;
 
 struct Hold {
     started: Notify,
@@ -77,12 +80,41 @@ impl RunnerClient for Client {
         let entries = self.entries.lock().unwrap();
         let mut head = Head::new();
         head.newest = entries.last().map(cursor);
-        let selected = entries.iter().filter(|entry| match &request.select {
-            Select::After { after_ordinal, .. } => entry.ordinal > after_ordinal.unwrap_or(0),
-            Select::Mids { mids } => mids.contains(&entry.mid),
-            _ => false,
-        });
-        let mut selected: Vec<_> = selected.cloned().collect();
+        let start = match &request.select {
+            Select::After { after_ordinal, .. } if self.fork_entry_reads.is_some() => {
+                entries.partition_point(|entry| entry.ordinal <= after_ordinal.unwrap_or(0))
+            }
+            _ => 0,
+        };
+        let selected = entries[start..]
+            .iter()
+            .filter(|entry| match &request.select {
+                Select::After { after_ordinal, .. } => entry.ordinal > after_ordinal.unwrap_or(0),
+                Select::Mids { mids } => mids.contains(&entry.mid),
+                _ => false,
+            });
+        let limit = match (&self.fork_entry_reads, &request.select) {
+            (
+                Some(_),
+                Select::After {
+                    limit: Some(limit), ..
+                },
+            ) => *limit as usize,
+            _ => usize::MAX,
+        };
+        let mut selected: Vec<_> = selected.take(limit).cloned().collect();
+        if let Some(reads) = &self.fork_entry_reads {
+            let label = if key.session == "fork-origin" {
+                "origin"
+            } else {
+                "fork"
+            };
+            reads.lock().unwrap().push((
+                label,
+                selected.first().map_or(0, |row| row.ordinal),
+                selected.len(),
+            ));
+        }
         let undone = self.fork_source_undone_after.load(Ordering::Relaxed);
         if key.session == "fork-origin"
             && undone > 0
@@ -138,6 +170,87 @@ impl RunnerClient for Client {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         unreachable!("short transcripts do not need summaries")
     }
+}
+
+#[tokio::test]
+async fn fork_setup_reads_only_the_tail_after_the_copy_attests_the_100000_message_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries: Vec<_> = (1..=100_000)
+        .map(|i| {
+            text(
+                i,
+                if i % 2 == 0 {
+                    Role::Assistant
+                } else {
+                    Role::User
+                },
+            )
+        })
+        .collect();
+    let shared = cursor(entries.last().unwrap());
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    let origin = SessionRef::new("runner", "mock", "fork-origin");
+    store
+        .save(&origin, &crate::store::Durable::default())
+        .unwrap();
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO compartments (session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+         VALUES ('fork-origin','mock',1,1,90000,'m1','m90000','Older','Earlier summary','Earlier summary',1),
+                ('fork-origin','mock',2,90001,99995,'m90001','m99995','Newest','Copied summary','Copied summary',2);",
+    )).unwrap();
+    let client = Client {
+        entries: Mutex::new(entries),
+        fork_entry_reads: Some(Mutex::new(Vec::new())),
+        ..Default::default()
+    };
+    let module = Module::new(client, Settings::default(), Some(db), Some(store));
+    let f = Fixture { module, dir };
+    let route = f.route("fork");
+    let fork =
+        cortexkit_role_compaction::setup::ForkedFrom::new("mock", "fork-origin", shared, "m100000");
+    let reads = f.client().fork_entry_reads.as_ref().unwrap();
+    let started = std::time::Instant::now();
+    let saved = super::fork::copy(&f.module.inner, &route, &fork)
+        .await
+        .ok()
+        .expect("copy the attested fork");
+    let elapsed = started.elapsed();
+    let copy = std::mem::take(&mut *reads.lock().unwrap());
+    let count = |which| {
+        copy.iter()
+            .filter(|(label, _, _)| *label == which)
+            .map(|(_, _, n)| n)
+            .sum::<usize>()
+    };
+    assert_eq!(count("origin"), 100_002);
+    assert_eq!(count("fork"), 100_000);
+    println!(
+        "fork copy: {} origin entries, {} fork entries, {} ms",
+        count("origin"),
+        count("fork"),
+        elapsed.as_millis()
+    );
+    f.module
+        .setup_ready(route.clone(), f.request())
+        .await
+        .unwrap();
+    f.module.idle_foreground(&route.session).await.unwrap();
+    let suffix = reads.lock().unwrap();
+    assert!(!suffix.is_empty());
+    assert!(
+        suffix
+            .iter()
+            .all(|(label, first, len)| *label == "fork" && (*len == 0 || *first >= 99_995)),
+        "{suffix:?}"
+    );
+    assert_eq!(saved.cut, Some(99_995));
+    assert!(f.client().offered.lock().unwrap()[0]
+        .1
+        .edits
+        .iter()
+        .any(|edit| matches!(&edit.op,
+        cortexkit_role_compaction::view::EditOp::Cut { through } if through == "m99995")));
 }
 
 impl Router for Client {
@@ -338,7 +451,7 @@ async fn a_fork_whose_first_view_is_refused_goes_on_with_a_new_one() {
             .read_state(&route.session)
             .unwrap()
             .unwrap();
-        assert!(state.fork_view.is_none());
+        assert!(state.prepared_view.is_none());
         let offered = f.client().offered.lock().unwrap();
         assert_eq!(offered.len(), 4, "three refused, one taken");
         assert!(offered[3].1.edits.iter().any(|edit| matches!(

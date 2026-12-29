@@ -98,13 +98,30 @@ async fn move_records_the_handlers_replies_and_refusals() {
     std::fs::remove_file(&f.old).unwrap();
     let old = f.legacy();
     let key = f.seed_one(&old, "managed", 1);
+    let active = f.dir.path().join("managed");
+    f.bind(&old, "pi", "already-open", &active, &key);
     old.execute(
         "INSERT INTO session_meta(session_id,harness,is_subagent) VALUES ('old-chat','pi',0)",
         [],
     )
     .unwrap();
     drop(old);
-    let mut no_room = Engine::new(f.db.clone(), f.old.clone(), f.fake.clone());
+    let lists = lists::SealedList::default();
+    *f.fake.personal.lock().unwrap() = Some(Arc::new(move |method, params| {
+        if method == personal::CHAT_LIST && params["source"]["session"] == "already-open" {
+            return Err(ClientError::refused(
+                "already_open",
+                "The new plugin already opened this chat.",
+            ));
+        }
+        lists.answer(method, params, |_, _| {
+            (
+                active.to_string_lossy().into(),
+                vec![json!({"entry":1,"mid":"m1","pi":{"type":"message","role":"user"}})],
+            )
+        })
+    }));
+    let mut no_room = Engine::new(f.db.clone(), f.store.clone(), f.old.clone(), f.fake.clone());
     no_room.free_bytes = |_| Ok(0);
     let mut disk = refusal(
         request(&Arc::new(no_room), "start", start_params.clone())
@@ -144,6 +161,9 @@ async fn move_records_the_handlers_replies_and_refusals() {
         "look_again.unchanged",
         stable(ask(&engine, "look_again").await),
     );
+    let checked = run(&engine).await;
+    assert_eq!(checked["state"], "ready", "{checked}");
+    samples.insert("status.rechecked", stable(json!({"move":checked})));
     let old = Connection::open(&f.old).unwrap();
     memory(&old, 2, &key, "A later fact", "active");
     drop(old);
@@ -152,7 +172,6 @@ async fn move_records_the_handlers_replies_and_refusals() {
         stable(ask(&engine, "look_again").await),
     );
     assert_eq!(run(&engine).await["state"], "ready");
-    ask(&engine, "look_again").await;
     samples.insert("switched", stable(ask(&engine, "switched").await));
     samples.insert(
         "refusal.already_switched",

@@ -40,11 +40,31 @@ struct Envelope<N> {
     newest: Option<N>,
 }
 
+pub(crate) struct Boundary {
+    pub parts_from: Option<String>,
+    pub numbers_before: Option<u64>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThalamusNewest {
     entry: u64,
     mid: String,
+}
+
+#[derive(Deserialize)]
+struct PersonalNewest {
+    entry: u64,
+    mid: String,
+}
+
+#[derive(Deserialize)]
+struct PersonalEnvelope {
+    messages: Vec<HostMessage>,
+    tag_floor: Option<u64>,
+    newest: Option<PersonalNewest>,
+    parts_from: Option<String>,
+    numbers_before: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -55,14 +75,10 @@ struct ModelRunnerNewest {
     digest: String,
 }
 
-fn decode<N: serde::de::DeserializeOwned>(
-    bytes: &[u8],
+fn checked<N>(
+    envelope: Envelope<N>,
     cursor: impl FnOnce(N) -> ListNewest,
 ) -> Result<ImportList, Refusal> {
-    let envelope: Envelope<N> =
-        serde_json::from_slice(bytes).map_err(|error| Refusal::ListUnreadable {
-            message: format!("The sealed list is not an import list: {error}"),
-        })?;
     if envelope.newest.is_none() && envelope.messages.iter().any(|row| row.entry.is_some()) {
         return Err(Refusal::ListUnreadable {
             message: "The sealed list has numbered messages but no newest cursor.".into(),
@@ -84,19 +100,56 @@ fn decode<N: serde::de::DeserializeOwned>(
     })
 }
 
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Refusal> {
+    serde_json::from_slice(bytes).map_err(|error| Refusal::ListUnreadable {
+        message: format!("The sealed list is not an import list: {error}"),
+    })
+}
+
 fn parse(bytes: &[u8], format: ListFormat) -> Result<ImportList, Refusal> {
     match format {
-        ListFormat::Thalamus => decode(bytes, |cursor: ThalamusNewest| ListNewest {
+        ListFormat::Thalamus => checked(decode(bytes)?, |cursor: ThalamusNewest| ListNewest {
             ordinal: cursor.entry,
             mid: cursor.mid,
             digest: None,
         }),
-        ListFormat::ModelRunner => decode(bytes, |cursor: ModelRunnerNewest| ListNewest {
-            ordinal: cursor.ordinal,
-            mid: cursor.mid,
-            digest: Some(cursor.digest),
-        }),
+        ListFormat::ModelRunner => {
+            checked(decode(bytes)?, |cursor: ModelRunnerNewest| ListNewest {
+                ordinal: cursor.ordinal,
+                mid: cursor.mid,
+                digest: Some(cursor.digest),
+            })
+        }
     }
+}
+
+pub(crate) fn parse_personal(bytes: &[u8]) -> Result<(ImportList, Boundary), Refusal> {
+    let PersonalEnvelope {
+        messages,
+        tag_floor,
+        newest,
+        parts_from,
+        numbers_before,
+    } = decode(bytes)?;
+    let list = checked(
+        Envelope {
+            messages,
+            tag_floor,
+            newest,
+        },
+        |cursor| ListNewest {
+            ordinal: cursor.entry,
+            mid: cursor.mid,
+            digest: None,
+        },
+    )?;
+    Ok((
+        list,
+        Boundary {
+            parts_from,
+            numbers_before,
+        },
+    ))
 }
 
 /// Fetch `harness_move.list_page` on the destination runner and verify the

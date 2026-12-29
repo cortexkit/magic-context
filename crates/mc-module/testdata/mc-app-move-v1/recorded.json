@@ -19,11 +19,11 @@
         "pi"
       ],
       "chats": {
-        "done": 0,
+        "done": 1,
         "total": 1
       },
       "messages": {
-        "done": 0,
+        "done": 12,
         "total": 12
       },
       "move_id": "mv_synthetic",
@@ -47,12 +47,12 @@
         "pi"
       ],
       "chats": {
-        "done": 0,
-        "total": 1
+        "done": 2,
+        "total": 2
       },
       "messages": {
-        "done": 0,
-        "total": 12
+        "done": 24,
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {
@@ -70,74 +70,17 @@
   },
   "look_again.unchanged": {
     "move": {
-      "account": [
-        {
-          "brought": 0,
-          "kind": "chat",
-          "left": 2,
-          "old": 2
-        },
-        {
-          "brought": 0,
-          "kind": "summary",
-          "left": 0,
-          "old": 0
-        },
-        {
-          "brought": 1,
-          "kind": "memory",
-          "left": 0,
-          "old": 1
-        },
-        {
-          "brought": 0,
-          "kind": "note",
-          "left": 0,
-          "old": 0
-        },
-        {
-          "brought": 0,
-          "kind": "primer",
-          "left": 0,
-          "old": 0
-        },
-        {
-          "brought": 0,
-          "kind": "archived_memory",
-          "left": 0,
-          "old": 0
-        },
-        {
-          "brought": 0,
-          "kind": "dismissed_note",
-          "left": 0,
-          "old": 0
-        }
-      ],
       "apps": [
         "opencode2",
         "pi"
       ],
       "chats": {
-        "done": 0,
-        "total": 1
+        "done": 2,
+        "total": 2
       },
-      "checked_at_ms": 1798560001000,
-      "left": [
-        {
-          "count": 1,
-          "kind": "chat",
-          "reason": "not_in_app"
-        },
-        {
-          "count": 1,
-          "kind": "chat",
-          "reason": "not_moved_yet"
-        }
-      ],
       "messages": {
-        "done": 0,
-        "total": 12
+        "done": 24,
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {
@@ -149,7 +92,8 @@
         "total": 1
       },
       "started_at_ms": 1798560000000,
-      "state": "ready"
+      "state": "running",
+      "step": "listing"
     }
   },
   "refusal.already_switched": {
@@ -218,8 +162,8 @@
         "count": 1,
         "folder": "/synthetic/managed",
         "kind": "chat",
-        "name": "Chat managed",
-        "reason": "not_moved_yet"
+        "name": "Chat already-open",
+        "reason": "already_open"
       },
       {
         "app": "pi",
@@ -271,11 +215,11 @@
       ],
       "chats": {
         "done": 0,
-        "total": 1
+        "total": 2
       },
       "messages": {
         "done": 0,
-        "total": 12
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {
@@ -334,11 +278,11 @@
       ],
       "chats": {
         "done": 0,
-        "total": 1
+        "total": 2
       },
       "messages": {
         "done": 0,
-        "total": 12
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {
@@ -358,10 +302,10 @@
     "move": {
       "account": [
         {
-          "brought": 0,
+          "brought": 1,
           "kind": "chat",
           "left": 2,
-          "old": 2
+          "old": 3
         },
         {
           "brought": 0,
@@ -405,25 +349,109 @@
         "pi"
       ],
       "chats": {
-        "done": 0,
-        "total": 1
+        "done": 2,
+        "total": 2
       },
       "checked_at_ms": 1798560001000,
       "left": [
         {
           "count": 1,
           "kind": "chat",
-          "reason": "not_in_app"
+          "reason": "already_open"
         },
         {
           "count": 1,
           "kind": "chat",
-          "reason": "not_moved_yet"
+          "reason": "not_in_app"
         }
       ],
       "messages": {
-        "done": 0,
-        "total": 12
+        "done": 24,
+        "total": 24
+      },
+      "move_id": "mv_synthetic",
+      "old_store": {
+        "bytes": 1048576,
+        "schema": 105
+      },
+      "projects": {
+        "done": 1,
+        "total": 1
+      },
+      "started_at_ms": 1798560000000,
+      "state": "ready"
+    }
+  },
+  "status.rechecked": {
+    "move": {
+      "account": [
+        {
+          "brought": 1,
+          "kind": "chat",
+          "left": 2,
+          "old": 3
+        },
+        {
+          "brought": 0,
+          "kind": "summary",
+          "left": 0,
+          "old": 0
+        },
+        {
+          "brought": 1,
+          "kind": "memory",
+          "left": 0,
+          "old": 1
+        },
+        {
+          "brought": 0,
+          "kind": "note",
+          "left": 0,
+          "old": 0
+        },
+        {
+          "brought": 0,
+          "kind": "primer",
+          "left": 0,
+          "old": 0
+        },
+        {
+          "brought": 0,
+          "kind": "archived_memory",
+          "left": 0,
+          "old": 0
+        },
+        {
+          "brought": 0,
+          "kind": "dismissed_note",
+          "left": 0,
+          "old": 0
+        }
+      ],
+      "apps": [
+        "opencode2",
+        "pi"
+      ],
+      "chats": {
+        "done": 2,
+        "total": 2
+      },
+      "checked_at_ms": 1798560001000,
+      "left": [
+        {
+          "count": 1,
+          "kind": "chat",
+          "reason": "already_open"
+        },
+        {
+          "count": 1,
+          "kind": "chat",
+          "reason": "not_in_app"
+        }
+      ],
+      "messages": {
+        "done": 24,
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {
@@ -489,18 +517,18 @@
         "pi"
       ],
       "chats": {
-        "done": 0,
+        "done": 1,
         "total": 1
       },
       "left": [
         {
           "count": 1,
           "kind": "chat",
-          "reason": "not_moved_yet"
+          "reason": "not_in_app"
         }
       ],
       "messages": {
-        "done": 0,
+        "done": 12,
         "total": 12
       },
       "move_id": "mv_synthetic",
@@ -525,10 +553,10 @@
     "move": {
       "account": [
         {
-          "brought": 0,
+          "brought": 1,
           "kind": "chat",
           "left": 2,
-          "old": 2
+          "old": 3
         },
         {
           "brought": 0,
@@ -572,25 +600,25 @@
         "pi"
       ],
       "chats": {
-        "done": 0,
-        "total": 1
+        "done": 2,
+        "total": 2
       },
       "checked_at_ms": 1798560001000,
       "left": [
         {
           "count": 1,
           "kind": "chat",
-          "reason": "not_in_app"
+          "reason": "already_open"
         },
         {
           "count": 1,
           "kind": "chat",
-          "reason": "not_moved_yet"
+          "reason": "not_in_app"
         }
       ],
       "messages": {
-        "done": 0,
-        "total": 12
+        "done": 24,
+        "total": 24
       },
       "move_id": "mv_synthetic",
       "old_store": {

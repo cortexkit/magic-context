@@ -1,10 +1,12 @@
 //! Move a standalone plugin's old store while its apps are offline.
 
 mod account;
+mod chats;
 mod cleanup;
 mod engine;
 mod listing;
 mod operations;
+mod personal;
 mod projects;
 mod source;
 mod state;

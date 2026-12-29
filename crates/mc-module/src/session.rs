@@ -92,7 +92,7 @@ pub struct Session {
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
     host_compaction: Option<host_compaction::Boundary>,
-    fork_view: Option<ForkView>,
+    prepared_view: Option<PreparedView>,
     management: crate::management::Management,
     wrapup_retry: Option<wrapup_retry::Retry>,
     wrapup_timer_ready: bool,
@@ -557,15 +557,24 @@ pub struct Session {
     agent_recorded: bool,
 }
 
-/// A copied fork is already durable when its first view is prepared. This
-/// records the edits still to offer if the process stops after the copy.
+/// Edits to offer when a copied chat first starts serving. A fork can keep
+/// its origin's rendered head; an in-place move renders one at Setup.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ForkView {
+pub struct PreparedView {
     pub(crate) frozen: bool,
     pub(crate) ops: Vec<EditOp>,
     /// How often the runner didn't take it.
     #[serde(default)]
     pub(crate) tries: u8,
+}
+
+impl PreparedView {
+    pub(crate) fn save_for(self, state: &mut crate::store::Durable, cut: Option<u64>) {
+        // Restore starts the transcript index here, so Setup need not read
+        // the messages whose summaries were already copied.
+        state.cut = cut;
+        state.prepared_view = Some(self);
+    }
 }
 
 /// A view the runner took (an `apply_view` it accepted, or a ride's answer)

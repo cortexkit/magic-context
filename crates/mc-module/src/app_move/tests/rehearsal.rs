@@ -6,6 +6,33 @@ use super::*;
 struct Rehearsal {
     chats: BTreeMap<String, Vec<Value>>,
     projects: Mutex<BTreeMap<String, String>>,
+    old: PathBuf,
+    opencode1_index: PathBuf,
+    lists: super::lists::SealedList,
+}
+
+#[async_trait::async_trait]
+impl Personal for Rehearsal {
+    async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
+        self.lists.answer(method, params, |harness, session| {
+            let folder = self.chats[harness].iter().find(|chat| chat["session"] == session)
+                .and_then(|chat| chat["folder"].as_str()).unwrap_or_default().to_owned();
+            let rows = crate::import::old_store::read_rehearsal(&self.old, |conn| {
+                conn.prepare("SELECT message_id,role FROM message_history_source WHERE session_id=?1
+                  AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) ORDER BY message_ordinal,message_id")?
+                    .query_map(params![session,harness], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                    .enumerate().map(|(i, row)| {
+                        let (mid, role) = row?;
+                        let mut row = json!({"entry":i+1,"mid":mid});
+                        if harness == "pi" {
+                            row["pi"] = json!({"type":"message","role":role});
+                        }
+                        Ok(row)
+                    }).collect::<rusqlite::Result<Vec<_>>>()
+            }).unwrap();
+            (folder, rows)
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -17,8 +44,13 @@ impl ListingPages for Rehearsal {
             .map_or(&[][..], Vec::as_slice);
         let start = after.map_or(0, |after| after.parse::<usize>().unwrap());
         let end = (start + usize::from(limit)).min(rows.len());
+        let location = if feed == Feed::Opencode2 {
+            self.opencode1_index.to_str().unwrap()
+        } else {
+            ""
+        };
         Ok(
-            json!({"source":{"state":"none","location":""},"sessions":&rows[start..end],
+            json!({"source":{"state":"none","location":location},"sessions":&rows[start..end],
             "next":(end < rows.len()).then(|| end.to_string())}),
         )
     }
@@ -88,7 +120,29 @@ fn summary(conn: &Connection) -> rusqlite::Result<Value> {
     Ok(json!({"integrity_check": integrity, "tables":counts}))
 }
 
-fn listings(conn: &Connection, out: &Path) -> rusqlite::Result<(Rehearsal, usize)> {
+fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehearsal, usize)> {
+    // The OpenCode 1 mapper ordinarily reads the app's original order.
+    // Supply just that index so the rehearsal never opens an app store.
+    let opencode1_index = out.join("opencode1-index.db");
+    let mut native = Connection::open(&opencode1_index)?;
+    let tx = native.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+        CREATE INDEX message_order ON message(session_id,time_created,id);",
+    )?;
+    {
+        let mut source = conn.prepare("SELECT message_id,session_id,message_ordinal FROM message_history_source WHERE harness='opencode'")?;
+        let mut put = tx.prepare("INSERT INTO message VALUES (?1,?2,?3,'{}')")?;
+        let mut rows = source.query([])?;
+        while let Some(row) = rows.next()? {
+            put.execute(params![
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?
+            ])?;
+        }
+    }
+    tx.commit()?;
     let mut chats: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut synthetic = BTreeMap::<String, PathBuf>::new();
     let mut query = conn.prepare(&format!(
@@ -149,6 +203,9 @@ fn listings(conn: &Connection, out: &Path) -> rusqlite::Result<(Rehearsal, usize
         Rehearsal {
             chats,
             projects: Mutex::default(),
+            old: old.to_owned(),
+            opencode1_index,
+            lists: Default::default(),
         },
         synthetic.len(),
     ))
@@ -210,7 +267,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
     );
     let (old_before, (backend, synthetic)) =
         crate::import::old_store::read_rehearsal(&old, |conn| {
-            Ok((summary(conn)?, listings(conn, &out)?))
+            Ok((summary(conn)?, listings(conn, &old, &out)?))
         })
         .unwrap();
     let backend = Arc::new(backend);
@@ -229,10 +286,12 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
             }
         }
     });
-    let mut engine = Engine::new(db, old.clone(), backend.clone());
+    let store = Arc::new(crate::store::Store::open(&out.join("sessions.db")).unwrap());
+    let mut engine = Engine::new(db, store, old.clone(), backend.clone());
     engine.auto_start = false;
     let engine = Arc::new(engine);
     let mut elapsed = BTreeMap::<String, u128>::new();
+    let mut chat_times = Vec::new();
     let mut time = Instant::now();
     start(&engine).await;
     elapsed.insert("start".into(), time.elapsed().as_millis());
@@ -244,16 +303,25 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
         if row.state != "running" {
             break;
         }
+        let chat = (row.step == "chats")
+            .then(|| super::super::units::next_chat(&state::read(&database).unwrap(), ID).unwrap())
+            .flatten();
         time = Instant::now();
         engine.advance(&row, &mut prepared).await.unwrap();
-        *elapsed.entry(row.step).or_default() += time.elapsed().as_millis();
+        let duration = time.elapsed();
+        *elapsed.entry(row.step).or_default() += duration.as_millis();
+        if let Some(chat) = chat {
+            chat_times.push((duration, chat.key.app, chat.info.messages));
+        }
     }
     drop(prepared);
     let ready = ask(&engine, "status").await;
     assert_eq!(ready["move"]["state"], "ready", "{ready}");
     let dest_ready = summary(&state::read(&database).unwrap()).unwrap();
     time = Instant::now();
-    let checked = ask(&engine, "look_again").await;
+    ask(&engine, "look_again").await;
+    engine.resume().await;
+    let checked = ask(&engine, "status").await;
     assert_eq!(checked["move"]["state"], "ready", "{checked}");
     elapsed.insert("look_again".into(), time.elapsed().as_millis());
     time = Instant::now();
@@ -272,7 +340,11 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
         old_before, old_after,
         "the rehearsal must leave the input unchanged"
     );
-    json!({"step_ms":elapsed,"synthetic_folder_keys":synthetic,"peak_output_bytes":peak,
+    chat_times.sort_by_key(|(duration, _, _)| std::cmp::Reverse(*duration));
+    let slowest_chats: Vec<_> = chat_times.into_iter().take(10).map(|(duration, app, messages)| {
+        json!({"elapsed_us":duration.as_micros(),"app":app,"messages":messages})
+    }).collect();
+    json!({"step_ms":elapsed,"slowest_chats":slowest_chats,"synthetic_folder_keys":synthetic,"peak_output_bytes":peak,
         "account":ready["move"]["account"],"reasons":ready["move"]["left"],"give_up_left":given_up["move"]["left"],
         "input_before":old_before,"input_after":old_after,
         "destination_before":dest_before,"destination_ready":dest_ready,"destination_after":dest_after})
@@ -296,6 +368,8 @@ async fn real_store_move_rehearsal_uses_private_paths_and_synthetic_folders() {
     let f = Fixture::new();
     let old = f.legacy();
     f.seed_one(&old, "managed", 1);
+    old.execute("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+                 VALUES ('managed','pi','m1',1,'synthetic','synthetic','user',1)", []).unwrap();
     drop(old);
     let out = f.folder("output");
     let live = f.folder("not-an-input");
@@ -310,8 +384,22 @@ async fn real_store_move_rehearsal_uses_private_paths_and_synthetic_folders() {
         assert!(guarded_path(&symlink, &live).is_err());
     }
     let report = rehearse(&f.old, &out, &live).await;
+    println!(
+        "{}",
+        json!({"step_ms":report["step_ms"],"slowest_chats":report["slowest_chats"]})
+    );
     assert_eq!(report["synthetic_folder_keys"], 1);
     assert_eq!(tally(&report, "memory"), (1, 1, 0));
+    assert_eq!(tally(&report, "chat"), (1, 1, 0));
+    assert_eq!(report["slowest_chats"][0]["messages"], 1);
+    assert_eq!(
+        report["destination_ready"]["tables"]["message_history_source"],
+        1
+    );
+    assert_eq!(
+        report["destination_after"]["tables"]["message_history_source"],
+        0
+    );
     assert_eq!(report["destination_before"]["tables"]["memories"], 0);
     assert_eq!(report["destination_ready"]["tables"]["memories"], 1);
     assert_eq!(report["destination_after"]["tables"]["memories"], 0);

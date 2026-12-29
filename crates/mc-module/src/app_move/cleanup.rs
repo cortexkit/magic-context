@@ -196,7 +196,8 @@ pub(super) fn empty_projects(
         let mut occupied = tx.prepare_cached(
             "SELECT
             EXISTS(SELECT 1 FROM memories WHERE level='project' AND owner_id=?1) OR
-            EXISTS(SELECT 1 FROM notes WHERE project_path=?1)",
+             EXISTS(SELECT 1 FROM notes WHERE project_path=?1) OR
+             EXISTS(SELECT 1 FROM session_projects WHERE project_path=?1)",
         )?;
         for project in batch {
             if occupied.query_row([project], |r| r.get::<_, bool>(0))? {

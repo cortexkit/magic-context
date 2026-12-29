@@ -57,7 +57,7 @@ impl Session {
         self.keep_requested = false;
         self.pending_publication = None;
         self.host_compaction = None;
-        self.fork_view = None;
+        self.prepared_view = None;
         self.end_wrapup(Ending::SummarizerOff, user_commands::wall_now());
         // Keep the stored rows for a subsequent change back to managed mode.
         self.summaries = Default::default();

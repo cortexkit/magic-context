@@ -189,3 +189,91 @@ pub(super) async fn copy(
         }
     }
 }
+
+pub(super) async fn for_chat(
+    path: &Path,
+    id: &str,
+    mut unit: Unit,
+    service: &dyn Backend,
+) -> Result<(Unit, Option<String>), Refusal> {
+    use rusqlite::OptionalExtension;
+    let Some(folder) = unit
+        .info
+        .ensured_folder
+        .clone()
+        .filter(|folder| Path::new(folder).is_absolute())
+    else {
+        return Ok((unit, None));
+    };
+    if unit.info.project.is_none() {
+        let (lookup, move_id, folder) = (path.to_owned(), id.to_owned(), folder.clone());
+        unit.info.project = blocking(move || {
+            state::read(&lookup)?
+                .query_row(
+                    "SELECT value FROM app_move_units u,json_each(u.target) j
+                  WHERE move_id=?1 AND kind='project' AND j.key=?2 AND j.type='object'
+                  UNION ALL
+                 SELECT json_extract(counts,'$.project') FROM app_move_units
+                  WHERE move_id=?1 AND kind='chat' AND json_extract(counts,'$.ensured_folder')=?2
+                    AND json_type(counts,'$.project')='object' LIMIT 1",
+                    params![move_id, folder],
+                    |row| super::state::json_column(row, 0),
+                )
+                .optional()
+        })
+        .await?;
+    }
+    if let Some(Ensure::Project { project, .. }) = &unit.info.project {
+        let project = project.clone();
+        return Ok((unit, Some(project)));
+    }
+    if matches!(unit.info.project, Some(Ensure::Refused(_))) {
+        return Ok((unit, None));
+    }
+    let interrupted = matches!(
+        unit.info.project.replace(Ensure::Started),
+        Some(Ensure::Started)
+    );
+    unit = save(path, id, unit, None).await?;
+    let (answer, receipt) = match service.ensure(&folder).await {
+        Ok(answer)
+            if !answer.project_id.is_empty()
+                && !answer.path.is_empty()
+                && (!answer.created || answer.unmanaged) =>
+        {
+            let created = if answer.created {
+                Creation::Created
+            } else if interrupted && answer.unmanaged {
+                Creation::Unknown
+            } else {
+                Creation::Existing
+            };
+            (
+                Ensure::Project {
+                    project: answer.project_id.clone(),
+                    created,
+                },
+                Some((answer.project_id, created)),
+            )
+        }
+        Ok(_) => {
+            return Err(Refusal::new(
+                "project_unavailable",
+                "The project service did not name a usable project.",
+                None,
+            ))
+        }
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "unmanaged_folder_excluded" | "root_not_found" | "not_a_directory"
+            ) =>
+        {
+            (Ensure::Refused(error.code), None)
+        }
+        Err(error) => return Err(error),
+    };
+    let project = receipt.as_ref().map(|(project, _)| project.clone());
+    unit.info.project = Some(answer);
+    Ok((save(path, id, unit, receipt).await?, project))
+}

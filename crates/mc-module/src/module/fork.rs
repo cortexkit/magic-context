@@ -130,7 +130,14 @@ pub(super) async fn copy<C: RunnerClient>(
             "the origin changed before the shared boundary during the copy",
         ));
     }
-    let state = prepare_state(saved, view, &mids, ordinal, &rows.summary_sequences());
+    let state = prepare_state(
+        saved,
+        view,
+        &mids,
+        ordinal,
+        &rows.summary_sequences(),
+        rows.summarized_through(),
+    );
     let longest_write = rows.write(db, key).map_err(Error::Wait)?;
     // A restart before this save leaves only the marked rows. The next
     // Setup deletes and recopies them, never restoring them as a new chat.
@@ -222,6 +229,7 @@ fn prepare_state(
     mids: &BTreeMap<u64, (String, String)>,
     through: u64,
     sequences: &std::collections::BTreeSet<i64>,
+    summarized_through: Option<u64>,
 ) -> crate::store::Durable {
     let mapped: HashMap<_, _> = mids
         .values()
@@ -294,16 +302,26 @@ fn prepare_state(
         )
         .filter_map(|(mid, part)| Some((mapped.get(mid.as_str())?.to_string(), part.clone())))
         .collect();
-    crate::store::Durable {
+    let mut state = crate::store::Durable {
         queued,
         baseline: baseline.filter(|_| frozen).cloned(),
-        fork_view: Some(crate::session::ForkView {
-            frozen,
-            ops,
-            tries: 0,
-        }),
         ..Default::default()
+    };
+    let cut = if frozen {
+        cut.and_then(|mid| {
+            mids.iter()
+                .find_map(|(&ordinal, (from, _))| (from == mid).then_some(ordinal))
+        })
+    } else {
+        summarized_through
+    };
+    crate::session::PreparedView {
+        frozen,
+        ops,
+        tries: 0,
     }
+    .save_for(&mut state, cut);
+    state
 }
 
 #[cfg(test)]

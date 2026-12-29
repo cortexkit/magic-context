@@ -46,7 +46,12 @@ pub fn build(
         .map_err(internal)?;
     let mut session = Session::new(route, setup, features, Some(db));
     let cut = input.positions.cut();
-    let (tail, queued_drops_applied) = tail_edits(&input, cut.map_or(0, |(entry, _)| entry))?;
+    let (tail, queued_drops_applied) = tail_edits(
+        input.positions,
+        input.tags,
+        input.queued,
+        cut.map_or(0, |(entry, _)| entry),
+    )?;
     let view = session
         .first_import_view(&settings, cut, summaries, tail)
         .map_err(internal)?;
@@ -62,11 +67,16 @@ enum PartEdit {
     Replace(u64),
 }
 
-fn tail_edits(input: &ViewInputs<'_>, cut: u64) -> Result<(Vec<EditOp>, u64), Refusal> {
-    let rows = input.positions.rows;
+pub(crate) fn tail_edits(
+    positions: &super::positions::Positions<'_>,
+    tags: &super::tags::TagPlan,
+    queued: &std::collections::HashSet<i64>,
+    cut: u64,
+) -> Result<(Vec<EditOp>, u64), Refusal> {
+    let rows = positions.rows;
     let mut edits = BTreeMap::new();
     let mut queued_drops_applied = 0;
-    for tag in &input.tags.resolved {
+    for tag in &tags.resolved {
         let row = &rows[tag.row];
         let Some(entry) = row.entry.filter(|&entry| entry > cut) else {
             continue;
@@ -75,7 +85,7 @@ fn tail_edits(input: &ViewInputs<'_>, cut: u64) -> Result<(Vec<EditOp>, u64), Re
         let Some(edit_id) = part.view_id() else {
             continue;
         };
-        let queued = input.queued.contains(&tag.id);
+        let queued = queued.contains(&tag.id);
         let op = match (queued, tag.drop, tag.number) {
             (false, None, _) => continue,
             (false, Some(LegacyDrop::Placeholder), Some(number)) => PartEdit::Replace(number),

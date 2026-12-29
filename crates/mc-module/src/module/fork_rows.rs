@@ -192,6 +192,23 @@ impl Rows {
             .unwrap_or_default()
     }
 
+    pub(super) fn summarized_through(&self) -> Option<u64> {
+        use rusqlite::types::Value;
+        let summaries = self.0.iter().find(|table| table.name == "compartments")?;
+        let column = summaries
+            .columns
+            .iter()
+            .position(|name| name == "end_message")?;
+        summaries
+            .values
+            .iter()
+            .filter_map(|row| match row[column] {
+                Value::Integer(end) => u64::try_from(end).ok(),
+                _ => None,
+            })
+            .max()
+    }
+
     pub(super) fn read(
         conn: &mut Connection,
         origin: &SessionRef,

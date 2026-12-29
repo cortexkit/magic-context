@@ -95,7 +95,10 @@ pub(super) fn json_column<T: DeserializeOwned>(row: &Row<'_>, i: usize) -> rusql
     decode(i, row.get_ref(i)?.as_str()?)
 }
 
-fn json_optional<T: DeserializeOwned>(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<T>> {
+pub(super) fn json_optional<T: DeserializeOwned>(
+    row: &Row<'_>,
+    i: usize,
+) -> rusqlite::Result<Option<T>> {
     row.get::<_, Option<String>>(i)?
         .as_deref()
         .map(|text| decode(i, text))
@@ -134,10 +137,10 @@ pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
         conn.query_row(
             "SELECT count(*) FILTER (WHERE kind='project' AND state IN ('done','left')),
                     count(*) FILTER (WHERE kind='project'),
-                    count(*) FILTER (WHERE kind='chat' AND state='done'),
-                    count(*) FILTER (WHERE kind='chat' AND state<>'left'),
-                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND state='done'), 0),
-                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND state<>'left'), 0)
+                    count(*) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible') AND state IN ('done','left')),
+                    count(*) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible')),
+                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible') AND state IN ('done','left')), 0),
+                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible')), 0)
                FROM app_move_units WHERE move_id=?1",
             [id],
             |row| Ok((

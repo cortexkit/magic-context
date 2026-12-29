@@ -75,8 +75,8 @@ fn fork_first_request_keeps_the_shared_frozen_head_byte_for_byte() {
         cut: Some(1),
         ..Default::default()
     };
-    let state = prepare_state(saved, Some(&view), &mids(4), 4, &Default::default());
-    let fork = state.fork_view.unwrap();
+    let state = prepare_state(saved, Some(&view), &mids(4), 4, &Default::default(), None);
+    let fork = state.prepared_view.unwrap();
     assert!(fork.frozen);
     let fork_view = View::seal(1, fork.ops.into_iter().map(|op| Edit::new(1, op)).collect());
     let prompt = |key, view| {
@@ -138,10 +138,10 @@ fn fork_does_not_keep_an_edit_or_queued_drop_from_the_unshared_suffix() {
         wrapup_retry: Some(Default::default()),
         ..Default::default()
     };
-    let child = prepare_state(saved, Some(&view), &mids(2), 2, &Default::default());
+    let child = prepare_state(saved, Some(&view), &mids(2), 2, &Default::default(), None);
     assert_eq!(child.queued, [("fork-1".into(), "p".into())].into());
     assert!(child.wrapup_retry.is_none());
-    let view = child.fork_view.unwrap();
+    let view = child.prepared_view.unwrap();
     assert!(!view.frozen);
     assert!(matches!(view.ops.as_slice(), [EditOp::Drop { mid, .. }] if mid == "fork-2"));
 }

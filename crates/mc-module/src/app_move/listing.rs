@@ -30,6 +30,8 @@ fn waiting(key: Key, mark: String, info: Info, reason: Option<&str>) -> Unit {
         mark,
         info,
         targets: BTreeMap::new(),
+        target: None,
+        receipt: None,
         state: if reason.is_some() { "left" } else { "waiting" }.into(),
         reason: reason.map(str::to_owned),
     }
@@ -166,9 +168,12 @@ pub(super) fn plan(
             folder,
             messages: chat.map_or(0, |c| c.messages),
             unsupported: chat.and_then(|c| c.unsupported).map(str::to_owned),
+            updated_ms: chat.map_or(0, |c| c.place.updated_ms),
+            location: chat.and_then(|c| c.location).map(str::to_owned),
+            eligible: reason.is_none(),
             ..Info::default()
         };
-        let stamp = chat_mark(old, &app, &session, chat.map_or(0, |c| c.place.updated_ms))?;
+        let stamp = chat_mark(old, &app, &session)?;
         planned.push(waiting(Key::new("chat", app, session), stamp, info, reason));
     }
     Ok(planned)
@@ -195,19 +200,12 @@ fn project_mark(conn: &Connection, key: &str, folders: &[String]) -> rusqlite::R
     Ok(serde_json::json!([stamps, folders]).to_string())
 }
 
-fn chat_mark(
-    conn: &Connection,
-    app: &str,
-    session: &str,
-    updated: i64,
-) -> rusqlite::Result<String> {
+fn chat_mark(conn: &Connection, app: &str, session: &str) -> rusqlite::Result<String> {
     let mut digest = Sha256::new();
-    digest.update(updated.to_le_bytes());
     for (table, mark, extra) in [
         ("compartments", "max(id)", ""),
         ("notes", "max(updated_at)", "AND type='session'"),
-        ("tags", "max(id)", ""),
-        ("pending_ops", "max(id)", ""),
+        ("pending_ops", "max(id),max(queued_at)", ""),
         ("message_history_source", "max(updated_at)", ""),
     ] {
         let sql = format!(
@@ -217,15 +215,82 @@ fn chat_mark(
         conn.prepare_cached(&sql)?
             .query_row(params![session, app], |r| hash_row(&mut digest, r))?;
     }
+    // Applying a drop changes an existing tag, not its SQLite id. The
+    // pending operation may already be gone by the next comparison.
+    let mut statement = conn.prepare_cached("SELECT id,harness,tag_number,status,drop_mode FROM tags
+        WHERE session_id=?1 AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) ORDER BY id")?;
+    let mut rows = statement.query(params![session, app])?;
+    while let Some(row) = rows.next()? {
+        hash_row(&mut digest, row)?;
+    }
     Ok(format!("{:x}", digest.finalize()))
 }
 
 pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusqlite::Result<()> {
-    let mut prior = units::all(&state::read(path)?, &record.id)?;
+    let read = state::read(path)?;
+    let mut prior = units::all(&read, &record.id)?;
+    let switched = if record.after_switch {
+        units::switched_chats(&read)?
+    } else {
+        Default::default()
+    };
     let mut changed = Vec::new();
     for mut unit in planned {
-        if let Some(old) = prior.remove(&unit.key) {
-            if old.mark == unit.mark && (unit.key.kind != "chat" || old.reason == unit.reason) {
+        let old = prior.remove(&unit.key);
+        if let Some(previous) = switched.get(&unit.key) {
+            if old.as_ref().is_some_and(|old| {
+                old.mark == unit.mark
+                    && old.info.updated_ms == unit.info.updated_ms
+                    && old.info.switched_target.as_ref() == Some(&previous.target)
+            }) {
+                continue;
+            }
+            if previous.old_rows_mark != unit.mark
+                && old.as_ref().is_none_or(|old| old.mark != unit.mark)
+            {
+                tracing::info!(app=%unit.key.app, session=%unit.key.source, "ck-mc: old chat rows changed after the chat was moved and switched");
+            }
+            unit.state = "done".into();
+            unit.reason = Some("moved_before".into());
+            unit.info.switched_target = Some(previous.target.clone());
+            changed.push(unit);
+            continue;
+        }
+        if let Some(old) = old {
+            if unit.key.kind == "chat" {
+                let same_rows = old.mark == unit.mark;
+                if same_rows
+                    && old.info.updated_ms == unit.info.updated_ms
+                    && old.info.folder == unit.info.folder
+                    && old.info.location == unit.info.location
+                    && (old.reason == unit.reason || (old.info.eligible && unit.info.eligible))
+                    && !old.info.vanished
+                {
+                    continue;
+                }
+                unit.target = old.target.filter(|target| target != &unit.key.source);
+                unit.receipt = old.receipt;
+                unit.info.old_rows_changed = !same_rows
+                    || old.info.old_rows_changed
+                    || old.info.location != unit.info.location;
+                if old.info.folder == unit.info.folder {
+                    unit.info.project = old.info.project;
+                    unit.info.ensured_folder = old.info.ensured_folder;
+                }
+                if unit.target.is_some() {
+                    // Keep the old ownership and version until the worker has
+                    // checked the replacement; an unchanged reply needs no write.
+                    unit.state = if old.state == "copying" {
+                        "copying"
+                    } else {
+                        "waiting"
+                    }
+                    .into();
+                }
+                changed.push(unit);
+                continue;
+            }
+            if old.mark == unit.mark {
                 continue;
             }
             super::cleanup::remove_scope(path, &record.id, Some(&unit.key))?;
@@ -234,6 +299,18 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
         }
         changed.push(unit);
     }
+    prior.retain(|_, unit| {
+        if unit.key.kind != "chat" || unit.target.is_none() {
+            return true;
+        }
+        let mut unit = unit.clone();
+        unit.info.vanished = true;
+        unit.info.eligible = false;
+        unit.reason = Some("not_in_app".into());
+        unit.state = "waiting".into();
+        changed.push(unit);
+        false
+    });
     for vanished in prior.keys() {
         super::cleanup::remove_scope(path, &record.id, Some(vanished))?;
     }

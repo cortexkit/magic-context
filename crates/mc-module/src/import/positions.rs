@@ -315,7 +315,7 @@ pub fn build<'a>(
     plan(Some(snapshot), source, list, opencode_db)
 }
 
-pub(super) fn plan<'a>(
+pub(crate) fn plan<'a>(
     snapshot: Option<&Connection>,
     source: &Source,
     list: &'a ImportList,

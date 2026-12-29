@@ -79,8 +79,8 @@ pub struct Durable {
     /// wrap-up supplies the summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_compaction: Option<crate::session::host_compaction::Boundary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fork_view: Option<crate::session::ForkView>,
+    #[serde(default, rename = "fork_view", skip_serializing_if = "Option::is_none")]
+    pub prepared_view: Option<crate::session::PreparedView>,
     #[serde(
         default,
         skip_serializing_if = "crate::management::Management::managed"

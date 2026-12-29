@@ -1,0 +1,60 @@
+[
+  {
+    "when": "parts_from was undone, or lies on a branch that Pi has left. Ask with an earlier one, or without.",
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "not_on_path",
+      "message": "the chat doesn't hold that message any more",
+      "detail": {
+        "parts_from": "msg_00000000000100000000000005"
+      }
+    }
+  },
+  {
+    "when": "The new plugin has opened the chat already, so its messages have their numbers.",
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "already_open",
+      "message": "the chat goes on in its app already",
+      "detail": {
+        "session_ref": "00000000000000000000000000000000"
+      }
+    }
+  },
+  {
+    "when": "The chat was deleted in its app since the app's list was read.",
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "not_in_app",
+      "message": "the app doesn't have that chat any more"
+    }
+  },
+  {
+    "when": "The app wrote while the list was made, more than once in a row. Ask again.",
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "source_changed",
+      "message": "the chat changed while it was read; ask again"
+    }
+  },
+  {
+    "when": "As for an import. The other detail codes of import.install can come here, too.",
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "unsupported",
+      "message": "the chat can't be read",
+      "detail": {
+        "code": "unproven_version",
+        "entry": null
+      }
+    }
+  },
+  {
+    "when": "A newer list of the same chat took its place, or the move was given up.",
+    "method": "harness_move.list_page",
+    "reply": {
+      "code": "harness_move_list_gone",
+      "message": "that list isn't kept any more"
+    }
+  }
+]

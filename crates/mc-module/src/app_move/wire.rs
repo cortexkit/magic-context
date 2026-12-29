@@ -154,6 +154,8 @@ pub(super) struct LeftItem {
     pub app: Option<String>,
     pub name: String,
     pub folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

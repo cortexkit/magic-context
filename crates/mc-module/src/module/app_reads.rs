@@ -137,6 +137,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.app_read.installed(session);
     }
 
+    pub(crate) fn app_move_removed(&self, session: &SessionRef) {
+        self.inner
+            .app_read
+            .forget_session(session, crate::app_read::ForgetScope::Runner);
+    }
+
     /// Context reads use a separate read-only worker so they cannot delay session work.
     pub fn context_read(&self) -> &crate::context_read::ContextRead {
         &self.inner.context_read

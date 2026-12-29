@@ -65,24 +65,22 @@ impl Engine {
                 let changed = source::fingerprint(&self.old)? != record.old.fingerprint;
                 if changed {
                     source::probe(&self.old, &self.db, self.free_bytes)?;
-                    record.totals.checked_at_ms = None;
-                    record.totals.looked_again = false;
-                    record.totals.left.clear();
-                    record.totals.accounted = record.totals.has_accounted();
-                    record.totals.account.clear();
-                } else {
-                    record.totals.looked_again = true;
-                    record.totals.checked_at_ms =
-                        Some(now().max(record.totals.checked_at_ms.unwrap_or(0).saturating_add(1)));
                 }
+                // The apps can change without a write to context.db (an
+                // undo, for example). Always check their listings again.
+                record.totals.checked_at_ms = None;
+                record.totals.looked_again = true;
+                record.totals.left.clear();
+                record.totals.accounted = record.totals.has_accounted();
+                record.totals.account.clear();
                 let conn = state::write(path).map_err(super::database)?;
                 conn.execute(
-                    "UPDATE app_moves SET state=CASE WHEN ?2 THEN 'running' ELSE state END,
-                        step=CASE WHEN ?2 THEN 'copying_store' ELSE step END,totals=?3,updated_at_ms=?4
+                    "UPDATE app_moves SET state='running',
+                        step=CASE WHEN ?2 THEN 'copying_store' ELSE 'listing' END,totals=?3,updated_at_ms=?4
                      WHERE move_id=?1 AND state='ready'",
                     params![id, changed, encode(&record.totals).map_err(super::database)?, now()],
                 ).map_err(super::database)?;
-                reply(&conn, &id, changed)
+                reply(&conn, &id, true)
             }
             Request::Switched(request) => {
                 let id = request.move_id;

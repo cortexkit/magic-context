@@ -751,6 +751,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner.db.clone()
     }
 
+    pub(crate) fn app_move_store(&self) -> Option<Arc<Store>> {
+        self.inner.store.clone()
+    }
+
     /// The module's settings, for a mover running off the request path.
     pub(crate) fn settings(&self) -> Arc<Config> {
         Arc::clone(&self.inner.config)

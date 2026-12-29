@@ -124,6 +124,7 @@ struct Unsupported {
 struct Listed {
     harness: String,
     chat: ListedChat,
+    location: Option<PathBuf>,
 }
 
 impl Listed {
@@ -186,6 +187,7 @@ pub(crate) struct MoveChat<'a> {
     pub messages: u64,
     pub subagent: bool,
     pub unsupported: Option<&'a str>,
+    pub location: Option<&'a str>,
 }
 
 impl MoveListing {
@@ -220,6 +222,7 @@ impl MoveListing {
                 .then_some(listed.chat.unsupported.as_ref())
                 .flatten()
                 .map(|u| u.code.as_str()),
+            location: listed.location.as_deref().and_then(Path::to_str),
         })
     }
 
@@ -330,7 +333,7 @@ async fn fetch_checked(
     let mut after = None;
     loop {
         let body = pages.page(feed, after.as_deref(), 500).await?;
-        let (chats, next) = if feed == Feed::OhMyPi {
+        let (chats, next, location) = if feed == Feed::OhMyPi {
             let page: ModelRunnerPage = serde_json::from_value(body).map_err(|_| unreadable())?;
             let chats = page
                 .chats
@@ -338,10 +341,12 @@ async fn fetch_checked(
                 .filter_map(model_runner_chat)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unreadable())?;
-            (chats, page.next_after)
+            (chats, page.next_after, None)
         } else {
             let page: ThalamusPage = serde_json::from_value(body).map_err(|_| unreadable())?;
             let source_unreadable = matches!(page.source.state, ThalamusState::Unreadable);
+            let location = (!page.source.location.as_os_str().is_empty())
+                .then(|| page.source.location.clone());
             if let (Feed::Opencode2, Some((store, file))) = (feed, opencode.take()) {
                 *file = page
                     .source
@@ -355,7 +360,7 @@ async fn fetch_checked(
             if source_unreadable {
                 return Err(unreadable());
             }
-            (page.sessions, page.next)
+            (page.sessions, page.next, location)
         };
         for mut chat in chats {
             if !chat.supported && chat.unsupported.is_none() {
@@ -365,7 +370,11 @@ async fn fetch_checked(
                 .harness
                 .take()
                 .unwrap_or_else(|| feed.scan_harness().into());
-            result.push(Listed { harness, chat });
+            result.push(Listed {
+                harness,
+                chat,
+                location: location.clone(),
+            });
         }
         let Some(next) = next else {
             return Ok(result);

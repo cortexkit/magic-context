@@ -30,7 +30,7 @@ pub struct TagPlan {
 impl TagPlan {
     /// Do not copy a legacy drop as applied when the runner cannot address
     /// its part. A queued drop has the same requirement as an applied one.
-    pub(super) fn leave_unaddressable_drops(
+    pub(crate) fn leave_unaddressable_drops(
         &mut self,
         positions: &Positions<'_>,
         queued: &HashSet<i64>,
@@ -74,6 +74,16 @@ pub fn build(
     positions: &Positions<'_>,
     request_floor: u64,
 ) -> Result<TagPlan, Refusal> {
+    build_with_prefix(snapshot, source, positions, request_floor, None)
+}
+
+pub(crate) fn build_with_prefix(
+    snapshot: Option<&Connection>,
+    source: &Source,
+    positions: &Positions<'_>,
+    request_floor: u64,
+    prefix: Option<(usize, u64)>,
+) -> Result<TagPlan, Refusal> {
     let harnesses = stored_harnesses(&source.harness).ok_or_else(|| Refusal::NotFound {
         message: "The source harness is not supported for import.".into(),
         detail: NotFoundDetail {
@@ -84,7 +94,10 @@ pub fn build(
         Some(db) => request_floor.max(highest_tag(db, &source.session).map_err(snapshot_error)?),
         None => request_floor,
     };
-    let (numbers, tag_checkpoint) = validate_numbers(positions, floor)?;
+    let (numbers, tag_checkpoint) = validate_numbers(
+        positions,
+        prefix.map_or(floor, |(_, checkpoint)| checkpoint),
+    )?;
     let mut plan = TagPlan {
         floor,
         tag_checkpoint,
@@ -95,7 +108,16 @@ pub fn build(
     if let Some(db) = snapshot {
         let harnesses =
             last_writer_first(db, &source.session, harnesses).map_err(snapshot_error)?;
-        resolve(db, source, &harnesses, positions, &numbers, &mut plan).map_err(snapshot_error)?;
+        resolve(
+            db,
+            source,
+            &harnesses,
+            positions,
+            &numbers,
+            prefix.map_or(0, |(rows, _)| rows),
+            &mut plan,
+        )
+        .map_err(snapshot_error)?;
     }
     Ok(plan)
 }
@@ -123,7 +145,7 @@ fn last_writer_first(
     Ok(found.into_iter().map(|(harness, _)| harness).collect())
 }
 
-fn highest_tag(db: &Connection, session: &str) -> rusqlite::Result<u64> {
+pub(crate) fn highest_tag(db: &Connection, session: &str) -> rusqlite::Result<u64> {
     // The number namespace is session-wide, even when payload ownership isn't.
     db.query_row(
         "SELECT coalesce(max(tag_number), 0) FROM tags WHERE session_id = ?1",
@@ -210,6 +232,7 @@ fn resolve(
     harnesses: &[&'static str],
     positions: &Positions<'_>,
     numbers: &[RowNumbers],
+    covered_rows: usize,
     plan: &mut TagPlan,
 ) -> rusqlite::Result<()> {
     let mut stmt = db.prepare_cached(
@@ -236,6 +259,9 @@ fn resolve(
                 plan.tags_left_out += 1;
                 continue;
             };
+            if row < covered_rows {
+                continue;
+            }
             let Some(part) = find_part(&positions.rows[row], address) else {
                 plan.tags_unresolved += 1;
                 continue;

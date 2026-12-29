@@ -438,7 +438,7 @@ impl Session {
         self.forget_missing();
         self.note_keep_index();
         self.end_pressure_stay_below(settings, standing);
-        if self.offer_fork_view(client, settings).await {
+        if self.offer_prepared_view(client, settings).await {
             return None;
         }
         if render_repeat {

@@ -62,7 +62,35 @@ pub fn copy(
     tags: &TagPlan,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
-    let target = &request.destination;
+    copy_to(
+        db,
+        snapshot,
+        CopyChat {
+            source: &request.source,
+            target: &request.destination,
+            project: Some(&request.project_id),
+        },
+        positions,
+        tags,
+        now_ms,
+    )
+}
+
+pub(crate) struct CopyChat<'a> {
+    pub source: &'a Source,
+    pub target: &'a Destination,
+    pub project: Option<&'a str>,
+}
+
+pub(crate) fn copy_to(
+    db: &mut Connection,
+    snapshot: Option<&Connection>,
+    chat: CopyChat<'_>,
+    positions: &Positions<'_>,
+    tags: &TagPlan,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let target = chat.target;
     let mut reset_note_anchors = 0;
     if let Some(snapshot) = snapshot {
         let stored = own_storage(db, target)?.ok_or_else(|| {
@@ -74,29 +102,29 @@ pub fn copy(
         let copier = Chat {
             stored,
             snapshot,
-            request,
+            source: chat.source,
+            target,
+            project: chat.project,
             positions,
-            harnesses: harnesses(&request.source)?,
+            harnesses: harnesses(chat.source)?,
             direct_rows: direct_rows(positions.rows),
         };
         let compartments = copier.compartments(db)?;
         copier.compartment_children(db, &compartments)?;
         copier.history_version(db)?;
-        copier.tags(
-            db,
-            tags,
-            &queued_drops(Some(snapshot), &request.source, tags)?,
-        )?;
+        copier.tags(db, tags, &queued_drops(Some(snapshot), chat.source, tags)?)?;
         copier.meta(db)?;
         reset_note_anchors = copier.notes(db)?;
         copier.search(db)?;
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,?3,?4)",
-        params![target.session, target.harness, request.project_id, now_ms],
-    )?;
-    tx.commit()?;
+    if let Some(project) = chat.project {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,?3,?4)",
+            params![target.session, target.harness, project, now_ms],
+        )?;
+        tx.commit()?;
+    }
     tracing::info!(session = %target.session, harness = %target.harness, reset_note_anchors, tags_unresolved = tags.tags_unresolved,
         "imported chat rows");
     Ok(())
@@ -237,7 +265,9 @@ struct Chat<'a, 'rows> {
     /// The name the destination's messages are stored under.
     stored: StorageName,
     snapshot: &'a Connection,
-    request: &'a RunParams,
+    source: &'a Source,
+    target: &'a Destination,
+    project: Option<&'a str>,
     positions: &'a Positions<'rows>,
     harnesses: &'static [&'static str],
     direct_rows: HashMap<&'rows str, Option<usize>>,
@@ -247,11 +277,11 @@ type IdMap = HashMap<i64, i64>;
 
 impl Chat<'_, '_> {
     fn source(&self) -> &str {
-        &self.request.source.session
+        &self.source.session
     }
 
     fn target(&self) -> &Destination {
-        &self.request.destination
+        self.target
     }
 
     fn identity(&self) -> [Value; 2] {
@@ -400,7 +430,7 @@ impl Chat<'_, '_> {
                     insert(tx, "compartment_chunk_embeddings", &format!(
                         "session_id,harness,compartment_id,project_path,start_ordinal,end_ordinal,{DATA}"
                     ), self.identity().into_iter().chain([
-                         target_parent.into(), self.request.project_id.clone().into(), start.into(), end.into(),
+                         target_parent.into(), self.project.unwrap_or_default().to_owned().into(), start.into(), end.into(),
                     ]), data)?;
                     Ok(())
                 },
@@ -564,7 +594,7 @@ impl Chat<'_, '_> {
                             "session_id,harness,project_path,anchor_ordinal,anchor_block_id,{DATA}"
                         ),
                         self.identity().into_iter().chain([
-                            self.request.project_id.clone().into(),
+                            self.project.map(str::to_owned).into(),
                             mapped_ordinal.into(),
                             mapped_block.into(),
                         ]),
