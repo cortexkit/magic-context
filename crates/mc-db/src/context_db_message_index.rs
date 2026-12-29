@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::context_migrations::storage_names_121::{CLEANUP_DONE, DEFERRED, DEFERRED_END, SCAN};
-use crate::storage_name::StorageId;
+use crate::storage_name::{StorageId, StorageName};
 
 pub const SCANNED: &str = "scanned";
 
@@ -29,29 +29,85 @@ struct Rebuilds {
     newest: u64,
     forgotten_through: u64,
     recent: VecDeque<(StorageId, u64)>,
+    unmixed: VecDeque<(StorageName, u64)>,
+    replaced: u64,
+}
+
+impl Rebuilds {
+    fn epoch(&self, id: &StorageId) -> u64 {
+        self.recent
+            .iter()
+            .find(|(rebuilt, _)| rebuilt == id)
+            .map_or(self.forgotten_through, |(_, epoch)| *epoch)
+    }
 }
 
 impl IndexGeneration {
-    /// App ownership checks survive ordinary appends, but not a rebuild of
-    /// the index from the runner's history.
-    pub fn rebuild_epoch(&self, id: &StorageId) -> u64 {
-        let rebuilds = self
-            .rebuilds
+    fn rebuilds(&self) -> std::sync::MutexGuard<'_, Rebuilds> {
+        self.rebuilds
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take this before a snapshot begins, and give it to
+    /// [`Self::mixed_owners`] for the checks made in that snapshot.
+    pub fn owners_epoch(&self) -> u64 {
+        self.rebuilds().newest
+    }
+
+    /// Whether another harness's rows stand under the chat's name. `read`
+    /// answers it by reading every row of the chat, which takes a quarter of
+    /// a second in a chat of 400,000 messages. A guarded writer can't mix the
+    /// rows of two harnesses, so a check that found none is remembered until
+    /// the rows are rebuilt or replaced.
+    pub fn mixed_owners(
+        &self,
+        name: &StorageName,
+        epoch: u64,
+        read: impl FnOnce() -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<bool> {
+        const REMEMBERED: usize = 256;
+        {
+            let rebuilds = self.rebuilds();
+            let rebuilt = rebuilds.epoch(name.id());
+            if rebuilds
+                .unmixed
+                .iter()
+                .any(|(unmixed, checked)| unmixed == name && *checked >= rebuilt)
+            {
+                return Ok(false);
+            }
+        }
+        if read()? {
+            return Ok(true);
+        }
+        let mut rebuilds = self.rebuilds();
+        // A snapshot from before a rebuild or an install says nothing about
+        // the rows that stand there now.
+        if epoch >= rebuilds.epoch(name.id()) && epoch >= rebuilds.replaced {
+            rebuilds.unmixed.retain(|(unmixed, _)| unmixed != name);
+            if rebuilds.unmixed.len() == REMEMBERED {
+                rebuilds.unmixed.pop_front();
+            }
+            rebuilds.unmixed.push_back((name.clone(), epoch));
+        }
+        Ok(false)
+    }
+
+    /// An install can replace a chat's rows without the guard of an ordinary
+    /// write.
+    pub fn forget_owners(&self, session: &str) {
+        let mut rebuilds = self.rebuilds();
+        rebuilds.newest += 1;
+        rebuilds.replaced = rebuilds.newest;
         rebuilds
-            .recent
-            .iter()
-            .find(|(rebuilt, _)| rebuilt == id)
-            .map_or(rebuilds.forgotten_through, |(_, epoch)| *epoch)
+            .unmixed
+            .retain(|(name, _)| name.chat() != session && name.session() != session);
     }
 
     pub fn note_rebuild(&self, id: &StorageId) {
         const RECENT_REBUILDS: usize = 256;
-        let mut rebuilds = self
-            .rebuilds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rebuilds = self.rebuilds();
         rebuilds.recent.retain(|(rebuilt, _)| rebuilt != id);
         if rebuilds.recent.len() == RECENT_REBUILDS {
             // A reader may still hold a check from before an evicted rebuild.
@@ -138,6 +194,7 @@ pub struct Coverage {
     generation: Option<u64>,
     proof: Option<Proof>,
     scans: u64,
+    owners: Option<(Arc<IndexGeneration>, u64)>,
 }
 
 struct Proof {
@@ -156,6 +213,25 @@ enum Incomplete {
 impl Coverage {
     pub fn for_snapshot(&mut self, generation: u64) {
         self.generation = Some(generation);
+    }
+
+    /// Remember this snapshot's owner checks in `index`. `epoch` is its
+    /// [`IndexGeneration::owners_epoch`] from before the snapshot began.
+    pub fn remember_owners(&mut self, index: &Arc<IndexGeneration>, epoch: u64) {
+        self.owners = Some((Arc::clone(index), epoch));
+    }
+
+    /// [`IndexGeneration::mixed_owners`], or a plain `read` for a snapshot
+    /// without an index.
+    pub fn mixed_owners(
+        &self,
+        name: &StorageName,
+        read: impl FnOnce() -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<bool> {
+        match &self.owners {
+            Some((index, epoch)) => index.mixed_owners(name, *epoch, read),
+            None => read(),
+        }
     }
 
     /// Whether every full-text row stored under `id` has its rowid in the map.

@@ -1507,6 +1507,7 @@ impl ContextDb {
         wanted: readers::Wanted<'_>,
     ) -> Option<readers::Lease> {
         let (conn, coverage) = lease.parts();
+        let epoch = self.message_index.owners_epoch();
         let (generation, began) = self
             .message_index
             .snapshot(|| !wanted.is_over() && begin_read(conn));
@@ -1518,6 +1519,7 @@ impl ContextDb {
             return None;
         }
         coverage.for_snapshot(generation);
+        coverage.remember_owners(&self.message_index, epoch);
         Some(lease)
     }
 

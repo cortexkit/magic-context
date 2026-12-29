@@ -88,7 +88,6 @@ fn replica_of(s: Snapshot, context: Option<Connection>) -> Replica {
         packs: Arc::default(),
         message_index: None,
         message_coverage: Default::default(),
-        search_owners: Default::default(),
         watches: watch::Hub::new(),
         summarizers: Default::default(),
         heads: HashMap::new(),

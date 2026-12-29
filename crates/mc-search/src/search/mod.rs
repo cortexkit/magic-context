@@ -1007,12 +1007,13 @@ pub fn read_message_words(
         dates: request.dates,
         visible: None,
     };
+    let name = message_name(conn, coverage, scope)?;
     read_words(
         conn,
         coverage,
         scope,
         &wanted,
-        message_name(conn, scope)?,
+        name,
         true,
         reranked,
         stamps,
@@ -1036,7 +1037,11 @@ impl MessageName {
     }
 }
 
-fn message_name(conn: &Connection, scope: &Scope) -> Result<MessageName, String> {
+fn message_name(
+    conn: &Connection,
+    coverage: &messages::Coverage,
+    scope: &Scope,
+) -> Result<MessageName, String> {
     // The chat's messages may be stored under an earlier name of it. A
     // name the chat left has no messages of its own.
     let read = || -> rusqlite::Result<_> {
@@ -1045,7 +1050,7 @@ fn message_name(conn: &Connection, scope: &Scope) -> Result<MessageName, String>
         };
         let owner = messages::index_owner(conn, name.chat())?;
         if messages::other_owner(conn, scope.harness, &name, owner.as_deref())?
-            || messages::mixed_sources(conn, &name)?
+            || coverage.mixed_owners(&name, || messages::mixed_sources(conn, &name))?
         {
             return Ok(MessageName::Ambiguous);
         }
@@ -1266,7 +1271,7 @@ fn collect(
     let mut fused_history = Vec::new();
     let mut deferred = None;
     if active("message") {
-        let name = message_name(conn, scope)?;
+        let name = message_name(conn, coverage, scope)?;
         diagnostics.message_index_ambiguous = explicit && name == MessageName::Ambiguous;
         let words = if ahead.is_none() {
             Some(load_words(coverage, name.clone(), stamps)?)

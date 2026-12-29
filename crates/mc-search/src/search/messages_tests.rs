@@ -703,6 +703,36 @@ fn a_session_with_nothing_indexed_reads_no_messages() {
 }
 
 #[test]
+fn searches_of_one_chat_read_its_owners_once_across_connections() {
+    let store = Store::new();
+    let db = &store._db;
+    let seen = std::collections::BTreeMap::new();
+    let input = serde_json::json!({"query": "how does the store embed memories"});
+    let owner_reads = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        db.with_keeper_search_reader_until(deadline, |conn, coverage| {
+            let work = crate::sql_work::SqlWork::watch(conn);
+            super::super::prepare(conn, coverage, &scope("mapped", &seen), &input, None).unwrap();
+            work.take()
+                .running("FROM message_history_source WHERE session_id")
+        })
+        .unwrap()
+    };
+    assert_eq!(owner_reads(), 1);
+    assert_eq!(owner_reads(), 0);
+    db.with_search_reader(|conn, coverage| {
+        coverage
+            .mixed_owners(&StorageName::own("mock", "mapped"), || {
+                panic!("the other connection's check was forgotten")
+            })
+            .unwrap();
+        assert!(!super::mixed_sources(conn, &StorageName::own("mock", "mapped")).unwrap());
+    });
+    db.message_index.forget_owners("mapped");
+    assert_eq!(owner_reads(), 1);
+}
+
+#[test]
 fn an_unrelated_memory_retrieval_commit_does_not_rescan_message_coverage() {
     let store = Store::new();
     let db = &store._db;

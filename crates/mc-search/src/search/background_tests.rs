@@ -1121,18 +1121,65 @@ async fn restart_finishes_a_failed_chunked_revert_from_its_durable_dirty_floor()
 }
 
 #[test]
-fn evicting_a_rebuild_record_does_not_revive_an_older_ownership_check() {
-    use crate::storage_name::StorageId;
+fn an_owner_check_is_remembered_until_the_chats_rows_are_rebuilt_or_replaced() {
+    use crate::storage_name::{StorageId, StorageName};
     let index = super::super::messages::IndexGeneration::default();
-    let rebuilt = StorageId::own("first");
-    let before = index.rebuild_epoch(&rebuilt);
-    index.note_rebuild(&rebuilt);
-    let rebuilt_epoch = index.rebuild_epoch(&rebuilt);
+    let chat = StorageName::own("mock", "chat");
+    // Whether the check had to read the rows, made in a snapshot from `epoch`.
+    let read_at = |epoch, mixed| {
+        let mut read = false;
+        let answer = index
+            .mixed_owners(&chat, epoch, || {
+                read = true;
+                Ok(mixed)
+            })
+            .unwrap();
+        (read, answer)
+    };
+    let read = |mixed| read_at(index.owners_epoch(), mixed);
+
+    assert_eq!(read(true), (true, true));
+    assert_eq!(
+        read(false),
+        (true, false),
+        "a mixed chat is looked at again"
+    );
+    assert_eq!(read(true), (false, false));
+    index.note_rebuild(&StorageId::own("other"));
+    index.forget_owners("other");
+    assert_eq!(read(true), (false, false), "another chat changed");
+
+    let before = index.owners_epoch();
+    index.note_rebuild(chat.id());
+    assert_eq!(read_at(before, false), (true, false));
+    assert_eq!(
+        read(false),
+        (true, false),
+        "a snapshot from before the rebuild proves nothing"
+    );
+    let before = index.owners_epoch();
+    index.forget_owners("chat");
+    assert_eq!(read_at(before, false), (true, false));
+    assert_eq!(
+        read(false),
+        (true, false),
+        "a snapshot from before the install proves nothing"
+    );
+    assert_eq!(read(true), (false, false));
+
+    // The list of rebuilds is limited, and so is the list of checks.
+    index.note_rebuild(chat.id());
     for number in 0..300 {
         index.note_rebuild(&StorageId::own(&format!("other-{number}")));
     }
-    assert!(rebuilt_epoch > before);
-    assert!(index.rebuild_epoch(&rebuilt) > rebuilt_epoch);
+    assert_eq!(read(false), (true, false), "the evicted rebuild counts");
+    for number in 0..300 {
+        let other = StorageName::own("mock", &format!("other-{number}"));
+        index
+            .mixed_owners(&other, index.owners_epoch(), || Ok(false))
+            .unwrap();
+    }
+    assert_eq!(read(false), (true, false), "the oldest check made room");
 }
 
 #[test]
@@ -1156,10 +1203,7 @@ fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
             super::Progress::Indexed(true)
         ));
     });
-    assert_eq!(
-        index.rebuild_epoch(&crate::storage_name::StorageId::own("chat")),
-        2
-    );
+    assert_eq!(index.owners_epoch(), 2, "each step counts as a rebuild");
     let rowid: i64 = conn
         .query_row("SELECT rowid FROM message_history_fts", [], |r| r.get(0))
         .unwrap();

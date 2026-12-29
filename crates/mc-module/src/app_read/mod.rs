@@ -533,7 +533,6 @@ struct Replica {
     packs: Arc<crate::memory_profile::Loader>,
     message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
     message_coverage: std::cell::RefCell<crate::search::messages::Coverage>,
-    search_owners: std::cell::RefCell<search::CheckedOwners>,
     watches: watch::Hub,
     summarizers: summarizer::Tracker,
     heads: HashMap<SessionRef, head::ReadState>,
@@ -581,7 +580,6 @@ impl AppRead {
                     packs,
                     message_index,
                     message_coverage: Default::default(),
-                    search_owners: Default::default(),
                     watches: watch::Hub::new(),
                     summarizers: Default::default(),
                     heads: HashMap::new(),
@@ -1005,7 +1003,7 @@ impl Replica {
     /// read that passes the gate must not use that projection. Watchers are
     /// told it changed so they read it again.
     fn forget_session(&mut self, key: &SessionRef, scope: ForgetScope) {
-        self.search_owners.get_mut().forget(&key.session);
+        self.forget_owners(&key.session);
         let matches = |other: &SessionRef| {
             if scope == ForgetScope::Runner {
                 other == key
@@ -1057,6 +1055,12 @@ impl Replica {
         }
     }
 
+    fn forget_owners(&self, session: &str) {
+        if let Some(index) = &self.message_index {
+            index.forget_owners(session);
+        }
+    }
+
     /// The module installed the session's rows in `mc.db` (and, for some
     /// installs, `sessions.db`), so it is known from now on, although no
     /// Setup has given it a projection yet. Until one does, its summaries
@@ -1065,7 +1069,7 @@ impl Replica {
     /// session's `sessions.db` rows, so `sessions.db` alone would not name
     /// it; after a restart the module names it again from the move journal.
     fn installed(&mut self, key: SessionRef) {
-        self.search_owners.get_mut().forget(&key.session);
+        self.forget_owners(&key.session);
         if self.known.insert(key.clone()) {
             // A watch may already name the session: its reads now answer.
             self.watches.changed(key);
