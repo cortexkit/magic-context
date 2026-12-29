@@ -1,6 +1,6 @@
 name: CI (macOS native)
 
-# The module's tests on a native macOS arm64 runner. They live in their own
+# The module's tests on native Apple silicon and Intel runners. They live in their own
 # workflow because GitHub's standard macOS runner (3 cores, 7 GB) needs well
 # over an hour to compile the mc-module test binaries. Keeping it separate
 # lets Linux CI report earlier. scripts/ci-gate.py still requires this workflow
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: Test release features natively
-        env:
+        env: &native-test-profile
           # GitHub's Mac has 7 GB of memory. Optimizing this crate's tests, and
           # writing line tables for them, takes more, and the compiler then
           # spends two hours swapping. Without both, the whole job takes 63
@@ -39,3 +39,28 @@ jobs:
           CARGO_PROFILE_CI_TEST_DEBUG: "0"
           CARGO_PROFILE_CI_TEST_OPT_LEVEL: "0"
         run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-apple-darwin
+
+  rust-mc-module-macos-x64:
+    name: Rust (mc-module native macOS x64)
+    runs-on: macos-15-intel
+    # The Intel runner takes about twice as long as the Apple silicon runner.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Check the Intel macOS Rust standard library
+        # Check the toolchain rustup selects from the checkout, not just the
+        # one the setup action installed.
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          rustup target add x86_64-apple-darwin
+          installed=$(rustup target list --installed)
+          printf '%s\n' "$installed"
+          if ! grep -Fxq x86_64-apple-darwin <<< "$installed"; then
+            echo '::error::The Rust toolchain active in this checkout lacks x86_64-apple-darwin; cannot test ck-mc on Intel macOS'
+            exit 1
+          fi
+      - name: Test release features natively
+        env: *native-test-profile
+        run: bash scripts/ci/rust-mc-module-native-test.sh x86_64-apple-darwin

@@ -19,8 +19,9 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from check_windows_imports import check_imports, msvc_dumpbin
 
 
-MACOS_TARGET = "darwin-arm64"
-TARGETS = (MACOS_TARGET, "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+MACOS_TARGETS = ("darwin-arm64", "darwin-x64")
+TARGETS = (*MACOS_TARGETS, "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+MACOS_CPUS = {"arm64": 0x0100000C, "x64": 0x01000007}
 WINDOWS_MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 BIN = "ck-mc"
 NOTICES = "THIRD-PARTY-NOTICES.md"
@@ -176,7 +177,7 @@ def require_names(actual, expected):
 
 
 def pack(source, directory, target):
-    if target == MACOS_TARGET:
+    if target in MACOS_TARGETS:
         raise ValueError("use macos-module-app to package the signed macOS app")
     directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(directory / filename(target), "x", ZIP_DEFLATED) as archive:
@@ -241,6 +242,29 @@ def check_windows_program(program, arch):
     check_imports(program, msvc_dumpbin(arch))
 
 
+def check_macos_program(program, arch):
+    # Rosetta can start an Intel program on Apple silicon, so launching it
+    # does not prove that the ZIP carries the single architecture it advertises.
+    with program.open("rb") as source:
+        header = source.read(32)
+    if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+        raise ValueError(f"{program}: expected a single-architecture 64-bit Mach-O header")
+    if int.from_bytes(header[4:8], "little") != MACOS_CPUS[arch]:
+        raise ValueError(f"{program}: Mach-O CPU does not match {arch}")
+
+    # A runner can have Homebrew libraries that a customer's Mac does not have.
+    listing = subprocess.check_output(["otool", "-L", str(program)], text=True, timeout=15).splitlines()
+    if len(listing) < 2 or listing[0] != f"{program}:":
+        raise ValueError(f"{program}: otool did not list the Mach-O dependencies")
+    for line in listing[1:]:
+        library, marker, versions = line.strip().rpartition(" (compatibility version ")
+        if not library or not marker or not versions.endswith(")"):
+            raise ValueError(f"{program}: unexpected otool dependency line: {line!r}")
+        if (not library.startswith(("/usr/lib/", "/System/Library/"))
+                or ".." in PurePosixPath(library).parts):
+            raise ValueError(f"{program}: non-system macOS library: {library}")
+
+
 def unpack_macos_app(archive, scratch):
     entries = archive.infolist()
     # ZIP writers may omit explicit directory entries for the allowed files.
@@ -290,10 +314,12 @@ def verify_target(directory, target, version, revision):
     expected = version_line(version, revision)
     path = directory / filename(target)
     # macOS can delay the first launch of a program in its default TMPDIR.
-    tmp = "/tmp" if target == MACOS_TARGET and sys.platform == "darwin" else None
+    macos = target in MACOS_TARGETS
+    tmp = "/tmp" if macos and sys.platform == "darwin" else None
     with ZipFile(path) as archive, tempfile.TemporaryDirectory(prefix="ck-mc-probe-", dir=tmp) as scratch:
-        if target == MACOS_TARGET:
+        if macos:
             program = unpack_macos_app(archive, Path(scratch))
+            check_macos_program(program, target.removeprefix("darwin-"))
         else:
             program = unpack_program(archive, path, Path(scratch), target)
         if target.startswith("windows-"):
