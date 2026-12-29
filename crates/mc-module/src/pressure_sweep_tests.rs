@@ -86,6 +86,54 @@ fn a_second_accepted_view_in_the_same_stay_leaves_marked_tools_and_the_mark() {
     assert_eq!(session.reclaim_bookmark, 8);
 }
 
+#[tokio::test]
+async fn a_late_refusal_cannot_restore_the_stay_that_a_lower_reading_ended() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(tools(1, 8));
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    session.conditions.last_prompt_tokens = Some(HIGH);
+    assert!(session.build(&settings, None, false, None).0.is_none());
+    assert_eq!(session.reclaim_bookmark, 8);
+
+    session.queued.insert(tool_key(1));
+    let offered = session.build(&settings, None, false, None).0.unwrap();
+    assert_eq!(session.next_covered, [tool_key(1)]);
+    let version = offered.version;
+    assert!(session.publish(&client, offered).await);
+    assert!(session.unconfirmed[0].before.swept_this_stay);
+
+    // The runner still applies no view, and reports a different prompt size
+    // without a view version. This reading counts without confirming the offer.
+    let mut lower = notice(&session, 1, session.index.cursor());
+    lower.conditions.last_prompt_tokens = Some(LOW);
+    lower.conditions.last_prompt_view = None;
+    session.notice(&client, &settings, lower).await;
+    assert!(!session.reading_stale);
+    assert!(!session.swept_this_stay);
+    assert_eq!(session.unconfirmed[0].view.version, version);
+
+    let mut crossing = notice(&session, 2, session.index.cursor());
+    crossing.conditions.last_prompt_tokens = Some(HIGH);
+    crossing.conditions.last_prompt_view = Some(0);
+    crossing.events.push(Event::ViewRefused {
+        version,
+        refusal: ViewRefusal::StalePart {
+            mid: "tool-1".into(),
+            part: "p".into(),
+        },
+    });
+    session.notice(&client, &settings, crossing).await;
+    assert!(
+        client
+            .offered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|view| { view.version > version && view_edits_message(view, "tool-2") }),
+        "the late refusal must not prevent the new stay from sweeping a marked result"
+    );
+}
+
 #[test]
 fn below_threshold_a_summary_model_ride_and_flush_leave_tools_and_mark_alone() {
     use super::head_bytes_tests::{add_summary, head};
@@ -341,6 +389,63 @@ async fn a_ride_makes_keep_due_only_until_a_current_low_notice() {
         assert_eq!(keep_requests(&client), expected);
         assert_eq!(session.keep_due.is_some(), tokens == HIGH);
     }
+}
+
+#[tokio::test]
+async fn a_keep_request_waits_for_the_runner_to_take_an_unanswered_offer() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(tools(1, 5));
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    session.queued.insert(tool_key(1));
+    *client.lose_apply_answers.lock().unwrap() = 1;
+
+    reading(&mut session, &client, &settings, HIGH).await;
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+    assert!(session.reoffer_pending);
+    assert!(session.keep_due.is_some());
+    assert_eq!(
+        keep_requests(&client),
+        0,
+        "the runner has not taken the offer yet"
+    );
+
+    // The next notice reports that the runner did apply the unanswered offer.
+    reading(&mut session, &client, &settings, HIGH).await;
+    assert!(!session.reoffer_pending);
+    assert_eq!(keep_requests(&client), 1);
+}
+
+#[tokio::test]
+async fn a_due_keep_request_waits_for_current_pressure_after_a_stale_low_reading() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend(tools(1, 5));
+    *client.entries.lock().unwrap() = session.index.entries().to_vec();
+    session.queued.insert(tool_key(1));
+    let mut conditions = session.conditions.clone();
+    conditions.last_prompt_tokens = Some(HIGH);
+    let ride = RideRequest::new(vec![RideCause::ModelChange], HIGH, conditions);
+    let view = session.ride(&settings, &ride).unwrap();
+    let due = session.keep_due;
+    assert!(due.is_some());
+
+    // The report confirms the ride's view, but a smaller measurement from
+    // before that view neither ends the stay nor confirms current pressure.
+    let mut stale = notice(&session, 1, session.index.cursor());
+    stale.applied_view = Some(view.applied());
+    stale.conditions.last_prompt_view = Some(0);
+    stale.conditions.last_prompt_tokens = Some(LOW);
+    session.notice(&client, &settings, stale).await;
+    assert!(session.reading_stale);
+    assert!(!session.reoffer_pending);
+    assert_eq!(session.keep_due, due);
+    assert_eq!(
+        keep_requests(&client),
+        0,
+        "a pending question is not evidence of pressure"
+    );
+
+    reading(&mut session, &client, &settings, HIGH).await;
+    assert_eq!(keep_requests(&client), 1);
 }
 
 #[test]
