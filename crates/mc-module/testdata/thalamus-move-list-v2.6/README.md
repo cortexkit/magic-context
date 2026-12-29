@@ -1,6 +1,6 @@
 # Move lists of version 2
 
-The lists a switch between harnesses writes when the chat's closed messages stay in sealed files (compaction contract W5.9). Each file is the list's bytes as `harness_move.list_page` serves them. All chats are synthetic: test text, a one-pixel picture, made-up ids and times.
+Each file contains the exact list that `harness_move.list_page` serves when a chat changes harnesses and its older messages stay in sealed files. The chats use test text, a one-pixel picture and made-up IDs and times.
 
 | File | The chat moves |
 |---|---|
@@ -37,4 +37,4 @@ Antigravity numbers its steps from 0 in every conversation. A chat can go there 
 
 The model and its limits are the test's, the same in all four files. Every message has the time at which the source's runner recorded it, also at Claude Code, whose session file dates each message that isn't a reply by the request that first carried it.
 
-`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format or of a file gets a new folder. Against v2.4 only the pictures of tool results at Antigravity changed, in the two files that move a chat there.
+`harness_move_lists_match_the_published_samples` checks the files. `SHA256SUMS` pins them. A change of the format or of a file gets a new folder. Compared with v2.5, only the destination message IDs in the move to Claude Code changed. When earlier messages stay in sealed files, each ID based on a content hash ends in `.m` and the journal’s UUID without hyphens. This keeps identical replies on separate visits to Claude Code distinct.
