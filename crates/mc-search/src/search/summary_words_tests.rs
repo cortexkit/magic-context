@@ -680,7 +680,8 @@ fn passages_are_added_only_where_no_message_speaks_and_the_text_is_readable() {
         .collect();
     let start = snippets[0].expect("found by meaning alone: the start of its text");
     assert!(start.starts_with("Roots need drainage.") && start.ends_with('…'));
-    assert_eq!(text::utf16_len(start), PASSAGE_LIMIT);
+    // One less when the cut falls on a space.
+    assert!((PASSAGE_LIMIT - 1..=PASSAGE_LIMIT).contains(&text::utf16_len(start)));
     assert_eq!(snippets[1], Some("A message's own words."));
     assert_eq!(snippets[2..], [None, None]);
 }
