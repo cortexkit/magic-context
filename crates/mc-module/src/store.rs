@@ -1209,6 +1209,28 @@ impl Store {
         found.map_err(|error: rusqlite::Error| error.to_string())
     }
 
+    /// List possible ids using the same tables as the retirement holder check.
+    pub(crate) fn known_chat_ids(
+        &self,
+        harness: &str,
+        after: &str,
+    ) -> rusqlite::Result<BTreeSet<String>> {
+        let conn = self.lock();
+        let mut ids = BTreeSet::new();
+        for table in session_tables(&conn)? {
+            let table = crate::move_batches::quoted(&table);
+            let sql =
+                format!("SELECT DISTINCT session FROM {table} WHERE harness=?1 AND session>?2");
+            for id in conn
+                .prepare_cached(&sql)?
+                .query_map(params![harness, after], |row| row.get::<_, String>(0))?
+            {
+                ids.insert(id?);
+            }
+        }
+        Ok(ids)
+    }
+
     /// The state saved for `key`, `None` only when the store has no row of
     /// it. Whoever saves the chat's state later must have started from this
     /// answer, or from [`Self::restore_state`]'s.

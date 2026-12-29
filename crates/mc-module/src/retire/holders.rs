@@ -30,6 +30,10 @@ use crate::agent_data::journal::Import;
 use crate::move_batches::quoted;
 use crate::storage_name;
 
+#[path = "holders_inventory.rs"]
+mod inventory;
+pub(crate) use inventory::chat_ids as context_chat_ids;
+
 /// Every holder of one chat id found on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Holders {

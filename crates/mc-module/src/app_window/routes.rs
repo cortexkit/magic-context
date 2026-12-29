@@ -11,9 +11,12 @@ use std::{collections::HashMap, sync::Mutex};
 use subc_protocol::Principal;
 
 const STATUS: &str = "chat.status";
+const KNOWN: &str = "chat.known";
+use crate::module::chat_erase::KnownRequest;
 
 #[derive(Clone)]
 struct PersonalRoute {
+    harness: String,
     chat: Option<SessionRef>,
     project: Option<String>,
 }
@@ -129,7 +132,7 @@ impl Handler {
             .get(&channel)
             .map(|(_, owner)| owner.clone());
         let answer = match (method, route) {
-            (Some(STATUS), None) => Err(forbidden()),
+            (Some(STATUS | KNOWN), None) => Err(forbidden()),
             (_, None) => return None,
             (Some(method), Some(route)) => self.window_answer(method, route, body).await,
             (None, Some(_)) => Err(crate::app_read::invalid("request")),
@@ -150,6 +153,14 @@ impl Handler {
             (STATUS, Some(key)) => {
                 crate::app_read::object(&params, &[])?;
                 self.module.app_read().chat_status(key).await
+            }
+            (KNOWN, None) => {
+                let request: KnownRequest =
+                    wire::params(params).map_err(|_| crate::app_read::invalid("params"))?;
+                if !request.for_harness(&route.harness) {
+                    return Err(forbidden());
+                }
+                self.module.known_chats(request).await
             }
             ("commands.preview" | "commands.run", Some(key)) => {
                 let request = window_command(method, params, key, route.project)?;

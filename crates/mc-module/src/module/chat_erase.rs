@@ -14,6 +14,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+#[path = "../app_window/known.rs"]
+mod personal;
+pub(crate) use personal::KnownRequest;
+
 pub(crate) const METHOD: &str = "chat.erase";
 /// The capability claim saying `chat.erase` accepts worker and reader chats,
 /// not only quick-session chats. Claims use the daemon's `<name>/v<N>`
@@ -32,6 +36,17 @@ const DISCARD_AGAIN_AFTER: [Duration; 3] = [
 pub(crate) struct Request {
     harness: String,
     session: String,
+}
+
+impl Request {
+    fn validate(&self) -> Result<(), Refusal> {
+        for (field, value) in [("harness", &self.harness), ("session", &self.session)] {
+            if value.trim().is_empty() {
+                return Err(Refusal::invalid_params(field, format!("{field} is empty")));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn chat_live() -> Refusal {
@@ -119,6 +134,9 @@ struct Evidence {
     other: Option<String>,
     runners: BTreeSet<String>,
     stamp: Option<rows::Stamp>,
+    fonso: bool,
+    side: bool,
+    local_state: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,6 +163,7 @@ impl Evidence {
     }
 
     fn preset(&mut self, preset: Option<Preset>, origin: String) {
+        self.side |= matches!(preset, Some(Preset::Worker | Preset::Reader));
         let kind = preset
             .filter(|preset| matches!(preset, Preset::Session | Preset::Worker | Preset::Reader))
             .map(Kind::Preset);
@@ -443,18 +462,22 @@ impl<C: RunnerClient + Router> Module<C> {
     }
 
     pub(crate) async fn erase_chat(&self, request: Request) -> Result<Value, Refusal> {
-        for (field, value) in [("harness", &request.harness), ("session", &request.session)] {
-            if value.trim().is_empty() {
-                return Err(Refusal::invalid_params(field, format!("{field} is empty")));
-            }
-        }
+        self.erase_for(request, None).await
+    }
+
+    async fn erase_for(
+        &self,
+        request: Request,
+        personal: Option<personal::Proof>,
+    ) -> Result<Value, Refusal> {
+        request.validate()?;
         let module = self.clone();
         let (reply, answer) = oneshot::channel();
         // Keep the hold until a blocked worker really stops, even when the
         // caller's wait expires. Otherwise a retry could miss that worker:
         // retire removes it from the registry before waiting for it.
         tokio::spawn(async move {
-            let result = module.erase_held(request, &reply).await;
+            let result = module.erase_held(request, personal, &reply).await;
             let _ = reply.send(result);
         });
         match tokio::time::timeout(WAIT, answer).await {
@@ -483,12 +506,22 @@ impl<C: RunnerClient + Router> Module<C> {
             gate,
             session: request.session.clone(),
         };
+        let evidence = self.live_erase_evidence(request, &setups)?;
+        Ok(Begin::Held(hold, evidence))
+    }
+
+    fn live_erase_evidence(
+        &self,
+        request: &Request,
+        setups: &HashMap<SessionRef, SetUp>,
+    ) -> Result<Evidence, Refusal> {
         let mut evidence = Evidence::default();
         for (key, setup) in setups
             .iter()
             .filter(|(key, _)| key.session == request.session)
         {
             evidence.owner(request, &key.runner, &key.harness)?;
+            evidence.local_state = true;
             evidence.preset(
                 Some(setup.preset),
                 format!("live {key:?} ({})", setup.preset.as_str()),
@@ -497,8 +530,9 @@ impl<C: RunnerClient + Router> Module<C> {
         let workers = self.inner.workers.lock().expect("worker map");
         for key in workers.keys().filter(|key| key.session == request.session) {
             evidence.owner(request, &key.runner, &key.harness)?;
+            evidence.local_state = true;
         }
-        Ok(Begin::Held(hold, evidence))
+        Ok(evidence)
     }
 
     /// Answer the erase of a chat whose id a retire closed, from what the
@@ -533,9 +567,12 @@ impl<C: RunnerClient + Router> Module<C> {
     async fn erase_held(
         &self,
         request: Request,
+        personal: Option<personal::Proof>,
         reply: &oneshot::Sender<Result<Value, Refusal>>,
     ) -> Result<Value, Refusal> {
+        let absent = || Ok(json!({"erased": false, "reason": "absent"}));
         let (_hold, mut evidence) = match self.begin_erase(&request)? {
+            Begin::Closed if personal.is_some() => return absent(),
             Begin::Closed => return self.erase_closed(&request).await,
             Begin::Held(hold, evidence) => (hold, evidence),
         };
@@ -556,9 +593,9 @@ impl<C: RunnerClient + Router> Module<C> {
             .await
             .map_err(unavailable)?;
         saved_evidence(&host, &request, &earlier, &mut evidence)?;
-        read_context_evidence(&host, &request, &mut evidence).await?;
-        if !evidence.approved(&request)? {
-            return Ok(json!({"erased": false, "reason": "absent"}));
+        read_context_evidence(&host, &request, &mut evidence, personal.is_some()).await?;
+        if !eligible(&host, &request, &evidence, personal).await? {
+            return absent();
         }
         if reply.is_closed() {
             return Err(chat_live());
@@ -572,8 +609,10 @@ impl<C: RunnerClient + Router> Module<C> {
         // A worker might have checkpointed while it stopped. Enumerate the
         // saved rows again, both to check their preset and to erase them.
         let keys = saved_evidence(&host, &request, &earlier, &mut evidence)?;
-        read_context_evidence(&host, &request, &mut evidence).await?;
-        evidence.approved(&request)?;
+        read_context_evidence(&host, &request, &mut evidence, personal.is_some()).await?;
+        if !eligible(&host, &request, &evidence, personal).await? {
+            return absent();
+        }
         // While the chat's rows and move records still prove what is to be
         // erased, so that a failure here is tried again.
         host.remove_kept_files(None, &request.session)
@@ -624,6 +663,19 @@ impl<C: RunnerClient + Router> Module<C> {
             }
             retire.discard_pending().await;
         });
+    }
+}
+
+async fn eligible(
+    host: &retire::ModuleHost,
+    request: &Request,
+    evidence: &Evidence,
+    proof: Option<personal::Proof>,
+) -> Result<bool, Refusal> {
+    if let Some(proof) = proof {
+        personal::eligible(host, request, evidence, proof).await
+    } else {
+        evidence.approved(request)
     }
 }
 
@@ -732,16 +784,19 @@ fn saved_evidence(
 ) -> Result<Vec<(String, String)>, Refusal> {
     let mut keys = host.holders(&request.session).map_err(unavailable)?;
     keys.retain(|(_, held)| !is_earlier(earlier, held, &request.session));
+    evidence.local_state |= !keys.is_empty();
     if let Some(store) = &host.store {
         for (runner, harness) in &keys {
             evidence.owner(request, runner, harness)?;
             let key = SessionRef::new(runner.clone(), harness.clone(), request.session.clone());
-            if let Some(name) = store
-                .peek_state(&key)
-                .map_err(unavailable)?
-                .and_then(|state| state.preset)
-            {
-                evidence.preset(Preset::parse(&name), format!("saved {key:?} ({name})"));
+            if let Some(state) = store.peek_state(&key).map_err(unavailable)? {
+                evidence.fonso |= state
+                    .setup_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.agent_id.is_some());
+                if let Some(name) = state.preset {
+                    evidence.preset(Preset::parse(&name), format!("saved {key:?} ({name})"));
+                }
             }
         }
     }
@@ -752,6 +807,7 @@ async fn read_context_evidence(
     host: &retire::ModuleHost,
     request: &Request,
     evidence: &mut Evidence,
+    personal: bool,
 ) -> Result<(), Refusal> {
     let harnesses = retire::holders::context_harnesses(host, &request.session)
         .await
@@ -789,9 +845,14 @@ async fn read_context_evidence(
             Some(value) if value == HistorySource::Subagent.column_value() => Some(Kind::Subagent),
             _ => None,
         };
+        evidence.side |= kind == Some(Kind::Subagent);
         evidence.record(kind, format!("session_meta kind {value:?}"));
     }
-    evidence.record_stamps(request, stamps)?;
+    if personal {
+        evidence.fonso |= !stamps.is_empty();
+    } else {
+        evidence.record_stamps(request, stamps)?;
+    }
     evidence.exists |= indexed;
     Ok(())
 }
