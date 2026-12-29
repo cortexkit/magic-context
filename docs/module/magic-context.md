@@ -426,7 +426,7 @@ Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/provider`
 
-**Embedding provider.** Who embeds text: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
+**Embedding provider.** Who makes search by meaning possible: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
 
 Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you. Level: Advanced.
 
@@ -456,13 +456,13 @@ Default: not set. Set by: you. Level: Advanced.
 
 ### `/embedding/input_type`
 
-**Document input type.** The endpoint's input_type for documents; empty sends none.
+**Document input type.** What the endpoint is told a stored text is (`input_type`), for services that ask for it. Empty sends none.
 
 Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/query_input_type`
 
-**Query input type.** The endpoint's input_type for queries; empty sends none.
+**Query input type.** What the endpoint is told a search is (`input_type`), for services that ask for it. Empty sends none.
 
 Default: empty. Set by: you. Level: Expert.
 
@@ -510,7 +510,7 @@ Default: on. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/rerank/provider`
 
-**Reranking switched off by an older file.** `off` in a project's file from the 0.49 plugin turns reranking off there. New files use [`/rerank/enabled`](#/rerank/enabled), and the Settings screen doesn't show this key.
+**Reranking (older setting).** `off` in a project's file from the 0.49 plugin turns reranking off there. New files use [`/rerank/enabled`](#/rerank/enabled), and the Settings screen doesn't show this key.
 
 Default: on. Set by: a project. Level: Expert.
 
@@ -532,7 +532,7 @@ Default: `20`. Set by: you. Level: Expert.
 
 ### `/rerank_backend/provider`
 
-**Reranker provider.** Who reranks: the Local AI Engine (`synapse`), or a hosted /rerank endpoint.
+**Reranker provider.** Who sorts the results of a search by how well they fit: the Local AI Engine (`synapse`), or a hosted `/rerank` endpoint.
 
 Default: `"synapse"`. Values: `synapse`, `remote`. Set by: you. Level: Advanced.
 

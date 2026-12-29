@@ -1779,7 +1779,7 @@
             }
           ],
           "title": "Embedding provider",
-          "description": "Who embeds text: the Local AI Engine (synapse), an OpenAI-compatible endpoint, or off (search by words only).",
+          "description": "Who makes search by meaning possible: the Local AI Engine, an OpenAI-compatible endpoint, or off (search by words only).",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1910,7 +1910,7 @@
           "type": "string",
           "default": "",
           "title": "Document input type",
-          "description": "The endpoint's input_type for documents; empty sends none.",
+          "description": "What the endpoint is told a stored text is, for services that ask for it. Empty tells it nothing.",
           "x-ck-shown-when": {
             "setting": "/embedding/provider",
             "equals": "openai-compatible"
@@ -1925,7 +1925,7 @@
           "type": "string",
           "default": "",
           "title": "Query input type",
-          "description": "The endpoint's input_type for queries; empty sends none.",
+          "description": "What the endpoint is told a search is, for services that ask for it. Empty tells it nothing.",
           "x-ck-shown-when": {
             "setting": "/embedding/provider",
             "equals": "openai-compatible"
@@ -2195,8 +2195,8 @@
             "off"
           ],
           "default": "on",
-          "title": "Reranking switched off by an older file",
-          "description": "`off` in a project's file from the 0.49 plugin turns reranking off there. New files use `enabled`.",
+          "title": "Reranking (older setting)",
+          "description": "Off here means that searches in this project are not reranked, as when \"Enable search reranking\" is off.",
           "x-ck-hidden": true,
           "x-ck-level": "expert",
           "x-ck-apply": "live",
@@ -2273,7 +2273,7 @@
             }
           ],
           "title": "Reranker provider",
-          "description": "Who reranks: the Local AI Engine (synapse), or a hosted /rerank endpoint.",
+          "description": "Who sorts the results of a search by how well they fit: the Local AI Engine, or a hosted service.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
