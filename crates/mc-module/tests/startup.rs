@@ -456,7 +456,7 @@ fn needed_missing_or_unreadable_marks_leave_ahead_stores_untouched() {
         .contains("store_too_new:"));
 
     for sql in [
-        "UPDATE cortexkit_schema_needed SET version = version + 1",
+        "UPDATE cortexkit_schema_needed SET version = 1000",
         "UPDATE cortexkit_schema_needed SET version = 'unknown'",
         "DELETE FROM cortexkit_schema_needed",
         "DROP TABLE cortexkit_schema_needed",
