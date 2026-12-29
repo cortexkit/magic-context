@@ -133,8 +133,8 @@ fn messages_from_other_stretches_fill_the_places_freed_by_the_cap() {
 }
 
 #[test]
-fn a_full_busy_stretch_window_widens_to_fill_the_last_slot() {
-    let conn = busy_stretch(25, 40);
+fn the_local_window_can_fill_a_slot_behind_the_reranked_pool() {
+    let conn = busy_stretch(7, 40);
     let seen = BTreeMap::new();
     let scope = scope(&seen);
     let input = json!({"query":"lantern sweep", "sources":["message"], "limit":3});
@@ -150,16 +150,17 @@ fn a_full_busy_stretch_window_widens_to_fill_the_last_slot() {
 }
 
 #[test]
-fn two_wider_windows_are_enough_to_stop_looking_for_another_stretch() {
+fn a_busy_stretch_can_leave_a_slot_empty_instead_of_rescanning_history() {
+    let conn = busy_stretch(25, 40);
     let seen = BTreeMap::new();
     let scope = scope(&seen);
-    let input = json!({"query":"lantern sweep", "sources":["message"], "limit":3});
-    let depth = parse(&input).unwrap().tier();
-    for (busy, expected) in [(depth * 4, 3), (depth * 16, 2)] {
-        let conn = busy_stretch(busy as i64, busy as i64 + 20);
+    let query = |limit| {
+        let input = json!({"query":"lantern sweep", "sources":["message"], "limit":limit});
         let result = prepare(&conn, &mut Default::default(), &scope, &input, None).unwrap();
-        assert_eq!(result.results(), expected, "busy stretch size {busy}");
-    }
+        ids(&result)
+    };
+    assert_eq!(query(3), ["message:m1", "message:m2"]);
+    assert_eq!(query(10), ["message:m1", "message:m2", "message:m40"]);
 }
 
 fn busy_stretch(last: i64, next: i64) -> Connection {

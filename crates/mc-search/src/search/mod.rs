@@ -249,7 +249,6 @@ fn compare(left: &Hit, right: &Hit) -> std::cmp::Ordering {
 
 #[derive(Default)]
 struct Diagnostics {
-    history_window_full: bool,
     message_index_ambiguous: bool,
     unreadable_messages: Option<String>,
     /// Memories the search found that the head already shows, by id, with
@@ -751,7 +750,6 @@ struct Request<'a> {
     query: &'a str,
     dates: Option<DateRange>,
     tool_limit: usize,
-    history_depth: Option<usize>,
     /// The sources asked for; `None` means all.
     requested: Option<Vec<String>>,
 }
@@ -769,10 +767,6 @@ impl Request<'_> {
 
     fn tier(&self) -> usize {
         (self.limit() * 3).max(DEFAULT_LIMIT)
-    }
-
-    fn history_tier(&self) -> usize {
-        self.history_depth.unwrap_or_else(|| self.tier())
     }
 }
 
@@ -806,7 +800,6 @@ fn parse(input: &Value) -> Result<Request<'_>, String> {
             Some(seen)
         });
     Ok(Request {
-        history_depth: None,
         query,
         dates,
         tool_limit,
@@ -1085,7 +1078,7 @@ pub fn read_message_words(
     let probes = text::literal_probes(request.query);
     let wanted = messages::Query {
         text: request.query,
-        limit: request.history_tier(),
+        limit: request.tier(),
         probes: &probes,
         dates: request.dates,
         visible: None,
@@ -1284,7 +1277,6 @@ fn collect(
     go_on()?;
     let limit = request.limit();
     let tier = request.tier();
-    let history_tier = request.history_tier();
     let probes = if explicit {
         text::literal_probes(query)
     } else {
@@ -1292,7 +1284,7 @@ fn collect(
     };
     let wanted = messages::Query {
         text: query,
-        limit: history_tier,
+        limit: tier,
         probes: &probes,
         dates,
         visible: None,
@@ -1374,7 +1366,7 @@ fn collect(
                     scope,
                     name.storage(),
                     project,
-                    self::lane_tier(history_tier, reranked),
+                    lane_tier,
                     dates,
                     semantic,
                     explicit,
@@ -1394,7 +1386,7 @@ fn collect(
                 chunks,
                 scope,
                 explicit,
-                history_tier,
+                tier,
             );
         } else {
             deferred = Some((name, chunks));
@@ -1454,7 +1446,7 @@ fn collect(
             chunks,
             scope,
             explicit,
-            history_tier,
+            tier,
         );
     }
 
@@ -1536,10 +1528,6 @@ fn add_history(
     if explicit {
         diagnostics.live_message_matches = words.live_message_matches;
         diagnostics.visibility_from_view = scope.visible_messages.is_some();
-        let depth = lane_tier(tier, lanes.is_some());
-        diagnostics.history_window_full = words.found.len() >= tier
-            || words.summaries.hits.len() >= depth
-            || chunks.hits.len() >= depth;
     }
     if let Some(lanes) = lanes {
         lanes.message_fts = words
@@ -1678,10 +1666,10 @@ pub fn prepare_stamped(
     ahead: Option<AwaitMessageWords>,
     stamps: &mut crate::tool_timing::Stamps,
 ) -> Result<Prepared, String> {
-    let mut request = parse(input)?;
+    let request = parse(input)?;
     let mut diagnostics = Diagnostics::default();
     let mut lanes = pool.map(|_| rerank::Lanes::default());
-    let mut hits = collect(
+    let hits = collect(
         conn,
         coverage,
         scope,
@@ -1723,31 +1711,10 @@ pub fn prepare_stamped(
     if pool.is_some() {
         stamps.mark("candidates");
     }
-    let mut stretches =
-        stretches::Stretches::for_results(conn, scope, &request, &hits, &candidates);
+    // Diversify within the first ranked window. Even one wider ranked read
+    // would rescan every match for a common query just to fill an empty slot.
+    let stretches = stretches::Stretches::for_results(conn, scope, &request, &hits, &candidates);
     let limit = request.limit();
-    let mut retry_lanes = pool.map(|_| rerank::Lanes::default());
-    for _ in 0..2 {
-        if !diagnostics.history_window_full || !stretches.underfills(&hits, limit) {
-            break;
-        }
-        request.history_depth = Some(request.history_tier() * 4);
-        // Widen the local history only. The remote reranker still sees the
-        // original pool, and its reply is ordered before the local backfill.
-        hits = collect(
-            conn,
-            coverage,
-            scope,
-            &request,
-            true,
-            &mut diagnostics,
-            retry_lanes.as_mut(),
-            None,
-            stamps,
-            &|| false,
-        )?;
-        stretches = stretches::Stretches::for_results(conn, scope, &request, &hits, &candidates);
-    }
     let mut local_tail = if stretches.active() && !candidates.is_empty() {
         hits.clone()
     } else {
@@ -1875,7 +1842,6 @@ pub fn auto_hits_until(
     cut: &dyn Fn() -> bool,
 ) -> Result<Vec<(Hit, f64)>, String> {
     let request = Request {
-        history_depth: None,
         query: prompt,
         dates: None,
         tool_limit: DEFAULT_LIMIT,

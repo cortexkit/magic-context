@@ -131,10 +131,6 @@ impl Stretches {
         !self.anchors.is_empty()
     }
 
-    pub(super) fn underfills(&self, hits: &[Hit], limit: usize) -> bool {
-        self.active() && self.capped(hits.iter()).take(limit).count() < limit.min(hits.len())
-    }
-
     fn capped<T: std::borrow::Borrow<Hit>, I: Iterator<Item = T>>(
         &self,
         hits: I,
