@@ -215,7 +215,7 @@ impl Session {
 
     /// The person asks for summaries now and may just have raised the limit,
     /// so the next run doesn't wait for the hourly try.
-    fn end_spend_limit_wait(&mut self) {
+    pub(super) fn end_spend_limit_wait(&mut self) {
         self.wrapup_ask_spend_limit = true;
         if let Some(waiting) = self
             .account_wait
@@ -606,6 +606,12 @@ impl Session {
         let failure_at_ms = (saved.paused && self.drain.in_failure_backoff(self.clock()))
             .then_some(self.drain.failure_at);
         let spend_limit = self.spend_limit_hold();
+        // The person has just asked again, and the run that finds out whether
+        // the limit still holds has not started. Until it does, the row leaves
+        // out the earlier refusal: Alfonso stops a harness switch when it reads
+        // one, and would take it for the answer to this request.
+        let asked_again = spend_limit.is_some() && self.wrapup_ask_spend_limit;
+        let spend_limit = spend_limit.filter(|_| !asked_again);
         let placement_hold = self.placement_hold_until(crate::summary::account_wait::now_ms());
         Projection {
             saved,
@@ -620,6 +626,7 @@ impl Session {
                 None
             } else {
                 self.summarizer_wait()
+                    .filter(|(party, _)| !asked_again || *party != Party::Account)
                     .map(|(party, until)| (party, spend_limit.map_or(until, |hold| hold.ends_ms)))
             },
             spend_limit,

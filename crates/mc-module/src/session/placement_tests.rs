@@ -2,7 +2,7 @@
 //! spending approval no longer covers it.
 
 use super::*;
-use crate::summary::account_wait::{now_ms, SendKind, TEST_NOW_MS};
+use crate::summary::account_wait::{now_ms, AccountWait, SendKind, TEST_NOW_MS};
 use crate::summary::placement::{self, CODE, HOLD_MS, SUMMARY_MESSAGE};
 use crate::summary::placement_tests::{run_result, run_status, stream_error, PlacementRunner};
 use crate::summary::run;
@@ -476,6 +476,61 @@ async fn wrapup_start_matches_a_spend_limit_wait_and_waits_out_the_hold() {
             let after = serde_json::to_value(&session.wrapup_retry).unwrap();
             assert_eq!(after["tries"], saved["tries"]);
             assert!(after["next"]["at_ms"].as_i64() >= Some(NOW + HOLD_MS));
+        })
+        .await;
+}
+
+/// Alfonso stops a harness switch at a spending limit, and its wrap-up stays.
+/// When the person raises the limit and switches again, the module looks at the
+/// limit again instead of answering with the refusal from before.
+#[tokio::test(start_paused = true)]
+async fn each_switch_asks_again_whether_the_spending_limit_holds() {
+    use crate::session::wrapup_switch::SwitchWrapup;
+    TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, settings) = head_session(dir.path());
+            session.latest_unknown = false;
+            session.transcript_behind = None;
+            let client = PlacementRunner::direct();
+            let limited = || {
+                let detail = json!({"limit": {"scope": "overall", "period": "day",
+                    "limit_nanos": 1, "spent_nanos": 1, "resets_at_ms": NOW + 7_200_000}});
+                AccountWait::of_refusal(
+                    "spend_limit_reached",
+                    Some(&detail),
+                    SendKind::TurnOne,
+                    now_ms(),
+                )
+                .unwrap()
+            };
+            let on = |session: &Session| {
+                session.summarizer_projection().row(NOW)["summarizer"]["on"].clone()
+            };
+            session.account_refused(limited());
+            for first in [true, false] {
+                assert_eq!(on(&session), "spend_limit");
+                assert!(session.wrapup_summary_due(&settings).is_none());
+                let started = session.switch_wrapup_start(&settings).unwrap();
+                assert!(
+                    matches!(started, SwitchWrapup::Scheduled { fresh, .. } if fresh == first),
+                    "{started:?}"
+                );
+                assert_eq!(on(&session), json!(null), "the answer isn't known yet");
+                let job = session
+                    .wrapup_summary_due(&settings)
+                    .expect("the switch's run starts at once");
+                assert!(job.ask_spend_limit_now);
+                session
+                    .summary_finished(
+                        &client,
+                        &settings,
+                        Err(run::SummaryError::AccountWait(limited())),
+                        now_ms(),
+                    )
+                    .await;
+            }
+            assert_eq!(on(&session), "spend_limit", "the limit still holds");
         })
         .await;
 }

@@ -104,6 +104,9 @@ impl Session {
             return Err(SwitchWrapupRefusal::MissingProjectFolder);
         }
         let until = self.wrapup_boundary(settings, 0);
+        // A person starts a switch, perhaps after raising the limit that
+        // stopped the one before.
+        self.end_spend_limit_wait();
         let same = self
             .index
             .entries()
