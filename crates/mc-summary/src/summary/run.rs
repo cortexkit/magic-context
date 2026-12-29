@@ -531,10 +531,6 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
             }
         };
-        reselect
-            .check_covered_runner(client, &answer, &child_runner, deadline)
-            .await
-            .map_err(SummaryError::AccountWait)?;
         // Include the decision here so the runner's own route log can be matched.
         tracing::info!(target: "mc_module::summary::run",
             session = %job.session.session,

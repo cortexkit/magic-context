@@ -735,7 +735,9 @@ impl Reselect {
         selected
     }
 
-    /// The new decision can name a different runner from the one that refused.
+    /// A nightly task sends to the runner named by its new decision, so check
+    /// that runner too. Summaries always send to the chat's own runner, which
+    /// was checked when the restriction started.
     pub async fn check_covered_runner<C: Router + RunnerClient>(
         &self,
         client: &C,

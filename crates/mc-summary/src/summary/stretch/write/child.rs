@@ -188,13 +188,6 @@ async fn write<C: RunnerClient + Router>(
                 }
             }
         };
-        if reselect
-            .check_covered_runner(client, &answer, &child_runner, deadline)
-            .await
-            .is_err()
-        {
-            break;
-        }
         let route = answer.route.route_key();
         let model = routing::model_of(&answer);
         let sized = routed_window(&answer, MAX_OUTPUT_TOKENS);
