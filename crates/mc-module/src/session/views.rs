@@ -84,6 +84,9 @@ impl Session {
     /// does not count as a context-window overflow. Cache-state and soft
     /// window-budget signals land only what a notice would.
     fn ride_view(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
+        if !self.management.managed() {
+            return None;
+        }
         // No view is built on summaries a resume could not read again.
         if !self.summaries_ready() {
             return None;
@@ -604,6 +607,9 @@ impl Session {
         flush: bool,
         cause: BuildCause<'_>,
     ) -> (Option<View>, u64) {
+        if !self.management.managed() {
+            return (None, 0);
+        }
         // The recovery is saved before handover. Until the runner holds it,
         // another build must not spend the same immediate attempt again.
         if self.recovery_in_flight() {

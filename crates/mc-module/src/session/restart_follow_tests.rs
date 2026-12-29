@@ -1348,7 +1348,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
     }
     compare!(
         by_value: [
-            build_move_hold, command_answers, wrapup_target, host_compaction, fork_view, wrapup_retry, wrapup_timer_ready,
+            build_move_hold, command_answers, wrapup_target, host_compaction, fork_view, management, wrapup_retry, wrapup_timer_ready,
             summarizer_status, wrapup_attempt, wrapup_ask_spend_limit, app,
             app_decisions, app_decisions_revision, app_decisions_unsaved, app_cause, key,
             features, preset, reminder_counter, reminder_records, reminder_status_log,

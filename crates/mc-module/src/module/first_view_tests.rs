@@ -579,6 +579,7 @@ async fn first_view_in_setup_after_a_missed_ready_reoffers_only_the_same_bytes()
                 .module
                 .queue_setup(route.clone(), request)
                 .unwrap()
+                .wait
                 .is_none());
             f.module.idle_foreground(&route.session).await.unwrap();
             let offered = f.client().offered.lock().unwrap();
@@ -611,6 +612,7 @@ async fn first_view_in_setup_does_not_wait_without_the_flag_or_after_the_chat_is
             .module
             .queue_setup(route.clone(), without_flag)
             .unwrap()
+            .wait
             .is_none());
         let mut worker = request.clone();
         worker.preset = "worker".into();
@@ -618,12 +620,14 @@ async fn first_view_in_setup_does_not_wait_without_the_flag_or_after_the_chat_is
             .module
             .queue_setup(f.route("worker"), worker)
             .unwrap()
+            .wait
             .is_none());
 
         let wait = f
             .module
             .queue_setup(route.clone(), request)
             .unwrap()
+            .wait
             .unwrap();
         let mut ready = std::pin::pin!(wait.ready());
         pending(ready.as_mut()).await;

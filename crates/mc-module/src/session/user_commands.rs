@@ -295,6 +295,7 @@ impl Session {
     /// a preview built on a snapshot would blame the queue for it).
     pub(super) fn command_unmanaged(&self) -> Option<&'static str> {
         if !(self.compacting()
+            && self.management.managed()
             && !self.suspended
             && self.index_ready
             && !self.latest_unknown

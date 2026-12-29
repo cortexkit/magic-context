@@ -1,6 +1,7 @@
 use super::{
-    catalog_answer, catalog_answer_bytes, definition, lab_answer_bytes, render_text,
-    tests::example_catalog_config, CatalogConfig, CatalogError, ShippedGuidance, TextFlags,
+    catalog_answer, catalog_answer_bytes, catalog_answer_for_management, definition,
+    lab_answer_bytes, render_text, tests::example_catalog_config, CatalogConfig, CatalogError,
+    ShippedGuidance, TextFlags,
 };
 use cortexkit_role_compaction::wire::Refusal;
 use cortexkit_role_tool_provider::catalog::{check_capability_guides, CatalogAnswer};
@@ -636,6 +637,38 @@ fn guidance_teaching_table_matches_every_rendered_variant_and_flag_set() {
             }
         }
     }
+}
+
+#[test]
+fn host_mode_overrides_the_plan_compacting_flag_for_tools_and_text() {
+    use crate::management::Management;
+    let config = example_catalog_config();
+    let request = json!({
+        "preset": "head",
+        "params": {"compacting": true},
+        "system_text": {"preset": "head", "params": {"compacting": true}}
+    });
+    let selected = |mode| {
+        serde_json::from_slice::<Value>(
+            &catalog_answer_for_management(&request, &config, mode).unwrap(),
+        )
+        .unwrap()
+    };
+    let head = selected(Management::HeadOnly);
+    let tools = head["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "ctx_search"));
+    for tool in ["ctx_reduce", "ctx_expand"] {
+        assert!(tools.iter().all(|entry| entry["name"] != tool));
+        assert!(!head["system_text"]["text"].as_str().unwrap().contains(tool));
+    }
+    let nothing = selected(Management::Nothing);
+    assert_eq!(nothing["tools"], json!([]));
+    assert_eq!(nothing["system_text"]["text"], "");
+    assert_eq!(Management::HeadOnly.negotiate(None), Management::Managed);
+    assert_eq!(
+        Management::Nothing.negotiate(Some(false)),
+        Management::Managed
+    );
 }
 
 #[test]

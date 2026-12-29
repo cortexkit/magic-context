@@ -51,6 +51,9 @@ impl Session {
         let ViewRefusal::CutBeforeHostCompaction { compacted_through } = refusal else {
             return false;
         };
+        if !self.management.managed() {
+            return true;
+        }
         if self
             .host_compaction
             .as_ref()

@@ -23,7 +23,8 @@ impl Session {
         client: &C,
         view: View,
     ) -> (bool, Option<crate::store::Durable>) {
-        if self.suspended
+        if !self.mode_allows_view(&view)
+            || self.suspended
             || self.transcript_behind.is_some()
             || !self.view_reaches_host_floor(&view)
             || self.refuse_oversized(&view)
@@ -141,7 +142,7 @@ impl Session {
             return;
         };
         let oldest = self.unconfirmed[0].view.version;
-        if !self.view_reaches_host_floor(&view) {
+        if !self.mode_allows_view(&view) || !self.view_reaches_host_floor(&view) {
             self.roll_back(oldest, false, None);
             return;
         }

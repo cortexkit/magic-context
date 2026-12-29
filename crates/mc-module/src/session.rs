@@ -93,6 +93,7 @@ pub struct Session {
     wrapup_target: Option<wrapup::Target>,
     host_compaction: Option<host_compaction::Boundary>,
     fork_view: Option<ForkView>,
+    management: crate::management::Management,
     wrapup_retry: Option<wrapup_retry::Retry>,
     wrapup_timer_ready: bool,
     wrapup_ask_spend_limit: bool,
@@ -1499,6 +1500,7 @@ mod statement_order;
 mod clock_note;
 mod history_head;
 pub mod host_compaction;
+mod host_mode;
 mod lifecycle;
 mod notices;
 mod numbers_unknown;

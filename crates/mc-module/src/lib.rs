@@ -143,6 +143,7 @@ pub mod memory_tool;
 pub(crate) use mc_base::model_family;
 pub use mc_db::memory_writes;
 pub(crate) use mc_db::metadata_keys;
+pub mod management;
 pub mod module;
 mod move_batches;
 pub mod move_in;

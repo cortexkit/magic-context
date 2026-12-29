@@ -21,6 +21,7 @@
     "import": "rest",
     "legacy_projects": "rest",
     "log_manifest_tests": "rest",
+    "management": "rest",
     "memory_changed": "rest",
     "memory_desk_tests": "rest",
     "memory_pack_service": "rest",

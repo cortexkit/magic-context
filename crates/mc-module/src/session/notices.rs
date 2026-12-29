@@ -52,6 +52,10 @@ impl Session {
         if notice.seq <= self.seq || self.suspended {
             return None;
         }
+        if !self.management.managed() {
+            self.notice_host_mode(client, settings, notice).await;
+            return None;
+        }
         // A held session does nothing else until its summaries pass the
         // check again.
         let stated = StatedView::of(standing, notice.applied_view.as_ref());

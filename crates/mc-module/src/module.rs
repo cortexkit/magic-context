@@ -264,6 +264,7 @@ enum Dropped {
 struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
+    management: crate::management::Management,
     view_seen: Arc<AtomicBool>,
     live: watch::Sender<()>,
 }
@@ -284,6 +285,7 @@ enum Job {
         Box<Route>,
         SetupRequest,
         preset::Features,
+        crate::management::Management,
         Arc<AtomicBool>,
         Option<oneshot::Sender<()>>,
     ),
@@ -1326,7 +1328,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 if let Some(fault) = failed {
-                    if let Job::Setup(_, _, _, _, done) = &mut job {
+                    if let Job::Setup(_, _, _, _, _, done) = &mut job {
                         drop(done.take());
                     }
                     read_again.failed(fault.damaged);
@@ -1489,12 +1491,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         timing.mark("activate");
                     }
                 }
-                if let Job::Setup(_, request, features, ..) = &job {
+                if let Job::Setup(_, request, features, management, ..) = &job {
                     recent_restore_pending = false;
                     // Each Setup names the preset again.
                     subagent = !features.summarizer;
-                    if crate::catalog::Preset::parse(&request.preset)
-                        .is_some_and(crate::catalog::Preset::clean_slate)
+                    if *management != crate::management::Management::Nothing
+                        && crate::catalog::Preset::parse(&request.preset)
+                            .is_some_and(crate::catalog::Preset::clean_slate)
                     {
                         if let Some(search) = &inner.search {
                             search.context_writer().record_clean_slate(held_key.clone());
@@ -1505,7 +1508,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     &job,
                     Job::Setup(..) | Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..)
                 );
-                let payer_wake = matches!(&job, Job::Setup(..));
+                let payer_wake = matches!(
+                    &job,
+                    Job::Setup(_, _, _, crate::management::Management::Managed, ..)
+                );
                 let may_take_up_replies = payer_wake || matches!(&job, Job::Notice(_));
                 if payer_wake {
                     if let Some(db) = &inner.db {
@@ -1822,12 +1828,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
-                    Job::Setup(route, request, features, view_seen, mut done) => {
+                    Job::Setup(route, request, features, management, view_seen, mut done) => {
                         match &mut session {
                             // A session that so far only called tools starts
                             // afresh below, like any new one.
                             Some(existing) if existing.compacting() => {
                                 fork_waiting = None;
+                                existing.take_management(management);
                                 existing.watch_setup_view(view_seen, &mut done);
                                 project_packs::ensure(
                                     &inner,
@@ -1847,15 +1854,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         done,
                                     )
                                     .await;
-                                crate::retire::record_setup(
-                                    inner
-                                        .search
-                                        .as_ref()
-                                        .map(|search| search.context_writer())
-                                        .as_ref(),
-                                    &route,
-                                    existing,
-                                );
+                                if management != crate::management::Management::Nothing {
+                                    crate::retire::record_setup(
+                                        inner
+                                            .search
+                                            .as_ref()
+                                            .map(|search| search.context_writer())
+                                            .as_ref(),
+                                        &route,
+                                        existing,
+                                    );
+                                }
                                 // Even if a tool call or app read loaded this session,
                                 // Setup can still reattach an earlier process's
                                 // summary run or resume one held by the payer.
@@ -1882,7 +1891,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 fresh.share_refused_reads(&inner.refused_reads);
                                 let mut stored =
                                     stored.take().expect("a first Setup reads the stores");
-                                let copying_fork = (session.is_none() || fork_waiting.is_some())
+                                let copying_fork = management.managed()
+                                    && (session.is_none() || fork_waiting.is_some())
                                     && stored.state.is_none()
                                     && request.forked_from.is_some();
                                 if let Some(db) = &inner.db {
@@ -1946,6 +1956,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     Some(durable) => fresh.restore(durable),
                                     None => fresh.arrived_without_state(),
                                 }
+                                fresh.take_management(management);
                                 fresh.watch_setup_view(view_seen, &mut done);
                                 project_packs::ensure(
                                     &inner,
@@ -1965,15 +1976,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         done,
                                     )
                                     .await;
-                                crate::retire::record_setup(
-                                    inner
-                                        .search
-                                        .as_ref()
-                                        .map(|search| search.context_writer())
-                                        .as_ref(),
-                                    &route,
-                                    &mut fresh,
-                                );
+                                if management != crate::management::Management::Nothing {
+                                    crate::retire::record_setup(
+                                        inner
+                                            .search
+                                            .as_ref()
+                                            .map(|search| search.context_writer())
+                                            .as_ref(),
+                                        &route,
+                                        &mut fresh,
+                                    );
+                                }
                                 if fresh.supports_stretch_writes() {
                                     stretches.request();
                                 }

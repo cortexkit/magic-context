@@ -195,6 +195,25 @@ pub fn catalog_answer_bytes(
     jcs_bytes(&answer)
 }
 
+pub(crate) fn catalog_answer_for_management(
+    arguments: &Value,
+    config: &CatalogConfig,
+    management: crate::management::Management,
+) -> Result<Vec<u8>, CatalogError> {
+    let additive;
+    let config = if management == crate::management::Management::HeadOnly {
+        additive = CatalogConfig {
+            guidance_override: None,
+            ..config.clone()
+        };
+        &additive
+    } else {
+        config
+    };
+    let answer = catalog_answer_with_tools(arguments, config, None, management)?;
+    jcs_bytes(&answer)
+}
+
 /// The `role.describe` answer's bytes. It depends only on the build.
 pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
     let capabilities = vec![
@@ -230,7 +249,12 @@ pub(crate) fn catalog_answer(
     arguments: &Value,
     config: &CatalogConfig,
 ) -> Result<Value, CatalogError> {
-    catalog_answer_with_tools(arguments, config, None)
+    catalog_answer_with_tools(
+        arguments,
+        config,
+        None,
+        crate::management::Management::Managed,
+    )
 }
 
 /// The dreamer preset stays text-only for ordinary children. A lab child's
@@ -240,7 +264,12 @@ pub(crate) fn lab_answer_bytes(
     tools: &[Value],
 ) -> Result<Vec<u8>, CatalogError> {
     let config = crate::config::Config::from(crate::pass::Settings::default()).catalog_config(None);
-    let answer = catalog_answer_with_tools(arguments, &config, Some(tools))?;
+    let answer = catalog_answer_with_tools(
+        arguments,
+        &config,
+        Some(tools),
+        crate::management::Management::Managed,
+    )?;
     jcs_bytes(&answer)
 }
 
@@ -248,6 +277,7 @@ fn catalog_answer_with_tools(
     arguments: &Value,
     config: &CatalogConfig,
     lab: Option<&[Value]>,
+    management: crate::management::Management,
 ) -> Result<Value, CatalogError> {
     if !arguments.is_object() {
         return Err(CatalogError::invalid(
@@ -269,8 +299,12 @@ fn catalog_answer_with_tools(
     if let Some(item) = &request.system_text {
         check_text_params(preset, &item.params)?;
     }
-    let compacting = compacts_session(arguments)?;
-    let served = served_tools(preset, compacting, &request.params, config);
+    let compacting = management.managed() && compacts_session(arguments)?;
+    let served = if management == crate::management::Management::Nothing {
+        Vec::new()
+    } else {
+        served_tools(preset, compacting, &request.params, config)
+    };
     if lab.is_some() && preset != Preset::Dreamer {
         return Err(CatalogError::invalid(
             "preset",
@@ -372,23 +406,28 @@ fn catalog_answer_with_tools(
         content.insert("user_commands".into(), json!(declared.user_commands));
     }
     if let Some(item) = &request.system_text {
-        let text_compacting = item
-            .params
-            .get("compacting")
-            .and_then(Value::as_bool)
-            .unwrap_or(compacting);
-        let text = guidance_text(
-            preset,
-            text_compacting,
-            item,
-            &available_names,
-            &own,
-            selection
-                .as_ref()
-                .filter(|_| narrowed)
-                .map(|selection| &selection.codemode_only),
-            config,
-        )?;
+        let text_compacting = management.managed()
+            && item
+                .params
+                .get("compacting")
+                .and_then(Value::as_bool)
+                .unwrap_or(compacting);
+        let text = if management == crate::management::Management::Nothing {
+            String::new()
+        } else {
+            guidance_text(
+                preset,
+                text_compacting,
+                item,
+                &available_names,
+                &own,
+                selection
+                    .as_ref()
+                    .filter(|_| narrowed)
+                    .map(|selection| &selection.codemode_only),
+                config,
+            )?
+        };
         let item_digest = sha256_hex(&text);
         let mut system_text = Map::new();
         system_text.insert("item_digest".to_string(), json!(item_digest));

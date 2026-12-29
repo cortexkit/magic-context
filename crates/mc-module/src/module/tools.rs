@@ -22,7 +22,39 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         arguments: &Value,
     ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
         let config = self.catalog_config_for_project(project_root, project_id);
-        crate::catalog::catalog_answer_bytes(arguments, &config)
+        let management = self.configured_management(project_root, project_id);
+        crate::catalog::catalog_answer_for_management(arguments, &config, management)
+    }
+
+    pub(crate) fn catalog_for_route(
+        &self,
+        route: &Route,
+        project_root: Option<&str>,
+        project_id: Option<&str>,
+        arguments: &Value,
+    ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
+        let config = self.catalog_config_for_project(project_root, project_id);
+        let management = self
+            .inner
+            .set_up
+            .lock()
+            .expect("setup sessions")
+            .get(&route.session)
+            .map(|setup| setup.management)
+            .unwrap_or_else(|| self.configured_management(project_root, project_id));
+        crate::catalog::catalog_answer_for_management(arguments, &config, management)
+    }
+
+    fn configured_management(
+        &self,
+        root: Option<&str>,
+        project_id: Option<&str>,
+    ) -> crate::management::Management {
+        let settings = self
+            .inner
+            .config
+            .resolve_for_project(root, project_id, "", 0);
+        crate::management::manages(&settings, project_id)
     }
 
     pub(crate) fn catalog_config_for_project(
@@ -55,7 +87,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .expect("setup sessions")
             .get(session)
         {
-            return (held.preset, true);
+            return (held.preset, held.management.managed());
         }
         let saved = match &self.inner.store {
             Some(store) => store.peek_state(session),
@@ -69,7 +101,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .as_deref()
                     .and_then(crate::catalog::Preset::parse)
                     .unwrap_or(crate::catalog::Preset::Head),
-                true,
+                durable.management.managed(),
             ),
             Ok(None) => (crate::catalog::Preset::Head, false),
         }

@@ -33,6 +33,7 @@ impl Session {
             wrapup_target: None,
             host_compaction: None,
             fork_view: None,
+            management: crate::management::Management::Managed,
             wrapup_retry: None,
             wrapup_timer_ready: false,
             wrapup_ask_spend_limit: false,
@@ -567,6 +568,9 @@ impl Session {
 
     /// Use the same preset and configuration policy as the runner's catalog.
     pub(crate) fn serves_tool(&self, name: &str, config: &crate::catalog::CatalogConfig) -> bool {
+        if self.management == crate::management::Management::Nothing {
+            return false;
+        }
         if self.tools_only && matches!(name, "ctx_reduce" | "ctx_expand" | "ctx_keep") {
             return true; // These calls retain their explanatory tools-only refusal.
         }
@@ -578,7 +582,7 @@ impl Session {
         }
         crate::catalog::served_tools(
             self.preset,
-            !self.tools_only,
+            !self.tools_only && self.management.managed(),
             &serde_json::Map::new(),
             &config,
         )
@@ -650,6 +654,7 @@ impl Session {
             wrapup_target: self.wrapup_target.clone(),
             host_compaction: self.host_compaction.clone(),
             fork_view: self.fork_view.clone(),
+            management: self.management,
             wrapup_retry: self.wrapup_retry.clone(),
             summarizer_status: self.summarizer_status.clone(),
             app: self.app.clone(),
@@ -711,6 +716,7 @@ impl Session {
         self.wrapup_target = durable.wrapup_target;
         self.host_compaction = durable.host_compaction;
         self.fork_view = durable.fork_view;
+        self.management = durable.management;
         self.wrapup_retry = durable.wrapup_retry;
         if self.wrapup_target.is_some() && self.wrapup_retry.is_none() {
             self.stop_wrapup_retry();
@@ -1079,7 +1085,11 @@ impl Session {
         if !self.summaries_ready() {
             return;
         }
-        self.features = features;
+        self.features = if self.management.managed() {
+            features
+        } else {
+            Features::NONE
+        };
         self.preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
         self.tools_only = false;
         self.suspended = false;
@@ -1127,6 +1137,10 @@ impl Session {
             agent_id: self.agent_id.clone(),
         });
         self.seq = 0;
+        if !self.management.managed() {
+            self.setup_host_mode(client, settings, request).await;
+            return;
+        }
         self.note_host_compaction(
             request.host_compacted_through.as_ref(),
             request.applied_view.as_ref(),

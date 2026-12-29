@@ -13,14 +13,20 @@ pub(crate) struct SetupWait {
     deadline: tokio::time::Instant,
 }
 
+pub(crate) struct QueuedSetup {
+    pub(super) wait: Option<SetupWait>,
+    management: crate::management::Management,
+}
+
 impl SetupWait {
     pub(crate) async fn answer(
-        queued: Result<Option<Self>, ModuleError>,
+        queued: Result<QueuedSetup, ModuleError>,
     ) -> Result<SetupAnswer, ModuleError> {
-        if let Some(wait) = queued? {
+        let queued = queued?;
+        if let Some(wait) = queued.wait {
             wait.ready().await;
         }
-        Ok(SetupAnswer::Ready)
+        Ok(queued.management.answer())
     }
 
     pub(crate) async fn ready(mut self) {
@@ -41,7 +47,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Queue a Setup without waiting for its worker. Wire callers use the
     /// optional wait returned by `queue_setup` instead.
     pub fn setup(&self, route: Route, request: SetupRequest) -> Result<SetupAnswer, ModuleError> {
-        self.queue_setup(route, request).map(|_| SetupAnswer::Ready)
+        self.queue_setup(route, request)
+            .map(|queued| queued.management.answer())
     }
 
     /// In-process equivalent of the wire Setup, including its first-view wait.
@@ -57,7 +64,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         route: Route,
         request: SetupRequest,
-    ) -> Result<Option<SetupWait>, ModuleError> {
+    ) -> Result<QueuedSetup, ModuleError> {
         use crate::agent_data::gate::SetupMoves;
 
         let deadline = tokio::time::Instant::now() + FIRST_VIEW_SETUP_WAIT;
@@ -103,12 +110,25 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let features = preset::features(&request.preset)
             .ok_or_else(|| ModuleError::UnknownPreset(request.preset.clone()))?;
         let preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
+        let settings = route_settings(
+            &self.inner.config,
+            &route,
+            &format!("{}/{}", request.model.provider, request.model.model),
+            request
+                .context_window
+                .saturating_sub(request.output_reserve),
+        );
+        let desired =
+            crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str()));
+        let management = desired.negotiate(request.host_can_compact);
+        if desired != management {
+            tracing::info!(session = %route.session.session, "ck-mc: the runner did not offer to compact; managing the session instead");
+        }
         self.inner.client.runner_setup(&route.session.runner);
-        if let Some(project) = route
-            .project
-            .as_ref()
-            .filter(|project| project.id != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY)
-        {
+        if let Some(project) = route.project.as_ref().filter(|project| {
+            project.id != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY
+                && management != crate::management::Management::Nothing
+        }) {
             self.inner
                 .dreamer_folders
                 .lock()
@@ -136,6 +156,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             view_seen.store(true, Ordering::Relaxed);
         }
         let (done, wait) = if request.view_in_setup == Some(true)
+            && management.managed()
             && features.summarizer
             && !view_seen.load(Ordering::Relaxed)
         {
@@ -155,6 +176,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let record = SetUp {
             epoch: request.statement_epoch.clone(),
             preset,
+            management,
             view_seen: Arc::clone(&view_seen),
             live,
         };
@@ -169,6 +191,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Box::new(route),
                     request,
                     features,
+                    management,
                     view_seen,
                     done,
                 ))
@@ -178,7 +201,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
-        Ok(wait)
+        Ok(QueuedSetup { wait, management })
     }
 
     /// Whether a notice or ride (`kind`) with `conditions` belongs to the

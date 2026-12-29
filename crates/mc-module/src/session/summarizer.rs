@@ -111,6 +111,9 @@ impl Session {
         settings: &Settings,
         refused: bool,
     ) -> Option<run::Request> {
+        if !self.management.managed() {
+            return None;
+        }
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
         if self.has_pending_publication() {
             return None;
@@ -708,6 +711,9 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
+        if !self.management.managed() {
+            return None;
+        }
         if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
             self.wake_payer_follow(settings, stops, false).await
         } else {
@@ -1205,6 +1211,13 @@ impl Session {
         now_ms: i64,
     ) -> Option<run::Continuation> {
         use super::wrapup_retry::Cause;
+        if !self.management.managed() {
+            self.summarizing = false;
+            self.following_restart = None;
+            self.run_start = None;
+            self.reservation = None;
+            return None;
+        }
 
         // A followed run comes first, before anything here writes to the
         // chat. One that gave its run up changes nothing in the chat but
@@ -1815,6 +1828,9 @@ impl Session {
         settings: &Settings,
         payer_wake: bool,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        if !self.management.managed() {
+            return None;
+        }
         use crate::summary::two_pass::turn_two::{saved_reply_or_payer, SavedReply};
         if (self.saved_turn_two_asked && !payer_wake) || !self.features.summarizer {
             return None;

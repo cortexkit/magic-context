@@ -3666,7 +3666,7 @@ impl Handler {
                     loader.await_catalog_project_config(handle, id).await;
                 }
                 self.module
-                    .catalog_for_project(root, project, &call.arguments)
+                    .catalog_for_route(route, root, project, &call.arguments)
                     .inspect_err(|error| {
                         // The message can quote the request, so it's cut.
                         let error: String = format!("{error:?}").chars().take(400).collect();

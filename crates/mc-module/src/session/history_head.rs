@@ -236,7 +236,7 @@ impl Session {
         self.render_head_with_stretches(settings, false, None)
     }
 
-    fn render_head_for(&mut self, settings: &Settings, flush: bool) -> Vec<EditOp> {
+    pub(super) fn render_head_for(&mut self, settings: &Settings, flush: bool) -> Vec<EditOp> {
         self.render_head_inner(settings, flush, None, true)
     }
 

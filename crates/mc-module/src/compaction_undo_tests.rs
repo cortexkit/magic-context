@@ -462,6 +462,50 @@ async fn host_compaction_invalidates_an_applied_view_and_undo_offers_the_old_cut
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn host_head_only_sends_additions_and_rejects_a_drop() {
+    use crate::management::Management;
+    let dir = scratch("host-head-additive");
+    let entries = transcript();
+    let (mut session, client, settings) = view_2_applied(&dir, entries.clone()).await;
+    let (_, _, mut route, _, _) = fixture();
+    std::fs::write(dir.join("ARCHITECTURE.md"), "Cells share their work.").unwrap();
+    route.project = Some(crate::route::Project {
+        id: "head-only-project".into(),
+        root: dir.display().to_string(),
+    });
+    let mut setup = setup_request(entries.last().unwrap(), None);
+    setup.host_can_compact = Some(true);
+    let features = session.features;
+    session.take_management(Management::HeadOnly);
+    let before = client.offered.lock().unwrap().len();
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    let offered = offered_since(&client, before);
+    assert_eq!(offered.len(), 1);
+    assert!(offered[0].edits.iter().all(|edit| matches!(
+        edit.op,
+        EditOp::Insert {
+            at: cortexkit_role_compaction::view::InsertAt::Start,
+            ..
+        }
+    )));
+    assert!(!shows_second_summary(&offered[0]));
+    let candidate = session.seal_unchecked(vec![EditOp::Drop {
+        mid: mid(20),
+        part: Some("0".into()),
+    }]);
+    assert!(!session.publish(&client, candidate).await);
+    assert_eq!(offered_since(&client, before).len(), 1);
+    assert!(session.search_enabled());
+
+    session.take_management(Management::Managed);
+    assert_eq!(session.summarized_through(), Some(18));
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// After ck-mc restarted, the runner set up again having lost view 2: it
 /// applies no view, and a session past its host's compaction marker takes
 /// no step without one, so no notice may come. Setup builds and offers a

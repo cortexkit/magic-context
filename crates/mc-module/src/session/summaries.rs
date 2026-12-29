@@ -261,6 +261,9 @@ impl Session {
 
     /// Where the summaries the session doesn't hold are read from.
     pub(super) fn summary_store(&self) -> Option<(&ContextDb, &str, &str)> {
+        if !self.management.managed() {
+            return None;
+        }
         self.db
             .as_deref()
             .map(|db| (db, self.key.harness.as_str(), self.key.session.as_str()))
@@ -728,6 +731,9 @@ impl Session {
     /// pass, read the transcript now. A ride itself builds only from what
     /// the index holds, and the session resumes in this pass.
     pub async fn before_ride<C: RunnerClient>(&mut self, client: &C, ride: &RideRequest) {
+        if !self.management.managed() {
+            return;
+        }
         // Whether the ride belongs to the session as ck-mc holds it comes
         // first, before anything in it is taken. A ride from another epoch
         // is logged by `ride`, which sees it next.
