@@ -136,6 +136,20 @@ function coalesceMutations(rows: MemoryMutationLogDbRow[]): MemoryMutationLogRow
             chosenByTarget.set(candidate.targetMemoryId, { ...current, visibilityChanged });
             continue;
         }
+        if (
+            candidate.visibilityChanged &&
+            candidate.newContent === null &&
+            current.newContent !== null
+        ) {
+            // A visibility-only event does not replace a waiting text edit.
+            chosenByTarget.set(candidate.targetMemoryId, {
+                ...candidate,
+                newContent: current.newContent,
+                category: current.category,
+                visibilityChanged,
+            });
+            continue;
+        }
         chosenByTarget.set(candidate.targetMemoryId, { ...candidate, visibilityChanged });
     }
     return [...chosenByTarget.values()].sort((left, right) => left.id - right.id);

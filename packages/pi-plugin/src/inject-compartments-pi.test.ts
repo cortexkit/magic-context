@@ -12,6 +12,7 @@ import {
 	archiveMemory,
 	getMemoriesByProject,
 	insertMemory,
+	setMemoryClassification,
 } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import {
 	appendAutoSearchHintDecision,
@@ -508,6 +509,47 @@ describe("workspace memory sharing", () => {
 			expect(textOf(messages[0])).not.toContain("foreign naming is hidden");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+			closeQuietly(db);
+		}
+	});
+
+	it("shows and hides an older classifier-owned grant in a paid workspace delta", () => {
+		const db = createTestDb();
+		try {
+			db.exec(`INSERT INTO workspaces (id,name,share_categories,created_at,updated_at)
+			         VALUES (1,'Team','["CONSTRAINTS"]',1,1);
+			         INSERT INTO workspace_members (workspace_id,project_path,display_name,display_path,added_at)
+			         VALUES (1,'git:own','Own','/own',1),(1,'git:other','Other','/other',1);`);
+			const foreign = insertMemory(db, {
+				projectPath: "git:other",
+				category: "CONSTRAINTS",
+				content: "Use the shared manifest.",
+			});
+			const own = insertMemory(db, {
+				projectPath: "git:own",
+				category: "CONSTRAINTS",
+				content: "Own constraint.",
+			});
+			const state = {
+				sessionId: "pi-workspace-visibility",
+				projectIdentity: "git:own",
+				projectDirectory: "",
+				skipPressureRefold: true,
+			};
+			const baseline = materializeM0Pi(state, db);
+			expect(baseline.snapshotMarkers.maxMemoryId).toBe(own.id);
+			expect(baseline.m0).not.toContain(foreign.content);
+			const delta = () => {
+				const messages = [userMessage("hello")];
+				injectM0M1Pi(state, db, messages, undefined, true);
+				return textOf(messages[1]);
+			};
+			setMemoryClassification(db, foreign.id, { shareable: true });
+			expect(delta()).toContain(foreign.content);
+			expect(materializeM0Pi(state, db).m0).toContain(foreign.content);
+			setMemoryClassification(db, foreign.id, { shareable: false });
+			expect(delta()).toContain(`<removed id="${foreign.id}"/>`);
+		} finally {
 			closeQuietly(db);
 		}
 	});

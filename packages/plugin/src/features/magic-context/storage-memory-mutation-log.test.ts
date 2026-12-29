@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { insertMemory, setMemoryClassification } from "./memory";
 import { initializeDatabase } from "./storage-db";
 import {
     getMaxMemoryMutationId,
     getMemoryMutationsForRender,
+    MEMORY_VISIBILITY_MUTATION_CATEGORY,
     queueMemoryMutation,
 } from "./storage-memory-mutation-log";
 
@@ -180,5 +182,70 @@ describe("storage-memory-mutation-log", () => {
 
         const rows = getMemoryMutationsForRender(database, "/repo/a", 0, [10]);
         expect(rows).toEqual([newest]);
+    });
+
+    test("a visibility change carries the latest waiting text edit", () => {
+        const database = makeDb();
+        const target = {
+            projectPath: "/repo/a",
+            targetMemoryId: 10,
+            mutationType: "update",
+        } as const;
+        queueMemoryMutation(database, {
+            ...target,
+            category: "PROJECT_RULES",
+            newContent: "older",
+        });
+        queueMemoryMutation(database, { ...target, category: "CONSTRAINTS", newContent: "newer" });
+        const visibility = queueMemoryMutation(database, {
+            ...target,
+            category: MEMORY_VISIBILITY_MUTATION_CATEGORY,
+        });
+
+        expect(getMemoryMutationsForRender(database, "/repo/a", 0, [])).toEqual([
+            expect.objectContaining({
+                id: visibility.id,
+                visibilityChanged: true,
+                category: "CONSTRAINTS",
+                newContent: "newer",
+            }),
+        ]);
+    });
+
+    test("a failed visibility log write rolls back classification", () => {
+        const database = makeDb();
+        const memory = insertMemory(database, {
+            projectPath: "/repo/a",
+            category: "CONSTRAINTS",
+            content: "Use the workspace manifest.",
+        });
+        database.exec(`CREATE TRIGGER reject_visibility BEFORE INSERT ON memory_mutation_log
+            BEGIN SELECT RAISE(ABORT, 'visibility write failed'); END`);
+
+        expect(() =>
+            setMemoryClassification(database, memory.id, { shareable: true, importance: 99 }),
+        ).toThrow("visibility write failed");
+        expect(
+            database
+                .prepare("SELECT shareable, importance, classified_at FROM memories WHERE id = ?")
+                .get(memory.id),
+        ).toMatchObject({
+            shareable: 0,
+            importance: memory.importance,
+            classified_at: null,
+        });
+        expect(getMaxMemoryMutationId(database, memory.projectPath)).toBeNull();
+    });
+
+    test("an archived memory cannot publish a classifier visibility grant", () => {
+        const database = makeDb();
+        const memory = insertMemory(database, {
+            projectPath: "/repo/a",
+            category: "CONSTRAINTS",
+            content: "Old rule.",
+        });
+        database.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(memory.id);
+        expect(setMemoryClassification(database, memory.id, { shareable: true })).toBe(true);
+        expect(getMaxMemoryMutationId(database, memory.projectPath)).toBeNull();
     });
 });

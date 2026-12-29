@@ -4,6 +4,10 @@ import {
     type Statement as PreparedStatement,
 } from "../../../shared/sqlite";
 import { hasMuralCueColumns, hasMuralCueRejectionCountColumn } from "../mural/storage-mural-cues";
+import {
+    MEMORY_VISIBILITY_MUTATION_CATEGORY,
+    queueMemoryMutation,
+} from "../storage-memory-mutation-log";
 import { MEMORY_CATEGORY_ORDER_SQL } from "./constants";
 import { invalidateMemory, invalidateProject } from "./embedding-cache";
 import { computeNormalizedHash } from "./normalize-hash";
@@ -1139,6 +1143,14 @@ export function setMemoryClassification(
     id: number,
     classification: MemoryClassificationUpdate,
 ): boolean {
+    return db.transaction(() => writeMemoryClassification(db, id, classification)).immediate();
+}
+
+function writeMemoryClassification(
+    db: Database,
+    id: number,
+    classification: MemoryClassificationUpdate,
+): boolean {
     const hasImportance = classification.importance !== undefined;
     const hasScope = classification.scope !== undefined;
     const hasShareable = classification.shareable !== undefined;
@@ -1168,11 +1180,13 @@ export function setMemoryClassification(
             values.push(next);
         }
     }
+    let shareabilityChanged = false;
     if (hasShareable) {
         const next = classification.shareable ? 1 : 0;
         if ((memory.shareable ? 1 : 0) !== next) {
             assignments.push("shareable = ?");
             values.push(next);
+            shareabilityChanged = true;
         }
     }
 
@@ -1191,6 +1205,17 @@ export function setMemoryClassification(
 
     if (assignments.length === 0) return false;
     db.prepare(`UPDATE memories SET ${assignments.join(", ")} WHERE id = ?`).run(...values, id);
+    // A grant can expose a memory below a sibling's insertion watermark, and a
+    // revocation can remove one from its frozen baseline. Publish the exact
+    // transition with the classification so a reader cannot see one without the other.
+    if (shareabilityChanged && memory.status !== "archived") {
+        queueMemoryMutation(db, {
+            projectPath: memory.projectPath,
+            mutationType: "update",
+            targetMemoryId: id,
+            category: MEMORY_VISIBILITY_MUTATION_CATEGORY,
+        });
+    }
     return fieldChanged;
 }
 

@@ -28,6 +28,7 @@ import {
     bumpSessionFactsVersion,
     flushAutoSearchHintDecisionRetirement,
     getAutoSearchHintDecisions,
+    getMaxMemoryMutationId,
     getOrCreateSessionMeta,
     queueM0Mutation,
     queueMemoryMutation,
@@ -4275,7 +4276,7 @@ describe("m[0]/m[1] materialization", () => {
         expect(m1).not.toContain("workspace invisible middle");
     });
 
-    it("renders workspace visibility grants and revocations independent of insertion id", () => {
+    it("renders classifier visibility grants and revocations below the workspace watermark", () => {
         db = makeDb();
         const foreign = "/tmp/foreign-visibility-project";
         db.exec(`
@@ -4290,6 +4291,11 @@ describe("m[0]/m[1] materialization", () => {
             category: "CONSTRAINTS",
             content: "foreign visibility memory below watermark",
         });
+        const excluded = insertMemory(db, {
+            projectPath: foreign,
+            category: "ARCHITECTURE",
+            content: "not a category the workspace shares",
+        });
         const ownMemory = insertMemory(db, {
             projectPath: PROJECT_PATH,
             category: "ARCHITECTURE",
@@ -4301,13 +4307,8 @@ describe("m[0]/m[1] materialization", () => {
             projectPath: PROJECT_PATH,
         });
         expect(markers.maxMemoryId).toBe(ownMemory.id);
-        db.prepare("UPDATE memories SET shareable = 1 WHERE id = ?").run(foreignMemory.id);
-        const grantMutation = queueMemoryMutation(db, {
-            projectPath: foreign,
-            mutationType: "update",
-            targetMemoryId: foreignMemory.id,
-            category: "__mc_visibility__",
-        });
+        expect(setMemoryClassification(db, foreignMemory.id, { shareable: true })).toBe(true);
+        expect(setMemoryClassification(db, excluded.id, { shareable: true })).toBe(true);
         const options = {
             db,
             sessionId: SESSION_ID,
@@ -4317,16 +4318,17 @@ describe("m[0]/m[1] materialization", () => {
         };
         const grant = renderM1(options, markers, [ownMemory.id]);
         expect(grant).toContain("foreign visibility memory below watermark");
+        expect(grant).not.toContain(excluded.content);
         expect(grant.match(new RegExp(`^#${foreignMemory.id}(?:\\s|\\[|:)`, "gm"))?.length).toBe(1);
 
-        db.prepare("UPDATE memories SET shareable = 0 WHERE id = ?").run(foreignMemory.id);
-        queueMemoryMutation(db, {
-            projectPath: foreign,
-            mutationType: "update",
-            targetMemoryId: foreignMemory.id,
-            category: "__mc_visibility__",
-        });
-        const revoke = renderM1(options, { ...markers, maxMemoryMutationId: grantMutation.id }, [
+        const grantId = getMaxMemoryMutationId(db, foreign) ?? 0;
+        expect(grantId).toBeGreaterThan(0);
+        expect(
+            setMemoryClassification(db, foreignMemory.id, { importance: 99, shareable: true }),
+        ).toBe(true);
+        expect(getMaxMemoryMutationId(db, foreign)).toBe(grantId);
+        expect(setMemoryClassification(db, foreignMemory.id, { shareable: false })).toBe(true);
+        const revoke = renderM1(options, { ...markers, maxMemoryMutationId: grantId }, [
             foreignMemory.id,
             ownMemory.id,
         ]);
