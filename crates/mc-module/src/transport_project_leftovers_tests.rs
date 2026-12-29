@@ -235,6 +235,11 @@ async fn project_leftovers_decodes_the_five_project_resolutions() {
     let wrong = json!({"result": {"projectId": "pj-other", "via": "unmanaged", "gone": false, "unmanaged": true}});
     f.entorhinal.answer(RESOLVE, wrong);
     assert_eq!(leftovers::project_exists(client, PROJECT).await, None);
+    // Two statements that contradict each other never permit a deletion.
+    let both =
+        json!({"result": {"projectId": PROJECT, "via": "gone", "gone": true, "unmanaged": true}});
+    f.entorhinal.answer(RESOLVE, both);
+    assert_eq!(leftovers::project_exists(client, PROJECT).await, None);
 }
 
 #[tokio::test(start_paused = true)]
