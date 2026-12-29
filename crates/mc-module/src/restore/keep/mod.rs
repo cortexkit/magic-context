@@ -56,6 +56,26 @@ pub(super) struct Carry<'a, S, R> {
     pub reached: R,
 }
 
+pub(super) fn previous_reminders(
+    undo: &Path,
+    scratch: &Path,
+    progress: &Progress<'_>,
+) -> Option<u64> {
+    // Use a private snapshot when the undo store has SQLite sidecars. Even
+    // a read-only connection can change undo's shared memory file.
+    let old = source::old(
+        undo.join(storage_paths::SESSION_DB),
+        source::Kind::Sessions,
+        scratch,
+        progress,
+    )
+    .ok()
+    .flatten()?;
+    super::wrapups::reminder_high_water(old.connection())
+        .ok()
+        .flatten()
+}
+
 pub(super) fn carry(
     db: &ContextDb,
     store: &Store,

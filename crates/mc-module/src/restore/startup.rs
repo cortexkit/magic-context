@@ -316,15 +316,7 @@ fn finish_at(
         check_stop()?;
         let now = now();
         let (taken_over, reminder_floor) = dreams::take_over(&db, &key, now, || {
-            undo.and_then(|undo| {
-                read_only::read(
-                    &undo.join(storage_paths::SESSION_DB),
-                    super::wrapups::reminder_high_water,
-                )
-                .ok()
-                .flatten()
-                .flatten()
-            })
+            undo.and_then(|undo| keep::previous_reminders(undo, scratch, &progress))
         })?;
         if taken_over {
             progress.worked(1, Some(2), What::RECORDS);
