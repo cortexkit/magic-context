@@ -633,18 +633,28 @@ async fn a_stage_built_under_an_older_coding_pin_is_recovered_by_a_current_sessi
     assert!(names.iter().all(|name| *name == names[0]), "{names:?}");
 
     let (_dir, db, _, _) = store("ws-none");
+    db.with_connection(|conn| {
+        // The pack version is old, but the runner can still remember this recent conversation.
+        conn.execute(
+            "UPDATE memory_publications SET committed_at = ?1",
+            [crate::memory_writes::now_ms()],
+        )
+    })
+    .unwrap();
     let unanswered = Failing {
         unknown: true,
         sends: Default::default(),
     };
     run(&unanswered, &db, &job(Authority::from_context(&older))).await;
     assert_eq!(*unanswered.sends.lock().unwrap(), 1);
-    let (stage, pack): (String, Option<String>) = db
+    let (stage, pack, send): (String, Option<String>, String) = db
         .with_connection(|conn| {
             conn.query_row(
-                "SELECT stage_key, json_extract(request_json, '$.memoryPack') FROM memory_stage_attempts",
+                "SELECT stage_key, json_extract(request_json, '$.memoryPack'),
+                        COALESCE(json_extract(request_json, '$.transportSendId'), stage_key)
+                 FROM memory_stage_attempts",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
         })
         .unwrap();
@@ -652,7 +662,10 @@ async fn a_stage_built_under_an_older_coding_pin_is_recovered_by_a_current_sessi
 
     let client = client(None, Some(reply(json!({"action": "new"}))));
     run(&client, &db, &job(Some(authority(None)))).await;
-    assert!(!client.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        client.sends.lock().unwrap().first().unwrap().1.send_id,
+        send
+    );
     assert_eq!(fact_state(&db, 1).0, "applied");
     assert_ne!(stage_row_now(&db, &stage).0, "sending");
 }

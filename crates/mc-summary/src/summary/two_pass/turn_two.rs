@@ -600,7 +600,7 @@ impl Carrier {
         };
         if let Some(usage) = usage
             .as_ref()
-            .filter(|_| !matches!(&result, Err(error) if matches!(error.bookkeeping(), SummaryError::Uncertain(_) | SummaryError::Payer(_))))
+            .filter(|_| !matches!(&result, Err(error) if matches!(error.bookkeeping(), SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_) | SummaryError::Payer(_))))
         {
             let root = run::summary_run_id(&self.child);
             let id = if how.send == SendKind::FactCheck {
@@ -651,10 +651,11 @@ pub struct FactRow {
     content: String,
     anchor_known: bool,
     attempts: i64,
+    reason: Option<String>,
 }
 
 const FACT_COLUMNS: &str =
-    "f.id, f.project_path, f.publication_id, f.category, f.content, f.anchor_known, f.fact_attempts";
+    "f.id, f.project_path, f.publication_id, f.category, f.content, f.anchor_known, f.fact_attempts, f.reason";
 
 fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
     Ok(FactRow {
@@ -665,6 +666,7 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
         content: row.get(4)?,
         anchor_known: row.get::<_, i64>(5)? == 1,
         attempts: row.get(6)?,
+        reason: row.get(7)?,
     })
 }
 
@@ -673,7 +675,8 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
 /// project, oldest first. Only facts under one of `categories`' fact
 /// categories are taken: a fact belongs to the profile whose summarizer
 /// extracted it, and the rest of the project's backlog stays as it is for a
-/// session whose profile has its category.
+/// session whose profile has its category. Lost answers can ride with other
+/// facts, but cannot start another paid send on their own.
 fn select_facts(
     conn: &Connection,
     project: &str,
@@ -755,6 +758,9 @@ fn select_facts(
         )?
         .collect::<Result<_, _>>()?;
     facts.extend(backlog);
+    if facts.iter().all(|fact| lost_answer(fact.reason.as_deref())) {
+        facts.clear();
+    }
     Ok(facts)
 }
 
@@ -2414,9 +2420,10 @@ impl<C: RunnerClient> Resolver<'_, C> {
                             .map_err(|error| error.to_string())?;
                         reply
                     }
-                    Err((SummaryError::Uncertain(_), by_stop)) => {
-                        return Ok(Err(Stopped::Unknown { by_stop }))
-                    }
+                    Err((
+                        SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_),
+                        by_stop,
+                    )) => return Ok(Err(Stopped::Unknown { by_stop })),
                     Err((SummaryError::StoppedBeforeSend | SummaryError::PackChanged, _)) => {
                         return Ok(Err(Stopped::Session));
                     }
@@ -2749,6 +2756,27 @@ pub(in crate::summary) fn count_visit(conn: &Connection, stage: &str) -> rusqlit
 /// The closing state of a stage an earlier module process left open and
 /// unanswered, or whose saved reply can't be used.
 pub const RELEASED_AT_RESTART: &str = "released_at_restart";
+const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+const CHECK_OUTCOME_UNKNOWN: &str = "check_outcome_unknown";
+const PAYER_CHANGED: &str = "payer_changed";
+const TOO_OLD: &str = "too_old";
+const CHILD_AGE_UNKNOWN: &str = "child_age_unknown";
+const CARRIER_UNREACHABLE: &str = "carrier_unreachable";
+
+fn lost_answer(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            OUTCOME_UNKNOWN
+                | CHECK_OUTCOME_UNKNOWN
+                | RELEASED_AT_RESTART
+                | PAYER_CHANGED
+                | TOO_OLD
+                | CHILD_AGE_UNKNOWN
+                | CARRIER_UNREACHABLE
+        )
+    )
+}
 /// Why the facts of a saved reply went back: its chat did not return in time.
 const SAVED_REPLY_UNCLAIMED: &str = "saved_reply_unclaimed";
 /// The closing state of a stage of this process whose memory pack, or whose
@@ -3545,7 +3573,7 @@ fn payer_exit_in(
         Exit::Unreachable { changed, .. } => {
             mark_payer_rest(tx, stage, ids)?;
             if *changed {
-                charge_stage_in(tx, stage, "payer_changed", "expired")?;
+                charge_stage_in(tx, stage, PAYER_CHANGED, "expired")?;
             }
             tracing::info!(target: "mc_module::summary::two_pass::turn_two", session = %owner.session,
                 run_id = ids.run.as_deref().unwrap_or(""), state = if *changed { "lost" } else { "resting" },
@@ -3685,7 +3713,7 @@ async fn recover_one<C: RunnerClient>(
             return Ok(None);
         }
         let reason = if crate::memory_writes::now_ms() - row.started_at >= UNREACHABLE_MAX_AGE_MS {
-            Some("carrier_unreachable")
+            Some(CARRIER_UNREACHABLE)
         } else if row.reply.is_none() {
             child_reattach_refusal(db, stage)?
         } else {
@@ -3737,11 +3765,11 @@ fn child_reattach_refusal(
     let Some(started) =
         timestamps.and_then(|(first, published)| first.into_iter().chain(published).min())
     else {
-        return Ok(Some("child_age_unknown"));
+        return Ok(Some(CHILD_AGE_UNKNOWN));
     };
     Ok(
         (crate::memory_writes::now_ms().saturating_sub(started) >= UNREACHABLE_MAX_AGE_MS)
-            .then_some("too_old"),
+            .then_some(TOO_OLD),
     )
 }
 
@@ -3954,21 +3982,17 @@ async fn reattach<C: RunnerClient>(
                 revoke_for_account(db, stage)?;
                 return Ok(Some(wait));
             }
-            Err((SummaryError::Uncertain(error), by_stop)) => {
+            Err((
+                SummaryError::Uncertain(error) | SummaryError::OutcomeUnknown(error),
+                by_stop,
+            )) => {
                 if !by_stop {
                     tracing::warn!(target: "mc_module::summary::two_pass::turn_two", %stage, %error, "ck-mc: turn two: reattaching a stage failed");
                 }
                 let visits =
                     write(db, |tx, _| count_visit(tx, stage)).map_err(|error| error.to_string())?;
                 if visits >= UNKNOWN_MAX_VISITS {
-                    give_up(
-                        if by_stop {
-                            "stopped"
-                        } else {
-                            "outcome_unknown"
-                        },
-                        "expired",
-                    )?;
+                    give_up(if by_stop { "stopped" } else { OUTCOME_UNKNOWN }, "expired")?;
                 }
                 return Ok(None);
             }
@@ -4022,7 +4046,7 @@ async fn reattach<C: RunnerClient>(
                     if by_stop {
                         "stopped"
                     } else {
-                        "check_outcome_unknown"
+                        CHECK_OUTCOME_UNKNOWN
                     },
                     "expired",
                 )?;
@@ -4609,9 +4633,12 @@ async fn send_claimed<C: RunnerClient>(
             )?;
             return Ok(Outcome::Skipped(CHANGED));
         }
-        Err((SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend, _)) => {
-            return Ok(Outcome::InFlight)
-        }
+        Err((
+            SummaryError::Uncertain(_)
+            | SummaryError::OutcomeUnknown(_)
+            | SummaryError::StoppedBeforeSend,
+            _,
+        )) => return Ok(Outcome::InFlight),
         Err((SummaryError::Payer(exit), _)) => {
             return Ok(payer_exit(db, &reserved.stage, &job.owner, &exit)?
                 .map_or(Outcome::InFlight, Outcome::after_wait));

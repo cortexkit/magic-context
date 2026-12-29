@@ -483,6 +483,84 @@ async fn backlog_uses_the_source_digest_and_leaves_other_packs_pending() {
     assert_eq!(pending, 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_lost_facts_cannot_start_a_second_turn_but_can_ride_with_other_facts() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+
+    for (other, selected) in [
+        (None, vec![]),
+        (Some("new"), vec![3, 1, 2]),
+        (Some("revoked"), vec![1, 2]),
+    ] {
+        let (_dir, db, mut job) = store_with_candidates();
+        job.continuation.publication_id.push_str("-next");
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+                 VALUES (?1, 'project', 'head', 2, 1)",
+                [&job.continuation.publication_id],
+            )?;
+            conn.execute("UPDATE memory_pending_facts SET reason = 'outcome_unknown', fact_attempts = 1", [])?;
+            if other == Some("revoked") {
+                conn.execute("UPDATE memory_pending_facts SET reason = 'turn_two_revoked' WHERE id = 2", [])?;
+            }
+            if other == Some("new") {
+                conn.execute(
+                    "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)
+                     VALUES ('project', ?1, 0, 'CONSTRAINTS', 'Verify the new artifacts.')",
+                    [&job.continuation.publication_id],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        let actual: Vec<_> = turn_facts(&db, &job)
+            .unwrap()
+            .into_iter()
+            .map(|fact| fact.id)
+            .collect();
+        assert_eq!(actual, selected, "{other:?}");
+        let client = Client::new(vec![active()], vec![completed("not a decision")]);
+        let _ = run(&client, &db, &job).await;
+        assert_eq!(
+            client.sends.lock().unwrap().len(),
+            usize::from(other.is_some()),
+            "{other:?}"
+        );
+        if other.is_none() {
+            assert_eq!(
+                ledger(&db),
+                (vec![("retryable".into(), 1, None); 2], vec![])
+            );
+        }
+    }
+}
+
+#[test]
+fn second_turn_distinguishes_lost_answers_from_known_releases() {
+    for reason in [
+        "outcome_unknown",
+        "check_outcome_unknown",
+        "released_at_restart",
+        "payer_changed",
+        "too_old",
+        "child_age_unknown",
+        "carrier_unreachable",
+    ] {
+        assert!(lost_answer(Some(reason)), "{reason}");
+    }
+    for reason in [
+        "turn_two_revoked",
+        "transport_failed",
+        "stage2_transport",
+        "malformed_check",
+        "saved_reply_unclaimed",
+        RELEASED_ON_PACK_CHANGE,
+    ] {
+        assert!(!lost_answer(Some(reason)), "{reason}");
+    }
+    assert!(!lost_answer(None), "a new fact can start a send");
+}
+
 fn stored(carrier: &Carrier) -> StageRow {
     StageRow {
         project: carrier.project.clone().unwrap_or_default(),

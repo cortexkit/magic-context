@@ -105,6 +105,7 @@ fn one_read_of_the_vectors_shows_each_fact_the_neighbours_it_had() {
             content: seed.text(),
             anchor_known: id % 2 == 0,
             attempts: 0,
+            reason: None,
         })
         .collect();
     let reader = Reader::default();
