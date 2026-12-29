@@ -38,7 +38,8 @@ impl Checkpoint {
     ) -> Self {
         // A restart reads the stored pack decision again. A loading label
         // describes an in-flight read, not a decision the next process owns.
-        let header = if header.meta["memory_packs"]["project"]["state"] == "loading" {
+        let window = header.window;
+        let mut header = if header.meta["memory_packs"]["project"]["state"] == "loading" {
             let mut meta = header.meta.clone();
             meta.as_object_mut()
                 .expect("meta row")
@@ -49,11 +50,20 @@ impl Checkpoint {
                 ready: header.ready,
                 meta,
                 breakdown: header.breakdown.clone(),
+                window,
             }
             .json()
         } else {
             header.json()
         };
+        // Keep status-only counts out of serialized desktop headers. The
+        // stored header can carry them without changing the app's bytes.
+        if let Some(window) = window {
+            header.pop();
+            header.push_str(",\"_app_window\":");
+            header.push_str(&serde_json::to_string(&window).expect("status counts serialize"));
+            header.push('}');
+        }
         Self {
             header,
             messages: messages
@@ -73,6 +83,7 @@ impl Checkpoint {
                 ready: s.ready,
                 meta: s.meta.clone(),
                 breakdown: s.breakdown.clone(),
+                window: s.window,
             },
             s.messages.iter().map(|(mid, m)| (mid.as_str(), m.as_ref())),
             std::iter::empty(),
@@ -174,6 +185,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
                         ready: legacy.ready,
                         meta: legacy.meta,
                         breakdown: legacy.breakdown,
+                        window: None,
                     },
                     messages.iter().map(|(mid, m)| (mid.as_str(), m)),
                     std::iter::empty(),
@@ -360,6 +372,7 @@ fn load_rows(
             ready: h.ready,
             meta: h.meta,
             breakdown: h.breakdown,
+            window: h.window,
             messages: loaded,
             compartments: Vec::new(),
             decisions,

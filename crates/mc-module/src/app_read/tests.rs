@@ -24,6 +24,7 @@ pub(super) fn fixture() -> Snapshot {
         breakdown: Breakdown::from_value(
             json!({"managed":{"value":true},"as_of":{"step_ref":"m3","at_ms":30},"total":{"tokens":80,"source":"provider"},"context_window":{"tokens":100000,"source":"usage"},"parts":[{"part":"history_raw","tokens":10,"estimate":true,"count":2}],"unattributed":70,"estimation_source":"legacy_estimate"}),
         ),
+        window: None,
         compartments: vec![summaries::Summary {
             sequence: 1,
             first_message_id: "m1".into(),
@@ -2222,6 +2223,7 @@ fn incremental_boundary_timestamps_fill_when_the_message_arrives_later() {
         ready: first.ready,
         meta: first.meta.clone(),
         breakdown: first.breakdown.clone(),
+        window: first.window,
     });
     replica.publish(first);
     let show = |replica: &mut Replica| {
@@ -2410,6 +2412,7 @@ fn a_breakdown_reads_and_serializes_as_the_whole_object() {
             ready: true,
             meta: meta.clone(),
             breakdown,
+            window: None,
         };
         let full = serde_json::to_string(&Whole {
             base: 3,

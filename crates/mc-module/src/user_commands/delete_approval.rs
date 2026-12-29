@@ -151,7 +151,6 @@ pub(crate) enum Check<'a> {
     Daemon(&'a RequestCtx),
     #[cfg(test)]
     Fake(&'a FakeCheck),
-    #[cfg(test)]
     NoRoute,
 }
 
@@ -175,7 +174,6 @@ impl Check<'_> {
             }
             #[cfg(test)]
             Self::Fake(check) => check(summary, operation).await,
-            #[cfg(test)]
             Self::NoRoute => Err(OperatorConfirmError::NotPermitted),
         }
     }
@@ -183,8 +181,9 @@ impl Check<'_> {
     pub(super) async fn cancelled(self) {
         match self {
             Self::Daemon(ctx) => ctx.cancelled().await,
+            Self::NoRoute => std::future::pending().await,
             #[cfg(test)]
-            _ => std::future::pending().await,
+            Self::Fake(_) => std::future::pending().await,
         }
     }
 }

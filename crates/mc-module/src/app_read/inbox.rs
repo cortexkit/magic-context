@@ -63,6 +63,7 @@ impl Command {
     pub(super) fn is_read(&self) -> bool {
         match self {
             Self::Read(..)
+            | Self::ChatStatus(..)
             | Self::Fit(..)
             | Self::PackChangePreview(..)
             | Self::RunnerHead(..)
@@ -82,6 +83,7 @@ impl Command {
     pub(super) fn caller_left(&self) -> bool {
         match self {
             Self::Read(_, _, reply)
+            | Self::ChatStatus(_, reply)
             | Self::PackChangePreview(_, reply)
             | Self::RunnerHead(_, _, _, reply) => reply.is_closed(),
             _ => false,

@@ -1632,6 +1632,7 @@ fn projection(session: SessionRef, marker: &str) -> crate::app_read::Snapshot {
         ready: true,
         meta: json!({"marker": marker}),
         breakdown: Default::default(),
+        window: None,
         compartments: Vec::new(),
         messages: Default::default(),
         decisions: Vec::new(),

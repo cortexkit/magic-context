@@ -318,8 +318,11 @@ impl Replica {
     /// `dreamer.status {project}`.
     pub(super) fn dreamer_status(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = self.dreamer_project(p)?;
+        self.dreamer_status_for(project, now_ms() as i64)
+    }
+
+    pub(super) fn dreamer_status_for(&self, project: &str, now: i64) -> Result<Value, Refusal> {
         let conn = self.context.as_ref().ok_or_else(pages::store_unavailable)?;
-        let now = now_ms() as i64;
         let zone = (self.apps.zone)();
         let engine = self
             .apps

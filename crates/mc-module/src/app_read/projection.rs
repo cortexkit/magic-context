@@ -1850,6 +1850,13 @@ mod tests {
             42
         );
         assert_eq!(stamp.header.meta["queued_stamp_count"], 1);
+        let queued_tokens =
+            stamp.rows[0].1.row.to_value("m2")["stamped_parts"][0]["size"]["tokens"].clone();
+        assert!(queued_tokens.as_u64().is_some_and(|tokens| tokens > 0));
+        assert_eq!(
+            stamp.header.window.map(|counts| counts.queued_tokens),
+            queued_tokens.as_u64()
+        );
         assert!(!stamp.summaries_changed);
         session.summaries.push(StoredCompartment {
             sequence: 1,
@@ -1862,6 +1869,10 @@ mod tests {
         assert!(summary.rows.is_empty());
         assert!(summary.summaries_changed);
         assert_eq!(summary.header.meta["queued_stamp_count"], 0);
+        assert_eq!(
+            summary.header.window.map(|counts| counts.queued_tokens),
+            Some(0)
+        );
     }
 
     /// The head's blocks are counted in the reading model's vocabulary, the

@@ -82,6 +82,7 @@ fn version_seven_store(path: &std::path::Path) -> Vec<Saved> {
         ready: true,
         meta: sample.meta.clone(),
         breakdown: sample.breakdown.clone(),
+        window: None,
     }
     .json();
     for session in &saved {

@@ -502,6 +502,20 @@ fn load(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Projection> {
 }
 
 impl Replica {
+    pub(super) fn status_summarizer(&self, key: &SessionRef, now: i64) -> Result<Value, Refusal> {
+        if let Some(projection) = self
+            .summarizers
+            .entries
+            .get(key)
+            .map(|kept| &kept.projection)
+            .or_else(|| self.summarizers.cold.entries.get(key).map(|(_, kept)| kept))
+        {
+            return Ok(projection.row(now));
+        }
+        // A status poll need not subscribe to the next summarizer deadline.
+        Ok(self.cold_summarizer(key)?.row(now))
+    }
+
     fn cold_summarizer(&self, key: &SessionRef) -> Result<Projection, Refusal> {
         let projection = self
             .store

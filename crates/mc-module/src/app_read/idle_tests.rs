@@ -220,6 +220,7 @@ async fn idle_keep_is_lru_bounded_and_released_on_setup_and_forget() {
             ready: snapshot.ready,
             meta: snapshot.meta,
             breakdown: snapshot.breakdown,
+            window: snapshot.window,
         }),
         rows: vec![],
         reset_from: None,

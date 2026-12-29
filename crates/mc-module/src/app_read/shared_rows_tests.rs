@@ -13,6 +13,7 @@ fn update(snapshot: &Snapshot) -> Update {
             ready: snapshot.ready,
             meta: snapshot.meta.clone(),
             breakdown: snapshot.breakdown.clone(),
+            window: snapshot.window,
         }),
         rows: vec![],
         reset_from: None,

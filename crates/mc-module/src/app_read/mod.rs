@@ -36,6 +36,8 @@ pub(crate) mod row;
 mod search;
 pub(crate) mod sessions;
 mod states;
+#[path = "../app_window/status.rs"]
+pub(crate) mod status;
 pub(crate) mod summaries;
 pub(crate) mod summarizer;
 mod watch;
@@ -110,6 +112,8 @@ pub(crate) struct Header {
     pub ready: bool,
     pub meta: Value,
     pub breakdown: Breakdown,
+    #[serde(default, rename = "_app_window", skip_serializing)]
+    pub window: Option<status::Counts>,
 }
 
 impl Header {
@@ -354,6 +358,7 @@ pub(crate) struct Snapshot {
     pub ready: bool,
     pub meta: Value,
     pub breakdown: Breakdown,
+    pub window: Option<status::Counts>,
     /// The session's summaries by ids and ordinals, with their message
     /// times. Their bodies stay in `mc.db` ([`summaries`]).
     pub compartments: Vec<summaries::Summary>,
@@ -463,6 +468,7 @@ enum Command {
     /// [`Replica::release`].
     Release(SessionRef),
     Read(String, Value, oneshot::Sender<Result<Value, Refusal>>),
+    ChatStatus(SessionRef, oneshot::Sender<Result<Value, Refusal>>),
     Fit(Value, fit::Reply),
     PackChangePreview(Value, oneshot::Sender<Result<Value, Refusal>>),
     RunnerHead(
@@ -494,6 +500,7 @@ impl Command {
             Self::Read(method, ..) | Self::RunnerHead(method, ..) => return method.clone().into(),
             Self::Activate(..) => "activate",
             Self::Update(..) => "update",
+            Self::ChatStatus(..) => "chat.status",
             Self::Fit(..) => "memories.fit",
             Self::PackChangePreview(..) => "pack_change_preview",
             Self::Watch(..) => "watch",
@@ -676,6 +683,9 @@ impl AppRead {
                         Command::Release(key) => replica.release(&key),
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
+                        }
+                        Command::ChatStatus(key, reply) => {
+                            let _ = reply.send(replica.chat_status(&key));
                         }
                         Command::Fit(params, reply) => replica.fit(&params, &fit_lane, reply),
                         Command::PackChangePreview(params, reply) => {
@@ -1250,6 +1260,7 @@ impl Replica {
             ready: false,
             meta: Value::Null,
             breakdown: Breakdown::default(),
+            window: None,
             compartments,
             messages: BTreeMap::new(),
             decisions: Vec::new(),
@@ -1310,6 +1321,7 @@ impl Replica {
             ready: false,
             meta: Value::Null,
             breakdown: Breakdown::default(),
+            window: None,
             compartments: Vec::new(),
             messages: BTreeMap::new(),
             decisions: Vec::new(),
@@ -1325,6 +1337,7 @@ impl Replica {
         snapshot.ready = h.ready;
         snapshot.meta = h.meta.clone();
         snapshot.breakdown = h.breakdown.clone();
+        snapshot.window = h.window;
         if let Some(from) = update.reset_from {
             let before = snapshot.messages.len();
             snapshot

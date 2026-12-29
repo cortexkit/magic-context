@@ -2242,6 +2242,9 @@ impl Drop for SwitchWatchRegistration<'_> {
     }
 }
 
+#[path = "app_window/routes.rs"]
+mod app_window;
+
 /// Serves the provider ops for the daemon.
 pub struct Handler {
     module: Module<SubcRunnerClient>,
@@ -2257,6 +2260,7 @@ pub struct Handler {
     app_bound: Mutex<HashMap<u16, AppCaller>>,
     app_refusals: AppRefusalLog,
     command_bound: Mutex<HashMap<u16, Principal>>,
+    app_window_bound: app_window::Routes,
     pack_preview_bound: Mutex<HashSet<u16>>,
     /// Routes bound to the catalog consumer service, by Entorhinal only.
     catalog_consumer_bound: Mutex<HashSet<u16>>,
@@ -3017,6 +3021,9 @@ impl Handler {
         if let Some(answer) = self.import_request(channel, body).await {
             return Some(answer);
         }
+        if let Some(answer) = self.app_window_request(channel, body).await {
+            return Some(answer);
+        }
         if let Some(answer) = self.chat_erase(channel, body).await {
             return Some(answer);
         }
@@ -3115,6 +3122,7 @@ impl Handler {
             app_bound: Mutex::default(),
             app_refusals: AppRefusalLog::default(),
             command_bound: Mutex::default(),
+            app_window_bound: Default::default(),
             pack_preview_bound: Mutex::default(),
             catalog_consumer_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
@@ -4262,6 +4270,9 @@ impl ModuleHandler for Handler {
         if let Some(decision) = self.app_move.bind(request) {
             return decision;
         }
+        if self.app_window_bound.bind(request) {
+            return BindDecision::accept();
+        }
         match &request.call_mode {
             CallMode::Unknown(mode) => {
                 return BindDecision::reject(
@@ -4624,6 +4635,7 @@ impl ModuleHandler for Handler {
     async fn on_route_gone(&self, handle: &RouteHandle) {
         self.restore_here_routes.gone(handle);
         self.app_move.gone(handle);
+        self.app_window_bound.gone(handle);
         let mut routes = self.program_routes.lock().expect("program routes");
         if routes
             .get(&handle.channel)
@@ -4641,6 +4653,7 @@ impl ModuleHandler for Handler {
         self.program_routes.lock().expect("program routes").clear();
         self.restore_here_routes.clear();
         self.app_move.clear();
+        self.app_window_bound.clear();
         Ok(())
     }
 

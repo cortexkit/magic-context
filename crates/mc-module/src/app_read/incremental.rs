@@ -70,7 +70,25 @@ struct Cached {
     reasoning: u64,
     /// Raw, tool, reasoning, person text, then notice text provenance.
     sources: [Sources; 5],
-    stamps: usize,
+    stamps: Stamps,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Stamps {
+    parts: usize,
+    tokens: u64,
+}
+
+impl Stamps {
+    fn add(&mut self, other: Self) {
+        self.parts += other.parts;
+        self.tokens += other.tokens;
+    }
+
+    fn subtract(&mut self, other: Self) {
+        self.parts -= other.parts;
+        self.tokens -= other.tokens;
+    }
 }
 #[derive(Clone)]
 struct Usage {
@@ -176,7 +194,7 @@ struct Totals {
     tool: u64,
     reasoning: u64,
     sources: [Sources; 5],
-    queued: usize,
+    queued: Stamps,
 }
 
 #[derive(Clone)]
@@ -188,7 +206,7 @@ pub(crate) struct Projection {
     positions: HashMap<String, u64>,
     usages: BTreeMap<u64, Usage>,
     summarizer_counts: SummarizerCounts,
-    stamped: BTreeMap<u64, usize>,
+    stamped: BTreeMap<u64, Stamps>,
     totals: Totals,
     pub(crate) dirty: BTreeSet<String>,
     pub(crate) summaries_dirty: bool,
@@ -377,7 +395,7 @@ impl Projection {
                 self.totals.sources[at].adjust(old.sources[at], Sources::default());
             }
             if !self.summarized(ordinal) {
-                self.totals.queued -= old.stamps;
+                self.totals.queued.subtract(old.stamps);
             }
             self.positions.remove(&old.mid);
             self.snapshot_rows.remove(&old.mid);
@@ -519,7 +537,7 @@ impl Session {
                 tool: 0,
                 reasoning: 0,
                 sources: [Sources::default(); 5],
-                stamps: 0,
+                stamps: Stamps::default(),
             });
             if model_changed
                 || row.row.is_none()
@@ -625,8 +643,10 @@ impl Session {
                 .stamped
                 .iter()
                 .filter(|(ordinal, _)| !p.summarized(**ordinal))
-                .map(|(_, count)| count)
-                .sum();
+                .fold(Stamps::default(), |mut sum, (_, count)| {
+                    sum.add(*count);
+                    sum
+                });
             p.summaries_dirty = false;
             true
         } else {
@@ -767,7 +787,7 @@ impl Session {
             p.totals.tool -= cached.tool;
             p.totals.reasoning -= cached.reasoning;
             if !summarized {
-                p.totals.queued -= cached.stamps;
+                p.totals.queued.subtract(cached.stamps);
             }
             let (message, raw, tool, reasoning, user_text, stamps, sources) = message(
                 self,
@@ -794,9 +814,9 @@ impl Session {
             p.totals.tool += tool;
             p.totals.reasoning += reasoning;
             if !summarized {
-                p.totals.queued += stamps;
+                p.totals.queued.add(stamps);
             }
-            if stamps == 0 {
+            if stamps.parts == 0 {
                 p.stamped.remove(&ordinal);
             } else {
                 p.stamped.insert(ordinal, stamps);
@@ -914,7 +934,7 @@ impl Session {
             breakdown["unattributed"] = Value::Null;
             breakdown["estimation_source"] = Value::Null;
         }
-        let mut meta = json!({"session_id":self.key.session,"compartment_count":self.summaries.len(),"newest_compartment_at_ms":self.summaries.last().map(|c|c.created_at),"queued_stamp_count":p.totals.queued,"compartment_in_progress":self.summarizing,"historian_failure_count":self.app.failures,"historian_last_error":self.app.last_error,
+        let mut meta = json!({"session_id":self.key.session,"compartment_count":self.summaries.len(),"newest_compartment_at_ms":self.summaries.last().map(|c|c.created_at),"queued_stamp_count":p.totals.queued.parts,"compartment_in_progress":self.summarizing,"historian_failure_count":self.app.failures,"historian_last_error":self.app.last_error,
             "historian_last_error_at_ms":self.app.last_error_at_ms,
             "historian_failures_since_success":self.app.failures_since_success,
              "memory_block_count":memory_count,"cache_ttl":null,"last_response_time_ms":at,"is_subagent":!self.features.summarizer,"last_input_tokens":provider,"execute_threshold":{"percentage":self.threshold.0,"tokens":(crate::pass::usable_window(&self.conditions) as f64 * self.threshold.0 / 100.0).floor() as u64,"source":self.threshold.1}});
@@ -927,6 +947,10 @@ impl Session {
             ready: self.index_ready,
             meta,
             breakdown: Breakdown::new(breakdown, summaries),
+            window: Some(crate::app_read::status::Counts {
+                queued_tokens: p.totals.queued.tokens,
+                through_message: self.summaries.last().map(|summary| summary.end_message),
+            }),
         };
         let header = if let Some(old) = p.header.as_ref().filter(|old| old.as_ref() == &header) {
             old.clone()
@@ -1153,6 +1177,7 @@ impl Session {
             ready: h.ready,
             meta: h.meta.clone(),
             breakdown: h.breakdown.clone(),
+            window: h.window,
             // The replica reads this index from `mc.db`; a session
             // without one still shows its summaries this way.
             compartments: self
@@ -1203,8 +1228,8 @@ fn message(
     messages: &BTreeSet<String>,
     replacements: &BTreeMap<lanes::PartKey, Replacement>,
     cut: Option<u64>,
-) -> (Message, u64, u64, u64, [u64; 2], usize, [Sources; 5]) {
-    let mut stamps = 0;
+) -> (Message, u64, u64, u64, [u64; 2], Stamps, [Sources; 5]) {
+    let mut stamps = Stamps::default();
     let mut raw = 0;
     let mut user_text = [0; 2];
     let mut tool = 0;
@@ -1252,7 +1277,10 @@ fn message(
         } else if removed {
             PartState::Dropped { size }
         } else if queued {
-            stamps += 1;
+            stamps.add(Stamps {
+                parts: 1,
+                tokens: size.tokens,
+            });
             PartState::Stamped {
                 at_ms: session.app.stamps.get(&key).copied(),
                 size,

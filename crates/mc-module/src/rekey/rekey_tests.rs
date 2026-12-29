@@ -250,6 +250,7 @@ fn rekey_preserves_every_table_and_restores_session_state() {
             ready: true,
             meta: json!({"model":"test"}),
             breakdown: crate::app_read::Breakdown::from_value(json!({"total":{"tokens":123}})),
+            window: None,
             compartments: Vec::new(),
             messages,
             decisions: decisions.clone(),

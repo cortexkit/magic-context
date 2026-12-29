@@ -53,6 +53,7 @@ fn delta(snapshot: &Snapshot) -> Update {
             ready: snapshot.ready,
             meta: json!({"changed":true}),
             breakdown: snapshot.breakdown.clone(),
+            window: snapshot.window,
         }),
         rows: vec![("m2".into(), Arc::new(message))],
         reset_from: None,
@@ -721,6 +722,7 @@ fn app_read_lazy_synthetic_startup_footprint() {
         ready: true,
         meta: snapshot.meta,
         breakdown: snapshot.breakdown,
+        window: snapshot.window,
     }
     .json();
     let mut headers = tx

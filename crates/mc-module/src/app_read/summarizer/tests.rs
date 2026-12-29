@@ -61,6 +61,7 @@ fn unchanged_delta() -> Update {
             ready: snapshot.ready,
             meta: snapshot.meta,
             breakdown: snapshot.breakdown,
+            window: snapshot.window,
         }),
         head: Default::default(),
         rows: Vec::new(),

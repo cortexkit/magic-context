@@ -158,6 +158,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return serde_json::to_value(commands::describe())
                 .map_err(|_| commands::invalid("reply"));
         };
+        self.command_on_bound_subject(request, check, computer)
+            .await
+    }
+
+    pub(crate) async fn command_on_bound_subject(
+        &self,
+        request: crate::user_commands::Request,
+        check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        use crate::user_commands as commands;
         let Some(key) = request.key() else {
             return self.owner_command(request, check, computer).await;
         };

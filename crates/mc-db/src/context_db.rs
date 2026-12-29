@@ -1104,10 +1104,18 @@ impl ContextDb {
         harness: &str,
         session: &str,
     ) -> Result<NewestCompartment, String> {
-        let connection = self.lock();
-        connection
-            .query_row(
-                "SELECT COUNT(*),
+        Self::newest_compartment_in(&self.lock(), harness, session)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The same summary counts on a read-only replica connection.
+    pub fn newest_compartment_in(
+        connection: &Connection,
+        harness: &str,
+        session: &str,
+    ) -> rusqlite::Result<NewestCompartment> {
+        connection.query_row(
+            "SELECT COUNT(*),
                         (SELECT sequence FROM compartments
                           WHERE session_id = ?1 AND harness = ?2
                           ORDER BY sequence DESC LIMIT 1),
@@ -1116,16 +1124,15 @@ impl ContextDb {
                           ORDER BY sequence DESC LIMIT 1)
                    FROM compartments
                   WHERE session_id = ?1 AND harness = ?2",
-                params![session, harness],
-                |row| {
-                    Ok(NewestCompartment {
-                        count: crate::storage_values::read_unsigned(row, 0)?,
-                        sequence: row.get(1)?,
-                        end_message: row.get(2)?,
-                    })
-                },
-            )
-            .map_err(|error| error.to_string())
+            params![session, harness],
+            |row| {
+                Ok(NewestCompartment {
+                    count: crate::storage_values::read_unsigned(row, 0)?,
+                    sequence: row.get(1)?,
+                    end_message: row.get(2)?,
+                })
+            },
+        )
     }
 
     /// Read stored summaries on the caller's connection and transaction.

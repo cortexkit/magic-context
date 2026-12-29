@@ -241,6 +241,29 @@ fn search_predicate(words: &[&str], indexed: bool, sql: &mut String, binds: &mut
     }
 }
 
+pub(super) fn memory_counts(
+    conn: &Connection,
+    level: &str,
+    owner: &str,
+) -> Result<Vec<(String, String, i64)>, Refusal> {
+    conn.prepare(
+        "SELECT category, COALESCE(status, 'active'), COUNT(*) FROM memories
+          WHERE level = ?1 AND owner_id = ?2 GROUP BY 1, 2",
+    )
+    .and_then(|mut statement| {
+        statement
+            .query_map(params![level, owner], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect()
+    })
+    .map_err(pages::memory_store_error)
+}
+
+pub(super) fn memory_total(counts: &[(String, String, i64)]) -> i64 {
+    counts.iter().map(|(_, _, count)| count).sum()
+}
+
 impl Replica {
     pub(super) fn context(&self) -> Result<&Connection, Refusal> {
         self.context
@@ -272,23 +295,10 @@ impl Replica {
             .context()?
             .unchecked_transaction()
             .map_err(pages::memory_store_error)?;
-        let counts: Vec<(String, String, i64)> = conn
-            .prepare(
-                "SELECT category, COALESCE(status, 'active'), COUNT(*) FROM memories
-                  WHERE level = ?1 AND owner_id = ?2 GROUP BY 1, 2",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![level, owner], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })?
-                    .collect()
-            })
-            .map_err(pages::memory_store_error)?;
+        let counts = memory_counts(&conn, &level, &owner)?;
         let mut by_category = Map::new();
-        let mut total = 0;
+        let total = memory_total(&counts);
         for (category, status, count) in counts {
-            total += count;
             let entry = by_category
                 .entry(category)
                 .or_insert_with(|| json!({"active": 0, "permanent": 0, "archived": 0}));
