@@ -2059,6 +2059,7 @@ const TEMPLATE_DATA = [
 "ck-mc: mc.db: WAL switch deferred; continuing in the current mode",
 "ck-mc: recording the last fleet join divergence for doctor failed",
 "ck-mc: session: queued drop forgotten after a second refused view",
+"ck-mc: session: search indexing skipped an unreadable sealed part",
 "committed revert tag cleanup skipped: all staged rows still exist",
 "compaction-off render changed the head: stripping signed thinking",
 "historian publish stage: stage=parse status=started elapsed=0.0ms",
