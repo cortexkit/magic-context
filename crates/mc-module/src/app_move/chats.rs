@@ -212,6 +212,9 @@ async fn install(
         })?;
         let mut prepared = Durable {
             marker_possible: true,
+            chat_scope: Some(crate::route::ChatScope::personal_before_setup(
+                plan.project.clone(),
+            )),
             move_floor: cut.map(|(ordinal, mid)| MoveFloor {
                 ordinal,
                 mid: mid.to_owned(),

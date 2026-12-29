@@ -45,6 +45,27 @@ impl ChatScope {
         }
     }
 
+    /// For a chat of the person's own app that was moved here and hasn't been
+    /// opened yet. No scope exists for it, so it has no reference; its first
+    /// Setup puts the daemon's stamp in this place. Without the mark that
+    /// Setup would look like a chat of an agent turning personal, which drops
+    /// the prepared view.
+    pub fn personal_before_setup(project_id: Option<String>) -> Self {
+        Self {
+            owner: Principal::Reserved {
+                module_id: PERSONAL_OWNER.into(),
+            },
+            scope_ref: String::new(),
+            scope_epoch: 0,
+            agent_id: None,
+            project_id,
+            owner_authorized: false,
+            personal: true,
+            personal_worker: false,
+            session_id: None,
+        }
+    }
+
     pub fn paying_agent(stamp: &ScopeStamp) -> Option<&str> {
         if Self::personal_stamp(stamp) {
             return None;
