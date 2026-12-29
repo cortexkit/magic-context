@@ -164,7 +164,11 @@ async fn setup(f: &Fixture, key: SessionRef, probe: &SetupProbe, window: u64) ->
         agent_id: None,
         paying_agent: None,
         workdir: None,
-        chat_scope: None,
+        // The app opens every chat with the personal mark; without it the
+        // chat would count as an agent's, and its prepared view is dropped.
+        chat_scope: Some(Arc::new(crate::route::ChatScope::personal_before_setup(
+            None,
+        ))),
     };
     let mut setup = SetupRequest::new(
         "head",
