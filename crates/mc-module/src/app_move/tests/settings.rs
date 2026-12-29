@@ -237,6 +237,39 @@ async fn settings_use_recorded_ids_and_all_folders_for_named_projects() {
 }
 
 #[tokio::test]
+async fn settings_of_an_app_that_was_not_asked_for_are_not_read() {
+    let f = Fixture::new();
+    let (engine, _) = engine(&f);
+    write(
+        &f.dir.path().join(".pi/agent/magic-context.jsonc"),
+        r#"{"enabled":false}"#,
+    );
+    assert_eq!(
+        settings(&engine, &["opencode2"], None).await,
+        json!({"report":null})
+    );
+}
+
+#[tokio::test]
+async fn settings_answer_while_a_change_of_the_move_is_admitted() {
+    let f = Fixture::new();
+    let (engine, user) = engine(&f);
+    write(&user, "{}");
+    let admitted = engine.clone();
+    let (held, wait) = (tokio::sync::oneshot::channel(), std::sync::mpsc::channel());
+    let holder = std::thread::spawn(move || {
+        let _change = admitted.admission.lock().unwrap();
+        held.0.send(()).unwrap();
+        wait.1.recv().unwrap();
+    });
+    held.1.await.unwrap();
+    let answer = settings(&engine, &["pi"], None).await;
+    wait.0.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(answer["report"]["manages"], "context");
+}
+
+#[tokio::test]
 async fn settings_read_the_shared_file_then_only_requested_legacy_locations() {
     let f = Fixture::new();
     let (engine, user) = engine(&f);
