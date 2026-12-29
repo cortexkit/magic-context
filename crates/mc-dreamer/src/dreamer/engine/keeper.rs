@@ -1298,7 +1298,13 @@ pub mod tests {
 
     fn assert_keeper_projects(settings: Settings, expected: &[&str]) {
         let staging = crate::memory_levels::agent_staging_key("agent_0000000000000002");
-        let candidates = ["first", "second", "outside", staging.as_str()];
+        let candidates = [
+            "first",
+            "second",
+            "outside",
+            staging.as_str(),
+            crate::memory_levels::SUMMARY_ONLY_STAGE_KEY,
+        ];
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
         let engine = Engine::new("keeper", crate::dreamer::tasks());

@@ -106,6 +106,9 @@ async fn acquiring_a_project_keeps_the_open_summary_without_sending_or_writing_f
     let (mut chat, mut settings) = super::restart_follow_tests::session(dir.path());
     let project = chat.project.take().unwrap();
     let context = chat.memory_context.take().unwrap();
+    let original = crate::summary::prompts::SummaryPrompts::for_context(None).unwrap();
+    let current = crate::summary::prompts::SummaryPrompts::for_context(Some(&context)).unwrap();
+    assert_ne!(original.digest, current.digest);
     let runner = start(&chat, &settings).await;
     chat.project = Some(project);
     chat.set_memory_context(context);
@@ -140,4 +143,25 @@ fn losing_the_project_does_not_consume_a_projects_open_send() {
     assert!(chat.restart_follow(&settings, &stops).is_none());
     chat.project = project;
     assert!(chat.restart_follow(&settings, &stops).is_some());
+}
+
+#[test]
+fn the_summary_only_key_confers_no_writable_level_even_if_stamped_on_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = super::restart_follow_tests::session(dir.path());
+    assert!(chat.writable_memory_level().is_some());
+    chat.project.as_mut().unwrap().id = SUMMARY_ONLY_STAGE_KEY.into();
+    assert!(chat.writable_memory_level().is_none());
+    let request = chat.summary_request(&settings, 1, 5, true, true);
+    assert!(request.project.is_none());
+    assert!(!request.memory_enabled);
+    use crate::summary::validate::{PrimerCandidate, ValidatedChunk};
+    let mut validated = ValidatedChunk::default();
+    validated.primer_candidates.push(PrimerCandidate {
+        question: "Why?".into(),
+        origin_compartment_index: None,
+    });
+    let recall = chat.publication_recall(&validated, 1);
+    assert!(recall.project.is_none());
+    assert!(recall.primer.is_none());
 }

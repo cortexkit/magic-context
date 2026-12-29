@@ -329,6 +329,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summary_only_recovers_the_exact_bundled_pack_but_not_an_unknown_digest() {
+        let context = crate::memory_profile::desk_tests::context();
+        let bundled = super::super::bundled::swe().unwrap();
+        for name in [Some(bundled.name.as_str()), None] {
+            let recovered =
+                SummaryPrompts::for_recorded_summary(Some(&context), name, &bundled.digest)
+                    .unwrap();
+            assert_eq!(recovered.digest, bundled.digest);
+        }
+        let result = SummaryPrompts::for_recorded_summary(
+            Some(&context),
+            Some(&bundled.name),
+            "sha256:no-old-pack",
+        );
+        assert!(
+            matches!(result, Err(error) if error == "the original summary prompts are unavailable")
+        );
+    }
+
+    #[test]
+    fn summary_only_can_reuse_a_cached_pack_no_longer_chosen_by_the_chat() {
+        // The first send loaded an external pack that only the prompt cache
+        // still holds. It is not a bundled or installed profile.
+        let mut profile = super::super::bundled::swe().unwrap();
+        profile.name = "@test/previous-summary-pack".into();
+        profile.digest = "sha256:test-previous-summary-pack".into();
+        let old = Arc::new(SummaryPrompts::from_profile(&profile).unwrap());
+        CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((profile.digest.clone(), true), Arc::clone(&old));
+        let recovered =
+            SummaryPrompts::for_recorded_summary(None, Some(&profile.name), &profile.digest)
+                .unwrap();
+        assert!(Arc::ptr_eq(&old, &recovered));
+    }
+
+    #[test]
     fn the_bundled_profile_renders_every_summarizer_text() {
         let prompts = SummaryPrompts::bundled();
         for text in [&prompts.system, &prompts.turn_one] {

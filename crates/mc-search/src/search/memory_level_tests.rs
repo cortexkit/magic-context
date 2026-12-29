@@ -17,6 +17,18 @@ const SEMANTIC: sources::Semantic<'static> = sources::Semantic {
 
 use super::memory_level_test_support::{reply_ids, scope, store, PROJECT, WORKSPACE};
 
+#[test]
+fn summary_only_does_not_add_a_project_to_the_search_scope() {
+    let seen = BTreeMap::new();
+    let mut search = scope(Some("workspace"), &seen, None);
+    search.project = Some("pj-real");
+    assert_eq!(search.memory_owners().project, Some("pj-real"));
+    search.project = Some(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY);
+    let owners = search.memory_owners();
+    assert_eq!(owners.project, None);
+    assert_eq!(owners.workspace, Some("workspace"));
+}
+
 fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
     ids.sort_unstable();
     ids

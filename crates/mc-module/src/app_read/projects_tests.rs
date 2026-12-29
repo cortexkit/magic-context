@@ -179,6 +179,25 @@ fn the_summary_only_key_cannot_give_a_chat_a_project_in_the_apps() {
     );
 }
 
+#[test]
+fn the_facts_page_refuses_summary_only_even_if_the_app_catalog_contains_it() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY as KEY;
+    let fixture = store();
+    let mut replica = fixture.replica();
+    replica.apps.projects.entry(KEY.into()).or_default();
+    let refused = replica
+        .read("facts.page", &json!({"project": KEY}))
+        .unwrap_err();
+    assert_eq!(refused.code, "project_unknown");
+    assert!(
+        refused.detail.is_none(),
+        "a staging key gets no project setup advice"
+    );
+    assert!(replica
+        .read("facts.page", &json!({"project": PROJECT}))
+        .is_ok());
+}
+
 /// An empty list would say that nothing is left.
 #[test]
 fn a_store_that_cannot_be_read_is_an_error() {

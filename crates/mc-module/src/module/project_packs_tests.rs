@@ -11,6 +11,39 @@ use crate::memory_profile::pack_fixtures::{compiled, compiled_at, legal, Built};
 use super::memory_context_recording::{pack_identity, record, Client, Fixture, Reply, PROJECT};
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_summary_only_stamp_creates_no_project_at_setup_and_cannot_choose_its_pack() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY as KEY;
+    let mut fixture = Fixture::new(Reply::NoPin);
+    let mut registered = placed(Some(KEY), None);
+    let mut choice = blocked_record(&compiled(1));
+    choice["project_id"] = json!(KEY);
+    registered["result"]["project_pack"] = choice;
+    fixture.project_reply(registered);
+    fixture.route.project.as_mut().unwrap().id = KEY.into();
+    let module = fixture.start();
+    fixture.setup(&module).await;
+    assert!(!module
+        .inner
+        .session_projects
+        .lock()
+        .unwrap()
+        .contains_key(&fixture.route.session));
+    // The stamped folder is not a usable project record, even if the service
+    // answers with that same ID and an explicit pack choice.
+    assert_ne!(
+        saved(&module, &fixture.route.session).profile.state,
+        "blocked"
+    );
+    let before = fixture.reads();
+    refresh(&module, &[&fixture.route.session]).await;
+    assert_eq!(
+        fixture.reads(),
+        before,
+        "a reserved stamp is not polled as a live project"
+    );
+}
+
 /// R7: the app pack projection for each record shape, next to the v38 sample
 /// set's member names.
 #[tokio::test(start_paused = true)]

@@ -1005,5 +1005,9 @@ mod cases;
 mod payer_follow_tests;
 
 #[cfg(test)]
+#[path = "summary_only_follow_tests.rs"]
+mod summary_only_follow_tests;
+
+#[cfg(test)]
 #[path = "summary_only_payer_follow_tests.rs"]
 mod summary_only_payer_follow_tests;

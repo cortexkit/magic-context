@@ -106,6 +106,24 @@ impl Fixture {
 }
 
 #[test]
+fn the_keeper_does_not_plan_candidates_for_the_summary_only_key() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
+    let f = Fixture::new();
+    let lines = f.lines();
+    let mut night = f.night("check-scope", day(10), &lines);
+    f.memory(1, noon(day(1)));
+    f.sql(
+        "UPDATE memories SET owner_id = ?1 WHERE id = 1",
+        [SUMMARY_ONLY_STAGE_KEY],
+    );
+    night.project = SUMMARY_ONLY_STAGE_KEY;
+    assert!(plan(&f.db, &night, vec![1]).unwrap().is_empty());
+    f.sql("UPDATE memories SET owner_id = ?1 WHERE id = 1", [PROJECT]);
+    night.project = PROJECT;
+    assert_eq!(plan(&f.db, &night, vec![1]).unwrap().len(), 1);
+}
+
+#[test]
 fn all_five_classes_order_contiguously_and_exclusions_do_not_use_slots() {
     let f = Fixture::new();
     for (id, created) in [

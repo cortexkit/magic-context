@@ -4,6 +4,15 @@ use crate::dreamer::run::tests::{Client, Ends};
 const KEY_FILE: &str = "trial/answer.txt";
 const LEAK: &str = "Answer-bearing trial result";
 
+#[tokio::test]
+async fn the_keeper_bench_cannot_open_a_summary_only_project() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.request("not-a-project");
+    spec["keeper_bench"]["project"] = json!(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY);
+    let start = Start::load(serde_json::from_value(spec).unwrap(), &fixture.live).await;
+    assert!(matches!(start, Err(error) if error.starts_with("bench needs a project,")));
+}
+
 struct Fixture {
     scratch: tempfile::TempDir,
     spec: Value,

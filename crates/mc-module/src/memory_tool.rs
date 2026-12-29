@@ -1040,6 +1040,23 @@ mod tests {
 
     const DAY: i64 = 86_400_000;
 
+    #[test]
+    fn summary_only_is_not_a_keeper_project_at_the_memory_tool() {
+        let reader = crate::memory_profile::visibility::Reader::default();
+        let writer = Writer {
+            project: crate::memory_levels::SUMMARY_ONLY_STAGE_KEY,
+            ..WRITER
+        };
+        assert!(
+            matches!(keeper_access(&writer, &reader, None, "no proposals were listed"),
+            Err(error) if error == "Error: This session has no keeper project.")
+        );
+        assert!(
+            matches!(keeper_access(&WRITER, &reader, None, "no proposals were listed"),
+            Err(error) if error == proposals::OTHER_COMPUTER)
+        );
+    }
+
     fn test_store(dir: &tempfile::TempDir) -> Connection {
         let path = dir.path().join("context.db");
         drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());

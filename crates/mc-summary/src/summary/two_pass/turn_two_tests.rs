@@ -1,6 +1,99 @@
 use super::test_support::*;
 use super::*;
 
+#[test]
+fn turn_two_cannot_reserve_a_summary_only_job_or_its_publication() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
+
+    let (_dir, db, mut job) = store_with_candidates();
+    let selected = turn_facts(&db, &job).unwrap();
+    assert!(!selected.is_empty());
+    let prompts = selected
+        .iter()
+        .map(|fact| {
+            (
+                fact.id,
+                PromptFact {
+                    fact_id: fact.id,
+                    category: fact.category.clone(),
+                    content: fact.content.clone(),
+                    source_session_id: job.owner.session.clone(),
+                    anchor_known: fact.anchor_known,
+                    backlog: false,
+                    blocks: Vec::new(),
+                    neighbours: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let reserve_job = |job: &Job| {
+        db.with_connection(|conn| {
+            reserve(
+                conn,
+                job,
+                &Carrier::of(job),
+                &selected,
+                &prompts,
+                false,
+                None,
+                &Reader::default(),
+                (None, visibility::generation()),
+            )
+        })
+        .unwrap()
+    };
+    let project = std::mem::replace(&mut job.project, SUMMARY_ONLY_STAGE_KEY.into());
+    assert!(job.actual_project().is_none());
+    assert!(reserve_job(&job).is_none());
+    job.project = project;
+
+    let publication_project = |scope| {
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_publications SET project_path = ?1 WHERE publication_id = ?2",
+                params![scope, job.continuation.publication_id],
+            )
+        })
+        .unwrap();
+    };
+    publication_project(SUMMARY_ONLY_STAGE_KEY);
+    assert!(reserve_job(&job).is_none());
+    publication_project(&job.project);
+    assert!(
+        reserve_job(&job).is_some(),
+        "the candidates can be reserved by their real project"
+    );
+}
+
+#[test]
+fn summary_only_does_not_authorize_reading_or_revising_a_project_neighbour() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
+    use crate::summary::two_pass::gates::{in_scope, Source};
+
+    let (_dir, db, _) = store_with_candidates();
+    for (id, project, visible) in [(1, "project", true), (2, SUMMARY_ONLY_STAGE_KEY, false)] {
+        let source = Source {
+            id,
+            revision: 1,
+            level: "project".into(),
+            owner: project.into(),
+            status: "active".into(),
+            content: "Keep the branch alias.".into(),
+        };
+        db.with_connection(|conn| conn.execute(
+            "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                first_seen_at,created_at,updated_at,last_seen_at)
+             VALUES (?1,'project',?2,'swe:naming','NAMING',?3,?4,1,1,1,1)",
+            params![id, project, source.content, format!("hash-{id}")],
+        )).unwrap();
+        let neighbour = db
+            .with_connection(|conn| neighbour_of(conn, project, None, None, id, &Reader::default()))
+            .unwrap();
+        assert_eq!(neighbour.is_some(), visible);
+        assert_eq!(in_scope(&source, project, None, None), visible);
+    }
+}
+
 fn other_choice_with_the_same_tags() -> crate::memory_profile::MemoryContext {
     let mut profile = crate::memory_profile::bundled_swe().unwrap();
     profile.name = "@test/memory-filing".into();
