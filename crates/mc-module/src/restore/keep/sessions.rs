@@ -7,7 +7,7 @@ use crate::store::{saved_state, session_tables};
 
 use super::plan::{chat_row, Chat};
 use super::{
-    records::{self, Unusable},
+    records::{self, Inventory, Unusable},
     Result,
 };
 
@@ -15,13 +15,20 @@ pub(super) fn tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     session_tables(conn)
 }
 
-pub(super) fn collect(conn: &Connection, into: &mut BTreeSet<Chat>) -> rusqlite::Result<()> {
+pub(super) fn collect(
+    conn: &Connection,
+    into: &mut BTreeSet<Chat>,
+    inventory: Inventory,
+) -> rusqlite::Result<()> {
     for table in tables(conn)? {
         let mut query = conn.prepare(&format!(
             "SELECT DISTINCT harness, session FROM {}",
             quoted(&table)
         ))?;
-        for chat in query.query_map([], chat_row)? {
+        for chat in query
+            .query_map([], chat_row)?
+            .filter_map(|row| inventory.row(row))
+        {
             into.insert(chat?);
         }
     }

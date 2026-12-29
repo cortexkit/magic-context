@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::{evidence, memories::Numbers, Result};
+use super::{evidence, memories::Numbers, records, Result};
 
 #[derive(Default)]
 struct Carried {
@@ -37,7 +37,7 @@ pub(super) fn carry(
         "SELECT decision_key FROM main.memory_history WHERE instr(decision_key, ?1)=1
          UNION SELECT decision_key FROM main.memory_journal WHERE instr(decision_key, ?1)=1
          UNION SELECT decision_key FROM main.memory_decision_receipts WHERE instr(decision_key, ?1)=1",
-    )?.query_map([&prefix], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    )?.query_map([&prefix], |row| row.get(0))?.filter_map(records::lookup).collect::<rusqlite::Result<_>>()?;
     let mut candidates = (1..).map(|id| format!("{prefix}{id}"));
     let mut renamed = BTreeMap::new();
     for (key, info) in decisions {

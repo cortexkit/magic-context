@@ -62,6 +62,22 @@ fn duplicate_lookup_work_per_miss_does_not_grow_with_the_project() {
 }
 
 #[test]
+fn an_unreadable_hash_candidate_is_not_a_match() {
+    let conn = stores();
+    conn.execute_batch(
+        "INSERT INTO main.memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+             first_seen_at,created_at,updated_at,last_seen_at,status)
+         VALUES (1,'project','project','swe:architecture','ARCHITECTURE',CAST(x'ff' AS TEXT),'normal',1,1,1,1,'active');
+         INSERT INTO import_source.memories(id,level,owner_id,category,content,normalized_hash)
+         VALUES (2,'project','project','swe:architecture','Readable text','normal');",
+    ).unwrap();
+    assert_eq!(
+        Lookup::load(&conn).unwrap().existing(&conn, 2).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn duplicate_lookup_prefers_live_exact_text_and_sees_new_copies() {
     let conn = stores();
     conn.execute_batch(

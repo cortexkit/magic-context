@@ -1,5 +1,7 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::Value;
+
+use super::records;
 
 /// A decided fact and its receipt are not copied when adding a chat to the
 /// backup. The backup may already have the link that future deletion needs. Match
@@ -45,8 +47,8 @@ pub(super) fn retained_key(
             "SELECT receipt_json FROM import_source.memory_journal
           WHERE decision_key=?1 AND typeof(receipt_json)='text'",
         )?
-        .query_row([original], |row| row.get::<_, String>(0))
-        .optional()?;
+        .query_row([original], |row| row.get::<_, String>(0));
+    let alias = records::lookup(alias).transpose()?;
     let alias = alias
         .as_deref()
         .and_then(|text| serde_json::from_str::<Value>(text).ok());

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::{deleted, sessions, Result};
+use super::{deleted, records, records::Inventory, sessions, Result};
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) struct Chat {
@@ -70,8 +70,8 @@ pub(super) fn load_or_record(
     let mut omitted = BTreeSet::new();
     let mut backup_publications = BTreeMap::<String, Vec<String>>::new();
     let mut closed = deleted::closed_chats(db)?;
-    context_chats(db, &mut backup)?;
-    sessions::collect(store, &mut backup)?;
+    context_chats(db, &mut backup, Inventory::Backup)?;
+    sessions::collect(store, &mut backup, Inventory::Backup)?;
     let (memories, notes, primers, observations) = if let Some(old) = old_context {
         // Record overlap before copying any chat. A publication that was
         // just copied must not be mistaken for one the backup already had.
@@ -80,7 +80,7 @@ pub(super) fn load_or_record(
                FROM import_source.memory_publications s JOIN main.memory_publications d USING (publication_id)",
         )?;
         let rows = overlaps.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        for row in rows {
+        for row in rows.filter_map(records::lookup) {
             let (session, publication) = row?;
             backup_publications
                 .entry(session)
@@ -92,7 +92,7 @@ pub(super) fn load_or_record(
         retired.extend(lost.iter().cloned());
         let excluded = serde_json::to_string(&retired)?;
         let claimed = deleted::claimed_rows(old, "memories")?;
-        context_chats(old, &mut before)?;
+        context_chats(old, &mut before, Inventory::Source)?;
         if !lost.is_empty() {
             let mut query = old.prepare(
                 "SELECT harness, session FROM session_agent
@@ -144,7 +144,7 @@ pub(super) fn load_or_record(
         Default::default()
     };
     if let Some(old) = old_sessions {
-        sessions::collect(old, &mut before)?;
+        sessions::collect(old, &mut before, Inventory::Source)?;
     }
     let plan = Plan {
         now,
@@ -178,7 +178,11 @@ pub(super) fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
     })
 }
 
-pub(super) fn context_chats(db: &Connection, into: &mut BTreeSet<Chat>) -> rusqlite::Result<()> {
+pub(super) fn context_chats(
+    db: &Connection,
+    into: &mut BTreeSet<Chat>,
+    inventory: Inventory,
+) -> rusqlite::Result<()> {
     let mut query = db.prepare(
         "SELECT harness, session_id FROM compartments
          UNION SELECT harness, session_id FROM notes WHERE type = 'session' AND session_id IS NOT NULL
@@ -189,7 +193,10 @@ pub(super) fn context_chats(db: &Connection, into: &mut BTreeSet<Chat>) -> rusql
          UNION SELECT harness, session_id FROM memory_stage_attempts WHERE stage = 'turn_one' AND state = 'published'
          UNION SELECT destination_harness, destination_session FROM mc_import_records WHERE state = 'done'",
     )?;
-    for row in query.query_map([], chat_row)? {
+    for row in query
+        .query_map([], chat_row)?
+        .filter_map(|row| inventory.row(row))
+    {
         into.insert(row?);
     }
     Ok(())

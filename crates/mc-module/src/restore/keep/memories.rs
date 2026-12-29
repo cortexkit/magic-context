@@ -112,16 +112,18 @@ fn same_identity(
     old: i64,
     backup_max: Option<i64>,
 ) -> rusqlite::Result<Option<i64>> {
-    conn.prepare_cached(
-        "SELECT m.id FROM main.memories m JOIN import_source.memories s
+    let matched = conn
+        .prepare_cached(
+            "SELECT m.level, m.owner_id, m.category, m.content, m.id
+           FROM main.memories m JOIN import_source.memories s
           ON m.global_id = s.global_id OR (m.global_id IS NULL AND s.global_id IS NULL
              AND m.id = s.id AND m.id <= ?2 AND (m.level, m.owner_id) = (s.level, s.owner_id)
              AND (m.level = 'project' OR m.source_project_id IS s.source_project_id)
              AND m.created_at = s.created_at)
          WHERE s.id = ?1",
-    )?
-    .query_row(params![old, backup_max], |row| row.get(0))
-    .optional()
+        )?
+        .query_row(params![old, backup_max], lookup_entry);
+    Ok(records::lookup(matched).transpose()?.map(|(_, id)| id))
 }
 
 type TextKey = [String; 4];
@@ -129,6 +131,10 @@ const TEXT_KEY: &str = "level, owner_id, category, content";
 
 fn text_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<TextKey> {
     Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+}
+
+fn lookup_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(TextKey, i64)> {
+    Ok((text_key(row)?, row.get(4)?))
 }
 
 struct Lookup {
@@ -145,16 +151,12 @@ impl Lookup {
         let mut statement = conn.prepare(&format!(
             "SELECT {TEXT_KEY}, id FROM main.memories WHERE {LIVE} ORDER BY id"
         ))?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            // Ill-typed backup text cannot match a valid incoming memory.
-            match text_key(row) {
-                Ok(key) => {
-                    exact.entry(key).or_insert(row.get(4)?);
-                }
-                Err(rusqlite::Error::InvalidColumnType(..)) => continue,
-                Err(error) => return Err(error),
-            }
+        for entry in statement
+            .query_map([], lookup_entry)?
+            .filter_map(records::lookup)
+        {
+            let (key, id) = entry?;
+            exact.entry(key).or_insert(id);
         }
         Ok(Self { backup_max, exact })
     }
@@ -189,13 +191,13 @@ impl Lookup {
 }
 
 fn same_live_hash(conn: &Connection, old: i64) -> rusqlite::Result<Option<i64>> {
-    conn.prepare_cached(&format!(
-        "SELECT id FROM main.memories WHERE {LIVE}
+    let matched = conn.prepare_cached(&format!(
+        "SELECT {TEXT_KEY}, id FROM main.memories WHERE {LIVE}
            AND (level, owner_id, category, normalized_hash) =
                (SELECT level, owner_id, category, normalized_hash FROM import_source.memories WHERE id = ?1)",
     ))?
-    .query_row([old], |row| row.get(0))
-    .optional()
+    .query_row([old], lookup_entry);
+    Ok(records::lookup(matched).transpose()?.map(|(_, id)| id))
 }
 
 pub(super) const CHILDREN: &[&str] = &[

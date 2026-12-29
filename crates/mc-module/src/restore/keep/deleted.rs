@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
+use super::records;
 use crate::retire::rows::CLOSED_STATES;
 
 /// A durable deletion took these chats out of use even if the stores still
@@ -11,7 +12,7 @@ pub(super) fn closed_chats(conn: &Connection) -> rusqlite::Result<BTreeSet<Strin
         "SELECT session FROM retire_chats WHERE state IN {CLOSED_STATES}
          UNION SELECT session FROM project_removal_chats WHERE state IN ('started', 'done')
          UNION SELECT substr(key, length(?1) + 1) FROM context_store_meta WHERE substr(key, 1, length(?1)) = ?1",
-    ))?.query_map([crate::import::DELETED_CHAT_PREFIX], |row| row.get(0))?.collect()
+    ))?.query_map([crate::import::DELETED_CHAT_PREFIX], |row| row.get(0))?.filter_map(records::lookup).collect()
 }
 
 pub(super) fn retired_agents(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
@@ -19,6 +20,7 @@ pub(super) fn retired_agents(conn: &Connection) -> rusqlite::Result<BTreeSet<Str
         "SELECT DISTINCT agent_id FROM retire_chats WHERE state IN {CLOSED_STATES}"
     ))?
     .query_map([], |row| row.get(0))?
+    .filter_map(records::lookup)
     .collect()
 }
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::records::{self, Inventory};
 use super::{deleted, plan, sessions, source, ContextDb, Progress, Result, SessionEntry, Store};
 use crate::restore::read_only;
 
@@ -17,8 +18,10 @@ pub(in crate::restore) fn closed_after(
         return Ok(releases);
     }
     let mut backup = BTreeSet::new();
-    db.with_connection(|conn| plan::context_chats(conn, &mut backup))?;
-    store.with_connection_for_restore(|conn| sessions::collect(conn, &mut backup))?;
+    db.with_connection(|conn| plan::context_chats(conn, &mut backup, Inventory::Backup))?;
+    store.with_connection_for_restore(|conn| {
+        sessions::collect(conn, &mut backup, Inventory::Backup)
+    })?;
     Ok(releases
         .into_iter()
         .filter(|one| {
@@ -49,14 +52,16 @@ pub(in crate::restore) fn owned_overlap(
             return Ok(None);
         }
         let mut backup = BTreeSet::new();
-        plan::context_chats(conn, &mut backup)?;
+        plan::context_chats(conn, &mut backup, Inventory::Backup)?;
         Ok(Some(backup))
     })?
     else {
         return Ok(false);
     };
-    read_only::read(sessions_path, |store| sessions::collect(store, &mut backup))?
-        .ok_or("the session store is missing")?;
+    read_only::read(sessions_path, |store| {
+        sessions::collect(store, &mut backup, Inventory::Backup)
+    })?
+    .ok_or("the session store is missing")?;
     if backup.is_empty() {
         return Ok(false);
     }
@@ -76,17 +81,16 @@ pub(in crate::restore) fn owned_overlap(
         .map(|one| (one.harness.as_str(), one.session.as_str()))
         .collect::<BTreeSet<_>>();
     let mut statement = conn.prepare("SELECT harness, session, agent_id FROM session_agent")?;
-    let rows = statement.query_map([], |row| {
-        Ok((plan::chat_row(row)?, row.get::<_, String>(2)?))
-    })?;
-    for row in rows {
-        let (chat, agent) = row?;
-        if backup.contains(&chat)
-            && !lost.contains(&agent)
-            && !erased.contains(&chat.session)
-            && !released.contains(&(chat.harness.as_str(), chat.session.as_str()))
-        {
-            return Ok(true);
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(chat) = records::lookup(plan::chat_row(row)).transpose()? {
+            if backup.contains(&chat)
+                && !erased.contains(&chat.session)
+                && !released.contains(&(chat.harness.as_str(), chat.session.as_str()))
+                && !lost.contains(&row.get::<_, String>(2)?)
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

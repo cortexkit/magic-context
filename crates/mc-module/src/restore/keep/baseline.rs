@@ -8,7 +8,7 @@ use crate::agent_data::restored_baseline;
 use crate::agent_data::snapshot::{self, BaselineForm};
 use crate::sqlite_checkpoint::durable_commits;
 
-use super::{plan, sessions, ContextDb, Progress, Result, Stopped, Store};
+use super::{plan, records::Inventory, sessions, ContextDb, Progress, Result, Stopped, Store};
 use plan::Chat;
 
 pub(in crate::restore) fn settle_backup_moves(
@@ -58,8 +58,10 @@ pub(in crate::restore) fn record_baselines(
             crate::summary::two_pass::turn_two::release_at_restart(db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut chats = BTreeSet::new();
-            plan::context_chats(&tx, &mut chats)?;
-            store.with_connection_for_restore(|conn| sessions::collect(conn, &mut chats))?;
+            plan::context_chats(&tx, &mut chats, Inventory::Backup)?;
+            store.with_connection_for_restore(|conn| {
+                sessions::collect(conn, &mut chats, Inventory::Backup)
+            })?;
             if restored.undo.is_some() {
                 if let Some(kept) = plan::read::<plan::Plan>(&tx, &kept)? {
                     for chat in kept.chats {

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use mc_base::storage_values::store_failed;
 use rusqlite::{ffi, Connection, Error};
 use serde::{Deserialize, Serialize};
 
@@ -30,19 +31,53 @@ pub(super) fn bad_record(error: &(dyn std::error::Error + 'static)) -> bool {
             _ => true,
         };
     }
-    matches!(
-        error.downcast_ref::<Error>(),
-        Some(
-            Error::QueryReturnedNoRows
-                | Error::InvalidColumnType(..)
-                | Error::IntegralValueOutOfRange(..)
-                | Error::FromSqlConversionFailure(..)
-        )
-    ) || matches!(error.downcast_ref::<Error>(), Some(Error::SqliteFailure(code, _)) if matches!(
-        code.extended_code, ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-        | ffi::SQLITE_CONSTRAINT_NOTNULL | ffi::SQLITE_CONSTRAINT_CHECK | ffi::SQLITE_CONSTRAINT_FOREIGNKEY
-        | ffi::SQLITE_CONSTRAINT_DATATYPE | ffi::SQLITE_MISMATCH
-    ))
+    error.downcast_ref::<Error>().is_some_and(unreadable_row)
+        || matches!(error.downcast_ref::<Error>(), Some(Error::SqliteFailure(code, _)) if matches!(
+            code.extended_code, ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+            | ffi::SQLITE_CONSTRAINT_NOTNULL | ffi::SQLITE_CONSTRAINT_CHECK | ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+            | ffi::SQLITE_CONSTRAINT_DATATYPE | ffi::SQLITE_MISMATCH
+        ))
+}
+
+fn unreadable_row(error: &Error) -> bool {
+    !store_failed(error)
+}
+
+/// A row that cannot be decoded is not evidence of a match. Keep SQLite
+/// failures, such as a damaged page or interrupted scan, visible to callers.
+pub(super) fn lookup<T>(row: rusqlite::Result<T>) -> Option<rusqlite::Result<T>> {
+    match row {
+        Err(error) if unreadable_row(&error) => None,
+        row => Some(row),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Inventory {
+    Backup,
+    Source,
+}
+
+impl Inventory {
+    pub(super) fn row<T>(self, row: rusqlite::Result<T>) -> Option<rusqlite::Result<T>> {
+        match self {
+            Self::Backup => lookup(row),
+            Self::Source => Some(row),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_sqlite_scan_failure_is_not_an_unreadable_row() {
+    let conn = Connection::open_in_memory().unwrap();
+    let result = conn.query_row("SELECT json_extract('not JSON', '$.key')", [], |row| {
+        row.get::<_, String>(0)
+    });
+    assert!(matches!(
+        lookup(result),
+        Some(Err(Error::SqliteFailure(..)))
+    ));
 }
 
 pub(super) fn skipped(kind: &str, id: impl fmt::Display, error: &Fault) {

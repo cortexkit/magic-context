@@ -488,6 +488,110 @@ fn observations_and_new_memory_children_are_carried_but_same_memory_keeps_its_ba
 }
 
 #[test]
+fn unreadable_backup_memory_fields_do_not_prevent_the_take_over() {
+    let f = Fixture::new();
+    let backup = db(&f.backup);
+    let undo = db(&f.undo);
+    memory(
+        &backup,
+        1,
+        ("project", "pj-unrelated"),
+        "Unrelated backup fact",
+        4,
+    );
+    memory(
+        &backup,
+        2,
+        ("project", PROJECT),
+        "Unreadable backup version",
+        4,
+    );
+    memory(&undo, 2, ("project", PROJECT), "Readable local version", 7);
+    memory(&undo, 3, ("project", PROJECT), "Other local fact", 7);
+    memory(&undo, 4, ("project", PROJECT), "Unreadable local fact", 7);
+    backup
+        .execute_batch("UPDATE memories SET content=CAST(x'ff' AS TEXT) WHERE id IN (1,2)")
+        .unwrap();
+    undo.execute_batch("UPDATE memories SET content=CAST(x'fe' AS TEXT) WHERE id=4")
+        .unwrap();
+    summary(&undo, "local-chat", 1);
+    drop((backup, undo));
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert!(exists(
+            db,
+            "SELECT 1 FROM memories WHERE content='Readable local version'",
+            []
+        ));
+        assert!(exists(
+            db,
+            "SELECT 1 FROM memories WHERE content='Other local fact'",
+            []
+        ));
+        assert!(exists(
+            db,
+            "SELECT 1 FROM compartments WHERE session_id='local-chat'",
+            []
+        ));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memories WHERE hex(content)='FF'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(!exists(
+            db,
+            "SELECT 1 FROM memories WHERE hex(content)='FE'",
+            []
+        ));
+        assert_eq!(super::super::Notice::read(db).unwrap().unwrap().memories, 1);
+    });
+}
+
+#[test]
+fn unreadable_backup_chat_names_do_not_prevent_carrying_a_different_chat() {
+    let f = Fixture::new();
+    let backup = db(&f.backup);
+    let undo = db(&f.undo);
+    summary(&backup, "broken-backup-chat", 1);
+    backup
+        .execute_batch("UPDATE compartments SET session_id=CAST(x'ff' AS TEXT)")
+        .unwrap();
+    summary(&undo, "local-chat", 1);
+    let sessions = Store::open(&f.backup.join("sessions.db")).unwrap();
+    sessions
+        .save(
+            &SessionRef::new("runner", HARNESS, "broken-backup-chat"),
+            &state(),
+        )
+        .unwrap();
+    sessions
+        .with_connection_for_restore(|db| {
+            db.execute_batch("UPDATE sessions SET session=CAST(x'ff' AS TEXT)")
+        })
+        .unwrap();
+    drop((backup, undo, sessions));
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert!(exists(
+            db,
+            "SELECT 1 FROM compartments WHERE session_id='local-chat'",
+            []
+        ));
+        assert!(exists(
+            db,
+            "SELECT 1 FROM compartments WHERE hex(session_id)='FF'",
+            []
+        ));
+    });
+}
+
+#[test]
 fn malformed_memories_notes_and_primers_do_not_end_carry_over() {
     let f = Fixture::new();
     seed(&f);
