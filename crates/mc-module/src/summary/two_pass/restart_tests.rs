@@ -60,7 +60,7 @@ fn set_state(db: &ContextDb, stage: &str, state: &str) {
     .unwrap();
 }
 
-/// Reserve both facts in a stage of this process.
+/// Reserve the facts selected for a stage of this process.
 async fn reserved(db: &ContextDb, job: &Job) -> Reserved {
     prepare(
         db,
@@ -128,6 +128,25 @@ fn fact_states(db: &ContextDb) -> Vec<(String, i64)> {
             .collect::<rusqlite::Result<_>>()
     })
     .unwrap()
+}
+
+fn next_publication(db: &ContextDb, job: &Job, round: i64) -> (Job, i64) {
+    let mut job = job.clone();
+    job.continuation.publication_id = format!("{}-round-{round}", job.continuation.publication_id);
+    let fact = db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![job.continuation.publication_id, job.project, job.owner.session, round + 1],
+        )?;
+        conn.query_row(
+            "INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)
+             VALUES (?1, ?2, 0, 'CONSTRAINTS', ?3) RETURNING id",
+            params![job.project, job.continuation.publication_id, format!("Check the result of round {round}.")],
+            |row| row.get(0),
+        )
+    }).unwrap();
+    (job, fact)
 }
 
 fn memories(db: &ContextDb) -> i64 {
@@ -647,7 +666,13 @@ async fn startup_cannot_serve_when_the_store_outlasts_its_busy_budget() {
 async fn a_facts_first_restarts_are_free_and_later_ones_spend_its_attempts() {
     let (_dir, db, job) = store_with_candidates();
     for restarts in 1..=FREE_RESTARTS + MAX_STAGE2_ATTEMPTS {
-        let saved = reserved(&db, &job).await;
+        // After the first restart, a new publication lets the interrupted facts ride along.
+        let next = if restarts == 1 {
+            job.clone()
+        } else {
+            next_publication(&db, &job, restarts).0
+        };
+        let saved = reserved(&db, &next).await;
         from_earlier_process(&db, &saved.stage);
         assert_no_runner_call(&restart(&db));
         assert_eq!(row(&db, &saved.stage).state, RELEASED_AT_RESTART);
@@ -658,7 +683,7 @@ async fn a_facts_first_restarts_are_free_and_later_ones_spend_its_attempts() {
             "decided_pending"
         };
         assert_eq!(
-            fact_states(&db),
+            fact_states(&db)[..2],
             vec![(state.into(), attempts); 2],
             "restart {restarts}"
         );
@@ -710,7 +735,18 @@ async fn a_fact_that_ends_the_process_spends_its_own_attempts_only() {
     );
 
     for attempts in 2..=MAX_STAGE2_ATTEMPTS {
-        let stage = saved_by_an_earlier_process(&db, &job).await;
+        let (next, new_fact) = next_publication(&db, &job, attempts);
+        let stage = saved_by_an_earlier_process(&db, &next).await;
+        // The earlier process finished the new fact before it died on fact 2.
+        assert_eq!(
+            db.with_connection(|conn| conn.execute(
+                "UPDATE memory_pending_facts SET state = 'applied', reserved_stage_key = NULL
+             WHERE id = ?1 AND state = 'in_flight' AND reserved_stage_key = ?2",
+                params![new_fact, stage],
+            ))
+            .unwrap(),
+            1
+        );
         ended_working_on(&db, &stage, &[2]);
         restart(&db);
         // Nobody is left for the reply to serve.
