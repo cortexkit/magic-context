@@ -52,6 +52,21 @@ fn fixture() -> (tempfile::TempDir, ContextDb, Job, Job) {
     (dir, db, managed, personal)
 }
 
+fn publish_a_fresh_fact(db: &ContextDb, job: &Job) {
+    db.with_connection(|conn| {
+        let publication = &job.continuation.publication_id;
+        let source = &job.owner;
+        conn.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
+                      VALUES (?1,'project',?2,5,1)", params![publication, source.session]).unwrap();
+        conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,
+                        session_id,harness,carrier,state,request_json,started_at)
+                      VALUES (?1,'project',?1,1,'turn_one',?2,?3,?4,'published','{}',1)",
+            params![publication, source.session, source.harness, format!("ck-mc:{}", source.runner)]).unwrap();
+        conn.execute("INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+                      VALUES ('project',?1,0,'CONSTRAINTS','A fresh priority')", [publication]).unwrap();
+    });
+}
+
 #[tokio::test]
 async fn turn_two_filters_leftovers_by_exact_chat_kind_before_and_after_restart() {
     let (dir, db, managed, personal) = fixture();
@@ -121,6 +136,14 @@ async fn personal_turn_two_restart_does_not_send_the_same_facts_again() {
             Outcome::InFlight
         );
         assert_eq!(first.sends.lock().unwrap().len(), 1);
+        let old_text = if app {
+            "Personal leftover"
+        } else {
+            "Managed leftover"
+        };
+        assert!(serde_json::to_string(&first.sends.lock().unwrap()[0].1)
+            .unwrap()
+            .contains(old_text));
         db.with_connection(|conn| {
             conn.execute("UPDATE memory_stage_attempts SET request_json=json_set(request_json,'$.visibilityProcess','before-restart') WHERE stage='turn_two'", []).unwrap();
             turn_two::release_at_restart(conn).unwrap();
@@ -130,18 +153,18 @@ async fn personal_turn_two_restart_does_not_send_the_same_facts_again() {
             assert_eq!(carrier, if app { "ck-mc:app:thalamus-harness" } else { "ck-mc:runner" });
         });
         job.continuation.publication_id.push_str("-next");
+        publish_a_fresh_fact(&db, &job);
         let mut next = Client::new(vec![active()], vec![]);
         next.lose_ack_at = Some(1);
         let outcome = with_chat_sources(sources(), harness, turn_two::run(&next, &db, &job)).await;
-        assert_eq!(
-            outcome,
-            if app {
-                Outcome::NothingToSend
-            } else {
-                Outcome::InFlight
-            }
-        );
-        assert_eq!(next.sends.lock().unwrap().len(), usize::from(!app));
+        assert_eq!(outcome, Outcome::InFlight);
+        let sends = next.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        let question = serde_json::to_string(&sends[0].1).unwrap();
+        assert!(question.contains("A fresh priority"));
+        // A managed lost answer may ride with a new fact. An interrupted app
+        // question is settled, so the fresh fact cannot cause a second bill.
+        assert_eq!(question.contains(old_text), !app);
     }
 }
 
@@ -156,7 +179,11 @@ async fn personal_turn_two_restart_releases_a_reservation_that_never_sent() {
             turn_two::release_at_restart(conn).unwrap();
             let row = turn_two::stage_row(conn, &stage.stage).unwrap().unwrap();
             assert_eq!(row.state, turn_two::RELEASED_AT_RESTART);
+            let state: String = conn.query_row("SELECT state FROM memory_pending_facts WHERE id=?1", [facts[0].id], |row| row.get(0)).unwrap();
+            assert_eq!(state, "retryable");
         });
-        assert_eq!(turn_two::turn_facts(&db, &job).unwrap()[0].id, facts[0].id);
+        publish_a_fresh_fact(&db, &job);
+        let offered = turn_two::turn_facts(&db, &job).unwrap();
+        assert!(offered.iter().any(|fact| fact.id == facts[0].id));
     }).await;
 }
