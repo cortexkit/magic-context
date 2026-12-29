@@ -240,6 +240,9 @@ impl Session {
                             // newest message can be gone for one notice. That
                             // must not cost a read of everything since the cut.
                             if self.index.cut_back_to(page.head.newest.as_ref()) {
+                                self.revert_keep_from(
+                                    page.head.newest.as_ref().map_or(1, |head| head.ordinal + 1),
+                                );
                                 return true;
                             }
                             if !rebuilt {

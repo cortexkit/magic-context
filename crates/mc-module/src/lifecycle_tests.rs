@@ -3018,6 +3018,260 @@ async fn refused_transcript_marks_are_undone_and_can_be_retried() {
 }
 
 #[tokio::test]
+async fn pending_keep_still_waits_for_a_new_call_after_restart() {
+    let (mut original, client, route, mut setup, settings) = fixture();
+    let mut entries = vec![
+        text(1, "task"),
+        assistant_text(2, "held"),
+        keep_call(3, "ctx_keep"),
+    ];
+    original.index.extend(entries.clone());
+    let input = serde_json::json!({"tags":"2", "note":"continue"});
+    original
+        .tool(&client, &settings, "ctx_keep", &input)
+        .await
+        .unwrap();
+    let ride = RideRequest::new(
+        vec![RideCause::EffortChange],
+        1000,
+        original.conditions.clone(),
+    );
+    assert!(original.ride(&settings, &ride).is_none());
+    assert!(original.pending_keep.is_none());
+    entries.extend([
+        assistant_text(4, "unneeded"),
+        keep_call(5, "bash"),
+        keep_call(6, "bash"),
+        keep_call(7, "bash"),
+    ]);
+    original.index.extend(entries[3..].iter().cloned());
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries.clone();
+    let (mut restarted_before_the_tool, _, _, _, _) = fixture();
+    restarted_before_the_tool.restore(original.durable());
+    restarted_before_the_tool
+        .setup(&client, &settings, &route, &setup, original.features)
+        .await;
+    restarted_before_the_tool
+        .tool(&client, &settings, "ctx_keep", &input)
+        .await
+        .unwrap();
+    assert!(restarted_before_the_tool.ride(&settings, &ride).is_none());
+    assert!(
+        restarted_before_the_tool.pending_keep.is_some(),
+        "the last handled call must survive even without a waiting selection"
+    );
+
+    original
+        .tool(&client, &settings, "ctx_keep", &input)
+        .await
+        .unwrap();
+    assert!(original.ready_keep(false).is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.save(&route.session, &original.durable()).unwrap();
+    let (mut restored, _, _, _, _) = fixture();
+    restored.restore(store.load(&route.session).unwrap());
+    restored
+        .setup(&client, &settings, &route, &setup, restored.features)
+        .await;
+    assert!(restored.index_ready);
+    assert!(restored.ride(&settings, &ride).is_none());
+    assert!(
+        restored.pending_keep.is_some(),
+        "a ride must not consume the selection at the old call"
+    );
+
+    entries.push(keep_call(8, "ctx_keep"));
+    *client.entries.lock().unwrap() = entries.clone();
+    let mut request = notice(&restored, 1, entries.last().map(cursor));
+    request.entries = vec![entries[7].clone()];
+    restored.notice(&client, &settings, request).await;
+    let offered = client.offered.lock().unwrap();
+    assert!(offered
+        .last()
+        .is_some_and(|view| view_edits_message(view, "unneeded")));
+    assert!(restored.pending_keep.is_none());
+}
+
+#[tokio::test]
+async fn pending_keep_does_not_follow_a_different_tool_part_at_the_same_ordinal() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let mut entries = vec![
+        text(1, "task"),
+        assistant_text(2, "held"),
+        keep_call(3, "ctx_keep"),
+    ];
+    session.index.extend(entries.clone());
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    let saved = session.durable();
+    let old = &entries[2];
+    let new_part = Part::new("replacement-call", old.parts[0].body.clone()).with_tag(3);
+    entries[2] = Entry::new(3, old.mid.clone(), Role::Assistant, 3, vec![new_part]);
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+
+    session.restore(saved);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(session.index_ready);
+    assert!(session.pending_keep.is_none());
+}
+
+#[tokio::test]
+async fn legacy_pending_keep_ignores_indexed_calls_and_expires_at_turn_end() {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let mut durable = session.durable();
+    durable.pending_keep = Some([("held".to_owned(), "p".to_owned())].into());
+    let mut entries = vec![
+        text(1, "task"),
+        assistant_text(2, "held"),
+        keep_call(3, "ctx_keep"),
+    ];
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries.clone();
+    session.restore(durable.clone());
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    assert!(
+        session.ready_keep(true).is_none(),
+        "the old call could have been used already"
+    );
+    assert!(session.expire_legacy_keep());
+    assert!(session.pending_keep.is_none());
+
+    session.restore(durable);
+    session
+        .setup(&client, &settings, &route, &setup, session.features)
+        .await;
+    entries.push(keep_call(4, "ctx_keep"));
+    session.index.extend([entries.pop().unwrap()]);
+    assert!(
+        session.ready_keep(false).is_some(),
+        "only a newly indexed call may use the saved selection"
+    );
+}
+
+#[tokio::test]
+async fn reverting_an_indexed_keep_does_not_apply_its_selection_at_a_replacement_call() {
+    let (mut session, client, _, _, settings) = fixture();
+    let mut entries = vec![
+        text(1, "task"),
+        assistant_text(2, "held"),
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ];
+    session.index.extend(entries.clone());
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    assert!(session.ready_keep(false).is_some());
+    session.revert_keep_from(5);
+    assert!(
+        session.ready_keep(false).is_some(),
+        "a revert after the call keeps its selection"
+    );
+    entries[3] = text(4, "different branch");
+    entries.push(keep_call(5, "ctx_keep"));
+    *client.entries.lock().unwrap() = entries.clone();
+    let mut request = notice(&session, 1, entries.last().map(cursor));
+    request.entries = entries[3..].to_vec();
+    request
+        .events
+        .push(Event::TranscriptChanged { from_ordinal: 4 });
+    session.notice(&client, &settings, request).await;
+    assert!(session.pending_keep.is_none());
+    assert!(client.offered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rolling_back_an_old_view_recovers_its_keep_as_a_legacy_wait() {
+    let (mut original, client, _, _, settings) = fixture();
+    let entries = vec![
+        text(1, "task"),
+        assistant_text(2, "held"),
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ];
+    original.index.extend(entries.clone());
+    original
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    let ride = RideRequest::new(
+        vec![RideCause::EffortChange],
+        1000,
+        original.conditions.clone(),
+    );
+    let view = original.ride(&settings, &ride).unwrap();
+    let mut old = original.durable();
+    old.unconfirmed[0].before.pending_keep_after = None;
+    old.keep_checkpoint = None;
+
+    let (mut restored, _, _, _, _) = fixture();
+    restored.restore(old);
+    restored.ride_undelivered(view.version);
+    *client.entries.lock().unwrap() = entries;
+    restored.restore_for_tools(&client).await;
+    assert!(restored.pending_keep.is_some());
+    assert!(restored.ready_keep(true).is_none());
+    assert!(restored.expire_legacy_keep());
+    assert!(restored.pending_keep.is_none());
+}
+
+#[tokio::test]
+async fn reverting_a_keep_call_clears_the_selection_from_a_views_rollback_copy() {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([
+        text(1, "task"),
+        assistant_text(2, "held"),
+        assistant_text(3, "unneeded"),
+        keep_call(4, "ctx_keep"),
+    ]);
+    session
+        .tool(
+            &client,
+            &settings,
+            "ctx_keep",
+            &serde_json::json!({"tags":"2", "note":"continue"}),
+        )
+        .await
+        .unwrap();
+    let ride = RideRequest::new(
+        vec![RideCause::EffortChange],
+        1000,
+        session.conditions.clone(),
+    );
+    let view = session.ride(&settings, &ride).unwrap();
+    assert!(session.unconfirmed[0].before.pending_keep.is_some());
+    session.revert_keep_from(4);
+    session.ride_undelivered(view.version);
+    assert!(session.pending_keep.is_none());
+}
+
+#[tokio::test]
 async fn pending_keep_waits_for_its_call_during_a_permitted_ride() {
     let (mut session, client, _, _, settings) = fixture();
     let mut entries = vec![
@@ -3100,7 +3354,7 @@ async fn pending_keep_uses_its_boundary_after_notice_growth_without_a_new_call()
     ];
     session.index.extend(entries.clone());
     *client.entries.lock().unwrap() = entries.clone();
-    session.handled_keep_call = Some(4);
+    session.handled_keep_call = KeepCall::latest(&session.index);
     session
         .tool(
             &client,

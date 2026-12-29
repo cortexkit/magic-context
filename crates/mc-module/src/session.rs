@@ -272,7 +272,7 @@ pub struct Session {
     /// new call or a notice that advances beyond the transcript seen then.
     pending_keep_after: Option<KeepWait>,
     /// The last indexed call whose `ctx_keep` selection we already handled.
-    handled_keep_call: Option<u64>,
+    handled_keep_call: Option<KeepCall>,
     /// The highest notice number handled.
     seq: u64,
     /// The session's summaries, oldest first.
@@ -639,12 +639,6 @@ impl Unconfirmed {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct KeepWait {
-    call_ordinal: u64,
-    indexed_through: u64,
-}
-
 /// The state a view's acceptance replaced.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Before {
@@ -670,7 +664,7 @@ struct Before {
     summary_unshown: bool,
     #[serde(default)]
     pending_keep: Option<BTreeSet<lanes::PartKey>>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_keep_after: Option<KeepWait>,
     /// Left out of the saved text while there is none, so rows saved before
     /// it existed and rows of runners that send no reading don't change.
@@ -1503,8 +1497,11 @@ pub(crate) mod render_failed;
 pub(crate) mod stand_in;
 mod summaries;
 pub use summaries::RevertedSummaries;
+mod keep;
 mod summarizer;
 pub(crate) mod summary_route_retry;
+pub use keep::KeepCheckpoint;
+use keep::{KeepCall, KeepWait};
 mod tools;
 mod user_commands;
 mod views;

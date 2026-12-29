@@ -1517,7 +1517,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // jobs were queued while the worker was blocked.
                         run_ended = true;
                         if let Some(session) = &mut session {
-                            if !session.retract_idle_sends(inner.client.as_ref()).await {
+                            let expired_keep = session.expire_legacy_keep();
+                            if !session.retract_idle_sends(inner.client.as_ref()).await
+                                && !expired_keep
+                            {
                                 continue;
                             }
                         } else {

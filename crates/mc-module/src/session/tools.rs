@@ -1029,16 +1029,7 @@ impl Session {
         // The runner may index the call before invoking the tool. Its stored
         // arguments can differ from the invocation; only a call already used
         // by an earlier keep needs to wait for a new boundary.
-        let after = lanes::keep_call(&self.index)
-            .filter(|entry| self.handled_keep_call == Some(entry.ordinal))
-            .map(|entry| KeepWait {
-                call_ordinal: entry.ordinal,
-                indexed_through: self
-                    .index
-                    .entries()
-                    .last()
-                    .map_or(entry.ordinal, |last| last.ordinal),
-            });
+        let after = Some(self.keep_boundary());
         if self.pending_keep.as_ref() != Some(&kept) || self.pending_keep_after != after {
             *undo = Some(MarkUndo::Keep {
                 pending: self.pending_keep.replace(kept),

@@ -217,6 +217,7 @@ impl Session {
                         ("covered_by_summary", None)
                     } else {
                         self.app_projection.revert(*from_ordinal);
+                        self.revert_keep_from(*from_ordinal);
                         self.index.truncate(*from_ordinal);
                         self.clamp_bookmark_to_held();
                         if self.cut.is_some_and(|cut| *from_ordinal <= cut) {
@@ -383,6 +384,7 @@ impl Session {
             self.settle_render_failures(&notice.events, self.judged_view(stated).as_ref());
         self.log_render_location(&notice.events);
         self.forget_missing();
+        self.note_keep_index();
         if render_repeat {
             return None;
         }

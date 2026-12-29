@@ -25,6 +25,42 @@ fn saved_prompt_size(f: &Fixture) -> Option<u64> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn run_end_checkpoints_the_expiry_of_an_old_pending_keep() {
+    let f = Fixture::new("worker", true).await;
+    let mut old = f
+        .module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .load(f.key())
+        .unwrap();
+    old.pending_keep = Some([("b".into(), "p".into())].into());
+    assert!(
+        old.keep_checkpoint.is_none(),
+        "the fixture stands for an older row"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.save(f.key(), &old).unwrap();
+    let client = Client::default();
+    *client.entries.lock().unwrap() = f.client().entries.lock().unwrap().clone();
+    let module = Module::new(client, Settings::default(), None, Some(store));
+    module.setup(f.route.clone(), f.setup.clone()).unwrap();
+    module.idle_foreground(f.key()).await.unwrap();
+    let store = module.inner.store.as_ref().unwrap();
+    assert!(store.load(f.key()).unwrap().pending_keep.is_some());
+    let woke = module
+        .inner
+        .client
+        .ends
+        .wake(None, &crate::agent_data::source::session_ref(f.key()));
+    assert_eq!(woke, crate::run_ends::Woke::Waits(1));
+    module.idle_foreground(f.key()).await.unwrap();
+    assert!(store.load(f.key()).unwrap().pending_keep.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_worker_retries_its_last_failed_checkpoint_without_a_new_job() {
     let f = Fixture::new("worker", false).await;
     f.drain_quiet_prerequisites().await;

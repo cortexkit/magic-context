@@ -528,20 +528,6 @@ impl Session {
         )
     }
 
-    pub(super) fn ready_keep(&self, after_notice: bool) -> Option<&BTreeSet<lanes::PartKey>> {
-        let kept = self.pending_keep.as_ref()?;
-        let call = lanes::keep_call(&self.index)?;
-        let ready = self.pending_keep_after.is_none_or(|wait| {
-            call.ordinal > wait.call_ordinal
-                // If a notice has already added more transcript without the
-                // new call, use the last known boundary rather than shield
-                // the selection indefinitely. Only notices trigger this fallback.
-                || (after_notice && call.ordinal == wait.call_ordinal
-                    && self.index.entries().last().is_some_and(|last| last.ordinal > wait.indexed_through))
-        });
-        (!self.latest_unknown && ready).then_some(kept)
-    }
-
     /// A `ctx_keep` leaves the queue only after a pass with a call boundary
     /// has built a view or found nothing to remove.
     pub(super) fn take_landed_keep(
@@ -550,8 +536,11 @@ impl Session {
         let keep = self.next_keep.take();
         let after = if keep.is_some() && self.pending_keep == keep {
             self.pending_keep = None;
-            self.handled_keep_call = lanes::keep_call(&self.index).map(|entry| entry.ordinal);
-            self.pending_keep_after.take()
+            self.handled_keep_call = KeepCall::latest(&self.index);
+            self.pending_keep_after = None;
+            // A refused view retries at the call it actually used, not the
+            // earlier call it was waiting behind.
+            self.handled_keep_call.clone().map(KeepWait::Indexed)
         } else {
             None
         };

@@ -880,7 +880,10 @@ impl Session {
                 .find(|before| before.pending_keep.is_some())
             {
                 self.pending_keep.clone_from(&before.pending_keep);
-                self.pending_keep_after = before.pending_keep_after;
+                self.pending_keep_after =
+                    before.pending_keep_after.clone().or(Some(KeepWait::Legacy {
+                        indexed_through: None,
+                    }));
             }
         }
     }

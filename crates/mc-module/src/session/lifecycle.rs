@@ -654,6 +654,7 @@ impl Session {
             chat_scope: self.chat_scope.clone(),
             chat_unscoped: self.chat_unscoped,
             pending_keep: self.pending_keep.clone(),
+            keep_checkpoint: self.keep_checkpoint(),
             head_stale: self.head_stale,
             marker_possible: self.marker_possible,
             reminder_counter: self.reminder_counter,
@@ -722,8 +723,7 @@ impl Session {
             self.conditions = conditions;
         }
         self.pending_keep = durable.pending_keep;
-        self.pending_keep_after = None;
-        self.handled_keep_call = None;
+        self.restore_keep_checkpoint(durable.keep_checkpoint);
         self.head_stale = durable.head_stale;
         self.marker_possible = durable.marker_possible;
         self.reminder_counter = durable.reminder_counter;
@@ -796,6 +796,9 @@ impl Session {
     /// first notice. This does not count as Setup in the current process.
     pub async fn restore_for_tools<C: RunnerClient>(&mut self, client: &C) {
         self.index_ready = self.read_until(client, None, true).await;
+        if self.index_ready {
+            self.note_keep_index();
+        }
     }
 
     /// A retry after an unavailable transcript must actually read it again.
@@ -1233,6 +1236,7 @@ impl Session {
         }
         self.settle_spent_reading(request.applied_view.as_ref());
         self.forget_omitted();
+        self.note_keep_index();
         if let Some(view) = &self.latest {
             self.view_validation.prime(self.index.entries(), view);
         }

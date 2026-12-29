@@ -101,6 +101,8 @@ pub struct Durable {
     pub chat_unscoped: Option<bool>,
     #[serde(default)]
     pub pending_keep: Option<BTreeSet<(String, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_checkpoint: Option<crate::session::KeepCheckpoint>,
     #[serde(default)]
     pub head_stale: bool,
     /// The runner applied a view of ck-mc's that cuts, a move installed the
