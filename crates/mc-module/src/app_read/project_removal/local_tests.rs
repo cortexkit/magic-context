@@ -178,6 +178,7 @@ fn local_project_removal_rollback_and_reupgrade_cannot_act_twice() {
     let Fixture { db, _dir } = f;
     let path = _dir.path().join("mc.db");
     drop(db);
+    crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();
     crate::context_db::rollback_context_122(&path).unwrap();
@@ -281,7 +282,7 @@ fn local_project_removal_forgets_imports_when_its_last_group_expires() {
     f.execute(
         "INSERT INTO primers(project_path,question,answer,created_at,updated_at,last_observed_at)
          VALUES ('pj-removal','What?','Reviewed answer',1,1,1);
-         INSERT INTO mc_import_origins VALUES ('pj-removal','memories','1','1','import');",
+         INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES ('pj-removal','memories','1','1','import');",
     );
     let mut receipt = f.receipt(&["answers_local"]);
     let mut shared = receipt.owners[0].clone();
@@ -311,7 +312,7 @@ impl Fixture {
     /// Import entries of the project: the old rows 1 and 2 became 7 and 8.
     fn imported(&self, table: &str) {
         self.execute(&format!(
-            "INSERT INTO mc_import_origins VALUES
+            "INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES
                 ('pj-removal', '{table}', '1', '7', 'import'),
                 ('pj-removal', '{table}', '2', '8', 'import');"
         ));
@@ -407,7 +408,7 @@ fn local_project_removal_keeps_the_entries_of_what_belongs_to_a_kept_memory() {
         "INSERT INTO memory_history(id, memory_id, revision, previous_text, applied_at, reason,
                                     evidence_json, source_ids_json, decision_key)
          VALUES (70, 7, 1, 'Before', 1, 'fixture', '[]', '[]', 'fixture');
-         INSERT INTO mc_import_origins VALUES
+         INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES
             ('pj-removal', 'memory_history', '10', '70', 'import'),
             ('pj-removal', 'memory_history', '20', '80', 'import'),
             ('pj-removal', 'memory_embeddings', '[1,\"m\"]', '[7,\"m\"]', 'import'),

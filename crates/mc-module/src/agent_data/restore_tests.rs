@@ -837,6 +837,7 @@ fn record_context_snapshot(output: std::ffi::OsString, version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+    crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
     if version < 123 {
         crate::context_db::rollback_context_123(&path).unwrap();

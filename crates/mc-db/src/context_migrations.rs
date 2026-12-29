@@ -20,6 +20,8 @@ use crate::memory_writes::normalized_hash;
 
 #[path = "context_migrations_118.rs"]
 pub mod agent_replica_118;
+#[path = "context_migrations_125.rs"]
+pub mod app_move_125;
 #[path = "context_migrations_124.rs"]
 pub mod attempt_indexes_124;
 #[path = "context_catch_up.rs"]
@@ -61,7 +63,7 @@ pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = attempt_indexes_124::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = app_move_125::VERSION as u32;
 
 use crate::schema_compat::{self, Step};
 
@@ -216,6 +218,13 @@ const MIGRATIONS: &[Migration] = &[
         description: "summarizer attempts found by their chat",
         rebuilds_referenced_table: false,
         up: attempt_indexes_124::upgrade,
+    },
+    Migration {
+        // Retirement and project removal from earlier builds cannot read the move ledger.
+        step: Step::needed(app_move_125::VERSION as u32),
+        description: "local offline app moves",
+        rebuilds_referenced_table: false,
+        up: app_move_125::upgrade,
     },
 ];
 

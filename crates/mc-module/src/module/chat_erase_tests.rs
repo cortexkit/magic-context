@@ -1077,7 +1077,7 @@ async fn project_removal_retries_held_chat_without_stopping_other_chats() {
     };
     db.with_connection(|conn| {
         conn.execute_batch(
-            "INSERT INTO mc_import_origins VALUES ('pj-remove','memories','1','1','import');
+            "INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES ('pj-remove','memories','1','1','import');
              INSERT INTO mc_import_decisions VALUES ('pj-remove','project_key_files','import','copy');",
         )
     })

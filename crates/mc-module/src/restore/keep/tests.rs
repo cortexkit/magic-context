@@ -165,7 +165,7 @@ fn seed(f: &Fixture) {
          INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES ('chat-local','pi','pj-restore',1);
          INSERT INTO mc_import_records(source_harness,source_session,destination_harness,destination_session,state,completed_at_ms)
             VALUES ('pi','import-original','pi','chat-local','done',10);
-         INSERT INTO mc_import_origins VALUES ('pj-restore','memories','old:memory','1','import-test');",
+         INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES ('pj-restore','memories','old:memory','1','import-test');",
     ).unwrap();
     backup.execute_batch(
         "INSERT INTO notes (type, status, content, harness, project_path, created_at, updated_at)

@@ -1289,6 +1289,7 @@ mod rollback_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
         drop(ContextDb::create(&path).unwrap());
+        mc_module::context_db::rollback_context_125(&path).unwrap();
         mc_module::context_db::rollback_context_124(&path).unwrap();
         mc_module::context_db::rollback_context_123(&path).unwrap();
         mc_module::context_db::rollback_context_122(&path).unwrap();

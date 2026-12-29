@@ -157,7 +157,7 @@ fn probes_need_no_connection_and_create_no_files() {
         if probe == "--version" {
             assert_eq!(line, format!("{}\n", mc_module::version_line()));
         } else if probe == "--print-store-needs" {
-            assert_eq!(line, "mc.db=124 sessions.db=9\n");
+            assert_eq!(line, "mc.db=125 sessions.db=9\n");
         } else {
             assert_eq!(
                 line,
@@ -506,7 +506,7 @@ fn a_released_pre_mark_binary_creates_stores_and_refuses_them_after_migration() 
             &context,
             "SELECT MAX(version) FROM schema_migrations",
             "context",
-            124,
+            125,
         ),
         (&sessions, "PRAGMA user_version", "sessions", 9),
     ] {
@@ -536,7 +536,8 @@ fn a_released_pre_mark_binary_creates_stores_and_refuses_them_after_migration() 
             before
         );
     };
-    unchanged("schema version 124; this ck-mc reads version 123");
+    unchanged("schema version 125; this ck-mc reads version 123");
+    mc_module::context_db::rollback_context_125(&context).unwrap();
     mc_module::context_db::rollback_context_124(&context).unwrap();
     unchanged("has schema version 9; this ck-mc supports 8");
 }

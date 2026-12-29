@@ -114,6 +114,7 @@ fn an_older_build_refuses_the_store_and_leaves_it_alone() {
         .unwrap();
     set(&conn, ("broca", "new"), &StorageName::own("pi", "chat")).unwrap();
     drop(conn);
+    crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();
     rollback_context_122(&path).unwrap();

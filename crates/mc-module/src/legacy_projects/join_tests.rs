@@ -395,7 +395,7 @@ fn fleet_join_moves_the_import_entries_of_a_project() {
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(&format!(
-            "INSERT INTO mc_import_origins VALUES
+            "INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES
                 ('{OLD}', 'memories', '1', '5', 'old'), ('{OLD}', 'memories', '2', '6', 'old'),
                 ('{OLD}', 'notes', '1', '7', 'old'), ('{NEW}', 'memories', '1', '9', 'new'),
                 ('user', 'user_memories', '1', '3', 'old');"

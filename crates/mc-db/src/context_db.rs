@@ -39,6 +39,9 @@ mod summary_rows;
 pub use crate::context_migrations::agent_replica_118::{
     check_rollback_context_118, rollback_context_118,
 };
+pub use crate::context_migrations::app_move_125::{
+    check_rollback_context_125, rollback_context_125,
+};
 pub use crate::context_migrations::attempt_indexes_124::{
     check_rollback_context_124, rollback_context_124,
 };

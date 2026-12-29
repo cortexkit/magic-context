@@ -570,7 +570,7 @@ async fn a_removed_project_is_offered_again_and_a_memory_deleted_by_hand_is_not(
     // Only `pj-maple` is left to answer for the old rows. The shared user
     // memories belong to no project.
     run("DELETE FROM mc_import_origins WHERE namespace = 'pj-other';
-         INSERT INTO mc_import_origins VALUES ('user', 'user_memories', '1', '1', 'one');
+         INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES ('user', 'user_memories', '1', '1', 'one');
          DELETE FROM memories WHERE id = (SELECT min(id) FROM memories WHERE owner_id = 'pj-maple');");
     assert!(fixture.find().await.projects.is_empty());
 
@@ -612,7 +612,7 @@ async fn a_removed_project_is_offered_again_and_a_memory_deleted_by_hand_is_not(
     assert_eq!(kept("mc_import_decisions"), "pj-other");
 
     // The same receipt is read at every start. It leaves a new import alone.
-    run("INSERT INTO mc_import_origins VALUES ('pj-maple', 'notes', '1', '9', 'three');");
+    run("INSERT INTO mc_import_origins (namespace, source_table, source_key, destination_key, import_id) VALUES ('pj-maple', 'notes', '1', '9', 'three');");
     assert_eq!(apply(), 0);
     assert_eq!(fixture.find().await.projects[0].notes, 0);
 }
