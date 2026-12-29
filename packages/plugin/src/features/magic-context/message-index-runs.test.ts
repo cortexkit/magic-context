@@ -20,6 +20,7 @@ import {
 } from "./message-index";
 import {
     __resetMessageIndexAsyncForTests,
+    clearSessionTracking,
     getMessageIndexQueueHeapStats,
     type MessageReconciliationSource,
     scheduleClearAndReindex,
@@ -168,6 +169,7 @@ const writesSettled = () =>
 /** Hold the timers of one delay. The others run as usual. */
 function holdTimers(delay: number) {
     const held: Array<() => void> = [];
+    const timers: ReturnType<typeof setTimeout>[] = [];
     const schedule = setTimeout;
     const mock = spyOn(globalThis, "setTimeout").mockImplementation(((
         work: () => void,
@@ -176,10 +178,12 @@ function holdTimers(delay: number) {
         if (ms !== delay) return schedule(work, ms);
         const timer = schedule(() => {}, 0);
         held.push(work);
+        timers.push(timer);
         return timer;
     }) as typeof setTimeout);
     return {
         held,
+        timers,
         async fire() {
             for (const work of held.splice(0)) work();
             await settled();
@@ -205,6 +209,147 @@ beforeEach(async () => {
     db = await openTestDatabase(join(root, "context.db"));
     db.exec("UPDATE message_fts_rowid_map_backfill_state SET completed = 1");
     other = openTestDb(join(root, "context.db"));
+});
+
+describe("cancelled reconciliation work", () => {
+    it("does not prepare a stale host view again after leaving during its retry yield", async () => {
+        const closed = Promise.withResolvers<void>();
+        const host = hostOf(history(4));
+        const read = host.readPage;
+        let prepares = 0;
+        let conflicted = false;
+        scheduleReconciliation(db, SESSION, {
+            ...host,
+            async prepare() {
+                prepares++;
+                return true;
+            },
+            readPage(...args) {
+                const page = read(...args);
+                if (!conflicted && args[2] > 1) {
+                    conflicted = true;
+                    markMessageIndexDirty(other, SESSION, 1);
+                }
+                return page;
+            },
+            discardReadView() {
+                // Queue leaving before the stale run queues its yield continuation.
+                setImmediate(() => {
+                    clearSessionTracking(SESSION);
+                    closed.resolve();
+                });
+            },
+        });
+
+        await closed.promise;
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(prepares).toBe(1);
+        expect(getLastIndexedOrdinal(db, SESSION)).toBe(0);
+    });
+
+    it("does not let a closed chat's deferred start consume the reopened chat's reader", async () => {
+        const quiet = holdQuietPeriod();
+        try {
+            const old = hostOf(history(2));
+            const reopened = hostOf(history(3));
+            scheduleReconciliation(db, SESSION, old);
+            clearSessionTracking(SESSION);
+            scheduleReconciliation(db, SESSION, reopened);
+            expect(quiet.queued).toHaveLength(2);
+
+            for (const work of quiet.queued.splice(0)) work();
+            await new Promise((resolve) => setImmediate(resolve));
+            await new Promise((resolve) => setImmediate(resolve));
+
+            expect(old.runs).toBe(0);
+            expect(reopened.runs).toBeGreaterThan(0);
+            expect(indexedIds()).toEqual(["m-1", "m-2", "m-3"]);
+        } finally {
+            quiet.restore();
+        }
+    });
+
+    it.each([
+        "leaving a queued undo",
+        "replacing queued reconciliation with an undo",
+    ])("releases the old host reader after %s", async (action) => {
+        const quiet = holdQuietPeriod();
+        function queueAndCancel() {
+            const rows = history(2);
+            const reader = () => rows;
+            const old = new WeakRef(reader);
+            if (action === "leaving a queued undo") {
+                scheduleClearAndReindex(db, SESSION, reader, "m-2");
+                clearSessionTracking(SESSION);
+            } else {
+                scheduleReconciliation(db, SESSION, reader);
+                scheduleClearAndReindex(db, SESSION, hostOf(history(1)), "m-2");
+            }
+            return old;
+        }
+        try {
+            indexMessagesAfterOrdinal(db, SESSION, history(2), 0);
+            const old = queueAndCancel();
+            expect(quiet.queued).toHaveLength(action === "leaving a queued undo" ? 1 : 2);
+            // The held callback is still reachable, but should no longer own the reader.
+            for (let turn = 0; turn < 5; turn++) {
+                await new Promise((resolve) => setImmediate(resolve));
+                Bun.gc(true);
+            }
+            expect(old.deref()).toBeUndefined();
+        } finally {
+            quiet.restore();
+        }
+    });
+});
+
+describe("delayed retries of live writes", () => {
+    const notReady = () => Object.assign(() => null, { prepare: async () => false });
+
+    it("cancels the earlier retry timer when a new message event arrives", async () => {
+        const retry = holdTimers(60_000);
+        const cancel = spyOn(globalThis, "clearTimeout");
+        try {
+            scheduleIncrementalIndex(db, SESSION, "m-1", notReady());
+            await writesSettled();
+            const timer = retry.timers[0];
+            if (!timer) throw new Error("the first read did not schedule its retry");
+            expect(cancel).not.toHaveBeenCalledWith(timer);
+
+            scheduleIncrementalIndex(db, SESSION, "m-1", message("m-1", 1));
+
+            expect(cancel).toHaveBeenCalledWith(timer);
+            await writesSettled();
+            expect(indexedIds()).toEqual(["m-1"]);
+        } finally {
+            clearSessionTracking(SESSION);
+            cancel.mockRestore();
+            retry.restore();
+        }
+    });
+
+    it("ignores a delivered stale retry callback while a replacement retry is queued", async () => {
+        const retry = holdTimers(60_000);
+        try {
+            scheduleIncrementalIndex(db, SESSION, "m-1", notReady());
+            await writesSettled();
+            scheduleIncrementalIndex(db, SESSION, "m-1", notReady());
+            await writesSettled();
+            expect(retry.held).toHaveLength(2);
+            const stale = retry.held.shift();
+            if (!stale) throw new Error("no earlier retry callback was delivered");
+
+            stale();
+
+            expect(getMessageIndexQueueHeapStats().incrementalTimers).toBe(0);
+            await retry.fire();
+            expect(retry.held).toHaveLength(1);
+        } finally {
+            clearSessionTracking(SESSION);
+            retry.restore();
+        }
+    });
 });
 
 afterEach(async () => {

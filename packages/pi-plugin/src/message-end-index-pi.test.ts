@@ -143,6 +143,11 @@ describe("schedulePiAssistantIndexOnMessageEnd", () => {
 		],
 		["not yet persisted append", 3, 4],
 		["not yet persisted append sharing an earlier timestamp", 2, 3],
+		[
+			"not yet persisted append after a new user turn at the same timestamp",
+			3,
+			4,
+		],
 	])("resumes from fresh history when leaving with a pending %s", async (kind, start, end) => {
 		const db = createTestDb();
 		const sessionId = "ses-edited-before-leaving";
@@ -185,7 +190,7 @@ describe("schedulePiAssistantIndexOnMessageEnd", () => {
 			}
 			const edited = {
 				...assistant("just edited"),
-				timestamp: append && !sameTimeAppend ? 4 : 2,
+				timestamp: append && !kind.includes("timestamp") ? 4 : 2,
 				responseId: sameTimeAppend
 					? "next-response"
 					: kind.endsWith("reader found nothing")

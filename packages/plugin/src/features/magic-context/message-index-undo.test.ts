@@ -304,6 +304,38 @@ it("keeps reconciling when another indexer wins consecutive pages", async () => 
     expectIndexMatches(messages);
 });
 
+it("discards a captured branch before another page read when an undo is still pending", async () => {
+    const remaining = history(100);
+    indexMessagesAfterOrdinal(db, SESSION, remaining, 0);
+    const host = hostOf(history(110));
+    let captured = host.messages;
+    let captures = 0;
+    let oldPageReads = 0;
+    host.prepare = async () => {
+        captures++;
+        captured = host.messages;
+        return true;
+    };
+    host.readPage = (_session, after, limit, through) => {
+        const page = captured.slice(after, Math.min(after + limit, through));
+        if (captures === 1 && limit > 1 && ++oldPageReads === 1) {
+            host.messages = remaining;
+            markMessagesUndone(other, SESSION, remaining.length);
+            // Leave this boundary pending until the indexer itself handles it.
+            expect(getUndoneIndexBoundary(other, SESSION)).toBe(remaining.length);
+        }
+        return page;
+    };
+
+    scheduleReconciliation(db, SESSION, host);
+    await started();
+    await settled();
+
+    expect(oldPageReads).toBe(1);
+    expect(captures).toBeGreaterThan(1);
+    expectIndexMatches(remaining);
+});
+
 it.each([
     "deletion",
     "pending cleanup sweep",

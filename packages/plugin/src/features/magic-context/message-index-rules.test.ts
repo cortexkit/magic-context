@@ -11,6 +11,7 @@ import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-di
 import { backfillMessageFtsRowidMapBatch } from "./message-fts-rowid-map";
 import {
     getDirtyIndexFloor,
+    getLastIndexedOrdinal,
     indexMessagesAfterOrdinal,
     indexSingleMessage,
     markMessageIndexDirty,
@@ -186,6 +187,80 @@ describe("the one-time comparison of stored texts", () => {
         expect(comparisonKey()).toEqual({ value: "done" });
         db.transaction(() => deleteSessionScopedRows(db, [SESSION])).immediate();
         expect(comparisonKey()).toBeFalsy();
+    });
+});
+
+describe("recovering cancelled index writes", () => {
+    it("rewinds an unknown legacy edit when the host cannot supply prefix IDs", async () => {
+        forgetSources(5);
+        scheduleIncrementalIndex(db, SESSION, "m-5", () => null);
+        clearSessionTracking(SESSION);
+        const host = hostOf(historyWith([5]));
+        const readIds = spyOn({ readIds: () => undefined }, "readIds");
+
+        await touch({ ...host, readIds });
+
+        expect(readIds).toHaveBeenCalledWith(SESSION, 0, MESSAGES);
+        expect(found("secretword5")).toEqual([]);
+        expect(found("edited")).toEqual(["m-5"]);
+    });
+
+    it("replays a known position earlier than the position recorded for the same ID", async () => {
+        // The cancelled write's view put the ID at five; the index associates it with 20.
+        scheduleIncrementalIndex(db, SESSION, "m-20", { ...edited(5), id: "m-20" });
+        clearSessionTracking(SESSION);
+
+        await touch(hostOf(historyWith([5])));
+
+        expect(found("secretword5")).toEqual([]);
+        expect(found("edited")).toEqual(["m-5"]);
+    });
+
+    it("does not enumerate prefix IDs for a detached write when nothing is indexed", async () => {
+        const emptySession = "ses-no-indexed-prefix";
+        scheduleIncrementalIndex(db, emptySession, "m-1", () => null);
+        clearSessionTracking(emptySession);
+        const host = hostOf([]);
+        const readIds = spyOn({ readIds: () => [] }, "readIds");
+
+        scheduleReconciliation(db, emptySession, { ...host, readIds });
+        await settled();
+
+        expect(isSessionReconciled(emptySession)).toBe(true);
+        expect(getLastIndexedOrdinal(db, emptySession)).toBe(0);
+        expect(readIds).not.toHaveBeenCalled();
+    });
+
+    it("keeps the earliest known position across two cancelled writes of one ID", async () => {
+        forgetSources(5);
+        scheduleIncrementalIndex(db, SESSION, "m-5", edited(5));
+        clearSessionTracking(SESSION);
+        scheduleIncrementalIndex(db, SESSION, "m-5", { ...edited(20), id: "m-5" });
+        clearSessionTracking(SESSION);
+
+        await touch(hostOf(historyWith([5])));
+
+        expect(found("secretword5")).toEqual([]);
+        expect(found("edited")).toEqual(["m-5"]);
+    });
+
+    it("recovers a failed live reader that has no scheduled retry when the chat closes", async () => {
+        let attempts = 0;
+        scheduleIncrementalIndex(db, SESSION, "m-5", () => {
+            attempts++;
+            throw new Error("host could not decode the live update");
+        });
+        await settled();
+        expect(attempts).toBe(1);
+        expect(getDirtyIndexFloor(db, SESSION)).toBeNull();
+        expect(found("secretword5")).toEqual(["m-5"]);
+        clearSessionTracking(SESSION);
+
+        await touch(hostOf(historyWith([5])));
+
+        expect(attempts).toBe(1);
+        expect(found("secretword5")).toEqual([]);
+        expect(found("edited")).toEqual(["m-5"]);
     });
 });
 
