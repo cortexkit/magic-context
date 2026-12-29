@@ -3,21 +3,29 @@ use crate::store::PersonalNightlyChat;
 
 impl<C: RunnerClient + Router> Module<C> {
     pub(super) fn protect_dreamer_chat_sources(&self, engine: &crate::dreamer::engine::Engine) {
-        let inner = Arc::downgrade(&self.inner);
-        engine.set_chat_exclusions(move || {
+        engine.set_chat_exclusions(Self::chat_source_reader(&self.inner, false));
+    }
+
+    pub(super) fn chat_source_reader(
+        inner: &Arc<Inner<C>>,
+        need_known: bool,
+    ) -> mc_db::chat_sources::ReadSources {
+        use mc_db::chat_sources::Sources;
+        let inner = Arc::downgrade(inner);
+        Arc::new(move || {
             let Some(inner) = inner.upgrade() else {
-                return (None, false);
+                return Sources::Unreadable;
             };
             let Some(db) = &inner.db else {
-                return (None, false);
+                return Sources::Unreadable;
             };
             let Some(chats) = Self::nightly_chats(&inner) else {
-                return (None, false);
+                return Sources::Unreadable;
             };
             let Ok(held) =
                 db.with_connection(|conn| crate::personal::projects::held_projects(conn))
             else {
-                return (None, false);
+                return Sources::Unreadable;
             };
             let mut keys: std::collections::BTreeSet<_> = chats
                 .into_keys()
@@ -33,8 +41,27 @@ impl<C: RunnerClient + Router> Module<C> {
                     .keys()
                     .map(|chat| (chat.harness.clone(), chat.session.clone())),
             );
-            (Some(keys), !held.is_empty())
-        });
+            let sources = Sources::from_chats(Some(keys), !held.is_empty());
+            if !need_known || !sources.restricted() {
+                return sources;
+            }
+            let mut known = match &inner.store {
+                Some(store) => match store.known_chat_keys() {
+                    Ok(known) => known,
+                    Err(_) => return Sources::Unreadable,
+                },
+                None => Default::default(),
+            };
+            known.extend(
+                inner
+                    .set_up
+                    .lock()
+                    .expect("setup sessions")
+                    .keys()
+                    .map(|chat| (chat.harness.clone(), chat.session.clone())),
+            );
+            sources.with_known(known)
+        })
     }
 
     pub(super) async fn personal_nightly_chats(

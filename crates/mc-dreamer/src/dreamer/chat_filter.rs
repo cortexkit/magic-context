@@ -1,63 +1,19 @@
-use std::collections::BTreeSet;
+use mc_db::chat_sources::{self, UNVERIFIED};
+pub(super) use mc_db::chat_sources::{ReadSources, Sources};
 use std::sync::Arc;
-
-type Keys = BTreeSet<(String, String)>;
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(super) enum Sources {
-    #[default]
-    Unrestricted,
-    Excluding(Arc<Keys>),
-    Unreadable,
-}
-
-pub(super) type ReadSources = Arc<dyn Fn() -> Sources + Send + Sync>;
-
-const UNVERIFIED: &str = "The chats this task can read could not be verified.";
-
-impl Sources {
-    pub(super) fn from_chats(chats: Option<Keys>, has_local_project: bool) -> Self {
-        match chats {
-            None => Self::Unreadable,
-            Some(keys) if keys.is_empty() && !has_local_project => Self::Unrestricted,
-            Some(keys) => Self::Excluding(Arc::new(keys)),
-        }
-    }
-}
 
 tokio::task_local! {
     pub(super) static CHAT_SOURCES: Sources;
     pub(super) static READ_SOURCES: ReadSources;
 }
 
-/// A personal Setup records that the chat is personal before enqueuing a write,
-/// and an idle chat keeps the mark saved. Read marks *after* reading evidence
-/// so a personal chat that starts during the query cannot enter a managed
-/// question. Retain exclusions for chats that were erased during the read.
 pub(super) fn verified<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let Ok(current) = READ_SOURCES.try_with(Arc::clone) else {
         return read();
     };
-    let mut before = current();
-    for _ in 0..3 {
-        if before == Sources::Unreadable {
-            break;
-        }
-        let value = CHAT_SOURCES.sync_scope(before.clone(), &mut read)?;
-        let after = match (current(), &before) {
-            (Sources::Unreadable, _) => break,
-            (Sources::Unrestricted, _) => return Ok(value),
-            (Sources::Excluding(after), Sources::Excluding(prior)) if after.is_subset(prior) => {
-                return Ok(value);
-            }
-            (Sources::Excluding(after), Sources::Excluding(prior)) => {
-                Sources::Excluding(Arc::new(prior.union(&after).cloned().collect()))
-            }
-            (after, _) => after,
-        };
-        before = after;
-    }
-    Err(UNVERIFIED.into())
+    chat_sources::verified(&current, |sources| {
+        CHAT_SOURCES.sync_scope(sources.clone(), &mut read)
+    })
 }
 
 pub(super) fn failure(error: &str) -> bool {
@@ -65,9 +21,7 @@ pub(super) fn failure(error: &str) -> bool {
 }
 
 pub(super) fn restricted() -> bool {
-    CHAT_SOURCES
-        .try_with(|sources| matches!(sources, Sources::Excluding(_)))
-        .unwrap_or(false)
+    CHAT_SOURCES.try_with(Sources::restricted).unwrap_or(false)
 }
 
 /// A suffix of the existing WHERE clause. Empty means the original SQL and
@@ -75,22 +29,7 @@ pub(super) fn restricted() -> bool {
 /// two column names are supplied by the fixed queries that call this.
 pub(super) fn excluding(harness: &str, session: &str) -> String {
     CHAT_SOURCES
-        .try_with(|sources| {
-            let Sources::Excluding(keys) = sources else {
-                return String::new();
-            };
-            if keys.is_empty() {
-                return String::new();
-            }
-            let keys = serde_json::to_string(keys.as_ref())
-                .expect("personal chat keys serialize")
-                .replace('\'', "''");
-            format!(
-                " AND NOT EXISTS (SELECT 1 FROM json_each('{keys}') AS personal\n\
-                 WHERE json_extract(personal.value, '$[0]') = {harness}\n\
-                   AND json_extract(personal.value, '$[1]') = {session})"
-            )
-        })
+        .try_with(|sources| sources.excludes(harness, session))
         .unwrap_or_default()
 }
 
@@ -114,6 +53,7 @@ mod tests {
     use super::*;
     use crate::context_db::ContextDb;
     use crate::dreamer::tasks::{reflect_events, review_user_memories};
+    use mc_db::chat_sources::Keys;
     use rusqlite::params;
 
     #[test]

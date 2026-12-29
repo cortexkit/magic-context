@@ -1311,6 +1311,14 @@ impl Store {
         rows.collect()
     }
 
+    pub(crate) fn known_chat_keys(&self) -> rusqlite::Result<mc_db::chat_sources::Keys> {
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = conn.prepare("SELECT DISTINCT harness, session FROM sessions")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     /// The state saved for `key`, `None` only when the store has no row of
     /// it. Whoever saves the chat's state later must have started from this
     /// answer, or from [`Self::restore_state`]'s.

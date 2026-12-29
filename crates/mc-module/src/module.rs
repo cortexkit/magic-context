@@ -3451,6 +3451,8 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
             && session.summary_way() == crate::personal::Way::OwnApp)
             .then(|| summary_work::app(&inner.client, session.key()))
     });
+    let chat_sources = Module::<C>::chat_source_reader(inner, true);
+    let app_harness = app.as_ref().map(|_| session.key().harness.clone());
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
         async fn run<C: RunnerClient>(
@@ -3479,7 +3481,12 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
                 None => run(inner.client.as_ref(), &db, &job, stops, authority, kind).await,
             }
         };
-        let outcome = crate::job_panic::caught("turn_two", &job.owner.session, execute).await;
+        let protected = crate::summary::two_pass::turn_two::with_chat_sources(
+            chat_sources,
+            app_harness,
+            execute,
+        );
+        let outcome = crate::job_panic::caught("turn_two", &job.owner.session, protected).await;
         if let Some(app) = app {
             app.finish_work().await;
         }

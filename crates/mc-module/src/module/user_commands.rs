@@ -53,8 +53,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
         let reply = serde_json::json!({"outcome":"started", "out_dir":spec.out_dir});
         let module = self.clone();
+        let chat_sources = Self::chat_source_reader(&self.inner, true);
         tokio::spawn(async move {
-            run::lab::execute(module.inner.client.as_ref(), &module, &source, spec).await;
+            crate::summary::two_pass::turn_two::with_chat_sources(
+                chat_sources,
+                None,
+                run::lab::execute(module.inner.client.as_ref(), &module, &source, spec),
+            )
+            .await;
         });
         Ok(reply)
     }

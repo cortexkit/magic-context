@@ -18,6 +18,7 @@ pub(crate) use mc_base::test_log;
 pub(crate) use mc_base::tool_output;
 pub(crate) use mc_base::wall_clock;
 
+pub mod chat_sources;
 pub mod chunk_embedding;
 pub mod closed_chats;
 pub mod context_db;

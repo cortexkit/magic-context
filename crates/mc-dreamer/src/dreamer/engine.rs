@@ -402,14 +402,8 @@ impl Engine {
         self.roots.lock().expect("dreamer roots").replace(answer);
     }
 
-    pub fn set_chat_exclusions(
-        &self,
-        read: impl Fn() -> (Option<BTreeSet<(String, String)>>, bool) + Send + Sync + 'static,
-    ) {
-        *self.chat_sources.lock().expect("dreamer chat sources") = Some(Arc::new(move || {
-            let (chats, has_local_project) = read();
-            super::chat_filter::Sources::from_chats(chats, has_local_project)
-        }));
+    pub fn set_chat_exclusions(&self, read: mc_db::chat_sources::ReadSources) {
+        *self.chat_sources.lock().expect("dreamer chat sources") = Some(read);
     }
 
     fn can_read_chat_sources(&self, kind: &str) -> bool {

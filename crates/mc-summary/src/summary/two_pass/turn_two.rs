@@ -350,6 +350,7 @@ impl Drop for Working {
 #[derive(Clone, Debug)]
 pub struct Carrier {
     runner: String,
+    app: bool,
     /// Stage and check-attempt rows belong to the owning session's harness.
     harness: String,
     child_harness: String,
@@ -370,6 +371,20 @@ pub struct Carrier {
     telemetry: Option<crate::summary::telemetry::Record>,
 }
 
+const APP_CARRIER: &str = "ck-mc:app:";
+
+fn carrier_name(runner: &str, app: bool) -> String {
+    let prefix = if app { APP_CARRIER } else { "ck-mc:" };
+    format!("{prefix}{runner}")
+}
+
+fn carrier_runner(carrier: &str) -> Option<(&str, bool)> {
+    carrier
+        .strip_prefix(APP_CARRIER)
+        .map(|runner| (runner, true))
+        .or_else(|| carrier.strip_prefix("ck-mc:").map(|runner| (runner, false)))
+}
+
 impl Carrier {
     fn owner_key(&self) -> SessionRef {
         SessionRef::new(
@@ -382,6 +397,7 @@ impl Carrier {
     pub fn of(job: &Job) -> Self {
         Self {
             runner: job.owner.runner.clone(),
+            app: chat_origin::personal(),
             harness: job.owner.harness.clone(),
             child_harness: job.continuation.child.session.harness.clone(),
             owner: job.owner.session.clone(),
@@ -399,9 +415,10 @@ impl Carrier {
         }
     }
 
-    /// The carrier name stored on stage rows: ck-mc and the runner.
+    /// App sends have a distinct durable carrier so restart can settle them
+    /// without assuming that sending the same facts again is free.
     fn name(&self) -> String {
-        format!("ck-mc:{}", self.runner)
+        carrier_name(&self.runner, self.app)
     }
 
     fn child(&self, session: &str) -> Child {
@@ -438,7 +455,7 @@ impl Carrier {
     /// its check children are kept is the recovering job's current choice:
     /// stage rows don't record it.
     fn from_stage(row: &StageRow, project_root: Option<String>, keep_child: bool) -> Option<Self> {
-        let runner = row.carrier.strip_prefix("ck-mc:")?.to_owned();
+        let (runner, app) = carrier_runner(&row.carrier)?;
         let model = &row.request["model"];
         let mut chosen = ModelRef::new(
             model["provider"].as_str()?.to_owned(),
@@ -446,7 +463,8 @@ impl Carrier {
         );
         chosen.variant = model["variant"].as_str().map(str::to_owned);
         Some(Self {
-            runner,
+            runner: runner.to_owned(),
+            app,
             harness: row.harness.clone(),
             // Older stages did not record a child route and used the owner's.
             child_harness: model["childHarness"]
@@ -670,6 +688,26 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
     })
 }
 
+mod chat_origin;
+pub use chat_origin::with_chat_sources;
+
+const PUBLISHED_SOURCE: &str = "LEFT JOIN memory_stage_attempts source ON source.rowid = (
+                 SELECT first.rowid FROM memory_stage_attempts first
+                  WHERE first.project_path=f.project_path AND first.publication_id=f.publication_id
+                    AND first.stage='turn_one' AND first.state='published'
+                  ORDER BY first.run_attempt DESC LIMIT 1
+             )";
+
+fn fact_origin() -> String {
+    if !chat_origin::restricting() {
+        return String::new();
+    }
+    format!(
+        " AND source.session_id = p.source_session_id AND source.harness <> ''{}",
+        chat_origin::for_chat("source.harness", "source.session_id")
+    )
+}
+
 /// Every `retryable` fact of this publication, then at most
 /// [`RETRY_BACKLOG_PER_RUN`] of earlier committed publications of the
 /// project. The backlog takes facts that can start a request first, then
@@ -698,10 +736,16 @@ fn select_facts(
         .try_with(|sessions| sessions.resting_facts())
         .unwrap_or_default())
     .to_string();
+    let origin = fact_origin();
+    let current_join = if origin.is_empty() {
+        String::new()
+    } else {
+        format!("\n             {PUBLISHED_SOURCE}")
+    };
     let mut facts: Vec<FactRow> = conn
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
-             JOIN memory_publications p ON p.publication_id = f.publication_id
+             JOIN memory_publications p ON p.publication_id = f.publication_id{current_join}
              WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
                AND NOT {closed}
                AND f.category IN (SELECT value FROM json_each(?3))
@@ -709,7 +753,7 @@ fn select_facts(
                 AND (?5 IS NULL OR EXISTS (SELECT 1 FROM memory_stage_attempts s
                     WHERE s.project_path = f.project_path AND s.publication_id = f.publication_id
                       AND s.stage = 'turn_one' AND s.state = 'published'
-                      AND json_extract(s.request_json, '$.agentMemoryOwner') = ?5))
+                      AND json_extract(s.request_json, '$.agentMemoryOwner') = ?5)){origin}
                ORDER BY f.id",
             closed = closed_material::source_closed("p.source_session_id"),
         ))?
@@ -736,7 +780,7 @@ fn select_facts(
                      OR (json_type({request}, '$.{PACK_DIGEST}') IS NULL
                           AND COALESCE(json_extract({request}, '$.{PACK_NAME}'), ?8) = ?7))
                  AND (?9 IS NULL OR json_extract({request}, '$.agentMemoryOwner') = ?9)
-               AND NOT {closed}
+               AND NOT {closed}{origin}
              ORDER BY CASE WHEN f.reason IN (SELECT value FROM json_each(?10)) THEN 1 ELSE 0 END,
                       p.commit_order, f.id LIMIT ?3",
             // A fact of a chat a retire closed is never sent to the model.
@@ -1087,6 +1131,7 @@ fn due_items(
     watermark: i64,
     reader: &Reader,
 ) -> rusqlite::Result<Vec<i64>> {
+    let origin = chat_origin::for_scoring_item();
     conn.prepare_cached(&format!(
         "SELECT i.enqueue_sequence FROM memory_classification_items i
          JOIN memories m ON m.id = i.memory_id
@@ -1094,7 +1139,7 @@ fn due_items(
          WHERE i.project_path = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
              AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
              AND NOT {closed}
-            AND mc_memory_visible(m.category, m.sensitive, ?4)
+            AND mc_memory_visible(m.category, m.sensitive, ?4){origin}
           ORDER BY i.enqueue_sequence",
         closed = closed_material::source_closed("i.source_session_id"),
     ))?
@@ -2566,7 +2611,13 @@ pub fn reserve(
     let items = if job.own_agent().is_some() {
         Vec::new()
     } else {
-        due_items(&tx, &job.project, watermark, reader)?
+        let mut items = due_items(&tx, &job.project, watermark, reader)?;
+        let _ = chat_origin::SCORING_ITEMS.try_with(|allowed| {
+            if let Some(allowed) = allowed {
+                items.retain(|id| allowed.contains(id));
+            }
+        });
+        items
     };
     tx.execute(
         "INSERT INTO memory_stage_attempts
@@ -2933,16 +2984,20 @@ fn release_on_pack_change(
     Ok(())
 }
 
-/// Settle every open second turn an earlier process left: hand the facts of
-/// an unanswered one back to the backlog, and keep one whose reply was saved.
+/// Settle the open second turns an earlier process left, keeping saved replies
+/// for their chats. An interrupted app question is never billed a second time.
 /// No reply is applied here: only a live chat can establish its settings and
 /// memory authority ([`take_up`]).
 pub fn release_at_restart(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let released = release_at_restart_in(&tx)?;
+    let (released, app_stages, app_facts) = release_at_restart_in(&tx)?;
     tx.commit()?;
     for facts in released {
         log_release(&facts.session, facts.facts, facts.reason);
+    }
+    if app_stages != 0 {
+        tracing::info!(target: "mc_module::summary::two_pass::turn_two", app_stages, app_facts,
+            "ck-mc: turn two: held facts after the module restarted during an app question");
     }
     Ok(())
 }
@@ -3101,9 +3156,59 @@ struct EarlierRelease {
     reason: &'static str,
 }
 
-fn release_at_restart_in(tx: &Transaction<'_>) -> rusqlite::Result<Vec<EarlierRelease>> {
+const APP_INTERRUPTED: &str = "app_interrupted_at_restart";
+
+fn release_at_restart_in(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<(Vec<EarlierRelease>, usize, usize)> {
+    let (app_stages, app_facts) = settle_interrupted_app_turns(tx)?;
     let cutoff = unclaimed_before();
-    release_earlier_stages(tx, earlier_stages(tx, cutoff)?, cutoff)
+    let released = release_earlier_stages(tx, earlier_stages(tx, cutoff)?, cutoff)?;
+    Ok((released, app_stages, app_facts))
+}
+
+fn settle_interrupted_app_turns(tx: &Transaction<'_>) -> rusqlite::Result<(usize, usize)> {
+    // A reserved stage has certainly not sent. Once it is armed as 'sending',
+    // a crash cannot distinguish the dispatch boundary from a paid question.
+    let stages = tx.prepare_cached(
+        "SELECT stage_key FROM memory_stage_attempts
+          WHERE stage = ?1 AND carrier LIKE 'ck-mc:app:%' AND (
+            state = 'sending' OR (state = 'replied' AND (reply_json IS NULL OR NOT json_valid(reply_json)
+                OR CASE WHEN json_valid(request_json) THEN json_type(request_json, ?3) END IS NULL))
+          ) AND CASE WHEN json_valid(request_json)
+                    THEN json_extract(request_json, '$.visibilityProcess') END IS NOT ?2
+          ORDER BY stage_key",
+    )?.query_map(params![STAGE, visibility::process_token(), format!("$.{PACK_DIGEST}")], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut decided = 0;
+    for stage in &stages {
+        for fact in reserved_facts_in(tx, stage)? {
+            applier::resolve(
+                tx,
+                &json!([stage, fact.id, APP_INTERRUPTED]).to_string(),
+                &fact.project,
+                fact.id,
+                None,
+                STAGE,
+                Resolution::Pending,
+                APP_INTERRUPTED,
+                None,
+                None,
+            )
+            .map_err(|error| match error {
+                applier::Error::Store(error) => error,
+                applier::Error::ReservationLost => {
+                    unreachable!("startup owns the write transaction")
+                }
+            })?;
+            decided += 1;
+        }
+        tx.execute(
+            "UPDATE memory_stage_attempts SET state = ?2 WHERE stage_key = ?1",
+            params![stage, APP_INTERRUPTED],
+        )?;
+    }
+    Ok((stages.len(), decided))
 }
 
 /// A saved reply whose send started by then is no longer kept for its chat.
@@ -3353,6 +3458,7 @@ pub fn saved_reply(
         prompts,
         keep_child,
         false,
+        false,
     )
 }
 
@@ -3366,6 +3472,7 @@ pub fn saved_reply_or_payer(
     prompts: Arc<crate::summary::prompts::SummaryPrompts>,
     keep_child: bool,
     payer_wake: bool,
+    app: bool,
 ) -> rusqlite::Result<SavedReply> {
     let found: Option<(String, String)> = db.with_connection(|conn| {
         conn.query_row(
@@ -3379,7 +3486,7 @@ pub fn saved_reply_or_payer(
             params![
                 project,
                 STAGE,
-                format!("ck-mc:{}", owner.runner),
+                carrier_name(&owner.runner, app),
                 owner.harness,
                 owner.session,
                 visibility::process_token(), payer_wake,
@@ -3484,7 +3591,7 @@ pub async fn recover<C: RunnerClient>(
                     AND (?7 OR state <> 'sending' OR json_type(request_json, '$.payerRest') IS NULL)
                  ORDER BY started_at, stage_key",
             )?
-             .query_map(params![job.project, STAGE, format!("ck-mc:{}", job.owner.runner), job.owner.harness, job.owner.session, job.own_agent(), PAYER_WAKE.try_with(|_| ()).is_ok()], |row| row.get(0))?
+             .query_map(params![job.project, STAGE, carrier_name(&job.owner.runner, chat_origin::personal()), job.owner.harness, job.owner.session, job.own_agent(), PAYER_WAKE.try_with(|_| ()).is_ok()], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
         })
         .map_err(|error| error.to_string())?;
@@ -3600,7 +3707,7 @@ fn owned_by(row: &StageRow, job: &Job) -> bool {
     row.project == job.project
         && row.session == job.owner.session
         && row.harness == job.owner.harness
-        && row.carrier == format!("ck-mc:{}", job.owner.runner)
+        && row.carrier == carrier_name(&job.owner.runner, chat_origin::personal())
         && job
             .own_agent()
             .is_none_or(|agent| row.request["agentMemoryOwner"].as_str() == Some(agent))
@@ -3638,6 +3745,12 @@ async fn recover_one<C: RunnerClient>(
     if !stage_open(&row) || !owned_by(&row, job) {
         return Ok(None);
     }
+    if !chat_origin::route_matches(&row.harness, &row.session)
+        || !chat_origin::recovered_evidence_matches(db, &row.request).unwrap_or(false)
+    {
+        chat_origin::note_held(1);
+        return Ok(None);
+    }
     // An unanswered stage another process built is that process's to settle,
     // or is released at the next module start. So is a reply that names no
     // pack to check it against.
@@ -3648,7 +3761,7 @@ async fn recover_one<C: RunnerClient>(
     {
         return Ok(None);
     }
-    if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
+    if let Some((runner, _)) = carrier_runner(&row.carrier) {
         let owner = SessionRef::new(runner, &row.harness, &row.session);
         if STOP_JOB
             .try_with(|job| job.suppresses(&owner))
@@ -3724,7 +3837,7 @@ async fn recover_one<C: RunnerClient>(
         let reason = if crate::memory_writes::now_ms() - row.started_at >= UNREACHABLE_MAX_AGE_MS {
             Some(CARRIER_UNREACHABLE)
         } else if row.reply.is_none() {
-            child_reattach_refusal(db, stage)?
+            child_reattach_refusal(db, stage, row.carrier.starts_with(APP_CARRIER))?
         } else {
             None
         };
@@ -3750,21 +3863,32 @@ async fn recover_one<C: RunnerClient>(
 fn child_reattach_refusal(
     db: &ContextDb,
     stage: &str,
+    app: bool,
 ) -> Result<Option<&'static str>, Unrecovered> {
+    // Turn one's journal still names the owning runner; only turn two has
+    // a separate carrier for the app's interrupted-send policy.
+    let first_carrier = if app {
+        format!(
+            "('ck-mc:' || substr(pending.carrier, {}))",
+            APP_CARRIER.len() + 1
+        )
+    } else {
+        "pending.carrier".to_owned()
+    };
     let timestamps = db
         .with_connection(|conn| {
             conn.query_row(
-                "SELECT (
+                &format!("SELECT (
                      SELECT MIN(first.started_at) FROM memory_stage_attempts first
                      WHERE first.project_path = pending.project_path
                        AND first.publication_id = pending.publication_id
                        AND first.session_id = pending.session_id AND first.harness = pending.harness
-                       AND first.carrier = pending.carrier AND first.stage = 'turn_one'
+                       AND first.carrier = {first_carrier} AND first.stage = 'turn_one'
                        AND first.state = 'published'
                  ), publication.committed_at
                  FROM memory_stage_attempts pending
                  LEFT JOIN memory_publications publication ON publication.publication_id = pending.publication_id
-                 WHERE pending.stage_key = ?1",
+                 WHERE pending.stage_key = ?1"),
                 [stage],
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
@@ -3936,7 +4060,9 @@ async fn reattach<C: RunnerClient>(
             PayerWake::LostRace => return Ok(None),
         }
     } else if row.reply.is_none() {
-        if let Some(reason) = child_reattach_refusal(db, stage)? {
+        if let Some(reason) =
+            child_reattach_refusal(db, stage, row.carrier.starts_with(APP_CARRIER))?
+        {
             give_up(reason, "expired")?;
             return Ok(None);
         }
@@ -4079,6 +4205,10 @@ async fn reattach<C: RunnerClient>(
 /// publication's candidates and some older ones with the project's
 /// memories in the first turn's conversation.
 pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outcome {
+    if !chat_origin::route_matches(&job.owner.harness, &job.owner.session) {
+        chat_origin::note_held(1);
+        return Outcome::NothingToSend;
+    }
     if let Some(ended) = run_recovery(client, db, job).await {
         client.child_done(&job.continuation.child).await;
         return ended;
@@ -4258,22 +4388,40 @@ async fn workspace_rule_for<C: RunnerClient>(
 }
 
 pub fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
+    let (facts, held) = chat_origin::verified(|| {
+        db.with_connection(|conn| {
+            let facts = read_facts(conn, job)?;
+            let held = chat_origin::count_without_filter(|| read_facts(conn, job))
+                .transpose()?
+                .map_or(0, |unfiltered| {
+                    let allowed: BTreeSet<_> = facts.iter().map(|fact| fact.id).collect();
+                    unfiltered
+                        .iter()
+                        .filter(|fact| !allowed.contains(&fact.id))
+                        .count()
+                });
+            Ok::<_, rusqlite::Error>((facts, held))
+        })
+        .map_err(|error| error.to_string())
+    })?;
+    chat_origin::note_held(held);
+    Ok(facts)
+}
+
+fn read_facts(conn: &Connection, job: &Job) -> rusqlite::Result<Vec<FactRow>> {
     let compiled = LIVE_PACK.try_with(|live| live.read().compiled.clone());
     let required = compiled
         .is_ok()
         .then_some(job.continuation.prompts.digest.as_str());
-    db.with_connection(|conn| {
-        select_facts(
-            conn,
-            &job.project,
-            &job.continuation.publication_id,
-            crate::memory_levels::categories(job.authority.as_ref()),
-            required,
-            compiled.ok().flatten().as_deref(),
-            job.own_agent(),
-        )
-    })
-    .map_err(|error| error.to_string())
+    select_facts(
+        conn,
+        &job.project,
+        &job.continuation.publication_id,
+        crate::memory_levels::categories(job.authority.as_ref()),
+        required,
+        compiled.ok().flatten().as_deref(),
+        job.own_agent(),
+    )
 }
 
 pub fn lab_has_facts(db: &ContextDb, job: &Job) -> Result<bool, String> {
@@ -4504,20 +4652,55 @@ pub async fn prepare(
     if !may_send(&expected, reader_digest.as_deref(), generation) {
         return Ok(None);
     }
-    db.with_connection(|conn| {
-        reserve(
-            conn,
-            job,
-            carrier,
-            facts,
-            &prompt_facts,
-            lexical_only,
-            rule,
-            &reader,
-            (reader_digest, generation),
-        )
-    })
-    .map_err(|error| error.to_string())
+    let (checked_facts, items) = if chat_origin::active() {
+        let (eligible, items, held_items) = chat_origin::verified(|| {
+            db.with_connection(|conn| {
+                let eligible: BTreeSet<_> = read_facts(conn, job)?
+                    .into_iter()
+                    .map(|fact| fact.id)
+                    .collect();
+                let (items, held_items) = if job.own_agent().is_none() {
+                    let items = due_items(conn, &job.project, i64::MAX, &reader)?;
+                    let held = chat_origin::count_without_filter(|| {
+                        due_items(conn, &job.project, i64::MAX, &reader)
+                    })
+                    .transpose()?
+                    .map_or(0, |all| all.len().saturating_sub(items.len()));
+                    (items.into_iter().collect(), held)
+                } else {
+                    (BTreeSet::new(), 0)
+                };
+                Ok::<_, rusqlite::Error>((eligible, items, held_items))
+            })
+            .map_err(|error| error.to_string())
+        })?;
+        let eligible: Vec<_> = facts
+            .iter()
+            .filter(|fact| eligible.contains(&fact.id))
+            .cloned()
+            .collect();
+        chat_origin::note_held(held_items + facts.len() - eligible.len());
+        (Some(eligible), Some(items))
+    } else {
+        (None, None)
+    };
+    chat_origin::SCORING_ITEMS
+        .sync_scope(items, || {
+            db.with_connection(|conn| {
+                reserve(
+                    conn,
+                    job,
+                    carrier,
+                    checked_facts.as_deref().unwrap_or(facts),
+                    &prompt_facts,
+                    lexical_only,
+                    rule,
+                    &reader,
+                    (reader_digest, generation),
+                )
+            })
+        })
+        .map_err(|error| error.to_string())
 }
 
 async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {

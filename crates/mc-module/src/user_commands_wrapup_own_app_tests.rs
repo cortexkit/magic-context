@@ -1,6 +1,7 @@
 use super::*;
 use crate::context_db::ContextDb;
 use mc_ports::own_app::test_support::Owner;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test(start_paused = true)]
 async fn personal_wrapup_closes_after_publication_without_turn_two() {
@@ -19,6 +20,8 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
     let (session, _, mut settings) = wrapup::ready();
     settings.memory_enabled = two_turns;
     let mut replies = std::collections::HashMap::new();
+    let saved_at_end = Arc::new(AtomicBool::new(false));
+    let saved = saved_at_end.clone();
     let owner = Owner::new(move |method, params| {
         let task = || params["task_id"].as_str().unwrap();
         Ok(match method {
@@ -61,17 +64,19 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
                     "the conversation ended before its summary was saved"
                 );
                 if two_turns {
-                    let tried = conn
-                        .query_row(
-                            "SELECT count(*) FROM memory_decision_receipts
-                              WHERE json_extract(receipt_json,'$.reason') = 'abstain'",
+                    saved.store(
+                        conn.query_row(
+                            "SELECT count(*) FROM memory_decision_receipts r
+                              JOIN memory_pending_facts f ON f.id = r.fact_id
+                              JOIN memory_publications p ON p.publication_id = f.publication_id
+                              WHERE p.source_session_id = 'personal'
+                                AND json_extract(r.receipt_json,'$.reason') = 'abstain'",
                             [],
                             |row| row.get::<_, i64>(0),
                         )
-                        .unwrap();
-                    assert!(
-                        tried > 0,
-                        "the conversation ended before its second reply was written"
+                        .unwrap()
+                            > 0,
+                        Ordering::Relaxed,
                     );
                 }
                 json!({"result":{"ended":true}})
@@ -109,6 +114,9 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
         personal_run.await;
     }
     module.idle(&personal).await.unwrap();
+    if let Some(managed) = &managed {
+        module.idle(managed).await.unwrap();
+    }
     let calls = trace.app.as_ref().unwrap().calls();
     let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
     let mut expected = vec![
@@ -118,11 +126,17 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
     ];
     if two_turns {
         expected.extend(["personal.task_run", "personal.task_result"]);
-        assert_eq!(calls[1].1["conversation"], calls[3].1["conversation"]);
-        assert_eq!(calls[1].1["messages"][0], calls[3].1["messages"][0]);
     }
     expected.push("personal.task_end");
     assert_eq!(methods, expected);
+    if two_turns {
+        assert_eq!(calls[1].1["conversation"], calls[3].1["conversation"]);
+        assert_eq!(calls[1].1["messages"][0], calls[3].1["messages"][0]);
+        assert!(
+            saved_at_end.load(Ordering::Relaxed),
+            "the conversation ended before its fact was durably decided"
+        );
+    }
     assert_eq!(calls[0].1["chat"], "personal");
     assert_eq!(
         trace.selects.lock().unwrap().len(),
@@ -133,6 +147,7 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
     if let Some((_, request)) = children.first() {
         assert!(request.contains("[22]") || request.contains("-22]"));
         assert!(!request.contains("[23]"));
+        assert!(!request.contains("Check the parser."));
     }
 }
 

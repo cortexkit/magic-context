@@ -1887,9 +1887,10 @@ impl Session {
         let root = self.workdir.clone();
         let live = self.live_pack_authority.clone();
         let keep = settings.keep_subagents;
+        let app = self.summary_way() == crate::personal::Way::OwnApp;
         let saved = tokio::task::spawn_blocking(move || {
             saved_reply_or_payer(
-                &db, &owner, &project, root, &live, prompts, keep, payer_wake,
+                &db, &owner, &project, root, &live, prompts, keep, payer_wake, app,
             )
         })
         .await
