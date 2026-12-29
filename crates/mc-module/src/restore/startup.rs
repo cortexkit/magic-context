@@ -11,7 +11,7 @@ use mc_db::restored_notices;
 use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
 
-use super::{dreams, keep, read_only};
+use super::{dreams, keep, read_only, undone};
 
 type Stores = (context_db::ContextDb, store::Store);
 
@@ -82,13 +82,17 @@ pub(super) fn open_at_with_lost(
         Some(Pending(restored)) => {
             finish_at(restored, context, sessions, now, reached, || false, lost)
         }
-        None => open_at_paths(context, &sessions()?),
+        None => open_at_paths(context, &sessions()?, now),
     }
 }
 
 /// The ordinary open, under the serving lock and after checking for a restore.
 pub fn open(context: &Path) -> Result<Stores, String> {
-    open_at_paths(context, &storage_paths::store_path(context)?)
+    open_at_paths(
+        context,
+        &storage_paths::store_path(context)?,
+        crate::memory_writes::now_ms,
+    )
 }
 
 #[cfg(feature = "managed-settings")]
@@ -106,18 +110,26 @@ pub fn installed_task_kinds(context: &Path) -> std::collections::BTreeSet<String
     kinds
 }
 
-fn open_at_paths(context: &Path, sessions: &Path) -> Result<Stores, String> {
-    Ok((
-        context_store_startup::open(context)?,
-        store::Store::open(sessions)?,
-    ))
+fn open_at_paths(
+    context: &Path,
+    sessions: &Path,
+    now: impl FnOnce() -> i64,
+) -> Result<Stores, String> {
+    let db = context_store_startup::open(context)?;
+    let sessions = store::Store::open(sessions)?;
+    undone::settle(folder_of(context), &db, now);
+    Ok((db, sessions))
+}
+
+fn folder_of(context: &Path) -> &Path {
+    context
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 pub fn pending(context: &Path, module: &str) -> Result<Option<Pending>, String> {
-    let folder = context
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let folder = folder_of(context);
     // A refusal is CortexKit's signal to put the previous stores back. Even
     // if the problem goes away, this module must not start using either store
     // while CortexKit may be putting it back.

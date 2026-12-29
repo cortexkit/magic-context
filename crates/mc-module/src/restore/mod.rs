@@ -9,6 +9,7 @@ mod read_only;
 mod routes;
 mod stand_in;
 mod startup;
+mod undone;
 mod wrapups;
 
 pub(crate) use keep::Notice as CarryNotice;
@@ -25,6 +26,8 @@ pub(crate) use wrapups::{stop as stop_saved_wrapups, REASON as WRAPUP_STOP_REASO
 
 #[cfg(test)]
 mod startup_tests;
+#[cfg(test)]
+mod undone_tests;
 #[cfg(test)]
 pub(crate) fn open_at_test(
     context: &std::path::Path,

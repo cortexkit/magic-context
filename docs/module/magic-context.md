@@ -111,7 +111,7 @@ Some features depend on the chat, not the platform:
 
 ## Bring back a backup
 
-A CortexKit backup brings back the Magic Context memories, notes, and chat history it saved, along with the links to your projects. A chat stays quiet until you write in it again. A wrap-up that was waiting is stopped; start it again if you still want it. A nightly task that was under way is done again the next night. Missed nightly tasks wait for their next normal time, too, and notices from the backup don't go out before then. A deletion you already approved can still finish.
+A CortexKit backup brings back the Magic Context memories, notes, and chat history it saved, along with the links to your projects. A chat stays quiet until you write in it again. A wrap-up that was waiting is stopped; start it again if you still want it. A nightly task that was under way is done again the next night. Missed nightly tasks wait for their next normal time, too, and notices from the backup don't go out before then. If you take a restore back, the nights since then aren't worked a second time. A deletion you already approved can still finish.
 
 The backup of a lost computer can't be brought back on a computer to which one of its agents (a Fonso) had moved: the agent's newer chat would be replaced by the old one. Use a computer without that agent.
 
