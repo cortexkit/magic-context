@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -34,6 +35,7 @@ CAUSE_NAMES = ("causes-magic-context.json", "causes-magic-context.json.sha256")
 CAUSES = '{\n  "owner": "magic-context",\n  "codes": [],\n  "about": "Can’t read."\n}\n'
 NAMES = {
     "ck-mc-darwin-arm64.zip", "ck-mc-darwin-arm64.zip.sha256",
+    "ck-mc-darwin-x64.zip", "ck-mc-darwin-x64.zip.sha256",
     "ck-mc-linux-x64.zip", "ck-mc-linux-x64.zip.sha256",
     "ck-mc-linux-arm64.zip", "ck-mc-linux-arm64.zip.sha256",
     "ck-mc-windows-x64.zip", "ck-mc-windows-x64.zip.sha256",
@@ -53,6 +55,19 @@ def pe_fixture(arch):
     # Only the DOS and COFF prefixes are needed; the dumpbin subprocess is simulated.
     machine = {"x64": 0x8664, "arm64": 0xAA64}[arch]
     return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little")
+
+
+def macho_fixture(arch):
+    # 64-bit little-endian Mach-O executable header, without load commands.
+    cpu = {"arm64": b"\x0c\x00\x00\x01", "x64": b"\x07\x00\x00\x01"}[arch]
+    return b"\xcf\xfa\xed\xfe" + cpu + bytes(4) + b"\x02\x00\x00\x00" + bytes(16)
+
+
+def otool_fixture(program, *libraries):
+    return f"{program}:\n" + "".join(
+        f"\t{library} (compatibility version 1.0.0, current version 1.0.0)\n"
+        for library in libraries
+    )
 
 
 class ReleaseTests(unittest.TestCase):
@@ -99,6 +114,74 @@ class ReleaseTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"tag pushes require the release branch {tag_branch[1]}", result.stderr)
+
+    def test_release_build_cross_compiles_only_intel_macos_on_apple_silicon(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        wrapper = scripts / "ck-mc-build.sh"
+        shutil.copyfile(release.ROOT / "scripts" / wrapper.name, wrapper)
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name, body in {
+            "uname": "echo Darwin",
+            "rustc": 'printf "%s\\n" "$TEST_RUST_HOST"',
+            "git": f"echo {SHA}",
+            "cargo": '''printf '%s\n' "$CARGO_PROFILE_RELEASE_STRIP" "$MC_BUILD_SHA" "$@"
+mkdir -p target/x86_64-apple-darwin/release
+printf 'pretend executable' > target/x86_64-apple-darwin/release/ck-mc''',
+        }.items():
+            tool = tools / name
+            tool.write_text(f"#!/bin/sh\nset -eu\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+        env = {
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.root),
+            "TEST_RUST_HOST": "aarch64-apple-darwin",
+        }
+        result = subprocess.run(["bash", str(wrapper), "build", "x86_64-apple-darwin"], env=env,
+                                check=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), [
+            "debuginfo", SHA, "build", "--locked", "-p", "mc-module", "--features",
+            "agent-data,managed-settings,memory-replica", "--release", "--bin", "ck-mc", "--target", "x86_64-apple-darwin",
+        ])
+        for host, target in (("aarch64-apple-darwin", "aarch64-apple-darwin"),
+                             ("x86_64-apple-darwin", "x86_64-apple-darwin")):
+            with self.subTest(host=host, target=target):
+                result = subprocess.run(["bash", str(wrapper), "build", target],
+                                        env=dict(env, TEST_RUST_HOST=host), capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Intel macOS target on Apple silicon", result.stderr)
+                self.assertFalse(result.stdout)
+
+    def test_native_tests_require_the_target_processor_and_rust_host(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "ck-mc-build.sh").write_text('printf "build helper: %s\\n" "$1"\n', encoding="utf-8")
+        rustc = self.root / "rustc"
+        rustc.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_RUST_HOST"\n', encoding="utf-8")
+        rustc.chmod(0o755)
+        helper = release.ROOT / "scripts/ci/rust-mc-module-native-test.sh"
+        arm_mac, arm_linux, intel_mac = "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin"
+        for expected, runner_arch, rust_host, error in (
+            (arm_mac, "ARM64", arm_mac, None),
+            (arm_linux, "ARM64", arm_linux, None),
+            (intel_mac, "X64", intel_mac, None),
+            (arm_mac, "X64", arm_mac, "Expected native ARM64"),
+            (intel_mac, "ARM64", intel_mac, "Expected native X64"),
+            (intel_mac, "X64", arm_mac, f"with Rust host {intel_mac}"),
+            ("i686-apple-darwin", "X64", "i686-apple-darwin", "Unsupported native Rust host"),
+        ):
+            with self.subTest(expected=expected, runner_arch=runner_arch, rust_host=rust_host):
+                env = {"PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "RUNNER_ARCH": runner_arch,
+                       "TEST_RUST_HOST": rust_host}
+                result = subprocess.run(["bash", str(helper), expected], env=env, cwd=self.root,
+                                        capture_output=True, text=True, timeout=10)
+                if error:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "build helper: test\n")
 
     def test_zip_probe_runs_all_flags_and_refuses_wrong_full_version(self):
         source = self.root / "ck-mc"
@@ -171,6 +254,14 @@ esac
             "stores": {"mc.db": 399, "sessions.db": 22},
             "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
         })
+
+    def test_assembly_refuses_missing_intel_zip(self):
+        built = self.probe_records()
+        (built / "ck-mc-darwin-x64.zip").unlink()
+        output = self.root / "final"
+        with self.assertRaisesRegex(ValueError, r"missing \['ck-mc-darwin-x64\.zip'\]"):
+            release.assemble(built, output, VERSION, SHA)
+        self.assertFalse(output.exists())
 
     def test_assembly_attaches_the_module_page_and_its_checksum(self):
         built = self.probe_records()
@@ -423,11 +514,11 @@ class LastReleaseTests(unittest.TestCase):
 
 
 class MacOSReleaseTests(unittest.TestCase):
+    arch = "arm64"
     app = "CortexKit.app"
     program = "CortexKit.app/Contents/MacOS/ck-mc"
     notices = "CortexKit.app/Contents/Resources/THIRD-PARTY-NOTICES.md"
-    files = {
-        program: b"arm64 executable",
+    resources = {
         notices: b"notices\n",
         "CortexKit.app/Contents/Info.plist": b"info plist",
         "CortexKit.app/Contents/Resources/CortexKit.icns": b"icon",
@@ -438,7 +529,9 @@ class MacOSReleaseTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        self.archive = self.root / "ck-mc-darwin-arm64.zip"
+        self.target = f"darwin-{self.arch}"
+        self.archive = self.root / f"ck-mc-{self.target}.zip"
+        self.files = {self.program: macho_fixture(self.arch), **self.resources}
 
     def pack_fixture(self, files, *, link=None):
         with ZipFile(self.archive, "w") as archive:
@@ -455,7 +548,20 @@ class MacOSReleaseTests(unittest.TestCase):
                 archive.writestr(entry, data)
 
     def verify(self, version=VERSION, revision=SHA):
-        release.verify_target(self.root, "darwin-arm64", version, revision)
+        release.verify_target(self.root, self.target, version, revision)
+
+    def healthy_output(self, command, *, libraries=("/usr/lib/libSystem.B.dylib",), **_kwargs):
+        if command[:2] == ["otool", "-L"]:
+            return otool_fixture(command[2], *libraries)
+        return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n",
+                "--print-store-needs": NEEDS + "\n", "--causes": CAUSES.encode("utf-8")}[command[1]]
+
+    def test_macos_requires_signed_app_packaging(self):
+        (self.root / "ck-mc").write_bytes(self.files[self.program])
+        (self.root / "THIRD-PARTY-NOTICES.md").write_bytes(b"notices\n")
+        with self.assertRaisesRegex(ValueError, "use macos-module-app"):
+            release.pack(self.root, self.root / "assets", self.target)
+        self.assertFalse((self.root / "assets").exists())
 
     def test_macos_probes_the_program_inside_the_unpacked_app(self):
         for ticket in (False, True):
@@ -475,13 +581,18 @@ class MacOSReleaseTests(unittest.TestCase):
                     calls.append(("codesign", app))
 
                 def probe(command, **_kwargs):
-                    program = Path(command[0])
+                    is_otool = command[:2] == ["otool", "-L"]
+                    program = Path(command[2] if is_otool else command[0])
                     self.assertEqual(program.parts[-4:], (self.app, "Contents", "MacOS", "ck-mc"))
                     app = program.parents[2]
                     for name, data in files.items():
                         if not name.endswith("/"):
                             self.assertEqual((app.parent / name).read_bytes(), data)
                     self.assertEqual(stat.S_IMODE(program.stat().st_mode), 0o755)
+                    if is_otool:
+                        calls.append(("otool", app))
+                        return otool_fixture(program, "/usr/lib/libSystem.B.dylib",
+                                             "/System/Library/Frameworks/Security.framework/Versions/A/Security")
                     calls.append((command[1], app))
                     return {"--version": REPORT + "\n", "--print-fences": FENCES + "\n",
                             "--print-store-needs": NEEDS + "\n",
@@ -491,7 +602,8 @@ class MacOSReleaseTests(unittest.TestCase):
                     release.subprocess, "check_output", side_effect=probe
                 ):
                     self.verify()
-                self.assertEqual([command for command, _ in calls], ["codesign", "--version", "--print-fences", "--print-store-needs", "--causes"])
+                self.assertEqual([command for command, _ in calls],
+                                 ["codesign", "otool", "--version", "--print-fences", "--print-store-needs", "--causes"])
                 self.assertEqual(len({app for _, app in calls}), 1)
                 self.assertTrue(self.archive.with_suffix(".zip.sha256").is_file())
                 record = json.loads(self.archive.with_suffix(".probe.json").read_text(encoding="utf-8"))
@@ -537,12 +649,66 @@ class MacOSReleaseTests(unittest.TestCase):
         for version, revision in (("1.0.0-alpha30", SHA), (VERSION, "b" * 40)):
             with self.subTest(version=version, revision=revision), patch.object(
                 release.subprocess, "run"
-            ), patch.object(release.subprocess, "check_output", return_value=REPORT + "\n") as probe:
+            ), patch.object(release.subprocess, "check_output", side_effect=self.healthy_output) as probe:
                 with self.assertRaisesRegex(ValueError, "--version reported"):
                     self.verify(version, revision)
-                probe.assert_called_once()
-                self.assertEqual(probe.call_args.args[0][1], "--version")
+                self.assertEqual([call.args[0][1] for call in probe.call_args_list], ["-L", "--version"])
                 self.assert_no_probe_records()
+
+    def test_macos_refuses_a_zip_named_for_the_other_cpu(self):
+        other = "x64" if self.arch == "arm64" else "arm64"
+        self.pack_fixture({**self.files, self.program: macho_fixture(other)})
+        with patch.object(release.subprocess, "run"), patch.object(
+            release.subprocess, "check_output", side_effect=self.healthy_output
+        ) as probe:
+            with self.assertRaisesRegex(ValueError, f"Mach-O CPU does not match {self.arch}"):
+                self.verify()
+            probe.assert_not_called()
+        self.assert_no_probe_records()
+
+    def test_macos_refuses_universal_or_truncated_headers(self):
+        fat = b"\xca\xfe\xba\xbe\x00\x00\x00\x02" + bytes(40)
+        for image in (fat, macho_fixture(self.arch)[:8]):
+            with self.subTest(image=image):
+                self.pack_fixture({**self.files, self.program: image})
+                with patch.object(release.subprocess, "run"), patch.object(release.subprocess, "check_output") as probe:
+                    with self.assertRaisesRegex(ValueError, "single-architecture 64-bit Mach-O header"):
+                        self.verify()
+                    probe.assert_not_called()
+                self.assert_no_probe_records()
+
+    def test_macos_refuses_non_system_libraries_before_launch(self):
+        self.pack_fixture(self.files)
+        for library in ("/opt/homebrew/opt/openssl/lib/libssl.dylib",
+                        "/usr/local/lib/libssl.dylib", "@rpath/libssl.dylib",
+                        "/usr/lib/../../opt/libssl.dylib"):
+            with self.subTest(library=library), patch.object(release.subprocess, "run"), patch.object(
+                release.subprocess, "check_output", side_effect=lambda command, **kwargs: self.healthy_output(
+                    command, libraries=("/usr/lib/libSystem.B.dylib", library), **kwargs
+                )
+            ) as probe:
+                with self.assertRaisesRegex(ValueError, f"non-system macOS library: {re.escape(library)}"):
+                    self.verify()
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.args[0][:2], ["otool", "-L"])
+            self.assert_no_probe_records()
+
+    def test_macos_refuses_a_program_that_cannot_start(self):
+        self.pack_fixture(self.files)
+
+        def output(command, **_kwargs):
+            if command[:2] == ["otool", "-L"]:
+                return otool_fixture(command[2], "/usr/lib/libSystem.B.dylib")
+            raise OSError("Bad CPU type in executable")
+
+        with patch.object(release.subprocess, "run"), patch.object(release.subprocess, "check_output", side_effect=output):
+            with self.assertRaisesRegex(OSError, "Bad CPU type in executable"):
+                self.verify()
+        self.assert_no_probe_records()
+
+
+class IntelMacOSReleaseTests(MacOSReleaseTests):
+    arch = "x64"
 
 
 class WindowsReleaseTests(unittest.TestCase):

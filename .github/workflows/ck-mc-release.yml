@@ -71,7 +71,7 @@ jobs:
     needs: verify
     runs-on: ${{ matrix.runner }}
     # Builds, signs and packs, but runs no tests: `verify` has already required
-    # that CI tested this exact revision on all five targets, natively and with
+    # that CI tested this exact revision on all six targets, natively and with
     # the release's features (`ci-gate.py verify-ck-mc`). Repeating them here
     # took more than three hours on the macOS and Windows runners.
     timeout-minutes: 120
@@ -82,6 +82,9 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             host: aarch64-apple-darwin
+          - target: darwin-x64
+            runner: macos-latest
+            host: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             host: x86_64-unknown-linux-gnu
@@ -106,7 +109,7 @@ jobs:
       RELEASE_HOST: ${{ matrix.host }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-      RELEASE_DIR: ${{ startsWith(matrix.target, 'darwin-') && 'target/release' || format('target/{0}/release', matrix.host) }}
+      RELEASE_DIR: ${{ matrix.target == 'darwin-arm64' && 'target/release' || format('target/{0}/release', matrix.host) }}
       RUSTUP_PERMIT_COPY_RENAME: '1'
     steps:
       - uses: actions/checkout@v5
@@ -116,24 +119,49 @@ jobs:
       # `@master` because the action's version refs ignore `toolchain:`.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1-${{ matrix.host }}
+          toolchain: ${{ matrix.target == 'darwin-x64' && '1.100.1' || format('1.100.1-{0}', matrix.host) }}
       - uses: actions/setup-python@v5
         if: runner.os == 'macOS'
         with:
           python-version: '3.12'
       - name: Verify native runner and Rust host
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
-            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
-          esac
+          expected_host=$RELEASE_HOST
+          if [[ "$RELEASE_TARGET" == darwin-x64 ]]; then
+            # The notices action's tools run on Apple silicon, even when the
+            # binary and its notices are for Intel.
+            if [[ "$RUNNER_OS:$RUNNER_ARCH:$RELEASE_HOST" != macOS:ARM64:x86_64-apple-darwin ]]; then
+              echo '::error::darwin-x64 requires an Apple silicon runner and the x86_64-apple-darwin target'
+              exit 1
+            fi
+            expected_host=aarch64-apple-darwin
+          else
+            case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
+              arm64:ARM64|x64:X64) ;;
+              *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+            esac
+          fi
           host=$(rustc --print host-tuple | tr -d '\r')
-          if [[ "$host" != "$RELEASE_HOST" ]]; then
-            echo "::error::$RELEASE_TARGET requires $RELEASE_HOST, found $host"
+          if [[ "$host" != "$expected_host" ]]; then
+            echo "::error::$RELEASE_TARGET requires Rust host $expected_host, found $host"
             exit 1
           fi
           test "$(git rev-parse --verify HEAD)" = "$RELEASE_REVISION"
           python --version
+
+      - name: Install the Intel macOS Rust target
+        if: matrix.target == 'darwin-x64'
+        # Cargo builds from the checkout, where rustup may select a different
+        # toolchain than the setup action. Install and check the target here.
+        working-directory: ${{ github.workspace }}
+        run: |
+          rustup target add x86_64-apple-darwin
+          installed=$(rustup target list --installed)
+          printf '%s\n' "$installed"
+          if ! grep -Fxq x86_64-apple-darwin <<< "$installed"; then
+            echo '::error::The Rust toolchain active in this checkout lacks x86_64-apple-darwin; cannot build ck-mc for Intel macOS'
+            exit 1
+          fi
 
       - name: Install checksum-pinned Zig and cargo-zigbuild
         if: runner.os == 'Linux'
@@ -163,6 +191,8 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             bash scripts/ck-mc-build.sh build "$RELEASE_HOST"
             python scripts/ck-mc-release.py check-glibc "$RELEASE_DIR/ck-mc"
+          elif [[ "$RELEASE_TARGET" == darwin-x64 ]]; then
+            bash scripts/ck-mc-build.sh build "$RELEASE_HOST"
           else
             bash scripts/ck-mc-build.sh build
           fi
@@ -232,7 +262,7 @@ jobs:
       - name: Build, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS'
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           mode: build
           module-id: magic-context
@@ -288,6 +318,8 @@ jobs:
           program-name: Magic Context
           archive: target/release-assets/ck-mc-${{ matrix.target }}.zip
       - name: Probe the unpacked binary before checksumming the final ZIP
+        # The Intel macOS program runs through Rosetta here. If Rosetta is
+        # unavailable, the probe must fail rather than accept an untried ZIP.
         if: runner.os != 'Windows'
         run: python scripts/ck-mc-release.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
       - name: Check Windows imports and probe the unpacked executable before checksumming the final ZIP
@@ -315,11 +347,21 @@ jobs:
           if-no-files-found: error
 
   oldest-macos:
-    name: Start the finished app's program on macOS 15
+    name: Start the finished ${{ matrix.target }} app's program on macOS 15
     needs: [verify, build]
     # The oldest macOS that CortexKit supports; the build runs on the newest.
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
     timeout-minutes: 20
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
     permissions:
       contents: read
       actions: read
@@ -331,7 +373,7 @@ jobs:
       - name: Download the macOS build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/download-ci-artifact.py --artifact-name ck-mc-build-darwin-arm64 --path built-assets --max-wait-minutes 2
+        run: python3 scripts/download-ci-artifact.py --artifact-name "ck-mc-build-$RELEASE_TARGET" --path built-assets --max-wait-minutes 2
       - name: Start it like a fresh download
         working-directory: built-assets
         env:
@@ -340,8 +382,8 @@ jobs:
         run: |
           set -euo pipefail
           sw_vers
-          shasum -a 256 --check ck-mc-darwin-arm64.zip.sha256
-          ditto -x -k ck-mc-darwin-arm64.zip unpacked
+          shasum -a 256 --check "ck-mc-$RELEASE_TARGET.zip.sha256"
+          ditto -x -k "ck-mc-$RELEASE_TARGET.zip" unpacked
           # A browser marks what it downloads, and macOS then checks Apple's
           # notarization before the first start.
           xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" unpacked/CortexKit.app
@@ -353,7 +395,7 @@ jobs:
           "$program" --print-fences
 
   assemble:
-    name: Generate the release manifest from all five probes
+    name: Generate the release manifest from all six probes
     needs: [verify, build, oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -369,10 +411,10 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - name: Download the five build artifacts and verify their transport digests
+      - name: Download the six build artifacts and verify their transport digests
         shell: bash
         run: |
-          for target in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+          for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
             python3 scripts/download-ci-artifact.py --artifact-name "ck-mc-build-$target" --path built-assets --max-wait-minutes 2
           done
       - name: Verify the build inventory and checksums, and generate the manifest

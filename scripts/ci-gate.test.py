@@ -42,14 +42,17 @@ class GateTests(unittest.TestCase):
             "Rust (mc-module lib 2/4)", "Rust (mc-module lib 3/4)", "Rust (mc-module lib 4/4)",
             "Rust (mc-module native Linux arm64)",
         )]
-        macos_jobs = [{"status": "completed", "conclusion": "success",
-                       "name": "Rust (mc-module native macOS arm64)"}]
+        macos_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
+            "Rust (mc-module native macOS arm64)", "Rust (mc-module native macOS x64)",
+        )]
         smoke_jobs = [{"status": "completed", "conclusion": "success", "name": name} for name in (
             "opencode HTTP probe (127.0.0.1)", "opencode HTTP probe (0.0.0.0)",
         )]
         for route, bad_jobs, failing_job in (
             (gate.jobs_route(1), ci_jobs[:-1] + [dict(ci_jobs[-1], conclusion="skipped")], "native Linux arm64"),
-            (gate.jobs_route(6), [dict(macos_jobs[0], conclusion="cancelled")], "native macOS arm64"),
+            (gate.jobs_route(6), [dict(macos_jobs[0], conclusion="cancelled"), macos_jobs[1]], "native macOS arm64"),
+            (gate.jobs_route(6), macos_jobs[:-1], "native macOS x64"),
+            (gate.jobs_route(6), macos_jobs[:-1] + [dict(macos_jobs[-1], conclusion="failure")], "native macOS x64"),
             (gate.jobs_route(2), smoke_jobs[:-1], "0.0.0.0"),
             (gate.jobs_route(2), smoke_jobs + smoke_jobs[:1], "127.0.0.1"),
             (None, [], None),
