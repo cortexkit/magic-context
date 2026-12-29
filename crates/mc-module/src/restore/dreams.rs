@@ -33,12 +33,20 @@ fn take_over_in(
             |row| row.get(0),
         )
         .optional()?;
+    // The backup cannot tell whether the old plugin has since been replaced.
+    // Once restored, its imported knowledge is in use, not safe to roll back.
+    tx.execute(
+        "UPDATE app_moves SET state='switched',problem=NULL,updated_at_ms=?1
+         WHERE state IN ('running','ready','failed')",
+        [now],
+    )?;
     if let Some(floor) = receipt
         .as_deref()
         .and_then(|value| value.parse::<u64>().ok())
     {
         // Re-running with a later clock could skip a regular slot that this
         // restore already chose, so the receipt and changes share a commit.
+        tx.commit()?;
         return Ok((false, floor));
     }
     // Older versions left the receipt as "done" and saved only the takeover time.

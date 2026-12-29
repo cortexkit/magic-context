@@ -17,6 +17,44 @@ use crate::store::{Durable, Store};
 const NOW: i64 = 1_798_286_430_000;
 const MODULE: &str = crate::MODULE_ID;
 
+#[test]
+fn restored_open_app_moves_become_switched_in_the_startup_transaction() {
+    for state in ["running", "ready", "failed"] {
+        let f = Fixture::new();
+        let conn = crate::retire::metadata::test_guard::open(f.context()).unwrap();
+        conn.execute("INSERT INTO app_moves (move_id,state,step,apps,after_switch,old_store,created_at_ms,updated_at_ms)
+                      VALUES ('open',?1,'projects','[]',0,'{}',1,1),('finished','given_up','removing','[]',0,'{}',1,1)", [state]).unwrap();
+        let status = |id| {
+            conn.query_row(
+                "SELECT state,updated_at_ms FROM app_moves WHERE move_id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        conn.execute_batch("CREATE TRIGGER stop_takeover BEFORE INSERT ON context_store_meta
+            WHEN new.key LIKE 'restore:document:%' BEGIN SELECT RAISE(ABORT,'rehearsed interruption'); END;").unwrap();
+        {
+            let db = ContextDb::open(&f.context()).unwrap();
+            assert!(
+                super::dreams::take_over(&db, "restore:document:synthetic", NOW, || None).is_err()
+            );
+        }
+        assert_eq!(status("open"), (state.into(), 1));
+        conn.execute_batch("DROP TRIGGER stop_takeover").unwrap();
+        f.handoff();
+        let _stores = f
+            .start(NOW, |boundary| {
+                if boundary == Boundary::ContextTakenOver {
+                    assert_eq!(status("open"), ("switched".into(), NOW));
+                }
+            })
+            .unwrap();
+        assert_eq!(status("open"), ("switched".into(), NOW));
+        assert_eq!(status("finished"), ("given_up".into(), 1));
+    }
+}
+
 pub(super) struct Fixture(tempfile::TempDir);
 
 impl Fixture {
