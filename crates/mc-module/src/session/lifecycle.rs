@@ -479,7 +479,7 @@ impl Session {
         self.project
             .as_ref()
             .map(|project| project.id.as_str())
-            .filter(|id| !crate::memory_levels::is_agent_staging_key(id))
+            .filter(|id| !crate::memory_levels::is_reserved_project_key(id))
     }
 
     pub(crate) fn workspace_head(&self) -> Option<&crate::memory_context::WorkspaceHead> {

@@ -149,13 +149,14 @@ pub struct SummaryPrompts {
     pub categories: crate::memory_categories::Categories,
 }
 
+type Cache = Mutex<HashMap<(String, bool), Arc<SummaryPrompts>>>;
+static CACHE: OnceLock<Cache> = OnceLock::new();
+
 impl SummaryPrompts {
     /// The texts for a session with this memory context. Fails only when the
     /// profile can't be rendered; the run then fails with that reason.
     pub fn for_context(context: Option<&MemoryContext>) -> Result<Arc<Self>, String> {
         let profile = prompt_profile(context).map_err(|refusal| format!("{refusal:?}"))?;
-        type Cache = Mutex<HashMap<(String, bool), Arc<SummaryPrompts>>>;
-        static CACHE: OnceLock<Cache> = OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         let workspace_head = context.is_some_and(|context| context.workspace_head.is_some());
         let key = (profile.digest.clone(), workspace_head);
@@ -168,6 +169,44 @@ impl SummaryPrompts {
         // Two runs may render the same profile at once; the first one stored
         // is the one every caller shares.
         Ok(cache.lock().unwrap().entry(key).or_insert(prompts).clone())
+    }
+
+    /// A summary-only reply carries no facts to admit under the chat's current
+    /// pack. Rebuild its question with the original pack if it is still here.
+    pub fn for_recorded_summary(
+        context: Option<&MemoryContext>,
+        name: Option<&str>,
+        digest: &str,
+    ) -> Result<Arc<Self>, String> {
+        if let Ok(prompts) = Self::for_context(context) {
+            if prompts.digest == digest {
+                return Ok(prompts);
+            }
+        }
+        if let Some(prompts) = CACHE.get().and_then(|cache| {
+            cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|((cached, _), _)| cached == digest)
+                .map(|(_, prompts)| Arc::clone(prompts))
+        }) {
+            return Ok(prompts);
+        }
+        let bundled = match name {
+            Some(name) => super::resolve::bundled_position(name)
+                .and_then(|at| super::bundled::kept_chain(&super::bundled::packages()[..=at]).ok()),
+            None => super::bundled::swe().ok(),
+        };
+        let profile = bundled
+            .filter(|profile| profile.digest == digest)
+            .or_else(|| {
+                super::installed()
+                    .into_iter()
+                    .find(|profile| Some(profile.name.as_str()) == name && profile.digest == digest)
+            })
+            .ok_or_else(|| "the original summary prompts are unavailable".to_owned())?;
+        Self::from_profile(&profile).map(Arc::new)
     }
 
     /// The texts `profile` gives the summarizer. Fails when the profile can't

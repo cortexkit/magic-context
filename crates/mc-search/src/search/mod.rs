@@ -101,7 +101,7 @@ impl<'a> Scope<'a> {
         MemoryOwners {
             project: self
                 .project
-                .filter(|id| !crate::memory_levels::is_agent_staging_key(id)),
+                .filter(|id| !crate::memory_levels::is_reserved_project_key(id)),
             workspace: self.workspace,
             agent: self.agent,
             reader: &self.memory_reader,

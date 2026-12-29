@@ -269,7 +269,8 @@ impl Job {
     }
 
     pub fn actual_project(&self) -> Option<String> {
-        (!crate::memory_levels::is_agent_staging_key(&self.project)).then(|| self.project.clone())
+        (!crate::memory_levels::is_reserved_project_key(&self.project))
+            .then(|| self.project.clone())
     }
 }
 
@@ -817,7 +818,7 @@ fn neighbour_of(
            AND mc_memory_visible(category, sensitive, ?4)",
         params![
             id,
-            (!crate::memory_levels::is_agent_staging_key(project)).then_some(project),
+            (!crate::memory_levels::is_reserved_project_key(project)).then_some(project),
             workspace,
             reader.sql_arg(),
             agent,
@@ -2517,6 +2518,14 @@ pub fn reserve(
 ) -> rusqlite::Result<Option<Reserved>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let publication = &job.continuation.publication_id;
+    let summary_only = crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
+    if job.project == summary_only || tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_publications WHERE publication_id = ?1 AND project_path = ?2)",
+        params![publication, summary_only],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let attempt: i64 = tx.query_row(
         "SELECT COALESCE(MAX(run_attempt), 0) + 1 FROM memory_stage_attempts
          WHERE project_path = ?1 AND publication_id = ?2 AND stage = ?3",

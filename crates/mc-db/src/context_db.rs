@@ -334,6 +334,9 @@ pub fn add_session_note_on(
     anchor: Option<u64>,
     now_ms: i64,
 ) -> rusqlite::Result<i64> {
+    if let Some(project) = &scope.project {
+        crate::memory_levels::require_fact_scope(project)?;
+    }
     conn.execute(
         "INSERT INTO notes (type, status, content, session_id, harness, project_path,
                             created_at, updated_at, anchor_ordinal)
@@ -1011,6 +1014,14 @@ impl ContextDb {
     /// owner's memories also wakes other modules over the bus, and the
     /// replica task.
     pub fn changed(&self, change: Change) {
+        let project = match &change {
+            Change::Memories { level, owner } if level == "project" => Some(owner),
+            Change::Notes { project, .. } | Change::Dreamer { project } => Some(project),
+            _ => None,
+        };
+        if project.is_some_and(|id| id == crate::memory_levels::SUMMARY_ONLY_STAGE_KEY) {
+            return;
+        }
         if let (Change::Memories { level, owner }, Some(wakes)) = (&change, self.memory_wakes.get())
         {
             wakes(level, owner);
@@ -1342,7 +1353,7 @@ impl ContextDb {
         }
         let candidates = committed.map_or(0, |committed| committed.candidates);
         if let Some(publication) = publication.filter(|publication| {
-            candidates > 0 && !crate::memory_levels::is_agent_staging_key(&publication.project)
+            candidates > 0 && !crate::memory_levels::is_reserved_project_key(&publication.project)
         }) {
             self.changed(Change::project_memories(&publication.project));
         }
@@ -1776,7 +1787,7 @@ impl ContextDb {
 
     fn tell_withdrawn(&self, withdrawn: &Withdrawn) {
         for project in &withdrawn.projects {
-            if !crate::memory_levels::is_agent_staging_key(project) {
+            if !crate::memory_levels::is_reserved_project_key(project) {
                 self.changed(Change::project_memories(project));
             }
         }
@@ -2456,11 +2467,9 @@ fn store_recall(
     recall: &Recall,
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
-    if let Some(project) = recall
-        .project
-        .as_deref()
-        .filter(|project| !project.is_empty())
-    {
+    if let Some(project) = recall.project.as_deref().filter(|project| {
+        !project.is_empty() && !crate::memory_levels::is_reserved_project_key(project)
+    }) {
         // A session belongs to one project: the newest publish names it.
         tx.execute(
             "INSERT INTO session_projects (session_id, harness, project_path, updated_at)
@@ -2491,6 +2500,9 @@ fn store_recall(
         )?;
     }
     for observation in &recall.observations {
+        if let Some(project) = &observation.project_id {
+            crate::memory_levels::require_fact_scope(project)?;
+        }
         let profile = observation.profile.as_ref();
         tx.execute(
             "INSERT INTO memory_observations (content, proposed_category, origin_profile,
@@ -2517,6 +2529,7 @@ fn store_recall(
     else {
         return Ok(events);
     };
+    crate::memory_levels::require_fact_scope(&primer.project)?;
     let question = primer.question.trim();
     if question.is_empty() {
         return Ok(events);

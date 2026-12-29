@@ -98,6 +98,23 @@ fn profile() -> Arc<Profile> {
     Arc::new(crate::memory_profile::prompt_profile(None).unwrap())
 }
 
+#[test]
+fn the_summary_only_key_cannot_enter_the_nightly_project_list() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY as KEY;
+    let (_dir, db) = store();
+    let engine = engine(1);
+    engine.see_refused_project(KEY, "no project");
+    assert!(!engine.refused.lock().unwrap().contains_key(KEY));
+    engine.see_project(&db, KEY, FOLDER, profile(), &Settings::default(), 1);
+    assert!(!engine.projects.lock().unwrap().contains_key(KEY));
+    let schedules: i64 = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM dream_schedules", [], |row| row.get(0))
+        })
+        .unwrap();
+    assert_eq!(schedules, 0);
+}
+
 /// Make every schedule due now.
 fn make_due(db: &ContextDb) {
     db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))

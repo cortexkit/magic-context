@@ -81,7 +81,13 @@ pub(super) fn remember_folder<C>(inner: &Inner<C>, route: &Route, setup: bool) {
     };
     let scope = route.project.as_ref().map_or_else(
         || Scope::Folder(path.clone()),
-        |project| Scope::Project(project.id.clone()),
+        |project| {
+            if project.id == crate::memory_levels::SUMMARY_ONLY_STAGE_KEY {
+                Scope::Detached
+            } else {
+                Scope::Project(project.id.clone())
+            }
+        },
     );
     let mut folders = inner.session_folders.lock().expect("session folders");
     let folder = Folder { path, scope };
@@ -443,7 +449,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     let folder = folder.map(str::to_owned);
     let stamped = stamped.map(str::to_owned);
     let stamped = stamped.as_deref();
-    let reserved_project = stamped.filter(|id| crate::memory_levels::is_agent_staging_key(id));
+    let reserved_project = stamped.filter(|id| crate::memory_levels::is_reserved_project_key(id));
     if let Some(project) = reserved_project.filter(|_| at_setup) {
         session
             .fleet_placement

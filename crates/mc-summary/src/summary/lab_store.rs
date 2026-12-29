@@ -125,6 +125,9 @@ pub fn snapshot(
     workspace: Option<&str>,
     max: u64,
 ) -> Result<(ContextDb, u64), String> {
+    if project == crate::memory_levels::SUMMARY_ONLY_STAGE_KEY {
+        return Err("summary-only sends have no project backlog".into());
+    }
     let db = ContextDb::in_memory_lab()?;
     let size = with_source(&db, path, max, |tx| {
         for (table, filter) in [

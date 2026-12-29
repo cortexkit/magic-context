@@ -15,6 +15,7 @@ mod decision_tests;
 mod deferred_round_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
+
 #[path = "engram_tests.rs"]
 mod engram_tests;
 #[path = "evidence_tests.rs"]
@@ -83,6 +84,8 @@ pub(crate) mod setup_tests;
 mod staging_discard_race_tests;
 #[path = "staging_order_tests.rs"]
 mod staging_order_tests;
+#[path = "summary_only_delete_tests.rs"]
+mod summary_only_delete_tests;
 #[path = "support_tests.rs"]
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]

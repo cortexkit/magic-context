@@ -82,14 +82,18 @@ async fn a_project_less_session_summarizes_on_the_two_turn_prompt_and_sends_no_t
         "a second turn was sent"
     );
     assert_summaries_shown(runner.host());
-    // Without a project nothing was recorded for a second turn.
+    // The first turn is recorded as published. Nothing is staged for filing.
     let conn = rusqlite::Connection::open(dir.join(CONTEXT_DB)).unwrap();
-    let stages: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memory_stage_attempts", [], |row| {
-            row.get(0)
-        })
+    let (published, second_turns): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*) FILTER (WHERE stage = 'turn_one' AND state = 'published' AND project_path = ?1),
+                    COUNT(*) FILTER (WHERE stage = 'turn_two') FROM memory_stage_attempts",
+            [mc_module::memory_levels::SUMMARY_ONLY_STAGE_KEY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
-    assert_eq!(stages, 0);
+    assert!(published > 0);
+    assert_eq!(second_turns, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

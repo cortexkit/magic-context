@@ -96,7 +96,7 @@ impl Start {
     pub(crate) async fn load(request: Request, live: &Path) -> Result<Self, String> {
         let spec = request.keeper_bench;
         if spec.project.trim().is_empty()
-            || crate::memory_levels::is_agent_staging_key(&spec.project)
+            || crate::memory_levels::is_reserved_project_key(&spec.project)
             || spec
                 .workspace
                 .as_deref()

@@ -104,7 +104,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .ok_or_else(|| ModuleError::UnknownPreset(request.preset.clone()))?;
         let preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
         self.inner.client.runner_setup(&route.session.runner);
-        if let Some(project) = &route.project {
+        if let Some(project) = route
+            .project
+            .as_ref()
+            .filter(|project| project.id != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY)
+        {
             self.inner
                 .dreamer_folders
                 .lock()

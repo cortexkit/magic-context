@@ -178,7 +178,7 @@ pub fn in_scope(
     match source.level.as_str() {
         "project" => {
             agent.is_none()
-                && !crate::memory_levels::is_agent_staging_key(project)
+                && !crate::memory_levels::is_reserved_project_key(project)
                 && source.owner == project
         }
         "workspace" => workspace == Some(source.owner.as_str()),

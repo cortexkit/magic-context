@@ -150,6 +150,35 @@ fn rows_that_belong_to_no_project_are_not_listed() {
     assert_eq!(ids(&reply), [NOTES_ONLY, REMOVED, PROJECT]);
 }
 
+#[test]
+fn the_summary_only_key_cannot_give_a_chat_a_project_in_the_apps() {
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY as KEY;
+    let fixture = store();
+    fixture.context().execute(
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES ('send',?1,'chat')",
+        [KEY],
+    ).unwrap();
+    let mut replica = fixture.replica();
+    replica.session_seen(
+        SessionRef::new("runner", "pi", "chat"),
+        KEY.into(),
+        "/chat".into(),
+        "head".into(),
+    );
+    assert!(!replica.apps.knows(KEY));
+    assert_eq!(
+        ids(&replica.read("projects.list", &json!({})).unwrap()),
+        [NOTES_ONLY, REMOVED, PROJECT]
+    );
+    assert_eq!(
+        replica
+            .read("notes.page", &json!({"project": KEY}))
+            .unwrap_err()
+            .code,
+        "project_unknown"
+    );
+}
+
 /// An empty list would say that nothing is left.
 #[test]
 fn a_store_that_cannot_be_read_is_an_error() {

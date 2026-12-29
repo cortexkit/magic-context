@@ -7,7 +7,7 @@ use crate::summary::run::account_wait_send_tests::{Answer, Client};
 use crate::summary::two_pass::turn_one;
 use std::sync::Arc;
 
-fn session(dir: &std::path::Path) -> (Session, Settings) {
+pub(super) fn session(dir: &std::path::Path) -> (Session, Settings) {
     let (mut session, settings) = super::super::lifecycle_tests::head_fixture(dir);
     session.set_memory_context(desk_tests::context());
     session.summaries = Default::default();

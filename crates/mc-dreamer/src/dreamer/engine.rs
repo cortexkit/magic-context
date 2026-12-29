@@ -901,6 +901,9 @@ impl Engine {
     /// its schedules that comes due is skipped with the reason. Its
     /// schedules stay in the store and run again once it has a pack.
     pub fn see_refused_project(&self, project: &str, reason: &str) {
+        if project == crate::memory_levels::SUMMARY_ONLY_STAGE_KEY {
+            return;
+        }
         self.refused
             .lock()
             .expect("dreamer refused projects")
@@ -988,6 +991,9 @@ impl Engine {
         settings: &Settings,
         now: i64,
     ) {
+        if project == crate::memory_levels::SUMMARY_ONLY_STAGE_KEY {
+            return;
+        }
         let seen = Project {
             root: root.to_owned(),
             profile,
@@ -1034,7 +1040,7 @@ impl Engine {
                     &owner
                 };
                 let schedule = if kind == keeper::KIND
-                    && (crate::memory_levels::is_agent_staging_key(project)
+                    && (crate::memory_levels::is_reserved_project_key(project)
                         || !settings.keeper_runs_for(project))
                 {
                     String::new()

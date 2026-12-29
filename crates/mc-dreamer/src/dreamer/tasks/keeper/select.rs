@@ -44,7 +44,7 @@ pub(crate) fn plan(
     night: &Night<'_>,
     candidates: Vec<i64>,
 ) -> Result<Vec<Planned>, String> {
-    if crate::memory_levels::is_agent_staging_key(night.project) {
+    if crate::memory_levels::is_reserved_project_key(night.project) {
         return Ok(Vec::new());
     }
     session::reserve(

@@ -53,6 +53,9 @@ pub(crate) mod sample_files;
 mod service_tests;
 #[cfg(test)]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod summary_only_snapshot_tests;
 #[cfg(test)]
 mod tests;
 

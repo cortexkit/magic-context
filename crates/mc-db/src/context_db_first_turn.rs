@@ -311,6 +311,22 @@ pub fn commit(
             Unpublishable("the first turn's send was released before publication".into()),
         )));
     }
+    let stored_scope: Option<String> = tx
+        .query_row(
+            "SELECT project_path FROM memory_publications WHERE publication_id = ?1",
+            [&send.publication_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    use crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
+    let summary_only = stored_scope.as_deref() == Some(SUMMARY_ONLY_STAGE_KEY);
+    if summary_only != (publication.project == SUMMARY_ONLY_STAGE_KEY)
+        || (summary_only && !publication.candidates.is_empty())
+    {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            Unpublishable("a summary-only publication cannot write facts".into()),
+        )));
+    }
     let changed = tx.execute(
         "UPDATE memory_publications
          SET commit_order = (SELECT COALESCE(MAX(commit_order), 0) + 1 FROM memory_publications),
@@ -344,6 +360,12 @@ pub fn commit(
         ),
         params![publication.project, send.publication_id, send.stage_key],
     )?;
+    if summary_only {
+        return Ok(Committed {
+            commit_order,
+            ..Committed::default()
+        });
+    }
     for id in compartment_ids {
         tx.execute(
             "INSERT OR IGNORE INTO memory_activity_ledger(project_path, publication_id, compartment_id, committed_at)
@@ -588,3 +610,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "context_db_summary_only_tests.rs"]
+mod summary_only_tests;

@@ -117,7 +117,7 @@ impl Engine {
     }
 
     pub(super) fn keeper_listed(&self, project: &str, fallback: &Settings) -> bool {
-        if crate::memory_levels::is_agent_staging_key(project) {
+        if crate::memory_levels::is_reserved_project_key(project) {
             return false;
         }
         match &self.keeper_settings {

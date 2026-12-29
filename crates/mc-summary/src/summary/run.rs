@@ -147,13 +147,25 @@ impl Request {
         .then_some(head.agent.as_str())
     }
 
-    pub(crate) fn fact_scope(&self) -> Option<std::borrow::Cow<'_, str>> {
+    /// Where this turn's send record goes, even when it cannot extract facts.
+    pub fn first_turn_scope(&self) -> std::borrow::Cow<'_, str> {
+        use crate::memory_levels::{
+            agent_staging_key, is_reserved_project_key, SUMMARY_ONLY_STAGE_KEY,
+        };
         if let Some(project) = &self.project {
-            return (!crate::memory_levels::is_agent_staging_key(project))
-                .then_some(project.as_str().into());
+            if !project.is_empty() && !is_reserved_project_key(project) {
+                return project.as_str().into();
+            }
         }
-        self.own_agent()
-            .map(|agent| crate::memory_levels::agent_staging_key(agent).into())
+        self.own_agent().map_or_else(
+            || SUMMARY_ONLY_STAGE_KEY.into(),
+            |agent| agent_staging_key(agent).into(),
+        )
+    }
+
+    fn extracts_facts(&self) -> bool {
+        self.memory_enabled
+            && self.first_turn_scope() != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY
     }
 }
 
@@ -165,7 +177,7 @@ pub struct Summarized {
     /// The raw messages this publication covers, before any change to a view.
     pub source: PublicationSource,
     /// The first turn's send and publication record, stored with the
-    /// summaries. `None` without a project or store.
+    /// summaries. `None` without a store.
     pub publication: Option<turn_one::Publication>,
     /// With memory on and a publication: the conversation the second turn
     /// continues.
@@ -288,9 +300,9 @@ impl Target {
 /// its system prompt and one user message. Each decision's outcome is
 /// reported back to routing.
 ///
-/// With memory on, the reply's facts carry source anchors. With a project
-/// and a store, the run records its send before it goes out, and the facts
-/// become candidates for the second turn.
+/// With a store, the run records its send before it goes out. When the
+/// chat can write facts, the reply's anchored facts become candidates for
+/// the second turn.
 pub async fn run<C: RunnerClient + Router>(
     client: &C,
     db: Option<&ContextDb>,
@@ -529,15 +541,12 @@ async fn run_inner<C: RunnerClient + Router>(
             output_tokens: sized.output_tokens,
             route_key: answer.route.route_key(),
         };
-        let scope = job.fact_scope();
-        let records = match (db, scope.as_deref()) {
-            (Some(db), Some(project)) => Some(Records {
-                db,
-                project,
-                carrier: &carrier,
-            }),
-            _ => None,
-        };
+        let scope = job.first_turn_scope();
+        let records = db.map(|db| Records {
+            db,
+            project: &scope,
+            carrier: &carrier,
+        });
         let mut usage = Vec::new();
         let call = Call {
             target: &target,
@@ -1338,7 +1347,7 @@ pub fn build_turn_one_with_budget(
     let (target, window, system) = (call.target, call.window, call.system);
     // Facts carry anchors only when memory is on: with memory off the
     // prompt asks for none.
-    let anchored = job.memory_enabled;
+    let anchored = job.extracts_facts();
     let fitted = fit::fit(&fit::Input {
         session_id: &job.session.session,
         chunk_start: job.from,
@@ -1347,7 +1356,7 @@ pub fn build_turn_one_with_budget(
         // The first turn shows no memories: the second turn compares the
         // facts with them.
         memories: &[],
-        memory_enabled: job.memory_enabled,
+        memory_enabled: anchored,
         anchored_facts: anchored,
         system_prompt: system,
         prompts: call.prompts,
@@ -1373,7 +1382,7 @@ pub fn build_turn_one_with_budget(
         session_references: &fitted.session_references,
         project_memory: &fitted.project_memory,
         input_source: &input,
-        memory_enabled: job.memory_enabled,
+        memory_enabled: anchored,
         user_observations_requested: false,
         extraction_free: false,
         anchored_facts: anchored,
@@ -1454,7 +1463,7 @@ async fn summarize_on<C: RunnerClient>(
                 has_more: chunk.has_more,
                 emergency: job.emergency,
                 force_keep_last_compartment: job.force_keep_last_compartment,
-                memory_enabled: job.memory_enabled,
+                memory_enabled: job.extracts_facts(),
                 auto_promote: job.auto_promote,
                 route_key: target.route_key.clone(),
                 child_harness: call.child_harness.to_owned(),
@@ -1615,7 +1624,8 @@ pub(super) fn use_reply(
     project: Option<&str>,
     telemetry: Option<&super::telemetry::Record>,
 ) -> Result<Summarized, String> {
-    let anchored = job.memory_enabled;
+    let anchored =
+        job.extracts_facts() && project != Some(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY);
     let (prior, options) = validation_inputs(job, chunk);
     let hashes = super::hashes::by_ordinal(entries);
     let mut validated = turn_one::parse_reply_for_model(reply, Some(&asked.model.model))
@@ -1637,7 +1647,7 @@ pub(super) fn use_reply(
             }
         })?;
     super::hashes::sanitize(&mut validated.compartments, &hashes);
-    if !job.memory_enabled {
+    if !anchored {
         // The request asked for no observations, but a reply can carry them
         // anyway. With memory admissions off (memory switched off, or the
         // session's memory pack refused) the session stores nothing about
@@ -1661,6 +1671,10 @@ pub(super) fn use_reply(
             validated.primer_candidates.clear();
         }
     }
+    if project == Some(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY) {
+        validated.facts.clear();
+        validated.primer_candidates.clear();
+    }
     let publication = send
         .clone()
         .zip(project)
@@ -1668,10 +1682,14 @@ pub(super) fn use_reply(
             send,
             project: project.to_owned(),
             session: job.session.session.clone(),
-            blocks: chunk::blocks_sent(chunk, input)
-                .into_iter()
-                .cloned()
-                .collect(),
+            blocks: if anchored {
+                chunk::blocks_sent(chunk, input)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             candidates: if anchored {
                 validated.facts.clone()
             } else {
@@ -1724,7 +1742,7 @@ pub fn validation_inputs(
             .summaries
             .last()
             .map_or(0, |summary| summary.sequence as u64 + 1),
-        memory_enabled: job.memory_enabled,
+        memory_enabled: job.extracts_facts(),
         auto_promote: job.auto_promote,
         in_emergency: job.emergency,
         force_keep_last_compartment: job.force_keep_last_compartment && !chunk.has_more,

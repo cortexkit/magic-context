@@ -358,10 +358,16 @@ impl Follow {
         true
     }
 
+    fn summary_only(&self) -> bool {
+        is_summary_only(&self.record)
+    }
+
     /// A resting run still gets its read when its old memory scope can no
     /// longer publish here. A person's wrap-up can then close that dispatch.
     pub fn admit_memory_scope(mut self, scope: &str, agent: Option<&str>) -> Option<Self> {
-        if self.matches_memory_scope(scope, agent) {
+        // A summary-only reply never takes on the chat's current owner. It
+        // settles its original record and contributes only session history.
+        if self.summary_only() || self.matches_memory_scope(scope, agent) {
             Some(self)
         } else if self.resting {
             self.publication_admitted = false;
@@ -389,6 +395,11 @@ impl Follow {
     pub fn floor_lift(&self) -> Option<&FloorLift> {
         self.shape.floor_lift.as_ref()
     }
+}
+
+fn is_summary_only(record: &Dispatched) -> bool {
+    let stage: Value = serde_json::from_str(&record.send.stage_key).unwrap_or_default();
+    stage[0].as_str() == Some(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY)
 }
 
 /// What Setup finds for a session that had an open first turn of an
@@ -422,6 +433,33 @@ pub fn inherited(
     live: Option<&crate::summary::two_pass::pack_authority::Live>,
     stops: &Sessions,
 ) -> Option<Inherited> {
+    inherited_matching(db, session, from, cut, (pack, live), stops, false)
+}
+
+/// A chat without a writable level can follow its summary-only send, not a
+/// send from a project it left. Leave that project's record untouched.
+pub fn inherited_without_memory_level(
+    db: &ContextDb,
+    session: &SessionRef,
+    from: u64,
+    cut: Option<u64>,
+    stops: &Sessions,
+) -> Option<Inherited> {
+    inherited_matching(db, session, from, cut, (None, None), stops, true)
+}
+
+fn inherited_matching(
+    db: &ContextDb,
+    session: &SessionRef,
+    from: u64,
+    cut: Option<u64>,
+    (pack, live): (
+        Option<&str>,
+        Option<&crate::summary::two_pass::pack_authority::Live>,
+    ),
+    stops: &Sessions,
+    summary_only: bool,
+) -> Option<Inherited> {
     let chat = chat_of(session);
     let stage = take_listed(db, &chat)?;
     let resting = payer_gate(db, session) == Some(super::payer::Gate::Resting);
@@ -439,15 +477,21 @@ pub fn inherited(
             return None;
         }
     };
-    let matches = live.map_or(record.memory_pack.as_deref() == pack, |live| {
-        live.matches_record(
-            record.memory_pack.as_deref(),
-            record
-                .shape
-                .as_ref()
-                .and_then(|shape| shape.memory_pack_digest.as_deref()),
-        )
-    });
+    let recorded_summary_only = is_summary_only(&record);
+    if summary_only && !recorded_summary_only {
+        relist(db, chat, stage);
+        return None;
+    }
+    let matches = recorded_summary_only
+        || live.map_or(record.memory_pack.as_deref() == pack, |live| {
+            live.matches_record(
+                record.memory_pack.as_deref(),
+                record
+                    .shape
+                    .as_ref()
+                    .and_then(|shape| shape.memory_pack_digest.as_deref()),
+            )
+        });
     if !matches && !resting {
         // The chat's pack can still be on its way after a start.
         relist(db, chat, stage);
@@ -977,17 +1021,32 @@ pub(super) async fn run<C: RunnerClient + Router>(
     let Some((model, decision_id)) = recorded_model(&record.model, shape) else {
         return early_unusable("record_incomplete").await;
     };
-    if job.memory_enabled != shape.memory_enabled {
+    let summary_only = follow.summary_only();
+    if !summary_only && job.memory_enabled != shape.memory_enabled {
         // The reply was asked for facts, or for none, under the other
         // setting; the next pass asks again under this one.
         return early_unusable("memory_changed").await;
     }
-    let Ok(prompts) = SummaryPrompts::for_context(job.memory_context.as_ref()) else {
+    let prompts = if summary_only {
+        SummaryPrompts::for_recorded_summary(
+            job.memory_context.as_ref(),
+            record.memory_pack.as_deref(),
+            shape.memory_pack_digest.as_deref().unwrap_or_default(),
+        )
+    } else {
+        SummaryPrompts::for_context(job.memory_context.as_ref())
+    };
+    let Ok(prompts) = prompts else {
         return early_unusable("prompts_unavailable").await;
     };
     // The reply is checked with the options it was asked under, and the
     // send is rebuilt from the same messages it was built from.
     let mut asked_job = job.clone();
+    if summary_only {
+        // A newly available memory owner does not inherit the old send's
+        // facts or attribution. It only gets the chat's original summaries.
+        asked_job.memory_enabled = false;
+    }
     asked_job.emergency = shape.emergency;
     asked_job.force_keep_last_compartment = shape.force_keep_last_compartment;
     asked_job.auto_promote = shape.auto_promote;
@@ -1300,6 +1359,14 @@ pub(super) async fn run<C: RunnerClient + Router>(
         prompts: &prompts,
         keep_child: job.keep_subagents,
     };
+    let current_scope = job.first_turn_scope();
+    let publication_scope = if summary_only {
+        Some(crate::memory_levels::SUMMARY_ONLY_STAGE_KEY)
+    } else if current_scope != crate::memory_levels::SUMMARY_ONLY_STAGE_KEY {
+        Some(current_scope.as_ref())
+    } else {
+        None
+    };
     let Ok(summarized) = run::use_reply(
         &asked_job,
         &rebuilt.entries,
@@ -1308,7 +1375,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         &reply.text,
         asked,
         Some(record.send.clone()),
-        job.fact_scope().as_deref(),
+        publication_scope,
         telemetry,
     ) else {
         return give_up_reply("reply_invalid").await;

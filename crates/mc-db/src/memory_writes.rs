@@ -693,6 +693,8 @@ pub fn insert_memory(
     source_type: &str,
     importance: Option<i64>,
 ) -> rusqlite::Result<MemoryRow> {
+    crate::memory_levels::require_fact_scope(project)?;
+    crate::memory_levels::require_fact_scope(&new_row.owner_id)?;
     let now = now_ms();
     let profile = new_row.origin_profile.as_ref();
     tx.execute(
@@ -712,7 +714,7 @@ pub fn insert_memory(
             profile.map(|profile| &profile.name),
             profile.map(|profile| &profile.version),
             profile.map(|profile| &profile.digest),
-            (!crate::memory_levels::is_agent_staging_key(project) && !project.is_empty()).then_some(project),
+            (!crate::memory_levels::is_reserved_project_key(project) && !project.is_empty()).then_some(project),
             new_row.source_ordinals_json,
             content,
             normalized_hash(content),

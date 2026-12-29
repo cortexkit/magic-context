@@ -373,7 +373,7 @@ pub(super) fn checked_packages(context: &MemoryContext) -> Option<&[Package]> {
 
 /// Where the bundled package named `name` is among the bundled packages.
 /// Bundled names are distinct, so its chain is the packages up to it.
-fn bundled_position(name: &str) -> Option<usize> {
+pub(super) fn bundled_position(name: &str) -> Option<usize> {
     bundled::packages()
         .iter()
         .position(|package| package.env["name"] == name)

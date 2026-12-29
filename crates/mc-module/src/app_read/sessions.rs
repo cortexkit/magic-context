@@ -88,6 +88,9 @@ impl Apps {
 
     /// [`Self::add`] for a session no project holds yet.
     fn file(&mut self, key: SessionRef, project: &str) {
+        if crate::memory_levels::is_reserved_project_key(project) {
+            return;
+        }
         let sessions = &mut self
             .projects
             .entry(project.to_owned())
@@ -184,7 +187,9 @@ impl Replica {
     ) {
         self.apps.presets.insert(key.clone(), Some(preset));
         self.apps.add(key, &project);
-        self.apps.projects.entry(project).or_default().root = Some(root);
+        if let Some(project) = self.apps.projects.get_mut(&project) {
+            project.root = Some(root);
+        }
     }
 
     pub(super) fn preset(&mut self, key: &SessionRef) -> Option<String> {

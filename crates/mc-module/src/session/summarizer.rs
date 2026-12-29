@@ -661,7 +661,7 @@ impl Session {
             from,
             until,
             project_root: self.workdir.clone(),
-            project: self.project.as_ref().map(|project| project.id.clone()),
+            project: self.memory_project().map(str::to_owned),
             payer: self.summary_payer(),
             summaries: self.summaries.clone(),
             language: settings.language.clone(),
@@ -754,23 +754,26 @@ impl Session {
         }
         let db = self.db.clone()?;
         let prompts =
-            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
-                .ok()?;
+            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref()).ok();
         let key = self.key.clone();
         let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
         let cut = self.cut_ordinal();
         let live = self.live_pack_authority.clone();
         let stops = Arc::clone(stops);
         let found = tokio::task::spawn_blocking(move || {
-            inherited(
-                &db,
-                &key,
-                from,
-                cut,
-                prompts.categories.pack(),
-                Some(&live),
-                &stops,
-            )
+            if let Some(prompts) = prompts {
+                inherited(
+                    &db,
+                    &key,
+                    from,
+                    cut,
+                    prompts.categories.pack(),
+                    Some(&live),
+                    &stops,
+                )
+            } else {
+                crate::summary::follow::inherited_without_memory_level(&db, &key, from, cut, &stops)
+            }
         })
         .await
         .ok()??;
@@ -795,28 +798,33 @@ impl Session {
             return None;
         }
         let db = self.db.clone()?;
-        // Only a session with a memory level keeps send records.
-        let scope = self.writable_memory_level()?;
+        let scope = self.writable_memory_level();
         let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
-        let prompts =
-            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref())
-                .ok()?;
-        let follow = match crate::summary::follow::inherited(
-            &db,
-            &self.key,
-            from,
-            self.cut_ordinal(),
-            prompts.categories.pack(),
-            Some(&self.live_pack_authority),
-            stops,
-        )? {
+        let cut = self.cut_ordinal();
+        let prompts = scope.as_ref().and_then(|_| {
+            crate::summary::prompts::SummaryPrompts::for_context(self.memory_context.as_ref()).ok()
+        });
+        let inherited = if let Some(prompts) = prompts {
+            crate::summary::follow::inherited(
+                &db,
+                &self.key,
+                from,
+                cut,
+                prompts.categories.pack(),
+                Some(&self.live_pack_authority),
+                stops,
+            )
+        } else {
+            crate::summary::follow::inherited_without_memory_level(&db, &self.key, from, cut, stops)
+        };
+        let follow = match inherited? {
             crate::summary::follow::Inherited::Follow(follow) => *follow,
             crate::summary::follow::Inherited::GivenUp(lift) => {
                 self.restore_floor_lift(lift.map(SpentLift::from));
                 return None;
             }
         };
-        self.finish_follow(settings, &scope, follow)
+        self.finish_follow(settings, scope.as_deref().unwrap_or_default(), follow)
     }
 
     fn finish_follow(
@@ -1348,9 +1356,8 @@ impl Session {
             return None;
         }
         // The facts are candidates for the second turn, stored with the
-        // publication; they never become memories here. A session with no
-        // memory level it can write to keeps no publication, and its facts
-        // are dropped.
+        // publication; they never become memories here. Without a writable
+        // memory level, the publication records only the completed send.
         let mut publication = PendingPublication {
             recall: self.publication_recall(&summarized.validated, now_ms),
             result: summarized,
@@ -1568,7 +1575,7 @@ impl Session {
         now_ms: i64,
     ) -> crate::context_db::Recall {
         // Store at most one primer candidate per run, the first.
-        let primer = match (&self.project, validated.primer_candidates.first()) {
+        let primer = match (self.memory_project(), validated.primer_candidates.first()) {
             (Some(project), Some(candidate)) => {
                 let origin = candidate.origin_compartment_index;
                 let source = origin
@@ -1584,7 +1591,7 @@ impl Session {
                     })
                     .map_or(now_ms, |entry| entry.written_at as i64);
                 Some(crate::context_db::PrimerSource {
-                    project: project.id.clone(),
+                    project: project.to_owned(),
                     question: candidate.question.clone(),
                     origin,
                     source_time,
@@ -1636,7 +1643,7 @@ impl Session {
             events: validated.events.clone(),
             primer,
             observations,
-            project: self.project.as_ref().map(|project| project.id.clone()),
+            project: self.memory_project().map(str::to_owned),
         }
     }
 
@@ -1824,6 +1831,10 @@ mod refused_memory_tests;
 #[cfg(test)]
 #[path = "restart_follow_tests.rs"]
 pub(super) mod restart_follow_tests;
+
+#[cfg(test)]
+#[path = "restart_follow_summary_only_tests.rs"]
+mod restart_follow_summary_only_tests;
 
 #[cfg(test)]
 #[path = "placement_tests.rs"]

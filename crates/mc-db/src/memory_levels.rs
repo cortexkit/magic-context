@@ -19,6 +19,9 @@ pub struct Owner {
 
 const AGENT_STAGE_PREFIX: &str = "agent:";
 
+/// First-turn send records for chats that cannot extract facts for any owner.
+pub const SUMMARY_ONLY_STAGE_KEY: &str = "summary:no-owner";
+
 /// Summary staging predates agent memory and requires a project key. Keep
 /// agent work in a separate namespace; only verified fleet placement, never
 /// this key, authorizes reads or writes for the agent.
@@ -30,12 +33,24 @@ pub fn is_agent_staging_key(key: &str) -> bool {
     key.starts_with(AGENT_STAGE_PREFIX)
 }
 
+/// Neither kind of staging key names a project.
+pub fn is_reserved_project_key(key: &str) -> bool {
+    key == SUMMARY_ONLY_STAGE_KEY || is_agent_staging_key(key)
+}
+
+pub(crate) fn require_fact_scope(key: &str) -> rusqlite::Result<()> {
+    if key == SUMMARY_ONLY_STAGE_KEY {
+        return Err(rusqlite::Error::InvalidParameterName(key.to_owned()));
+    }
+    Ok(())
+}
+
 /// Whether the store holds a memory or a note of the project, whatever its
 /// status. An import brings both before a chat of the project is set up here,
 /// and the person's other computers share memories. An agent's staged work is
 /// stored like a project's, but is none.
 pub fn holds_project(conn: &rusqlite::Connection, project: &str) -> rusqlite::Result<bool> {
-    if is_agent_staging_key(project) {
+    if is_reserved_project_key(project) {
         return Ok(false);
     }
     conn.query_row(
@@ -450,7 +465,7 @@ impl NewRow {
             .cloned()
             .unwrap_or_else(|| default_owner(project, agent));
         let allowed = match owner.kind.as_str() {
-            "project" => !is_agent_staging_key(&owner.id),
+            "project" => !is_reserved_project_key(&owner.id),
             "workspace" => true,
             "agent" => agent == Some(owner.id.as_str()),
             _ => false,

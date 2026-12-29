@@ -657,7 +657,7 @@ impl Replica {
     /// queue order. A fact names its chat only when the origin is known.
     pub(super) fn facts_page(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
-        if crate::memory_levels::is_agent_staging_key(project) {
+        if crate::memory_levels::is_reserved_project_key(project) {
             return Err(pages::project_unknown(project));
         }
         let sessions = &self

@@ -48,8 +48,8 @@ pub(super) fn project_unknown(project: &str) -> Refusal {
         "project_unknown",
         "No session of this project has been set up with Magic Context.",
     );
-    // Agent staging areas are not projects, even when named by a caller.
-    if crate::memory_levels::is_agent_staging_key(project) {
+    // Summary staging areas are not projects, even when named by a caller.
+    if crate::memory_levels::is_reserved_project_key(project) {
         return refusal;
     }
     causes::attach(refusal, causes::project_without_chats(Some(project)))

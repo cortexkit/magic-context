@@ -366,7 +366,7 @@ fn keeper_access<'a>(
     keeper: Option<&'a proposals::Policy<'a>>,
     outcome: &str,
 ) -> Result<(&'a proposals::Policy<'a>, proposals::Access<'a>), String> {
-    if who.project.is_empty() || crate::memory_levels::is_agent_staging_key(who.project) {
+    if who.project.is_empty() || crate::memory_levels::is_reserved_project_key(who.project) {
         return Err("Error: This session has no keeper project.".into());
     }
     let categories = who.categories();
