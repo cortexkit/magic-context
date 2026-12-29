@@ -7,6 +7,22 @@ use super::*;
 pub(super) struct SealedList(Mutex<Option<(String, Vec<u8>)>>);
 
 impl SealedList {
+    pub fn edit(&self, reply: &[u8], edit: impl FnOnce(&mut Value, &mut Value)) -> Vec<u8> {
+        let mut reply: Value = serde_json::from_slice(reply).unwrap();
+        let mut sealed = self.0.lock().unwrap();
+        let (id, bytes) = sealed.as_mut().unwrap();
+        let mut list: Value = serde_json::from_slice(bytes).unwrap();
+        let result = &mut reply["result"];
+        edit(result, &mut list);
+        *bytes = serde_json::to_vec(&list).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&*bytes));
+        *id = format!("own-list-{digest}");
+        result["list"]["sha256"] = json!(digest);
+        result["list"]["bytes"] = json!(bytes.len());
+        result["list"]["id"] = json!(id);
+        serde_json::to_vec(&reply).unwrap()
+    }
+
     pub fn use_preview(&self, reply: &[u8], list: &[u8]) {
         let reply: Value = serde_json::from_slice(reply).unwrap();
         *self.0.lock().unwrap() = Some((

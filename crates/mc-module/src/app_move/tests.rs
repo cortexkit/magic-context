@@ -572,7 +572,8 @@ async fn move_looks_again_only_at_changed_units_and_matches_a_fresh_move() {
     assert_eq!(unchanged["move"]["state"], "running");
     let unchanged = run(&engine).await;
     assert_eq!(unchanged["state"], "ready");
-    assert!(unchanged["checked_at_ms"].as_i64() > before["checked_at_ms"].as_i64());
+    assert!(before.get("checked_at_ms").is_none());
+    assert!(unchanged["checked_at_ms"].is_u64());
     let untouched = count(
         &f.dest(),
         "SELECT id FROM memories WHERE owner_id='pj-unchanged'",
@@ -591,6 +592,7 @@ async fn move_looks_again_only_at_changed_units_and_matches_a_fresh_move() {
     assert_eq!(changed["move"]["state"], "running");
     let after = run(&f.engine()).await;
     assert_eq!(after["state"], "ready", "{after}");
+    assert!(after.get("checked_at_ms").is_none());
     assert_eq!(
         count(
             &f.dest(),

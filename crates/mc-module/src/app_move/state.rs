@@ -44,7 +44,7 @@ pub(super) struct Totals {
     pub removal_checked: std::collections::BTreeSet<String>,
     pub checked_at_ms: Option<i64>,
     #[serde(default)]
-    pub looked_again: bool,
+    pub clean_look: bool,
     #[serde(default)]
     pub accounted: bool,
     pub account: Vec<AccountRow>,
@@ -52,6 +52,11 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    pub fn switch_checked_at(&self) -> Option<i64> {
+        // An older receipt timestamped the initial copy as well as a recheck.
+        self.checked_at_ms.filter(|_| self.clean_look)
+    }
+
     pub fn has_accounted(&self) -> bool {
         self.accounted || !self.account.is_empty()
     }
@@ -159,7 +164,7 @@ pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
         started_at_ms: record.started,
         step: matches!(record.state.as_str(), "running" | "failed").then_some(record.step),
         state: record.state,
-        checked_at_ms: record.totals.checked_at_ms,
+        checked_at_ms: record.totals.switch_checked_at(),
         projects,
         chats,
         messages,
@@ -218,7 +223,8 @@ pub(super) fn update_source(
     let mut conn = work_writer(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "UPDATE app_moves SET step='listing',old_store=?3,updated_at_ms=?4
+        "UPDATE app_moves SET step='listing',old_store=?3,updated_at_ms=?4,
+            totals=json_set(totals,'$.clean_look',json('false'))
          WHERE move_id=?1 AND state='running' AND step=?2",
         params![id, from, encode(old)?, now()],
     )?;

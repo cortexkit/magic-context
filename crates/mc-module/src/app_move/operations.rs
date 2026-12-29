@@ -69,7 +69,7 @@ impl Engine {
                 // The apps can change without a write to context.db (an
                 // undo, for example). Always check their listings again.
                 record.totals.checked_at_ms = None;
-                record.totals.looked_again = true;
+                record.totals.clean_look = !changed;
                 record.totals.left.clear();
                 record.totals.accounted = record.totals.has_accounted();
                 record.totals.account.clear();
@@ -89,7 +89,7 @@ impl Engine {
                     return reply(&read, &id, false);
                 }
                 ready(&record.state)?;
-                if !record.totals.looked_again {
+                if record.totals.switch_checked_at().is_none() {
                     return Err(Refusal::new(
                         "not_ready",
                         "Check for changes before switching.",
@@ -97,8 +97,20 @@ impl Engine {
                     ));
                 }
                 let conn = state::write(path).map_err(super::database)?;
-                conn.execute("UPDATE app_moves SET state='switched',updated_at_ms=?2 WHERE move_id=?1 AND state='ready'",
+                let updated = conn.execute("UPDATE app_moves SET state='switched',updated_at_ms=?2 WHERE move_id=?1 AND state='ready'
+                    AND json_extract(totals,'$.clean_look') AND json_extract(totals,'$.checked_at_ms') IS NOT NULL",
                     params![id, now()]).map_err(super::database)?;
+                if updated == 0 {
+                    let current = require(&conn, &id)?;
+                    if current.state != "switched" {
+                        ready(&current.state)?;
+                        return Err(Refusal::new(
+                            "not_ready",
+                            "Check for changes before switching.",
+                            None,
+                        ));
+                    }
+                }
                 reply(&conn, &id, false)
             }
             Request::GiveUp(request) => {

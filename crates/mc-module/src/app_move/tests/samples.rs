@@ -171,7 +171,19 @@ async fn move_records_the_handlers_replies_and_refusals() {
         "look_again.changed",
         stable(ask(&engine, "look_again").await),
     );
-    assert_eq!(run(&engine).await["state"], "ready");
+    let changed = run(&engine).await;
+    assert_eq!(changed["state"], "ready");
+    samples.insert("status.changed", stable(json!({"move":changed})));
+    samples.insert(
+        "refusal.look_again_first",
+        refusal(
+            request(&engine, "switched", json!({"move_id":ID}))
+                .await
+                .unwrap_err(),
+        ),
+    );
+    assert_eq!(ask(&engine, "look_again").await["move"]["state"], "running");
+    assert!(run(&engine).await["checked_at_ms"].is_u64());
     samples.insert("switched", stable(ask(&engine, "switched").await));
     samples.insert(
         "refusal.already_switched",
