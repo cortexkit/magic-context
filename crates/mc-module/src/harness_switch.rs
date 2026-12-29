@@ -1372,7 +1372,7 @@ where
         return Ok(());
     };
     let ids: Vec<String> = names.iter().map(|(_, session)| session.clone()).collect();
-    let closed = tokio::task::spawn_blocking(move || {
+    let closed = tokio::task::spawn_blocking(move || -> Result<Option<String>, Refusal> {
         let conn = read_only(&context_db)?;
         for id in ids {
             if crate::retire::rows::closed_chat(&conn, &id)
