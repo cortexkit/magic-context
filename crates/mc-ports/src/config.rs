@@ -815,7 +815,9 @@ impl Loader {
     fn user_tier_if_ready(&self) -> Option<Option<UserTier>> {
         #[cfg(feature = "managed-settings")]
         if let Some(managed) = &self.managed {
-            return managed.user_tier_if_ready(|| self.user_file_tier());
+            return managed
+                .user_tier_if_ready(|| self.user_file_tier())
+                .map(|tier| self.with_plugin_opt_outs(tier));
         }
         Some(self.user_file_tier())
     }

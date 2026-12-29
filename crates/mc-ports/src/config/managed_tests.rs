@@ -865,6 +865,27 @@ fn settings_approved_before_the_plugin_came_stay_in_force() {
 }
 
 #[test]
+fn dreamer_status_includes_opt_outs_beside_the_plugin() {
+    let home = home(&json!({}));
+    let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    assert_eq!(Config::Files(loader).dreamer_status("pj-test"), None);
+
+    Loader::with_user_path(home.user.clone())
+        .managed(&home.data)
+        .config_apply(&view(json!({"dreamer":{"enabled":true}}), 4))
+        .unwrap();
+    let legacy = r#"{"historian":{"opencode":{"model":"p/m"}},"dreamer":{"disable":true}}"#;
+    fs::write(&home.user, legacy).unwrap();
+    let loader = Loader::with_user_path(home.user.clone()).start_managed(&home.data);
+    assert!(loader.config_declaration().is_none());
+    let config = Config::Files(loader);
+    assert!(config.dreamer().is_none());
+    assert!(!config.resolve(None, OPUS, 200_000).observes_person);
+    assert_eq!(read(&home.user), legacy);
+    assert_eq!(config.dreamer_status("pj-test"), Some((false, true)));
+}
+
+#[test]
 fn unconverted_plugin_file_cannot_restart_a_task_switched_off_there() {
     let home = home(&json!({}));
     Loader::with_user_path(home.user.clone()).managed(&home.data)
