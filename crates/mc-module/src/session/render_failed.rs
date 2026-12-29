@@ -356,4 +356,14 @@ impl Session {
         let rendered = self.rendered_view(self.latest.as_ref());
         lanes::Edited::of(rendered.as_deref(), &self.index, cut)
     }
+
+    /// What the runner has confirmed, not the cumulative view most recently offered.
+    pub(super) fn applied_edits(&self) -> lanes::Edited {
+        let view = match self.unconfirmed.first() {
+            Some(pending) => pending.before.latest.as_ref(),
+            None => self.latest.as_ref(),
+        };
+        let rendered = self.rendered_view(view.filter(|view| view.version == self.newest_applied));
+        lanes::Edited::of(rendered.as_deref(), &self.index, None)
+    }
 }

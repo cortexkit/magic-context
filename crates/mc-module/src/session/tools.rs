@@ -143,7 +143,14 @@ impl Session {
             }
             "ctx_reduce" if !self.tools_only => self.queue_reduce(client, input, &mut undo).await,
             "ctx_keep" if !self.tools_only && self.features.ctx_keep => {
-                self.ctx_keep(settings, input, &mut undo)
+                if self.latest_unknown {
+                    self.adopt_runner_view(client).await;
+                }
+                if self.latest_unknown {
+                    Err("The applied view could not be read. You can ask again after the next notice.".into())
+                } else {
+                    self.ctx_keep(settings, input, &mut undo)
+                }
             }
             _ => {
                 self.tool_unbounded(client, settings, name, input, options, timing)
@@ -991,14 +998,20 @@ impl Session {
         let cap = (pass::usable_window(&self.conditions) as f64 * settings.keep_max_percentage
             / 100.0) as u64;
         let mut kept = BTreeSet::new();
-        let (mut kept_tags, mut over, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut kept_tags, mut over, mut missing, mut dropped) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut used = 0;
         let named = self.index.find_tags(&tags);
+        let applied = self.applied_edits();
         for tag in tags {
             let Some((entry, part)) = named.get(tag) else {
                 missing.push(tag);
                 continue;
             };
+            if applied.covers(&entry.mid, &part.id) {
+                dropped.push(tag);
+                continue;
+            }
             let cost = tokens::part(part);
             if used + cost > cap {
                 over.push(tag);
@@ -1025,6 +1038,12 @@ impl Session {
         }
         if !missing.is_empty() {
             answer.push_str(&format!(" Not found: {}.", list(&missing)));
+        }
+        if !dropped.is_empty() {
+            answer.push_str(&format!(
+                " Already dropped: {}. Use `ctx_expand` to recover these parts.",
+                list(&dropped)
+            ));
         }
         // The runner may index the call before invoking the tool. Its stored
         // arguments can differ from the invocation; only a call already used

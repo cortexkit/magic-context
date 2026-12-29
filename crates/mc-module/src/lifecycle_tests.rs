@@ -3018,6 +3018,177 @@ async fn refused_transcript_marks_are_undone_and_can_be_retried() {
 }
 
 #[tokio::test]
+async fn keep_budgets_only_parts_not_dropped_by_an_applied_view() {
+    use cortexkit_role_compaction::view::Edit;
+
+    let (old, live) = ("archived", "outstanding");
+    let body = |tag, mid: &str| {
+        let part = Part::new(
+            "p",
+            PartBody::Text {
+                text: "work ".repeat(520).into(),
+            },
+        )
+        .with_tag(tag);
+        Entry::new(tag, mid, Role::Assistant, tag, vec![part])
+    };
+    for (apply, shorten, newer_offer) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (mut session, client, _, _, settings) = fixture();
+        session.conditions.context_window = 4_300;
+        assert_eq!(settings.keep_max_percentage, 30.0);
+        let old_entry = body(2, old);
+        let live_entry = body(3, live);
+        let old_cost = tokens::part(&old_entry.parts[0]);
+        let live_cost = tokens::part(&live_entry.parts[0]);
+        assert!(old_cost <= 990 && live_cost <= 990 && old_cost + live_cost > 990);
+        let expect = old_entry.parts[0].digest.clone();
+        session.index.extend([
+            text(1, "task"),
+            old_entry,
+            live_entry,
+            assistant_text(4, "filler"),
+        ]);
+        let view = if shorten {
+            View::seal(
+                1,
+                vec![Edit::new(
+                    1,
+                    EditOp::Replace {
+                        mid: old.into(),
+                        part: "p".into(),
+                        field: "text".into(),
+                        value: serde_json::json!("shortened work"),
+                        expect,
+                    },
+                )],
+            )
+        } else {
+            session
+                .ctx_reduce(&client, &serde_json::json!({"drop":"2"}))
+                .await
+                .unwrap();
+            session.build(&settings, None, false, None).0.unwrap()
+        };
+        assert!(view_edits_message(&view, old));
+        session.accept(view.clone());
+        if apply {
+            session.settle_unconfirmed(Some(&AppliedView::new(view.version, view.checksum)), &[]);
+        }
+        if newer_offer {
+            let mut edits = view.edits;
+            edits.push(Edit::new(
+                2,
+                EditOp::Replace {
+                    mid: live.into(),
+                    part: "p".into(),
+                    field: "text".into(),
+                    value: serde_json::json!("[dropped §3§]"),
+                    expect: session.index.at(3).unwrap().parts[0].digest.clone(),
+                },
+            ));
+            session.accept(View::seal(2, edits));
+        }
+        session.index.extend([keep_call(5, "ctx_keep")]);
+        let reply = session
+            .tool(
+                &client,
+                &settings,
+                "ctx_keep",
+                &serde_json::json!({"tags":"2-3","note":"continue"}),
+            )
+            .await
+            .unwrap();
+        if apply && !shorten {
+            assert!(reply.starts_with("Keeping §3§"), "{reply}");
+            assert!(
+                reply.contains("Already dropped: §2§. Use `ctx_expand`"),
+                "{reply}"
+            );
+            if newer_offer {
+                assert!(session
+                    .pending_keep
+                    .as_ref()
+                    .unwrap()
+                    .contains(&(live.into(), "p".into())));
+                continue;
+            }
+            let ride = RideRequest::new(
+                vec![RideCause::EffortChange],
+                1000,
+                session.conditions.clone(),
+            );
+            let next = session.ride(&settings, &ride).unwrap();
+            assert!(view_edits_message(&next, "filler"));
+            assert!(!view_edits_message(&next, live));
+        } else {
+            assert!(reply.starts_with("Keeping §2§"), "{reply}");
+            assert!(
+                reply.contains("Not kept, over the limit of 990 tokens: §3§."),
+                "{reply}"
+            );
+            assert!(!reply.contains("Already dropped"), "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keep_reads_the_applied_view_if_called_before_setup_after_restart() {
+    use cortexkit_role_compaction::view::Edit;
+
+    for read_fails in [false, true] {
+        let (mut session, client, _, _, settings) = fixture();
+        let entries = [text(1, "task"), assistant_text(2, "old"), text(3, "new")];
+        let view = View::seal(
+            1,
+            vec![Edit::new(
+                1,
+                EditOp::Replace {
+                    mid: "old".into(),
+                    part: "p".into(),
+                    field: "text".into(),
+                    value: serde_json::json!("[dropped §2§]"),
+                    expect: entries[1].parts[0].digest.clone(),
+                },
+            )],
+        );
+        let mut durable = session.durable();
+        durable.version = 1;
+        durable.newest_applied = 1;
+        session.restore(durable);
+        assert!(session.latest_unknown);
+        *client.entries.lock().unwrap() = entries.to_vec();
+        let mut applied = AppliedViewAnswer::new();
+        applied.view = Some(view);
+        *client.applied.lock().unwrap() = Some(applied);
+        *client.fail_applied_view.lock().unwrap() = read_fails;
+        session.restore_for_tools(&client).await;
+        let reply = session
+            .tool(
+                &client,
+                &settings,
+                "ctx_keep",
+                &serde_json::json!({"tags":"2","note":"continue"}),
+            )
+            .await;
+        assert_eq!(*client.applied_view_reads.lock().unwrap(), 1);
+        if read_fails {
+            assert!(reply
+                .unwrap_err()
+                .contains("The applied view could not be read"));
+            assert!(session.pending_keep.is_none());
+        } else {
+            assert!(reply.unwrap().contains("Already dropped: §2§"));
+            assert_eq!(session.pending_keep, Some(BTreeSet::new()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_keep_still_waits_for_a_new_call_after_restart() {
     let (mut original, client, route, mut setup, settings) = fixture();
     let mut entries = vec![
