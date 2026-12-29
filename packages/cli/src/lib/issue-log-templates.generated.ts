@@ -1520,6 +1520,7 @@ const TEMPLATE_DATA = [
 "auto-embed scheduling failed after the request was decided; serving the pass:",
 "ck-mc: agent-data moves are on: the agent-data service is declared and served",
 "ck-mc: dreamer: live branch is not a branch of the repository; it is left out",
+"ck-mc: dreamer: no approved project folder exists for learning without a chat",
 "ck-mc: harness switch: could not take back its record after the mover refused",
 "ck-mc: mc.db migration 106 removed the old Rust transform mode's write guards",
 "compartment injection cache in degraded mode (null boundary), forcing rebuild",
