@@ -3975,10 +3975,11 @@ async fn search_chat(ahead: bool) {
             "ALTER TABLE sessions ADD COLUMN future_data TEXT NOT NULL DEFAULT 'future session';
              PRAGMA user_version=10;",
         ).unwrap();
-        ContextDb::open(&dir.join(CONTEXT_DB)).unwrap().with_connection(|conn| conn.execute_batch(
+        let next = mc_module::context_db::SCHEMA_VERSION + 1;
+        ContextDb::open(&dir.join(CONTEXT_DB)).unwrap().with_connection(|conn| conn.execute_batch(&format!(
             "ALTER TABLE compartments ADD COLUMN future_data TEXT NOT NULL DEFAULT 'future summary';
-             INSERT INTO schema_migrations(version, description, applied_at) VALUES (125, 'future column', 0);",
-        ).unwrap());
+             INSERT INTO schema_migrations(version, description, applied_at) VALUES ({next}, 'future column', 0);",
+        )).unwrap());
     }
     let mut config = config("head", Kind::OpenAi, free());
     config.project = Some(mc_mock_runner::runner::Project {
