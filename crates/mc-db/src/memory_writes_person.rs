@@ -560,6 +560,45 @@ impl<'a> Approval<'a> {
     }
 }
 
+/// A batch of memory IDs that still match a durable owner-approved review.
+pub struct ReviewedDelete<'a> {
+    project: &'a str,
+    ids: &'a [i64],
+}
+
+impl<'a> ReviewedDelete<'a> {
+    /// Call in the transaction that matched these IDs to the approved review.
+    pub fn from_approved_review(project: &'a str, ids: &'a [i64]) -> Self {
+        Self { project, ids }
+    }
+}
+
+/// Purge the approved project memories and leave only their IDs in the journal.
+pub fn purge_approved(tx: &Transaction<'_>, approval: ReviewedDelete<'_>) -> rusqlite::Result<()> {
+    for id in approval.ids {
+        tx.query_row(
+            "SELECT id FROM memories WHERE id = ?1 AND level = 'project' AND owner_id = ?2",
+            params![id, approval.project],
+            |_| Ok(()),
+        )?;
+    }
+    purge_and_record(tx, approval.project, approval.ids)
+}
+
+fn purge_and_record(tx: &Transaction<'_>, owner: &str, ids: &[i64]) -> rusqlite::Result<()> {
+    for id in ids {
+        purge(tx, *id)?;
+    }
+    record_receipt(
+        tx,
+        &decision_key(),
+        owner,
+        "person_delete",
+        &json!({"state": "applied", "reason": "delete", "memoryIds": ids}),
+        true,
+    )
+}
+
 /// Delete every target for good. The journal keeps one entry naming the ids,
 /// with no text, so the delete itself stays on record.
 pub fn delete(
@@ -578,18 +617,8 @@ pub fn delete(
             return Err(PersonError::Stale);
         }
     }
-    let ids: Vec<i64> = targets.iter().map(|target| target.target.id).collect();
-    for id in &ids {
-        purge(&tx, *id)?;
-    }
-    record_receipt(
-        &tx,
-        &decision_key(),
-        &owner.owner_id,
-        "person_delete",
-        &json!({"state": "applied", "reason": "delete", "memoryIds": ids}),
-        true,
-    )?;
+    let ids: Vec<_> = approval.rows.iter().map(|row| row.target.id).collect();
+    purge_and_record(&tx, &owner.owner_id, &ids)?;
     tx.commit()?;
     Ok(())
 }

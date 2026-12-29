@@ -1,0 +1,25 @@
+{
+  "available": true,
+  "effect": "Deletes 7 memories, 2 observations, 2 notes for good on this computer only, not on other computers.",
+  "facts": [
+    {
+      "label": "Local memories: memories",
+      "noun": "memories",
+      "unit": "count",
+      "value": 7.0
+    },
+    {
+      "label": "Local memories: observations",
+      "noun": "observations",
+      "unit": "count",
+      "value": 2.0
+    },
+    {
+      "label": "Project notes",
+      "noun": "notes",
+      "unit": "count",
+      "value": 2.0
+    }
+  ],
+  "version": "f73c728615d6830488a89317fbca09c2761b4474d282b1ebc348808288a794b5"
+}

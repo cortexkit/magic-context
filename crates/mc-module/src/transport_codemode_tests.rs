@@ -47,18 +47,22 @@ impl TestEntorhinal {
         }
     }
 
-    fn answer(&self, method: &str, reply: Value) {
+    pub(super) fn answer(&self, method: &str, reply: Value) {
         self.answers
             .lock()
             .unwrap()
             .insert(method.into(), TestEntorhinalAnswer::Reply(reply));
     }
 
-    fn refuse(&self, method: &str) {
+    pub(super) fn refuse(&self, method: &str) {
         self.answers
             .lock()
             .unwrap()
             .insert(method.into(), TestEntorhinalAnswer::Refusal);
+    }
+
+    pub(super) fn no_answer(&self, method: &str) {
+        self.answers.lock().unwrap().remove(method);
     }
 
     fn pending(&self, method: &str) {
@@ -68,7 +72,7 @@ impl TestEntorhinal {
             .insert(method.into(), TestEntorhinalAnswer::Pending);
     }
 
-    fn calls(&self, method: &str) -> Vec<Value> {
+    pub(super) fn calls(&self, method: &str) -> Vec<Value> {
         self.calls
             .lock()
             .unwrap()

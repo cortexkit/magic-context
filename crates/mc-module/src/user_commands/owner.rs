@@ -47,6 +47,7 @@ pub(crate) struct Context<'a, C> {
     /// The move journal's gate: a note command refuses a session note of a
     /// session a move holds. `None` serves every note.
     pub gate: Option<&'a crate::agent_data::Gate>,
+    pub leftovers: Option<super::leftovers::Access<'a, C>>,
 }
 
 /// Why a run did not act: an answer to give without storing it, or a
@@ -106,6 +107,7 @@ pub(super) enum Deletion<'a> {
         project: String,
         rows: Vec<super::notes::Note>,
     },
+    Leftovers(super::leftovers::Target),
 }
 
 impl Deletion<'_> {
@@ -113,6 +115,7 @@ impl Deletion<'_> {
         match self {
             Self::Memories { owner, rows, .. } => Targets::Memories(owner, rows),
             Self::Notes { project, rows, .. } => Targets::Notes(project, rows),
+            Self::Leftovers(target) => Targets::Leftovers(target),
         }
     }
 
@@ -319,6 +322,24 @@ pub(super) fn declarations() -> Vec<Command> {
                 ),
             };
             commands.push(command(id(verb), title, summary, kind, args, effect));
+        }
+        if level == "project" {
+            commands.push(command(
+                super::leftovers::ID.into(),
+                "Delete a removed project's data".into(),
+                "Deletes the selected data in this computer's removal review. There is no undo."
+                    .into(),
+                SubjectKind::Project,
+                vec![
+                    Arg::new("review_digest", ArgKind::Text, "Review digest"),
+                    Arg::new(
+                        "groups",
+                        ArgKind::Text,
+                        "Reviewed group IDs, comma-separated",
+                    ),
+                ],
+                "destroys",
+            ));
         }
     }
     let mut promote_category = Arg::new("category", ArgKind::Choice, "Category");
@@ -645,6 +666,20 @@ fn plan<'a, C: crate::client::RunnerClient + crate::routing::Router + Send + Syn
     };
     let stamp = |state: Value| version(id, subject, args, state);
     match (id, project) {
+        (super::leftovers::ID, _) => super::leftovers::plan(
+            db,
+            context
+                .leftovers
+                .as_ref()
+                .and_then(|access| access.computer.as_deref()),
+            context
+                .leftovers
+                .as_ref()
+                .and_then(|access| access.project_exists),
+            subject,
+            args,
+            &stamp,
+        ),
         ("observation_promote", _) => super::memories::promote(db, args, &stamp),
         ("observation_dismiss", _) => super::memories::dismiss(db, args, &stamp),
         ("dreamer_run_now", Some(project)) => {
@@ -780,6 +815,7 @@ pub(crate) struct PendingDelete {
 pub(crate) enum DeleteCrash {
     AfterMarker,
     AfterDelete,
+    LeftoversApproved,
 }
 
 struct Waiting {
@@ -900,6 +936,11 @@ impl PendingDelete {
         check: Check<'_>,
     ) -> DeleteReply {
         let marker = RunReply::new(delete_approval::APPROVAL_UNAVAILABLE);
+        if run.command == DeleteCommand::ProjectLeftovers {
+            if let Some(answer) = self.resume_leftovers(context, &run.key).await? {
+                return Ok(answer);
+            }
+        }
         let (delete, leader) = match self.start(context, store, &run, &marker) {
             StartDelete::Ask(delete, leader) => (delete, leader),
             StartDelete::Answer(answer) => return answer,
@@ -918,6 +959,16 @@ impl PendingDelete {
         let started = tokio::time::Instant::now();
         let checked = delete_approval::ask(check, run.command, key.request_id, targets).await;
         let prompt_ms = started.elapsed().as_millis() as u64;
+        let checked = match (&delete, checked) {
+            (Deletion::Leftovers(target), Ok(Approval::Leftovers(approval))) => {
+                // The approval store, not the prompt marker, owns replay
+                // once the reviewed work has been committed.
+                Err(self
+                    .approve_leftovers(context, key, target, &approval)
+                    .await?)
+            }
+            (_, checked) => checked,
+        };
         // The marker means the prompt was interrupted, not that a completed
         // deletion failed. It must be gone even if the answer write crashes.
         let saved = store.finish_owner_prompt(
@@ -960,6 +1011,109 @@ impl PendingDelete {
         );
         leader.reply.send_replace(Some(answer.clone()));
         answer
+    }
+
+    async fn resume_leftovers<
+        C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
+    >(
+        &self,
+        context: &Context<'_, C>,
+        key: &OwnerRequest<'_>,
+    ) -> Result<Option<RunReply>, ErrorBody> {
+        use crate::app_read::project_removal::leftovers;
+        let (Some(db), Some(access)) = (context.db, &context.leftovers) else {
+            return Ok(None);
+        };
+        let Some(computer) = access.computer.as_deref() else {
+            return Ok(None);
+        };
+        // Avoid joining the apply mutex for a request that has not been approved.
+        if leftovers::load(db, computer, key.request_id)
+            .map_err(|_| unavailable_error())?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let _apply = access.module.lock_project_leftovers().await;
+        let Some(mut job) =
+            leftovers::load(db, computer, key.request_id).map_err(|_| unavailable_error())?
+        else {
+            return Ok(None);
+        };
+        match job.answer(key.digest) {
+            Ok(Some(answer)) => Ok(Some(answer)),
+            Ok(None) => {
+                access
+                    .module
+                    .apply_project_leftovers(db, &mut job, true)
+                    .await;
+                self.save_leftovers_answer(db, &mut job).map(Some)
+            }
+            Err(reason) => Ok(Some(RunReply::new(reason))),
+        }
+    }
+
+    async fn approve_leftovers<
+        C: crate::client::RunnerClient + crate::routing::Router + Send + Sync + 'static,
+    >(
+        &self,
+        context: &Context<'_, C>,
+        key: &OwnerRequest<'_>,
+        target: &super::leftovers::Target,
+        approval: &delete_approval::LeftoversApproval<'_>,
+    ) -> DeleteReply {
+        use crate::app_read::project_removal::leftovers;
+        let (Some(db), Some(access)) = (context.db, &context.leftovers) else {
+            return Err(unavailable_error());
+        };
+        let Some(computer) = access.computer.as_deref() else {
+            return Err(unavailable_error());
+        };
+        let _apply = access.module.lock_project_leftovers().await;
+        match leftovers::project_exists(context.client.as_ref(), &target.project).await {
+            Some(false) => {}
+            Some(true) => return Ok(RunReply::new("project_exists")),
+            None => return Ok(RunReply::new("unavailable")),
+        }
+        let request = leftovers::Request {
+            computer,
+            id: key.request_id,
+            project: &target.project,
+            digest: &target.digest,
+            groups: &target.groups,
+            fingerprint: key.digest,
+        };
+        let mut job =
+            match leftovers::approve(db, request, approval, crate::memory_writes::now_ms()) {
+                Ok(Ok(job)) => job,
+                Ok(Err(reason)) => return Ok(RunReply::new(reason)),
+                Err(_) => return Err(unavailable_error()),
+            };
+        access.module.wake_project_leftovers();
+        #[cfg(test)]
+        self.crash_at(DeleteCrash::LeftoversApproved);
+        access
+            .module
+            .apply_project_leftovers(db, &mut job, false)
+            .await;
+        self.save_leftovers_answer(db, &mut job)
+    }
+
+    fn save_leftovers_answer(
+        &self,
+        db: &ContextDb,
+        job: &mut crate::app_read::project_removal::leftovers::Job,
+    ) -> DeleteReply {
+        let answer = super::leftovers::answer(db, job)?;
+        crate::app_read::project_removal::leftovers::update(
+            db,
+            job,
+            false,
+            Some(answer.clone()),
+            crate::memory_writes::now_ms(),
+        )
+        .map_err(|_| unavailable_error())?;
+        Ok(answer)
     }
 
     #[cfg(test)]

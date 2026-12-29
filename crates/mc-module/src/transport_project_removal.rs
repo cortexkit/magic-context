@@ -34,32 +34,37 @@ impl Handler {
             .await
             .map_err(|_| computer_unavailable())?;
         let receipt = match &request {
-            Request::Status(id) => {
-                crate::app_read::project_removal::receipt::read_one(self.module.runner_client(), id)
-                    .await
-                    .map_err(|why| crate::app_read::error("receipt_unavailable", why))?
-                    .map(|receipt| {
-                        use crate::app_read::project_removal::{ReceiptEntry, Selection};
-                        receipt
-                            .owners
-                            .into_iter()
-                            .map(|owner| ReceiptEntry {
-                                component: owner.module,
-                                computer: owner.computer,
-                                review_digest: owner.review_digest,
-                                shared_with: owner.shared_with.unwrap_or_default(),
-                                groups: owner
-                                    .selected
-                                    .into_iter()
-                                    .map(|group| Selection {
-                                        group,
-                                        scope: owner.scope,
-                                    })
-                                    .collect(),
-                            })
-                            .collect()
-                    })
+            Request::Status(id) => match crate::app_read::project_removal::receipt::read_one(
+                self.module.runner_client(),
+                id,
+            )
+            .await
+            {
+                Ok(receipt) => receipt,
+                Err(_) if self.module.has_local_leftovers(&computer, id) => None,
+                Err(why) => return Err(crate::app_read::error("receipt_unavailable", why)),
             }
+            .map(|receipt| {
+                use crate::app_read::project_removal::{ReceiptEntry, Selection};
+                receipt
+                    .owners
+                    .into_iter()
+                    .map(|owner| ReceiptEntry {
+                        component: owner.module,
+                        computer: owner.computer,
+                        review_digest: owner.review_digest,
+                        shared_with: owner.shared_with.unwrap_or_default(),
+                        groups: owner
+                            .selected
+                            .into_iter()
+                            .map(|group| Selection {
+                                group,
+                                scope: owner.scope,
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            }),
             Request::Review(_) => None,
         };
         self.module

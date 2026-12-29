@@ -1,0 +1,15 @@
+{
+  "facts": [
+    {
+      "label": "Local memories and observations deleted",
+      "unit": "count",
+      "value": 9.0
+    },
+    {
+      "label": "Project notes deleted",
+      "unit": "count",
+      "value": 0.0
+    }
+  ],
+  "outcome": "started"
+}

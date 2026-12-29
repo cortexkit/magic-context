@@ -3,6 +3,9 @@ use crate::app_read::project_removal::{ReceiptEntry, Scope, Selection};
 use crate::replica::sharing::State;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+#[path = "transport_project_leftovers_tests.rs"]
+mod leftovers_tests;
+
 const REVIEW: &str = "project.removal_review";
 const STATUS: &str = "project.removal_status";
 const COMPUTER: &str = "0123456789abcdef0123456789abcdef";

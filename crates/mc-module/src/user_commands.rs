@@ -10,6 +10,7 @@ use wire::{Command, ErrorBody, ModulePreviewRequest, ModuleRunRequest, RunReply,
 pub(crate) mod delete_approval;
 mod docs;
 pub(crate) mod dreamer;
+pub(crate) mod leftovers;
 mod memories;
 mod notes;
 pub(crate) mod owner;

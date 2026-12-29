@@ -120,13 +120,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         receiver
     }
 
+    #[cfg(test)]
     pub(crate) async fn command_request_with_check(
         &self,
         principal: &subc_protocol::Principal,
         body: &[u8],
         check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Result<Value, subc_protocol::ErrorBody> {
-        let result = self.command_request_inner(principal, body, check).await;
+        self.command_request_with_computer(principal, body, check, std::future::ready(None))
+            .await
+    }
+
+    pub(crate) async fn command_request_with_computer(
+        &self,
+        principal: &subc_protocol::Principal,
+        body: &[u8],
+        check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let result = self
+            .command_request_inner(principal, body, check, computer)
+            .await;
         crate::user_commands::audit(body, &result);
         result
     }
@@ -136,6 +150,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         principal: &subc_protocol::Principal,
         body: &[u8],
         check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
     ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands as commands;
         cortexkit_role_user_commands::check_admission(principal, false, false)?;
@@ -144,7 +159,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .map_err(|_| commands::invalid("reply"));
         };
         let Some(key) = request.key() else {
-            return self.owner_command(request, check).await;
+            return self.owner_command(request, check, computer).await;
         };
         // "Summarize history" previewed for a chat that is not in memory:
         // answered from its saved state, with no worker and no read of the
@@ -276,11 +291,34 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         request: crate::user_commands::Request,
         check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
     ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands::{self as commands, owner, Request};
-        let subject = match &request {
-            Request::Preview(request) => &request.subject,
-            Request::Run(request) => &request.subject,
+        let (id, subject) = match &request {
+            Request::Preview(request) => (&request.id, &request.subject),
+            Request::Run(request) => (&request.id, &request.subject),
+        };
+        let leftovers = if id == commands::leftovers::ID {
+            let computer = computer.await;
+            let project_exists = match subject {
+                cortexkit_role_user_commands::Subject::Project { project_id }
+                    if computer.is_some() =>
+                {
+                    crate::app_read::project_removal::leftovers::project_exists(
+                        self.inner.client.as_ref(),
+                        project_id,
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            Some(commands::leftovers::Access {
+                module: self,
+                computer,
+                project_exists,
+            })
+        } else {
+            None
         };
         let project_known = match subject {
             cortexkit_role_user_commands::Subject::Project { project_id } => {
@@ -296,6 +334,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             client: &self.inner.client,
             project_known,
             gate: Some(self.inner.journal.gate().as_ref()),
+            leftovers,
         };
         match request {
             Request::Preview(request) => {

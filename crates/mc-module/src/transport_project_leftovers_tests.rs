@@ -1,0 +1,626 @@
+use super::*;
+use crate::app_read::project_removal::leftovers;
+use crate::user_commands::delete_approval::{Check, FakeCheck};
+use subc_client_rs::OperatorConfirmError;
+
+const COMMAND: &str = "project_leftovers_delete";
+const RESOLVE: &str = "resolve_project_id";
+const REQUEST: &str = "leftovers-test";
+const CHANNEL: u16 = 73;
+const SAMPLE_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+struct Leftovers {
+    fixture: Fixture,
+    handler: Handler,
+    entorhinal: Arc<codemode_tests::TestEntorhinal>,
+}
+
+impl Leftovers {
+    async fn new() -> Self {
+        Self::open(removal_fixture()).await
+    }
+
+    async fn open(fixture: Fixture) -> Self {
+        let entorhinal = Arc::new(codemode_tests::TestEntorhinal::default());
+        answer_project(&entorhinal, PROJECT, false);
+        let mut client = SubcRunnerClient::new(
+            fixture.dir.path().join("unused-leftovers-socket"),
+            Arc::new(ChildScopes::new(crate::MODULE_ID)),
+        );
+        client.test_entorhinal = Some(entorhinal.clone());
+        let mut handler = Handler::new(Module::new(
+            client,
+            crate::pass::Settings::default(),
+            Some(ContextDb::open(&fixture.dir.path().join("context.db")).unwrap()),
+            Some(Store::open(&fixture.dir.path().join("sessions.db")).unwrap()),
+        ));
+        handler.removal_inputs = Some(RemovalTestInputs {
+            computer: COMPUTER.into(),
+            now: AtomicI64::new(crate::memory_writes::now_ms()),
+            receipts: Mutex::default(),
+        });
+        let mut route = bind(
+            management(),
+            Principal::Reserved {
+                module_id: "occipital".into(),
+            },
+            DESKTOP,
+        );
+        route.handle = RouteHandle::detached(CHANNEL, 1);
+        let _ = handler.on_bind(&route).await;
+        assert!(handler.command_bound.lock().unwrap().contains_key(&CHANNEL));
+        Self {
+            fixture,
+            handler,
+            entorhinal,
+        }
+    }
+
+    async fn restart(self) -> Self {
+        let Self {
+            fixture, handler, ..
+        } = self;
+        let exit = handler.module.observe_app_reader_exit();
+        drop(handler);
+        exit.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        Self::open(fixture).await
+    }
+
+    fn db(&self) -> &ContextDb {
+        self.handler.module.store_db().unwrap()
+    }
+
+    async fn review(&self, groups: &str) -> Value {
+        let caller = desktop(&self.handler).await;
+        let reviewed = review_reply(&self.handler, &caller, PROJECT).await;
+        let digest = reviewed["result"]["review_digest"].as_str().unwrap();
+        params(PROJECT, digest, groups)
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        check: &FakeCheck,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+        self.handler
+            .command_with_check(CHANNEL, &body, Check::Fake(check))
+            .await
+            .unwrap()
+    }
+
+    async fn preview(&self, params: Value) -> Value {
+        self.call("commands.preview", params, &no_question)
+            .await
+            .unwrap()
+    }
+
+    async fn run(&self, params: Value, check: &FakeCheck) -> Value {
+        self.call("commands.run", params, check).await.unwrap()
+    }
+
+    async fn status(&self, request_id: &str) -> Value {
+        let caller = desktop(&self.handler).await;
+        status_reply(&self.handler, &caller, request_id).await["result"].clone()
+    }
+
+    fn state(&self) -> [i64; 4] {
+        self.fixture.context().query_row(
+            "SELECT (SELECT count(*) FROM memories), (SELECT count(*) FROM notes),
+                    (SELECT count(*) FROM primers), (SELECT count(*) FROM context_store_meta WHERE key LIKE 'ck_mc_project_leftovers:%')",
+            [], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        ).unwrap()
+    }
+
+    fn sql(&self, sql: &str) {
+        self.fixture.context().execute_batch(sql).unwrap();
+    }
+}
+
+fn answer_project(ento: &codemode_tests::TestEntorhinal, id: &str, exists: bool) {
+    ento.answer(
+        RESOLVE,
+        json!({"result": {
+            "projectId": id, "via": if exists { "current" } else { "gone" }, "gone": !exists,
+            "generation": 4, "incarnation": "0123456789abcdef",
+        }}),
+    );
+}
+
+fn params(project: &str, digest: &str, groups: &str) -> Value {
+    json!({"id": COMMAND, "subject": {"kind": "project", "project_id": project},
+        "args": {"groups": groups, "review_digest": digest},
+        "caller": {"app": "desktop", "admission": "operator_app"}})
+}
+
+fn run_params(mut params: Value, preview: &Value, request_id: &str) -> Value {
+    params["preview_version"] = preview["version"].clone();
+    params["request_id"] = json!(request_id);
+    params
+}
+
+fn yes(_: String, _: &'static str) -> crate::user_commands::delete_approval::FakeReply {
+    Box::pin(async { Ok(()) })
+}
+
+fn no_question(_: String, _: &'static str) -> crate::user_commands::delete_approval::FakeReply {
+    panic!("a refusal or repeat must not ask for approval")
+}
+
+#[tokio::test]
+async fn deletes_only_reviewed_groups_and_keeps_revised_memory() {
+    let f = Leftovers::new().await;
+    let params = f.review("memories_local,notes").await;
+    let preview = f.preview(params.clone()).await;
+    assert_eq!(preview["available"], true);
+    let context = f.fixture.context();
+    let target: i64 = context
+        .query_row(
+            "SELECT MIN(id) FROM memories WHERE owner_id = ?1 AND global_id IS NULL",
+            [PROJECT],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let remaining_memories = || -> Vec<i64> {
+        context
+            .prepare("SELECT id FROM memories ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let expected_memories: Vec<i64> = context.prepare("SELECT id FROM memories
+        WHERE id = ?2 OR NOT (level = 'project' AND owner_id = ?1 AND global_id IS NULL) ORDER BY id")
+        .unwrap().query_map(rusqlite::params![PROJECT, target], |row| row.get(0)).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap();
+    let observations = || {
+        context.query_row("SELECT count(*) FROM memory_observations WHERE project_id = ?1 AND global_id IS NULL",
+        [PROJECT], |row| row.get::<_, i64>(0)).unwrap()
+    };
+    let reviewed_observations = observations();
+    context
+        .execute(
+            "UPDATE memories SET content = 'Changed after the review' WHERE id = ?1",
+            [target],
+        )
+        .unwrap();
+    context.execute("INSERT INTO notes(type,status,content,project_path,surface_condition,created_at,updated_at)
+        VALUES ('smart','pending','Note added after review',?1,'later',1,1)", [PROJECT]).unwrap();
+    let before = f.state();
+    let run = run_params(params, &preview, REQUEST);
+    let answer = f
+        .run(run.clone(), &|summary, op| {
+            assert_eq!(op, COMMAND);
+            assert!(summary.contains("on this computer only"));
+            assert!(summary.contains("notes") || summary.contains("1 note"));
+            assert!(!summary.contains("Changed after the review"));
+            Box::pin(async { Ok(()) })
+        })
+        .await;
+    assert_eq!(answer["outcome"], "applied");
+    let status = f.status(REQUEST).await;
+    assert_eq!(status["receipt"], "none");
+    assert_eq!(status["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(group(&status, "notes")["status"], "done");
+    assert!(group(&status, "notes")["deleted"].as_u64().unwrap() > 0);
+    assert_eq!(group(&status, "notes")["kept_changed"], 1);
+    let remaining_notes: Vec<String> = context
+        .prepare("SELECT content FROM notes WHERE project_path = ?1 AND type <> 'session'")
+        .unwrap()
+        .query_map([PROJECT], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(remaining_notes, ["Note added after review"]);
+    let memory = group(&status, "memories_local");
+    assert_eq!(memory["kept_changed"], 1);
+    assert_eq!(remaining_memories(), expected_memories);
+    assert_eq!(observations(), 0);
+    assert_eq!(
+        memory["deleted"],
+        before[0] - expected_memories.len() as i64 + reviewed_observations
+    );
+    assert_eq!(f.state()[2], before[2], "stored answers were not chosen");
+    assert_eq!(
+        context
+            .query_row(
+                "SELECT content FROM memories WHERE id = ?1",
+                [target],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "Changed after the review"
+    );
+    assert_eq!(f.run(run, &no_question).await, answer);
+    assert_eq!(
+        f.entorhinal.calls(RESOLVE)[0]["params"],
+        json!({"projectId": PROJECT})
+    );
+}
+
+#[tokio::test]
+async fn all_review_groups_fit_in_the_preview_with_both_scopes() {
+    let f = Leftovers::new().await;
+    f.handler.module.set_test_removal_sharing(State::On);
+    let params = f.review(&leftovers::GROUPS.join(",")).await;
+    let preview = f.preview(params).await;
+    assert_eq!(preview["available"], true);
+    let effect = preview["effect"].as_str().unwrap();
+    assert!(effect.contains("here only") && effect.contains("all your computers"));
+    let facts = preview["facts"].as_array().unwrap();
+    assert!(facts
+        .iter()
+        .any(|fact| fact["label"] == "Shared stored answers"));
+    assert!(facts.iter().any(|fact| fact["label"] == "Project notes"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_approval_survives_declined_expired_or_unavailable_confirmation() {
+    let f = Leftovers::new().await;
+    let params = f.review("notes").await;
+    let preview = f.preview(params.clone()).await;
+    assert_eq!(preview["available"], true);
+    let before = f.state();
+    let declined = f
+        .run(run_params(params.clone(), &preview, "declined"), &|_, _| {
+            Box::pin(async { Err(OperatorConfirmError::Declined) })
+        })
+        .await;
+    assert_eq!(declined["outcome"], "approval_declined");
+    let expired = f
+        .run(run_params(params.clone(), &preview, "expired"), &|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(291)).await;
+                Ok(())
+            })
+        })
+        .await;
+    assert_eq!(expired["outcome"], "approval_expired");
+    let unavailable = f
+        .run(run_params(params, &preview, "unavailable"), &|_, _| {
+            Box::pin(async { Err(OperatorConfirmError::PresenceUnavailable) })
+        })
+        .await;
+    assert_eq!(unavailable["outcome"], "approval_unavailable");
+    assert_eq!(f.state(), before);
+}
+
+#[tokio::test]
+async fn registry_checks_are_required_at_preview_and_after_the_yes() {
+    let f = Leftovers::new().await;
+    let params = f.review("notes").await;
+    let before = f.state();
+    answer_project(&f.entorhinal, PROJECT, true);
+    assert_eq!(f.preview(params.clone()).await["reason"], "project_exists");
+    f.entorhinal.refuse(RESOLVE);
+    assert_eq!(f.preview(params.clone()).await["reason"], "unavailable");
+    for (id, comes_back, reason) in [
+        ("comes-back", true, "project_exists"),
+        ("silent", false, "unavailable"),
+    ] {
+        answer_project(&f.entorhinal, PROJECT, false);
+        let preview = f.preview(params.clone()).await;
+        assert_eq!(preview["available"], true);
+        let run = run_params(params.clone(), &preview, id);
+        let entorhinal = f.entorhinal.clone();
+        let answer = f
+            .run(run, &move |_, _| {
+                if comes_back {
+                    answer_project(&entorhinal, PROJECT, true);
+                } else {
+                    entorhinal.no_answer(RESOLVE);
+                }
+                Box::pin(async { Ok(()) })
+            })
+            .await;
+        assert_eq!(answer["outcome"], reason);
+        assert_eq!(f.state(), before);
+        assert_eq!(f.status(id).await["groups"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn refuses_expired_foreign_and_mismatched_reviews_or_groups() {
+    let f = Leftovers::new().await;
+    f.handler.module.set_test_removal_sharing(State::Disabled);
+    let reviewed = f.review("notes").await;
+    let preview = f.preview(reviewed.clone()).await;
+    let digest = reviewed["args"]["review_digest"].as_str().unwrap();
+    let before = f.state();
+    let context = f.fixture.context();
+    context
+        .execute(
+            "UPDATE project_removal_reviews SET computer = 'another' WHERE review_digest = ?1",
+            [digest],
+        )
+        .unwrap();
+    assert_eq!(
+        f.preview(reviewed.clone()).await["reason"],
+        "review_expired"
+    );
+    context
+        .execute(
+            "UPDATE project_removal_reviews SET computer = ?1 WHERE review_digest = ?2",
+            [COMPUTER, digest],
+        )
+        .unwrap();
+    answer_project(&f.entorhinal, "pj-other-request", false);
+    assert_eq!(
+        f.preview(params("pj-other-request", digest, "notes")).await["reason"],
+        "review_expired"
+    );
+    answer_project(&f.entorhinal, PROJECT, false);
+    assert_eq!(
+        f.preview(params(PROJECT, &"0".repeat(64), "notes")).await["reason"],
+        "review_expired"
+    );
+    assert_eq!(
+        f.preview(params(PROJECT, digest, "notes,answers_shared"))
+            .await["reason"],
+        "review_mismatch"
+    );
+    for groups in ["notes,bogus", "notes,notes"] {
+        let actual = f
+            .call(
+                "commands.run",
+                run_params(params(PROJECT, digest, groups), &preview, "invalid"),
+                &no_question,
+            )
+            .await;
+        assert!(actual.is_err(), "accepted {groups}");
+    }
+    context
+        .execute(
+            "UPDATE project_removal_reviews SET expires_at_ms = 0 WHERE review_digest = ?1",
+            [digest],
+        )
+        .unwrap();
+    assert_eq!(
+        f.run(run_params(reviewed, &preview, REQUEST), &no_question)
+            .await["outcome"],
+        "review_expired"
+    );
+    assert_eq!(f.state(), before);
+}
+
+#[tokio::test]
+async fn resumes_durable_approval_and_rechecks_after_restart() {
+    use crate::user_commands::owner::DeleteCrash;
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    for comes_back in [false, true] {
+        let f = Leftovers::new().await;
+        let params = f.review("notes").await;
+        let preview = f.preview(params.clone()).await;
+        let request = run_params(params, &preview, REQUEST);
+        let before = f.state();
+        f.handler
+            .module
+            .stop_delete_at(DeleteCrash::LeftoversApproved);
+        assert!(AssertUnwindSafe(f.run(request.clone(), &yes))
+            .catch_unwind()
+            .await
+            .is_err());
+        assert!(leftovers::load(f.db(), COMPUTER, REQUEST)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            f.state()[1],
+            before[1],
+            "nothing deleted before the restart"
+        );
+        let f = f.restart().await;
+        f.entorhinal.no_answer(RESOLVE);
+        f.handler.module.test_removal_round(COMPUTER, vec![]).await;
+        assert_eq!(
+            group(&f.status(REQUEST).await, "notes")["status"],
+            "pending"
+        );
+        assert_eq!(f.state()[1], before[1]);
+        answer_project(&f.entorhinal, PROJECT, comes_back);
+        f.handler.module.test_removal_round(COMPUTER, vec![]).await;
+        let status = f.status(REQUEST).await;
+        let expected = if comes_back { "project_exists" } else { "done" };
+        assert_eq!(group(&status, "notes")["status"], expected);
+        if comes_back {
+            assert_eq!(f.state()[1], before[1]);
+        } else {
+            assert!(f.state()[1] < before[1]);
+        }
+        let answer = f.run(request.clone(), &no_question).await;
+        assert_eq!(
+            answer["outcome"],
+            if comes_back {
+                "project_exists"
+            } else {
+                "applied"
+            }
+        );
+        let state = f.state();
+        assert_eq!(f.run(request, &no_question).await, answer);
+        assert_eq!(f.state(), state);
+    }
+}
+
+const BLOCK_NOTES: &str = "CREATE TRIGGER leftovers_test_hold BEFORE DELETE ON notes
+    BEGIN SELECT RAISE(ABORT, 'notes temporarily unavailable'); END;";
+
+#[tokio::test]
+async fn started_answer_replays_even_after_a_receipt_round_finishes_the_work() {
+    let f = Leftovers::new().await;
+    let params = f.review("notes,answers_local").await;
+    let preview = f.preview(params.clone()).await;
+    let id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let request = run_params(params, &preview, id);
+    f.sql(BLOCK_NOTES);
+    let answer = f.run(request.clone(), &yes).await;
+    assert_eq!(answer["outcome"], "started");
+    assert_eq!(f.state()[2], 0);
+    assert_eq!(group(&f.status(id).await, "notes")["status"], "pending");
+    f.sql("DROP TRIGGER leftovers_test_hold");
+    let f = f.restart().await;
+    // Even a receipt with the same external ID cannot see the owner's work.
+    let receipt = crate::app_read::project_removal::receipt::Receipt {
+        removal_id: id.into(),
+        project_id: PROJECT.into(),
+        removed_at_ms: NOW,
+        owners: vec![crate::app_read::project_removal::receipt::Owner {
+            computer: COMPUTER.into(),
+            module: crate::MODULE_ID.into(),
+            scope: Scope::ThisComputer,
+            review_digest: "0".repeat(64),
+            selected: vec!["notes".into()],
+            shared_with: None,
+        }],
+    };
+    f.handler
+        .module
+        .test_removal_round(COMPUTER, vec![receipt.clone()])
+        .await;
+    let progress = f.status(id).await;
+    assert_eq!(group(&progress, "notes")["status"], "done");
+    assert_eq!(group(&progress, "answers_local")["deleted"], 1);
+    f.handler
+        .module
+        .test_removal_round(COMPUTER, vec![receipt])
+        .await;
+    assert_eq!(f.status(id).await, progress);
+    assert_eq!(f.run(request, &no_question).await, answer);
+}
+
+#[tokio::test]
+async fn stops_unfinished_groups_if_a_partly_deleted_project_returns() {
+    let f = Leftovers::new().await;
+    let params = f.review("notes,answers_local").await;
+    let preview = f.preview(params.clone()).await;
+    let request = run_params(params, &preview, REQUEST);
+    f.sql(BLOCK_NOTES);
+    let answer = f.run(request.clone(), &yes).await;
+    assert_eq!(answer["outcome"], "started");
+    assert_eq!(f.state()[2], 0);
+    f.sql("DROP TRIGGER leftovers_test_hold");
+    let before = f.state();
+    let f = f.restart().await;
+    answer_project(&f.entorhinal, PROJECT, true);
+    f.handler.module.test_removal_round(COMPUTER, vec![]).await;
+    let status = f.status(REQUEST).await;
+    assert_eq!(group(&status, "answers_local")["deleted"], 1);
+    assert_eq!(group(&status, "notes")["status"], "project_exists");
+    assert_eq!(f.state(), before);
+    assert_eq!(f.run(request, &no_question).await, answer);
+    let inputs = f.handler.removal_inputs.as_ref().unwrap();
+    inputs
+        .now
+        .fetch_add(3 * DAYS_30 + 60_000, Ordering::Relaxed);
+    assert_eq!(f.status(REQUEST).await["groups"], json!([]));
+    assert!(leftovers::load(f.db(), COMPUTER, REQUEST)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        f.fixture
+            .context()
+            .query_row("SELECT count(*) FROM project_removal_groups", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn leftovers_command_samples_from_the_handler() {
+    let f = Leftovers::new().await;
+    let request = f.review("memories_local,notes").await;
+    // Fix the opaque digest in the fixture, not the version in the reply.
+    f.fixture
+        .context()
+        .execute(
+            "UPDATE project_removal_reviews SET review_digest = ?1 WHERE review_digest = ?2",
+            [
+                SAMPLE_DIGEST,
+                request["args"]["review_digest"].as_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    let preview_args = params(PROJECT, SAMPLE_DIGEST, "memories_local,notes");
+    let preview = f.preview(preview_args.clone()).await;
+    let described = f
+        .call("commands.describe", json!({}), &no_question)
+        .await
+        .unwrap();
+    assert!(described["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == COMMAND && entry["subject"] == "project"));
+    answer_project(&f.entorhinal, PROJECT, true);
+    let exists = f.preview(preview_args.clone()).await;
+    answer_project(&f.entorhinal, PROJECT, false);
+    let expired = f
+        .preview(params(PROJECT, &"0".repeat(64), "memories_local,notes"))
+        .await;
+    let declined = f
+        .run(
+            run_params(preview_args.clone(), &preview, "sample-declined"),
+            &|_, _| Box::pin(async { Err(OperatorConfirmError::Declined) }),
+        )
+        .await;
+    let applied = f
+        .run(run_params(preview_args, &preview, "sample-applied"), &yes)
+        .await;
+    let blocked = Leftovers::new().await;
+    let blocked_args = blocked.review("memories_local,notes").await;
+    let blocked_preview = blocked.preview(blocked_args.clone()).await;
+    blocked.sql(BLOCK_NOTES);
+    let started = blocked
+        .run(
+            run_params(blocked_args, &blocked_preview, "sample-started"),
+            &yes,
+        )
+        .await;
+    assert_eq!(preview["available"], true);
+    assert_eq!(exists["reason"], "project_exists");
+    assert_eq!(expired["reason"], "review_expired");
+    assert_eq!(declined["outcome"], "approval_declined");
+    assert_eq!(started["outcome"], "started");
+    assert_eq!(applied["outcome"], "applied");
+    let samples = BTreeMap::from([
+        ("describe.json", described),
+        ("preview.json", preview),
+        ("preview-project-exists.json", exists),
+        ("preview-review-expired.json", expired),
+        ("run-applied.json", applied),
+        ("run-declined.json", declined),
+        ("run-started.json", started),
+    ]);
+    let output = std::env::var_os("MC_LEFTOVERS_DELETE_SAMPLES").map(std::path::PathBuf::from);
+    let checked = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-user-commands-leftovers-delete-v1");
+    if let Some(output) = &output {
+        fs::create_dir_all(output).unwrap();
+    }
+    let mut checksums = String::new();
+    for (name, reply) in samples {
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&reply).unwrap());
+        checksums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
+        if let Some(output) = &output {
+            fs::write(output.join(name), bytes).unwrap();
+        } else {
+            assert_eq!(
+                fs::read_to_string(checked.join(name)).unwrap(),
+                bytes,
+                "{name}"
+            );
+        }
+    }
+    if let Some(output) = output {
+        fs::write(output.join("SHA256SUMS"), checksums).unwrap();
+    } else {
+        assert_eq!(
+            fs::read_to_string(checked.join("SHA256SUMS")).unwrap(),
+            checksums
+        );
+    }
+}

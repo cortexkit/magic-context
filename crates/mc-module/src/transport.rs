@@ -4802,7 +4802,13 @@ impl Handler {
             if command {
                 return Some(
                     self.module
-                        .command_request_with_check(&principal, body, check)
+                        .command_request_with_computer(&principal, body, check, async {
+                            #[cfg(test)]
+                            if let Some(inputs) = &self.removal_inputs {
+                                return Some(inputs.computer.clone());
+                            }
+                            self.bus.as_ref()?.box_id().await.ok()
+                        })
                         .await,
                 );
             }

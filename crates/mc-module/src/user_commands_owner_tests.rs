@@ -325,7 +325,12 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
                 .map(move |verb| format!("{level}_memory_{verb}"))
         })
         .collect();
-    expected.extend(per_level.iter().map(String::as_str));
+    for id in &per_level {
+        expected.push(id);
+        if id == "project_memory_undo" {
+            expected.push("project_leftovers_delete");
+        }
+    }
     expected.extend([
         "observation_promote",
         "observation_dismiss",
@@ -2471,6 +2476,14 @@ async fn owner_commands_record_v12_samples() {
     samples.extend(not_ready_sample().await);
     let owner = Owner::new();
     let described = owner.call("commands.describe", json!({})).await.unwrap();
+    // The full declaration now lives with the leftovers samples. Keep
+    // regenerating the earlier list without adding the later command to it.
+    let mut original_list: wire::DescribeReply = serde_json::from_value(described).unwrap();
+    original_list
+        .commands
+        .retain(|command| command.id != crate::user_commands::leftovers::ID);
+    let described =
+        serde_json::to_value(wire::DescribeReply::new(original_list.commands).unwrap()).unwrap();
     let refusal = super::status_refusal().await;
     for (name, body) in [
         ("describe.json", described),

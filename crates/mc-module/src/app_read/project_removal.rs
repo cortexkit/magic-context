@@ -15,6 +15,7 @@ use crate::context_db::ContextDb;
 use crate::replica::sharing::State;
 
 mod inventory;
+pub(crate) mod leftovers;
 pub(crate) mod local;
 mod local_delete;
 pub(crate) mod receipt;
@@ -302,6 +303,19 @@ pub(crate) fn status(
         let tx = conn.transaction()?;
         sweep(&tx, now)?;
         let mut rows = Vec::new();
+        if receipt.is_none() {
+            if let Some((state, progress)) = leftovers::status(&tx, computer, removal_id)? {
+                for group in progress {
+                    rows.push(if group.finished {
+                        json!({"group": group.group, "scope": group.scope, "status": "done",
+                            "deleted": group.deleted, "kept_changed": group.kept_changed})
+                    } else {
+                        let status = if state == leftovers::State::ProjectExists { "project_exists" } else { "pending" };
+                        json!({"group": group.group, "scope": group.scope, "status": status})
+                    });
+                }
+            }
+        }
         for entry in receipt.into_iter().flatten().filter(|entry| entry.component == crate::MODULE_ID) {
             for selection in entry.groups {
                 if entry.computer != computer {
@@ -386,6 +400,7 @@ fn tombstone_counts(
 }
 
 pub(crate) fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    leftovers::sweep(conn, now - KEEP_ERASED_MS, SWEEP_BATCH)?;
     conn.execute(
         "UPDATE project_removal_reviews SET groups_json = NULL WHERE review_digest IN (
             SELECT review_digest FROM project_removal_reviews

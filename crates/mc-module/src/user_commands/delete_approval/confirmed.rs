@@ -5,6 +5,28 @@ use std::time::Duration;
 pub(in crate::user_commands) enum Approval<'a> {
     Memories(person::Approval<'a>),
     Notes(NoteApproval<'a>),
+    Leftovers(LeftoversApproval<'a>),
+}
+
+/// A yes to one deletion never authorizes a different project, review or selection.
+pub(crate) struct LeftoversApproval<'a> {
+    request_id: &'a str,
+    target: &'a crate::user_commands::leftovers::Target,
+}
+
+impl LeftoversApproval<'_> {
+    pub(crate) fn matches(
+        &self,
+        request_id: &str,
+        project: &str,
+        digest: &str,
+        groups: &[String],
+    ) -> bool {
+        self.request_id == request_id
+            && self.target.project == project
+            && self.target.digest == digest
+            && self.target.groups == groups
+    }
 }
 
 /// A yes may be used only to delete the notes named by that request.
@@ -36,7 +58,17 @@ pub(in crate::user_commands) async fn ask<'a>(
     request_id: &'a str,
     targets: Targets<'a>,
 ) -> Result<Approval<'a>, RunReply> {
-    let summary = command.summary(targets.count());
+    let summary = if let Targets::Leftovers(target) = &targets {
+        if command != Command::ProjectLeftovers {
+            return Err(RunReply::new("preview_stale"));
+        }
+        target.summary.clone()
+    } else {
+        if command == Command::ProjectLeftovers {
+            return Err(RunReply::new("preview_stale"));
+        }
+        command.summary(targets.count())
+    };
     // Read our own deadline before polling the SDK, which uses the same bound
     // but does not distinguish its timeout from other unavailable replies.
     let answer = tokio::select! {
@@ -62,6 +94,10 @@ pub(in crate::user_commands) async fn ask<'a>(
                 request_id,
                 project,
                 rows,
+            })),
+            Targets::Leftovers(target) => Ok(Approval::Leftovers(LeftoversApproval {
+                request_id,
+                target,
             })),
         },
         Err(error) => Err(RunReply::new(refusal(error))),

@@ -1,10 +1,11 @@
-//! Require the computer's approval for an owner command to delete memories or notes.
+//! Require the person's approval before an owner command permanently deletes data.
 
 use super::{notes::Note, wire, RunReply};
 use crate::memory_writes::person::{DeleteTarget, OwnerRef};
 use subc_client_rs::{OperatorConfirmError, RequestClass, RequestCtx, RequestPools};
 
 mod confirmed;
+pub(crate) use confirmed::LeftoversApproval;
 pub(super) use confirmed::{ask, Approval, NoteApproval};
 pub(super) use wire::outcomes::{APPROVAL_BUSY, APPROVAL_UNAVAILABLE};
 
@@ -31,6 +32,7 @@ pub(super) enum Command {
     GlobalMemory,
     WorkspaceMemory,
     ProjectMemory,
+    ProjectLeftovers,
     AgentMemory,
     Note,
 }
@@ -41,6 +43,7 @@ impl Command {
             "global_memory_delete" => Self::GlobalMemory,
             "workspace_memory_delete" => Self::WorkspaceMemory,
             "project_memory_delete" => Self::ProjectMemory,
+            super::leftovers::ID => Self::ProjectLeftovers,
             "agent_memory_delete" => Self::AgentMemory,
             "note_delete" => Self::Note,
             _ => return None,
@@ -62,6 +65,7 @@ impl Command {
             Self::GlobalMemory => "global_memory_delete",
             Self::WorkspaceMemory => "workspace_memory_delete",
             Self::ProjectMemory => "project_memory_delete",
+            Self::ProjectLeftovers => super::leftovers::ID,
             Self::AgentMemory => "agent_memory_delete",
             Self::Note => "note_delete",
         }
@@ -70,6 +74,7 @@ impl Command {
     pub(super) fn row_kind(self) -> &'static str {
         match self {
             Self::Note => "note",
+            Self::ProjectLeftovers => "leftover",
             _ => "memory",
         }
     }
@@ -81,6 +86,9 @@ impl Command {
             Self::ProjectMemory => ("project ", super::Noun::Memory),
             Self::AgentMemory => ("agent ", super::Noun::Memory),
             Self::Note => ("", super::Noun::Note),
+            Self::ProjectLeftovers => {
+                unreachable!("leftovers ask with the reviewed counts and scopes")
+            }
         };
         format!(
             "Delete {count} {prefix}{} for good",
@@ -125,6 +133,7 @@ fn classify(body: &[u8]) -> RequestClass {
 pub(super) enum Targets<'a> {
     Memories(&'a OwnerRef, &'a [DeleteTarget]),
     Notes(&'a str, &'a [Note]),
+    Leftovers(&'a super::leftovers::Target),
 }
 
 impl Targets<'_> {
@@ -132,6 +141,7 @@ impl Targets<'_> {
         match self {
             Self::Memories(_, rows) => rows.len(),
             Self::Notes(_, rows) => rows.len(),
+            Self::Leftovers(target) => target.count,
         }
     }
 }
@@ -222,4 +232,23 @@ async fn a_yes_to_the_question_for_another_level_approves_no_memory() {
             }
         }
     }
+}
+
+#[test]
+#[cfg(test)]
+fn leftovers_run_is_long_held_but_preview_is_not() {
+    let envelope = |method| {
+        serde_json::to_vec(
+            &serde_json::json!({"method": method, "params": {"id": "project_leftovers_delete"}}),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        classify(&envelope("commands.run")),
+        RequestClass::long_held().with_op("project_leftovers_delete")
+    );
+    assert_eq!(
+        classify(&envelope("commands.preview")),
+        RequestClass::default_pool()
+    );
 }

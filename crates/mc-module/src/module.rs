@@ -134,6 +134,8 @@ struct Inner<C> {
     /// Where each session's own decisions survive a restart.
     store: Option<Arc<Store>>,
     pending_delete: crate::user_commands::owner::PendingDelete,
+    project_leftovers_apply: tokio::sync::Mutex<()>,
+    project_leftovers_wake: tokio::sync::Notify,
     /// Which sessions a move holds. Checked before a job is queued or a
     /// worker created, and again when a worker takes a job off its queue.
     journal: Arc<crate::agent_data::Journal>,
@@ -594,6 +596,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 db: db.map(Arc::new),
                 store: store.map(Arc::new),
                 pending_delete: Default::default(),
+                project_leftovers_apply: Default::default(),
+                project_leftovers_wake: Default::default(),
                 journal,
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),

@@ -778,6 +778,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 | Edit note | Replaces the text of one of the project's notes. |
 | Dismiss notes | Dismisses the project's notes, so agents stop seeing them. |
 | Delete notes | Deletes the project's notes for good. |
+| Delete a removed project's data | Deletes the selected data in this computer's removal review for good, including shared items on your other computers. |
 
 **Going back to an older version.** A newer version upgrades the store of memories and chats when it first starts, and an older one then refuses to open it. A version that does this brings a command that takes the store back; its release notes give the exact line to run. Nothing is lost while you wait: the older version only refuses, it changes nothing.
 

@@ -65,6 +65,10 @@ pub mod row_map_cleanup {
     pub const REVISION: &str = "message_fts_rowid_cleanup_revision";
 }
 
+pub mod project_leftovers {
+    pub const APPROVAL_PREFIX: &str = "ck_mc_project_leftovers:";
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     MoveRecord,
@@ -116,6 +120,7 @@ const FAMILIES: &[(&str, Class)] = &[
     ("ck_mc_chunk_cursor:", Global),
     (stored_text::CURSOR, Global),
     (spend_restrictions::PREFIX, Global),
+    (project_leftovers::APPROVAL_PREFIX, Global),
     (child_scopes::KEY_PREFIX, Global),
     (child_scopes::BINDINGS_PREFIX, Global),
     (child_scopes::LINKS_PREFIX, Global),
