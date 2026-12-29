@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
-use super::origins::SourceKey;
+use super::origins::{MoveOwner, SourceKey};
 use super::project::{batches, local_id, BATCH_LIMIT};
 use super::projects::NOTE_IN_USE;
 use super::wire::{ProjectDone, ProjectParams};
@@ -147,12 +147,22 @@ pub(super) struct Counts {
     pub(super) skipped: u64,
 }
 
+pub(super) fn destination_key(name: &str) -> Option<&'static str> {
+    [NOTES, PRIMERS, COMMITS, VECTORS]
+        .iter()
+        .chain(BOOKKEEPING_HISTORY)
+        .chain(DERIVED_STATE)
+        .find(|table| table.name == name)
+        .map(|table| table.key)
+}
+
 pub(super) fn copy(
     conn: &mut Connection,
     request: &ProjectParams,
     keys: &BTreeSet<String>,
     done: &mut ProjectDone,
     history: Counts,
+    owner: Option<MoveOwner<'_>>,
 ) -> rusqlite::Result<()> {
     for (table, copied, skipped) in [
         (NOTES, &mut done.notes, &mut done.already_present.notes),
@@ -167,20 +177,20 @@ pub(super) fn copy(
             &mut done.already_present.commits,
         ),
     ] {
-        let counts = copy_table(conn, table, request, keys)?;
+        let counts = copy_table(conn, table, request, keys, owner)?;
         *copied = counts.copied;
         *skipped = counts.skipped;
     }
-    copy_table(conn, VECTORS, request, keys)?;
+    copy_table(conn, VECTORS, request, keys, owner)?;
 
     let mut bookkeeping = BTreeMap::from([("memory_history", (history.copied, history.skipped))]);
     for &table in BOOKKEEPING_HISTORY {
-        let counts = copy_table(conn, table, request, keys)?;
+        let counts = copy_table(conn, table, request, keys, owner)?;
         bookkeeping.insert(table.name, (counts.copied, counts.skipped));
     }
     for &table in DERIVED_STATE {
-        let counts = if decide(conn, table, request)? {
-            copy_table(conn, table, request, keys)?
+        let counts = if decide(conn, table, request, owner)? {
+            copy_table(conn, table, request, keys, owner)?
         } else {
             // A skipped table never enters a write batch; only count its rows
             // in the read-only snapshot for the import diagnostic.
@@ -201,7 +211,30 @@ pub(super) fn copy(
     Ok(())
 }
 
-fn decide(conn: &mut Connection, table: Table, request: &ProjectParams) -> rusqlite::Result<bool> {
+fn decide(
+    conn: &mut Connection,
+    table: Table,
+    request: &ProjectParams,
+    owner: Option<MoveOwner<'_>>,
+) -> rusqlite::Result<bool> {
+    if let Some(owner) = owner {
+        // A restarted move may already have filled part of this table. Rows
+        // from earlier imports or the project itself still take precedence.
+        return conn
+            .prepare_cached(&format!(
+                "SELECT NOT EXISTS (
+                SELECT 1 FROM (SELECT project_path, ({key}) AS copied_key FROM main.{name}) d
+                 WHERE d.project_path=?1 AND NOT EXISTS (
+                    SELECT 1 FROM mc_import_origins
+                     WHERE namespace=?1 AND source_table=?2 AND app_move_id=?3
+                       AND destination_key=d.copied_key))",
+                name = table.name,
+                key = table.key,
+            ))?
+            .query_row(params![request.project_id, table.name, owner.id], |r| {
+                r.get(0)
+            });
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let keys = params![request.project_id, table.name, request.import_id];
     let decision = tx
@@ -233,6 +266,7 @@ fn copy_table(
     table: Table,
     request: &ProjectParams,
     keys: &BTreeSet<String>,
+    owner: Option<MoveOwner<'_>>,
 ) -> rusqlite::Result<Counts> {
     let Table {
         name,
@@ -294,7 +328,7 @@ fn copy_table(
                     if name == "memory_journal" {
                         remap_journal(tx, &destination, &request.project_id)?;
                     }
-                    origin.record(tx, &destination, &request.import_id)?;
+                    origin.record_copy(tx, &destination, &request.import_id, owner)?;
                     counts.copied += counted;
                 } else {
                     counts.skipped += counted;

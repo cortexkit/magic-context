@@ -1,0 +1,258 @@
+//! Join checked runner listings to the old store, and checkpoint the work.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use rusqlite::{params, Connection, TransactionBehavior};
+use sha2::{Digest, Sha256};
+
+use crate::import::origins::hash_row;
+use crate::import::projects::{move_folders, opencode1_chats};
+use crate::import::scan::{ChatFolder, Feed, MoveListing};
+use crate::legacy_projects::IMPORT_BATCH;
+
+use super::state::{self, encode, now, Move};
+use super::units::{self, Info, Key, Unit};
+use super::wire::App;
+
+pub(super) fn feeds(apps: &[App]) -> Vec<Feed> {
+    apps.iter()
+        .map(|app| match app {
+            App::Opencode2 => Feed::Opencode2,
+            App::Pi => Feed::Pi,
+        })
+        .collect()
+}
+
+fn waiting(key: Key, mark: String, info: Info, reason: Option<&str>) -> Unit {
+    Unit {
+        key,
+        mark,
+        info,
+        targets: BTreeMap::new(),
+        state: if reason.is_some() { "left" } else { "waiting" }.into(),
+        reason: reason.map(str::to_owned),
+    }
+}
+
+/// Old chat identities exist even if no current app says they do. Two
+/// OpenCode generations can have rows for the same chat in the old store.
+pub(super) const OLD_CHATS: &str = "
+    SELECT CASE harness WHEN 'opencode' THEN 'opencode2' ELSE harness END AS app, session_id
+      FROM (
+           SELECT harness,session_id FROM session_meta
+           UNION SELECT harness,session_id FROM session_projects
+           UNION SELECT harness,session_id FROM compartments
+           UNION SELECT harness,session_id FROM notes WHERE type='session' AND session_id IS NOT NULL
+           UNION SELECT harness,session_id FROM tags
+           UNION SELECT harness,session_id FROM pending_ops
+           UNION SELECT harness,session_id FROM message_history_source)
+      WHERE session_id IS NOT NULL AND session_id <> ''
+      GROUP BY app, session_id";
+
+pub(super) fn plan(old: &Connection, listing: &MoveListing) -> rusqlite::Result<Vec<Unit>> {
+    let project_keys = old
+        .prepare(
+            "SELECT owner_id FROM memories WHERE level='project'
+         UNION SELECT COALESCE(project_path, '') FROM notes WHERE type IS NOT 'session'
+         UNION SELECT project_path FROM primers ORDER BY 1",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let legacy_places = listing
+        .opencode_file
+        .as_deref()
+        .map(opencode1_chats)
+        .unwrap_or_default();
+    let mut folders = move_folders(
+        old,
+        project_keys.iter().map(String::as_str),
+        listing
+            .chats()
+            .map(|chat| chat.place)
+            .chain(
+                legacy_places
+                    .iter()
+                    .map(|(session, folder, updated)| ChatFolder {
+                        harness: "opencode2",
+                        session,
+                        folder,
+                        updated_ms: *updated,
+                    }),
+            ),
+    )?;
+    let mut planned = vec![waiting(
+        Key::new("person", "", ""),
+        mark(
+            old,
+            "SELECT * FROM app_move_old_user_memories WHERE ?1='' ORDER BY id",
+            "",
+        )?,
+        Info {
+            name: "Your memories".into(),
+            ..Info::default()
+        },
+        None,
+    )];
+    for (key, folders) in &mut folders {
+        let project = Key::new("project", "", key.as_str());
+        let folders = std::mem::take(folders);
+        let digest = project_mark(old, key, &folders)?;
+        let reason = if key.is_empty() {
+            Some("no_project")
+        } else if folders.is_empty() {
+            Some("folder_not_found")
+        } else {
+            None
+        };
+        planned.push(waiting(
+            project,
+            digest,
+            Info {
+                name: key.clone(),
+                folder: folders.first().cloned(),
+                folders,
+                ..Info::default()
+            },
+            reason,
+        ));
+    }
+
+    let listed: HashMap<_, _> = listing
+        .chats()
+        .map(|chat| ((chat.place.harness, chat.place.session), chat))
+        .collect();
+    let v1 = listing.opencode1_sessions();
+    let mut statement = old.prepare(&format!(
+        "SELECT app,session_id,
+                EXISTS(SELECT 1 FROM session_meta m WHERE m.session_id=s.session_id AND m.is_subagent<>0
+                 AND (CASE m.harness WHEN 'opencode' THEN 'opencode2' ELSE m.harness END)=s.app)
+           FROM ({OLD_CHATS}) s ORDER BY app,session_id"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let app: String = row.get(0)?;
+        let session: String = row.get(1)?;
+        let chat = listed.get(&(app.as_str(), session.as_str()));
+        let v1_only = app == "opencode2" && chat.is_none() && v1.contains(&session);
+        let reason = if row.get::<_, bool>(2)? || chat.is_some_and(|chat| chat.subagent) {
+            Some("subagent")
+        } else if app == "omp" || v1_only {
+            Some("other_app")
+        } else if chat.is_some_and(|chat| chat.unsupported.is_some()) {
+            Some("cannot_read")
+        } else if chat.is_none() {
+            Some("not_in_app")
+        } else {
+            None
+        };
+        let folder = chat
+            .map(|c| c.place.folder.to_owned())
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                legacy_places
+                    .iter()
+                    .find(|(id, _, _)| app == "opencode2" && id == &session)
+                    .map(|p| p.1.clone())
+            });
+        let info = Info {
+            name: chat.and_then(|c| c.title).unwrap_or(&session).to_owned(),
+            folder,
+            messages: chat.map_or(0, |c| c.messages),
+            unsupported: chat.and_then(|c| c.unsupported).map(str::to_owned),
+            ..Info::default()
+        };
+        let stamp = chat_mark(old, &app, &session, chat.map_or(0, |c| c.place.updated_ms))?;
+        planned.push(waiting(Key::new("chat", app, session), stamp, info, reason));
+    }
+    Ok(planned)
+}
+
+fn mark(conn: &Connection, sql: &str, arg: &str) -> rusqlite::Result<String> {
+    let mut digest = Sha256::new();
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut rows = statement.query([arg])?;
+    while let Some(row) = rows.next()? {
+        digest.update([0xff]);
+        hash_row(&mut digest, row)?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn project_mark(conn: &Connection, key: &str, folders: &[String]) -> rusqlite::Result<String> {
+    let stamps = [
+        mark(conn, "SELECT id,revision,status,expires_at,updated_at,content FROM memories WHERE level='project' AND owner_id=?1 ORDER BY id", key)?,
+        mark(conn, "SELECT id,updated_at,status,content FROM notes WHERE COALESCE(project_path,'')=?1 AND type IS NOT 'session' ORDER BY id", key)?,
+        mark(conn, "SELECT id,updated_at,status,question,answer FROM primers WHERE project_path=?1 ORDER BY id", key)?,
+        mark(conn, "SELECT sha,indexed_at FROM git_commits WHERE project_path=?1 ORDER BY sha", key)?,
+    ];
+    Ok(serde_json::json!([stamps, folders]).to_string())
+}
+
+fn chat_mark(
+    conn: &Connection,
+    app: &str,
+    session: &str,
+    updated: i64,
+) -> rusqlite::Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(updated.to_le_bytes());
+    for (table, mark, extra) in [
+        ("compartments", "max(id)", ""),
+        ("notes", "max(updated_at)", "AND type='session'"),
+        ("tags", "max(id)", ""),
+        ("pending_ops", "max(id)", ""),
+        ("message_history_source", "max(updated_at)", ""),
+    ] {
+        let sql = format!(
+            "SELECT count(*),{mark} FROM {table} WHERE session_id=?1
+                           AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) {extra}"
+        );
+        conn.prepare_cached(&sql)?
+            .query_row(params![session, app], |r| hash_row(&mut digest, r))?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusqlite::Result<()> {
+    let mut prior = units::all(&state::read(path)?, &record.id)?;
+    let mut changed = Vec::new();
+    for mut unit in planned {
+        if let Some(old) = prior.remove(&unit.key) {
+            if old.mark == unit.mark && (unit.key.kind != "chat" || old.reason == unit.reason) {
+                continue;
+            }
+            super::cleanup::remove_scope(path, &record.id, Some(&unit.key), false)?;
+            // The previously confirmed project-creation results still apply to these ids.
+            unit.targets = old.targets;
+        }
+        changed.push(unit);
+    }
+    for vanished in prior.keys() {
+        super::cleanup::remove_scope(path, &record.id, Some(vanished), false)?;
+    }
+    let mut conn = state::write(path)?;
+    for batch in changed.chunks(IMPORT_BATCH) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for unit in batch {
+            units::put(&tx, &record.id, unit)?;
+        }
+        tx.commit()?;
+    }
+    for batch in prior.into_keys().collect::<Vec<_>>().chunks(IMPORT_BATCH) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for key in batch {
+            units::delete(&tx, &record.id, key)?;
+        }
+        tx.commit()?;
+    }
+    let mut current =
+        state::load(&conn, &record.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    current.totals.listed = true;
+    conn.execute(
+        "UPDATE app_moves SET step='projects',totals=?2,updated_at_ms=?3
+         WHERE move_id=?1 AND state='running' AND step='listing'",
+        params![record.id, encode(&current.totals)?, now()],
+    )?;
+    Ok(())
+}

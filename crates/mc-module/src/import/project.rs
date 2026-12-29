@@ -13,7 +13,11 @@ use serde_json::json;
 use super::copies::{Copies, PreparedCopy};
 use super::projects::MEMORY_IN_USE;
 use super::wire::{ProjectCounts, ProjectDone, ProjectParams};
-use super::{origins::SourceKey, project_tables, project_tables::Counts};
+use super::{
+    origins::{MoveOwner, SourceKey},
+    project_tables,
+    project_tables::Counts,
+};
 use crate::context_db::ContextDb;
 use crate::legacy_projects::{key, memories, IMPORT_BATCH};
 
@@ -46,35 +50,77 @@ fn project_blocking(
     copies: &Copies,
     git_key: impl Fn(&Path) -> Result<String, String>,
 ) -> Result<ProjectDone, Refusal> {
-    let mut done = ProjectDone {
-        memories: 0,
-        notes: 0,
-        primers: 0,
-        commits: 0,
-        user_memories: 0,
-        already_present: ProjectCounts::default(),
-    };
     let Some(snapshot) = copies
         .take(&params.import_id, old_store_path, module)
         .map_err(wire_refusal)?
     else {
-        return Ok(done);
+        return Ok(empty_result());
     };
     // Folder keys and `old_projects` ids are both keys of the 0.49 store, so
     // a set merges them and copies a project named both ways only once.
     let mut keys = resolve_keys(&params.folders, git_key)?;
     keys.extend(params.old_projects.iter().cloned());
     module
-        .with_connection(|conn| {
-            with_snapshot(conn, &snapshot, |conn| {
-                select_sources(conn, &params.project_id, &keys)?;
-                copy_memories(conn, params, &mut done)?;
-                remap_references(conn, &params.import_id)?;
-                let history = copy_children(conn, &params.import_id, &params.project_id)?;
-                project_tables::copy(conn, params, &keys, &mut done, history)
-            })
-        })
-        .map_err(store_error)?;
+        .with_connection(|conn| copy_selected(conn, &snapshot, params, &keys, None))
+        .map_err(store_error)
+}
+
+fn empty_result() -> ProjectDone {
+    ProjectDone {
+        memories: 0,
+        notes: 0,
+        primers: 0,
+        commits: 0,
+        user_memories: 0,
+        already_present: ProjectCounts::default(),
+    }
+}
+
+/// Copy a single old key (or the person's memories) using the move's already
+/// prepared store and its own writer. The same small copy batches still run.
+pub(crate) fn copy_move_unit(
+    conn: &mut Connection,
+    snapshot: &PreparedCopy,
+    project: &str,
+    owner: MoveOwner<'_>,
+) -> rusqlite::Result<()> {
+    let keys = if owner.kind == "project" {
+        BTreeSet::from([owner.source.to_owned()])
+    } else {
+        BTreeSet::new()
+    };
+    let params = ProjectParams {
+        import_id: owner.id.to_owned(),
+        project_id: project.to_owned(),
+        folders: Vec::new(),
+        old_projects: Vec::new(),
+    };
+    copy_selected(conn, snapshot, &params, &keys, Some(owner)).map(|_| ())
+}
+
+fn copy_selected(
+    conn: &mut Connection,
+    snapshot: &PreparedCopy,
+    params: &ProjectParams,
+    keys: &BTreeSet<String>,
+    owner: Option<MoveOwner<'_>>,
+) -> rusqlite::Result<ProjectDone> {
+    let mut done = empty_result();
+    with_snapshot(conn, snapshot, |conn| {
+        select_sources(
+            conn,
+            &params.project_id,
+            keys,
+            owner.is_none_or(|o| o.kind == "person"),
+        )?;
+        copy_memories(conn, params, &mut done, owner)?;
+        remap_references(conn, &params.import_id, owner)?;
+        let history = copy_children(conn, &params.import_id, &params.project_id, owner)?;
+        if !keys.is_empty() || owner.is_none() {
+            project_tables::copy(conn, params, keys, &mut done, history, owner)?;
+        }
+        Ok(())
+    })?;
     Ok(done)
 }
 
@@ -158,6 +204,7 @@ fn select_sources(
     conn: &Connection,
     project: &str,
     keys: &BTreeSet<String>,
+    include_person: bool,
 ) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE import_memory_sources (
@@ -177,8 +224,8 @@ fn select_sources(
            FROM (SELECT id, owner_id, CASE WHEN json_valid(metadata_json)
                           THEN json_extract(metadata_json, '$.user_memory_id') END AS user_id
                    FROM import_source.memories WHERE level = 'global' AND owner_id = 'self')
-          WHERE typeof(user_id) = 'integer'",
-        params![project, json!(keys).to_string()],
+           WHERE ?3 AND typeof(user_id) = 'integer'",
+        params![project, json!(keys).to_string(), include_person],
     )?;
     Ok(())
 }
@@ -206,6 +253,7 @@ fn copy_memories(
     conn: &mut Connection,
     params: &ProjectParams,
     done: &mut ProjectDone,
+    owner: Option<MoveOwner<'_>>,
 ) -> rusqlite::Result<()> {
     let table = memories::ImportMemoryTable::load(conn)?;
     let now = crate::memory_writes::now_ms();
@@ -258,7 +306,7 @@ fn copy_memories(
                     };
                     let copy = table.copy(tx, row.id, &row.owner, to, own, now)?;
                     row.origin()
-                        .record(tx, &copy.to_string(), &params.import_id)?;
+                        .record_copy(tx, &copy.to_string(), &params.import_id, owner)?;
                     *copied += counted;
                 }
             }
@@ -347,7 +395,11 @@ struct References {
     local_merged_from: Option<String>,
 }
 
-fn remap_references(conn: &mut Connection, import_id: &str) -> rusqlite::Result<()> {
+fn remap_references(
+    conn: &mut Connection,
+    import_id: &str,
+    owner: Option<MoveOwner<'_>>,
+) -> rusqlite::Result<()> {
     // All copies now have origins, including later source ids. A retry of an
     // interrupted request can finish the pointers without copying rows again.
     batches(conn, |tx, after| {
@@ -359,22 +411,25 @@ fn remap_references(conn: &mut Connection, import_id: &str) -> rusqlite::Result<
                JOIN mc_import_origins USING (namespace, source_table, source_key)
                JOIN import_source.memories AS old ON old.id = s.id
                JOIN main.memories AS d ON d.id = CAST(destination_key AS INTEGER)
-              WHERE s.id > ?1 AND import_id = ?2
+              WHERE s.id > ?1 AND import_id = ?2 AND app_move_id IS ?4
                 AND (old.superseded_by_memory_id IS NOT NULL OR old.overrides_memory_id IS NOT NULL
                      OR old.merged_from IS NOT NULL)
               ORDER BY s.id LIMIT ?3",
             )?
-            .query_map(params![after, import_id, BATCH_LIMIT], |row| {
-                Ok(References {
-                    id: row.get(0)?,
-                    copy: row.get(1)?,
-                    superseded_by: row.get(2)?,
-                    overrides: row.get(3)?,
-                    overrides_revision: row.get(4)?,
-                    merged_from: row.get(5)?,
-                    local_merged_from: row.get(6)?,
-                })
-            })?
+            .query_map(
+                params![after, import_id, BATCH_LIMIT, owner.map(|o| o.id)],
+                |row| {
+                    Ok(References {
+                        id: row.get(0)?,
+                        copy: row.get(1)?,
+                        superseded_by: row.get(2)?,
+                        overrides: row.get(3)?,
+                        overrides_revision: row.get(4)?,
+                        merged_from: row.get(5)?,
+                        local_merged_from: row.get(6)?,
+                    })
+                },
+            )?
             .collect::<rusqlite::Result<_>>()?;
         for row in &rows {
             let resolve = |id: Option<i64>| {
@@ -475,6 +530,13 @@ const CHILDREN: &[Child] = &[
     },
 ];
 
+pub(super) fn child_destination_key(table: &str) -> Option<&'static str> {
+    CHILDREN
+        .iter()
+        .find(|child| child.table == table)
+        .map(|child| child.source_key)
+}
+
 struct ChildSource {
     rowid: i64,
     namespace: String,
@@ -489,6 +551,7 @@ fn copy_children(
     conn: &mut Connection,
     import_id: &str,
     project: &str,
+    owner: Option<MoveOwner<'_>>,
 ) -> rusqlite::Result<Counts> {
     let mut history = Counts::default();
     for child in CHILDREN {
@@ -515,14 +578,15 @@ fn copy_children(
         let query = format!(
             "WITH copies AS NOT MATERIALIZED (
                  SELECT s.id AS source, s.namespace, m.id AS target,
-                        CASE WHEN m.status = 'archived' AND
+                         CASE WHEN ?3 IS NULL AND m.status = 'archived' AND
                                   (old.status IS NULL OR old.status IN ('active', 'permanent'))
                              THEN COALESCE(survivor.id, m.id) ELSE m.id END AS verification_target
                    FROM temp.import_memory_sources AS s
                    JOIN mc_import_origins USING (namespace, source_table, source_key)
                    JOIN main.memories AS m ON m.id = CAST(destination_key AS INTEGER)
                    JOIN import_source.memories AS old ON old.id = s.id
-                   LEFT JOIN main.memories AS survivor ON survivor.id = m.superseded_by_memory_id
+                    LEFT JOIN main.memories AS survivor ON survivor.id = m.superseded_by_memory_id
+                   WHERE ?3 IS NULL OR app_move_id = ?3
              )
              SELECT c.rowid, l.namespace, {source_key}, {parent}, {other}
                FROM import_source.{table} AS c
@@ -535,7 +599,7 @@ fn copy_children(
         batches(conn, |tx, after| {
             let rows: Vec<ChildSource> = tx
                 .prepare_cached(&query)?
-                .query_map(params![after, BATCH_LIMIT], |row| {
+                .query_map(params![after, BATCH_LIMIT, owner.map(|o| o.id)], |row| {
                     Ok(ChildSource {
                         rowid: row.get(0)?,
                         namespace: row.get(1)?,
@@ -581,11 +645,11 @@ fn copy_children(
                         project_tables::remap_history(tx, &destination)?;
                         history.copied += 1;
                     }
-                    origin.record(tx, &destination, import_id)?;
+                    origin.record_copy(tx, &destination, import_id, owner)?;
                 } else if is_history {
                     // The local revision already describes a different write. Record the skip,
                     // not the local row's id: the source edit was never copied or attributed to it.
-                    origin.record(tx, SKIPPED_HISTORY, import_id)?;
+                    origin.record_copy(tx, SKIPPED_HISTORY, import_id, owner)?;
                     history.skipped += 1;
                 }
             }

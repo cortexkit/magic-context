@@ -392,6 +392,7 @@ async fn an_import_reads_no_table_that_the_copy_was_not_checked_for() {
     copies.0.lock().kept = Some(Kept {
         file: Arc::new(copy.into_file().unwrap()),
         stores: Stores {
+            move_sources: false,
             old: machine.old.clone(),
             module: machine.module.path.clone(),
         },

@@ -74,6 +74,27 @@ pub(super) fn read_listing<T>(
     )
 }
 
+/// A move's admission probe must not wait behind an ordinary import's writer.
+pub(crate) fn probe_move(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+) -> Result<OldStoreRead<()>, Busy> {
+    read_with_wal(
+        old_store_path,
+        move_module_path(module_store),
+        2,
+        Pages::Unchecked,
+        &mut false,
+        |_, _| (),
+    )
+}
+
+fn move_module_path(store: &ContextDb) -> rusqlite::Result<PathBuf> {
+    let reader =
+        crate::sqlite_checkpoint::open_context(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    module_path(&reader)
+}
+
 /// Read from the supplied old-store path, normally selected by
 /// [`crate::storage_paths::old_context_db_path`]. The module's file name is
 /// taken from its open handle; a missing split never opens the old store.
@@ -109,12 +130,17 @@ pub(super) fn read_once<T>(
     old_store_path: &Path,
     module_store: &ContextDb,
     had_wal: &mut bool,
+    move_sources: bool,
     read: impl FnOnce(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
     let mut read = Some(read);
     read_with_wal(
         old_store_path,
-        module_store,
+        if move_sources {
+            move_module_path(module_store)
+        } else {
+            module_store.with_connection(|conn| module_path(conn))
+        },
         1,
         Pages::Unchecked,
         had_wal,
@@ -131,7 +157,7 @@ fn read_with<T>(
 ) -> Result<OldStoreRead<T>, Busy> {
     read_with_wal(
         old_store_path,
-        module_store,
+        module_store.with_connection(|conn| module_path(conn)),
         attempts,
         pages,
         &mut false,
@@ -141,13 +167,13 @@ fn read_with<T>(
 
 fn read_with_wal<T>(
     old_store_path: &Path,
-    module_store: &ContextDb,
+    module_path: rusqlite::Result<PathBuf>,
     attempts: usize,
     pages: Pages,
     had_wal: &mut bool,
     mut read: impl FnMut(&Connection, &Path) -> T,
 ) -> Result<OldStoreRead<T>, Busy> {
-    let module_path = match module_store.with_connection(|conn| module_path(conn)) {
+    let module_path = match module_path {
         Ok(path) if !path.as_os_str().is_empty() => path,
         Ok(_) => return Ok(split_missing()),
         Err(error) => return probe_error(error),
@@ -374,7 +400,7 @@ fn wal_exists(wal: &Path) -> io::Result<bool> {
     wal_metadata(wal).map(|metadata| metadata.is_some())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 struct MainFingerprint {
     size: u64,
     /// `None` when the header was not read: the file is too short for one, or
@@ -429,8 +455,8 @@ fn unix_identity(metadata: &Metadata) -> (u64, u64) {
 
 /// What tells whether anything was written to an old store since a copy of it
 /// was made: a write changes the main file or its `-wal`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct OldStoreState {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct OldStoreState {
     main: MainFingerprint,
     /// Size and modification time of the `-wal`; `None` when there is none.
     wal: Option<(u64, SystemTime)>,
@@ -438,7 +464,7 @@ pub(super) struct OldStoreState {
 
 /// The store's state now; `None` when there is no store. Take it before the
 /// copy it is kept with, so a write during the copy counts as a change.
-pub(super) fn store_state(database: &Path) -> io::Result<Option<OldStoreState>> {
+pub(crate) fn store_state(database: &Path) -> io::Result<Option<OldStoreState>> {
     let path = match database.canonicalize() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -456,6 +482,14 @@ pub(super) fn store_state(database: &Path) -> io::Result<Option<OldStoreState>> 
         .map(|metadata| Ok::<_, io::Error>((metadata.len(), metadata.modified()?)))
         .transpose()?;
     Ok(Some(OldStoreState { main, wal }))
+}
+
+impl OldStoreState {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.main
+            .size
+            .saturating_add(self.wal.map_or(0, |(size, _)| size))
+    }
 }
 
 /// The fingerprint of a database in WAL mode; `None` for any other file.

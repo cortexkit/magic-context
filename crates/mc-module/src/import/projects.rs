@@ -208,16 +208,7 @@ impl Old {
         while let Some(row) = found.next()? {
             rows.entry(row.get(0)?).or_default().notes.push(row.get(1)?);
         }
-        let mut bindings = Bindings::new();
-        let mut chats =
-            conn.prepare("SELECT session_id, harness, project_path FROM session_projects")?;
-        let mut found = chats.query([])?;
-        while let Some(row) = found.next()? {
-            bindings
-                .entry(row.get(0)?)
-                .or_default()
-                .push((row.get(1)?, row.get(2)?));
-        }
+        let bindings = read_bindings(conn)?;
         Ok(Self { rows, bindings })
     }
 }
@@ -270,7 +261,7 @@ fn left_to_bring<'a>(
 
 /// OpenCode 1's chats with their folder and last use. They are only a way to
 /// find folders, so a database that can't be read just adds none.
-fn opencode1_chats(file: &Path) -> Vec<(String, String, i64)> {
+pub(crate) fn opencode1_chats(file: &Path) -> Vec<(String, String, i64)> {
     old_store::read_database(
         file,
         2,
@@ -282,6 +273,57 @@ fn opencode1_chats(file: &Path) -> Vec<(String, String, i64)> {
         |_| false,
     )
     .unwrap_or_default()
+}
+
+/// An offline move needs every matching folder, not the import preview's
+/// recommendation of one checkout. Reuse its session bindings and key probe.
+pub(crate) fn move_folders<'a>(
+    conn: &Connection,
+    keys: impl Iterator<Item = &'a str>,
+    places: impl Iterator<Item = ChatFolder<'a>>,
+) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+    let bindings = read_bindings(conn)?;
+    let left = keys.map(|key| (key, LeftToBring::default())).collect();
+    let mut chats = Chats::new(&bindings, &left);
+    for chat in places {
+        chats.add(&chat);
+    }
+    let search = Search {
+        git_key: &|folder| key::with_git(folder, key::GIT_TIMEOUT),
+        asked: Mutex::default(),
+    };
+    Ok(left
+        .keys()
+        .map(|&key| {
+            let folders = chats
+                .take(key)
+                .folders
+                .into_iter()
+                .filter(|name| {
+                    let folder = Path::new(name);
+                    is_legacy_key(key)
+                        && usable(folder)
+                        && folder.is_dir()
+                        && search.key_of(folder).as_deref() == Some(key)
+                })
+                .collect();
+            (key.to_owned(), folders)
+        })
+        .collect())
+}
+
+fn read_bindings(conn: &Connection) -> rusqlite::Result<Bindings> {
+    let mut bindings = Bindings::new();
+    let mut chats =
+        conn.prepare("SELECT session_id, harness, project_path FROM session_projects")?;
+    let mut found = chats.query([])?;
+    while let Some(row) = found.next()? {
+        bindings
+            .entry(row.get(0)?)
+            .or_default()
+            .push((row.get(1)?, row.get(2)?));
+    }
+    Ok(bindings)
 }
 
 /// The chats of one key: when the last was used, and their folders with the

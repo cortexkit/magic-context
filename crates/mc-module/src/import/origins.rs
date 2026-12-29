@@ -1,6 +1,9 @@
 //! The durable map from a source key to its local copy.
 
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub(crate) struct Origin {
     pub destination_key: String,
@@ -12,6 +15,20 @@ pub(crate) struct SourceKey<'a> {
     pub namespace: &'a str,
     pub table: &'a str,
     pub key: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MoveOwner<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub source: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CopyProof {
+    pub kind: String,
+    pub source: String,
+    pub stamp: Option<String>,
 }
 
 impl SourceKey<'_> {
@@ -51,4 +68,105 @@ impl SourceKey<'_> {
         ])?;
         Ok(())
     }
+
+    pub(crate) fn record_copy(
+        self,
+        tx: &Transaction<'_>,
+        destination: &str,
+        import_id: &str,
+        owner: Option<MoveOwner<'_>>,
+    ) -> rusqlite::Result<()> {
+        self.record(tx, destination, import_id)?;
+        if let Some(owner) = owner {
+            let stamp = if destination == "skipped" {
+                None
+            } else {
+                Some(
+                    destination_stamp(tx, self.table, destination)?
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                )
+            };
+            let proof =
+                serde_json::json!({"kind": owner.kind, "source": owner.source, "stamp": stamp});
+            tx.execute(
+                "UPDATE mc_import_origins SET app_move_id=?4,app_move_copy=?5
+                 WHERE namespace=?1 AND source_table=?2 AND source_key=?3",
+                params![
+                    self.namespace,
+                    self.table,
+                    self.key,
+                    owner.id,
+                    proof.to_string()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Only tables and destination-key expressions used by the project copier.
+fn destination_shape(source: &str) -> rusqlite::Result<(&str, &str)> {
+    if matches!(source, "memories" | "user_memories") {
+        return Ok(("memories", "CAST(id AS TEXT)"));
+    }
+    if let Some(key) = super::project::child_destination_key(source) {
+        return Ok((source, key));
+    }
+    if let Some(key) = super::project_tables::destination_key(source) {
+        return Ok((source, key));
+    }
+    Err(rusqlite::Error::InvalidQuery)
+}
+
+pub(crate) fn destination_stamp(
+    conn: &Connection,
+    source: &str,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    let (table, by) = destination_shape(source)?;
+    let cols = if table == "memories" { "revision" } else { "*" };
+    let sql = format!("SELECT {cols} FROM main.{table} AS c WHERE ({by})=?1");
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query([key])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut digest = Sha256::new();
+    hash_row(&mut digest, row)?;
+    Ok(Some(format!("{:x}", digest.finalize())))
+}
+
+pub(crate) fn delete_destination(
+    conn: &Connection,
+    source: &str,
+    key: &str,
+) -> rusqlite::Result<()> {
+    let (table, by) = destination_shape(source)?;
+    conn.prepare_cached(&format!("DELETE FROM main.{table} AS c WHERE ({by})=?1"))?
+        .execute([key])?;
+    Ok(())
+}
+
+pub(crate) fn hash_row(digest: &mut Sha256, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    for column in 0..row.as_ref().column_count() {
+        let (tag, bytes): (u8, &[u8]) = match row.get_ref(column)? {
+            ValueRef::Null => (0, &[]),
+            ValueRef::Integer(n) => {
+                digest.update([1]);
+                digest.update(n.to_le_bytes());
+                continue;
+            }
+            ValueRef::Real(n) => {
+                digest.update([2]);
+                digest.update(n.to_le_bytes());
+                continue;
+            }
+            ValueRef::Text(s) => (3, s),
+            ValueRef::Blob(b) => (4, b),
+        };
+        digest.update([tag]);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok(())
 }

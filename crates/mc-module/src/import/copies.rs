@@ -51,6 +51,7 @@ struct State {
 struct Stores {
     old: PathBuf,
     module: PathBuf,
+    move_sources: bool,
 }
 
 struct Kept {
@@ -143,15 +144,38 @@ impl Copies {
         old_store_path: &Path,
         module_store: &ContextDb,
     ) -> Result<Option<PreparedCopy>, Refusal> {
+        self.take_with_currentness(import_id, old_store_path, module_store, false)
+    }
+
+    /// A move's second look must not use the same-import grace period: there
+    /// may have been writes since the copy it is comparing against.
+    pub(crate) fn take_current(
+        &self,
+        import_id: &str,
+        old_store_path: &Path,
+        module_store: &ContextDb,
+    ) -> Result<Option<PreparedCopy>, Refusal> {
+        self.take_with_currentness(import_id, old_store_path, module_store, true)
+    }
+
+    fn take_with_currentness(
+        &self,
+        import_id: &str,
+        old_store_path: &Path,
+        module_store: &ContextDb,
+        current: bool,
+    ) -> Result<Option<PreparedCopy>, Refusal> {
         let stores = Stores {
             old: old_store_path.to_owned(),
             module: module_store.path.clone(),
+            move_sources: current,
         };
         loop {
             let attempt = {
                 let mut state = self.0.lock();
                 if let Some(kept) = state.kept.as_mut().filter(|kept| {
-                    kept.stores == stores
+                    !current
+                        && kept.stores == stores
                         && kept.import_id == import_id
                         && kept.prepared.elapsed() <= SAME_IMPORT
                 }) {
@@ -214,7 +238,7 @@ impl Copies {
 
         #[cfg(test)]
         self.0.probe.preparing();
-        let prepared = snapshot::take(old_store_path, module_store)
+        let prepared = snapshot::take_for(old_store_path, module_store, stores.move_sources)
             .and_then(|copy| copy.map(snapshot::Snapshot::into_file).transpose());
         let file = match prepared {
             Ok(Some(file)) => file,
@@ -271,6 +295,12 @@ impl Shared {
         };
         kept.users -= 1;
         if kept.users > 0 {
+            return;
+        }
+        // A ready move needs its room back for the installer's second look.
+        // An ordinary import still keeps its grace period between requests.
+        if kept.stores.move_sources {
+            state.kept = None;
             return;
         }
         let Some(runtime) = &kept.runtime else {

@@ -166,11 +166,71 @@ fn statuses(opencode: bool, pi: bool, runner: bool) -> Listings {
 }
 
 /// What a listing says about where a chat ran and when.
-pub(super) struct ChatFolder<'a> {
+pub(crate) struct ChatFolder<'a> {
     pub harness: &'a str,
     pub session: &'a str,
     pub folder: &'a str,
     pub updated_ms: i64,
+}
+
+/// A checked listing for the installer, without the import scan's pagination
+/// or its tolerance for a feed that didn't answer.
+pub(crate) struct MoveListing {
+    chats: Vec<Listed>,
+    pub opencode_file: Option<PathBuf>,
+}
+
+pub(crate) struct MoveChat<'a> {
+    pub place: ChatFolder<'a>,
+    pub title: Option<&'a str>,
+    pub messages: u64,
+    pub subagent: bool,
+    pub unsupported: Option<&'a str>,
+}
+
+impl MoveListing {
+    pub(crate) async fn fetch(pages: &dyn ListingPages, feeds: &[Feed]) -> Result<Self, Refusal> {
+        let mut chats = Vec::new();
+        let mut opencode_file = None;
+        let mut store = None;
+        for &feed in feeds {
+            let place = (feed == Feed::Opencode2).then_some((&mut store, &mut opencode_file));
+            let found = fetch_checked(pages, feed, place).await?;
+            chats.extend(found);
+        }
+        Ok(Self {
+            chats,
+            opencode_file,
+        })
+    }
+
+    pub(crate) fn chats(&self) -> impl Iterator<Item = MoveChat<'_>> {
+        self.chats.iter().map(|listed| MoveChat {
+            place: ChatFolder {
+                harness: &listed.harness,
+                session: &listed.chat.session,
+                folder: &listed.chat.folder,
+                updated_ms: listed.chat.updated_at_ms,
+            },
+            title: listed.chat.title.as_deref(),
+            messages: listed.chat.message_count,
+            subagent: listed.chat.subagent == ListedSubagent::Yes
+                || background_holder(&listed.chat.session),
+            unsupported: (!listed.chat.supported)
+                .then_some(listed.chat.unsupported.as_ref())
+                .flatten()
+                .map(|u| u.code.as_str()),
+        })
+    }
+
+    pub(crate) fn opencode1_sessions(&self) -> HashSet<String> {
+        self.opencode_file
+            .as_deref()
+            .and_then(|path| {
+                old_store::read_database(path, 2, read_opencode_sessions, |_| false).ok()
+            })
+            .map_or_else(HashSet::new, |sessions| sessions.unconverted)
+    }
 }
 
 impl Feeds {
@@ -248,43 +308,58 @@ impl Feeds {
 async fn fetch(
     pages: &dyn ListingPages,
     feed: Feed,
-    mut opencode: Option<(&mut Option<OpencodeStore>, &mut Option<PathBuf>)>,
+    opencode: Option<(&mut Option<OpencodeStore>, &mut Option<PathBuf>)>,
 ) -> Option<Vec<Listed>> {
+    fetch_checked(pages, feed, opencode).await.ok()
+}
+
+async fn fetch_checked(
+    pages: &dyn ListingPages,
+    feed: Feed,
+    mut opencode: Option<(&mut Option<OpencodeStore>, &mut Option<PathBuf>)>,
+) -> Result<Vec<Listed>, Refusal> {
+    let unreadable = || {
+        Refusal::new(
+            "chat_list_unreadable",
+            "The app's chat list could not be read.",
+            Some(serde_json::json!({"app": feed.request_harness()})),
+        )
+    };
     let mut result = Vec::new();
     let mut continuations = HashSet::new();
     let mut after = None;
     loop {
-        let body = pages.page(feed, after.as_deref(), 500).await.ok()?;
+        let body = pages.page(feed, after.as_deref(), 500).await?;
         let (chats, next) = if feed == Feed::OhMyPi {
-            let page: ModelRunnerPage = serde_json::from_value(body).ok()?;
+            let page: ModelRunnerPage = serde_json::from_value(body).map_err(|_| unreadable())?;
             let chats = page
                 .chats
                 .into_iter()
                 .filter_map(model_runner_chat)
                 .collect::<Result<Vec<_>, _>>()
-                .ok()?;
+                .map_err(|_| unreadable())?;
             (chats, page.next_after)
         } else {
-            let page: ThalamusPage = serde_json::from_value(body).ok()?;
-            let unreadable = matches!(page.source.state, ThalamusState::Unreadable);
+            let page: ThalamusPage = serde_json::from_value(body).map_err(|_| unreadable())?;
+            let source_unreadable = matches!(page.source.state, ThalamusState::Unreadable);
             if let (Feed::Opencode2, Some((store, file))) = (feed, opencode.take()) {
                 *file = page
                     .source
                     .location
                     .is_absolute()
                     .then(|| page.source.location.clone());
-                if !unreadable {
+                if !source_unreadable {
                     *store = Some(opencode_store_of(page.source));
                 }
             }
-            if unreadable {
-                return None;
+            if source_unreadable {
+                return Err(unreadable());
             }
             (page.sessions, page.next)
         };
         for mut chat in chats {
             if !chat.supported && chat.unsupported.is_none() {
-                return None;
+                return Err(unreadable());
             }
             let harness = chat
                 .harness
@@ -293,10 +368,10 @@ async fn fetch(
             result.push(Listed { harness, chat });
         }
         let Some(next) = next else {
-            return Some(result);
+            return Ok(result);
         };
         if next.is_empty() || !continuations.insert(next.clone()) {
-            return None;
+            return Err(unreadable());
         }
         after = Some(next);
     }

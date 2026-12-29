@@ -86,12 +86,21 @@ impl Snapshot {
 /// Prepare a snapshot, before an operation's first module-store write.
 /// Nothing to import is not an error and does not create a file.
 pub fn take(old_store_path: &Path, module_store: &ContextDb) -> Result<Option<Snapshot>, Refusal> {
+    take_for(old_store_path, module_store, false)
+}
+
+pub(super) fn take_for(
+    old_store_path: &Path,
+    module_store: &ContextDb,
+    move_sources: bool,
+) -> Result<Option<Snapshot>, Refusal> {
     let mut had_wal = false;
     let mut copied = Duration::ZERO;
     let read = old_store::read_once(
         old_store_path,
         module_store,
         &mut had_wal,
+        move_sources,
         |source, module_path| {
             let started = Instant::now();
             let snapshot = copy(source, module_path);
@@ -112,6 +121,31 @@ pub fn take(old_store_path: &Path, module_store: &ContextDb) -> Result<Option<Sn
     check(&snapshot.connection)?;
     let checked = started.elapsed();
     let started = Instant::now();
+    if move_sources {
+        check_table(&snapshot.connection, "session_projects")?;
+        // The upgrade may archive duplicate memories and replaces the old
+        // user-memory table. Keep the original identities and statuses for an
+        // account that starts from what the person actually had.
+        snapshot
+            .connection
+            .execute_batch(
+                "CREATE TABLE app_move_old_memories AS SELECT id,status,expires_at FROM memories;
+             CREATE UNIQUE INDEX app_move_old_memories_by_id ON app_move_old_memories(id);",
+            )
+            .map_err(backup_error)?;
+        let has_user: bool = snapshot.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='user_memories' AND type='table')",
+            [], |r| r.get(0),
+        ).map_err(backup_error)?;
+        snapshot
+            .connection
+            .execute_batch(if has_user {
+                "CREATE TABLE app_move_old_user_memories AS SELECT * FROM user_memories;"
+            } else {
+                "CREATE TABLE app_move_old_user_memories (id INTEGER, status TEXT);"
+            })
+            .map_err(backup_error)?;
+    }
     crate::context_migrations::upgrade_snapshot(&mut snapshot.connection, schema)
         .map_err(|error| unavailable(StoreUnavailableCause::MigrationFailed, error))?;
     tracing::info!(
