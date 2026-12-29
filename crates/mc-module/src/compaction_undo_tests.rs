@@ -606,6 +606,33 @@ async fn host_head_only_sends_additions_and_rejects_a_drop() {
     assert!(session.search_enabled());
     assert!(!session.search_mark().is_subagent);
 
+    let first_bytes = serde_json::to_vec(session.latest.as_ref().unwrap()).unwrap();
+    std::fs::write(dir.join("ARCHITECTURE.md"), "Cells store a violet seed.").unwrap();
+    session.notice(&client, &settings, sample(UNDO)).await;
+    let pressure = RideRequest::new(
+        vec![RideCause::OverLimit],
+        1_000,
+        session.conditions.clone(),
+    );
+    assert!(session.ride(&settings, &pressure).is_none());
+    assert_eq!(
+        serde_json::to_vec(session.latest.as_ref().unwrap()).unwrap(),
+        first_bytes
+    );
+    assert_eq!(offered_since(&client, before).len(), 1);
+
+    let prefix_change = RideRequest::new(
+        vec![RideCause::ModelChange],
+        1_000,
+        session.conditions.clone(),
+    );
+    let refreshed = session
+        .ride(&settings, &prefix_change)
+        .expect("the model already needs a new prefix");
+    let refreshed = serde_json::to_string(&refreshed).unwrap();
+    assert!(refreshed.contains("Cells store a violet seed."));
+    assert!(!refreshed.contains("Cells share their work."));
+
     session.take_management(Management::Managed);
     assert_eq!(session.summarized_through(), Some(18));
     drop(session);

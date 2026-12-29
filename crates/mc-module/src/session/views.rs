@@ -102,7 +102,7 @@ impl Session {
     /// window-budget signals land only what a notice would.
     fn ride_view(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
         if !self.management.managed() {
-            return None;
+            return self.ride_additive_head(settings, ride);
         }
         // No view is built on summaries a resume could not read again.
         if !self.summaries_ready() {
@@ -205,7 +205,10 @@ impl Session {
         if view.is_none() && media_ride.is_some() {
             self.media_texts = MediaTexts::Read;
         }
-        let view = view?;
+        self.accept_ride(view?)
+    }
+
+    pub(super) fn accept_ride(&mut self, view: View) -> Option<View> {
         // The size limit holds for a view in a ride's answer as for a pushed
         // one (compaction contract V5); an oversized one is answered as nothing.
         if self.refuse_oversized(&view) {
