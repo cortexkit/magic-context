@@ -360,6 +360,7 @@ fn build_manifest(
         // move's list with only the messages in use, to providers declaring
         // this (`Index::note_sealed_through`, `move_in::list`).
         cortexkit_role_compaction::COMPACTION_SEALED_HISTORY_PROVIDES.to_owned(),
+        cortexkit_role_compaction::COMPACTION_HOST_COMPACTED_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES.to_owned(),
         // Named readers honor the runner's caps and retry unanswered names.
         // The soft window-budget flag and ride cause are diagnostic only:
@@ -6438,6 +6439,7 @@ mod manifest_tests {
             "compaction-host-frame/v1",
             "compaction-signed-floor/v1",
             "compaction-sealed-history/v1",
+            "compaction-host-compacted/v1",
             "compaction-notes-tokens/v1",
             "compaction-limits/v1",
             "compaction-media-limits/v1",

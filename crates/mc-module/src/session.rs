@@ -91,6 +91,7 @@ pub struct Session {
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
+    host_compaction: Option<host_compaction::Boundary>,
     wrapup_retry: Option<wrapup_retry::Retry>,
     wrapup_timer_ready: bool,
     wrapup_ask_spend_limit: bool,
@@ -1484,6 +1485,7 @@ mod statement_order;
 
 mod clock_note;
 mod history_head;
+pub mod host_compaction;
 mod lifecycle;
 mod notices;
 mod numbers_unknown;

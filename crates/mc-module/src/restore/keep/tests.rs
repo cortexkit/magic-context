@@ -525,6 +525,7 @@ fn carried_waiting_wrapup_is_stopped_without_changing_the_applied_view() {
         until: 11,
         last_mid: "message-11".into(),
         switch: false,
+        host: false,
     });
     before.wrapup_retry = Some(Default::default());
     old.save(&key, &before).unwrap();

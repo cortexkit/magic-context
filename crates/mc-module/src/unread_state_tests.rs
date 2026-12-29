@@ -385,6 +385,7 @@ async fn a_stop_waits_for_the_state_it_has_to_change() {
             until: 4,
             last_mid: "c".into(),
             switch: false,
+            host: false,
         });
     })
     .await;
@@ -626,6 +627,7 @@ async fn a_stop_is_kept_when_the_jobs_it_waits_with_are_dropped() {
             until: 4,
             last_mid: "c".into(),
             switch: false,
+            host: false,
         });
     })
     .await;

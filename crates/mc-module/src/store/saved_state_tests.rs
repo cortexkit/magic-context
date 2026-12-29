@@ -27,6 +27,7 @@ fn state() -> Durable {
             until: 60,
             last_mid: "m59".into(),
             switch: false,
+            host: false,
         }),
         baseline: Some(Arc::new(Baseline {
             m0: "h".repeat(LONG).into(),

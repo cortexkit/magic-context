@@ -364,7 +364,7 @@ impl Session {
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
         // Once every summary is written, only the view is left to hand over.
-        let summary_missing = !self.switch_view_pending();
+        let summary_missing = !self.wrapup_handover_pending();
         let payer_paused = self.payer_pauses_wrapup(now);
         let Some(retry) = &mut self.wrapup_retry else {
             return;

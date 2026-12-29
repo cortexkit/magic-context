@@ -31,6 +31,7 @@ impl Session {
             build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,
+            host_compaction: None,
             wrapup_retry: None,
             wrapup_timer_ready: false,
             wrapup_ask_spend_limit: false,
@@ -646,6 +647,7 @@ impl Session {
             move_reply: None,
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
+            host_compaction: self.host_compaction.clone(),
             wrapup_retry: self.wrapup_retry.clone(),
             summarizer_status: self.summarizer_status.clone(),
             app: self.app.clone(),
@@ -705,6 +707,7 @@ impl Session {
         }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
+        self.host_compaction = durable.host_compaction;
         self.wrapup_retry = durable.wrapup_retry;
         if self.wrapup_target.is_some() && self.wrapup_retry.is_none() {
             self.stop_wrapup_retry();
@@ -1122,6 +1125,10 @@ impl Session {
             agent_id: self.agent_id.clone(),
         });
         self.seq = 0;
+        self.note_host_compaction(
+            request.host_compacted_through.as_ref(),
+            request.applied_view.as_ref(),
+        );
         self.note_transcript_growth(request.newest.as_ref());
         if self.waiting_for_adoption() {
             self.index_ready = false;
@@ -1215,6 +1222,7 @@ impl Session {
         self.debug_assert_cut_held();
         // The floor names an entry, so it is taken once the read holds it.
         self.take_signed_floor();
+        self.place_host_wrapup();
         // A process can stop after the runner changed an older tool result but
         // before the background dirty mark was committed. On Setup, reconcile
         // the raw entries loaded from the summary cut through the newest row,
@@ -1254,7 +1262,9 @@ impl Session {
         }
         // Empty transcripts still get a first view even when the runner
         // doesn't look for one during Setup.
-        if first_view
+        if self.host_handover_due() {
+            self.hand_over_host_view(client, settings).await;
+        } else if first_view
             || (request.newest.is_none() && self.features.summarizer && self.latest.is_none())
         {
             let (view, _) = self.build_now(client, settings).await;

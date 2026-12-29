@@ -26,6 +26,10 @@ pub struct Target {
     /// build ignores the member and ends the wrap-up without a view.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch: bool,
+    /// The host has already compacted this prefix. Its own summary stands
+    /// until a view catches up or the host withdraws the boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
 }
 
 impl Target {
@@ -275,6 +279,7 @@ impl Session {
             until,
             last_mid: last.mid.clone(),
             switch,
+            host: false,
         });
         let started_ms = crate::summary::account_wait::now_ms();
         self.wrapup_retry = Some(wrapup_retry::Retry::new(started_ms));
@@ -359,7 +364,7 @@ impl Session {
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }
-        if self.switch_view_pending() {
+        if self.wrapup_handover_pending() {
             return None;
         }
         let target = self.wrapup_target.as_ref()?;
@@ -462,7 +467,7 @@ impl Session {
         let Some(target) = self
             .wrapup_target
             .as_mut()
-            .filter(|target| target.until == until)
+            .filter(|target| target.until == until && !target.host)
         else {
             return false;
         };
@@ -513,7 +518,7 @@ impl Session {
         }
         // A harness switch's wrap-up ends only once its view was handed over
         // ([`Session::hand_over_switch_view`]).
-        if from >= target.until && !target.switch {
+        if from >= target.until && !target.switch && !target.host {
             let ending = Ending::Finished {
                 through_message_id: target.last_mid.clone(),
             };
@@ -580,7 +585,7 @@ impl Session {
         self.advance_wrapup(false, now);
         // Everything it was to summarize is summarized, so a cut past its
         // last message is no change of history.
-        if self.switch_view_pending() {
+        if self.wrapup_handover_pending() {
             return;
         }
         if self.index_ready

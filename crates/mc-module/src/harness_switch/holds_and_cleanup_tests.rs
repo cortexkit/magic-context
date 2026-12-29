@@ -509,6 +509,7 @@ async fn a_saved_wrapup_target_of_the_old_chat_does_not_move() {
         until: 7,
         last_mid: "oc-6".into(),
         switch: false,
+        host: false,
     });
     store.save(&source(), &durable).unwrap();
     assert_eq!(

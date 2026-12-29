@@ -193,6 +193,7 @@ async fn a_chat_with_work_of_its_own_does_not_rest_on_its_saved_state() {
         until: 2,
         last_mid: "old".into(),
         switch: false,
+        host: false,
     });
     assert!(!session.rests_on_saved_state(), "a \"Summarize history\"");
     session.wrapup_target = None;

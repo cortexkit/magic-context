@@ -168,6 +168,7 @@ mod cold_stop_tests {
                         until: 26,
                         last_mid: "m25".into(),
                         switch: false,
+                        host: false,
                     }),
                     summarizer_status: Some(saved.clone()),
                     // Only the replica knows about this wait, not the checkpoint.

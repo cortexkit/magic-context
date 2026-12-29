@@ -182,6 +182,7 @@ fn seed_chat(store: &Store, name: &str, wrapup: bool) -> SessionRef {
             until: 11,
             last_mid: "m10".into(),
             switch: false,
+            host: false,
         });
         state.wrapup_retry = Some(Default::default());
         state.summarizer_status = Some(Saved {

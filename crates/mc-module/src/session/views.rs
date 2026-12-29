@@ -602,6 +602,9 @@ impl Session {
         // build no view the runner may take: each would cut where the
         // summaries end, before the floor. A `ctx_keep` this pass carried
         // waits for a view that can land it.
+        if self.short_of_host_floor() {
+            return (None, 0);
+        }
         if self.short_of_move_floor() {
             self.hold_below_move_floor("a cut where the summaries end");
             return (None, 0);
@@ -1279,6 +1282,10 @@ impl Session {
                     return Sealed::Done(None);
                 }
                 self.release_numbers_floor_hold();
+                if !self.view_reaches_host_floor(&view) {
+                    self.discard_held_view();
+                    return Sealed::Done(None);
+                }
                 self.version = version;
                 let dropped = view_builder::dropped_at(&view.edits, version);
                 covered.extend(

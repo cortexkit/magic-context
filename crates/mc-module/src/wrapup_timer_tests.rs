@@ -643,6 +643,7 @@ async fn summarizer_setup_recovers_a_legacy_target_from_remaining_work() {
             until,
             last_mid: last_mid.into(),
             switch: false,
+            host: false,
         });
         f.store.save(f.key(), &checkpoint).unwrap();
 

@@ -261,6 +261,7 @@ fn refusal_code(refusal: &ViewRefusal) -> &'static str {
         ViewRefusal::BadField { .. } => "bad_field",
         ViewRefusal::Conflict { .. } => "conflict",
         ViewRefusal::CutBeforeMove { .. } => "cut_before_move",
+        ViewRefusal::CutBeforeHostCompaction { .. } => "cut_before_host_compaction",
         ViewRefusal::CutBeforeNumbers { .. } => "cut_before_numbers",
         ViewRefusal::DuplicateInsert { .. } => "duplicate_insert",
         ViewRefusal::EditBeforeCut { .. } => "edit_before_cut",

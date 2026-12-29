@@ -133,6 +133,7 @@ fn saved_checkpoint() -> crate::store::Durable {
             until: 901,
             last_mid: "target".into(),
             switch: false,
+            host: false,
         }),
         wrapup_retry: Some({
             let mut retry = Retry::default();

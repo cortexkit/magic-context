@@ -293,7 +293,7 @@ impl Session {
         saved_view
     }
 
-    async fn publish_switch_view<C: RunnerClient>(
+    pub(super) async fn publish_switch_view<C: RunnerClient>(
         &mut self,
         client: &C,
         settings: &Settings,

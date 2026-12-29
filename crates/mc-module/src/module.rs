@@ -1842,8 +1842,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // its first Setup in this process follows an earlier
                             // process's first turn too. One this process set up
                             // before finds none unless a payer rest is waiting.
-                            if let Some(request) =
-                                existing.setup_follow(settings, &inner.stop_sessions).await
+                            if let Some(request) = existing
+                                .setup_follow(settings, &inner.stop_sessions)
+                                .await
+                                .or_else(|| existing.host_setup_summary(settings))
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
@@ -1898,8 +1900,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // A first turn an earlier module process sent for
                             // this session is followed now, before any pass
                             // could send its chunk again.
-                            if let Some(request) =
-                                fresh.setup_follow(settings, &inner.stop_sessions).await
+                            if let Some(request) = fresh
+                                .setup_follow(settings, &inner.stop_sessions)
+                                .await
+                                .or_else(|| fresh.host_setup_summary(settings))
                             {
                                 start_summary(&inner, own.clone(), request, &held_key);
                             }
@@ -2247,6 +2251,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     if session.switch_view_pending() {
                         marks_saved |=
                             switch_view::hand_over(&inner, &own, session, settings).await;
+                    } else if session.host_handover_due()
+                        && inner.journal.gate().check(&held_key).is_ok()
+                    {
+                        session
+                            .hand_over_host_view(inner.client.as_ref(), settings)
+                            .await;
                     }
                     session.settle_wrapup_status();
                     session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());

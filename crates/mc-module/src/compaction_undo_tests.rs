@@ -372,6 +372,49 @@ fn shows_second_summary(view: &View) -> bool {
         .contains(&format!("what happened through {}", mid(18)))
 }
 
+#[tokio::test]
+async fn host_compaction_blocks_a_short_cut_on_setup_and_ride_after_restart() {
+    let dir = scratch("host-compaction-short-cut");
+    let entries = transcript();
+    let (mut original, client, settings) = view_2_applied(&dir, entries.clone()).await;
+    let (_, _, route, _, _) = fixture();
+    let mut setup = setup_request(entries.last().unwrap(), None);
+    setup.host_compacted_through = Some(cursor(&entries[19]));
+    let before = client.offered.lock().unwrap().len();
+    original
+        .setup(&client, &settings, &route, &setup, original.features)
+        .await;
+    assert!(offered_since(&client, before).is_empty());
+    assert_eq!(original.wrapup_target.as_ref().unwrap().until, 21);
+    let saved = serde_json::to_vec(&original.durable()).unwrap();
+
+    let (mut restarted, _, _, _, _) = fixture();
+    restarted.db = original.db.clone();
+    restarted.load_summaries();
+    restarted.restore(serde_json::from_slice(&saved).unwrap());
+    assert!(restarted.wrapup_target.as_ref().unwrap().host);
+    assert_eq!(restarted.wrapup_target.as_ref().unwrap().until, 21);
+    restarted
+        .setup(&client, &settings, &route, &setup, original.features)
+        .await;
+    let ride = RideRequest::new(
+        vec![RideCause::ModelChange],
+        1_000,
+        restarted.conditions.clone(),
+    );
+    assert!(restarted.ride(&settings, &ride).is_none());
+    assert!(offered_since(&client, before).is_empty());
+
+    summary(restarted.db.as_ref().unwrap(), 3, 19, 20);
+    restarted.load_summaries();
+    restarted.hand_over_host_view(&client, &settings).await;
+    let offered = offered_since(&client, before);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(cut_through(&offered[0]), Some(mid(20).as_str()));
+    drop((original, restarted));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// After ck-mc restarted, the runner set up again having lost view 2: it
 /// applies no view, and a session past its host's compaction marker takes
 /// no step without one, so no notice may come. Setup builds and offers a

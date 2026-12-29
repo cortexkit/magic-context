@@ -23,7 +23,11 @@ impl Session {
         client: &C,
         view: View,
     ) -> (bool, Option<crate::store::Durable>) {
-        if self.suspended || self.transcript_behind.is_some() || self.refuse_oversized(&view) {
+        if self.suspended
+            || self.transcript_behind.is_some()
+            || !self.view_reaches_host_floor(&view)
+            || self.refuse_oversized(&view)
+        {
             crate::build_timing::saved("notice", &self.key, Some(view.version));
             return (false, None);
         }
@@ -52,7 +56,9 @@ impl Session {
                 return (true, Some(durable));
             }
             Ok(ApplyViewAnswer::Refused { refusal }) => {
-                if !self.take_move_refusal(client, view.version, &refusal).await {
+                if !matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. })
+                    && !self.take_move_refusal(client, view.version, &refusal).await
+                {
                     tracing::warn!(
                         session = %self.key.session,
                         view_version = %view.version,
@@ -135,6 +141,10 @@ impl Session {
             return;
         };
         let oldest = self.unconfirmed[0].view.version;
+        if !self.view_reaches_host_floor(&view) {
+            self.roll_back(oldest, false, None);
+            return;
+        }
         if self.agent_head_owner_changed() {
             self.roll_back(oldest, false, None);
             self.fold_due = true;
@@ -305,13 +315,15 @@ impl Session {
         // not the drops, and the next views wait for a summary through that
         // history instead of repeating it.
         let numbers = self.take_numbers_refusal(view.version, refusal);
+        let host_cut = matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. });
         let move_cut = matches!(refusal, ViewRefusal::CutBeforeMove { .. });
         // A refusal that names the part at fault blames only that part.
         self.roll_back(
             from,
-            !stale && !floor_at_fault && !numbers && !move_cut,
+            !stale && !floor_at_fault && !numbers && !move_cut && !host_cut,
             refusal_part(refusal),
         );
+        self.take_host_refusal(refusal);
         if floor_at_fault || move_cut {
             self.app_view_status(from, "refused");
         }
@@ -524,6 +536,9 @@ impl Session {
     }
 
     pub(super) fn diagnostic_view_refused(&self, version: u64, refusal: &ViewRefusal) {
+        if matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. }) {
+            return;
+        }
         if let Some(db) = &self.db {
             db.diagnostics.view_refused(&self.key, version, refusal);
         }
@@ -698,7 +713,10 @@ impl Session {
             }
             let floor_at_fault = kept.is_some()
                 || numbers.contains(version)
-                || matches!(refusal, ViewRefusal::CutBeforeMove { .. });
+                || matches!(
+                    refusal,
+                    ViewRefusal::CutBeforeMove { .. } | ViewRefusal::CutBeforeHostCompaction { .. }
+                );
             // FinalTurnRemoved depends on the newest entry; UnknownMessage
             // can follow a revert. Neither blames a drop when an accepted
             // view first loses that race. Only its immediate retry pays the

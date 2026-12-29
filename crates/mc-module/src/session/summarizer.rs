@@ -1767,7 +1767,7 @@ impl Session {
         // The last summary of a harness switch's wrap-up: the worker hands
         // over a fully rebuilt view right after this, and a view built here
         // would only be replaced by it.
-        if self.switch_view_pending() {
+        if self.switch_view_pending() || self.host_handover_due() {
             return continuation;
         }
         // The signed-thinking hold applies here as on a notice: the summary

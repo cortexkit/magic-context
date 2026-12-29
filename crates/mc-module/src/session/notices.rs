@@ -139,6 +139,23 @@ impl Session {
         self.warn_if_prompt_size_missing(&notice.entries);
         // What the runner says about the views it took comes first: a
         // rollback restores the state before the events below change it.
+        if standing == Standing::Current
+            && (notice.host_compacted_through.is_some()
+                || !notice.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::ViewRefused {
+                            refusal: ViewRefusal::CutBeforeHostCompaction { .. },
+                            ..
+                        }
+                    )
+                }))
+        {
+            self.note_host_compaction(
+                notice.host_compacted_through.as_ref(),
+                notice.applied_view.as_ref(),
+            );
+        }
         let mut refused = Vec::new();
         let mut latest_render_refusal = None;
         for event in &notice.events {
@@ -152,7 +169,9 @@ impl Session {
             // A runner can take a view and refuse it later, at the step it
             // would first serve it. Take its move floor even if the refused
             // view is no longer waiting for confirmation.
-            if !self.take_move_refusal(client, *version, refusal).await {
+            if !matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. })
+                && !self.take_move_refusal(client, *version, refusal).await
+            {
                 tracing::warn!(
                     session = %self.key.session,
                     view_version = %version,
@@ -166,6 +185,11 @@ impl Session {
         // this notice.
         let held = self.latest.as_ref().map(|view| view.version);
         self.settle_stated(stated, &refused, latest_render_refusal);
+        if standing == Standing::Current && notice.host_compacted_through.is_none() {
+            for (_, refusal) in &refused {
+                self.take_host_refusal(refusal);
+            }
+        }
         // A notice can repeat an older applied view while refusing a newer
         // one. Record its refusals after judging the applied view and before
         // any reoffer can return a new acceptance.
@@ -367,6 +391,7 @@ impl Session {
         self.debug_assert_cut_held();
         self.log_window_budget();
         self.take_signed_floor();
+        self.place_host_wrapup();
         // A view the runner applies that ck-mc does not expect (it lost one,
         // or restored an older one) is taken as ck-mc's own. After the read,
         // so the view's cut message is in the index.
@@ -416,7 +441,9 @@ impl Session {
         if self.render_failed.repair_pending {
             self.fold_due = true;
         }
-        let short_of_move_floor = self.short_of_move_floor() || self.short_of_numbers_floor();
+        let short_of_move_floor = self.short_of_move_floor()
+            || self.short_of_numbers_floor()
+            || self.short_of_host_floor();
         if let Some(kept) = self
             .ready_keep(true)
             .filter(|_| !short_of_move_floor)

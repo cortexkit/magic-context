@@ -196,6 +196,7 @@ async fn wrapup_preview_stales_on_summary_running_wait_or_pending_target_changes
                     until: 23,
                     last_mid: "m22".into(),
                     switch: false,
+                    host: false,
                 })
             }
             _ => session.summarizing = true,
