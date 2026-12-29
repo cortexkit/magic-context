@@ -1,0 +1,25 @@
+{
+  "request": {
+    "method": "commands.run",
+    "params": {
+      "args": {
+        "groups": "notes",
+        "review_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "caller": {
+        "admission": "operator_app",
+        "app": "desktop"
+      },
+      "id": "project_leftovers_delete",
+      "preview_version": "97270bdfdb49f252179f33dad34235f07933a689cf4a40fc83b047f9da8383aa",
+      "request_id": "sample-unmanaged",
+      "subject": {
+        "kind": "project",
+        "project_id": "pj-garden"
+      }
+    }
+  },
+  "response": {
+    "outcome": "project_exists"
+  }
+}

@@ -40,6 +40,11 @@ pub struct RegisteredRoots {
 }
 
 impl RegisteredRoots {
+    /// Also includes managed projects without an approved checkout.
+    pub fn contains_project(&self, project: &str) -> bool {
+        self.projects.contains_key(project)
+    }
+
     pub fn for_project(&self, project: &str) -> &[String] {
         self.projects.get(project).map_or(&[], Vec::as_slice)
     }

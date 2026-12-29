@@ -149,6 +149,7 @@ const NAMES_THE_TABLES: &[(&str, &str)] = &[
     ("search/message_row_map_cleanup.rs", "the clean-up reads stored names and asks chat_stored_at whose they are"),
     ("search/rerank.rs", "candidate texts, by StorageId"),
     ("search/sources.rs", "summary times, by StorageId"),
+    ("search/stretches.rs", "message times for a date filter, by StorageName"),
     ("search/summary_words.rs", "summary dates, by StorageId"),
     ("search/summary_words_measurement.rs", "tests only: seeds both synthetic stores"),
     ("search/lab.rs", "the project-wide search, by StorageName"),

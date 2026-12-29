@@ -68,27 +68,43 @@ pub(super) trait Unmanaged: Send + Sync {
 
 type CatalogReply = Option<Result<Vec<u8>, EntorhinalRefusal>>;
 
+enum CallError {
+    Malformed(serde_json::Error),
+    Refused(EntorhinalRefusal),
+    Unavailable,
+}
+
+impl From<CallError> for Refusal {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Malformed(error) => super::internal(error),
+            CallError::Refused(error) => Refusal::new(&error.code, &error.message, error.detail),
+            CallError::Unavailable => Refusal::new(
+                "not_ready",
+                "The project service is not available yet.",
+                None,
+            ),
+        }
+    }
+}
+
 async fn call<T: serde::de::DeserializeOwned, F: Future<Output = CatalogReply>>(
     send: impl FnOnce(Vec<u8>) -> F,
     method: &str,
     params: Value,
-) -> Result<T, Refusal> {
+) -> Result<T, CallError> {
     #[derive(Deserialize)]
     struct Reply<T> {
         result: T,
     }
     let bytes = serde_json::to_vec(&json!({"method": method, "params": params}))
-        .map_err(super::internal)?;
+        .map_err(CallError::Malformed)?;
     match send(bytes).await {
         Some(Ok(bytes)) => serde_json::from_slice::<Reply<T>>(&bytes)
             .map(|reply| reply.result)
-            .map_err(super::internal),
-        Some(Err(error)) => Err(Refusal::new(&error.code, &error.message, error.detail)),
-        None => Err(Refusal::new(
-            "not_ready",
-            "The project service is not available yet.",
-            None,
-        )),
+            .map_err(CallError::Malformed),
+        Some(Err(error)) => Err(CallError::Refused(error)),
+        None => Err(CallError::Unavailable),
     }
 }
 
@@ -96,19 +112,54 @@ pub(super) async fn ensure<F: Future<Output = CatalogReply>>(
     path: &str,
     send: impl FnOnce(Vec<u8>) -> F,
 ) -> Result<Ensured, Refusal> {
-    call(send, "project.ensure_unmanaged", json!({"path": path})).await
+    Ok(call(send, "project.ensure_unmanaged", json!({"path": path})).await?)
 }
 
 pub(super) async fn remove<F: Future<Output = CatalogReply>>(
     projects: &[String],
     send: impl FnOnce(Vec<u8>) -> F,
 ) -> Result<Removed, Refusal> {
-    call(
+    Ok(call(
         send,
         "project.remove_unmanaged",
         json!({"project_ids": projects}),
     )
-    .await
+    .await?)
+}
+
+pub(crate) enum UnmanagedRoot {
+    Unmanaged(String),
+    NotUnmanaged,
+    Unknown,
+}
+
+pub(crate) async fn lookup_root(client: &impl RunnerClient, project: &str) -> UnmanagedRoot {
+    #[derive(Deserialize)]
+    struct Root {
+        project_id: String,
+        unmanaged: bool,
+        root: Option<String>,
+    }
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call::<Root, _>(
+            |body| client.catalog_call(body),
+            "project.unmanaged_root",
+            json!({"project_id": project}),
+        ),
+    )
+    .await;
+    match reply {
+        Ok(Ok(reply)) if reply.project_id == project => match (reply.unmanaged, reply.root) {
+            (true, Some(root)) if !root.is_empty() => UnmanagedRoot::Unmanaged(root),
+            (false, _) => UnmanagedRoot::NotUnmanaged,
+            _ => UnmanagedRoot::Unknown,
+        },
+        Ok(Err(CallError::Refused(error))) if error.code == "unknown_method" => {
+            UnmanagedRoot::NotUnmanaged
+        }
+        _ => UnmanagedRoot::Unknown,
+    }
 }
 
 #[async_trait::async_trait]

@@ -1,0 +1,46 @@
+{
+  "request": {
+    "method": "projects.list",
+    "params": {}
+  },
+  "response": {
+    "as_of_ms": 1800000000000,
+    "op": "projects.list",
+    "projects": [
+      {
+        "changed_at": 1700003690000,
+        "memories": {
+          "active": 5,
+          "archived": 2,
+          "permanent": 1
+        },
+        "notes": 10,
+        "project": "pj-sample"
+      },
+      {
+        "changed_at": 30,
+        "folder": "/home/maya/garden",
+        "memories": {
+          "active": 0,
+          "archived": 0,
+          "permanent": 0
+        },
+        "notes": 1,
+        "project": "pj-garden",
+        "unmanaged": true
+      },
+      {
+        "changed_at": 20,
+        "memories": {
+          "active": 0,
+          "archived": 0,
+          "permanent": 0
+        },
+        "notes": 1,
+        "project": "pj-removed"
+      }
+    ],
+    "schema": 1,
+    "unmanaged_unchecked": true
+  }
+}

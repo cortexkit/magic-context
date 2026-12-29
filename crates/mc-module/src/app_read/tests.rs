@@ -1961,7 +1961,7 @@ pub(super) fn without_read_causes(mut error: Value) -> Value {
 
 /// Compare `samples` with the files of `root` and their checksums, or write
 /// them there when `MC_REGENERATE_APP_READ_SAMPLES` is set.
-pub(super) fn check_samples(root: &std::path::Path, samples: BTreeMap<String, Vec<u8>>) {
+pub(crate) fn check_samples(root: &std::path::Path, samples: BTreeMap<String, Vec<u8>>) {
     let set = root.file_name().unwrap().to_string_lossy().into_owned();
     let mut root = root.to_owned();
     let output = std::env::var_os("MC_REGENERATE_APP_READ_SAMPLES");

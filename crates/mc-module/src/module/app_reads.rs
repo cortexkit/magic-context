@@ -1,6 +1,13 @@
 //! Reads for the apps and context readers: requests, watches, admission gates and checkpoints.
 
 use super::*;
+use crate::app_move::{lookup_root, UnmanagedRoot};
+use crate::memory_context::project_registry;
+use futures_util::{stream, StreamExt};
+use serde_json::json;
+
+const PROJECT_LIST_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+const PROJECT_LOOKUP_CONCURRENCY: usize = 8;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// App requests read an independent projection, never a session job.
@@ -39,6 +46,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.app_gate(&params)?;
             return Ok(result);
         }
+        if method == "projects.list" {
+            let mut result = self.inner.app_read.read(method, params).await?;
+            self.mark_unmanaged_projects(&mut result).await;
+            return Ok(result);
+        }
         if !matches!(method, "context.head" | "context.head_section") {
             return self.inner.app_read.read(method, params).await;
         }
@@ -54,6 +66,75 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .await
             }
             result => result,
+        }
+    }
+
+    async fn mark_unmanaged_projects(&self, result: &mut Value) {
+        let rows = result["projects"]
+            .as_array_mut()
+            .expect("projects.list returns a projects array");
+        if rows.is_empty() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + PROJECT_LIST_BUDGET;
+        let client = self.inner.client.clone();
+        let registry = match self
+            .inner
+            .dreamer
+            .as_ref()
+            .and_then(|e| e.registered_roots())
+        {
+            Some(registry) => registry,
+            // Before the first dreamer round (or with it disabled), ask on demand.
+            None => {
+                match tokio::time::timeout_at(deadline, project_registry::read(client.as_ref()))
+                    .await
+                {
+                    Ok(Ok(registry)) => Arc::new(registry),
+                    _ => {
+                        result["unmanaged_unchecked"] = json!(true);
+                        return;
+                    }
+                }
+            }
+        };
+        let unchecked: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let id = row["project"].as_str().expect("project row has an id");
+                (!registry.contains_project(id)).then(|| (index, id.to_owned()))
+            })
+            .collect();
+        let incomplete = {
+            let lookups = stream::iter(unchecked)
+                .map(|(index, id)| {
+                    let client = client.clone();
+                    async move { (index, lookup_root(client.as_ref(), &id).await) }
+                })
+                .buffer_unordered(PROJECT_LOOKUP_CONCURRENCY);
+            futures_util::pin_mut!(lookups);
+            let budget = tokio::time::sleep_until(deadline);
+            tokio::pin!(budget);
+            let mut incomplete = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut budget => break true,
+                    answer = lookups.next() => match answer {
+                        Some((index, UnmanagedRoot::Unmanaged(folder))) => {
+                            rows[index]["unmanaged"] = json!(true);
+                            rows[index]["folder"] = json!(folder);
+                        }
+                        Some((_, UnmanagedRoot::NotUnmanaged)) => {}
+                        Some((_, UnmanagedRoot::Unknown)) => incomplete = true,
+                        None => break incomplete,
+                    },
+                }
+            }
+        };
+        if incomplete {
+            result["unmanaged_unchecked"] = json!(true);
         }
     }
 
