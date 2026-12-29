@@ -12,8 +12,8 @@ import {
 	resolvePiOrdinalAlignment,
 } from "./pi-ordinal-alignment";
 import {
-	convertEntriesToRawMessagePage,
 	countPiRawMessages,
+	iterateEntriesToRawMessageRange,
 	outlineEntriesAsRawMessages,
 	readPiMessagesBefore,
 } from "./read-session-pi";
@@ -41,6 +41,19 @@ export function createPiIndexSource(
 	let current = false;
 	let ids: string[] | undefined;
 	let fallback = scheduledBranch;
+	let stream: Generator<RawMessage> | undefined;
+	let lastOrdinal = 0;
+	let lastId = "";
+	let pageLeadIn:
+		| { ordinal: number; id: string; previousId: string }
+		| undefined;
+	const reset = () => {
+		stream?.return(undefined);
+		stream = undefined;
+		lastOrdinal = 0;
+		lastId = "";
+		pageLeadIn = undefined;
+	};
 	const use = (branch: readonly unknown[] | undefined): boolean => {
 		if (!branch) return false;
 		const alignment = resolvePiOrdinalAlignment(db, sessionId, branch);
@@ -49,6 +62,7 @@ export function createPiIndexSource(
 		entries = branch;
 		offset = alignment.offset;
 		ids = undefined;
+		reset();
 		return true;
 	};
 	const refresh = (): boolean => {
@@ -59,6 +73,7 @@ export function createPiIndexSource(
 		prepare: async () => refresh() || use(fallback),
 		hasCurrentView: () => current,
 		discardReadView: () => {
+			reset();
 			entries = [];
 			ids = undefined;
 			fallback = undefined;
@@ -67,8 +82,55 @@ export function createPiIndexSource(
 			refresh();
 			return countPiRawMessages(entries, offset);
 		},
-		readPage: (_session, after, limit, watermark) =>
-			convertEntriesToRawMessagePage(entries, after, limit, watermark, offset),
+		readPage: (_session, after, limit, watermark) => {
+			const start = Math.max(0, Math.floor(after));
+			const end = Math.min(
+				Math.floor(watermark),
+				start + Math.max(1, Math.floor(limit)),
+			);
+			if (end <= start) {
+				reset();
+				return [];
+			}
+			// Keep the iterator between adjacent pages. A retry or non-adjacent
+			// read starts with the normal walk, including one row for its lead-in.
+			if (!stream || start !== lastOrdinal) {
+				reset();
+				stream = iterateEntriesToRawMessageRange(
+					entries,
+					Math.max(0, start - 1),
+					Number.POSITIVE_INFINITY,
+					Number.POSITIVE_INFINITY,
+					offset,
+				);
+				if (start > 0) {
+					const previous = stream.next().value;
+					if (!previous) {
+						reset();
+						return [];
+					}
+					lastOrdinal = previous.ordinal;
+					lastId = previous.id;
+				}
+			}
+			const previousId = lastId;
+			const page: RawMessage[] = [];
+			for (let ordinal = start + 1; ordinal <= end; ordinal++) {
+				const next = stream.next().value;
+				if (!next) {
+					reset();
+					break;
+				}
+				page.push(next);
+				lastOrdinal = next.ordinal;
+				lastId = next.id;
+			}
+			const first = page[0];
+			pageLeadIn = first
+				? { ordinal: first.ordinal, id: first.id, previousId }
+				: undefined;
+			return page;
+		},
 		// One walk over the branch serves every step that compares ids.
 		readIds: (_session, after, limit) => {
 			ids ??= outlineEntriesAsRawMessages(entries, offset).map(
@@ -76,8 +138,19 @@ export function createPiIndexSource(
 			);
 			return ids.slice(after, after + limit);
 		},
-		readBefore: (_session, message, distance) =>
-			readPiMessagesBefore(entries, message, distance),
+		readBefore: (_session, message, distance) => {
+			if (
+				distance === 1 &&
+				pageLeadIn?.ordinal === message.ordinal &&
+				pageLeadIn.id === message.id
+			) {
+				// Leading slots without a message ID cannot establish a predecessor.
+				if (!message.id || (!pageLeadIn.previousId && message.ordinal > 1))
+					return null;
+				return { previousId: pageLeadIn.previousId || undefined, between: [] };
+			}
+			return readPiMessagesBefore(entries, message, distance);
+		},
 		branchIds: () => {
 			const branch = readBranch() ?? fallback;
 			return (

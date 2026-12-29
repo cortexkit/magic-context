@@ -226,3 +226,104 @@ it("reads what is in front of a message as the whole branch folds it", () => {
 			}
 	}
 });
+
+it("walks consecutive index pages once without changing folded or missing ordinals", async () => {
+	const db = createTestDb();
+	try {
+		const offset = 3;
+		const branch = Array.from({ length: 60 }, (_, i) => [
+			{
+				type: "message",
+				id: `u-${i}`,
+				message: userMessage(`question ${i}`, i),
+			},
+			{
+				type: "message",
+				id: `t-${i}`,
+				message: {
+					role: "toolResult",
+					toolCallId: `call-${i}`,
+					content: [{ type: "text", text: `result ${i}` }],
+					timestamp: i,
+				},
+			},
+			{
+				type: "message",
+				id: `b-${i}`,
+				message: { role: "bashExecution", command: "ls", timestamp: i },
+			},
+			{
+				type: "message",
+				id: `a-${i}`,
+				message: assistantMessage(`answer ${i}`, i),
+			},
+		]).flat();
+		let visits = 0;
+		const counted = new Proxy(branch, {
+			get(target, key, receiver) {
+				if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+				return Reflect.get(target, key, receiver);
+			},
+		});
+		db.prepare(
+			`INSERT INTO compartments
+			 (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, created_at)
+			 VALUES (?, 0, ?, ?, 'u-0', 'a-0', 'summary', 'text', 1)`,
+		).run(sessionId, offset + 1, offset + 4);
+		const all = convertEntriesToRawMessages(branch, offset);
+		const source = createPiIndexSource(db, sessionId, () => counted);
+		expect(await source.prepare?.(sessionId)).toBe(true);
+		expect(source.getCount(sessionId)).toBe(all.length);
+		visits = 0;
+		for (let after = 0; after < all.length; ) {
+			const limit = after === 0 ? offset : 5;
+			const page = source.readPage(sessionId, after, limit, all.length);
+			expect(page).toEqual(all.slice(after, after + limit));
+			const first = page[0];
+			if (!first) throw new Error("missing first row of the page");
+			const leadIn = source.readBefore?.(sessionId, first, 1);
+			expect(leadIn?.previousId || "").toBe(all[after - 1]?.id ?? "");
+			expect(leadIn).toEqual(readPiMessagesBefore(branch, first, 1));
+			after += limit;
+		}
+		expect(visits).toBe(branch.length);
+	} finally {
+		db.close();
+	}
+});
+
+it("restarts the walk on a repeated page, a gap, or a refreshed branch", async () => {
+	const db = createTestDb();
+	try {
+		let entries = branchOf("a", "b", "c", "d", "e", "f");
+		const source = createPiIndexSource(db, sessionId, () => entries);
+		expect(await source.prepare?.(sessionId)).toBe(true);
+		const page = (after: number) => {
+			const first = source.readPage(sessionId, after, 1, 6)[0];
+			if (!first) throw new Error("missing first row of the page");
+			return first;
+		};
+		expect(page(1).id).toBe("b");
+		expect(page(1).id).toBe("b");
+		const afterGap = page(4);
+		expect(afterGap.id).toBe("e");
+		expect(source.readBefore?.(sessionId, afterGap, 1)?.previousId).toBe("d");
+		entries = branchOf("aa", "bb", "cc", "dd", "ee", "ff");
+		source.getCount(sessionId);
+		const afterRefresh = page(5);
+		expect(afterRefresh.id).toBe("ff");
+		expect(source.readBefore?.(sessionId, afterRefresh, 1)?.previousId).toBe(
+			"ee",
+		);
+		expect(source.readBefore?.(sessionId, afterRefresh, 2)).toEqual({
+			previousId: "dd",
+			between: convertEntriesToRawMessages(entries).slice(4, 5),
+		});
+		expect(
+			source.readBefore?.(sessionId, { ...afterRefresh, id: "f" }, 1),
+		).toBeNull();
+		expect(source.readPage(sessionId, 6, 1, 6)).toEqual([]);
+	} finally {
+		db.close();
+	}
+});
