@@ -64,7 +64,6 @@ pub enum Ends {
     NoResult,
     /// Reading the run's result panics.
     Panics,
-    #[cfg(unix)]
     HeldResult(std::sync::Arc<tokio::sync::Notify>),
     /// The runner could not hand the prompt to its host, so no model ran.
     NeverRan,
@@ -306,9 +305,21 @@ impl Client {
         let sends = self.sends.lock().unwrap();
         sends
             .iter()
-            .map(|(child, _)| child.session.session.clone())
+            .map(|(child, _)| without_start(&child.session.session))
             .collect()
     }
+}
+
+/// A child's name without the start time of its run, which is the clock's.
+pub(crate) fn without_start(child: &str) -> String {
+    let Some((run, rest)) = child.split_once('.') else {
+        return child.to_owned();
+    };
+    let run = run.rsplit_once('-').filter(|(run, started)| {
+        run.ends_with(|last: char| last.is_ascii_digit())
+            && i64::from_str_radix(started, 16).is_ok()
+    });
+    run.map_or_else(|| child.to_owned(), |(run, _)| format!("{run}.{rest}"))
 }
 
 impl RunnerClient for Client {
@@ -669,7 +680,6 @@ impl RunnerClient for Client {
             Ends::Active => RunResult::new("run", states::ACTIVE),
             Ends::NoResult => std::future::pending().await,
             Ends::Panics => panic!("the words of a memory"),
-            #[cfg(unix)]
             Ends::HeldResult(entered) => {
                 entered.notify_one();
                 std::future::pending().await

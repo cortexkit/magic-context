@@ -892,7 +892,16 @@ pub mod tests {
         let client = Arc::new(client);
         let (outcome, _, error, _) = fixture.run(&client).await;
         assert_eq!(outcome, "lease_lost", "{error:?}");
-        assert_eq!(client.sends.lock().unwrap().len(), 1);
+        {
+            let sends = client.sends.lock().unwrap();
+            assert_eq!(sends.len(), 1);
+            let child = &sends[0].0.session.session;
+            let run_name = fixture
+                .db
+                .with_connection(|conn| store::runner_name(conn, "1"))
+                .unwrap();
+            assert_eq!(*child, format!("mc-dream:keeper-{run_name}-0:0.0"));
+        }
         let (receipts, verdicts, open) = fixture
             .db
             .with_connection(|conn| {

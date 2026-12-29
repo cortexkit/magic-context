@@ -9,7 +9,7 @@ use super::*;
 use crate::context_db::ContextDb;
 use crate::count::Counter;
 use crate::dreamer::engine::{Engine, Settings};
-use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, without_start, Client, Ends};
 use crate::memory_profile::{legacy_swe, FRAMES};
 use crate::memory_writes::normalized_hash;
 
@@ -1314,7 +1314,7 @@ pub async fn a_due_run_maps_each_memory_in_a_child_of_its_own_through_the_engine
     assert_eq!(
         sends
             .iter()
-            .map(|(child, _)| child.session.session.as_str())
+            .map(|(child, _)| without_start(&child.session.session))
             .collect::<Vec<_>>(),
         ["mc-dream:1.0:0.0", "mc-dream:1.1:0.0", "mc-dream:1.2:0.0"]
     );
@@ -1412,19 +1412,19 @@ async fn a_capped_child_answers_once_more_and_one_without_a_manifest_leaves_its_
     assert_eq!((outcome.as_str(), *proposed, *applied), ("applied", 2, 2));
     {
         let sends = ran.client.sends.lock().unwrap();
-        let sent: Vec<(&str, &str)> = sends
+        let sent: Vec<(String, &str)> = sends
             .iter()
             .map(|(child, request)| {
                 (
-                    child.session.session.as_str(),
+                    without_start(&child.session.session),
                     request.prompt.as_deref().unwrap(),
                 )
             })
             .collect();
         assert_eq!(sent.len(), 5);
         // The finalize message goes once to each capped child, in that child.
-        assert_eq!(sent[1], ("mc-dream:1.0:0.0", FINALIZE));
-        assert_eq!(sent[3], ("mc-dream:1.1:0.0", FINALIZE));
+        assert_eq!(sent[1], ("mc-dream:1.0:0.0".into(), FINALIZE));
+        assert_eq!(sent[3], ("mc-dream:1.1:0.0".into(), FINALIZE));
         assert_eq!(
             sent.iter()
                 .filter(|(_, prompt)| *prompt == FINALIZE)
@@ -1444,7 +1444,7 @@ async fn a_capped_child_answers_once_more_and_one_without_a_manifest_leaves_its_
     let (_, batches) = ran.record();
     assert_eq!(batches.as_array().unwrap().len(), 3);
     let skipped = batches[1]["skipped"].as_str().unwrap();
-    assert!(skipped.contains("mc-dream:1.1:0.0"), "{skipped}");
+    assert!(skipped.contains(".1:0.0"), "{skipped}");
     assert!(batches[0].get("skipped").is_none() && batches[2].get("skipped").is_none());
 }
 

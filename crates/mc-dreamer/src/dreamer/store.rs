@@ -539,8 +539,8 @@ pub fn due_at(conn: &Connection, owner: &OwnerKey, task: &str, at: i64) -> rusql
     .map(|changed| changed == 1)
 }
 
-/// A started run's record. Returns its id, which names its child sessions
-/// and the history rows it writes.
+/// A started run's record. Returns its id, which names the history rows it
+/// writes and, with its start time, its child sessions ([`runner_name`]).
 pub fn start_run(
     conn: &Connection,
     owner: &OwnerKey,
@@ -555,6 +555,21 @@ pub fn start_run(
         params![task, kind, owner.level, owner.owner_id, profile, now],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// What the runner knows a run by, in the names of its child sessions. The
+/// ids count on from an older value after a backup is restored, and a runner
+/// can still know the child of the run that had the same id before. The start
+/// time keeps the two apart.
+pub(super) fn runner_name(conn: &Connection, run: &str) -> rusqlite::Result<String> {
+    let started: Option<i64> = conn
+        .query_row(
+            "SELECT started_at FROM dream_task_runs WHERE id = CAST(?1 AS INTEGER)",
+            [run],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(started.map_or_else(|| run.to_owned(), |started| format!("{run}-{started:x}")))
 }
 
 /// Memory IDs whose requests the previous run could not send successfully.

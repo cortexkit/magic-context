@@ -2638,7 +2638,14 @@ impl Engine {
         // The pack that built these inputs may no longer be the one checked
         // for the project by the time routing admits a send.
         let authorize = self.batch_authority(due, carrier, authority.0, authority.1);
-        let name = run_id.to_string();
+        let name = match db.with_connection(|conn| store::runner_name(conn, &run_id.to_string())) {
+            Ok(name) => name,
+            Err(error) => {
+                end.outcome = "failed".into();
+                end.error = Some(format!("reading the run's start: {error}"));
+                return;
+            }
+        };
         end.outcome = "nothing_to_do".into();
         let can_defer = matches!(
             demand.kind,

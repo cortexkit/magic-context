@@ -654,3 +654,21 @@ fn a_run_cannot_journal_a_role_a_later_run_already_acts_for() {
     );
     assert_eq!(newest_lease(&conn, LEASE_ROLE).unwrap(), Some((later, 4)));
 }
+
+#[test]
+fn a_run_after_a_restore_takes_no_name_that_a_runner_may_still_know() {
+    let conn = ContextDb::fresh_in_memory();
+    let owner = OwnerKey::project("p");
+    let start = |at| start_run(&conn, &owner, "swe:verify", "verify", "swe", at).unwrap();
+    let name = |id: i64| runner_name(&conn, &id.to_string()).unwrap();
+    let lost = start(1_798_516_000_000);
+    let lost_name = name(lost);
+    assert_eq!(lost_name, name(lost), "a run keeps its name");
+
+    // The backup knows neither the run nor how far the ids had counted.
+    conn.execute_batch("DELETE FROM dream_task_runs; DELETE FROM sqlite_sequence")
+        .unwrap();
+    let next = start(1_798_516_000_001);
+    assert_eq!(next, lost);
+    assert_ne!(name(next), lost_name);
+}

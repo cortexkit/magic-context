@@ -457,7 +457,11 @@ pub(super) async fn run_session_with<C: RunnerClient + Router>(
         deadline,
         deadline_ms,
     };
-    let wire_run = format!("keeper-{}-{}", session.key.run, session.key.index);
+    let run_name = session
+        .db
+        .with_connection(|conn| crate::dreamer::store::runner_name(conn, &session.key.run))
+        .map_err(display)?;
+    let wire_run = format!("keeper-{run_name}-{}", session.key.index);
     let purpose = crate::attribution::Purpose::dream(KIND, Some(&session.pass.project));
     let job = TaskRun {
         demand: routing::DREAM_DEMANDS

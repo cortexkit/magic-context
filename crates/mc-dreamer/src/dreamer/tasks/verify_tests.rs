@@ -9,7 +9,7 @@ use crate::context_db::ContextDb;
 use crate::context_migrations::frozen_category_id;
 use crate::dreamer::checkout::tests::Repo;
 use crate::dreamer::engine::{Engine, Settings};
-use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, Client, Ends};
+use crate::dreamer::run::tests::{dispatch_fence::DispatchFence, without_start, Client, Ends};
 use crate::memory_profile::{legacy_swe, Profile};
 use crate::memory_writes::normalized_hash;
 
@@ -789,7 +789,7 @@ impl Ran {
             .iter()
             .map(|(child, request)| {
                 (
-                    child.session.session.clone(),
+                    without_start(&child.session.session),
                     request.prompt.clone().unwrap_or_default(),
                 )
             })
@@ -1069,11 +1069,18 @@ async fn a_broad_run_goes_through_the_engine_and_writes_what_the_reply_decides()
             "mc-dream:1.1:0.0"
         ]
     );
+    for (child, _) in ran.client.sends.lock().unwrap().iter() {
+        let child = &child.session.session;
+        assert_ne!(*child, without_start(child), "the run's start is missing");
+    }
     // One description of the reader's provider serves the whole run.
     assert_eq!(*ran.client.described.lock().unwrap(), ["aft"]);
     {
         let sends = ran.client.sends.lock().unwrap();
-        assert_eq!(sends[1].1.send_id, "mc-dream:1.0:0.0:reformat");
+        assert_eq!(
+            without_start(&sends[1].1.send_id),
+            "mc-dream:1.0:0.0:reformat"
+        );
         let (child, request) = &sends[2];
         assert_eq!(child.project_root.as_deref(), Some(ran.root.as_str()));
         let plan = request.plan.as_ref().expect("a plan");
@@ -1172,7 +1179,7 @@ async fn a_capped_child_answers_once_more_and_one_without_a_manifest_counts_as_a
     assert_eq!(ran.checked(3).1.as_deref(), Some("confirmed"));
     // The skipped message is recorded with the run, with why.
     let skipped = batches[1]["skipped"].as_str().unwrap();
-    assert!(skipped.contains("mc-dream:1.1:0.0"), "{skipped}");
+    assert!(skipped.contains(".1:0.0"), "{skipped}");
     assert!(
         skipped.contains("verify manifest missing complete root element"),
         "{skipped}"
