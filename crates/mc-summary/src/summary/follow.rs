@@ -318,6 +318,23 @@ fn relist(db: &ContextDb, chat: Chat, stage: String) {
         .insert(chat, stage);
 }
 
+fn relist_resting(db: &ContextDb, chat: Chat, stage: String) {
+    // A failed write must not put an old send back in front of a new one.
+    let gates = gates().lock().expect("summary payer gates");
+    if matches!(
+        gates.get(&db.path).and_then(|chats| chats.get(&chat)),
+        Some((current, super::payer::Gate::Resting)) if *current == stage
+    ) {
+        at_start()
+            .lock()
+            .expect("first turns at start")
+            .entry(db.path.clone())
+            .or_default()
+            .entry(chat)
+            .or_insert(stage);
+    }
+}
+
 use crate::context_db::first_turn::validated;
 
 /// A first turn an earlier module process sent for this session, which this
@@ -573,15 +590,15 @@ fn inherited_matching(
     let Some(counted) = counted else {
         return stop_pending();
     };
-    counted
-        .inspect_err(|error| {
-            tracing::warn!(target: "mc_module::summary::follow",
-                session = %session.session,
-                %error,
-                "ck-mc: historian: counting a visit of a first turn failed"
-            );
-        })
-        .ok()?;
+    if let Err(error) = counted {
+        tracing::warn!(target: "mc_module::summary::follow",
+            session = %session.session,
+            %error,
+            "ck-mc: historian: counting a visit of a first turn failed"
+        );
+        relist_resting(db, chat, stage);
+        return None;
+    }
     Some(Inherited::Follow(Box::new(Follow {
         record,
         shape,

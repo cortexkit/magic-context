@@ -64,6 +64,66 @@ async fn payer_scope_end_uses_the_original_unscoped_result_once() {
 }
 
 #[tokio::test]
+async fn payer_rest_can_be_woken_after_a_busy_visit_write() {
+    let (_dir, db) = store();
+    let job = job();
+    let mut runner = Runner::new(End::ScopeEnded);
+    runner.linked = true;
+    assert!(matches!(
+        run::run(&runner, Some(&db), &job).await,
+        Err(SummaryError::Payer(Exit::Unreachable { .. }))
+    ));
+    let blocker = rusqlite::Connection::open(&db.path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(following(&db, &job).is_none());
+    blocker.execute_batch("ROLLBACK").unwrap();
+    *runner.end.lock().unwrap() = End::Completed;
+    assert_eq!(payer_gate(&db, &job.session), Some(Gate::Resting));
+    assert_eq!(states_of(&db), ["dispatched"]);
+    let next = following(&db, &job).expect("the parked send should still be listed");
+    assert!(run::run(&runner, Some(&db), &next).await.unwrap().is_some());
+    assert_eq!(runner.sends(), 1);
+}
+
+#[test]
+fn payer_failed_visit_cannot_relist_a_stage_that_lost_the_gate() {
+    use super::super::{at_start, chat_of, gates, relist_resting};
+    let (_dir, db) = store();
+    let chat = chat_of(&job().session);
+    for (stage, gate) in [("new", Gate::Resting), ("old", Gate::Setup)] {
+        gates()
+            .lock()
+            .unwrap()
+            .entry(db.path.clone())
+            .or_default()
+            .insert(chat.clone(), (stage.to_owned(), gate));
+        relist_resting(&db, chat.clone(), "old".to_owned());
+        assert!(at_start()
+            .lock()
+            .unwrap()
+            .get(&db.path)
+            .and_then(|chats| chats.get(&chat))
+            .is_none());
+    }
+}
+
+#[test]
+fn payer_failed_visit_cannot_overwrite_a_listed_send() {
+    use super::super::{chat_of, gates, relist, relist_resting, take_listed};
+    let (_dir, db) = store();
+    let chat = chat_of(&job().session);
+    gates()
+        .lock()
+        .unwrap()
+        .entry(db.path.clone())
+        .or_default()
+        .insert(chat.clone(), ("old".to_owned(), Gate::Resting));
+    relist(&db, chat.clone(), "new".to_owned());
+    relist_resting(&db, chat.clone(), "old".to_owned());
+    assert_eq!(take_listed(&db, &chat).as_deref(), Some("new"));
+}
+
+#[tokio::test]
 async fn payer_scope_ended_result_is_special_only_for_a_linked_child() {
     for linked in [false, true] {
         let (_dir, db) = store();
