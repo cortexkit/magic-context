@@ -1,10 +1,11 @@
-use rusqlite::{named_params, OptionalExtension, TransactionBehavior};
+use rusqlite::{named_params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
 use mc_base::storage_values::bind_unsigned;
 
 use super::super::HistoryStretch;
 use super::child::{Text, WriteOutcome};
+use super::local;
 
 const FIRST_RETRY_MS: i64 = 5 * 60 * 1_000;
 const MAX_RETRY_MS: i64 = 6 * 60 * 60 * 1_000;
@@ -18,7 +19,7 @@ const REWRITE_ATTEMPT_LIMIT: i64 = 6;
 /// selection and a send every five minutes for hours.
 pub const FIRST_UNDELIVERED_RETRY_MS: i64 = FIRST_RETRY_MS;
 pub const MAX_UNDELIVERED_RETRY_MS: i64 = 60 * 60 * 1_000;
-const PAYER_ABANDONED: i64 = i64::MAX;
+pub(in crate::summary::stretch) const PAYER_ABANDONED: i64 = i64::MAX;
 const PAYER_SETUP: i64 = i64::MAX - 1;
 
 type SetupHolds = std::collections::HashSet<(std::path::PathBuf, String, String)>;
@@ -37,12 +38,9 @@ pub enum Selection<'a> {
 pub fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Selection<'_> {
     // First writes fill gaps in the printable history. Even a first write
     // in backoff takes priority over replacing a text the session can read.
-    if let Some(stretch) = run
-        .iter()
-        .find(|stretch| !stretch.has_text() && stretch.next_attempt_at != Some(PAYER_ABANDONED))
-    {
+    if let Some(stretch) = run.iter().find(|stretch| !stretch.has_text()) {
         return match stretch.next_attempt_at {
-            Some(PAYER_SETUP) => Selection::Empty,
+            Some(PAYER_ABANDONED | PAYER_SETUP) => Selection::Empty,
             Some(at) if at > now => Selection::Wait(at),
             _ => Selection::Due(stretch),
         };
@@ -72,6 +70,82 @@ pub enum Saved {
     Refused,
     FirstWrite,
     Rewrite,
+}
+
+fn write_text(conn: &Connection, rowid: i64, text: &Text, now: i64) -> rusqlite::Result<usize> {
+    let Text {
+        forms,
+        form_tokens,
+        model,
+    } = text;
+    conn.execute(
+        "UPDATE history_stretches SET p1 = :p1, p2 = :p2, p3 = :p3, p4 = :p4,
+            p1_tokens = :t1, p2_tokens = :t2, p3_tokens = :t3, p4_tokens = :t4,
+            model = :model, written_at = :now, attempts = 0, next_attempt_at = NULL
+         WHERE rowid = :rowid",
+        named_params! {
+            ":rowid": rowid,
+            ":p1": forms[0], ":p2": forms[1], ":p3": forms[2], ":p4": forms[3],
+            ":t1": form_tokens[0].map(bind_unsigned).transpose()?,
+            ":t2": form_tokens[1].map(bind_unsigned).transpose()?,
+            ":t3": form_tokens[2].map(bind_unsigned).transpose()?,
+            ":t4": form_tokens[3].map(bind_unsigned).transpose()?,
+            ":model": model, ":now": now,
+        },
+    )
+}
+
+fn write_local(
+    conn: &Connection,
+    rowid: i64,
+    harness: &str,
+    session: &str,
+    sent: &HistoryStretch,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let rows = super::super::summaries(
+        conn,
+        harness,
+        session,
+        sent.first_sequence,
+        sent.last_sequence,
+    )?;
+    if rows.is_empty() || !sent.matches_input(&rows) {
+        return Ok(0);
+    }
+    write_text(conn, rowid, &local::text(&rows), now)
+}
+
+/// Fill previously abandoned first writes. Already printable stretches
+/// keep their stored text, including rewrites whose answer was lost.
+pub(in crate::summary::stretch) fn backfill_abandoned(
+    conn: &Connection,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let rows = conn
+        .prepare(
+            "SELECT rowid, harness, session_id, first_sequence, last_sequence, input_fingerprint
+           FROM history_stretches WHERE next_attempt_at = ?1
+            AND (p4 IS NULL OR (p1 IS NULL AND p2 IS NULL AND p3 IS NULL))",
+        )?
+        .query_map([PAYER_ABANDONED], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                HistoryStretch {
+                    first_sequence: row.get(3)?,
+                    last_sequence: row.get(4)?,
+                    input_fingerprint: row.get(5)?,
+                    ..HistoryStretch::default()
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (rowid, harness, session, sent) in rows {
+        write_local(conn, rowid, &harness, &session, &sent, now)?;
+    }
+    Ok(())
 }
 
 /// Store a write's result on the row it was written for, retrying a write
@@ -147,6 +221,9 @@ pub fn save(
         let Some((rowid, stored)) = stored else {
             return Ok((Saved::Refused, None));
         };
+        if stored.next_attempt_at == Some(PAYER_ABANDONED) {
+            return Ok((Saved::Refused, None));
+        }
         let saved = if !stored.has_text() {
             Saved::FirstWrite
         } else if db.stretch_rewrites_allowed() && stored.rewrite_pending() {
@@ -160,25 +237,7 @@ pub fn save(
             && attempts >= REWRITE_ATTEMPT_LIMIT)
             .then_some((sent.stretch_index, attempts));
         let changed = match outcome {
-            WriteOutcome::Written(Text {
-                forms,
-                form_tokens,
-                model,
-            }) => tx.execute(
-                "UPDATE history_stretches SET p1 = :p1, p2 = :p2, p3 = :p3, p4 = :p4,
-                    p1_tokens = :t1, p2_tokens = :t2, p3_tokens = :t3, p4_tokens = :t4,
-                    model = :model, written_at = :now, attempts = 0, next_attempt_at = NULL
-                 WHERE rowid = :rowid",
-                named_params! {
-                    ":rowid": rowid,
-                    ":p1": forms[0], ":p2": forms[1], ":p3": forms[2], ":p4": forms[3],
-                    ":t1": form_tokens[0].map(bind_unsigned).transpose()?,
-                    ":t2": form_tokens[1].map(bind_unsigned).transpose()?,
-                    ":t3": form_tokens[2].map(bind_unsigned).transpose()?,
-                    ":t4": form_tokens[3].map(bind_unsigned).transpose()?,
-                    ":model": model, ":now": now,
-                },
-            )?,
+            WriteOutcome::Written(text) => write_text(&tx, rowid, text, now)?,
             _ if exhausted.is_some() => tx.execute(
                 "UPDATE history_stretches SET attempts = 0, next_attempt_at = NULL WHERE rowid = ?1",
                 [rowid],
@@ -189,9 +248,26 @@ pub fn save(
                     ":rowid": rowid, ":until": until_ms,
                 },
             )?,
-            WriteOutcome::PayerAbandoned | WriteOutcome::PayerSetup => tx.execute(
+            WriteOutcome::PayerAbandoned => {
+                let written = if saved == Saved::FirstWrite {
+                    write_local(&tx, rowid, harness, session, sent, now)?
+                } else {
+                    0
+                };
+                if written != 0 {
+                    written
+                } else {
+                    // Keep the no-resend mark if the inputs have changed, or
+                    // if a rewrite was replacing an already printable text.
+                    tx.execute(
+                        "UPDATE history_stretches SET next_attempt_at = ?2 WHERE rowid = ?1",
+                        (rowid, PAYER_ABANDONED),
+                    )?
+                }
+            }
+            WriteOutcome::PayerSetup => tx.execute(
                 "UPDATE history_stretches SET next_attempt_at = ?2 WHERE rowid = ?1",
-                rusqlite::params![rowid, if matches!(outcome, WriteOutcome::PayerSetup) { PAYER_SETUP } else { PAYER_ABANDONED }],
+                (rowid, PAYER_SETUP),
             )?,
             outcome => {
                 let failed = outcome.charge_attempt();

@@ -5,6 +5,86 @@ use super::*;
 use crate::summary::stretch::print::Run;
 use crate::summary::validate::ValidatedCompartment;
 
+#[test]
+fn a_fold_can_print_later_stretches_after_a_lost_first_write() {
+    use super::super::child::{Text, WriteOutcome};
+    use super::super::store::commit;
+    use crate::summary::render::HistoryCounts;
+    use crate::summary::stretch::{history_stretches, print::render_fold};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = SessionRef::new("runner", "harness", "long");
+    let rows: Vec<_> = (1..=2000)
+        .map(|i| ValidatedCompartment {
+            sequence: i,
+            start_message: (i - 1) * 100 + 1,
+            end_message: i * 100,
+            start_message_id: format!("m{}", (i - 1) * 100 + 1),
+            end_message_id: format!("m{}", i * 100),
+            title: format!("Change {i}: indexing a new batch of documents"),
+            content: "The worker indexed the batch and saved it. ".repeat(36),
+            importance: Some(1),
+            p1: Some("The worker indexed the batch and saved it. ".repeat(36)),
+            p2: Some("The worker indexed the batch. ".repeat(24)),
+            p3: Some("Indexing succeeded. ".repeat(8)),
+            p4: Some("Indexed the batch.".into()),
+            episode_type: None,
+        })
+        .collect();
+    db.append_compartments(&owner.harness, &owner.session, &rows, 1)
+        .unwrap();
+    let plan = Plan {
+        model: "test/model".into(),
+        budget: 25000,
+        summaries: Summaries::default(),
+    };
+    let mut writes = 0;
+    while let Checked::Due { stretch, .. } = check(&db, &owner, &plan, 1).unwrap() {
+        writes += 1;
+        assert!(writes < 100);
+        let outcome = if writes == 1 {
+            assert_eq!(stretch.stretch_index, 1);
+            WriteOutcome::PayerAbandoned
+        } else {
+            assert_ne!(stretch.stretch_index, 1, "never repeat the abandoned write");
+            WriteOutcome::Written(Text {
+                forms: [
+                    Some("The worker indexed several batches in order.".into()),
+                    None,
+                    None,
+                    Some("Indexing succeeded.".into()),
+                ],
+                form_tokens: [Some(10), None, None, Some(4)],
+                model: "test/model".into(),
+            })
+        };
+        assert!(commit(&db, &owner.harness, &owner.session, &stretch, &outcome, 1).unwrap());
+    }
+    assert!(writes > 1, "the fixture owes later stretches");
+    let cuts = history_stretches(&db, &owner.harness, &owner.session).unwrap();
+    let summaries = stored(&db, &owner);
+    let counter = Counter::for_model(Some(&plan.model));
+    let run = Run::new(
+        &cuts,
+        &summaries,
+        plan.budget as f64,
+        counter,
+        plan.summaries.undated_counts(),
+        false,
+    )
+    .checked(&summaries);
+    let history = render_fold(&summaries, counter, &HistoryCounts::default(), run);
+    assert!(
+        history.printed_stretches.len() > 1,
+        "the fold can print past the abandoned write"
+    );
+    assert!(history
+        .block
+        .contains("These summaries were not summarized again."));
+    assert!(history.block.contains("1970-01-01"));
+}
+
 fn summary(sequence: u64) -> ValidatedCompartment {
     // About 4,500 tokens each: forty of them are far over the 25,000-token
     // budget used when the window is unknown.
@@ -62,6 +142,60 @@ fn seed(db: &ContextDb, owner: &SessionRef, summaries: usize, members: usize) {
         )
         .unwrap()
     });
+}
+
+#[test]
+fn startup_fills_legacy_abandonment_once_and_an_input_edit_replaces_it() {
+    use super::super::store::{oldest_owed, Selection, PAYER_ABANDONED};
+    use crate::summary::stretch::{history_stretches, mark_stretch_rewrites};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let owner = SessionRef::new("runner", "harness", "legacy");
+    seed(&db, &owner, 4, 2);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE history_stretches SET next_attempt_at = ?1",
+            [PAYER_ABANDONED],
+        )
+    })
+    .unwrap();
+    let cuts = history_stretches(&db, &owner.harness, &owner.session).unwrap();
+    let mut with_gap = cuts.clone();
+    with_gap.push(HistoryStretch::default());
+    assert!(matches!(oldest_owed(&with_gap, 2, true), Selection::Empty));
+
+    mark_stretch_rewrites(&db, 2).unwrap();
+    let saved = history_stretches(&db, &owner.harness, &owner.session).unwrap();
+    assert!(saved[0].has_text());
+    assert_eq!(saved[0].model.as_deref(), Some(super::super::local::SOURCE));
+    assert_eq!(saved[0].written_at, Some(2));
+    assert!(matches!(oldest_owed(&saved, 3, true), Selection::Empty));
+    drop(db);
+
+    let db = ContextDb::open(&path).unwrap();
+    mark_stretch_rewrites(&db, 3).unwrap();
+    assert_eq!(
+        history_stretches(&db, &owner.harness, &owner.session).unwrap(),
+        saved
+    );
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET title = 'Replacement' WHERE sequence = 1",
+            [],
+        )
+    })
+    .unwrap();
+    crate::summary::stretch::guard_history_stretch_fingerprints(
+        &db,
+        &owner.harness,
+        &owner.session,
+    )
+    .unwrap();
+    assert!(history_stretches(&db, &owner.harness, &owner.session)
+        .unwrap()
+        .is_empty());
 }
 
 /// With an unknown window (a history budget of 0) the writer and the

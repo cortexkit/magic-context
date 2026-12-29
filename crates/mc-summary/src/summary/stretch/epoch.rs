@@ -1,9 +1,11 @@
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_profile::STRETCH_PROMPT_EPOCH;
+
+use super::write::{local, store};
 
 enum StartupMark {
     FirstWritesOnly,
@@ -45,6 +47,7 @@ pub fn mark_stretch_rewrites(db: &ContextDb, now: i64) -> rusqlite::Result<usize
 
 fn mark(conn: &mut Connection, now: i64) -> rusqlite::Result<StartupMark> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    store::backfill_abandoned(&tx, now)?;
     let stored = tx
         .query_row(
             "SELECT value FROM context_store_meta WHERE key = 'stretch_prompt_epoch'",
@@ -60,19 +63,23 @@ fn mark(conn: &mut Connection, now: i64) -> rusqlite::Result<StartupMark> {
             value = ?preview,
             "ck-mc: invalid history stretch prompt epoch; rewriting is off"
         );
+        tx.commit()?;
         return Ok(StartupMark::FirstWritesOnly);
     };
     if epoch > STRETCH_PROMPT_EPOCH {
+        tx.commit()?;
         return Ok(StartupMark::FirstWritesOnly);
     }
     if epoch == STRETCH_PROMPT_EPOCH {
+        tx.commit()?;
         return Ok(StartupMark::Current);
     }
     // Match HistoryStretch::has_text: a title alone is not printable.
     let count = tx.execute(
         "UPDATE history_stretches SET next_attempt_at = ?1, attempts = 0
-         WHERE p4 IS NOT NULL AND (p1 IS NOT NULL OR p2 IS NOT NULL OR p3 IS NOT NULL)",
-        [now],
+         WHERE p4 IS NOT NULL AND (p1 IS NOT NULL OR p2 IS NOT NULL OR p3 IS NOT NULL)
+           AND model IS NOT ?2 AND next_attempt_at IS NOT ?3",
+        params![now, local::SOURCE, store::PAYER_ABANDONED],
     )?;
     tx.execute(
         "INSERT INTO context_store_meta(key, value) VALUES ('stretch_prompt_epoch', ?1)

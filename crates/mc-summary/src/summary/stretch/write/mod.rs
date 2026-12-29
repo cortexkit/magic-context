@@ -1,6 +1,7 @@
 //! Produce and validate a stretch text without publishing a history view.
 
 pub mod child;
+pub(super) mod local;
 pub mod queue;
 pub mod reply;
 pub mod schedule;
