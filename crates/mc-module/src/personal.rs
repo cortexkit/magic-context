@@ -4,6 +4,8 @@ use cortexkit_role_compaction::read::SessionRef;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
+#[cfg(test)]
+mod guard_tests;
 pub(crate) mod projects;
 #[cfg(test)]
 pub(crate) mod tests;
