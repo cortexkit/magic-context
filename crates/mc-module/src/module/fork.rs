@@ -90,6 +90,12 @@ pub(super) async fn copy<C: RunnerClient>(
     else {
         return Err(Error::New("the provider holds no origin under this runner"));
     };
+    let same_project = saved
+        .setup_scope
+        .as_ref()
+        .and_then(|scope| scope.project.as_ref())
+        .zip(route.project.as_ref())
+        .is_some_and(|(source, target)| source.id == target.id);
     let ordinal = fork.through.ordinal;
     let Some(previous) = ordinal.checked_sub(1) else {
         return Err(Error::New("the shared boundary has no entry"));
@@ -122,7 +128,9 @@ pub(super) async fn copy<C: RunnerClient>(
             && view.verify()
     });
     let rows = db
-        .with_connection(|conn| fork_rows::Rows::read(conn, &origin, key, ordinal, &mids))
+        .with_connection(|conn| {
+            fork_rows::Rows::read(conn, &origin, key, ordinal, &mids, same_project)
+        })
         .map_err(Error::Wait)?;
     // The rows say nothing about when the transcript they summarize was read.
     if !boundary_holds(inner.client.as_ref(), &origin, previous, fork).await? {
@@ -137,6 +145,7 @@ pub(super) async fn copy<C: RunnerClient>(
         ordinal,
         &rows.summary_sequences(),
         rows.summarized_through(),
+        same_project,
     );
     let longest_write = rows.write(db, key).map_err(Error::Wait)?;
     // A restart before this save leaves only the marked rows. The next
@@ -230,6 +239,7 @@ fn prepare_state(
     through: u64,
     sequences: &std::collections::BTreeSet<i64>,
     summarized_through: Option<u64>,
+    same_project: bool,
 ) -> crate::store::Durable {
     let mapped: HashMap<_, _> = mids
         .values()
@@ -251,7 +261,10 @@ fn prepare_state(
         Some(offer) => (offer.fork_prior_baseline(), offer.move_prior_cut()),
         None => (saved.baseline.as_ref(), saved.cut),
     };
-    let frozen = view.is_some()
+    // The origin view's inserted history head includes project documents
+    // and memories. Reuse those bytes only when the project ID matches.
+    let frozen = same_project
+        && view.is_some()
         && cut.is_none_or(|mid| mapped.contains_key(mid))
         && recorded_cut.is_none_or(|cut| cut <= through)
         && baseline.is_none_or(|base| {
@@ -274,7 +287,7 @@ fn prepare_state(
             EditOp::Insert {
                 at: InsertAt::Before(mid),
                 ..
-            } => mid,
+            } if same_project => mid,
             EditOp::Cut { through } if frozen => through,
             EditOp::Insert {
                 at: InsertAt::Start,

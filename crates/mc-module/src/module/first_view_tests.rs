@@ -8,7 +8,10 @@ use cortexkit_role_compaction::{
     read::{Cursor, Entry, Head, ReadPage, ReadRequest, Role, Select},
     rules::{EditCost, ProviderRules, SignedParts},
     setup::ModelRef,
-    view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest},
+    view::{
+        AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest, Edit, EditOp, InsertAt,
+        InsertedMessage,
+    },
 };
 use cortexkit_role_llm_runner::{
     run::{RunResult, RunResultRequest},
@@ -32,6 +35,7 @@ struct Client {
     hold_read: Option<Hold>,
     hold_media: Option<Hold>,
     fork_entry_reads: Option<Mutex<ForkEntryReads>>,
+    fork_origin_view: Mutex<Option<View>>,
 }
 
 type ForkEntryReads = Vec<(&'static str, u64, usize)>;
@@ -158,8 +162,12 @@ impl RunnerClient for Client {
         Ok(ApplyViewAnswer::Accepted)
     }
 
-    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
-        Ok(AppliedViewAnswer::new())
+    async fn applied_view(&self, key: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        let mut answer = AppliedViewAnswer::new();
+        if key.session == "fork-origin" {
+            answer.view = self.fork_origin_view.lock().unwrap().clone();
+        }
+        Ok(answer)
     }
 
     async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
@@ -371,6 +379,144 @@ impl Fixture {
         request.view_in_setup = Some(true);
         request
     }
+}
+
+const SOURCE_DOCS: &str = "Source project uploads to warehouse-alpha.";
+const SOURCE_MEMORY: &str = "Source project tests with cedar.";
+const TARGET_DOCS: &str = "Destination project uploads to warehouse-beta.";
+const TARGET_MEMORY: &str = "Destination project tests with willow.";
+
+async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i64) {
+    let (f, setup) = Fixture::with_fork_source();
+    let origin = f.route("fork-origin");
+    let mut target = f.route("fork");
+    let folder = f.dir.path().join("checkout");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("ARCHITECTURE.md"), TARGET_DOCS).unwrap();
+    target.project = project.map(|id| crate::route::Project {
+        id: id.into(),
+        root: folder.display().to_string(),
+    });
+    let store = f.module.inner.store.as_ref().unwrap();
+    let mut state = store.read_state(&origin.session).unwrap().unwrap();
+    state.setup_scope = Some(crate::store::SetupScope {
+        project: origin.project.clone(),
+        ..Default::default()
+    });
+    state.cut = Some(2);
+    store.save(&origin.session, &state).unwrap();
+
+    let source = View::seal(2, vec![
+        Edit::new(1, EditOp::Cut { through: "m2".into() }),
+        Edit::new(2, EditOp::Insert {
+            at: InsertAt::Start,
+            message: InsertedMessage::new("mc-m0", Role::User, vec![format!("<project-docs>\n{SOURCE_DOCS}\n</project-docs>\n{SOURCE_MEMORY}\nsummary text")]),
+        }),
+        Edit::new(2, EditOp::Insert {
+            at: InsertAt::Before("m3".into()),
+            message: InsertedMessage::new("origin-note", Role::User, vec!["Source project inline note".into()]),
+        }),
+    ]);
+    *f.client().fork_origin_view.lock().unwrap() = Some(source.clone());
+
+    let db = f.module.inner.db.as_ref().unwrap();
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                       first_seen_at, created_at, updated_at, last_seen_at) VALUES
+                      (1,'project','test-project','swe:project-rules','PROJECT_RULES',?1,'alpha',1,1,1,1),
+                      (2,'project','other-project','swe:project-rules','PROJECT_RULES',?2,'beta',1,1,1,1)",
+                      rusqlite::params![SOURCE_MEMORY, TARGET_MEMORY]).unwrap();
+        conn.execute_batch("INSERT INTO notes(session_id,harness,type,project_path,content,anchor_ordinal,created_at,updated_at) VALUES
+             ('fork-origin','mock','smart','test-project','Source project stored note',2,1,1),
+             ('fork-origin','mock','session',NULL,'Shared conversation note',2,1,1);
+             INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+              SELECT id, session_id, harness, 'test-project', 1, 2, 'shared', 'model', 1, zeroblob(4), 1 FROM compartments;").unwrap();
+    });
+    f.module.setup_ready(target.clone(), setup).await.unwrap();
+    f.module.idle_foreground(&target.session).await.unwrap();
+    let first = f
+        .client()
+        .offered
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| *key == target.session)
+        .unwrap()
+        .1
+        .clone();
+    let (notes, embeddings) = db.with_connection(|conn| {
+        let notes = conn
+            .prepare(
+                "SELECT content FROM notes WHERE session_id='fork' AND harness='mock' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let embeddings = conn
+            .query_row(
+                "SELECT count(*) FROM compartment_chunk_embeddings WHERE session_id='fork'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (notes, embeddings)
+    });
+    assert!(
+        first
+            .edits
+            .iter()
+            .any(|edit| matches!(&edit.op, EditOp::Cut {through} if through == "m2")),
+        "fork kept its copied history cut: {first:?}"
+    );
+    (source, first, notes, embeddings)
+}
+
+#[tokio::test]
+async fn a_fork_in_another_project_rebuilds_its_head_without_the_origins_project_context() {
+    let (_, first, notes, embeddings) = fork_project_view(Some("other-project")).await;
+    let head = serde_json::to_string(&first.edits).unwrap();
+    assert!(
+        !head.contains("Source project"),
+        "fork inherited foreign context: {head}"
+    );
+    assert!(head.contains(TARGET_DOCS), "{head}");
+    assert!(head.contains(TARGET_MEMORY), "{head}");
+    assert!(head.contains("summary text"), "{head}");
+    assert_eq!(notes, ["Shared conversation note"]);
+    assert_eq!(embeddings, 0);
+}
+
+#[tokio::test]
+async fn a_fork_in_the_same_project_keeps_the_head_bytes_even_in_another_folder() {
+    let (source, first, notes, embeddings) = fork_project_view(Some("test-project")).await;
+    let head = |view: &View| {
+        let inserts: Vec<_> = view
+            .edits
+            .iter()
+            .filter_map(|edit| matches!(&edit.op, EditOp::Insert { .. }).then_some(&edit.op))
+            .collect();
+        assert!(!inserts.is_empty());
+        serde_json::to_vec(&inserts).unwrap()
+    };
+    assert_eq!(head(&first), head(&source));
+    assert_eq!(notes, ["Shared conversation note"]);
+    assert_eq!(embeddings, 1);
+}
+
+#[tokio::test]
+async fn a_fork_without_a_project_keeps_shared_history_but_not_project_context() {
+    let (_, first, notes, embeddings) = fork_project_view(None).await;
+    let head = serde_json::to_string(&first.edits).unwrap();
+    assert!(
+        !head.contains("Source project"),
+        "fork inherited foreign context: {head}"
+    );
+    assert!(!head.contains("Destination project"), "{head}");
+    assert!(head.contains("summary text"), "{head}");
+    assert_eq!(notes, ["Shared conversation note"]);
+    assert_eq!(embeddings, 0);
 }
 
 #[tokio::test(start_paused = true)]

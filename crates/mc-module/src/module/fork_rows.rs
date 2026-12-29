@@ -215,11 +215,17 @@ impl Rows {
         destination: &SessionRef,
         through: u64,
         mids: &BTreeMap<u64, (String, String)>,
+        same_project: bool,
     ) -> Result<Self, String> {
         use rusqlite::types::Value;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut tables = Vec::new();
         for &name in TABLES {
+            // Embeddings are searched under the project that indexed them.
+            // The destination can index its copied summaries in its own project.
+            if name == "compartment_chunk_embeddings" && !same_project {
+                continue;
+            }
             let mut columns = tx
                 .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
                 .and_then(|mut s| {
@@ -241,7 +247,8 @@ impl Rows {
                 "history_stretches" => "row.last_message <= ?3 AND row.written_at IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM compartments c WHERE c.session_id=?1 AND c.harness=?2
                     AND c.sequence BETWEEN row.first_sequence AND row.last_sequence AND c.end_message > ?3)",
-                "notes" => "row.type='session' AND row.anchor_ordinal <= ?3",
+                "notes" if same_project => "row.type='session' AND row.anchor_ordinal <= ?3",
+                "notes" => "row.type='session' AND row.anchor_ordinal <= ?3 AND row.project_path IS NULL",
                 _ => unreachable!(),
             };
             let sql = format!("SELECT {cols} FROM {name} row WHERE row.session_id=?1 AND row.harness=?2 AND {eligible} ORDER BY row.rowid");
