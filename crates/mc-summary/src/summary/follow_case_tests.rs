@@ -397,6 +397,31 @@ async fn a_record_still_sending_is_closed_without_following_and_waits_for_new_hi
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_send_that_cannot_be_closed_at_the_start_leaves_the_saved_gates_in_force() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    let job = job();
+    send_and_stop(&runner, &db, &job).await;
+    let sql = |sql: &str| db.with_connection(|conn| conn.execute_batch(sql)).unwrap();
+    sql("UPDATE memory_stage_attempts SET state = 'sending'");
+    read_at_start(&db);
+    // Another chat's send was cut off since, and now nothing can be written.
+    sql(
+        "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+             stage, session_id, harness, carrier, state, request_json, started_at)
+           SELECT 'another', project_path, publication_id, run_attempt + 1, stage, 'another',
+             harness, carrier, 'sending', '{}', started_at FROM memory_stage_attempts;
+         CREATE TRIGGER full BEFORE UPDATE ON memory_stage_attempts
+           BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    );
+    gates().lock().unwrap().remove(&db.path);
+    read_at_start(&db);
+    assert!(payer_gate(&db, &job.session)
+        .expect("the gate that was saved before")
+        .blocks(run::now_ms(), job.newest_at_send));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ordinary_timeout_does_not_save_a_lost_answer_gate() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);

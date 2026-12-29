@@ -281,8 +281,12 @@ pub fn read_at_start(db: &ContextDb) {
         tracing::warn!(target: "mc_module::summary::follow", %error,
             "ck-mc: history stretch: reading payer holds after restart failed");
     }
+    // Its own step: a write that fails must not cost the chats the gates that
+    // are already saved.
+    if let Err(error) = db.with_connection(turn_one::close_sending_at_start) {
+        log_start_read_failed(&error);
+    }
     let stored = db.with_connection(|conn| -> rusqlite::Result<_> {
-        turn_one::close_sending_at_start(conn)?;
         let mut query = conn.prepare(
             "SELECT a.session_id, a.harness, a.carrier, a.stage_key, a.state, json_extract(a.request_json, '$.payerGate')
              FROM memory_stage_attempts a WHERE a.stage = 'turn_one' AND a.carrier LIKE 'ck-mc:%'
@@ -307,11 +311,14 @@ pub fn read_at_start(db: &ContextDb) {
         }
         Ok(latest)
     });
-    if let Ok(stored) = stored {
-        gates()
-            .lock()
-            .expect("summary payer gates")
-            .insert(db.path.clone(), stored);
+    match stored {
+        Ok(stored) => {
+            gates()
+                .lock()
+                .expect("summary payer gates")
+                .insert(db.path.clone(), stored);
+        }
+        Err(error) => log_start_read_failed(&error),
     }
     match db.with_connection(|conn| turn_one::open_at_start(conn)) {
         Ok(rows) => {
@@ -325,11 +332,15 @@ pub fn read_at_start(db: &ContextDb) {
                 .expect("first turns at start")
                 .insert(db.path.clone(), chats);
         }
-        Err(error) => tracing::warn!(target: "mc_module::summary::follow",
-            %error,
-            "ck-mc: historian: reading first turns sent before a restart failed"
-        ),
+        Err(error) => log_start_read_failed(&error),
     }
+}
+
+fn log_start_read_failed(error: &rusqlite::Error) {
+    tracing::warn!(target: "mc_module::summary::follow",
+        %error,
+        "ck-mc: historian: reading first turns sent before a restart failed"
+    );
 }
 
 /// Take `chat` off the list [`read_at_start`] keeps for `db`: the key of
