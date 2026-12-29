@@ -284,7 +284,15 @@ async fn r2_crash_at_every_write_of_an_other_lineage_activate() {
     .unwrap()
     .unwrap();
     let points = plan.passed();
-    assert_eq!(points.len(), 58);
+    assert_eq!(points.len(), 59);
+    assert_eq!(
+        points
+            .iter()
+            .filter(|point| point.as_str() == "commit agent_data/clear/late_summary_vectors")
+            .count(),
+        1,
+        "the separate commit that clears search vectors written after planning must be replayed"
+    );
     eprintln!("Other-lineage restore write points: {}", points.len());
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|p| *p == point).count();
