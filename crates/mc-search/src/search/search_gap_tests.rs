@@ -375,6 +375,94 @@ async fn repairing_one_range_does_not_read_through_or_erase_a_later_gap() {
 }
 
 #[tokio::test]
+async fn setup_repairs_a_readable_prefix_of_a_gap_even_if_the_wider_read_fails() {
+    let f = Fixture::new(8);
+    seal(&f, 3, 4, "missing");
+    seal(&f, 5, 6, "missing");
+    let worker = f.worker();
+    let mut mark = f.client.mark(None);
+    mark.limits.page_entries = Some(1);
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(index_state(&f).1, [gap(3, 6, Reason::Missing)]);
+    f.client.restore_sealed_parts();
+    seal(&f, 5, 6, "missing");
+    f.client.read_ranges.lock().unwrap().clear();
+
+    worker.enqueue(&f.key, f.client.mark(None), Some(0));
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(
+        index_state(&f),
+        (8, vec![gap(5, 6, Reason::Missing)], vec![1, 2, 3, 4, 7, 8])
+    );
+    assert!(f
+        .client
+        .read_ranges
+        .lock()
+        .unwrap()
+        .windows(2)
+        .any(|reads| reads == [(Some(3), Some(3)), (Some(3), Some(1))]));
+}
+
+#[tokio::test]
+async fn a_restored_page_cannot_supply_an_entry_beyond_the_recorded_range() {
+    let f = Fixture::new(5);
+    let range = gap(2, 3, Reason::Missing);
+    let limits = f.client.mark(None).limits;
+    let page = read_gap_page(f.client.as_ref(), &f.key, limits, range, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|entry| entry.ordinal).collect::<Vec<_>>(),
+        [2, 3]
+    );
+    // Even when the read's limit would allow a third row, a contiguous page
+    // ending at 4 must not be handed to the writer for repair of 2 through 3.
+    assert!(read_gap_page(f.client.as_ref(), &f.key, limits, range, 3)
+        .await
+        .is_none());
+    assert_eq!(
+        f.client.read_ranges.lock().unwrap().as_slice(),
+        &[(Some(1), Some(2)), (Some(1), Some(3))]
+    );
+}
+
+#[tokio::test]
+async fn a_read_from_an_older_gap_record_cannot_replace_the_current_index() {
+    let f = Fixture::new(6);
+    seal(&f, 3, 4, "missing");
+    let worker = f.worker();
+    let mut mark = f.client.mark(None);
+    mark.limits.page_entries = Some(1);
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    drop(worker);
+    let before = index_state(&f);
+    assert_eq!(before.1, [gap(3, 4, Reason::Missing)]);
+
+    // The stale reader had scheduled a wider range. The already-indexed
+    // fifth row is different in its buffer and must not be written back.
+    let stale = entries(5, "obsoletevoice");
+    let mut conn = Connection::open(&f.path).unwrap();
+    let generation = messages::IndexGeneration::default();
+    let outcome = messages::restore_gap_page(
+        &mut conn,
+        &generation,
+        &f.key,
+        gap(3, 5, Reason::Missing),
+        &stale[2..],
+    )
+    .unwrap();
+    assert!(
+        outcome.is_none(),
+        "a changed range must cancel repair: {outcome:?}"
+    );
+    assert_eq!(index_state(&f), before);
+    let reply = answer(&f, &f.key.session, "obsoletevoice", "message");
+    assert!(reply.starts_with("No hidden results found"), "{reply}");
+}
+
+#[tokio::test]
 async fn undo_below_inside_and_above_a_gap_updates_its_record() {
     for (from, gaps, rows) in [
         (2, vec![], vec![1]),
