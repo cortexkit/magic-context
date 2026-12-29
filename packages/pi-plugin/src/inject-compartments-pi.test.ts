@@ -27,6 +27,7 @@ import {
 	getActiveUserMemories,
 	insertUserMemory,
 	type UserMemory,
+	updateUserMemoryContent,
 } from "@magic-context/core/features/magic-context/user-memory/storage-user-memory";
 import {
 	COMPARTMENT_RENDER_EPOCH,
@@ -979,6 +980,67 @@ describe("user-profile rendering fixture", () => {
 			expect(delta).toContain("<new-user-profile>");
 			expect(delta).toContain("- Strongly pushes back on untested changes.");
 			expect(delta).toContain("- Expects changes to be tested.");
+		} finally {
+			closeQuietly(db);
+		}
+	});
+
+	it("ranks new and edited profile lines ahead of old lines when the delta is full", () => {
+		const db = createTestDb();
+		const cwd = createTestTempDirFromPath(
+			join(tmpdir(), "pi-profile-priority-"),
+		);
+		try {
+			const state = {
+				...piState("ses-pi-profile-priority", cwd),
+				userProfileBudgetTokens: 400,
+				skipPressureRefold: true,
+			};
+			const ids = Array.from({ length: 10 }, (_, i) =>
+				insertUserMemory(
+					db,
+					`User prefers an explicit explanation of the checks performed on change type ${i}.`,
+					[],
+				),
+			);
+			db.exec(
+				"UPDATE user_memories SET created_at = 1, promoted_at = 1, updated_at = 1",
+			);
+			setProjectState(db, "__global__", { projectUserProfileVersion: 1 });
+			const baseline = materializeM0Pi(state, db);
+			const edit = "Checks the failing cases first.";
+			const fresh = "Uses one table for release notes.";
+			updateUserMemoryContent(db, ids[9], edit);
+			const added = insertUserMemory(db, fresh, []);
+			const at = baseline.snapshotMarkers.materializedAt;
+			db.prepare(
+				"UPDATE user_memories SET updated_at = ? WHERE id IN (?, ?, ?)",
+			).run(at, ids[0], ids[9], added);
+			db.prepare(
+				"UPDATE user_memories SET promoted_at = ?, created_at = ? WHERE id = ?",
+			).run(at, at, added);
+			setProjectState(db, "__global__", { projectUserProfileVersion: 2 });
+			const pass = (refresh: boolean) => {
+				const messages = [userMessage("hello")];
+				injectM0M1Pi(state, db, messages, undefined, refresh);
+				expect(textOf(messages[0])).toBe(baseline.m0);
+				return textOf(messages[1]);
+			};
+			expect(pass(false)).toBe(baseline.m1);
+			const delta = pass(true);
+			expect(delta).toContain(
+				`<new-user-profile>\n- ${edit}\n- ${fresh}\n- Prefers an explicit explanation`,
+			);
+			expect(delta).not.toContain("change type 8.");
+			expect(pass(false)).toBe(delta);
+			expect(
+				renderM1Pi(
+					state,
+					db,
+					baseline.snapshotMarkers,
+					baseline.renderedMemoryIds,
+				),
+			).toBe(delta);
 		} finally {
 			closeQuietly(db);
 		}

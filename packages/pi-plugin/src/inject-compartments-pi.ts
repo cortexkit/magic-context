@@ -95,6 +95,7 @@ import {
 	DEFAULT_MEMORY_BUDGET_TOKENS,
 	DEFAULT_USER_PROFILE_BUDGET_TOKENS,
 	type MemoryRenderOptions,
+	prioritizeUserProfileDelta,
 	renderMemoryBlockV2,
 	stripMemoryMuralBlock,
 	trimMemoriesToBudgetV2,
@@ -1987,6 +1988,8 @@ export function materializeM0Pi(
 			db,
 			snapshotMarkers,
 			renderedMemoryIds,
+			undefined,
+			m0,
 		);
 		const m1Bytes = Buffer.from(m1Render.text, "utf8");
 		const visibleMemoryIds = [
@@ -2228,6 +2231,7 @@ function renderM1PiWithMetadata(
 	// snapshot, which would leave its raw messages in the tail too (duplication).
 	// Omitted by callers that don't advance the boundary (e.g. renderM1Pi probe).
 	compartmentsOverride?: readonly PiCompartment[],
+	baselineM0Text?: string,
 ): RenderM1PiResult {
 	const sections: string[] = [];
 	const workspace = resolveWorkspaceRenderContextPi(state, db);
@@ -2330,7 +2334,15 @@ function renderM1PiWithMetadata(
 		const profileBudget =
 			state.userProfileBudgetTokens ?? DEFAULT_USER_PROFILE_BUDGET_TOKENS;
 		const trimmedProfile = trimUserMemoriesToBudget(
-			safeGetActiveUserMemoriesPi(db),
+			prioritizeUserProfileDelta(
+				safeGetActiveUserMemoriesPi(db),
+				baselineM0Text ??
+					decodeCachedM0(
+						getOrCreateSessionMeta(db, state.sessionId).cachedM0Bytes,
+					) ??
+					"",
+				markers.materializedAt,
+			),
 			Math.max(1, Math.floor(profileBudget * 0.25)),
 		);
 		const profileBlock = renderUserProfileBlock(
@@ -2727,6 +2739,7 @@ function softRefreshCachedM1Pi(args: {
 			markers,
 			renderedM0Ids,
 			compartments,
+			decodeCachedM0(row.cached_m0_bytes) ?? "",
 		);
 		const m1Bytes = Buffer.from(rendered.text, "utf8");
 		const visibleMemoryIds = [
@@ -3119,6 +3132,8 @@ export function injectM0M1Pi(
 			db,
 			markers,
 			freshFallbackRenderedMemoryIds,
+			undefined,
+			m0,
 		);
 		m1 = freshM1.text;
 		memoryUpdateCount = freshM1.memoryUpdateCount;
@@ -3152,6 +3167,8 @@ export function injectM0M1Pi(
 				db,
 				markers,
 				fresh.renderedMemoryIds,
+				undefined,
+				m0,
 			);
 			m1 = delta.text;
 			memoryUpdateCount = delta.memoryUpdateCount;

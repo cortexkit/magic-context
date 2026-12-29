@@ -2372,6 +2372,28 @@ export function trimUserMemoriesToBudget(
     return selected;
 }
 
+/** Use the frozen profile's rendered lines to distinguish edits from timestamp ties. */
+export function prioritizeUserProfileDelta(
+    memories: UserMemory[],
+    baselineText: string,
+    baselineAt: number,
+): UserMemory[] {
+    const baseline = extractM0Block(baselineText, "user-profile") ?? "";
+    const changed: UserMemory[] = [];
+    const older: UserMemory[] = [];
+    for (const memory of memories) {
+        const line = `- ${escapeXmlContent(renderUserProfileContent(memory.content))}`;
+        const updatedAt = Math.max(memory.createdAt, memory.promotedAt, memory.updatedAt);
+        const target =
+            updatedAt > baselineAt ||
+            (updatedAt === baselineAt && !baseline.includes(`\n${line}\n`))
+                ? changed
+                : older;
+        target.push(memory);
+    }
+    return [...changed, ...older];
+}
+
 function readM0Compartments(db: Database, sessionId: string): M0Compartment[] {
     const rows = cachedStatement(
         m0CompartmentStatements,
@@ -3359,7 +3381,11 @@ function renderM1WithMetadata(
     ) {
         const profileBlock = renderUserProfileBlock(
             trimUserMemoriesToBudget(
-                safeGetActiveUserMemories(options.db),
+                prioritizeUserProfileDelta(
+                    safeGetActiveUserMemories(options.db),
+                    decodeM0Bytes(options.state.cachedM0Bytes) ?? "",
+                    markers.materializedAt,
+                ),
                 Math.max(
                     1,
                     Math.floor(

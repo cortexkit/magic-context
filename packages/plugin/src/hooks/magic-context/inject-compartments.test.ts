@@ -35,7 +35,10 @@ import {
     setProjectState,
 } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
-import { insertUserMemory } from "../../features/magic-context/user-memory/storage-user-memory";
+import {
+    insertUserMemory,
+    updateUserMemoryContent,
+} from "../../features/magic-context/user-memory/storage-user-memory";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
@@ -869,6 +872,68 @@ describe("prepareCompartmentInjection — transition from empty to compartment",
 });
 
 describe("user-profile baseline and delta rendering", () => {
+    it("puts new and edited profile lines first on a paid refresh, leaving the frozen head alone", () => {
+        db = makeDb();
+        createUserMemoryTable();
+        for (let i = 0; i < 140; i++) {
+            insertMemory(db, {
+                projectPath: PROJECT_PATH,
+                category: "ARCHITECTURE",
+                content: `Component ${i}: ${"This service handles event subscriptions. ".repeat(10)}`,
+            });
+        }
+        for (let i = 0; i < 60; i++) {
+            insertUserMemory(
+                db,
+                `User prefers an explicit description of input formats, test results and changed files for task type ${i}.`,
+                [],
+            );
+        }
+        db.exec("UPDATE user_memories SET created_at = 1, promoted_at = 1, updated_at = 1");
+        setProjectState(db, "__global__", { projectUserProfileVersion: 1 });
+        const options = {
+            db,
+            sessionId: SESSION_ID,
+            state: readStateFromMeta(),
+            projectPath: PROJECT_PATH,
+            injectDocs: false,
+        };
+        const baseline = materializeM0(options);
+        const firstNew = "Checks changes on more than one operating system.";
+        const edited = "Checks tabular release notes using reproducible benchmarks.";
+        const newId = insertUserMemory(
+            db,
+            `User ${firstNew[0].toLowerCase()}${firstNew.slice(1)}`,
+            [],
+        );
+        updateUserMemoryContent(db, 60, edited);
+        const now = baseline.snapshotMarkers.materializedAt;
+        db.prepare("UPDATE user_memories SET updated_at = ? WHERE id IN (1, 60)").run(now);
+        db.prepare(
+            "UPDATE user_memories SET created_at = ?, promoted_at = ?, updated_at = ? WHERE id = ?",
+        ).run(now + 1, now + 1, now + 1, newId);
+        setProjectState(db, "__global__", { projectUserProfileVersion: 2 });
+
+        const pass = (isCacheBustingPass: boolean) =>
+            injectM0M1({
+                ...options,
+                state: readStateFromMeta(),
+                messages: [userMessage("live", "hello")],
+                isCacheBustingPass,
+            });
+        const frozen = pass(false);
+        expect(frozen.m0Bytes).toEqual(baseline.m0Bytes);
+        expect(frozen.m1Text).toBe(baseline.m1Text);
+        const paid = pass(true);
+        expect(paid.m0RematerializedThisPass).toBe(false);
+        expect(paid.m0Bytes).toEqual(baseline.m0Bytes);
+        expect(paid.m1Text).toContain(
+            `<new-user-profile>\n- ${edited}\n- ${firstNew}\n- Prefers an explicit description`,
+        );
+        expect(paid.m1Text).not.toContain("task type 59.");
+        expect(pass(false).m1Text).toBe(paid.m1Text);
+    });
+
     it("normalizes subject prefixes in both m[0] and the new-profile delta", () => {
         db = makeDb();
         createUserMemoryTable();
