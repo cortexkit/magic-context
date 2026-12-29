@@ -106,16 +106,23 @@ impl Session {
             Standing::Older { .. } => &[],
         });
         // Only a cause that changes the request's bytes before the
-        // conversation folds the head for free. A forgotten cache (expiry, a
-        // chain reset, a tier or account switch, an unknown cause) adds
-        // nothing to any ride, whatever it comes with: `[over_limit,
-        // chain_reset]` is `[over_limit]`. Re-rendering `m[0]` there would
-        // invalidate every signed thinking block, and the request fits
-        // without it.
+        // conversation, or a changed service priority, folds the head for
+        // free. A forgotten cache (expiry, a chain reset, an account switch,
+        // an unknown cause) adds nothing to any ride, whatever it comes with:
+        // `[over_limit, chain_reset]` is `[over_limit]`. Re-rendering `m[0]`
+        // there would invalidate every signed thinking block, and the request
+        // fits without it.
         let prefix_changes = ride
             .causes
             .iter()
-            .any(|cause| pass::ride_cause_kind(cause) == pass::RideCauseKind::PrefixChanges);
+            .any(|cause| match pass::ride_cause_kind(cause) {
+                pass::RideCauseKind::PrefixChanges => true,
+                pass::RideCauseKind::PriorityChanges => {
+                    !self.signed_thinking_held(&self.pressure(), settings)
+                        && !self.signed_thinking_unjudged()
+                }
+                _ => false,
+            });
         let permitted = if over_limit.is_some() || media_ride.is_some() || prefix_changes {
             // A settings change `m[0]` depends on folds in the same rewrite,
             // as on a notice.

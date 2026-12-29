@@ -9,7 +9,9 @@
 //!   conversation change anyway, or that the next request would not fit (a
 //!   ride, see [`ride_cause_kind`]). The rewrite is then free, or
 //!   unavoidable. A ride that only says the provider forgot its cache
-//!   permits nothing by itself.
+//!   permits nothing by itself;
+//! - when the person changes the chat's service priority, which the provider
+//!   caches apart, unless the turn holds signed thinking worth keeping.
 //!
 //! Below the threshold nothing happens, and every request is a cache hit.
 
@@ -200,8 +202,14 @@ pub enum RideCauseKind {
     /// summary history at the start of the conversation is rebuilt and every
     /// queued reduction (drops, history, cleanup) is applied in it.
     PrefixChanges,
+    /// The person chose another service priority (`tier_change`), and the
+    /// provider keeps a cache of its own for each. It reads and stores the
+    /// whole request again, so everything that waits lands in it, as with
+    /// [`Self::PrefixChanges`]. But the bytes would stay the same, and the
+    /// same bytes keep signed thinking valid, so a hold for it comes first.
+    PriorityChanges,
     /// No change to the request's prefix bytes is established (`cache_expired`,
-    /// `chain_reset`, `tier_change`, `account_change`, `window_over_budget`,
+    /// `chain_reset`, `account_change`, `window_over_budget`,
     /// and any cause ck-mc does not know). The soft window-budget signal says
     /// nothing about cache loss. This is no rebuild permission, alone
     /// or next to another cause. Sending the same bytes keeps signed
@@ -221,9 +229,9 @@ pub fn ride_cause_kind(cause: &RideCause) -> RideCauseKind {
         RideCause::ModelChange | RideCause::SurfaceChange | RideCause::EffortChange => {
             RideCauseKind::PrefixChanges
         }
+        RideCause::TierChange => RideCauseKind::PriorityChanges,
         RideCause::CacheExpired
         | RideCause::ChainReset
-        | RideCause::TierChange
         | RideCause::AccountChange
         | RideCause::WindowOverBudget
         | RideCause::Unknown(_) => RideCauseKind::Forgotten,

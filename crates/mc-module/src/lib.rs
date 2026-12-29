@@ -23,8 +23,8 @@
 //!   built now. A **ride** is the runner telling ck-mc, before a request,
 //!   that the request's bytes before the conversation change anyway (or it
 //!   would not fit), so held work can land in it at no extra cost. A ride
-//!   that only says the provider forgot its cache lands nothing by itself
-//!   ([`pass::RideCauseKind`]).
+//!   that only says the provider forgot its cache lands nothing by itself; a
+//!   changed service priority lands it, too ([`pass::RideCauseKind`]).
 //! - **Lane:** one kind of reduction (queued `ctx_reduce` drops, the age
 //!   sweep, reasoning clearing, emergency drops, ...).
 //! - **History head:** the two messages a head's view inserts at the start of

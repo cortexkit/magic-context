@@ -1,13 +1,16 @@
 //! Rides and their causes: which ones let a rebuild land.
 //!
 //! A ride whose causes only say the provider forgot its cache (expiry, a
-//! chain reset, a tier or account switch, an unknown cause) permits nothing
+//! chain reset, an account switch, an unknown cause) permits nothing
 //! by itself: resending the same bytes keeps signed thinking valid and the
 //! re-read is paid either way. When the request's bytes before the
 //! conversation change (`surface_change`, `model_change`, `effort_change`),
 //! the provider writes the whole request again anyway: the summary history at
 //! the start of the conversation is rebuilt and every queued reduction is
-//! applied in that rewrite. `over_limit` keeps its own pressure handling.
+//! applied in that rewrite. The same goes for another service priority
+//! (`tier_change`), for which the provider keeps a cache of its own, except
+//! while heavy signed thinking of the turn holds a rewrite back. `over_limit`
+//! keeps its own pressure handling.
 
 use super::*;
 
@@ -16,7 +19,6 @@ fn forgotten_causes() -> Vec<RideCause> {
     vec![
         RideCause::CacheExpired,
         RideCause::ChainReset,
-        RideCause::TierChange,
         RideCause::AccountChange,
         RideCause::Unknown("provider_flush".into()),
     ]
@@ -549,6 +551,74 @@ fn ride_a_priority_change_folds_and_lands_queued_drops() {
     assert_ride_folds_and_lands_queued_drops(RideCause::TierChange, "ride-tier-folds");
 }
 
+/// On a model that binds its thinking to the bytes before it, the turn's heavy
+/// thinking outweighs the waiting work: the same bytes keep it valid under the
+/// new priority, too. A changed model has no such choice, and light thinking
+/// holds nothing. An account switch stays a forgotten cache.
+#[test]
+fn ride_a_priority_change_waits_for_heavy_signed_thinking() {
+    use super::stale_reading_tests::heavy_thinking_with_a_pending_fold;
+    for (cause, reasoning_tokens, lands) in [
+        (RideCause::TierChange, 2_000, false),
+        (RideCause::TierChange, 100, true),
+        (RideCause::ModelChange, 2_000, true),
+        (RideCause::AccountChange, 2_000, false),
+    ] {
+        let (mut session, _, settings) = heavy_thinking_with_a_pending_fold(reasoning_tokens);
+        let request = ride(&session, vec![cause.clone()], BELOW);
+        session.ride(&settings, &request);
+        let folded =
+            session.baseline.as_ref().unwrap().shape == Some(session.head_shape(&settings));
+        assert_eq!(
+            session.fold_due || folded,
+            lands,
+            "{cause:?} after {reasoning_tokens} reasoning tokens"
+        );
+    }
+}
+
+/// With a request over the limit, a changed priority folds the head in the
+/// same rewrite, where a forgotten cache leaves it as served.
+#[test]
+fn ride_a_priority_change_folds_in_an_over_limit_rewrite() {
+    let dir = scratch("ride-over-limit-tier");
+    let (mut session, settings, served) = head_with_a_newer_summary(&dir);
+    let causes = vec![RideCause::OverLimit, RideCause::TierChange];
+    let view = after(&mut session, &settings, causes).view.unwrap();
+    assert_ne!(m0(&view).expect("the view carries m[0]"), served);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same change in OpenCode 2 and Pi, as Third-Party Harnesses asks for it.
+#[test]
+fn a_priority_change_in_opencode_and_pi_is_read_as_a_rewrite_that_happens_anyway() {
+    let recorded = include_str!("../testdata/thalamus-tier-ride-v1/priority.json");
+    let rides: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(recorded).unwrap();
+    let tiers: Vec<_> = rides
+        .iter()
+        .map(|(name, ride)| {
+            assert_eq!(ride["method"], "compaction.ride");
+            let ride: RideRequest = serde_json::from_value(ride["params"].clone()).unwrap();
+            assert_eq!(ride.causes, [RideCause::TierChange]);
+            assert!(ride.cache_lost());
+            assert_eq!(ride.conditions.model.variant.as_deref(), Some("high"));
+            (name.as_str(), ride.conditions.model.service_tier)
+        })
+        .collect();
+    let fast = Some("priority".to_owned());
+    assert_eq!(
+        tiers,
+        [
+            ("opencode2-0", fast.clone()),
+            ("opencode2-1", None),
+            ("pi-0", fast),
+            ("pi-1", None),
+        ]
+    );
+}
+
 /// What one ride leaves behind, for comparing two rides.
 #[derive(Debug, PartialEq)]
 struct After {
@@ -705,6 +775,10 @@ fn ride_causes_are_classified_by_what_they_do_to_the_request() {
             "{cause:?}"
         );
     }
+    assert_eq!(
+        pass::ride_cause_kind(&RideCause::TierChange),
+        RideCauseKind::PriorityChanges
+    );
     assert_eq!(
         pass::ride_cause_kind(&RideCause::OverLimit),
         RideCauseKind::OverLimit

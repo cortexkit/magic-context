@@ -1,0 +1,96 @@
+{
+  "opencode2-0": {
+    "method": "compaction.ride",
+    "params": {
+      "causes": [
+        "tier_change"
+      ],
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 123000,
+        "model": {
+          "model": "gpt-5.5",
+          "provider": "openai",
+          "service_tier": "priority",
+          "variant": "high"
+        },
+        "output_reserve": 32000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        }
+      },
+      "deadline_ms": 14986
+    }
+  },
+  "opencode2-1": {
+    "method": "compaction.ride",
+    "params": {
+      "causes": [
+        "tier_change"
+      ],
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 123000,
+        "model": {
+          "model": "gpt-5.5",
+          "provider": "openai",
+          "variant": "high"
+        },
+        "output_reserve": 32000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        }
+      },
+      "deadline_ms": 14997
+    }
+  },
+  "pi-0": {
+    "method": "compaction.ride",
+    "params": {
+      "causes": [
+        "tier_change"
+      ],
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 123000,
+        "model": {
+          "model": "gpt-5.5",
+          "provider": "openai",
+          "service_tier": "priority",
+          "variant": "high"
+        },
+        "output_reserve": 32000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        }
+      },
+      "deadline_ms": 14974
+    }
+  },
+  "pi-1": {
+    "method": "compaction.ride",
+    "params": {
+      "causes": [
+        "tier_change"
+      ],
+      "conditions": {
+        "context_window": 1000000,
+        "last_prompt_tokens": 123000,
+        "model": {
+          "model": "gpt-5.5",
+          "provider": "openai",
+          "variant": "high"
+        },
+        "output_reserve": 32000,
+        "rules": {
+          "history_edit_cost": "suffix",
+          "signed_parts": "none"
+        }
+      },
+      "deadline_ms": 14998
+    }
+  }
+}

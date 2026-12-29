@@ -50,6 +50,19 @@ impl Session {
             .find(|view| view.version == self.newest_applied)
     }
 
+    /// Whether the turn has heavy signed thinking while a stale reading can't
+    /// say if usage is under the hold's cap. A fold then waits for a current
+    /// reading, as the hold would make it wait.
+    pub(super) fn signed_thinking_unjudged(&self) -> bool {
+        self.reading_stale
+            && pass::heavy_signed_turn_in_view(
+                self.index.entries(),
+                &self.conditions,
+                self.signed_floor(),
+                self.confirmed_thinking_edits().as_ref(),
+            )
+    }
+
     pub(super) fn signed_thinking_held(&self, pressure: &Conditions, settings: &Settings) -> bool {
         pass::signed_thinking_hold_in_view(
             self.index.entries(),
@@ -213,17 +226,7 @@ impl Session {
                 pass::in_force_band(&pressure, settings),
             )
         };
-        // A stale reading can't say whether usage is under the hold's cap.
-        // When the turn holds heavy signed thinking, a fold waits for a
-        // current reading, as the hold would make it wait.
-        let fold_held = hold
-            || (self.reading_stale
-                && pass::heavy_signed_turn_in_view(
-                    self.index.entries(),
-                    &self.conditions,
-                    self.signed_floor(),
-                    self.confirmed_thinking_edits().as_ref(),
-                ));
+        let fold_held = hold || self.signed_thinking_unjudged();
         // A fold for a settings or window change waits out a heavy-thinking
         // turn, as an execute pass does: re-rendering `m[0]` then would drop
         // the signed thinking the model just paid for. The change is found
