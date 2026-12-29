@@ -59,7 +59,12 @@ pub(super) fn remove_scope(path: &Path, id: &str, scope: Option<&Key>) -> rusqli
             }
             let mut kept = Vec::new();
             for copy in &copies {
-                if copy.table == "memory_embeddings" {
+                // Vectors are derived. Removing a commit takes its vectors along;
+                // their origins must still go, or a second move skips them.
+                if matches!(
+                    copy.table.as_str(),
+                    "memory_embeddings" | "git_commit_embeddings"
+                ) {
                     delete_destination(&tx, &copy.table, &copy.target)?;
                     tx.execute("DELETE FROM mc_import_origins WHERE rowid=?1", [copy.row])?;
                     continue;
