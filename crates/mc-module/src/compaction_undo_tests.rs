@@ -415,6 +415,53 @@ async fn host_compaction_blocks_a_short_cut_on_setup_and_ride_after_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn host_compaction_invalidates_an_applied_view_and_undo_offers_the_old_cut_once() {
+    let dir = scratch("host-compaction-undo");
+    let entries = transcript();
+    let (mut session, client, settings) = view_2_applied(&dir, entries.clone()).await;
+    let before = client.offered.lock().unwrap().len();
+    *client.applied.lock().unwrap() = None;
+    *client.fail_applied_view.lock().unwrap() = true;
+
+    let mut compacted = NoticeRequest::new(1, session.conditions.clone());
+    compacted.newest = Some(cursor(entries.last().unwrap()));
+    compacted.host_compacted_through = Some(cursor(&entries[19]));
+    compacted.events = vec![Event::ViewRefused {
+        version: 2,
+        refusal: ViewRefusal::CutBeforeHostCompaction {
+            compacted_through: mid(20),
+        },
+    }];
+    session.notice(&client, &settings, compacted.clone()).await;
+    assert_eq!(session.newest_applied, 0);
+    assert!(session.latest.is_none());
+    assert!(session.refused_once.is_empty());
+    assert_eq!(
+        session.wrapup_target.as_ref().map(|target| target.until),
+        Some(21)
+    );
+    assert!(offered_since(&client, before).is_empty());
+
+    let mut undo = compacted;
+    undo.seq = 2;
+    undo.host_compacted_through = None;
+    undo.events.clear();
+    session.notice(&client, &settings, undo.clone()).await;
+    assert!(session.wrapup_target.is_none());
+    assert_eq!(session.summarized_through(), Some(18));
+    let offered = offered_since(&client, before);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(cut_through(&offered[0]), Some(mid(18).as_str()));
+
+    undo.seq = 3;
+    undo.applied_view = Some(offered[0].applied());
+    session.notice(&client, &settings, undo).await;
+    assert_eq!(offered_since(&client, before).len(), 1);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// After ck-mc restarted, the runner set up again having lost view 2: it
 /// applies no view, and a session past its host's compaction marker takes
 /// no step without one, so no notice may come. Setup builds and offers a

@@ -184,11 +184,21 @@ impl Session {
         // ck-mc's newest view, which the runner holds or was handed before
         // this notice.
         let held = self.latest.as_ref().map(|view| view.version);
+        let applied_before = self.newest_applied;
         self.settle_stated(stated, &refused, latest_render_refusal);
         if standing == Standing::Current && notice.host_compacted_through.is_none() {
             for (_, refusal) in &refused {
                 self.take_host_refusal(refusal);
             }
+        }
+        if matches!(stated, StatedView::Now(None))
+            && refused.iter().any(|(version, refusal)| {
+                (*version == applied_before || Some(*version) == held)
+                    && matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. })
+            })
+        {
+            self.drop_view_overtaken_by_host(client, applied_before)
+                .await;
         }
         // A notice can repeat an older applied view while refusing a newer
         // one. Record its refusals after judging the applied view and before
@@ -496,7 +506,7 @@ impl Session {
     /// a first view refused before any view applied is an ordinary refusal.
     /// Only a session with a summarizer renders a head, and only one with
     /// summaries or a cut has history to serve again.
-    fn rebuild_when_runner_lost_view(&mut self, held: Option<u64>) {
+    pub(super) fn rebuild_when_runner_lost_view(&mut self, held: Option<u64>) {
         let Some(version) = held else {
             return;
         };

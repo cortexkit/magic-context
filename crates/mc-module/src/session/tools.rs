@@ -770,7 +770,12 @@ impl Session {
     /// is not. Nothing is known about a chat without a compaction runner,
     /// one that lost its view, or one whose host may start at a marker.
     fn search_before_a_view(&self) -> Option<AppliedSearchView<'_>> {
-        if self.tools_only || self.suspended || self.latest_unknown || self.marker_possible {
+        if self.tools_only
+            || self.suspended
+            || self.latest_unknown
+            || self.marker_possible
+            || self.host_compaction.is_some()
+        {
             return None;
         }
         Some(AppliedSearchView {
@@ -1149,7 +1154,8 @@ impl Session {
                     .map(|entry| entry.mid.as_str())
             })
             .flatten();
-        let edited = self.edited(self.cut);
+        let cut = self.cut.max(self.host_compaction_ordinal());
+        let edited = self.edited(cut);
         let mut stamped = 0;
         let mut self_stamps = 0;
         let mut skipped = Vec::new();
@@ -1161,7 +1167,7 @@ impl Session {
             match reduce::classify_stamp(
                 entry,
                 part,
-                self.cut,
+                cut,
                 first,
                 edited.covers(&entry.mid, &part.id),
                 &self.queued,

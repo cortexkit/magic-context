@@ -65,6 +65,33 @@ impl Session {
         true
     }
 
+    pub(super) fn host_compaction_ordinal(&self) -> Option<u64> {
+        self.host_compaction
+            .as_ref()
+            .and_then(|floor| floor.ordinal)
+    }
+
+    pub(super) async fn drop_view_overtaken_by_host<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        version: u64,
+    ) {
+        // The notice itself proves the runner dropped the applied view. A
+        // newer offer that reaches the host's cut may still be waiting there.
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|view| view.version != version && self.view_reaches_host_floor(view))
+        {
+            return;
+        }
+        self.install_applied_view(client, AppliedViewAnswer::new())
+            .await;
+        // Reuse lost-view recovery. Its attempted view must still pass the
+        // host's floor, which stands until the app's summary is withdrawn.
+        self.rebuild_when_runner_lost_view(Some(version));
+    }
+
     pub(super) fn place_host_wrapup(&mut self) {
         let Some(floor) = &mut self.host_compaction else {
             return;
