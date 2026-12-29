@@ -25,6 +25,7 @@ mod rehearsal;
 mod retries;
 mod rules;
 mod samples;
+mod settings;
 
 const ID: &str = "mv_synthetic";
 
@@ -39,6 +40,7 @@ struct Fake {
     listing_refused: AtomicBool,
     personal: Mutex<Option<Arc<PersonalCall>>>,
     interrupted: Mutex<Option<&'static str>>,
+    deny_backend: AtomicBool,
 }
 
 type PersonalCall = dyn Fn(&str, &Value) -> Result<Vec<u8>, ClientError> + Send + Sync;
@@ -46,6 +48,10 @@ type PersonalCall = dyn Fn(&str, &Value) -> Result<Vec<u8>, ClientError> + Send 
 #[async_trait::async_trait]
 impl Personal for Fake {
     async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "called the runner: {method}"
+        );
         let response = self.personal.lock().unwrap().clone();
         if let Some(response) = response {
             response(method, params)
@@ -70,6 +76,10 @@ impl Personal for Fake {
 #[async_trait::async_trait]
 impl ListingPages for Fake {
     async fn page(&self, feed: Feed, after: Option<&str>, _limit: u16) -> Result<Value, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked an app to list chats"
+        );
         assert!(after.is_none());
         let chats = self.chats.lock().unwrap();
         let sessions = chats.get(feed.request_harness()).ok_or_else(|| {
@@ -90,6 +100,10 @@ impl Unmanaged for Fake {
         Ok(())
     }
     async fn ensure(&self, path: &str) -> Result<Ensured, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked for a project"
+        );
         if !Path::new(path).is_dir() {
             return Err(Refusal::new(
                 "root_not_found",
@@ -118,6 +132,10 @@ impl Unmanaged for Fake {
     }
 
     async fn remove(&self, projects: &[String]) -> Result<Removed, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked to remove projects"
+        );
         self.removed.lock().unwrap().extend_from_slice(projects);
         Ok(self
             .removal_reply
@@ -155,6 +173,7 @@ impl Fixture {
             listing_refused: AtomicBool::default(),
             personal: Mutex::default(),
             interrupted: Mutex::default(),
+            deny_backend: AtomicBool::default(),
         });
         let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
         Self {

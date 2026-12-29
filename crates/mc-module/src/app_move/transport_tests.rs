@@ -2,6 +2,16 @@ use super::*;
 
 #[tokio::test]
 async fn app_move_admission_is_local_classic_and_lives_only_on_its_own_route() {
+    let ProviderRole::InternalService {
+        operations,
+        agent_facing,
+        ..
+    } = provider()
+    else {
+        panic!("the installer must have an internal service");
+    };
+    assert!(!agent_facing);
+    assert!(operations.iter().any(|op| op == "app_move.settings"));
     let dir = tempfile::tempdir().unwrap();
     let handler = Handler::new(Module::new(
         SubcRunnerClient::new(

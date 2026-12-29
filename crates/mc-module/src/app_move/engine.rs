@@ -97,6 +97,8 @@ pub(crate) struct Engine {
     pub(super) db: Arc<ContextDb>,
     pub(super) old: PathBuf,
     pub(super) store: Arc<Store>,
+    #[cfg(test)]
+    pub(super) settings_paths: super::settings::UserPaths,
     pub(super) admission: std::sync::Mutex<()>,
     pub(super) free_bytes: fn(&std::path::Path) -> std::io::Result<u64>,
     #[cfg(test)]
@@ -157,6 +159,8 @@ impl Engine {
             db,
             store,
             old,
+            #[cfg(test)]
+            settings_paths: super::settings::UserPaths::default(),
             admission: Default::default(),
             free_bytes: crate::restore::available_disk_bytes,
             #[cfg(test)]

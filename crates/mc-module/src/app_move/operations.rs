@@ -16,10 +16,9 @@ impl Engine {
         let request = Request::decode(body)?;
         let engine = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _admission = if matches!(request, Request::Status(_) | Request::Report(_)) {
-                None
-            } else {
-                Some(engine.admission.try_lock().map_err(|_| super::busy())?)
+            let _admission = match request {
+                Request::Status(_) | Request::Report(_) | Request::Settings(_) => None,
+                _ => Some(engine.admission.try_lock().map_err(|_| super::busy())?),
             };
             let (reply, run) = engine.dispatch(request)?;
             if run {
@@ -34,9 +33,13 @@ impl Engine {
     }
 
     fn dispatch(&self, request: Request) -> Result<(Value, bool), Refusal> {
+        if let Request::Settings(settings) = request {
+            return Ok((self.settings(settings)?, false));
+        }
         let path = &self.db.path;
         let mut read = state::read(path).map_err(super::database)?;
         match request {
+            Request::Settings(_) => unreachable!("settings opens the ledger only with a move ID"),
             Request::Start(request) => self.start(&read, request),
             Request::Status(request) => {
                 let tx = read.transaction().map_err(super::database)?;
@@ -185,7 +188,7 @@ impl Engine {
     }
 }
 
-fn ready(state: &str) -> Result<(), Refusal> {
+pub(super) fn ready(state: &str) -> Result<(), Refusal> {
     match state {
         "ready" => Ok(()),
         "switched" => Err(already_switched()),
