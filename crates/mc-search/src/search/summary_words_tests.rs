@@ -256,6 +256,43 @@ fn meaning_search_only_ranks_summaries_of_the_requested_harness() {
 }
 
 #[test]
+fn a_visible_summary_cannot_take_a_meaning_search_slot_but_its_raw_passage_can() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    scope.visible_summaries = vec![7];
+    let vector = [1.0_f32, 0.0];
+    let insert = |window: i64| {
+        conn.execute("INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+          VALUES(41,'main','project','mock',?2,1,9,'hash','model',2,?1,1)",
+          params![crate::embedding::encode(&vector), window]).unwrap();
+    };
+    insert(crate::chunk_embedding::SUMMARY_WINDOW as i64);
+    scope.semantic = Some(super::super::sources::Semantic {
+        vector: &vector,
+        model_id: "model",
+        chunk_model_id: "model",
+    });
+    let search = |query| prepare(&conn, &mut Default::default(), &scope, &query, Some(10)).unwrap();
+    let result = search(json!({"query":"hawthorn", "sources":["message"], "limit":1}));
+    assert_eq!(
+        result.hits.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:42"]
+    );
+    assert_eq!(
+        result.pool.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:42"]
+    );
+
+    insert(0);
+    let raw = search(json!({"query":"unmatched", "sources":["message"]}));
+    assert_eq!(
+        raw.hits.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:41"]
+    );
+}
+
+#[test]
 fn history_is_ranked_by_words_and_messages_together() {
     assert_eq!(
         found(&two_summaries(&[])),

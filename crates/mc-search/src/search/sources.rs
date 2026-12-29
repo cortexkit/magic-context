@@ -1302,6 +1302,7 @@ pub(super) type ChunkTie<'a> = &'a dyn Fn(&ChunkHit, &ChunkHit) -> Ordering;
 struct ChunkSession<'a> {
     id: &'a str,
     harness: Option<&'a str>,
+    visible_summaries: &'a [i64],
     /// Where the session's message times are; `None` when it has none.
     stored: Option<&'a StorageId>,
     stored_harness: Option<&'a str>,
@@ -1329,6 +1330,7 @@ pub fn search_chunks(
         ChunkSession {
             id: session,
             harness: None,
+            visible_summaries: &[],
             stored,
             stored_harness: None,
             check_harness: false,
@@ -1345,20 +1347,19 @@ pub fn search_chunks(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_chunks_in_chat(
     conn: &Connection,
-    session: &str,
-    harness: &str,
+    scope: &super::Scope<'_>,
     stored: Option<&crate::storage_name::StorageName>,
     project: &str,
     limit: usize,
-    cutoff: i64,
     dates: Option<DateRange>,
     semantic: Semantic<'_>,
 ) -> Vec<ChunkHit> {
     search_chunks_scoped(
         conn,
         ChunkSession {
-            id: session,
-            harness: Some(harness),
+            id: scope.session,
+            harness: Some(scope.harness),
+            visible_summaries: &scope.visible_summaries,
             stored: stored.map(crate::storage_name::StorageName::id),
             stored_harness: stored.map(crate::storage_name::StorageName::harness),
             check_harness: false,
@@ -1366,7 +1367,7 @@ pub(super) fn search_chunks_in_chat(
         },
         project,
         limit,
-        cutoff,
+        scope.cutoff,
         dates,
         semantic,
     )
@@ -1388,6 +1389,7 @@ pub(super) fn search_chunks_in_project(
         ChunkSession {
             id: session,
             harness: None,
+            visible_summaries: &[],
             stored,
             stored_harness: None,
             check_harness: true,
@@ -1491,6 +1493,7 @@ fn search_chunks_scoped(
         // SQLite would walk all of the vector's pages to reach it.
         static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let overlap = super::summary_words::date_overlap("?9");
+            let summary_window = crate::chunk_embedding::SUMMARY_WINDOW;
             format!(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
                     e.vector, e.start_ordinal, e.end_ordinal,
@@ -1501,6 +1504,8 @@ fn search_chunks_scoped(
                JOIN compartments c ON c.id = e.compartment_id
                WHERE e.session_id = ?1 AND +e.project_path = ?2 AND e.model_id = ?3
                  AND (?10 IS NULL OR (e.harness = ?10 AND c.harness = ?10 AND c.session_id = ?1))
+                 AND (e.window_index <> {summary_window} OR ?11 IS NULL
+                      OR c.sequence NOT IN (SELECT value FROM json_each(?11)))
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
                          AND p.harness = c.harness AND p.project_path = ?2)))
@@ -1522,6 +1527,9 @@ fn search_chunks_scoped(
                 dates.map(|dates| dates.to),
                 session.stored_harness,
                 session.harness,
+                (!session.visible_summaries.is_empty())
+                    .then(|| serde_json::to_string(session.visible_summaries)
+                        .expect("summary sequences serialize")),
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((

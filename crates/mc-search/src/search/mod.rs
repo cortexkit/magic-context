@@ -1257,12 +1257,10 @@ fn collect(
             (Some(semantic), Some(project)) => {
                 let chunks = sources::search_chunks_in_chat(
                     conn,
-                    scope.session,
-                    scope.harness,
+                    scope,
                     name.storage(),
                     project,
                     lane_tier,
-                    scope.cutoff,
                     dates,
                     semantic,
                 );
