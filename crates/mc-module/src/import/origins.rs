@@ -124,7 +124,12 @@ pub(crate) fn destination_stamp(
     key: &str,
 ) -> rusqlite::Result<Option<String>> {
     let (table, by) = destination_shape(source)?;
-    let cols = if table == "memories" { "revision" } else { "*" };
+    let cols = match table {
+        "memories" => "revision",
+        // Verify updates its clock without changing the chosen file mapping.
+        "memory_verifications" => "memory_id,file_path,mapped_at,mapping_origin",
+        _ => "*",
+    };
     let sql = format!("SELECT {cols} FROM main.{table} AS c WHERE ({by})=?1");
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query([key])?;
@@ -134,6 +139,18 @@ pub(crate) fn destination_stamp(
     let mut digest = Sha256::new();
     hash_row(&mut digest, row)?;
     Ok(Some(format!("{:x}", digest.finalize())))
+}
+
+pub(crate) fn destination_exists(
+    conn: &Connection,
+    source: &str,
+    key: &str,
+) -> rusqlite::Result<bool> {
+    let (table, by) = destination_shape(source)?;
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM main.{table} AS c WHERE ({by})=?1)"
+    ))?
+    .query_row([key], |r| r.get(0))
 }
 
 pub(crate) fn delete_destination(

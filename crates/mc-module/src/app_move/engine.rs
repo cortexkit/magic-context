@@ -16,6 +16,7 @@ use crate::transport::SubcRunnerClient;
 
 use super::source::{self, Observed};
 use super::state::{self, Move};
+use super::units::Key;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
 
 pub(super) trait Backend: ListingPages + Unmanaged + Send + Sync {}
@@ -51,6 +52,7 @@ pub(crate) struct Engine {
     backend: Arc<dyn Backend>,
     copies: Copies,
     work: tokio::sync::Mutex<()>,
+    copying: std::sync::Mutex<Option<(String, Key)>>,
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
@@ -80,6 +82,7 @@ impl Engine {
             backend,
             copies: Default::default(),
             work: Default::default(),
+            copying: Default::default(),
         }
     }
 
@@ -249,9 +252,16 @@ impl Engine {
                 let Some(listed) = listed else {
                     return Ok(());
                 };
+                #[cfg(test)]
+                let trust_listed_folders = self.backend.trust_listed_folders();
                 let (path, id, snapshot) = (path.clone(), record.id.clone(), snapshot.clone());
                 let planned = blocking(move || {
-                    super::listing::plan(&snapshot.open().map_err(copy_read_error)?, &listed)
+                    super::listing::plan(
+                        &snapshot.open().map_err(copy_read_error)?,
+                        &listed,
+                        #[cfg(test)]
+                        trust_listed_folders,
+                    )
                 })
                 .await?;
                 let planned = Arc::new(planned);
@@ -278,14 +288,30 @@ impl Engine {
                         blocking(move || super::units::next_project(&state::read(&lookup)?, &id))
                             .await?;
                     if let Some(unit) = next {
-                        super::projects::copy(
+                        let identity = (record.id.clone(), unit.key.clone());
+                        let started_here = self.copying.lock().expect("copying project").as_ref()
+                            == Some(&identity);
+                        if unit.state == "copying" && !started_here {
+                            let (path, id, key) =
+                                (path.clone(), identity.0.clone(), identity.1.clone());
+                            blocking(move || super::cleanup::remove_scope(&path, &id, Some(&key)))
+                                .await?;
+                        }
+                        // Within this process the snapshot and completed
+                        // batches are still usable after a busy writer.
+                        *self.copying.lock().expect("copying project") = Some(identity);
+                        let result = super::projects::copy(
                             path,
                             &record.id,
                             unit,
                             snapshot.clone(),
                             self.backend.as_ref(),
                         )
-                        .await
+                        .await;
+                        if result.is_ok() {
+                            self.copying.lock().expect("copying project").take();
+                        }
+                        result
                     } else {
                         self.step(record, "chats").await
                     }
@@ -336,7 +362,7 @@ impl Engine {
     async fn give_up(&self, record: &Move) -> Result<(), Refusal> {
         let (path, id) = (self.db.path.clone(), record.id.clone());
         let totals = blocking(move || {
-            super::cleanup::remove_scope(&path, &id, None, true)?;
+            super::cleanup::remove_scope(&path, &id, None)?;
             Ok(state::load(&state::read(&path)?, &id)?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?
                 .totals)
@@ -348,8 +374,14 @@ impl Engine {
             .cloned()
             .collect();
         for batch in created.chunks(crate::legacy_projects::IMPORT_BATCH) {
-            let reply = self.backend.remove(batch).await?;
-            reply.check(batch)?;
+            let (path, id, batch) = (self.db.path.clone(), record.id.clone(), batch.to_vec());
+            let empty =
+                blocking(move || super::cleanup::empty_projects(&path, &id, &batch)).await?;
+            if empty.is_empty() {
+                continue;
+            }
+            let reply = self.backend.remove(&empty).await?;
+            reply.check(&empty)?;
             for entry in reply
                 .kept
                 .iter()

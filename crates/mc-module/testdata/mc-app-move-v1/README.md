@@ -15,6 +15,8 @@ Listed chats are never counted as brought in this implementation.
 A successful give-up can include `{"kind":"project","reason":"opened","count":1}`
 in `move.left`. Projects that became managed use `"reason":"managed"` instead.
 Entorhinal's `not_found` means the project is already gone and is not counted.
+An unmanaged project that still has a memory or note is not sent for removal;
+it appears under `"kind":"project","reason":"changed_since"`.
 
 To regenerate, set `MC_APP_MOVE_SAMPLES_OUT` to the absolute path of
 `recorded.json` and run the `move_records_the_handlers_replies_and_refusals`

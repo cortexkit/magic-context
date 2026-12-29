@@ -231,6 +231,14 @@ pub(super) fn read_database<T>(
     read_database_with_wal(database, attempts, &mut false, read, check_integrity)
 }
 
+#[cfg(test)]
+pub(crate) fn read_rehearsal<T>(
+    database: &Path,
+    read: impl FnMut(&Connection) -> rusqlite::Result<T>,
+) -> io::Result<T> {
+    read_database(database, 2, read, |_| false).map_err(|error| io::Error::other(error.to_string()))
+}
+
 fn read_database_with_wal<T>(
     database: &Path,
     attempts: usize,

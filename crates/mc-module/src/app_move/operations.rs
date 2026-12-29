@@ -68,6 +68,7 @@ impl Engine {
                     record.totals.checked_at_ms = None;
                     record.totals.looked_again = false;
                     record.totals.left.clear();
+                    record.totals.accounted = record.totals.has_accounted();
                     record.totals.account.clear();
                 } else {
                     record.totals.looked_again = true;

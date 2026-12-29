@@ -50,7 +50,11 @@ pub(super) const OLD_CHATS: &str = "
       WHERE session_id IS NOT NULL AND session_id <> ''
       GROUP BY app, session_id";
 
-pub(super) fn plan(old: &Connection, listing: &MoveListing) -> rusqlite::Result<Vec<Unit>> {
+pub(super) fn plan(
+    old: &Connection,
+    listing: &MoveListing,
+    #[cfg(test)] trust_listed_folders: bool,
+) -> rusqlite::Result<Vec<Unit>> {
     let project_keys = old
         .prepare(
             "SELECT owner_id FROM memories WHERE level='project'
@@ -80,6 +84,8 @@ pub(super) fn plan(old: &Connection, listing: &MoveListing) -> rusqlite::Result<
                         updated_ms: *updated,
                     }),
             ),
+        #[cfg(test)]
+        trust_listed_folders,
     )?;
     let mut planned = vec![waiting(
         Key::new("person", "", ""),
@@ -222,16 +228,16 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
             if old.mark == unit.mark && (unit.key.kind != "chat" || old.reason == unit.reason) {
                 continue;
             }
-            super::cleanup::remove_scope(path, &record.id, Some(&unit.key), false)?;
+            super::cleanup::remove_scope(path, &record.id, Some(&unit.key))?;
             // The previously confirmed project-creation results still apply to these ids.
             unit.targets = old.targets;
         }
         changed.push(unit);
     }
     for vanished in prior.keys() {
-        super::cleanup::remove_scope(path, &record.id, Some(vanished), false)?;
+        super::cleanup::remove_scope(path, &record.id, Some(vanished))?;
     }
-    let mut conn = state::write(path)?;
+    let mut conn = state::work_writer(path)?;
     for batch in changed.chunks(IMPORT_BATCH) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for unit in batch {

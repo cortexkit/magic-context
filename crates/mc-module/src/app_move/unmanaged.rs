@@ -52,6 +52,16 @@ impl Removed {
 
 #[async_trait::async_trait]
 pub(super) trait Unmanaged: Send + Sync {
+    #[cfg(test)]
+    fn trust_listed_folders(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn before_project_checkpoint(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     async fn ensure(&self, path: &str) -> Result<Ensured, Refusal>;
     async fn remove(&self, projects: &[String]) -> Result<Removed, Refusal>;
 }

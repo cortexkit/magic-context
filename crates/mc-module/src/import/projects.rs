@@ -281,6 +281,7 @@ pub(crate) fn move_folders<'a>(
     conn: &Connection,
     keys: impl Iterator<Item = &'a str>,
     places: impl Iterator<Item = ChatFolder<'a>>,
+    #[cfg(test)] trust_listed_folders: bool,
 ) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
     let bindings = read_bindings(conn)?;
     let left = keys.map(|key| (key, LeftToBring::default())).collect();
@@ -300,6 +301,10 @@ pub(crate) fn move_folders<'a>(
                 .folders
                 .into_iter()
                 .filter(|name| {
+                    #[cfg(test)]
+                    if trust_listed_folders {
+                        return Path::new(name).is_absolute();
+                    }
                     let folder = Path::new(name);
                     is_legacy_key(key)
                         && usable(folder)

@@ -16,8 +16,16 @@ pub(super) fn read(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 pub(super) fn write(path: &Path) -> rusqlite::Result<Connection> {
+    writer(path, std::time::Duration::from_millis(100))
+}
+
+pub(super) fn work_writer(path: &Path) -> rusqlite::Result<Connection> {
+    writer(path, std::time::Duration::from_secs(10))
+}
+
+fn writer(path: &Path, timeout: std::time::Duration) -> rusqlite::Result<Connection> {
     let conn = crate::sqlite_checkpoint::open_context(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.busy_timeout(std::time::Duration::from_millis(100))?;
+    conn.busy_timeout(timeout)?;
     Ok(conn)
 }
 
@@ -37,8 +45,16 @@ pub(super) struct Totals {
     pub checked_at_ms: Option<i64>,
     #[serde(default)]
     pub looked_again: bool,
+    #[serde(default)]
+    pub accounted: bool,
     pub account: Vec<AccountRow>,
     pub left: Vec<Left>,
+}
+
+impl Totals {
+    pub fn has_accounted(&self) -> bool {
+        self.accounted || !self.account.is_empty()
+    }
 }
 
 pub(super) struct Move {
@@ -152,7 +168,7 @@ pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
 
 /// Do not let a worker leaving a step overwrite a concurrent request to give up.
 pub(super) fn step(path: &Path, id: &str, from: &str, to: &str) -> rusqlite::Result<bool> {
-    Ok(write(path)?.execute(
+    Ok(work_writer(path)?.execute(
         "UPDATE app_moves SET step=?3,updated_at_ms=?4 WHERE move_id=?1 AND state='running' AND step=?2",
         params![id, from, to, now()],
     )? == 1)
@@ -166,7 +182,7 @@ pub(super) fn finish(
     totals: &Totals,
     problem: Option<Problem>,
 ) -> rusqlite::Result<()> {
-    write(path)?.execute(
+    work_writer(path)?.execute(
         "UPDATE app_moves SET state=?3,totals=?4,problem=?5,updated_at_ms=?6
          WHERE move_id=?1 AND state='running' AND step=?2",
         params![
@@ -182,7 +198,7 @@ pub(super) fn finish(
 }
 
 pub(super) fn fail(path: &Path, id: &str, step: &str, problem: Problem) -> rusqlite::Result<()> {
-    write(path)?.execute(
+    work_writer(path)?.execute(
         "UPDATE app_moves SET state='failed',problem=?3,updated_at_ms=?4
          WHERE move_id=?1 AND state='running' AND step=?2",
         params![id, step, encode(&problem)?, now()],
@@ -196,7 +212,7 @@ pub(super) fn update_source(
     old: &Observed,
     from: &str,
 ) -> rusqlite::Result<()> {
-    let mut conn = write(path)?;
+    let mut conn = work_writer(path)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE app_moves SET step='listing',old_store=?3,updated_at_ms=?4

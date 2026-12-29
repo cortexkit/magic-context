@@ -24,7 +24,7 @@ async fn save(
     let path = path.to_owned();
     let id = id.to_owned();
     blocking(move || {
-        let mut conn = state::write(&path)?;
+        let mut conn = state::work_writer(&path)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         units::put(&tx, &id, &unit)?;
         if let Some((project, created)) = receipt {
@@ -60,12 +60,6 @@ pub(super) async fn copy(
     let started = std::time::Instant::now();
     let key = unit.key.clone();
     let result = async {
-        if unit.state == "copying" {
-            let path = path.to_owned();
-            let id = id.to_owned();
-            let key = key.clone();
-            blocking(move || super::cleanup::remove_scope(&path, &id, Some(&key), false)).await?;
-        }
         unit.state = "copying".into();
         let mut unit = save(path, id, unit, None).await?;
         let mut targets = BTreeSet::new();
@@ -150,7 +144,7 @@ pub(super) async fn copy(
             let id = id.to_owned();
             let key = key.clone();
             blocking(move || {
-                let mut conn = state::write(&path)?;
+                let mut conn = state::work_writer(&path)?;
                 for target in targets {
                     crate::import::project::copy_move_unit(
                         &mut conn,
@@ -166,6 +160,8 @@ pub(super) async fn copy(
                 Ok(())
             })
             .await?;
+            #[cfg(test)]
+            service.before_project_checkpoint()?;
             unit.state = "done".into();
         }
         save(path, id, unit, None).await?;

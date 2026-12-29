@@ -16,6 +16,8 @@ use super::state;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
 
 mod entorhinal;
+mod preservation;
+mod rehearsal;
 mod retries;
 mod samples;
 
@@ -28,6 +30,7 @@ struct Fake {
     ensured: Mutex<Vec<String>>,
     removed: Mutex<Vec<String>>,
     removal_reply: Mutex<Option<Removed>>,
+    busy_checkpoint: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     listing_refused: AtomicBool,
 }
 
@@ -46,6 +49,13 @@ impl ListingPages for Fake {
 
 #[async_trait::async_trait]
 impl Unmanaged for Fake {
+    fn before_project_checkpoint(&self) -> Result<(), Refusal> {
+        if let Some(at_checkpoint) = self.busy_checkpoint.lock().unwrap().take() {
+            at_checkpoint();
+            return Err(super::busy());
+        }
+        Ok(())
+    }
     async fn ensure(&self, path: &str) -> Result<Ensured, Refusal> {
         assert!(Path::new(path).is_dir());
         let name = Path::new(path).file_name().unwrap().to_str().unwrap();
@@ -101,6 +111,7 @@ impl Fixture {
             ensured: Mutex::default(),
             removed: Mutex::default(),
             removal_reply: Mutex::default(),
+            busy_checkpoint: Mutex::default(),
             listing_refused: AtomicBool::default(),
         });
         Self { dir, db, old, fake }

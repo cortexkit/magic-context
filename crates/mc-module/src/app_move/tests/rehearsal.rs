@@ -1,0 +1,323 @@
+use std::io;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+struct Rehearsal {
+    chats: BTreeMap<String, Vec<Value>>,
+    projects: Mutex<BTreeMap<String, String>>,
+}
+
+#[async_trait::async_trait]
+impl ListingPages for Rehearsal {
+    async fn page(&self, feed: Feed, after: Option<&str>, limit: u16) -> Result<Value, Refusal> {
+        let rows = self
+            .chats
+            .get(feed.request_harness())
+            .map_or(&[][..], Vec::as_slice);
+        let start = after.map_or(0, |after| after.parse::<usize>().unwrap());
+        let end = (start + usize::from(limit)).min(rows.len());
+        Ok(
+            json!({"source":{"state":"none","location":""},"sessions":&rows[start..end],
+            "next":(end < rows.len()).then(|| end.to_string())}),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl Unmanaged for Rehearsal {
+    fn trust_listed_folders(&self) -> bool {
+        true
+    }
+
+    async fn ensure(&self, folder: &str) -> Result<Ensured, Refusal> {
+        let mut projects = self.projects.lock().unwrap();
+        let next = format!("pj-rehearsal-{}", projects.len() + 1);
+        let created = !projects.contains_key(folder);
+        let project_id = projects.entry(folder.into()).or_insert(next).clone();
+        Ok(Ensured {
+            project_id,
+            path: folder.into(),
+            unmanaged: true,
+            created,
+        })
+    }
+
+    async fn remove(&self, ids: &[String]) -> Result<Removed, Refusal> {
+        self.projects
+            .lock()
+            .unwrap()
+            .retain(|_, id| !ids.contains(id));
+        Ok(Removed {
+            removed: ids.to_vec(),
+            kept: Vec::new(),
+        })
+    }
+}
+
+fn guarded_path(path: &Path, live: &Path) -> io::Result<PathBuf> {
+    let forbid = || {
+        io::Error::other("use a private copy and an output folder outside the live CortexKit store")
+    };
+    let absolute = std::env::current_dir()?.join(path);
+    if absolute.starts_with(live) {
+        return Err(forbid());
+    }
+    let resolved = absolute.canonicalize()?;
+    let real_live = live.canonicalize().unwrap_or_else(|_| live.to_owned());
+    if resolved.starts_with(live) || resolved.starts_with(real_live) {
+        return Err(forbid());
+    }
+    Ok(resolved)
+}
+
+fn summary(conn: &Connection) -> rusqlite::Result<Value> {
+    let integrity = conn
+        .prepare("PRAGMA integrity_check")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let tables = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut counts = BTreeMap::<_, i64>::new();
+    for name in tables {
+        let sql = format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\""));
+        counts.insert(name, conn.query_row(&sql, [], |r| r.get(0))?);
+    }
+    Ok(json!({"integrity_check": integrity, "tables":counts}))
+}
+
+fn listings(conn: &Connection, out: &Path) -> rusqlite::Result<(Rehearsal, usize)> {
+    let mut chats: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut synthetic = BTreeMap::<String, PathBuf>::new();
+    let mut query = conn.prepare(&format!(
+        "SELECT s.app,s.session_id,
+           (SELECT p.project_path FROM session_projects p WHERE p.session_id=s.session_id AND
+             (CASE p.harness WHEN 'opencode' THEN 'opencode2' ELSE p.harness END)=s.app ORDER BY updated_at DESC LIMIT 1),
+           (SELECT n.project_path FROM notes n WHERE n.session_id=s.session_id AND substr(n.project_path,1,1)='/' AND
+             (CASE n.harness WHEN 'opencode' THEN 'opencode2' ELSE n.harness END)=s.app ORDER BY updated_at DESC LIMIT 1),
+           (SELECT max(h.updated_at) FROM message_history_source h WHERE h.session_id=s.session_id AND
+             (CASE h.harness WHEN 'opencode' THEN 'opencode2' ELSE h.harness END)=s.app),
+           (SELECT count(*) FROM message_history_source h WHERE h.session_id=s.session_id AND
+             (CASE h.harness WHEN 'opencode' THEN 'opencode2' ELSE h.harness END)=s.app)
+         FROM ({}) s WHERE s.app IN ('opencode2','pi') ORDER BY s.app,s.session_id",
+        super::super::listing::OLD_CHATS,
+    ))?;
+    let mut hints = BTreeMap::<String, String>::new();
+    let mut descriptions = Vec::new();
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let binding: Option<String> = row.get(2)?;
+        let hint: Option<String> = row.get(3)?;
+        if let (Some(key), Some(path)) = (&binding, &hint) {
+            hints.entry(key.clone()).or_insert_with(|| path.clone());
+        }
+        descriptions.push((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            binding,
+            hint,
+            row.get::<_, Option<i64>>(4)?.unwrap_or(1),
+            row.get::<_, i64>(5)?,
+        ));
+    }
+    for (app, session, binding, hint, updated, messages) in descriptions {
+        let folder = if let Some(binding) = binding.filter(|key| !key.is_empty()) {
+            if Path::new(&binding).is_absolute() {
+                binding
+            } else if let Some(hint) = hint.or_else(|| hints.get(&binding).cloned()) {
+                hint
+            } else {
+                let index = synthetic.len();
+                synthetic
+                    .entry(binding)
+                    .or_insert_with(|| out.join("listed-folders").join(format!("project-{index}")))
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        } else {
+            String::new()
+        };
+        chats.entry(app).or_default().push(json!({
+            "session":session, "folder":folder,"created_at_ms":1,
+            "updated_at_ms":updated, "message_count":messages,
+            "subagent":"no","supported":true,
+        }));
+    }
+    Ok((
+        Rehearsal {
+            chats,
+            projects: Mutex::default(),
+        },
+        synthetic.len(),
+    ))
+}
+
+fn used_bytes(path: &Path) -> u64 {
+    std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| {
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                return 0;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                return 0;
+            };
+            if metadata.is_dir() {
+                return used_bytes(&entry.path());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                metadata.blocks().saturating_mul(512)
+            }
+            #[cfg(not(unix))]
+            metadata.len()
+        })
+        .sum()
+}
+
+async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
+    let old = guarded_path(old, live).unwrap();
+    let out = guarded_path(out, live).unwrap();
+    assert!(
+        old.is_file(),
+        "MC_APP_MOVE_STORE must be a private database file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            old.metadata().unwrap().nlink(),
+            1,
+            "use a private copy, not a hard link"
+        );
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = old.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = Path::new(&sidecar);
+        if sidecar.symlink_metadata().is_ok() {
+            guarded_path(sidecar, live).unwrap();
+        }
+    }
+    assert!(
+        std::fs::read_dir(&out).unwrap().next().is_none(),
+        "MC_APP_MOVE_OUT must be empty"
+    );
+    let (old_before, (backend, synthetic)) =
+        crate::import::old_store::read_rehearsal(&old, |conn| {
+            Ok((summary(conn)?, listings(conn, &out)?))
+        })
+        .unwrap();
+    let backend = Arc::new(backend);
+    let database = out.join("mc.db");
+    let db = Arc::new(ContextDb::create(&database).unwrap());
+    let dest_before = summary(&state::read(&database).unwrap()).unwrap();
+
+    let peak = Arc::new(std::sync::atomic::AtomicU64::new(used_bytes(&out)));
+    let sample = tokio::spawn({
+        let (out, peak) = (out.clone(), peak.clone());
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tick.tick().await;
+                peak.fetch_max(used_bytes(&out), Ordering::Relaxed);
+            }
+        }
+    });
+    let mut engine = Engine::new(db, old.clone(), backend.clone());
+    engine.auto_start = false;
+    let engine = Arc::new(engine);
+    let mut elapsed = BTreeMap::<String, u128>::new();
+    let mut time = Instant::now();
+    start(&engine).await;
+    elapsed.insert("start".into(), time.elapsed().as_millis());
+    let mut prepared = None;
+    loop {
+        let row = state::load(&state::read(&database).unwrap(), ID)
+            .unwrap()
+            .unwrap();
+        if row.state != "running" {
+            break;
+        }
+        time = Instant::now();
+        engine.advance(&row, &mut prepared).await.unwrap();
+        *elapsed.entry(row.step).or_default() += time.elapsed().as_millis();
+    }
+    drop(prepared);
+    let ready = ask(&engine, "status").await;
+    assert_eq!(ready["move"]["state"], "ready", "{ready}");
+    let dest_ready = summary(&state::read(&database).unwrap()).unwrap();
+    time = Instant::now();
+    let checked = ask(&engine, "look_again").await;
+    assert_eq!(checked["move"]["state"], "ready", "{checked}");
+    elapsed.insert("look_again".into(), time.elapsed().as_millis());
+    time = Instant::now();
+    ask(&engine, "give_up").await;
+    engine.resume().await;
+    elapsed.insert("give_up".into(), time.elapsed().as_millis());
+    let given_up = ask(&engine, "status").await;
+    assert_eq!(given_up["move"]["state"], "given_up", "{given_up}");
+    assert!(backend.projects.lock().unwrap().is_empty());
+    let old_after = crate::import::old_store::read_rehearsal(&old, summary).unwrap();
+    let dest_after = summary(&state::read(&database).unwrap()).unwrap();
+    sample.abort();
+    let _ = sample.await;
+    let peak = peak.load(Ordering::Relaxed).max(used_bytes(&out));
+    assert_eq!(
+        old_before, old_after,
+        "the rehearsal must leave the input unchanged"
+    );
+    json!({"step_ms":elapsed,"synthetic_folder_keys":synthetic,"peak_output_bytes":peak,
+        "account":ready["move"]["account"],"reasons":ready["move"]["left"],"give_up_left":given_up["move"]["left"],
+        "input_before":old_before,"input_after":old_after,
+        "destination_before":dest_before,"destination_ready":dest_ready,"destination_after":dest_after})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual rehearsal with a private copy and empty output folder; never use a live store"]
+async fn real_store_move() {
+    let old = PathBuf::from(std::env::var_os("MC_APP_MOVE_STORE").expect("set MC_APP_MOVE_STORE"));
+    let out = PathBuf::from(std::env::var_os("MC_APP_MOVE_OUT").expect("set MC_APP_MOVE_OUT"));
+    let home = std::env::home_dir().expect("home directory for the live store guard");
+    println!(
+        "{}",
+        serde_json::to_string(&rehearse(&old, &out, &home.join(".local/share/cortexkit")).await)
+            .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_store_move_rehearsal_uses_private_paths_and_synthetic_folders() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    f.seed_one(&old, "managed", 1);
+    drop(old);
+    let out = f.folder("output");
+    let live = f.folder("not-an-input");
+    let nested = live.join("context.db");
+    std::fs::write(&nested, "not to be opened").unwrap();
+    assert!(guarded_path(&nested, &live).is_err());
+    assert!(guarded_path(&live, &live).is_err());
+    #[cfg(unix)]
+    {
+        let symlink = f.dir.path().join("aliased-input");
+        std::os::unix::fs::symlink(nested, &symlink).unwrap();
+        assert!(guarded_path(&symlink, &live).is_err());
+    }
+    let report = rehearse(&f.old, &out, &live).await;
+    assert_eq!(report["synthetic_folder_keys"], 1);
+    assert_eq!(tally(&report, "memory"), (1, 1, 0));
+    assert_eq!(report["destination_before"]["tables"]["memories"], 0);
+    assert_eq!(report["destination_ready"]["tables"]["memories"], 1);
+    assert_eq!(report["destination_after"]["tables"]["memories"], 0);
+    assert_eq!(
+        report["destination_after"]["integrity_check"],
+        json!(["ok"])
+    );
+    assert!(report["peak_output_bytes"].as_u64().unwrap() > 0);
+}

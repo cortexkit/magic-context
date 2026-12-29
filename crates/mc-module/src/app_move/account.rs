@@ -285,6 +285,11 @@ fn projects(
 }
 
 pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Result<()> {
+    let released = if record.totals.has_accounted() {
+        Some(super::cleanup::release_missing(path, &record.id)?)
+    } else {
+        None
+    };
     let mut reader = state::read(path)?;
     let tx = reader.transaction()?;
     let units = units::all(&tx, &record.id)?;
@@ -293,7 +298,7 @@ pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Re
     projects(old, &tx, &units, &mut account, &record.id)?;
     tx.commit()?;
 
-    let mut conn = state::write(path)?;
+    let mut conn = state::work_writer(path)?;
     let entries: Vec<_> = units
         .into_keys()
         .map(|key| {
@@ -320,6 +325,7 @@ pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Re
     }
     let mut totals = record.totals;
     let problem = account.finish(&mut totals);
+    totals.accounted = true;
     totals.checked_at_ms = problem.is_none().then(state::now);
     state::finish(
         path,
@@ -328,5 +334,9 @@ pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Re
         if problem.is_none() { "ready" } else { "failed" },
         &totals,
         problem,
-    )
+    )?;
+    if let Some(released) = released {
+        tracing::info!(move_id=%record.id, released, "ck-mc: released missing app move copies");
+    }
+    Ok(())
 }
