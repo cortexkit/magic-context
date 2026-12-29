@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { getMagicContextStorageDir } from "@magic-context/core/shared/data-path";
 import {
     resolveModelRefForOmp,
@@ -70,6 +70,7 @@ export interface MigrateOpenCodeSessionToPiOptions {
 }
 
 export interface MigrationResult {
+    recovered?: never;
     outputPath: string;
     piSessionId: string;
     messageCount: number;
@@ -103,6 +104,13 @@ export interface MigrationResult {
     /** Recovery sweep reconciled before this migration ran (only when the journal is active). */
     recovery?: MigrationSweepReport;
     dryRun: boolean;
+}
+
+interface RecoveredMigrationResult {
+    recovered: "matches" | "differs" | "unverified";
+    outputPath: string;
+    piSessionId: string;
+    recovery: MigrationSweepReport;
 }
 
 /**
@@ -347,6 +355,7 @@ function hasMigrationJournal(db: DatabaseLike): boolean {
 export function sweepPendingMigrations(
     db: DatabaseLike,
     fs: FileSystemLike = defaultFs(),
+    onFinished?: (row: MigrationPendingRow) => void,
 ): MigrationSweepReport {
     const report: MigrationSweepReport = {
         completed: 0,
@@ -371,6 +380,7 @@ export function sweepPendingMigrations(
                 row.migration_key,
             );
             report.completed += 1;
+            onFinished?.(row);
             continue;
         }
         if (row.phase === "db_committed") {
@@ -382,6 +392,7 @@ export function sweepPendingMigrations(
                     row.migration_key,
                 );
                 report.rolledForward += 1;
+                onFinished?.(row);
             } else {
                 // Lost: committed state with no recoverable session bytes.
                 report.lost.push(row);
@@ -413,6 +424,28 @@ function readPendingMigration(
     return stmt<MigrationPendingRow>(db, JOURNAL_SELECT_SQL).get(migrationKey);
 }
 
+function migrationRequestToken(
+    options: readonly unknown[],
+    chat: SourceChat,
+    state: SourceMigrationState,
+): string {
+    const hash = createHash("sha256");
+    const add = (value: unknown) => hash.update(`${JSON.stringify(value)}\n`);
+    add(options);
+    add(chat.session);
+    add([chat.sourceMessageCount, chat.undoneMessageCount, [...chat.undoneMessageIds]]);
+    // Hash each row separately so a large chat does not need a second serialized copy.
+    for (const rows of [chat.messages, chat.parts, state.compartments, state.facts, state.notes]) {
+        add(rows.length);
+        for (const row of rows) add(row);
+    }
+    return `v1-${hash.digest("hex").slice(0, 32)}`;
+}
+
+function requestTokenFromStage(path: string): string | undefined {
+    return /^(v1-[0-9a-f]{32})(?:-[0-9a-f]+)?\.jsonl$/.exec(basename(path))?.[1];
+}
+
 /**
  * Claim the journal identity for this migration key BEFORE building the
  * session content: mint the Pi uuid on first attempt and persist it in a
@@ -436,6 +469,7 @@ function claimJournalIdentity(args: {
     targetHarness: string;
     finalPathFor: (piSessionId: string) => string;
     stageDir: string;
+    requestToken: string;
     now: number;
 }): { row: MigrationPendingRow; resumed: boolean } {
     const existing = readPendingMigration(args.db, args.migrationKey);
@@ -457,7 +491,7 @@ function claimJournalIdentity(args: {
         args.targetHarness,
         piSessionId,
         args.finalPathFor(piSessionId),
-        join(args.stageDir, `${args.migrationKey}.jsonl`),
+        join(args.stageDir, `${args.requestToken}.jsonl`),
         args.now,
     );
     // Re-read: a concurrent writer may have won the insert race, in which case
@@ -1184,6 +1218,45 @@ function insertCompactionMarker(
     };
 }
 
+interface SourceMigrationState {
+    compartments: CortexkitCompartmentRow[];
+    facts: CortexkitSessionFactRow[];
+    notes: CortexkitNoteRow[];
+    hasNotes: boolean;
+}
+
+function readSourceMigrationState(db: DatabaseLike, sessionId: string): SourceMigrationState {
+    // A chat that went on in OpenCode 2 has older rows under `opencode` and
+    // newer ones under `opencode2`. One sequence counts through both.
+    const compartments = stmt<CortexkitCompartmentRow>(
+        db,
+        `SELECT sequence, start_message, end_message, start_message_id, end_message_id,
+                title, content, created_at, p1, p2, p3, p4, importance, episode_type, legacy
+           FROM compartments
+          WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
+       ORDER BY sequence ASC`,
+    ).all(sessionId);
+    const facts = stmt<CortexkitSessionFactRow>(
+        db,
+        `SELECT category, content, created_at, updated_at
+           FROM session_facts
+          WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
+       ORDER BY category ASC, id ASC`,
+    ).all(sessionId);
+    // Smart notes belong to the project, so the new chat sees them without a copy.
+    const hasNotes = hasTable(db, "notes");
+    const notes = hasNotes
+        ? stmt<CortexkitNoteRow>(
+              db,
+              `SELECT content, created_at, updated_at, anchor_ordinal
+           FROM notes
+          WHERE session_id = ? AND type = 'session' AND status = 'active'
+       ORDER BY id ASC`,
+          ).all(sessionId)
+        : [];
+    return { compartments, facts, notes, hasNotes };
+}
+
 /**
  * Copy compartments, session_facts and the chat's own active notes from the
  * source OpenCode session into a new Pi session keyed by the migrated session UUID. Boundary
@@ -1201,7 +1274,7 @@ function insertCompactionMarker(
  */
 function copyMagicContextState(args: {
     cortexkitDb: DatabaseLike;
-    sourceSessionId: string;
+    sourceState: SourceMigrationState;
     piSessionId: string;
     /** The label the target registers its sessions under. Search by meaning matches on it. */
     targetHarness: "pi" | "omp";
@@ -1214,17 +1287,12 @@ function copyMagicContextState(args: {
     now: number;
     dryRun: boolean;
 }): CopyMagicContextStatePlan {
-    // A chat that went on in OpenCode 2 has the older rows under `opencode` and the newer
-    // ones under `opencode2`. One sequence counts through both.
-    const sourceCompartments = stmt<CortexkitCompartmentRow>(
-        args.cortexkitDb,
-        `SELECT sequence, start_message, end_message, start_message_id, end_message_id,
-              title, content, created_at,
-              p1, p2, p3, p4, importance, episode_type, legacy
-         FROM compartments
-        WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
-     ORDER BY sequence ASC`,
-    ).all(args.sourceSessionId);
+    const {
+        compartments: sourceCompartments,
+        facts,
+        notes: sourceNotes,
+        hasNotes,
+    } = args.sourceState;
 
     const tellsOfUndone = (c: CortexkitCompartmentRow) =>
         args.undoneMessageIds.has(c.start_message_id) ||
@@ -1234,14 +1302,7 @@ function copyMagicContextState(args: {
     );
 
     const seenFacts = new Set<string>();
-    const sourceFacts = stmt<CortexkitSessionFactRow>(
-        args.cortexkitDb,
-        `SELECT category, content, created_at, updated_at
-         FROM session_facts
-        WHERE session_id = ? AND harness IN ('opencode', 'opencode2')
-     ORDER BY category ASC, id ASC`,
-    )
-        .all(args.sourceSessionId)
+    const sourceFacts = facts
         .filter((fact) => {
             // Both labels can hold the same fact.
             const key = JSON.stringify([fact.category, fact.content]);
@@ -1298,17 +1359,6 @@ function copyMagicContextState(args: {
         });
     }
 
-    // Smart notes belong to the project, so the new chat sees them without a copy.
-    const hasNotes = hasTable(args.cortexkitDb, "notes");
-    const sourceNotes = hasNotes
-        ? stmt<CortexkitNoteRow>(
-              args.cortexkitDb,
-              `SELECT content, created_at, updated_at, anchor_ordinal
-                 FROM notes
-                WHERE session_id = ? AND type = 'session' AND status = 'active'
-             ORDER BY id ASC`,
-          ).all(args.sourceSessionId)
-        : [];
     // The source and the copy count their messages differently, so the message is found
     // again by the time of the note.
     const remappedNotes = sourceNotes.map((note): RemappedNote => {
@@ -1601,17 +1651,22 @@ function ensureValidOptions(
 
 export function migrateOpenCodeSessionToPi(
     opts: MigrateOpenCodeSessionToPiOptions,
-): MigrationResult {
+): MigrationResult | RecoveredMigrationResult {
     const fs = opts.fs ?? defaultFs();
     const now = opts.now ?? new Date();
     const opencodeDbPath = opts.opencodeDbPath ?? defaultOpenCodeDbPath();
     const piSessionsRoot = opts.piSessionsRoot ?? defaultPiSessionsRoot();
     const ownsDb = !opts.db;
-    const db = opts.db ?? openExistingDatabase(opencodeDbPath, { readonly: true });
-    if (db === null) {
-        throw new Error(`OpenCode database not found at ${opencodeDbPath}; nothing to migrate.`);
-    }
-    if (!isOpenCodeV2Store(db)) assertOpenCodeStoreGeneration(db, "v1", opencodeDbPath);
+    let db = opts.db;
+    const readChat = () => {
+        db ??= openExistingDatabase(opencodeDbPath, { readonly: true }) ?? undefined;
+        if (!db)
+            throw new Error(
+                `OpenCode database not found at ${opencodeDbPath}; nothing to migrate.`,
+            );
+        if (!isOpenCodeV2Store(db)) assertOpenCodeStoreGeneration(db, "v1", opencodeDbPath);
+        return fetchRows(db, opts.sessionId, opts.maxMessages);
+    };
 
     // Cortexkit DB: when not provided explicitly, open the canonical
     // shared DB read-write (we'll INSERT into compartments + session_facts).
@@ -1636,19 +1691,65 @@ export function migrateOpenCodeSessionToPi(
     }
 
     try {
-        const { session, messages, parts, ...source } = fetchRows(
-            db,
-            opts.sessionId,
-            opts.maxMessages,
-        );
         const targetHarness = opts.targetHarness ?? "pi";
+        const requestToken = (chat: SourceChat, state: SourceMigrationState) =>
+            migrationRequestToken(
+                [
+                    targetHarness,
+                    resolve(piSessionsRoot),
+                    resolve(opencodeDbPath),
+                    opts.maxMessages,
+                    opts.provider,
+                    opts.modelId,
+                    chat.session.directory ?? chat.session.path ?? process.cwd(),
+                ],
+                chat,
+                state,
+            );
+        const journalActive = cortexkitDb !== null && !opts.dryRun;
+        let recovery: MigrationSweepReport | undefined;
+        let migrationKey: string | undefined;
+        if (cortexkitDb !== null) assertNoUnmigratedAuthority(cortexkitDb);
+        if (journalActive && cortexkitDb !== null) {
+            if (!hasMigrationJournal(cortexkitDb)) {
+                throw new Error(
+                    "context.db has no migration_pending journal (shared schema older than v78). Run a harness session once so the plugin can upgrade the schema, then retry doctor migrate.",
+                );
+            }
+            migrationKey = migrationKeyFor(opts.sessionId, targetHarness);
+            let finished: MigrationPendingRow | undefined;
+            recovery = sweepPendingMigrations(cortexkitDb, fs, (row) => {
+                if (row.migration_key === migrationKey) finished = row;
+            });
+            if (finished) {
+                const oldToken = requestTokenFromStage(finished.stage_path);
+                let recovered: RecoveredMigrationResult["recovered"] = "unverified";
+                if (oldToken) {
+                    try {
+                        const chat = readChat();
+                        const state = readSourceMigrationState(cortexkitDb, opts.sessionId);
+                        recovered = oldToken === requestToken(chat, state) ? "matches" : "differs";
+                    } catch {
+                        // The file is already recovered even if the source cannot be read.
+                    }
+                }
+                return {
+                    recovered,
+                    outputPath: finished.final_path,
+                    piSessionId: finished.pi_session_id,
+                    recovery,
+                };
+            }
+        }
+
+        const chat = readChat();
+        const { session, messages, parts, ...source } = chat;
         const model = newestModel(messages, targetHarness);
         const provider = opts.provider ?? model.provider;
         const modelId = opts.modelId ?? model.modelId;
         const cwd = session.directory ?? session.path ?? process.cwd();
         const outputDir = join(piSessionsRoot, projectPathToPiDirSlug(cwd));
         if (cortexkitDb !== null) {
-            assertNoUnmigratedAuthority(cortexkitDb);
             const boundaryColumns = stmt<{ name: string }>(
                 cortexkitDb,
                 "PRAGMA table_info(compartments)",
@@ -1668,26 +1769,18 @@ export function migrateOpenCodeSessionToPi(
                 );
             }
         }
+        const state =
+            cortexkitDb === null ? null : readSourceMigrationState(cortexkitDb, session.id);
 
         // Journal-backed runs (real cortexkit DB, not a dry run) reconcile any
         // interrupted attempts FIRST, then claim this migration's identity.
         // The sweep runs by phase with no time thresholds; see
         // sweepPendingMigrations for the reconciliation arms.
-        const journalActive = cortexkitDb !== null && !opts.dryRun;
-        let recovery: MigrationSweepReport | undefined;
-        let migrationKey: string | undefined;
         let journalResumed = false;
         let piSessionId: string;
         let finalPath: string;
         let stagePath: string;
-        if (journalActive && cortexkitDb !== null) {
-            if (!hasMigrationJournal(cortexkitDb)) {
-                throw new Error(
-                    "context.db has no migration_pending journal (shared schema older than v78). Run a harness session once so the plugin can upgrade the schema, then retry doctor migrate.",
-                );
-            }
-            recovery = sweepPendingMigrations(cortexkitDb, fs);
-            migrationKey = migrationKeyFor(session.id, targetHarness);
+        if (migrationKey !== undefined && cortexkitDb !== null && state !== null) {
             const claimed = claimJournalIdentity({
                 db: cortexkitDb,
                 migrationKey,
@@ -1699,6 +1792,7 @@ export function migrateOpenCodeSessionToPi(
                 // scans for session files, on the same filesystem so the
                 // stage→final rename stays atomic.
                 stageDir: join(dirname(piSessionsRoot), MIGRATION_STAGE_DIRNAME),
+                requestToken: requestToken(chat, state),
                 now: now.getTime(),
             });
             piSessionId = claimed.row.pi_session_id;
@@ -1730,10 +1824,10 @@ export function migrateOpenCodeSessionToPi(
             boundariesApproximated: 0,
         };
         let plan: CopyMagicContextStatePlan | null = null;
-        if (cortexkitDb !== null) {
+        if (cortexkitDb !== null && state !== null) {
             plan = copyMagicContextState({
                 cortexkitDb,
-                sourceSessionId: session.id,
+                sourceState: state,
                 piSessionId,
                 targetHarness,
                 messageIdToFirstPiEntryId: buildResult.messageIdToFirstPiEntryId,
@@ -1826,7 +1920,7 @@ export function migrateOpenCodeSessionToPi(
             dryRun: Boolean(opts.dryRun),
         };
     } finally {
-        if (ownsDb) db.close();
+        if (ownsDb) db?.close();
         if (ownsCortexkitDb && cortexkitDb !== null) cortexkitDb.close();
     }
 }
@@ -1895,6 +1989,17 @@ export async function runMigrateCli(args: string[]): Promise<number> {
             for (const line of formatMigrationSweepLines(result.recovery)) {
                 console.log(line);
             }
+        }
+        if (result.recovered) {
+            console.log(`Recovered ${target} session JSONL: ${result.outputPath}`);
+            if (result.recovered !== "matches") {
+                const reason =
+                    result.recovered === "differs"
+                        ? "The source or migration options differ from the interrupted run."
+                        : "The interrupted run's source and options could not be verified.";
+                console.log(`${reason} Re-run the migration command to make another copy.`);
+            }
+            return 0;
         }
         const action = result.dryRun ? "Would write" : "Wrote";
         console.log(`${action} ${target} session JSONL:`);

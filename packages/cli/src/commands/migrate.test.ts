@@ -1247,6 +1247,63 @@ describe("migration journal — crash-safe lifecycle", () => {
         ).n;
     }
 
+    it.each([
+        ["intact stage", "matches"],
+        ["finished rename", "matches"],
+        ["changed options", "differs"],
+        ["edited source text", "differs"],
+        ["edited source summary", "differs"],
+        ["deleted source", "unverified"],
+        ["legacy journal", "unverified"],
+    ] as const)("reports the original copy without duplicating it after %s", (scenario, recovered) => {
+        const db = makeDb();
+        const { sessionId } = insertSyntheticSession(db);
+        const ck = makeCortexkitDb();
+        insertCompartment(ck, sessionId);
+        const sessionsRoot = join(tempDir(), "sessions");
+        const opts = { db, sessionId, cortexkitDb: ck, piSessionsRoot: sessionsRoot };
+        const disk = { writeFileAtomic, unlinkSync, existsSync, renameSync, mkdirSync };
+        expect(() =>
+            migrateOpenCodeSessionToPi({
+                ...opts,
+                fs: {
+                    ...disk,
+                    renameSync(from, to) {
+                        if (scenario === "finished rename") renameSync(from, to);
+                        throw new Error("interrupted before clearing the journal");
+                    },
+                },
+            }),
+        ).toThrow("interrupted before clearing the journal");
+        const [row] = readJournalRows(ck);
+        if (scenario === "edited source text") {
+            db.exec("UPDATE part SET data = json_set(data, '$.text', 'edited') WHERE id = 'prt_1'");
+        }
+        if (scenario === "edited source summary")
+            ck.exec("UPDATE compartments SET content = 'edited'");
+        if (scenario === "deleted source") db.exec("DELETE FROM session");
+        if (scenario === "legacy journal") {
+            const legacyPath = join(dirname(row.stage_path), `${row.migration_key}.jsonl`);
+            renameSync(row.stage_path, legacyPath);
+            ck.prepare("UPDATE migration_pending SET stage_path = ?").run(legacyPath);
+        }
+
+        const result = migrateOpenCodeSessionToPi({
+            ...opts,
+            maxMessages: scenario === "changed options" ? 200 : undefined,
+        });
+        expect(result).toMatchObject({
+            recovered,
+            outputPath: row.final_path,
+            piSessionId: row.pi_session_id,
+        });
+        expect(existsSync(row.final_path)).toBe(true);
+        expect(readJournalRows(ck)).toEqual([]);
+        expect(
+            ck.prepare("SELECT count(*) AS n FROM compartments WHERE harness = 'pi'").get(),
+        ).toEqual({ n: 1 });
+    });
+
     it("happy path: stage lands outside the sessions root, final in it, journal row cleared", () => {
         const db = makeDb();
         const { sessionId } = insertSyntheticSession(db);
