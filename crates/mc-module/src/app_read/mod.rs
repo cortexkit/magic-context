@@ -1855,6 +1855,8 @@ pub(crate) mod storage_name_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::check_samples;
+#[cfg(test)]
 pub(crate) use tests::update_v36_memory_samples;
 
 #[cfg(all(test, target_os = "linux"))]

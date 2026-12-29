@@ -236,7 +236,12 @@ fn synapse(module: &str) -> Option<Provider> {
 async fn wait_for(expectation: &str, mut reached: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
     while !reached() {
-        assert!(started.elapsed() < Duration::from_secs(8), "{expectation}");
+        // Only ends a test that hangs: the embedding calls take real time, and
+        // on a busy build server a round needs far more than its usual second.
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{expectation}"
+        );
         // A tight loop of SQLite reads competes with the loopback HTTP
         // endpoint. Wait for real I/O without moving the upkeep clock.
         tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(2)))

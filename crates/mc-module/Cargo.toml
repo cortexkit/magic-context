@@ -107,7 +107,7 @@ cortexkit-bus-client = "=0.7.5"
 # CortexKit vault over ck-mc's own SDK consumer (`vault.rs`), and shared
 # memories are sealed and opened under the fleet epoch key with its typed
 # fleet epoch calls (`replica/seal.rs`).
-cortexkit-claustrum-client = "=0.27.0"
+cortexkit-claustrum-client = "=0.27.1"
 # Used directly for the bus events that carry a payload and replica traffic.
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 futures-util = { workspace = true }

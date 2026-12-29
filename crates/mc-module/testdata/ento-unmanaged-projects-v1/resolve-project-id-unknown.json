@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:phone","method":"resolve_project_id","params":{"include_unmanaged":true,"projectId":"pj-never-seen"},"reply":{"result":{"generation":1,"gone":false,"incarnation":"0123456789abcdef","projectId":"pj-never-seen","via":"unknown"}}}
+]

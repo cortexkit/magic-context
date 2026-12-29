@@ -1,0 +1,3 @@
+[
+  {"principal":"reserved:phone","method":"resolve_project_id","params":{"include_unmanaged":true,"projectId":"pj-removed"},"reply":{"result":{"generation":6,"gone":true,"incarnation":"0123456789abcdef","projectId":"pj-removed","via":"gone"}}}
+]
