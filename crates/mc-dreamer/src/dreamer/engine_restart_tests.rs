@@ -186,6 +186,60 @@ async fn run_all_continues_the_interrupted_occurrence_with_its_remaining_budget(
 }
 
 #[tokio::test(start_paused = true)]
+async fn run_all_continuing_a_restart_early_keeps_the_next_regular_slot() {
+    const MINUTE: i64 = 60_000;
+    let (_dir, db) = fixture();
+    // There is always a regular occurrence inside the two-minute recovery
+    // delay with this schedule, regardless of the current time of day.
+    let settings = Settings {
+        schedules: [(KIND.to_owned(), "* * * * *".to_owned())].into(),
+        ..Settings::default()
+    };
+    let engine = restarting_engine("new", &db, &settings);
+    let now = now_ms();
+    make_due(&db);
+    let interrupted = db.with_connection(|conn| {
+        let due = store::due(conn, now).unwrap().remove(0);
+        restart::start_run(conn, &due, KIND, "swe", now, OLD_HOLDER, i32::MAX as u32).unwrap()
+    });
+    assert!(engine.start(&db, now));
+    let approval = engine.run_all_check(&db, &settings, PROJECT, now).unwrap();
+    let (task, _) = approval.tasks.first().unwrap();
+    assert_eq!(approval.restarts.get(task), Some(&interrupted));
+    let resume_at = schedule(&db).3.unwrap();
+    assert_eq!(resume_at, now + restart::DELAY_MS);
+
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+            Ends::Spent("ok", 1),
+        ],
+    ));
+    let (dispatch, fence) = DispatchFence::observe(&client);
+    engine
+        .run_all(&db, &dispatch, &settings, PROJECT, &approval)
+        .unwrap();
+    drop(dispatch);
+    fence.settled(&engine).await;
+
+    let rows = spend(&db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].0.as_deref(), Some("applied"));
+    let next_regular = rows[1].1.unwrap() / MINUTE * MINUTE + MINUTE;
+    assert!(
+        next_regular <= resume_at,
+        "the early run must finish before the regular slot"
+    );
+    assert_eq!(
+        schedule(&db).3,
+        Some(next_regular),
+        "Run All must not skip the next regular slot"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn restart_retries_recovery_before_dispatch_or_manual_admission() {
     let (_dir, db) = fixture();
     let settings = Settings::default();

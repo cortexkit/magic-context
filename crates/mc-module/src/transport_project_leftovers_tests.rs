@@ -279,13 +279,25 @@ async fn project_leftovers_rejects_timeout_and_refusal_but_accepts_a_legacy_repl
 
 #[tokio::test]
 async fn deletes_only_chats_that_still_belong_to_the_removed_project() {
+    delete_only_the_chat_without_an_ownership_dispute(None).await;
+}
+
+#[tokio::test]
+async fn leftovers_keeps_a_chat_whose_saved_states_name_two_projects() {
+    // The removed project sorts first. Picking the first saved state would
+    // put the disputed chat in that project's deletion preview.
+    let other = format!("{PROJECT}-other");
+    delete_only_the_chat_without_an_ownership_dispute(Some(&other)).await;
+}
+
+async fn delete_only_the_chat_without_an_ownership_dispute(other_project: Option<&str>) {
     let f = Leftovers::new().await;
     let store = Store::open(&f.fixture.dir.path().join("sessions.db")).unwrap();
     for (chat, runner, project) in [
         ("reopened", "thalamus-harness", None),
         ("stayed", "thalamus-harness", Some(PROJECT)),
         ("disputed", "thalamus-harness", Some(PROJECT)),
-        ("disputed", "other-runner", None),
+        ("disputed", "other-runner", other_project),
     ] {
         store
             .save(
@@ -338,7 +350,7 @@ async fn deletes_only_chats_that_still_belong_to_the_removed_project() {
         .iter()
         .find(|fact| fact["label"] == "Chat summaries and search entries: chats")
         .expect("the preview counts the chats");
-    assert_eq!(chats["value"].as_f64(), Some(1.0), "{preview}");
+    let preview_count = chats["value"].as_f64();
     let result = f
         .run(run_params(params, &preview, "projectless-chat"), &yes)
         .await;
@@ -352,7 +364,13 @@ async fn deletes_only_chats_that_still_belong_to_the_removed_project() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(kept, ["disputed", "reopened"]);
+    assert_eq!(
+        (preview_count, kept),
+        (
+            Some(1.0),
+            vec!["disputed".to_owned(), "reopened".to_owned()]
+        )
+    );
 }
 
 #[tokio::test]
