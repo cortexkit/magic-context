@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 fn fact(conn: &Connection, session: &str, key: &str, id: i64) {
     summary(conn, session, 1);
@@ -21,6 +22,265 @@ fn fact(conn: &Connection, session: &str, key: &str, id: i64) {
 }
 
 const QUOTE: &str = r#"[{"text":"verbatim words","window":"surrounding words","ordinal":1}]"#;
+
+fn linked_quote(key: &str, text: &str) -> Value {
+    json!({
+        "restoredDecisionKey": key,
+        "originalEvidence": [{"text": text, "window": "private context", "ordinal": 1}],
+    })
+}
+
+fn history(conn: &Connection, id: i64, key: &str, evidence: &Value) {
+    conn.execute(
+        "INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key)
+         SELECT ?1,coalesce(max(revision)+1,0),'',10,'write',?2,'[]',?3
+           FROM memory_history WHERE memory_id=?1", params![id, evidence.to_string(), key],
+    ).unwrap();
+}
+
+fn journal(conn: &Connection, key: &str, receipt: Value, before: Value, after: Value) {
+    conn.execute(
+        "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+         VALUES ('pj-restore',?1,'write',?2,10,?3,?4)",
+        params![key, receipt.to_string(), before.to_string(), after.to_string()],
+    ).unwrap();
+}
+
+fn json_column(db: &Connection, sql: &str) -> Value {
+    let text: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn backup_preserves_two_chat_links(f: &Fixture) {
+    for (db, offset) in [(db(&f.undo), 0), (db(&f.backup), 10)] {
+        fact(&db, "first chat", "first decision", 5 + offset);
+        fact(&db, "second chat", "second decision", 6 + offset);
+    }
+}
+
+#[test]
+fn rekeyed_history_keeps_only_quotes_its_journal_can_link() {
+    let f = Fixture::new();
+    backup_preserves_two_chat_links(&f);
+    let old = db(&f.undo);
+    let first = linked_quote("first decision", "first quote");
+    let second = linked_quote("second decision", "second quote");
+    for (id, name, evidence) in [(1, "First rule", &first), (2, "Second rule", &second)] {
+        memory(&old, id, ("project", PROJECT), name, 2);
+        history(&old, id, "batch decision", evidence);
+        history(&old, id, "history without a journal", evidence);
+    }
+    history(&old, 1, "backup journal only", &first);
+    journal(
+        &db(&f.backup),
+        "backup journal only",
+        json!({}),
+        json!({}),
+        json!({}),
+    );
+    journal(&old, "batch decision", json!({}), json!({}), json!({}));
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let all = json_column(db,
+            "SELECT json_group_array(json(evidence_json)) FROM
+               (SELECT evidence_json FROM memory_history h JOIN memory_journal j USING(decision_key) ORDER BY h.memory_id)");
+        assert_eq!(all, json!([first, []]));
+        let unchanged = json_column(db,
+            "SELECT json_group_array(json(evidence_json)) FROM
+               (SELECT evidence_json FROM memory_history WHERE decision_key='history without a journal' ORDER BY memory_id)");
+        assert_eq!(unchanged, json!([first, second]));
+        let unlinked = json_column(db,
+            "SELECT json_group_array(json(evidence_json)) FROM memory_history h
+             WHERE NOT EXISTS (SELECT 1 FROM memory_journal j WHERE j.decision_key=h.decision_key)
+               AND h.decision_key<>'history without a journal'");
+        assert_eq!(unlinked, json!([[]]));
+    });
+}
+
+#[test]
+fn carried_receipts_do_not_keep_an_earlier_quote_or_unverified_link() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    memory(&old, 1, ("project", PROJECT), "Rule without a chat", 2);
+    history(&old, 1, "receipt decision", &json!([]));
+    let quote = json!([{"text":"receipt quote","window":"receipt context"}]);
+    journal(
+        &old,
+        "receipt decision",
+        json!({
+            "state": "applied", "evidence": quote, "originalEvidence": quote,
+            "restoredDecisionKey": "chat not present",
+        }),
+        json!({}),
+        json!({}),
+    );
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert_eq!(
+            json_column(db, "SELECT receipt_json FROM memory_journal"),
+            json!({"state":"applied"})
+        );
+    });
+}
+
+#[test]
+fn a_backup_receipt_must_name_the_same_publication_fact_and_chat() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    let backup = db(&f.backup);
+    for (id, name, key) in [
+        (1, "different publication", "publication decision"),
+        (2, "different index", "index decision"),
+        (3, "different chat", "chat decision"),
+    ] {
+        fact(&old, name, key, id);
+        fact(&backup, name, key, id + 10);
+        memory(&old, id, ("project", PROJECT), name, 2);
+        history(&old, id, key, &linked_quote(key, name));
+    }
+    backup.execute_batch(
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
+         VALUES ('replacement publication','pj-restore','different publication',20,20);
+         UPDATE memory_pending_facts SET publication_id='replacement publication' WHERE id=11;
+         UPDATE memory_pending_facts SET fact_index=1 WHERE id=12;
+         UPDATE memory_publications SET source_session_id='unrelated chat' WHERE publication_id='different chat';",
+    ).unwrap();
+    drop((old, backup));
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        assert_eq!(json_column(db,
+            "SELECT json_group_object(m.content,json(h.evidence_json)) FROM memory_history h JOIN memories m ON m.id=h.memory_id"),
+            json!({"different publication":[],"different index":[],"different chat":[]}));
+    });
+}
+
+#[test]
+fn malformed_history_evidence_is_dropped_even_with_a_verified_chat_link() {
+    let f = Fixture::new();
+    backup_preserves_two_chat_links(&f);
+    let old = db(&f.undo);
+    memory(&old, 1, ("project", PROJECT), "Rule from the first chat", 2);
+    history(&old, 1, "first decision", &json!([]));
+    old.execute(
+        "UPDATE memory_history SET evidence_json=?1, previous_text='Earlier rule text' WHERE memory_id=1",
+        [r#"[{"text":"unparseable private quote","window":"surrounding words"}"#],
+    ).unwrap();
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let row: (String, String, String, String) = db
+            .query_row(
+                "SELECT m.content,h.previous_text,h.decision_key,h.evidence_json
+             FROM memory_history h JOIN memories m ON m.id=h.memory_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "Rule from the first chat");
+        assert_eq!(row.1, "Earlier rule text");
+        assert_eq!(row.2, "first decision");
+        assert_eq!(row.3, "[]");
+    });
+}
+
+#[test]
+fn a_journal_quote_can_supply_the_link_when_history_has_no_evidence() {
+    let f = Fixture::new();
+    backup_preserves_two_chat_links(&f);
+    let old = db(&f.undo);
+    memory(
+        &old,
+        1,
+        ("project", PROJECT),
+        "Rule with journal evidence",
+        2,
+    );
+    history(&old, 1, "journal evidence", &json!([]));
+    let first = linked_quote("first decision", "journal-only quote");
+    journal(
+        &old,
+        "journal evidence",
+        json!({}),
+        json!({"evidence": first}),
+        json!({}),
+    );
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let before = |db: &Connection| {
+            json_column(
+                db,
+                "SELECT json_extract(before_json,'$.evidence') FROM memory_journal",
+            )
+        };
+        assert_eq!(before(db), first);
+        assert_eq!(
+            json_column(db, "SELECT receipt_json FROM memory_journal"),
+            json!({"restoredDecisionKey":"first decision"})
+        );
+        crate::retire::delete::erase_chat(db, "first chat", HARNESS.into(), None).unwrap();
+        assert_eq!(
+            before(db),
+            json!({"restoredDecisionKey":"first decision","originalEvidence":[{"ordinal":1}]})
+        );
+    });
+}
+
+#[test]
+fn carried_journal_cannot_redirect_history_to_a_different_chat() {
+    let f = Fixture::new();
+    backup_preserves_two_chat_links(&f);
+    let old = db(&f.undo);
+    memory(&old, 1, ("project", PROJECT), "Rule quoting two chats", 2);
+    let first = linked_quote("first decision", "history quote");
+    let second = linked_quote("second decision", "unrelated journal quote");
+    history(&old, 1, "changed decision", &first);
+    journal(
+        &old,
+        "changed decision",
+        json!({}),
+        json!({"evidence":first}),
+        json!({"evidence":second}),
+    );
+    drop(old);
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let live_evidence =
+            |db: &Connection| json_column(db, "SELECT evidence_json FROM memory_history");
+        let before = |db: &Connection| {
+            json_column(
+                db,
+                "SELECT json_extract(before_json,'$.evidence') FROM memory_journal",
+            )
+        };
+        assert_eq!(live_evidence(db), first);
+        assert_eq!(before(db), first);
+        assert_eq!(
+            json_column(
+                db,
+                "SELECT json_extract(after_json,'$.evidence') FROM memory_journal"
+            ),
+            json!([])
+        );
+        assert_eq!(
+            json_column(db, "SELECT receipt_json FROM memory_journal"),
+            json!({"restoredDecisionKey":"first decision"})
+        );
+        crate::retire::delete::erase_chat(db, "first chat", HARNESS.into(), None).unwrap();
+        let scrubbed =
+            json!({"restoredDecisionKey":"first decision","originalEvidence":[{"ordinal":1}]});
+        assert_eq!(live_evidence(db), scrubbed);
+        assert_eq!(before(db), scrubbed);
+    });
+}
 
 #[test]
 fn carried_quotes_require_a_chat_link_that_survives_restore() {

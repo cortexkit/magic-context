@@ -84,8 +84,10 @@ fn rewrite_history(
         let (mut text, sources, before, after): (String, String, Option<String>, Option<String>) =
             read.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         if text != "[]" {
-            let value = parse(Some(&text)).unwrap_or_default();
-            let linked = evidence::retained_key(conn, old_key, &value)?;
+            let linked = match parse(Some(&text)) {
+                Some(value) => evidence::retained_key(conn, old_key, &value)?,
+                None => None,
+            };
             let keep = linked.as_ref().is_some_and(|linked| {
                 old_key == new_key
                     || (will_journal && alias.as_ref().is_none_or(|alias| alias == linked))

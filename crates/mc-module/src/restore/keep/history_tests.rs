@@ -240,6 +240,73 @@ fn a_missing_archive_writer_cannot_come_from_a_backup_decision_with_the_same_key
 }
 
 #[test]
+fn carried_history_snapshots_and_journal_mappings_name_only_new_rows() {
+    let f = Fixture::new();
+    let old = db(&f.undo);
+    let backup = db(&f.backup);
+    for (id, name) in [(1, "First rule"), (2, "Second rule"), (3, "Backup's rule")] {
+        memory(&old, id, ("project", PROJECT), name, 2);
+    }
+    memory(&backup, 3, ("project", PROJECT), "Backup's rule", 4);
+    memory(
+        &backup,
+        10,
+        ("project", PROJECT),
+        "Unrelated backup rule",
+        4,
+    );
+    let before = json!({"id":1,"status":"active","supersededByMemoryId":2,"overridesMemoryId":3,"mergedFrom":"[2,3]"});
+    let after = json!({"id":1,"status":"archived","supersededByMemoryId":3,"overridesMemoryId":2,"mergedFrom":"[3]"});
+    for (id, before, after) in [
+        (1, &before, &after),
+        (2, &json!({"id":2}), &json!({"id":2})),
+    ] {
+        old.execute(
+            "INSERT INTO memory_history(memory_id,revision,previous_text,applied_at,reason,evidence_json,source_ids_json,decision_key,before_json,after_json)
+             VALUES (?1,0,'',10,'write','[]','[1,2,3]','batch decision',?2,?3)",
+            params![id, json!({"version":1,"snapshot":before}).to_string(), json!({"version":1,"snapshot":after}).to_string()],
+        ).unwrap();
+    }
+    let decision = json!({
+        "rows": [{"memoryId":1,"before":before,"after":after}, {"memoryId":3,"after":{"id":3}}],
+        "mappings": [{"memoryId":2,"role":"source"},{"memoryId":3,"role":"excluded"}],
+        "writer":"dreamer:test",
+    });
+    let receipt = json!({"memoryId":1,"survivorId":3,"supersededIds":[2,3]});
+    old.execute(
+        "INSERT INTO memory_journal(project_path,decision_key,operation,receipt_json,applied_at,before_json,after_json)
+         VALUES (?1,'batch decision','archive',?2,10,?3,?3)",
+        params![PROJECT, receipt.to_string(), decision.to_string()],
+    ).unwrap();
+    drop((old, backup));
+
+    let (context, _) = f.finish();
+    context.with_connection(|db| {
+        let decode = |row: &rusqlite::Row<'_>, index| -> rusqlite::Result<serde_json::Value> {
+            let text: String = row.get(index)?;
+            Ok(serde_json::from_str(&text).unwrap())
+        };
+        let id = |content| db.query_row("SELECT id FROM memories WHERE content=?1", [content], |r| r.get::<_, i64>(0)).unwrap();
+        let (first, second) = (id("First rule"), id("Second rule"));
+        assert_ne!((first, second), (1, 2));
+        let (before, after) = db.query_row("SELECT before_json,after_json FROM memory_history WHERE memory_id=?1", [first],
+            |r| Ok((decode(r,0)?,decode(r,1)?))).unwrap();
+        let expected_before = json!({"id":first,"status":"active","supersededByMemoryId":second,"overridesMemoryId":null,"mergedFrom":json!([second]).to_string()});
+        let expected_after = json!({"id":first,"status":"archived","supersededByMemoryId":null,"overridesMemoryId":second,"mergedFrom":null});
+        assert_eq!(before["snapshot"], expected_before);
+        assert_eq!(after["snapshot"], expected_after);
+        let (receipt, before, after) = db.query_row("SELECT receipt_json,before_json,after_json FROM memory_journal", [],
+            |r| Ok((decode(r,0)?,decode(r,1)?,decode(r,2)?))).unwrap();
+        assert_eq!(receipt, json!({"memoryId":first,"survivorId":null,"supersededIds":[second]}));
+        for body in [before, after] {
+            assert_eq!(body["rows"], json!([{"memoryId":first,"before":expected_before,"after":expected_after}]));
+            assert_eq!(body["mappings"], json!([{"memoryId":second,"role":"source"}]));
+            assert_eq!(body["writer"], "dreamer:test");
+        }
+    });
+}
+
+#[test]
 fn restore_keeps_a_persons_correction_protected_from_maintenance() {
     let f = Fixture::new();
     let mut old = db(&f.undo);
