@@ -82,9 +82,9 @@ impl IndexGeneration {
             return Ok(true);
         }
         let mut rebuilds = self.rebuilds();
-        // A snapshot from before a rebuild or an install says nothing about
-        // the rows that stand there now.
-        if epoch >= rebuilds.epoch(name.id()) && epoch >= rebuilds.replaced {
+        // A snapshot from before an install says nothing about the rows that
+        // stand there now. For a rebuild, the kept `epoch` tells.
+        if epoch >= rebuilds.replaced {
             rebuilds.unmixed.retain(|(unmixed, _)| unmixed != name);
             if rebuilds.unmixed.len() == REMEMBERED {
                 rebuilds.unmixed.pop_front();
