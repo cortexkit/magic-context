@@ -491,7 +491,7 @@ async fn leave(
     }
     if reason == "cannot_read" {
         tracing::info!(app=%unit.key.app, session=%unit.key.source, code=%error.code,
-            cause=?error.detail, message=%error.message, "ck-mc: app move could not place a chat");
+            cause=?error.detail, error=%error.message, "ck-mc: app move could not place a chat");
     }
     unit.reason = Some(reason.into());
     unit.info.unsupported = detail;
