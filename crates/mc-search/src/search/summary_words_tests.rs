@@ -600,3 +600,87 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
         "both date bounds must seek within the indexed summary range: {plan:?}"
     );
 }
+
+/// The title alone doesn't tell an agent whether the summary holds the answer.
+#[test]
+fn a_summary_found_by_its_words_shows_the_passage_that_holds_them() {
+    let conn = ContextDb::fresh_in_memory();
+    let filler = "The team went through ordinary garden work that day. ".repeat(30);
+    conn.execute(
+        "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,p1,created_at)
+         VALUES(51,'main','mock',7,1,9,'Botany notes','',?1,0)",
+        [format!("{filler}The hawthorn cuttings were rooted with a willow extract. {filler}")],
+    )
+    .unwrap();
+    let seen = BTreeMap::new();
+    let scope = scope(&seen);
+    for pool in [None, Some(rerank::POOL)] {
+        let mut found = prepare(
+            &conn,
+            &mut Default::default(),
+            &scope,
+            &json!({"query":"how were the hawthorn cuttings rooted", "sources":["message"]}),
+            pool,
+        )
+        .unwrap();
+        if pool.is_some() {
+            found.reorder(&[0.9]);
+        }
+        let answer = super::super::reply(&scope, found);
+        assert!(
+            answer.contains("title=Botany notes\nSnippet: …"),
+            "{answer}"
+        );
+        assert!(answer.contains("rooted with a willow extract"), "{answer}");
+        assert!(answer.len() < 1_000, "{answer}");
+    }
+}
+
+#[test]
+fn passages_are_added_only_where_no_message_speaks_and_the_text_is_readable() {
+    let conn = ContextDb::fresh_in_memory();
+    let long = "Roots need drainage. ".repeat(60);
+    for (id, session, text) in [
+        (61, "main", long.as_str()),
+        (62, "other", "Another chat's text."),
+        (63, "main", ""),
+    ] {
+        conn.execute(
+            "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,p1,created_at)
+             VALUES(?1,?2,'mock',?1,1,9,'Title','',?3,0)",
+            params![id, session, text],
+        )
+        .unwrap();
+    }
+    let hit = |id, snippet: Option<&str>| {
+        Hit::Chunk(ChunkHit {
+            compartment_id: id,
+            title: "Title".into(),
+            start: 1,
+            end: 9,
+            window: (1, 9),
+            score: 0.5,
+            match_type: "semantic",
+            snippet: snippet.map(str::to_owned),
+        })
+    };
+    let mut hits = [
+        hit(61, None),
+        hit(61, Some("A message's own words.")),
+        hit(62, None),
+        hit(63, None),
+    ];
+    add_passages(&conn, "main", "nothing in common", &mut hits);
+    let snippets: Vec<_> = hits
+        .iter()
+        .map(|hit| match hit {
+            Hit::Chunk(chunk) => chunk.snippet.as_deref(),
+            _ => unreachable!(),
+        })
+        .collect();
+    let start = snippets[0].expect("found by meaning alone: the start of its text");
+    assert!(start.starts_with("Roots need drainage.") && start.ends_with('…'));
+    assert_eq!(text::utf16_len(start), PASSAGE_LIMIT);
+    assert_eq!(snippets[1], Some("A message's own words."));
+    assert_eq!(snippets[2..], [None, None]);
+}

@@ -1285,8 +1285,10 @@ pub struct ChunkHit {
     pub window: (i64, i64),
     pub score: f64,
     pub match_type: &'static str,
-    /// The best message hit in the covered range, or the summary text if
-    /// there are no runner messages to recover.
+    /// The best message hit in the covered range. Without one, the passage of
+    /// the summary that answers the query best, which only an explicit search
+    /// adds (`summary_words::add_passages`). A summary without runner messages
+    /// to recover carries its whole text.
     pub snippet: Option<String>,
 }
 

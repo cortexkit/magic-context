@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use rusqlite::{params, Connection};
 
-use super::{messages::DateRange, sources::ChunkHit, text, Scope, StorageName};
+use super::{messages::DateRange, sources::ChunkHit, text, Hit, Scope, StorageName};
 use crate::context_migrations::summary_search_123 as schema;
 
 pub(super) fn statement() -> &'static str {
@@ -133,6 +133,34 @@ pub(super) fn candidate_summary(
     .ok()?
     .query_row(params![id, session], |row| Ok((row.get(0)?, row.get(1)?)))
     .ok()
+}
+
+/// How much of a summary a hit shows, in UTF-16 code units: about 150 tokens,
+/// enough to tell whether the summary holds the answer without expanding it.
+const PASSAGE_LIMIT: usize = 600;
+
+/// Give every summary hit that no message speaks for the passage of its own
+/// text that covers the most words of the query, or the start of the text when
+/// it was found by meaning alone. The title by itself doesn't tell the agent
+/// whether the answer is in there. A hit whose text can't be read keeps its
+/// title.
+pub(super) fn add_passages(conn: &Connection, session: &str, query: &str, hits: &mut [Hit]) {
+    for hit in hits {
+        let Hit::Chunk(chunk) = hit else { continue };
+        if chunk.snippet.is_some() {
+            continue;
+        }
+        let Some((_, body)) = candidate_summary(conn, chunk.compartment_id, session) else {
+            continue;
+        };
+        let matched = text::matched_snippet(&body, query, PASSAGE_LIMIT);
+        let passage = if matched.is_empty() {
+            text::preview_within(&body, PASSAGE_LIMIT)
+        } else {
+            matched
+        };
+        chunk.snippet = (!passage.is_empty()).then_some(passage);
+    }
 }
 
 #[cfg(test)]

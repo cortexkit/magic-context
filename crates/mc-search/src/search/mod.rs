@@ -1550,7 +1550,7 @@ pub fn prepare_stamped(
     let request = parse(input)?;
     let mut diagnostics = Diagnostics::default();
     let mut lanes = pool.map(|_| rerank::Lanes::default());
-    let hits = collect(
+    let mut hits = collect(
         conn,
         coverage,
         scope,
@@ -1591,6 +1591,9 @@ pub fn prepare_stamped(
     };
     if pool.is_some() {
         stamps.mark("candidates");
+    }
+    for found in [&mut hits, &mut candidates] {
+        summary_words::add_passages(conn, scope.session, request.query, found);
     }
     Ok(Prepared {
         query: request.query.to_owned(),

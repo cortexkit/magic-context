@@ -447,14 +447,19 @@ pub(super) fn snippet_start(text: &str, units: &[u16], query: &str, cap: usize) 
 /// Whitespace collapsed, and at most [`PREVIEW_LIMIT`] UTF-16 code units,
 /// ending in `…` when cut.
 pub fn preview(text: &str) -> String {
+    preview_within(text, PREVIEW_LIMIT)
+}
+
+/// [`preview`] with a limit of its own.
+pub(super) fn preview_within(text: &str, limit: usize) -> String {
     let normalized = collapse_whitespace(text);
     let units: Vec<u16> = normalized.encode_utf16().collect();
-    if units.len() <= PREVIEW_LIMIT {
+    if units.len() <= limit {
         return normalized;
     }
     format!(
         "{}…",
-        string_from_utf16_prefix(&units, PREVIEW_LIMIT - 1).trim_end()
+        string_from_utf16_prefix(&units, limit - 1).trim_end()
     )
 }
 
