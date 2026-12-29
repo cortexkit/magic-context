@@ -548,6 +548,39 @@ fn score_selection_keeps_current_scores_and_never_activates_stale_revisions() {
 }
 
 #[test]
+fn a_chat_that_was_indexed_in_node_brings_its_search_rows() {
+    // The old plugin bound numbers as JavaScript doubles there, and an FTS
+    // column keeps them as they come.
+    let snapshot = legacy();
+    snapshot.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_ordinal,message_id,role,content)
+            VALUES (901,'old',1.0,'source-id','user','lantern paper from Kyoto');
+        INSERT INTO message_fts_rowid_map VALUES ('old',1,901,20);
+        INSERT INTO message_history_source VALUES ('old','source-id',1,'v','hash','user','pi',20);
+        INSERT INTO message_history_index VALUES ('old',1,0,20,'pi');").unwrap();
+    let list = list(json!([
+        {"mid":"imported-id", "source_mid":"source-id", "entry":1, "pi":{"type":"message","role":"user"},
+         "parts":[{"part":"body", "kind":"text"}],"source_parts":[1], "numbers":[{"part":0,"number":101}]}
+    ]));
+    with_destination(|db| {
+        copy(db, &snapshot, &run("pi", "pi"), &list).unwrap();
+        assert_eq!(
+            string(
+                db,
+                "SELECT typeof(message_ordinal)||':'||message_id||':'||content FROM message_history_fts"
+            ),
+            "integer:imported-id:lantern paper from Kyoto"
+        );
+        assert_eq!(
+            string(
+                db,
+                "SELECT last_indexed_ordinal||':'||dirty_floor_ordinal FROM message_history_index"
+            ),
+            "1:0"
+        );
+    });
+}
+
+#[test]
 fn omp_search_only_chat_is_indexed_again_and_keeps_its_note() {
     let snapshot = legacy();
     snapshot.execute_batch("INSERT INTO message_history_fts(rowid,session_id,message_ordinal,message_id,role,content)

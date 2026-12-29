@@ -444,6 +444,49 @@ mod tests {
     }
 
     #[test]
+    fn run_all_does_not_restart_a_queued_occurrence_that_has_settled() {
+        let engine = engine();
+        let settings = settings_with(&["classify-memories"]);
+        let (_dir, db) = setup(&engine, &settings);
+        let (task, kind) = task("classify-memories");
+        let owner = OwnerKey::project(PROJECT);
+        let now = now_ms();
+        let approved = engine.run_all_check(&db, &settings, PROJECT, now).unwrap();
+        assert!(approved.restarts.is_empty());
+
+        let (queued, next_due) = db.with_connection(|conn| {
+            let queued = make_due(conn, &owner, &approved, now)
+                .unwrap()
+                .unwrap()
+                .remove(0);
+            // Another writer settled the slot after it was queued. There is
+            // no interrupted run to resume, so only the slot check catches it.
+            assert!(store::settle_slot(
+                conn,
+                &queued,
+                &Settled::Ran { status: "applied" },
+                None,
+                now,
+            )
+            .unwrap());
+            let next_due = store::schedule_of(conn, &owner, &task)
+                .unwrap()
+                .unwrap()
+                .next_due_at;
+            assert!(next_due > queued.next_due_at);
+            assert!(store::lock(conn, &owner, "this-writer", &task, now, now + 60_000).unwrap());
+            (queued, next_due)
+        });
+
+        let run = begin_approved_run(&db, &queued, &kind, "swe", ("this-writer", 1), None).unwrap();
+        assert_eq!(run, None, "a settled occurrence must not start again");
+        db.with_connection(|conn| {
+            let current = store::schedule_of(conn, &owner, &task).unwrap().unwrap();
+            assert_eq!(current.next_due_at, next_due);
+        });
+    }
+
+    #[test]
     fn dreamer_run_all_changes_every_due_time_or_none() {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

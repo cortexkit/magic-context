@@ -793,8 +793,10 @@ impl Chat<'_, '_> {
 
         // FTS is session-keyed. When source metadata identifies its owner,
         // apply the same harness precedence as the other payload tables.
+        // An FTS column has no type: a plugin running in Node wrote the
+        // number as 1.0, one running in Bun as 1.
         let mut read = self.snapshot.prepare(
-            "SELECT f.rowid,f.message_id,f.message_ordinal,s.harness,m.fts_rowid,m.message_time_ms
+            "SELECT f.rowid,f.message_id,CAST(f.message_ordinal AS INTEGER),s.harness,m.fts_rowid,m.message_time_ms
              FROM message_history_fts f
              LEFT JOIN message_history_source s ON s.session_id=f.session_id AND s.message_id=f.message_id
              LEFT JOIN message_fts_rowid_map m ON m.session_id=f.session_id AND m.fts_rowid=f.rowid
