@@ -852,6 +852,9 @@ fn the_install_plan_deletes_children_first_then_inserts_parents_first() {
                 names.push("agent_data/delete/compartment_chunk_embeddings".to_owned());
             }
             names.push(format!("agent_data/delete/{}", table.name));
+            if table.name == "compartments" {
+                names.push("agent_data/clear/late_summary_vectors".to_owned());
+            }
             names
         })
         .collect();

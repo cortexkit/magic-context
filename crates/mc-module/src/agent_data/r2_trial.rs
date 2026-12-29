@@ -98,3 +98,177 @@ fn r2_trial_cost_large_chat() {
         );
     }
 }
+
+const SUMMARY: &str = "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,created_at)
+    VALUES (?1,?2,'pi',?1,?1,?1,'summary','summary text',0)";
+const VECTOR: &str =
+    "INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, project_path, harness,
+    window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+    VALUES (?1,?2,'project','pi',?3,?1,?1,'h','m',128,zeroblob(512),1) RETURNING id";
+
+#[test]
+fn summary_vector_deletes_do_linear_sqlite_work() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let mut live = crate::context_db::ContextDb::fresh_in_memory();
+    let session =
+        cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "chat");
+    let mut samples = Vec::new();
+    for (from, to) in [(1, 250), (251, 500)] {
+        let tx = live.transaction().unwrap();
+        for id in from..=to {
+            tx.prepare_cached(SUMMARY)
+                .unwrap()
+                .execute(params![id, "chat"])
+                .unwrap();
+            for slot in [0, i32::MAX] {
+                tx.prepare_cached(VECTOR)
+                    .unwrap()
+                    .query_row(params![id, "chat", slot], |row| row.get::<_, i64>(0))
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let outgoing = crate::agent_data::snapshot::read(&mut live, &session).unwrap();
+        let incoming = crate::agent_data::snapshot::decode(&outgoing.bytes).unwrap();
+        let plan = install::prepare(&live, &incoming, "cut", InstallMode::SameLineage).unwrap();
+        let deletes: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|step| step.phase == "agent_data/delete/compartment_chunk_embeddings")
+            .collect();
+        assert_eq!(deletes.len(), to as usize * 2);
+        let counter = Arc::new(AtomicU64::new(0));
+        let count = counter.clone();
+        live.progress_handler(
+            100,
+            Some(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let tx = live.transaction().unwrap();
+        for step in deletes {
+            assert_eq!(
+                tx.prepare_cached(&step.sql)
+                    .unwrap()
+                    .execute(params_from_iter(&step.args))
+                    .unwrap(),
+                1
+            );
+        }
+        tx.rollback().unwrap();
+        live.progress_handler(0, None::<fn() -> bool>).unwrap();
+        samples.push(counter.load(Ordering::Relaxed));
+    }
+    assert!(samples[0] > 0, "SQLite steps were not counted");
+    assert!(
+        samples[1] < samples[0] * 3,
+        "SQLite step samples: {samples:?}"
+    );
+}
+
+#[test]
+fn install_removes_late_vectors_without_following_reassigned_vector_ids() {
+    let mut live = crate::context_db::ContextDb::fresh_in_memory();
+    live.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for (id, name) in [(1, "chat"), (2, "chat"), (3, "another chat")] {
+        live.execute(SUMMARY, params![id, name]).unwrap();
+    }
+    let vector = |conn: &Connection, parent, chat, slot| -> i64 {
+        conn.query_row(VECTOR, params![parent, chat, slot], |row| row.get(0))
+            .unwrap()
+    };
+    let reused_id = vector(&live, 1, "chat", 0);
+    let session =
+        cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "chat");
+    let outgoing = crate::agent_data::snapshot::read(&mut live, &session).unwrap();
+    let incoming = crate::agent_data::snapshot::decode(&outgoing.bytes).unwrap();
+    let plan = install::prepare(&live, &incoming, "cut", InstallMode::SameLineage).unwrap();
+    live.execute("UPDATE compartment_chunk_embeddings SET compartment_id=3, session_id='another chat' WHERE id=?1", [reused_id]).unwrap();
+    vector(&live, 1, "chat", 0);
+    vector(&live, 2, "chat", 0);
+    plan.stage(&mut live).unwrap();
+    let remaining: Vec<i64> = live
+        .prepare("SELECT id FROM compartment_chunk_embeddings ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(remaining, [reused_id]);
+}
+
+#[test]
+fn staged_vector_deletes_check_each_part_of_the_old_identity() {
+    let mut live = crate::context_db::ContextDb::fresh_in_memory();
+    live.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for id in [1, 2] {
+        live.execute(SUMMARY, params![id, "chat"]).unwrap();
+    }
+    live.query_row(VECTOR, params![1, "chat", 0], |row| row.get::<_, i64>(0))
+        .unwrap();
+    let session =
+        cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "chat");
+    let outgoing = crate::agent_data::snapshot::read(&mut live, &session).unwrap();
+    let incoming = crate::agent_data::snapshot::decode(&outgoing.bytes).unwrap();
+    let plan = install::prepare(&live, &incoming, "cut", InstallMode::SameLineage).unwrap();
+    let fast = plan
+        .steps
+        .iter()
+        .find(|step| step.phase == "agent_data/delete/compartment_chunk_embeddings")
+        .unwrap();
+    for change in [
+        "UPDATE compartment_chunk_embeddings SET compartment_id=2",
+        "UPDATE compartment_chunk_embeddings SET session_id='another chat'",
+        "UPDATE compartment_chunk_embeddings SET harness='another harness'",
+        "UPDATE compartments SET session_id='another chat' WHERE id=1",
+        "UPDATE compartments SET harness='another harness' WHERE id=1",
+    ] {
+        let tx = live.transaction().unwrap();
+        tx.execute(change, []).unwrap();
+        assert_eq!(
+            tx.execute(&fast.sql, params_from_iter(&fast.args)).unwrap(),
+            0,
+            "{change}"
+        );
+        tx.rollback().unwrap();
+    }
+
+    let late = plan
+        .steps
+        .iter()
+        .find(|step| step.phase == "agent_data/clear/late_summary_vectors")
+        .unwrap();
+    live.query_row(VECTOR, params![3, "chat", 0], |row| row.get::<_, i64>(0))
+        .unwrap();
+    live.query_row(VECTOR, params![1, "another chat", 1], |row| {
+        row.get::<_, i64>(0)
+    })
+    .unwrap();
+    live.query_row(VECTOR, params![1, "chat", 2], |row| row.get::<_, i64>(0))
+        .unwrap();
+    live.execute(
+        "UPDATE compartment_chunk_embeddings SET harness='another harness' WHERE window_index=2",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        live.execute(&late.sql, params_from_iter(&late.args))
+            .unwrap(),
+        0,
+        "known parent still exists"
+    );
+    live.execute("DELETE FROM compartments WHERE id=1", [])
+        .unwrap();
+    assert_eq!(
+        live.execute(&late.sql, params_from_iter(&late.args))
+            .unwrap(),
+        1,
+        "only the old vector of this chat is removed"
+    );
+}

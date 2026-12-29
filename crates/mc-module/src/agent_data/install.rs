@@ -474,10 +474,17 @@ fn plan_steps(
         }
     }
     for table in MOVED.iter().rev() {
+        let mut late_vectors = Vec::new();
         if table.name == "compartments" {
             // Clear rows derived from the receiver's old summaries before replacing them.
             for other in NOT_MOVED {
                 let scope = match other.install {
+                    Install::DeletedWithCompartments
+                        if other.name == "compartment_chunk_embeddings" =>
+                    {
+                        late_vectors.extend(vector_deletes(conn, &mut steps, session, harness)?);
+                        continue;
+                    }
                     Install::DeletedWithCompartments => Scope::Compartment,
                     Install::DeletedForSession => Scope::Session(""),
                     Install::Untouched(_) | Install::DeletedOnOtherLineage(..) => continue,
@@ -528,6 +535,7 @@ fn plan_steps(
                 }
             }
         }
+        steps.extend(late_vectors);
     }
     steps.extend(insert_steps(
         conn,
@@ -538,6 +546,80 @@ fn plan_steps(
         aliases,
     )?);
     Ok(steps)
+}
+
+fn vector_deletes(
+    conn: &Connection,
+    steps: &mut Vec<Step>,
+    session: &str,
+    harness: &str,
+) -> Result<Vec<Step>, String> {
+    let names = || {
+        [
+            SqlValue::Text(session.into()),
+            SqlValue::Text(harness.into()),
+        ]
+    };
+    let mut statement = conn
+        .prepare(
+            "SELECT c.id, e.id FROM compartments c
+           LEFT JOIN compartment_chunk_embeddings e ON e.compartment_id=c.id
+             AND e.session_id=c.session_id AND e.harness=c.harness
+         WHERE c.session_id=?1 AND c.harness=?2 ORDER BY c.id, e.id",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([session, harness], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut parents = Vec::new();
+    for row in rows {
+        let (parent, vector) = row.map_err(|error| error.to_string())?;
+        if parents.last() != Some(&parent) {
+            parents.push(parent);
+        }
+        if let Some(vector) = vector {
+            let [session, harness] = names();
+            steps.push(Step {
+                phase: "agent_data/delete/compartment_chunk_embeddings".into(),
+                sql: "DELETE FROM compartment_chunk_embeddings
+                      WHERE id=?1 AND compartment_id=?2 AND session_id=?3 AND harness=?4
+                        AND EXISTS (SELECT 1 FROM compartments c
+                          WHERE c.id=?2 AND c.session_id=?3 AND c.harness=?4)"
+                    .into(),
+                args: vec![
+                    SqlValue::Integer(vector),
+                    SqlValue::Integer(parent),
+                    session,
+                    harness,
+                ],
+            });
+        }
+    }
+    // Upkeep can add vectors after the plan is written. Sweep in groups once
+    // the old summaries are gone, so upkeep can no longer write for them.
+    parents
+        .chunks(200)
+        .map(|parents| {
+            let [session, harness] = names();
+            Ok(Step {
+                phase: "agent_data/clear/late_summary_vectors".into(),
+                sql: "DELETE FROM compartment_chunk_embeddings
+                  WHERE compartment_id IN (SELECT value FROM json_each(?3))
+                    AND session_id=?1 AND harness=?2
+                    AND NOT EXISTS (SELECT 1 FROM compartments c WHERE c.id=compartment_id)"
+                    .into(),
+                args: vec![
+                    session,
+                    harness,
+                    SqlValue::Text(
+                        serde_json::to_string(parents).map_err(|error| error.to_string())?,
+                    ),
+                ],
+            })
+        })
+        .collect()
 }
 
 fn insert_steps(
