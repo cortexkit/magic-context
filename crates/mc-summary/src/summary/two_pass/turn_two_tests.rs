@@ -2156,6 +2156,29 @@ async fn a_wake_protects_an_old_rest_from_age_but_not_from_a_move_or_delete() {
     assert!(client.sends.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn a_wake_that_finds_no_reply_does_not_make_an_old_rest_younger() {
+    use crate::summary::run::never_ran_tests::{active, Client};
+    let (_dir, db, job) = store_with_candidates();
+    let stage = park_second_turn(&db, &job).await;
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at=1 WHERE stage_key=?1",
+            [&stage],
+        )
+        .unwrap();
+    });
+    let client = Client::new(vec![active()], vec![payer_ended()]);
+    PAYER_WAKE
+        .scope((), recover(&client, &db, &job))
+        .await
+        .unwrap();
+    assert_eq!(client.reads.lock().unwrap().len(), 1);
+    assert_eq!(only_stage(&db).state, "sending", "the rest goes on");
+    release_unclaimed(&db).unwrap();
+    assert_eq!(ledger(&db).0, vec![("retryable".into(), 0, None); 2]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_payer_wake_cannot_store_a_reply_for_a_replaced_send() {
     use crate::summary::run::never_ran_tests::{active, completed, Client};

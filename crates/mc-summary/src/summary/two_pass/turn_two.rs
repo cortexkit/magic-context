@@ -3501,8 +3501,8 @@ fn mark_payer_rest(
 ) -> rusqlite::Result<()> {
     let marked = tx.execute(
         "UPDATE memory_stage_attempts
-         SET request_json = json_set(request_json, '$.payerRest', json('true'),
-             '$.payerRunId', ?2, '$.transportSendId', ?3)
+         SET request_json = json_set(json_remove(request_json, '$.payerWakeAt'),
+             '$.payerRest', json('true'), '$.payerRunId', ?2, '$.transportSendId', ?3)
          WHERE stage_key = ?1 AND state = 'sending'",
         params![stage, ids.run, ids.send],
     )?;
