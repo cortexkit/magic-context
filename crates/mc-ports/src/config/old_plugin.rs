@@ -242,11 +242,18 @@ pub enum Reason {
 /// are carried over, and settings that only one folder sets are not disputed.
 pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
     let safety = SafeText::new(user, projects);
-    let (settings, settings_left) = settings::document(user, &safety);
+    let (mut settings, settings_left) = settings::document(user, &safety);
     let profiles = user
         .get("profiles")
         .filter(|profiles| valid_profiles(profiles));
     let base = with_profile(user, profiles, profile_name(user));
+    // The plugin ran nightly work only for a file with a `dreamer` member;
+    // this module runs it by default for Fonsos, and in the person's own chats
+    // only when the file says so. So write down that it was on. Its absence
+    // must stay visible, or a move would start work that nobody asked for.
+    if nightly_on(&base) {
+        settings["dreamer"]["enabled"] = json!(true);
+    }
     let mut left = Vec::new();
     let mut apps = Vec::new();
     let mut nightly = Vec::new();

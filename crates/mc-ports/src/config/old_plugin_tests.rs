@@ -218,6 +218,27 @@ fn every_file_gets_a_settings_document_also_an_empty_or_a_module_shaped_one() {
 }
 
 #[test]
+fn the_document_says_that_nightly_work_was_on_and_is_silent_when_it_was_not() {
+    let enabled = |user: Value| {
+        report(&user, &[]).settings["dreamer"]
+            .get("enabled")
+            .cloned()
+    };
+    // The plugin's file without a `dreamer` member ran no nightly work.
+    assert_eq!(enabled(json!({"language": "Deutsch"})), None);
+    assert_eq!(enabled(json!({"dreamer": {}})), Some(json!(true)));
+    assert_eq!(
+        enabled(json!({"dreamer": {"opencode": {"model": "example/model"}}})),
+        Some(json!(true))
+    );
+    assert_eq!(
+        enabled(json!({"dreamer": {"disable": true}})),
+        Some(json!(false))
+    );
+    assert_eq!(enabled(json!({"enabled": false, "dreamer": {}})), None);
+}
+
+#[test]
 fn settings_document_keeps_explicit_offs_and_names_invalid_values_as_authored() {
     let user = json!({
         "enabled": false,
