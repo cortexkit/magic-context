@@ -21,9 +21,9 @@ import { writeFileAtomic } from "../lib/atomic-write";
 import {
     assertMigrationParentChain,
     formatMigrationOutcome,
+    type MigrationPendingRow,
     migrateOpenCodeSessionToPi,
     migrationKeyFor,
-    type MigrationPendingRow,
     parseMigrateArgs,
     projectPathToPiDirSlug,
     runMigrateCli,
