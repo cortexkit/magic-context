@@ -77,7 +77,7 @@ fn free(folder: &Path) -> io::Result<u64> {
 }
 
 #[cfg(unix)]
-fn available(folder: &Path) -> io::Result<u64> {
+pub(crate) fn available(folder: &Path) -> io::Result<u64> {
     let stats = nix::sys::statvfs::statvfs(folder)?;
     Ok(
         (stats.blocks_available() as u128 * stats.fragment_size() as u128)
@@ -88,7 +88,7 @@ fn available(folder: &Path) -> io::Result<u64> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn available(folder: &Path) -> io::Result<u64> {
+pub(crate) fn available(folder: &Path) -> io::Result<u64> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 

@@ -416,24 +416,46 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
-        Command::Rollback124 => {
+        Command::Rollback124 | Command::Rollback125 => {
             let (path, check) = match rollback_args(args.iter().cloned()) {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(usage_error(command, error)),
             };
             use mc_module::context_db;
-            let result = if check {
-                context_db::check_rollback_context_124(&path)
+            let (from, result) = if command == Command::Rollback125 {
+                (
+                    125,
+                    if check {
+                        context_db::check_rollback_context_125(&path)
+                    } else {
+                        context_db::rollback_context_125(&path)
+                    },
+                )
             } else {
-                context_db::rollback_context_124(&path)
+                (
+                    124,
+                    if check {
+                        context_db::check_rollback_context_124(&path)
+                    } else {
+                        context_db::rollback_context_124(&path)
+                    },
+                )
             };
             match result {
                 Ok(()) if check => {
-                    outln!("{}: would downgrade schema 124 to 123", path.display())
+                    outln!(
+                        "{}: would downgrade schema {from} to {}",
+                        path.display(),
+                        from - 1
+                    )
                 }
-                Ok(()) => outln!("{}: downgraded schema 124 to 123", path.display()),
+                Ok(()) => outln!(
+                    "{}: downgraded schema {from} to {}",
+                    path.display(),
+                    from - 1
+                ),
                 Err(error) => {
-                    errln!("ck-mc rollback-context-124: {}: {error}", path.display());
+                    errln!("ck-mc rollback-context-{from}: {}: {error}", path.display());
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -968,6 +990,7 @@ async fn serve(
     // exists is refused. On ordinary startup requests wait unread until
     // background work starts; on restore the daemon has not admitted binds.
     let handler = Handler::new(module.clone()).with_bus(Arc::clone(&bus));
+    let app_move = handler.app_move_recovery();
     let (handle, serve, bringing_back) = match early {
         Some((stand_in, handle, serve)) => {
             stand_in.install(handler);
@@ -993,6 +1016,7 @@ async fn serve(
     child_scopes.install(handle.clone());
     // Registered, so the connection the vault reads go over can be bound.
     vault.start();
+    let app_move = tokio::spawn(app_move);
     replica_consumer.start_spend_reports(spend, context_path);
     module.spawn_upkeep();
     module.spawn_quiet_carry_sweep();
@@ -1031,6 +1055,8 @@ async fn serve(
         Ok(())
     }
     .await;
+    app_move.abort();
+    let _ = app_move.await;
     wrapups.abort();
     let _ = wrapups.await;
     routing_changes.abort();

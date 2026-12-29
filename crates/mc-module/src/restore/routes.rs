@@ -11,6 +11,14 @@ use subc_protocol::Principal;
 #[derive(Default)]
 pub(crate) struct HereRoutes(Mutex<HashMap<u16, Bound>>);
 
+/// Local programs are admitted by the daemon's direct principal, not by a
+/// harness name asserted by the caller.
+pub(crate) fn local_installer_route(request: &RouteBindRequest) -> bool {
+    matches!(request.principal, Some(Principal::Direct))
+        && request.scope.is_none()
+        && request.call_mode == CallMode::Classic
+}
+
 struct Bound {
     handle: RouteHandle,
     /// Why the route gets nothing but the count, when no other admission let
@@ -22,10 +30,7 @@ struct Bound {
 impl HereRoutes {
     /// The caller has already checked that this is our management surface.
     pub(crate) fn bind(&self, request: &RouteBindRequest) -> bool {
-        if !matches!(request.principal, Some(Principal::Direct))
-            || request.scope.is_some()
-            || request.call_mode != CallMode::Classic
-        {
+        if !local_installer_route(request) {
             return false;
         }
         self.0.lock().expect("restore inventory routes").insert(

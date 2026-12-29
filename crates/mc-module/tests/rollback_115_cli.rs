@@ -338,3 +338,21 @@ fn rollback_context_124_cli_checks_without_writing_then_restores_123() {
     assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 124 to 123"));
     mc_module::context_db::check_rollback_context_123(&path).unwrap();
 }
+
+#[test]
+fn rollback_context_125_cli_checks_without_writing_then_restores_124() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&path).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let rollback = |args: &[&str]| run_command(dir.path(), "rollback-context-125", args);
+    let db = path.to_str().unwrap();
+    let check = rollback(&["--db", db, "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(String::from_utf8_lossy(&check.stdout).contains("would downgrade schema 125 to 124"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let done = rollback(&["--db", db]);
+    assert!(done.status.success(), "{done:?}");
+    assert!(String::from_utf8_lossy(&done.stdout).contains("downgraded schema 125 to 124"));
+    mc_module::context_db::check_rollback_context_124(&path).unwrap();
+}

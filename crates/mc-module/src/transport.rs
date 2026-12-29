@@ -283,6 +283,7 @@ fn build_manifest(
         agent_facing: false,
         operations: crate::import::OPS.into_iter().map(str::to_owned).collect(),
     });
+    provides.push(app_move_routes::provider());
     // Entorhinal checks and prefetches every memory pack it installs through
     // this service, once the module claims the memory-pack consumer
     // capability below. Both go together: a claim without the service would
@@ -2270,6 +2271,7 @@ pub struct Handler {
     switch_bound: Mutex<HashSet<u16>>,
     import_bound: Mutex<HashMap<u16, crate::import::service::Caller>>,
     import_service: crate::import::service::Service,
+    app_move: app_move_routes::Routes,
     /// Every `summarizer.watch` streaming on a harness switch route, by
     /// channel and chat, with the id of its registration and the sender
     /// that ends it (`summarizer.unwatch`, a newer watch of the chat there,
@@ -3002,6 +3004,9 @@ impl Handler {
         body: &[u8],
         check: crate::user_commands::delete_approval::Check<'_>,
     ) -> Option<HandlerOutcome> {
+        if let Some(answer) = self.app_move.answer(channel, body).await {
+            return Some(answer);
+        }
         if let Some(answer) = self
             .restore_here_routes
             .answer(channel, body, || self.module.store_paths())
@@ -3098,6 +3103,7 @@ impl Handler {
         let import_service = crate::import::service::Service::new(Arc::new(
             crate::import::backend::Production::new(module.clone()),
         ));
+        let app_move = app_move_routes::Routes::new(module.clone());
         Self {
             module,
             bus: None,
@@ -3118,6 +3124,7 @@ impl Handler {
             switch_bound: Mutex::default(),
             import_bound: Mutex::default(),
             import_service,
+            app_move,
             switch_watches: Mutex::default(),
             flow_bound: Mutex::default(),
             flow_logs: ReadLogWindows::default(),
@@ -4252,6 +4259,9 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("flow routes")
             .remove(&request.handle.channel);
+        if let Some(decision) = self.app_move.bind(request) {
+            return decision;
+        }
         match &request.call_mode {
             CallMode::Unknown(mode) => {
                 return BindDecision::reject(
@@ -4613,6 +4623,7 @@ impl ModuleHandler for Handler {
 
     async fn on_route_gone(&self, handle: &RouteHandle) {
         self.restore_here_routes.gone(handle);
+        self.app_move.gone(handle);
         let mut routes = self.program_routes.lock().expect("program routes");
         if routes
             .get(&handle.channel)
@@ -4629,6 +4640,7 @@ impl ModuleHandler for Handler {
         // A new daemon connection has no live routes from the old connection.
         self.program_routes.lock().expect("program routes").clear();
         self.restore_here_routes.clear();
+        self.app_move.clear();
         Ok(())
     }
 
@@ -5431,6 +5443,9 @@ mod app_relay_tests;
 #[cfg(test)]
 #[path = "import/transport_tests.rs"]
 mod import_transport_tests;
+
+#[path = "app_move/routes.rs"]
+mod app_move_routes;
 
 #[cfg(test)]
 #[path = "transport_operator_app_tests.rs"]

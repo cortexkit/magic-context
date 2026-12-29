@@ -107,6 +107,7 @@ pub use mc_view::head_memories;
 mod health;
 #[cfg(test)]
 use mc_summary::historian_telemetry_reader;
+mod app_move;
 pub mod import;
 /// What a panic in work on a task of its own leaves behind.
 pub(crate) use mc_base::job_panic;

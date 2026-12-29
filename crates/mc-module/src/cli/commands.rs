@@ -249,6 +249,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-124", Command::Root, "Prepare a context store for a build without the indexes on the summarizer's attempts.")
     },
+    Rollback125 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 125 to 124. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Finish or give up any offline move first. Imported data stays; the move's report goes. Run it before rollback-context-124 when going back further.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-125", Command::Root, "Prepare a context store for a build without the offline move.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

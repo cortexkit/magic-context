@@ -3,6 +3,7 @@
 mod dreams;
 mod here;
 mod keep;
+pub(crate) use keep::space::available as available_disk_bytes;
 mod keeper;
 mod notices;
 mod read_only;
@@ -16,7 +17,7 @@ pub(crate) use keep::Notice as CarryNotice;
 
 pub use here::cli;
 pub use keep::run::{ask, Answer, Confirmed};
-pub(crate) use routes::HereRoutes;
+pub(crate) use routes::{local_installer_route, HereRoutes};
 pub use stand_in::StandIn;
 #[cfg(feature = "managed-settings")]
 pub use startup::installed_task_kinds;

@@ -1,6 +1,7 @@
 {
   "modules": {
     "agent_data": "rest",
+    "app_move": "rest",
     "app_read": "rest",
     "base_joined_tests": "rest",
     "bus": "rest",
