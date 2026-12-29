@@ -75,17 +75,15 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     db.with_connection(|conn| {
         wait(conn)?;
         crate::summary::two_pass::turn_two::release_at_restart(conn)?;
+        // Housekeeping only: a record is checked for its end when it is read,
+        // too, so a failure here doesn't keep the module from serving.
+        let _ = mc_db::spend_restrictions::prune_expired(
+            conn,
+            crate::summary::account_wait::now_ms(),
+        );
         conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
     })
     .map_err(|error| format!("earlier-process turn-two stages could not be released at start; the module does not serve: {error}"))?;
-    db.with_connection(|conn| {
-        wait(conn)?;
-        mc_db::spend_restrictions::prune_expired(conn, crate::summary::account_wait::now_ms())?;
-        conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
-    })
-    .map_err(|error| {
-        format!("expired spending restrictions could not be cleared at start: {error}")
-    })?;
     let journal = Arc::new(Journal::load(crate::agent_data::journal::path(
         context_path,
     )));

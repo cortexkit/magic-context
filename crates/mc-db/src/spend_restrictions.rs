@@ -46,24 +46,18 @@ impl Key {
         Self(format!("{PREFIX}{:x}", Sha256::digest(bytes)))
     }
 
+    /// An unreadable value counts as none, so that it can't hold the work back
+    /// for good: the runner still refuses a run that a limit doesn't allow.
     pub fn get(&self, db: &ContextDb) -> rusqlite::Result<Option<Record>> {
         db.with_connection(|conn| {
             conn.query_row(
                 "SELECT value FROM context_store_meta WHERE key = ?1",
                 [&self.0],
-                |row| {
-                    let value: String = row.get(0)?;
-                    serde_json::from_str(&value).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })
-                },
+                |row| row.get::<_, String>(0),
             )
             .optional()
         })
+        .map(|value| value.and_then(|value| serde_json::from_str(&value).ok()))
     }
 
     pub fn save(&self, db: &ContextDb, record: &Record, now_ms: i64) -> rusqlite::Result<()> {
@@ -90,10 +84,13 @@ impl Key {
     }
 }
 
+/// Delete the records whose limit has started anew, and those without a
+/// readable end, which nothing else would ever delete.
 pub fn prune_expired(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM context_store_meta WHERE key GLOB ?1
-         AND CASE WHEN json_valid(value) THEN json_extract(value, '$.resets_at_ms') END <= ?2",
+         AND COALESCE(CASE WHEN json_valid(value)
+             THEN json_extract(value, '$.resets_at_ms') END, 0) <= ?2",
         (format!("{PREFIX}*"), now_ms),
     )?;
     Ok(())
@@ -152,5 +149,33 @@ mod tests {
             assert!(key.get(&db).unwrap().is_some());
         }
         assert_eq!(keys[8].get(&db).unwrap(), Some(last));
+    }
+
+    #[test]
+    fn an_unreadable_record_holds_nothing_back_and_goes_with_the_next_clean_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        for (session, value) in [("broken", "{"), ("other form", "{\"scope\":\"overall\"}")] {
+            let key = Key::summary("pi", session);
+            db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO context_store_meta (key, value) VALUES (?1, ?2)",
+                    (&key.0, value),
+                )
+            })
+            .unwrap();
+            assert!(key.get(&db).unwrap().is_none());
+            db.with_connection(|conn| {
+                prune_expired(conn, 1)?;
+                let left: i64 = conn.query_row(
+                    "SELECT count(*) FROM context_store_meta WHERE key = ?1",
+                    [&key.0],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(left, 0, "{session}");
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        }
     }
 }
