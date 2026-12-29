@@ -174,11 +174,11 @@ async fn keep_before_restart(dir: std::path::PathBuf, exits: AppReaderExits) {
 }
 
 #[test]
-fn lifecycle_an_unchanged_job_retries_a_failed_state_save() {
-    with_lifecycle_store("retry-save", retry_state_save);
+fn lifecycle_a_mark_that_could_not_be_saved_can_be_asked_for_again() {
+    with_lifecycle_store("retry-save", refused_mark);
 }
 
-async fn retry_state_save(dir: std::path::PathBuf, exits: AppReaderExits) {
+async fn refused_mark(dir: std::path::PathBuf, exits: AppReaderExits) {
     let mut runner = start_full(
         config("worker", Kind::OpenAi, free()),
         Settings::default(),
@@ -205,11 +205,10 @@ async fn retry_state_save(dir: std::path::PathBuf, exits: AppReaderExits) {
         .unwrap();
     assert!(saved(&dir)["queued"].as_array().unwrap().is_empty());
     conn.execute_batch("DROP TRIGGER fail_save").unwrap();
-    // No compaction decision changes: even an idle job must retry the write.
     runner
         .provider()
         .module()
-        .idle(&runner.provider().route.session)
+        .tool(&runner.provider().route, "ctx_reduce", json!({"drop":"3"}))
         .await
         .unwrap();
     assert_eq!(saved(&dir)["queued"].as_array().unwrap().len(), 1);

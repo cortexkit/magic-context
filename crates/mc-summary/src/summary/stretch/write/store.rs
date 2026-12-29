@@ -152,7 +152,7 @@ pub(in crate::summary::stretch) fn backfill_abandoned(
 /// that never reached a model after the first wait. False when that row is
 /// gone, now covers different summaries (its input fingerprint changed), or
 /// no longer owes a text.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, test, feature = "test-support"))]
 pub fn commit(
     db: &ContextDb,
     harness: &str,

@@ -898,7 +898,11 @@ pub mod tests {
             let child = &sends[0].0.session.session;
             let run_name = fixture
                 .db
-                .with_connection(|conn| store::runner_name(conn, "1"))
+                .with_connection(|conn| {
+                    let run: i64 =
+                        conn.query_row("SELECT id FROM dream_task_runs", [], |row| row.get(0))?;
+                    store::runner_name(conn, &run.to_string())
+                })
                 .unwrap();
             assert_eq!(*child, format!("mc-dream:keeper-{run_name}-0:0.0"));
         }
