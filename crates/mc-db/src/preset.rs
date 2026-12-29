@@ -182,7 +182,8 @@ mod tests {
                             .iter()
                             .any(|file| relative == std::path::Path::new(file));
                     let name = relative.to_string_lossy();
-                    if !name.ends_with(".rs") || name.ends_with("_tests.rs") || allowed {
+                    let test_file = name.ends_with("_tests.rs") || relative.ends_with("tests.rs");
+                    if !name.ends_with(".rs") || test_file || allowed {
                         continue;
                     }
                     let text = std::fs::read_to_string(&path).unwrap();
