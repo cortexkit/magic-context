@@ -114,12 +114,18 @@ case "$#:${1:-build}" in
         ;;
     2:build)
         case "$(uname -s):$2:$(rustc --print host-tuple)" in
-            Linux:x86_64-unknown-linux-gnu:x86_64-unknown-linux-gnu|Linux:aarch64-unknown-linux-gnu:aarch64-unknown-linux-gnu) ;;
-            *) echo "ck-mc-build: Linux release target $2 must match the native Rust host" >&2; exit 1 ;;
+            Linux:x86_64-unknown-linux-gnu:x86_64-unknown-linux-gnu|Linux:aarch64-unknown-linux-gnu:aarch64-unknown-linux-gnu)
+                hide_build_folders "$2"
+                cargo zigbuild "${args[@]}" --release --bin ck-mc --target "$2.2.28"
+                ;;
+            Darwin:x86_64-apple-darwin:aarch64-apple-darwin)
+                export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+                hide_build_folders "$2"
+                cargo build "${args[@]}" --release --bin ck-mc --target "$2"
+                ;;
+            *) echo "ck-mc-build: $2 must be a native Linux target or an Intel macOS target on Apple silicon" >&2; exit 1 ;;
         esac
-        hide_build_folders "$2"
-        cargo zigbuild "${args[@]}" --release --bin ck-mc --target "$2.2.28"
         check_build_folders "$output/$2/release/ck-mc"
         ;;
-    *) echo "usage: $0 [build [linux-rust-target] | test]" >&2; exit 2 ;;
+    *) echo "usage: $0 [build [linux-rust-target|x86_64-apple-darwin] | test]" >&2; exit 2 ;;
 esac

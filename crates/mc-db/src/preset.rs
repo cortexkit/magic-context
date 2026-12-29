@@ -140,8 +140,9 @@ mod tests {
     /// Keep literal preset names in the tables that map them to settings.
     /// Runtime gates use features or the parsed preset, not wire strings.
     /// Transport names the default preset for tools-only routes.
-    /// Test-only modules ending in `_tests.rs` may also name presets in the
-    /// Setup requests they construct; they do not define production gates.
+    /// Test-only modules (`…_tests.rs`, `tests.rs` and `tests/`) may also name
+    /// presets in the Setup requests they construct; they do not define
+    /// production gates.
     /// The dreamer's guidance reader spells `"head"` as core's audience role
     /// for workspace guidance, which is not a preset of this module. The
     /// retire's `session_agent` rows spell `"head"` as a session's role for
@@ -183,7 +184,10 @@ mod tests {
                             .iter()
                             .any(|file| relative == std::path::Path::new(file));
                     let name = relative.to_string_lossy();
-                    let test_file = name.ends_with("_tests.rs") || relative.ends_with("tests.rs");
+                    let test_file = name.ends_with("_tests.rs")
+                        || relative
+                            .iter()
+                            .any(|part| part == "tests" || part == "tests.rs");
                     if !name.ends_with(".rs") || test_file || allowed {
                         continue;
                     }

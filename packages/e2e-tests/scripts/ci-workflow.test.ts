@@ -12,8 +12,8 @@ const differentialBase = (await Bun.file(resolve(root, ".github/standalone-diffe
     .split(/\r?\n/)
     .find((line) => line.trim().length > 0 && !line.trim().startsWith("#"))
     ?.trim();
-type Step = { name?: string; run?: string; if?: string; uses?: string; with?: Record<string, string>; env?: Record<string, string>; "timeout-minutes"?: number };
-type Job = { name: string; "runs-on"?: string; needs?: string[]; if?: string; env?: Record<string, string>; "timeout-minutes"?: number; permissions?: Record<string, string>; steps: Step[]; strategy?: { "fail-fast": boolean; matrix: { shard?: number[]; mode?: string[]; version?: string[] } } };
+type Step = { name?: string; run?: string; if?: string; uses?: string; with?: Record<string, string>; env?: Record<string, string>; "timeout-minutes"?: number; "working-directory"?: string };
+type Job = { name: string; "runs-on"?: string; needs?: string[]; if?: string; env?: Record<string, string>; "timeout-minutes"?: number; permissions?: Record<string, string>; steps: Step[]; strategy?: { "fail-fast": boolean; matrix: { shard?: number[]; mode?: string[]; version?: string[]; include?: Record<string, string>[] } } };
 const workflow = Bun.YAML.parse(text) as { jobs: Record<string, Job> };
 // Inspect the commands CI actually invokes, not a second copy of their shell bodies.
 for (const job of Object.values(workflow.jobs)) {
@@ -211,10 +211,6 @@ test("same-run artifact downloads retry transient failures and guard consumers",
         "ck-mc-release.yml:oldest-macos",
         "ck-mc-release.yml:publish",
     ]);
-    const ckRelease = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
-    expect(ckRelease.jobs.assemble!.needs).toContain("build");
-    expect(ckRelease.jobs.assemble!.needs).toContain("oldest-macos");
-    expect(ckRelease.jobs["oldest-macos"]!["runs-on"]).toBe("macos-15");
     for (const { workflow: current } of allWorkflowDocuments) {
         expect(Object.values(current.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith("actions/download-artifact@"))).toEqual([]);
     }
@@ -258,14 +254,97 @@ test("a ck-mc tag publishes the candidate it names and builds nothing", () => {
     expect(commands.join("\n").match(/--draft=false/g)).toHaveLength(1);
 });
 
+function expectIntelStdlib(job: Job, compile: Step) {
+    const toolchain = job.steps.findIndex((step) => step.uses?.startsWith("dtolnay/rust-toolchain@"));
+    const install = job.steps.find((step) => step.run?.startsWith("rustup target add x86_64-apple-darwin\n"))!;
+    expect(toolchain).toBeGreaterThanOrEqual(0);
+    expect(job.steps.indexOf(install)).toBeGreaterThan(toolchain);
+    expect(job.steps.indexOf(install)).toBeLessThan(job.steps.indexOf(compile));
+    expect(install["working-directory"]).toBe("${{ github.workspace }}");
+    expect(install.run).toContain("$(rustup target list --installed)");
+    expect(install.run).toMatch(/if ! grep -Fxq x86_64-apple-darwin <<< "\$installed"; then\n  echo '::error::[^\n]+\n  exit 1\nfi/);
+    return install;
+}
+
+test("ck-mc builds the Intel macOS package on Apple silicon and assembles all six targets", () => {
+    const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    const build = release.jobs.build!;
+    const rows = build.strategy!.matrix.include!;
+    const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"];
+    expect(rows.map((row) => row.target)).toEqual(targets);
+    expect(rows.filter((row) => row.target?.startsWith("darwin-"))).toEqual([
+        { target: "darwin-arm64", runner: "macos-latest", host: "aarch64-apple-darwin" },
+        { target: "darwin-x64", runner: "macos-latest", host: "x86_64-apple-darwin" },
+    ]);
+    expect(build.env?.RELEASE_HOST).toBe("${{ matrix.host }}");
+    expect(build.env?.RELEASE_DIR).toBe("${{ matrix.target == 'darwin-arm64' && 'target/release' || format('target/{0}/release', matrix.host) }}");
+    const toolchain = build.steps.find((step) => step.uses === "dtolnay/rust-toolchain@master")!;
+    expect(toolchain.with?.toolchain).toBe("${{ matrix.target == 'darwin-x64' && '1.100.1' || format('1.100.1-{0}', matrix.host) }}");
+    const verifyHost = build.steps.find((step) => step.name === "Verify native runner and Rust host")!;
+    expect(verifyHost.run).toContain('"$RUNNER_OS:$RUNNER_ARCH:$RELEASE_HOST" != macOS:ARM64:x86_64-apple-darwin');
+    expect(verifyHost.run).toContain("expected_host=aarch64-apple-darwin");
+    const compile = build.steps.find((step) => step.name === "Build the release binary")!;
+    expect(compile.run).toContain('elif [[ "$RELEASE_TARGET" == darwin-x64 ]]; then\n  bash scripts/ck-mc-build.sh build "$RELEASE_HOST"');
+    expect(expectIntelStdlib(build, compile).if).toBe("matrix.target == 'darwin-x64'");
+    const probe = build.steps.find((step) => step.run?.startsWith("python scripts/ck-mc-release.py verify-target"))!;
+    expect(probe.if).toBe("runner.os != 'Windows'");
+    expect(probe.run?.trim()).toBe('python scripts/ck-mc-release.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"');
+
+    const download = release.jobs.assemble!.steps.find((step) => step.run?.includes("ck-mc-build-$target"))!;
+    expect(download.run?.match(/for target in (.+); do/)?.[1]?.split(" ")).toEqual(targets);
+});
+
+test("ck-mc assembly waits for both finished macOS ZIPs to start on their oldest native runners", () => {
+    const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
+    const { assemble, "oldest-macos": oldestMacos } = release.jobs;
+    expect(assemble!.needs).toContain("build");
+    expect(assemble!.needs).toContain("oldest-macos");
+    expect(oldestMacos!["runs-on"]).toBe("${{ matrix.runner }}");
+    expect(oldestMacos!.strategy).toEqual({
+        "fail-fast": false,
+        matrix: { include: [
+            { target: "darwin-arm64", runner: "macos-15" },
+            { target: "darwin-x64", runner: "macos-15-intel" },
+        ] },
+    });
+    expect(oldestMacos!.env?.RELEASE_TARGET).toBe("${{ matrix.target }}");
+    expect(oldestMacos!.steps.find((step) => step.name === "Download the macOS build")?.run).toContain('"ck-mc-build-$RELEASE_TARGET"');
+    const start = oldestMacos!.steps.find((step) => step.name === "Start it like a fresh download")!;
+    expect(start.if).toBeUndefined();
+    expect(start.run).toContain('shasum -a 256 --check "ck-mc-$RELEASE_TARGET.zip.sha256"');
+    expect(start.run).toContain('ditto -x -k "ck-mc-$RELEASE_TARGET.zip" unpacked');
+    expect(start.run).toContain("spctl --assess");
+    expect(start.run).toContain('"$program" --print-fences');
+});
+
+test("macOS CI tests the release features natively on both processors", () => {
+    const native = allWorkflowDocuments.find(({ file }) => file === "ci-macos-native.yml")!.workflow;
+    const arm64 = native.jobs["rust-mc-module-macos-arm64"]!;
+    const x64 = native.jobs["rust-mc-module-macos-x64"]!;
+    for (const [job, arch, runner, triple] of [
+        [arm64, "arm64", "macos-15", "aarch64-apple-darwin"],
+        [x64, "x64", "macos-15-intel", "x86_64-apple-darwin"],
+    ] as const) {
+        expect(job.name).toBe(`Rust (mc-module native macOS ${arch})`);
+        expect(job["runs-on"]).toBe(runner);
+        expect(job.if).toBeUndefined();
+        expect(job.steps.find((step) => step.name === "Test release features natively")).toMatchObject({
+            run: `bash scripts/ci/rust-mc-module-native-test.sh ${triple}`,
+            env: { CARGO_PROFILE_CI_TEST_DEBUG: "0", CARGO_PROFILE_CI_TEST_OPT_LEVEL: "0" },
+        });
+    }
+    expect(x64["timeout-minutes"]!).toBeGreaterThan(arm64["timeout-minutes"]!);
+    expect(expectIntelStdlib(x64, x64.steps.find((step) => step.name === "Test release features natively")!).if).toBeUndefined();
+});
+
 test("ck-mc signs and checks the macOS app ZIP of a candidate", () => {
     const release = allWorkflowDocuments.find(({ file }) => file === "ck-mc-release.yml")!.workflow;
     const build = release.jobs.build!;
     const steps = build.steps;
-    const appAction = /^cortexkit\/commons\/\.github\/actions\/macos-module-app@[a-f0-9]{40}$/;
+    const appAction = "cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15";
     const macOnly = "runner.os == 'macOS'";
-    const appBuild = steps.find((step) => appAction.test(step.uses ?? "") && step.with?.mode === "build")!;
-    const appCheck = steps.find((step) => step.uses === appBuild?.uses && step.with?.mode === "check")!;
+    const appBuild = steps.find((step) => step.uses === appAction && step.with?.mode === "build")!;
+    const appCheck = steps.find((step) => step.uses === appAction && step.with?.mode === "check")!;
     const expected = {
         "module-id": "magic-context",
         version: "${{ env.RELEASE_VERSION }}",

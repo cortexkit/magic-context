@@ -99,7 +99,9 @@ Beside a chat, the **Context** pane shows what the next request contains and wha
 
 ## Features
 
-| Feature | macOS (Apple silicon) | Linux (x64, arm64) | Windows (x64, arm64) |
+Magic Context supports both Apple silicon and Intel Macs on macOS 15 or later.
+
+| Feature | macOS (Apple silicon, Intel) | Linux (x64, arm64) | Windows (x64, arm64) |
 | --- | --- | --- | --- |
 | Context management, summaries, memories, notes, search | yes | yes | yes |
 | Background maintenance (the dreamer) | yes | yes | yes |

@@ -235,6 +235,7 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
         Default::default()
     };
     let mut changed = Vec::new();
+    let mut replaced_projects = Vec::new();
     for mut unit in planned {
         let old = prior.remove(&unit.key);
         if let Some(previous) = switched.get(&unit.key) {
@@ -293,7 +294,7 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
             if old.mark == unit.mark {
                 continue;
             }
-            super::cleanup::remove_scope(path, &record.id, Some(&unit.key))?;
+            replaced_projects.push(unit.key.clone());
             // The previously confirmed project-creation results still apply to these ids.
             unit.targets = old.targets;
         }
@@ -303,6 +304,11 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
         if unit.key.kind != "chat" || unit.target.is_none() {
             return true;
         }
+        if unit.info.vanished && unit.state == "left" {
+            // The chat is still absent. The previous comparison settled its
+            // rows and retained the outcome for give-up.
+            return false;
+        }
         let mut unit = unit.clone();
         unit.info.vanished = true;
         unit.info.eligible = false;
@@ -311,6 +317,18 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
         changed.push(unit);
         false
     });
+    if !changed.is_empty() || !prior.is_empty() {
+        // Save the comparison result before replacing any units. Replaying a
+        // partially applied listing can find fewer differences after restart.
+        state::work_writer(path)?.execute(
+            "UPDATE app_moves SET totals=json_set(totals,'$.clean_look',json('false'))
+             WHERE move_id=?1 AND state='running' AND step='listing'",
+            [&record.id],
+        )?;
+    }
+    for replaced in &replaced_projects {
+        super::cleanup::remove_scope(path, &record.id, Some(replaced))?;
+    }
     for vanished in prior.keys() {
         super::cleanup::remove_scope(path, &record.id, Some(vanished))?;
     }

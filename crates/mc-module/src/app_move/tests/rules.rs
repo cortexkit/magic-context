@@ -98,12 +98,21 @@ async fn switched_requires_an_unchanged_second_look() {
     drop(f.legacy());
     let engine = f.engine();
     start(&engine).await;
-    assert_eq!(run(&engine).await["state"], "ready");
+    let first = run(&engine).await;
+    assert_eq!(first["state"], "ready");
+    assert!(first.get("checked_at_ms").is_none());
 
     let refused = request(&engine, "switched", json!({"move_id":ID})).await;
     assert_eq!(refused.unwrap_err().code, "not_ready");
     assert_eq!(ask(&engine, "status").await["move"]["state"], "ready");
-    assert_eq!(ask(&engine, "look_again").await["move"]["state"], "ready");
+    let started = ask(&engine, "look_again").await;
+    assert_eq!(started["move"]["state"], "running");
+    assert!(started["move"].get("checked_at_ms").is_none());
+    let refused = request(&engine, "switched", json!({"move_id":ID})).await;
+    assert_eq!(refused.unwrap_err().code, "not_ready");
+    let checked = run(&engine).await;
+    assert_eq!(checked["state"], "ready");
+    assert!(checked["checked_at_ms"].is_u64());
     assert_eq!(ask(&engine, "switched").await["move"]["state"], "switched");
 }
 

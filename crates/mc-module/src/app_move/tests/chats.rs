@@ -18,6 +18,8 @@ use crate::session::Session;
 
 use super::*;
 
+mod missing_guards;
+
 macro_rules! preview {
     ($name:literal) => {
         include_bytes!(concat!(

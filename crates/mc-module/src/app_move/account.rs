@@ -357,7 +357,7 @@ pub(super) fn check(old: &Connection, path: &Path, record: Move) -> rusqlite::Re
     let mut totals = record.totals;
     let problem = account.finish(&mut totals);
     totals.accounted = true;
-    totals.checked_at_ms = problem.is_none().then(state::now);
+    totals.checked_at_ms = (problem.is_none() && totals.clean_look).then(state::now);
     state::finish(
         path,
         &record.id,

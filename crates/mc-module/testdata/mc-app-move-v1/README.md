@@ -9,9 +9,12 @@ The recorder fixes the timestamps, reported file size and temporary folder so
 the examples can be checked byte for byte. It exercises missing, old, full and
 damaged stores, an error found while validating a private copy, both outcomes
 of a second look, progress, an incomplete account, switching, and giving up.
-A second look goes back to `running` even if the old database is unchanged:
-an app can undo messages without writing that database. The next `status`
-shows `ready` after the comparison. Chat and message progress advance with
+A second look always answers `running`: an app can undo messages without
+writing the old database. Once the comparison finishes, `status` shows
+`ready`. Its `checked_at_ms` is present only when the old store and all move
+units were unchanged. The first `ready` and a recheck that found work have
+no timestamp. Check again in either case; `switched` requires a timestamp,
+and each new `look_again` clears it. Chat and message progress advance with
 each finished eligible chat, even if the runner refuses it; the final account
 distinguishes what moved from what stayed behind. Report entries for unreadable
 chats can include `detail_code`, for example `list_mismatch`.
