@@ -244,6 +244,7 @@ struct DreamerFolders {
 
 struct DreamerFolder {
     root: String,
+    from_registry: bool,
     awaiting_registry_pack: bool,
     tried: bool,
     usable: bool,
