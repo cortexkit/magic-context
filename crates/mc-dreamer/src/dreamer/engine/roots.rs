@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Registry {
-    answer: Option<Result<RegisteredRoots, String>>,
+    answer: Option<Result<Arc<RegisteredRoots>, String>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fixture: bool,
 }
@@ -50,8 +50,12 @@ fn check_folder(root: &str, declaration: &Value) -> Result<(), SkipReason> {
 }
 
 impl Registry {
-    pub(super) fn replace(&mut self, answer: Result<RegisteredRoots, String>) {
+    pub(super) fn replace(&mut self, answer: Result<Arc<RegisteredRoots>, String>) {
         self.answer = Some(answer);
+    }
+
+    pub(super) fn answered(&self) -> Option<Arc<RegisteredRoots>> {
+        self.answer.as_ref()?.as_ref().ok().cloned()
     }
 
     pub(super) fn select(
@@ -75,7 +79,7 @@ impl Registry {
     }
 
     fn approved(
-        answer: &Result<RegisteredRoots, String>,
+        answer: &Result<Arc<RegisteredRoots>, String>,
         project: &str,
         kind: &str,
     ) -> Result<TaskRoots, SkipReason> {

@@ -4,9 +4,9 @@ use super::*;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Run the dreamer once a minute, the first time after upkeep's quiet
-    /// period. Each round reads the pack and workspace of the projects this
-    /// process already knows about, then starts the tasks that are due. The
-    /// person's `dreamer.disable` stops new runs from the next round.
+    /// period. Each round learns projects from chats and the registry, reads
+    /// the packs it needs, and starts the tasks that are due. The person's
+    /// `dreamer.disable` stops new runs from the next round.
     pub async fn spawn_dreamer(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -82,24 +82,61 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .refresh_registry_roots(self.inner.client.as_ref())
             .await;
         engine.retain_projects(settings);
-        let due = match engine.due_packs(db, settings, now) {
+        let mut due = match engine.due_packs(db, settings, now) {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: dreamer: reading due tasks failed");
                 return Default::default();
             }
         };
-        // Finding the pack lookup folder can run git, so keep it off the async threads.
+        let registry = engine.registered_roots();
+        let candidates = if let Some(registry) = &registry {
+            let folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
+            std::mem::take(&mut due.recently_used)
+                .into_iter()
+                .filter(|project| {
+                    settings.runs_for(project)
+                        && folders.learned.get(project).is_none_or(|folder| {
+                            folder.awaiting_registry_pack
+                                && !registry.for_project(project).contains(&folder.root)
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Choosing either kind of folder can run git, so do both off the async threads.
         let module = self.clone();
-        let projects = tokio::task::spawn_blocking(move || module.pack_folders_for_sessions())
-            .await
-            .expect("finding the dreamer's pack lookup folders");
+        let roots = registry.clone();
+        let (chats, registered) = tokio::task::spawn_blocking(move || {
+            let chats = module.pack_folders_for_sessions();
+            let mut registered = Vec::new();
+            if let Some(roots) = roots {
+                let chat_projects: std::collections::BTreeSet<_> =
+                    chats.iter().map(|(project, _)| project).collect();
+                for project in candidates {
+                    if chat_projects.contains(&project) {
+                        continue;
+                    }
+                    if let Some(root) = crate::dreamer::branches::registered_project_folder(
+                        roots.for_project(&project),
+                    ) {
+                        registered.push((project, root));
+                    } else {
+                        tracing::debug!(%project, "ck-mc: dreamer: no approved project folder exists for learning without a chat");
+                    }
+                }
+            }
+            (chats, registered)
+        })
+        .await
+        .expect("finding the dreamer's pack lookup folders");
         let projects: Vec<_> = {
             let mut folders = self.inner.dreamer_folders.lock().expect("dreamer folders");
             folders
                 .learned
                 .retain(|project, _| settings.runs_for(project));
-            for (project, root) in projects
+            for (project, root) in chats
                 .into_iter()
                 .filter(|(project, _)| settings.runs_for(project))
             {
@@ -109,34 +146,46 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if folders
                     .learned
                     .get(&project)
-                    .is_none_or(|old| old.root != root)
+                    .is_none_or(|old| old.root != root || old.awaiting_registry_pack)
                 {
-                    folders.learned.insert(
-                        project,
-                        DreamerFolder {
-                            root,
-                            tried: false,
-                            usable: false,
-                            mismatches: 0,
-                        },
-                    );
+                    folders
+                        .learned
+                        .insert(project, DreamerFolder::new(root, false));
+                }
+            }
+            for (project, root) in registered {
+                if folders.forgotten.get(&project) != Some(&root) {
+                    folders
+                        .learned
+                        .insert(project, DreamerFolder::new(root, true));
                 }
             }
             folders
                 .learned
                 .iter()
                 .filter(|(project, folder)| {
-                    !folder.tried
-                        || (!folder.usable && !due.scheduled.contains(*project))
-                        || due.projects.contains(*project)
+                    (!folder.awaiting_registry_pack
+                        || registry
+                            .as_ref()
+                            .is_some_and(|roots| roots.for_project(project).contains(&folder.root)))
+                        && (!folder.tried
+                            || (!folder.usable && !due.scheduled.contains(*project))
+                            || due.projects.contains(*project))
                 })
-                .map(|(project, folder)| (project.clone(), folder.root.clone()))
+                .map(|(project, folder)| {
+                    (
+                        project.clone(),
+                        folder.root.clone(),
+                        folder.awaiting_registry_pack,
+                    )
+                })
                 .collect()
         };
         let mut checked = std::collections::BTreeSet::new();
-        for (project, root) in projects {
+        for (project, root, awaiting_registry_pack) in projects {
             let answer = project_packs::nightly(&self.inner, &project, &root).await;
             let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
+            let answered = matches!(&answer, project_packs::Nightly::Answer(_));
             let usable = match answer {
                 project_packs::Nightly::Answer(context) => {
                     engine.see_project_context(db, &project, &root, Some(&context), settings, now);
@@ -146,6 +195,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         .reason
                         .is_none()
                 }
+                // Until registry discovery verifies the project's identity, a
+                // failed lookup is not a pack refusal. A refusal would advance
+                // a due slot without ever establishing a project to run it.
+                _ if awaiting_registry_pack => false,
                 project_packs::Nightly::WrongProject | project_packs::Nightly::Unanswered => {
                     engine.see_workspace(&project, None);
                     engine.see_refused_project(
@@ -164,6 +217,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 continue;
             };
             folder.tried = true;
+            folder.awaiting_registry_pack &= !answered;
             folder.usable = usable;
             folder.mismatches = if wrong { folder.mismatches + 1 } else { 0 };
             if folder.mismatches == 3 {
@@ -216,5 +270,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     #[cfg(test)]
     pub(crate) fn dreamer_engine(&self) -> Option<&Arc<crate::dreamer::engine::Engine>> {
         self.inner.dreamer.as_ref()
+    }
+}
+
+impl DreamerFolder {
+    fn new(root: String, awaiting_registry_pack: bool) -> Self {
+        Self {
+            root,
+            awaiting_registry_pack,
+            tried: false,
+            usable: false,
+            mismatches: 0,
+        }
     }
 }

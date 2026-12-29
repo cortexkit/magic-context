@@ -82,10 +82,29 @@ pub fn project_folder(roots: &[String]) -> Option<String> {
     )
 }
 
+/// Choose an existing folder for a project with no chat to vouch for a
+/// checkout. The registry alone supplies its authority, so a linked worktree
+/// may lead to its main checkout only if that checkout is itself approved.
+pub fn registered_project_folder(roots: &[String]) -> Option<String> {
+    place_project_folders(
+        roots,
+        crate::storage_paths::cortexkit_data_root().as_deref(),
+        true,
+    )
+}
+
 /// [`project_folder`] with `data_root` as the CortexKit data root, compared
 /// resolved as [`Refs::live_outside`] compares it. If the root is unknown,
 /// no checkout is treated as internal.
 fn project_folder_outside(roots: &[String], data_root: Option<&Path>) -> Option<String> {
+    place_project_folders(roots, data_root, false).or_else(|| roots.first().cloned())
+}
+
+fn place_project_folders(
+    roots: &[String],
+    data_root: Option<&Path>,
+    registered_only: bool,
+) -> Option<String> {
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let data_root = data_root.map(real);
     // Ordered by: git could not place the folder, the folder is inside the
@@ -97,6 +116,10 @@ fn project_folder_outside(roots: &[String], data_root: Option<&Path>) -> Option<
             continue;
         }
         let (unplaced, folder) = match main_checkout(folder) {
+            Ok(main) if registered_only => roots
+                .iter()
+                .find(|root| Path::new(root) == main)
+                .map_or_else(|| (true, folder.to_owned()), |root| (false, root.into())),
             Ok(main) => (false, main),
             Err(_) => (true, folder.to_owned()),
         };
@@ -105,10 +128,10 @@ fn project_folder_outside(roots: &[String], data_root: Option<&Path>) -> Option<
             .is_some_and(|root| real(&folder).starts_with(root));
         found.insert((unplaced, inside, folder));
     }
-    match found.into_iter().next() {
-        Some((_, _, folder)) => Some(folder.to_string_lossy().into_owned()),
-        None => roots.first().cloned(),
-    }
+    found
+        .into_iter()
+        .next()
+        .map(|(_, _, folder)| folder.to_string_lossy().into_owned())
 }
 
 /// A live branch: the default branch, or a branch the person's

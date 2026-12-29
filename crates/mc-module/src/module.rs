@@ -57,6 +57,8 @@ mod compaction;
 pub(crate) use compaction::SetupWait;
 mod dreamer;
 #[cfg(test)]
+mod dreamer_restart_tests;
+#[cfg(test)]
 mod first_view_tests;
 mod lifecycle;
 mod memory_packs;
@@ -229,13 +231,14 @@ struct Inner<C> {
 #[derive(Default)]
 struct DreamerFolders {
     learned: std::collections::BTreeMap<String, DreamerFolder>,
-    /// Do not rediscover a rejected folder from the same old Setup entry.
-    /// A new Setup can make it eligible again.
+    /// Do not rediscover a rejected folder from the same Setup or registry
+    /// entry. A new Setup can make it eligible again.
     forgotten: HashMap<String, String>,
 }
 
 struct DreamerFolder {
     root: String,
+    awaiting_registry_pack: bool,
     tried: bool,
     usable: bool,
     mismatches: u8,

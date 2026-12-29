@@ -515,7 +515,7 @@ pub(super) enum Reply {
 }
 
 impl Reply {
-    fn project(self) -> Option<Value> {
+    pub(super) fn project(self) -> Option<Value> {
         if matches!(self, Self::ProjectMissing) {
             return None;
         }
@@ -581,6 +581,10 @@ struct Wire {
     fleet: Option<Value>,
     fleet_reads: usize,
     projects: usize,
+    folder_reads: Vec<String>,
+    registry: Option<Value>,
+    registry_reads: usize,
+    workspace: Option<Value>,
     views: Vec<Value>,
     archives: Vec<Built>,
     catalog_reads: usize,
@@ -630,10 +634,9 @@ impl RunnerClient for Client {
         let reply = match request["method"].as_str().unwrap() {
             "context.project" => {
                 wire.projects += 1;
-                match request["params"]["folder"]
-                    .as_str()
-                    .and_then(|path| wire.folder_replies.get(path))
-                {
+                let folder = request["params"]["folder"].as_str().unwrap();
+                wire.folder_reads.push(folder.to_owned());
+                match wire.folder_replies.get(folder) {
                     Some(reply) => reply.clone()?,
                     None => wire
                         .project_reply
@@ -658,6 +661,11 @@ impl RunnerClient for Client {
                 wire.fleet_reads += 1;
                 wire.fleet.clone()?
             }
+            "enumerate" if request["params"] == json!({}) => {
+                wire.registry_reads += 1;
+                wire.registry.clone()?
+            }
+            "enumerate" => wire.workspace.clone()?,
             _ => return None,
         };
         Some(Ok(serde_json::to_vec(&reply).unwrap()))
@@ -738,6 +746,10 @@ impl Fixture {
             folder_replies: Default::default(),
             session_reply: None,
             projects: 0,
+            folder_reads: Vec::new(),
+            registry: None,
+            registry_reads: 0,
+            workspace: None,
             agent_reads: Vec::new(),
             fleet: None,
             fleet_reads: 0,
@@ -761,6 +773,22 @@ impl Fixture {
     pub(super) fn reads(&self) -> (usize, usize) {
         let wire = self.client.0.lock().unwrap();
         (wire.projects, wire.agent_reads.len())
+    }
+
+    pub(super) fn folder_reads(&self) -> Vec<String> {
+        self.client.0.lock().unwrap().folder_reads.clone()
+    }
+
+    pub(super) fn registry(&self, reply: Value) {
+        self.client.0.lock().unwrap().registry = Some(reply);
+    }
+
+    pub(super) fn registry_reads(&self) -> usize {
+        self.client.0.lock().unwrap().registry_reads
+    }
+
+    pub(super) fn workspace(&self, reply: Value) {
+        self.client.0.lock().unwrap().workspace = Some(reply);
     }
 
     pub(super) fn agent_reads(&self) -> Vec<String> {

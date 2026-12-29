@@ -8,6 +8,8 @@
 //! under, so a task scheduled for a project and the memories it changes name
 //! the project the same way.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
@@ -136,6 +138,29 @@ pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Due>> {
             watermark: watermark.and_then(|text| serde_json::from_str(&text).ok()),
         })
     })?
+    .collect()
+}
+
+/// Scheduled projects whose most recent open chat was used since `cutoff`.
+pub(super) fn recently_used_projects(
+    conn: &Connection,
+    cutoff: i64,
+) -> rusqlite::Result<BTreeSet<String>> {
+    // At least one open chat at or after the cutoff is equivalent to taking
+    // the maximum timestamp per project. Starting from schedules lets SQLite
+    // look up chats by project instead of scanning everyone's chat history.
+    conn.prepare_cached(&format!(
+        "SELECT scheduled.owner_id
+           FROM (SELECT DISTINCT owner_id FROM dream_schedules
+                  WHERE level = 'project' AND schedule <> '') scheduled
+          WHERE EXISTS (SELECT 1 FROM session_projects p
+                         WHERE p.project_path = scheduled.owner_id AND p.updated_at >= ?1
+                           AND NOT {}
+                           AND NOT EXISTS (SELECT 1 FROM project_removal_chats r
+                                           WHERE r.session = p.session_id AND r.state = 'started'))",
+        mc_db::closed_chats::closed_sql("p.session_id"),
+    ))?
+    .query_map([cutoff], |row| row.get(0))?
     .collect()
 }
 

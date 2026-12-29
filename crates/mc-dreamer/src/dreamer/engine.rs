@@ -380,8 +380,15 @@ impl Engine {
     }
 
     pub async fn refresh_registry_roots(&self, client: &impl RunnerClient) {
-        let answer = crate::memory_context::project_registry::read(client).await;
+        let answer = crate::memory_context::project_registry::read(client)
+            .await
+            .map(Arc::new);
         self.roots.lock().expect("dreamer roots").replace(answer);
+    }
+
+    /// The latest registry read, never an older answer from before an outage.
+    pub fn registered_roots(&self) -> Option<Arc<RegisteredRoots>> {
+        self.roots.lock().expect("dreamer roots").answered()
     }
 
     /// The engine with `leases` as where its runs open their role leases.
@@ -1083,8 +1090,7 @@ impl Engine {
     /// Start every due task whose owner this process can run: a project seen
     /// in this process, or the person's own memories once any project that
     /// declares their tasks has been seen. A due task of a project not seen
-    /// since the process started stays due: it runs once one of its sessions
-    /// is set up again.
+    /// since the process started stays due until the module learns a carrier.
     #[cfg(any(test, feature = "test-support"))]
     pub fn tick<C: RunnerClient + Router + Send + Sync + 'static>(
         self: &Arc<Self>,
@@ -3435,9 +3441,8 @@ pub enum RunNowRefused {
     Recovering,
     /// The interrupted run in the preview is no longer the pending retry.
     SlotChanged,
-    /// No session of the project has been set up in this process, so the
-    /// engine doesn't know its folder or profile; or the project's memory
-    /// pack was refused, so it runs no nightly task.
+    /// The engine hasn't learned the project's folder and profile in this
+    /// process, or its memory pack was refused so it runs no nightly task.
     NotSeen,
     /// The project's profile declares no task of this kind.
     NotDeclared,

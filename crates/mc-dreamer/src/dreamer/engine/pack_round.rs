@@ -3,7 +3,10 @@ use super::*;
 pub struct DuePacks {
     pub projects: BTreeSet<String>,
     pub scheduled: BTreeSet<String>,
+    pub recently_used: BTreeSet<String>,
 }
+
+const RECENT_CHAT_MS: i64 = 14 * 24 * 60 * 60_000;
 
 impl Engine {
     pub(super) fn carrier_for(&self, due: &store::Due) -> Option<(String, Project)> {
@@ -41,13 +44,15 @@ impl Engine {
         for (id, seen) in changed {
             self.see_project(db, &id, &seen.root, seen.profile, settings, now);
         }
-        let (due, schedules) = db.with_connection(|conn| {
+        let (due, schedules, recently_used) = db.with_connection(|conn| {
             let due = store::due(conn, now)?;
             let schedules: BTreeSet<(String, String, String)> = conn
                 .prepare("SELECT level, owner_id, task FROM dream_schedules")?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok::<_, rusqlite::Error>((due, schedules))
+            let recently_used =
+                store::recently_used_projects(conn, now.saturating_sub(RECENT_CHAT_MS))?;
+            Ok::<_, rusqlite::Error>((due, schedules, recently_used))
         })?;
         let scheduled = schedules
             .iter()
@@ -123,6 +128,7 @@ impl Engine {
         Ok(DuePacks {
             projects,
             scheduled,
+            recently_used,
         })
     }
 
