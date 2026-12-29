@@ -23,6 +23,8 @@ const PROJECT: &str = "pj-restore";
 mod evidence_tests;
 #[path = "history_tests.rs"]
 mod history_tests;
+#[path = "note_tests.rs"]
+mod note_tests;
 #[path = "record_tests.rs"]
 mod record_tests;
 

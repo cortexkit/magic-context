@@ -25,7 +25,8 @@ pub(super) fn project_notes(
     }
     let mut tx = conn.transaction()?;
     let mut notes = project_rows(&mut tx, "notes", &plan.notes,
-        "d.project_path IS s.project_path AND d.content = s.content AND d.created_at = s.created_at AND d.type = 'smart'", plan.now, progress)?;
+        "d.type = 'smart' AND s.type = 'smart' AND d.project_path IS s.project_path AND d.created_at = s.created_at
+         AND ((d.id = s.id AND d.id <= ?2) OR d.content = s.content)", plan.now, progress)?;
     if !plan.primers.is_empty() {
         tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
         notes.skipped += project_rows(&mut tx, "primers", &plan.primers,
@@ -49,15 +50,27 @@ pub(super) fn project_rows(
     if ids.is_empty() {
         return Ok(numbers);
     }
+    // A note just copied can get the id of the next source note. Only
+    // notes that were already in the backup can match by id and date.
+    let backup_note_max: Option<i64> = if table == "notes" {
+        conn.query_row("SELECT max(id) FROM main.notes", [], |row| row.get(0))?
+    } else {
+        None
+    };
     let columns = conn
         .prepare_cached("SELECT name FROM pragma_table_info(?1) WHERE name <> 'id' ORDER BY cid")?
         .query_map([table], |row| row.get::<_, String>(0))?
         .map(|column| column.map(|column| snapshot::quoted(&column)))
         .collect::<rusqlite::Result<Vec<_>>>()?
         .join(", ");
+    let order = if table == "notes" {
+        "(d.id = s.id AND d.id <= ?2) DESC, d.id"
+    } else {
+        "d.id"
+    };
     let existing = format!(
         "SELECT d.id FROM main.{table} d JOIN import_source.{table} s ON ({equal})
-         WHERE s.id = ?1 ORDER BY d.id LIMIT 1",
+         WHERE s.id = ?1 ORDER BY {order} LIMIT 1",
     );
     let insert = format!(
         "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM import_source.{table}
@@ -66,11 +79,13 @@ pub(super) fn project_rows(
     for (index, &old) in ids.iter().enumerate() {
         let tx = conn.savepoint()?;
         let copied = (|| -> Result<Option<i64>> {
-            let id = match tx
-                .prepare_cached(&existing)?
-                .query_row([old], |row| row.get(0))
-                .optional()?
-            {
+            let mut matching = tx.prepare_cached(&existing)?;
+            let matched = if table == "notes" {
+                matching.query_row(params![old, backup_note_max], |row| row.get(0))
+            } else {
+                matching.query_row([old], |row| row.get(0))
+            };
+            let id = match matched.optional()? {
                 Some(id) => id,
                 None if matches!(table, "memory_observations" | "primers")
                     && sharing::deleted(&tx, table, old)? =>
