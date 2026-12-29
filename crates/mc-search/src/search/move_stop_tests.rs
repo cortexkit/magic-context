@@ -60,7 +60,6 @@ async fn parked_move_revert_notice_truncates_nothing() {
         &f.key,
         &mut f.client.mark(Some(3)),
         &mut Activity::default(),
-        false,
     )
     .await
     .unwrap();
@@ -88,7 +87,6 @@ async fn parked_move_does_not_publish_already_indexed_activity() {
         &f.key,
         &mut mark,
         &mut activity,
-        false,
     )
     .await
     .unwrap();
@@ -155,7 +153,6 @@ async fn held_move_notice_skips_runner_read_and_write_transaction() {
         &f.key,
         &mut f.client.mark(None),
         &mut Activity::default(),
-        false,
     )
     .await
     .unwrap();

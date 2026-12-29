@@ -122,7 +122,6 @@ pub async fn index_moved_window(
         key,
         &mut mark,
         &mut Activity::default(),
-        false,
     )
     .await;
     (
@@ -241,7 +240,6 @@ pub fn replace_move_test_suffix(conn: &mut Connection, key: &SessionRef, entries
             key,
             &mut mark,
             &mut Activity::default(),
-            false,
         ))
         .unwrap()
         .indexed();
@@ -590,7 +588,6 @@ async fn runner_activity_uses_the_newest_entry_actually_indexed_in_the_batch() {
         &f.key,
         &mut mark,
         &mut activity,
-        false,
     )
     .await
     .unwrap()
@@ -615,7 +612,6 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        false,
     )
     .await
     .unwrap();
@@ -634,7 +630,6 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        false,
     )
     .await
     .unwrap();
@@ -710,7 +705,6 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        false,
     )
     .await
     .unwrap();
@@ -734,7 +728,6 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut mark,
         &mut activity,
-        false,
     )
     .await
     .unwrap();
@@ -759,7 +752,6 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &collision,
         &mut mark,
         &mut other,
-        false,
     )
     .await
     .unwrap();
@@ -1046,7 +1038,6 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &f.key,
         &mut mark,
         &mut activity,
-        false,
     )
     .await
     .unwrap_err()
@@ -1061,7 +1052,6 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &f.key,
         &mut mark,
         &mut activity,
-        false,
     )
     .await
     .unwrap()
@@ -1279,15 +1269,7 @@ pub fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
             .unwrap();
         for _ in 0..200 {
             let more = runtime
-                .block_on(batch(
-                    &client,
-                    conn,
-                    &index,
-                    key,
-                    &mut mark,
-                    &mut activity,
-                    false,
-                ))
+                .block_on(batch(&client, conn, &index, key, &mut mark, &mut activity))
                 .unwrap()
                 .indexed();
             if !more {

@@ -259,10 +259,119 @@ async fn setup_only_probes_one_message_and_rebuilds_if_it_is_restored() {
     worker.idle(&f.key).await.unwrap();
     assert_eq!(
         *f.client.read_ranges.lock().unwrap(),
-        vec![(Some(2), Some(1)), (Some(2), Some(4))]
+        vec![(Some(2), Some(1)), (Some(3), Some(1))]
     );
     assert_eq!(index_state(&f), (6, vec![], vec![1, 2, 3, 4, 5, 6]));
     assert!(!answer(&f, &f.key.session, "searchable", "message").contains("stored copy"));
+}
+
+#[tokio::test]
+async fn setup_rotates_across_missing_ranges_even_when_the_worker_restarts() {
+    let update = |f: &Fixture| {
+        f.client.entries.lock().unwrap()[6..8].clone_from_slice(&entries(9, "riverbank")[6..8]);
+        seal(f, 1, 2, "missing");
+        seal(f, 4, 5, "missing");
+    };
+    let fresh = Fixture::new(9);
+    update(&fresh);
+    let mut mark = fresh.client.mark(None);
+    mark.limits.page_entries = Some(1);
+    let worker = fresh.worker();
+    worker.mark(&fresh.key, mark);
+    worker.idle(&fresh.key).await.unwrap();
+    let expected = index_state(&fresh);
+    let query = "riverbank";
+    let fresh_search = answer(&fresh, &fresh.key.session, query, "message");
+    assert!(fresh_search.contains("Found 2 results"), "{fresh_search}");
+
+    for starting_second in 0..3 {
+        let f = Fixture::new(9);
+        update(&f);
+        seal(&f, 7, 8, "damaged");
+        let mut mark = f.client.mark(None);
+        mark.limits.page_entries = Some(1);
+        let worker = f.worker();
+        worker.mark(&f.key, mark);
+        worker.idle(&f.key).await.unwrap();
+        assert_eq!(
+            index_state(&f),
+            (
+                9,
+                vec![
+                    gap(1, 2, Reason::Missing),
+                    gap(4, 5, Reason::Missing),
+                    gap(7, 8, Reason::Damaged)
+                ],
+                vec![3, 6, 9]
+            )
+        );
+        drop(worker);
+        f.client.restore_sealed_parts();
+        seal(&f, 1, 2, "missing");
+        seal(&f, 4, 5, "missing");
+
+        for seconds in starting_second..starting_second + 3 {
+            f.client.read_ranges.lock().unwrap().clear();
+            let worker = f.worker();
+            worker.enqueue(&f.key, f.client.mark(None), Some(seconds));
+            worker.idle(&f.key).await.unwrap();
+            let reads = f.client.read_ranges.lock().unwrap();
+            // After at most two one-message probes, the only other read
+            // can be the second message in the recovered range.
+            assert!(!reads.is_empty());
+            assert!(
+                reads.iter().filter(|(after, _)| *after != Some(7)).count() <= 2,
+                "{reads:?}"
+            );
+            if index_state(&f) == expected {
+                break;
+            }
+        }
+        assert_eq!(index_state(&f), expected, "started at {starting_second}");
+        assert_eq!(answer(&f, &f.key.session, query, "message"), fresh_search);
+        assert_eq!(dated_rows(&f), dated_rows(&fresh));
+    }
+}
+
+fn dated_rows(f: &Fixture) -> Vec<(i64, i64, String)> {
+    Connection::open(&f.path)
+        .unwrap()
+        .prepare(
+            "SELECT map.message_ordinal, map.message_time_ms, fts.content
+             FROM message_fts_rowid_map map JOIN message_history_fts fts ON fts.rowid=map.fts_rowid
+             ORDER BY map.message_ordinal",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repairing_one_range_does_not_read_through_or_erase_a_later_gap() {
+    let f = Fixture::new(8);
+    seal(&f, 3, 4, "damaged");
+    seal(&f, 6, 7, "missing");
+    let worker = f.worker();
+    let mut mark = f.client.mark(None);
+    mark.limits.page_entries = Some(1);
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    f.client.restore_sealed_parts();
+    seal(&f, 6, 7, "missing");
+    f.client.read_ranges.lock().unwrap().clear();
+
+    worker.enqueue(&f.key, f.client.mark(None), Some(0));
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(
+        *f.client.read_ranges.lock().unwrap(),
+        [(Some(2), Some(1)), (Some(3), Some(1))]
+    );
+    assert_eq!(
+        index_state(&f),
+        (8, vec![gap(6, 7, Reason::Missing)], vec![1, 2, 3, 4, 5, 8])
+    );
 }
 
 #[tokio::test]

@@ -859,6 +859,40 @@ fn replace_reconciled(
     Ok(index_changed | insert(tx, name, prepared)?)
 }
 
+/// Repair only the read prefix of a recorded gap, without rolling the index
+/// watermark back over the already indexed suffix.
+pub(super) fn restore_gap_page(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    key: &cortexkit_role_compaction::read::SessionRef,
+    gap: mc_db::search_gaps::Gap,
+    entries: &[Entry],
+) -> rusqlite::Result<Option<WriteOutcome>> {
+    let Some(name) = storage_of(conn, &key.harness, &key.session)? else {
+        return Ok(Some(WriteOutcome::Stopped(LEFT_BEHIND)));
+    };
+    let legacy = generation.legacy_rows(conn, name.id())?;
+    let prepared: Vec<_> = entries.iter().map(PreparedEntry::new).collect();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    match write_name(&tx, &key.harness, &key.session)? {
+        Err(hold) => {
+            end_stopped(tx, hold)?;
+            return Ok(Some(WriteOutcome::Stopped(hold)));
+        }
+        Ok(now) if now != name => return Ok(None),
+        Ok(_) => (),
+    }
+    let through = entries.last().expect("a restored page has entries").ordinal;
+    if !mc_db::search_gaps::restore_prefix(&tx, &key.session, gap, through)? {
+        return Ok(None);
+    }
+    for entry in &prepared {
+        replace_reconciled(&tx, &name, entry, &legacy)?;
+    }
+    generation.commit(tx, true)?;
+    Ok(Some(WriteOutcome::Written))
+}
+
 fn insert(
     conn: &Connection,
     name: &StorageName,
