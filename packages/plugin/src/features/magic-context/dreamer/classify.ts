@@ -26,6 +26,7 @@ import type { Database } from "../../../shared/sqlite";
 import { renderCapabilityRefusal } from "../../../shared/user-facing-codes";
 import {
     getMemoriesByProject,
+    getMemoryById,
     getUnclassifiedMemoryIds,
     type Memory,
     setMemoryClassification,
@@ -756,7 +757,19 @@ export function applyClassifications(
     runLeaseGuardedWrite(args.db, args.holderId, args.leaseKey, () => {
         for (const p of parsed) {
             const memory = byId.get(p.id);
-            if (!memory) continue;
+            const live = getMemoryById(args.db, p.id);
+            // The lease serializes maintenance, not chat edits. Compare against
+            // the prompt snapshot under the same write lock as the classification.
+            if (
+                !memory ||
+                !live ||
+                live.content !== memory.content ||
+                live.category !== memory.category ||
+                live.projectPath !== memory.projectPath ||
+                live.status !== memory.status
+            ) {
+                continue;
+            }
             // Fail closed: secret/credential/personal-path text is forced private
             // regardless of the model's verdict.
             const shareable =

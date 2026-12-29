@@ -5,7 +5,8 @@ import { describe, expect, test } from "bun:test";
 import type { HiddenCompletionExecutor } from "../../../hooks/magic-context/compartment-runner-types";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
-import { getMemoryById, insertMemory } from "../memory";
+import { getMemoryById, insertMemory, updateMemoryContent } from "../memory";
+import { computeNormalizedHash } from "../memory/normalize-hash";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { getSubagentInvocations } from "../storage-subagent-invocations";
@@ -92,13 +93,16 @@ describe("runClassify disposition", () => {
                         Number(match[1]),
                     );
                     manifest = `<classify>${ids.map((id) => `<memory id="${id}" importance="80" scope="project" shareable="true"/>`).join("")}</classify>`;
+                    db.prepare("UPDATE memories SET category = 'CONSTRAINTS' WHERE id = ?").run(
+                        ids[0],
+                    );
                 },
                 collect: async () => ({ text: manifest, reasoning: null, lengthCapped: false }),
                 close: async () => {},
             } satisfies HiddenCompletionExecutor;
             const result = await runClassify(args);
             expect(opened).toBe(1);
-            expect(result.classified).toBe(10);
+            expect(result).toMatchObject({ classified: 9, remaining: 1, complete: false });
         } finally {
             closeQuietly(db);
         }
@@ -209,6 +213,67 @@ describe("runClassify disposition", () => {
             expect(result.classified).toBe(10);
             expect(result.remaining).toBe(0);
             expect(result.complete).toBe(true);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    test("classifies only memories that still match the prompt snapshot", async () => {
+        const db = freshDb();
+        try {
+            const project = "git:classify-late";
+            addMemoriesForDisposition(db, project, 10);
+            const [edited, recategorized, moved, archived, removed] = (
+                db.prepare("SELECT id FROM memories ORDER BY id").all() as { id: number }[]
+            ).map(({ id }) => id);
+            const args = classifyArgs(db, project);
+            const content = "Deploy the release only after checking the integration results.";
+            args.client = successfulClassifyClient(() => {
+                updateMemoryContent(db, edited, content, computeNormalizedHash(content));
+                db.prepare("UPDATE memories SET category = 'CONSTRAINTS' WHERE id = ?").run(
+                    recategorized,
+                );
+                db.prepare("UPDATE memories SET project_path = ? WHERE id = ?").run(
+                    "git:other-project",
+                    moved,
+                );
+                db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(archived);
+                db.prepare("DELETE FROM memories WHERE id = ?").run(removed);
+            }) as never;
+
+            const first = await runClassify(args);
+            expect(first).toMatchObject({
+                classified: 5,
+                changed: 5,
+                remaining: 5,
+                complete: false,
+            });
+            for (const id of [edited, recategorized, moved, archived]) {
+                expect(
+                    db
+                        .prepare("SELECT classified_at, shareable FROM memories WHERE id = ?")
+                        .get(id),
+                ).toMatchObject({ classified_at: null, shareable: 0 });
+            }
+            expect(getMemoryById(db, edited)?.content).toBe(content);
+
+            insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: "New fact.",
+            });
+            insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: "Another new fact.",
+            });
+            insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: "A third new fact.",
+            });
+            args.client = successfulClassifyClient() as never;
+            expect((await runClassify(args)).classified).toBe(5);
         } finally {
             closeQuietly(db);
         }
