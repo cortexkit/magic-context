@@ -965,6 +965,7 @@ const TEMPLATE_DATA = [
 "ck-mc: dreamer: a batch reached its step cap without a usable answer, so it counts as skipped",
 "ck-mc: dreamer.project_settings is not a map of project ids; no project's own setting applies",
 "ck-mc: session: it has a folder but no project id; project memories and upkeep are off for it",
+"ck-mc: session: search indexing stopped because another harness owns the chat's message index",
 "ck-mc: the files of an ended agent-data cut could not be deleted; they can be deleted by hand",
 "transform: emergency recovery remains armed — no complete eligible head before protected tail",
 "v2 refusal: interrupting the turn before the provider request arm=generate-replay-over-window",
