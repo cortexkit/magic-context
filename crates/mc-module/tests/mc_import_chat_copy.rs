@@ -573,9 +573,9 @@ fn a_chat_that_was_indexed_in_node_brings_its_search_rows() {
         assert_eq!(
             string(
                 db,
-                "SELECT last_indexed_ordinal||':'||dirty_floor_ordinal FROM message_history_index"
+                "SELECT message_ordinal||':'||message_time_ms FROM message_fts_rowid_map"
             ),
-            "1:0"
+            "1:20"
         );
     });
 }
