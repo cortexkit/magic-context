@@ -247,8 +247,7 @@ impl Rows {
                 "history_stretches" => "row.last_message <= ?3 AND row.written_at IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM compartments c WHERE c.session_id=?1 AND c.harness=?2
                     AND c.sequence BETWEEN row.first_sequence AND row.last_sequence AND c.end_message > ?3)",
-                "notes" if same_project => "row.type='session' AND row.anchor_ordinal <= ?3",
-                "notes" => "row.type='session' AND row.anchor_ordinal <= ?3 AND row.project_path IS NULL",
+                "notes" => "row.type='session' AND row.anchor_ordinal <= ?3",
                 _ => unreachable!(),
             };
             let sql = format!("SELECT {cols} FROM {name} row WHERE row.session_id=?1 AND row.harness=?2 AND {eligible} ORDER BY row.rowid");
@@ -276,6 +275,12 @@ impl Rows {
                         "session_id" => value[i] = Value::Text(destination.session.clone()),
                         "harness" => value[i] = Value::Text(destination.harness.clone()),
                         "next_attempt_at" => value[i] = Value::Null,
+                        // These notes are the chat's own, so they follow it.
+                        // Under the old project's name, that project's
+                        // clean-up would take them away again.
+                        "project_path" if name == "notes" && !same_project => {
+                            value[i] = Value::Null;
+                        }
                         "attempts" => value[i] = Value::Integer(0),
                         "start_message_id" | "end_message_id" if name == "compartments" => {
                             let ord = if col == "start_message_id" {

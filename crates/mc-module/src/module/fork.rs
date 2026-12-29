@@ -90,12 +90,12 @@ pub(super) async fn copy<C: RunnerClient>(
     else {
         return Err(Error::New("the provider holds no origin under this runner"));
     };
-    let same_project = saved
-        .setup_scope
-        .as_ref()
-        .and_then(|scope| scope.project.as_ref())
-        .zip(route.project.as_ref())
-        .is_some_and(|(source, target)| source.id == target.id);
+    // Two chats without a project share everything, too: their heads hold
+    // nothing of a project.
+    let same_project = saved.setup_scope.as_ref().is_some_and(|scope| {
+        scope.project.as_ref().map(|project| &project.id)
+            == route.project.as_ref().map(|project| &project.id)
+    });
     let ordinal = fork.through.ordinal;
     let Some(previous) = ordinal.checked_sub(1) else {
         return Err(Error::New("the shared boundary has no entry"));

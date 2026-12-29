@@ -386,7 +386,10 @@ const SOURCE_MEMORY: &str = "Source project tests with cedar.";
 const TARGET_DOCS: &str = "Destination project uploads to warehouse-beta.";
 const TARGET_MEMORY: &str = "Destination project tests with willow.";
 
-async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i64) {
+async fn fork_project_view(
+    source: Option<&str>,
+    project: Option<&str>,
+) -> (View, View, Vec<String>, i64) {
     let (f, setup) = Fixture::with_fork_source();
     let origin = f.route("fork-origin");
     let mut target = f.route("fork");
@@ -400,7 +403,10 @@ async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i
     let store = f.module.inner.store.as_ref().unwrap();
     let mut state = store.read_state(&origin.session).unwrap().unwrap();
     state.setup_scope = Some(crate::store::SetupScope {
-        project: origin.project.clone(),
+        project: origin
+            .project
+            .clone()
+            .filter(|own| source == Some(own.id.as_str())),
         ..Default::default()
     });
     state.cut = Some(2);
@@ -428,7 +434,8 @@ async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i
                       rusqlite::params![SOURCE_MEMORY, TARGET_MEMORY]).unwrap();
         conn.execute_batch("INSERT INTO notes(session_id,harness,type,project_path,content,anchor_ordinal,created_at,updated_at) VALUES
              ('fork-origin','mock','smart','test-project','Source project stored note',2,1,1),
-             ('fork-origin','mock','session',NULL,'Shared conversation note',2,1,1);
+             ('fork-origin','mock','session',NULL,'Shared conversation note',2,1,1),
+             ('fork-origin','mock','session','test-project','Second conversation note',2,1,1);
              INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
               SELECT id, session_id, harness, 'test-project', 1, 2, 'shared', 'model', 1, zeroblob(4), 1 FROM compartments;").unwrap();
     });
@@ -447,7 +454,8 @@ async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i
     let (notes, embeddings) = db.with_connection(|conn| {
         let notes = conn
             .prepare(
-                "SELECT content FROM notes WHERE session_id='fork' AND harness='mock' ORDER BY id",
+                "SELECT content || ' (' || coalesce(project_path, 'no project') || ')'
+                   FROM notes WHERE session_id='fork' AND harness='mock' ORDER BY id",
             )
             .unwrap()
             .query_map([], |row| row.get::<_, String>(0))
@@ -475,7 +483,8 @@ async fn fork_project_view(project: Option<&str>) -> (View, View, Vec<String>, i
 
 #[tokio::test]
 async fn a_fork_in_another_project_rebuilds_its_head_without_the_origins_project_context() {
-    let (_, first, notes, embeddings) = fork_project_view(Some("other-project")).await;
+    let (_, first, notes, embeddings) =
+        fork_project_view(Some("test-project"), Some("other-project")).await;
     let head = serde_json::to_string(&first.edits).unwrap();
     assert!(
         !head.contains("Source project"),
@@ -484,30 +493,50 @@ async fn a_fork_in_another_project_rebuilds_its_head_without_the_origins_project
     assert!(head.contains(TARGET_DOCS), "{head}");
     assert!(head.contains(TARGET_MEMORY), "{head}");
     assert!(head.contains("summary text"), "{head}");
-    assert_eq!(notes, ["Shared conversation note"]);
+    assert_eq!(
+        notes,
+        [
+            "Shared conversation note (no project)",
+            "Second conversation note (no project)"
+        ]
+    );
     assert_eq!(embeddings, 0);
+}
+
+fn head_bytes(view: &View) -> Vec<u8> {
+    let inserts: Vec<_> = view
+        .edits
+        .iter()
+        .filter_map(|edit| matches!(&edit.op, EditOp::Insert { .. }).then_some(&edit.op))
+        .collect();
+    assert!(!inserts.is_empty());
+    serde_json::to_vec(&inserts).unwrap()
 }
 
 #[tokio::test]
 async fn a_fork_in_the_same_project_keeps_the_head_bytes_even_in_another_folder() {
-    let (source, first, notes, embeddings) = fork_project_view(Some("test-project")).await;
-    let head = |view: &View| {
-        let inserts: Vec<_> = view
-            .edits
-            .iter()
-            .filter_map(|edit| matches!(&edit.op, EditOp::Insert { .. }).then_some(&edit.op))
-            .collect();
-        assert!(!inserts.is_empty());
-        serde_json::to_vec(&inserts).unwrap()
-    };
-    assert_eq!(head(&first), head(&source));
-    assert_eq!(notes, ["Shared conversation note"]);
+    let (source, first, notes, embeddings) =
+        fork_project_view(Some("test-project"), Some("test-project")).await;
+    assert_eq!(head_bytes(&first), head_bytes(&source));
+    assert_eq!(
+        notes,
+        [
+            "Shared conversation note (no project)",
+            "Second conversation note (test-project)"
+        ]
+    );
     assert_eq!(embeddings, 1);
 }
 
 #[tokio::test]
+async fn a_fork_between_chats_without_a_project_keeps_the_head_bytes() {
+    let (source, first, _, _) = fork_project_view(None, None).await;
+    assert_eq!(head_bytes(&first), head_bytes(&source));
+}
+
+#[tokio::test]
 async fn a_fork_without_a_project_keeps_shared_history_but_not_project_context() {
-    let (_, first, notes, embeddings) = fork_project_view(None).await;
+    let (_, first, notes, embeddings) = fork_project_view(Some("test-project"), None).await;
     let head = serde_json::to_string(&first.edits).unwrap();
     assert!(
         !head.contains("Source project"),
@@ -515,7 +544,13 @@ async fn a_fork_without_a_project_keeps_shared_history_but_not_project_context()
     );
     assert!(!head.contains("Destination project"), "{head}");
     assert!(head.contains("summary text"), "{head}");
-    assert_eq!(notes, ["Shared conversation note"]);
+    assert_eq!(
+        notes,
+        [
+            "Shared conversation note (no project)",
+            "Second conversation note (no project)"
+        ]
+    );
     assert_eq!(embeddings, 0);
 }
 
