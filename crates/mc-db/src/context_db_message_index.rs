@@ -83,7 +83,8 @@ impl IndexGeneration {
         }
         let mut rebuilds = self.rebuilds();
         // A snapshot from before an install says nothing about the rows that
-        // stand there now. For a rebuild, the kept `epoch` tells.
+        // stand there now. A rebuild needs no check here: the epoch is kept
+        // beside the name and compared with the rebuild's at the next use.
         if epoch >= rebuilds.replaced {
             rebuilds.unmixed.retain(|(unmixed, _)| unmixed != name);
             if rebuilds.unmixed.len() == REMEMBERED {
