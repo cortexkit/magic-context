@@ -51,6 +51,7 @@ mod jsonc;
 #[cfg(feature = "managed-settings")]
 pub mod managed;
 mod nightly_tasks;
+#[cfg(any(test, feature = "managed-settings", feature = "test-support"))]
 pub mod old_plugin;
 #[cfg(feature = "managed-settings")]
 mod plugin_opt_outs;
