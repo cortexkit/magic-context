@@ -84,6 +84,7 @@ fn all_five_notes_and_only_two_of_five_messages_are_kept_without_rescoring() {
         None,
         &mut Default::default(),
         &|| false,
+        true,
     )
     .unwrap();
     assert_eq!(unfiltered.len(), 10);
