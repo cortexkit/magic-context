@@ -88,6 +88,7 @@ fn replica_of(s: Snapshot, context: Option<Connection>) -> Replica {
         packs: Arc::default(),
         message_index: None,
         message_coverage: Default::default(),
+        search_owners: Default::default(),
         watches: watch::Hub::new(),
         summarizers: Default::default(),
         heads: HashMap::new(),
@@ -489,6 +490,83 @@ fn search_screened_and_fallback_pages_have_identical_bytes() {
         0,
         "an incomplete proof must fall back"
     );
+}
+
+#[test]
+fn search_reuses_only_clean_source_checks_and_rechecks_after_install() {
+    let (dir, conn) = search_db();
+    let mut replica = replica(Some(conn));
+    let index = Arc::new(crate::search::messages::IndexGeneration::default());
+    replica.message_index = Some(Arc::clone(&index));
+    let db =
+        crate::sqlite_checkpoint::open_context(&dir.path().join("context.db"), Default::default())
+            .unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(56) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+      INSERT INTO message_history_source(session_id,message_id,message_ordinal,source_version,normalized_content_hash,role,harness,updated_at)
+      SELECT 's','m'||i,i,'d','h','assistant','opencode2',i FROM n;").unwrap();
+    let work = crate::sql_work::SqlWork::watch(replica.context.as_mut().unwrap());
+    let request = json!({"query":"uniqueabsentword","scope":{"session":key()}});
+    let source_scan = "FROM message_history_source WHERE session_id";
+    let first = replica.read("context.search", &request).unwrap();
+    assert_eq!(first["hits"], json!([]));
+    let cold = work.take();
+    assert_eq!(cold.running(source_scan), 1);
+    let second = replica.read("context.search", &request).unwrap();
+    assert_eq!(second["hits"], json!([]));
+    let warm = work.take();
+    assert_eq!(warm.running(source_scan), 0);
+    assert!(
+        cold.steps >= warm.steps + 90_000,
+        "cold {} steps, warm {}",
+        cold.steps,
+        warm.steps
+    );
+
+    db.execute(
+        "UPDATE message_history_index SET harness='pi' WHERE session_id='s'",
+        [],
+    )
+    .unwrap();
+    let refused = replica.read("context.search", &request).unwrap_err();
+    assert_eq!(refused.code, "session_ambiguous");
+    assert_eq!(
+        work.take().running(source_scan),
+        0,
+        "check the owner even when the source check is cached"
+    );
+    db.execute(
+        "UPDATE message_history_index SET harness='opencode2' WHERE session_id='s'",
+        [],
+    )
+    .unwrap();
+
+    index.note_rebuild(&crate::storage_name::StorageId::own("other"));
+    assert!(replica.read("context.search", &request).is_ok());
+    assert_eq!(
+        work.take().running(source_scan),
+        0,
+        "an unrelated rebuild keeps the check"
+    );
+    index.note_rebuild(&crate::storage_name::StorageId::own("s"));
+    assert!(replica.read("context.search", &request).is_ok());
+    assert_eq!(
+        work.take().running(source_scan),
+        1,
+        "recheck the sources after an index rebuild"
+    );
+
+    // An install can replace source rows even when the owner record is unchanged.
+    db.execute("UPDATE message_history_source SET harness='pi' WHERE session_id='s' AND message_ordinal=30000", []).unwrap();
+    replica.installed(key());
+    for _ in 0..2 {
+        let refusal = replica.read("context.search", &request).unwrap_err();
+        assert_eq!(refusal.code, "session_ambiguous");
+        assert_eq!(
+            work.take().running(source_scan),
+            1,
+            "a mixed result is not cached"
+        );
+    }
 }
 
 #[test]

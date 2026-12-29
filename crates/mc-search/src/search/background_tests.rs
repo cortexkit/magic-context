@@ -1121,6 +1121,21 @@ async fn restart_finishes_a_failed_chunked_revert_from_its_durable_dirty_floor()
 }
 
 #[test]
+fn evicting_a_rebuild_record_does_not_revive_an_older_ownership_check() {
+    use crate::storage_name::StorageId;
+    let index = super::super::messages::IndexGeneration::default();
+    let rebuilt = StorageId::own("first");
+    let before = index.rebuild_epoch(&rebuilt);
+    index.note_rebuild(&rebuilt);
+    let rebuilt_epoch = index.rebuild_epoch(&rebuilt);
+    for number in 0..300 {
+        index.note_rebuild(&StorageId::own(&format!("other-{number}")));
+    }
+    assert!(rebuilt_epoch > before);
+    assert!(index.rebuild_epoch(&rebuilt) > rebuilt_epoch);
+}
+
+#[test]
 fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
     use crate::search::messages::row_map_tests::assert_fts_seeks;
 
@@ -1130,16 +1145,21 @@ fn truncate_removes_legacy_text_without_a_scan_under_the_write_lock() {
         VALUES (11,'chat','m1',1,'user','keep'),(12,'chat','m2',2,'user','mapped old'),(13,'chat','m3',3,'user','unmapped old');
         INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('chat',1,11),('chat',2,12);").unwrap();
     let key = cortexkit_role_compaction::read::SessionRef::new("runner", "mock", "chat");
+    let index = super::super::messages::IndexGeneration::default();
     assert_fts_seeks(&mut conn, false, |conn| {
         assert!(matches!(
-            super::truncate_chunk(conn, &Default::default(), &key, 2).unwrap(),
+            super::truncate_chunk(conn, &index, &key, 2).unwrap(),
             super::Progress::Indexed(false)
         ));
         assert!(matches!(
-            super::truncate_chunk(conn, &Default::default(), &key, 2).unwrap(),
+            super::truncate_chunk(conn, &index, &key, 2).unwrap(),
             super::Progress::Indexed(true)
         ));
     });
+    assert_eq!(
+        index.rebuild_epoch(&crate::storage_name::StorageId::own("chat")),
+        2
+    );
     let rowid: i64 = conn
         .query_row("SELECT rowid FROM message_history_fts", [], |r| r.get(0))
         .unwrap();

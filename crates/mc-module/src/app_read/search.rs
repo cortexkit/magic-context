@@ -1,9 +1,48 @@
 use super::*;
 use crate::search::messages::{self, AppPosition};
-use crate::storage_name::storage_of;
+use crate::storage_name::{storage_of, StorageName};
 use rusqlite::OptionalExtension;
 
 const PAGE_SIZE: usize = 50;
+const CHECKED_OWNERS: usize = 256;
+
+/// A guarded writer cannot mix the rows of two runner harnesses that use
+/// the same chat id. Remember checks that found no mixed rows, and forget
+/// them when the chat's indexed rows are replaced or rebuilt.
+#[derive(Default)]
+pub(super) struct CheckedOwners {
+    clean: std::collections::VecDeque<(StorageName, u64)>,
+}
+
+impl CheckedOwners {
+    pub(super) fn forget(&mut self, session: &str) {
+        self.clean
+            .retain(|(name, _)| name.chat() != session && name.session() != session);
+    }
+
+    fn mixed(
+        &mut self,
+        conn: &Connection,
+        name: &StorageName,
+        rebuild: u64,
+    ) -> rusqlite::Result<bool> {
+        if let Some(position) = self.clean.iter().position(|(clean, _)| clean == name) {
+            let checked = self.clean.remove(position).expect("located cached owner");
+            if checked.1 == rebuild {
+                self.clean.push_back(checked);
+                return Ok(false);
+            }
+        }
+        if messages::mixed_sources(conn, name)? {
+            return Ok(true);
+        }
+        if self.clean.len() == CHECKED_OWNERS {
+            self.clean.pop_front();
+        }
+        self.clean.push_back((name.clone(), rebuild));
+        Ok(false)
+    }
+}
 
 /// A store read that fails now can succeed on a retry, so it is never
 /// `app_op_unavailable` (which tells apps this program has no search).
@@ -90,8 +129,18 @@ impl Replica {
                 ));
             }
         }
-        let mixed: bool = match &name {
-            Some(name) => messages::mixed_sources(conn, name).map_err(|_| store_unavailable())?,
+        let mixed = match &name {
+            Some(name) => self
+                .search_owners
+                .borrow_mut()
+                .mixed(
+                    conn,
+                    name,
+                    self.message_index
+                        .as_ref()
+                        .map_or(0, |index| index.rebuild_epoch(name.id())),
+                )
+                .map_err(|_| store_unavailable())?,
             None => false,
         };
         if mixed {

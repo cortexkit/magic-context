@@ -885,6 +885,7 @@ fn truncate_chunk(
         )?;
     }
     index.commit(tx, index_changed || legacy_changed)?;
+    index.note_rebuild(name.id());
     Ok(Progress::Indexed(!remains && !legacy_remains))
 }
 

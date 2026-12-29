@@ -1,6 +1,6 @@
 //! SQLite snapshot coverage and the message index's in-process generation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -21,9 +21,49 @@ pub const SCANNED: &str = "scanned";
 pub struct IndexGeneration {
     generation: std::sync::Mutex<u64>,
     legacy: std::sync::Mutex<Option<LegacyIndex>>,
+    rebuilds: std::sync::Mutex<Rebuilds>,
+}
+
+#[derive(Default)]
+struct Rebuilds {
+    newest: u64,
+    forgotten_through: u64,
+    recent: VecDeque<(StorageId, u64)>,
 }
 
 impl IndexGeneration {
+    /// App ownership checks survive ordinary appends, but not a rebuild of
+    /// the index from the runner's history.
+    pub fn rebuild_epoch(&self, id: &StorageId) -> u64 {
+        let rebuilds = self
+            .rebuilds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rebuilds
+            .recent
+            .iter()
+            .find(|(rebuilt, _)| rebuilt == id)
+            .map_or(rebuilds.forgotten_through, |(_, epoch)| *epoch)
+    }
+
+    pub fn note_rebuild(&self, id: &StorageId) {
+        const RECENT_REBUILDS: usize = 256;
+        let mut rebuilds = self
+            .rebuilds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rebuilds.recent.retain(|(rebuilt, _)| rebuilt != id);
+        if rebuilds.recent.len() == RECENT_REBUILDS {
+            // A reader may still hold a check from before an evicted rebuild.
+            // Give unlisted chats the latest evicted epoch, not their old one.
+            rebuilds.forgotten_through =
+                rebuilds.recent.pop_front().expect("full rebuild history").1;
+        }
+        rebuilds.newest += 1;
+        let epoch = rebuilds.newest;
+        rebuilds.recent.push_back((id.clone(), epoch));
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_in_progress(&self) -> bool {
         self.generation.try_lock().is_err()
