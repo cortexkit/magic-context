@@ -351,6 +351,135 @@ async fn a_fork_whose_first_view_is_refused_goes_on_with_a_new_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fork_does_not_copy_into_a_chat_with_its_own_rows() {
+    without_auto_advance("fork with own rows", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        let db = f.module.inner.db.as_ref().unwrap();
+        db.with_connection(|conn| conn.execute(
+            "INSERT INTO compartments (session_id,harness,sequence,start_message,end_message,start_message_id,
+                end_message_id,title,content,p1,created_at)
+             VALUES ('fork','mock',9,1,2,'m1','m2','owned','destination summary','destination summary',1)", [],
+        )).unwrap();
+        let before = db.compartments("mock", "fork").unwrap();
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        let after = db.compartments("mock", "fork").unwrap();
+        assert_eq!(after.iter().map(|row| (row.sequence, row.content.as_ref())).collect::<Vec<_>>(),
+            before.iter().map(|row| (row.sequence, row.content.as_ref())).collect::<Vec<_>>());
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 0);
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_waits_for_the_move_holding_its_origin() {
+    without_auto_advance("fork origin held for move", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        let store = f.module.inner.store.as_ref().unwrap();
+        let hold = f
+            .module
+            .journal()
+            .hold_for_switch(
+                &[("mock".into(), "fork-origin".into())],
+                crate::agent_data::gate::SwitchKind::Run,
+                &SessionRef::new("other-runner", "other-host", "origin-after-move"),
+            )
+            .unwrap();
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert!(store.read_state(&route.session).unwrap().is_none());
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 0);
+        drop(hold);
+        advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert!(store.read_state(&route.session).unwrap().is_some());
+        assert_eq!(
+            f.module
+                .inner
+                .db
+                .as_ref()
+                .unwrap()
+                .compartments("mock", "fork")
+                .unwrap()
+                .len(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_history_tools_wait_while_the_copy_is_pending() {
+    without_auto_advance("fork tools while waiting", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        f.client().fork_source_unavailable.store(true, Ordering::Relaxed);
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        for (name, args) in [
+            ("ctx_expand", serde_json::json!({"tags": "1"})),
+            ("ctx_note", serde_json::json!({})),
+            ("ctx_reduce", serde_json::json!({"drop": "1"})),
+            ("ctx_keep", serde_json::json!({"keep": "1"})),
+        ] {
+            let result = f.module.tool(&route, name, args).await;
+            assert!(matches!(&result, Err(ModuleError::Tool(message)) if message.contains("can't read this session's history right now")), "{name}: {result:?}");
+        }
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_discards_a_first_view_that_is_still_refused_on_the_third_offer() {
+    without_auto_advance("fork first view always refused", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        f.client().refuse_views.store(usize::MAX, Ordering::Relaxed);
+        f.module
+            .setup_ready(route.clone(), setup.clone())
+            .await
+            .unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        let store = f.module.inner.store.as_ref().unwrap();
+        assert_eq!(
+            store
+                .read_state(&route.session)
+                .unwrap()
+                .unwrap()
+                .fork_view
+                .unwrap()
+                .tries,
+            1
+        );
+        for seq in 1..=2 {
+            let mut notice = NoticeRequest::new(
+                seq,
+                Conditions::new(
+                    setup.model.clone(),
+                    setup.context_window,
+                    setup.output_reserve,
+                    setup.rules.clone(),
+                ),
+            );
+            notice.newest = setup.newest.clone();
+            f.module.notice(&route.session, notice).unwrap();
+            f.module.idle_foreground(&route.session).await.unwrap();
+        }
+        assert!(f.client().offered.lock().unwrap().len() >= 3);
+        assert!(
+            store
+                .read_state(&route.session)
+                .unwrap()
+                .unwrap()
+                .fork_view
+                .is_none(),
+            "a refusal on the third offer must release the fork-specific view"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn fork_final_mismatch_never_retries() {
     without_auto_advance("fork mismatch", async {
         let (f, mut setup) = Fixture::with_fork_source();

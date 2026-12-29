@@ -463,6 +463,110 @@ async fn host_compaction_invalidates_an_applied_view_and_undo_offers_the_old_cut
 }
 
 #[tokio::test]
+async fn host_compaction_preserves_a_longer_manual_wrapup() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = transcript();
+    let (mut session, client, settings) = view_2_applied(dir.path(), entries.clone()).await;
+    session.wrapup_target = Some(crate::session::wrapup::Target {
+        until: 23,
+        last_mid: mid(22),
+        switch: false,
+        host: false,
+    });
+    let mut notice = NoticeRequest::new(1, session.conditions.clone());
+    notice.newest = entries.last().map(cursor);
+    notice.host_compacted_through = Some(cursor(&entries[19]));
+    session.notice(&client, &settings, notice).await;
+    let target = session.wrapup_target.as_ref().unwrap();
+    assert_eq!(
+        (target.until, target.last_mid.as_str(), target.host),
+        (23, mid(22).as_str(), false)
+    );
+    assert_eq!(session.host_compaction_ordinal(), Some(20));
+}
+
+#[tokio::test]
+async fn host_compaction_rejects_a_short_view_at_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = transcript();
+    let (mut session, client, _) = view_2_applied(dir.path(), entries.clone()).await;
+    session.note_host_compaction(Some(&cursor(&entries[19])), None);
+    let before = client.offered.lock().unwrap().len();
+    let cut = |version, ordinal| {
+        View::seal(
+            version,
+            vec![cortexkit_role_compaction::view::Edit::new(
+                version,
+                EditOp::Cut {
+                    through: mid(ordinal),
+                },
+            )],
+        )
+    };
+    assert!(
+        !session.publish(&client, cut(3, 18)).await,
+        "a cut before the host's cut cannot be sent"
+    );
+    assert!(offered_since(&client, before).is_empty());
+
+    summary(session.db.as_ref().unwrap(), 3, 19, 20);
+    session.load_summaries();
+    assert!(session.publish(&client, cut(4, 20)).await);
+    assert_eq!(
+        cut_through(&offered_since(&client, before)[0]),
+        Some(mid(20).as_str())
+    );
+}
+
+#[tokio::test]
+async fn host_compaction_reduce_cannot_stamp_a_message_the_host_already_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = transcript();
+    let (mut session, client, _) = view_2_applied(dir.path(), entries.clone()).await;
+    assert_eq!(session.cut, Some(18));
+    session.note_host_compaction(Some(&cursor(&entries[19])), None);
+    let answer = session
+        .ctx_reduce(&client, &serde_json::json!({"drop": tag(20).to_string()}))
+        .await
+        .unwrap();
+    assert!(answer.contains("is from before compaction"), "{answer}");
+    assert!(session.queued.is_empty());
+
+    session
+        .ctx_reduce(&client, &serde_json::json!({"drop": tag(22).to_string()}))
+        .await
+        .unwrap();
+    assert!(session.queued.contains(&(mid(22), "0".into())));
+}
+
+#[tokio::test]
+async fn host_nothing_never_marks_search_even_after_an_explicit_transcript_read() {
+    use crate::management::Management;
+    let (mut session, client, route, mut setup, settings) = fixture();
+    setup.preset = "head".into();
+    let entries = transcript();
+    setup.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    session.take_management(Management::Nothing);
+    session
+        .setup(
+            &client,
+            &settings,
+            &route,
+            &setup,
+            crate::preset::features("head").unwrap(),
+        )
+        .await;
+    assert!(!session.index_ready);
+    assert!(session.ensure_recent_index(&client).await);
+    assert!(!session.index.entries().is_empty());
+    assert!(
+        !session.search_enabled(),
+        "an explicit read must not enroll a chat in search indexing"
+    );
+}
+
+#[tokio::test]
 async fn host_head_only_sends_additions_and_rejects_a_drop() {
     use crate::management::Management;
     let dir = scratch("host-head-additive");

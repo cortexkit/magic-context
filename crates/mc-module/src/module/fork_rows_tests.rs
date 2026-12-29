@@ -26,6 +26,120 @@ fn shared(through: u64) -> BTreeMap<u64, (String, String)> {
         .collect()
 }
 
+fn copy_through_two(db: &ContextDb) {
+    let (origin, fork) = keys();
+    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+        .unwrap()
+        .write(db, &fork)
+        .unwrap();
+}
+
+#[test]
+fn fork_copies_only_notes_anchored_in_the_shared_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO notes(session_id,harness,type,content,anchor_ordinal,created_at,updated_at) VALUES
+             ('origin','host','session','shared note',2,1,1),
+             ('origin','host','session','unshared note',3,1,1);",
+        ).unwrap();
+    });
+    copy_through_two(&db);
+    let copied = db.with_connection(|conn| {
+        let mut stmt = conn.prepare("SELECT content FROM notes WHERE session_id='fork' AND harness='host' ORDER BY anchor_ordinal").unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    });
+    assert_eq!(copied, ["shared note"]);
+}
+
+#[test]
+fn fork_copies_only_stretches_that_end_in_the_shared_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        summary(conn, 1, 2);
+        // Even when every referenced compartment fits, the stretch's own
+        // recorded range must fit before its text can be copied.
+        conn.execute_batch(
+            "INSERT INTO history_stretches(session_id,harness,stretch_index,first_sequence,last_sequence,
+                first_message,last_message,members,input_tokens,input_fingerprint,created_at,p1,written_at) VALUES
+             ('origin','host',1,1,1,1,2,1,100,'one',1,'shared stretch',1),
+             ('origin','host',2,1,1,1,3,1,100,'two',1,'crossing stretch',1);",
+        ).unwrap();
+    });
+    copy_through_two(&db);
+    let copied = db.with_connection(|conn| {
+        let mut stmt = conn.prepare("SELECT p1 FROM history_stretches WHERE session_id='fork' AND harness='host' ORDER BY stretch_index").unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    });
+    assert_eq!(copied, ["shared stretch"]);
+}
+
+#[test]
+fn fork_copies_embeddings_only_for_copied_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let (origin, fork) = keys();
+    db.with_connection(|conn| {
+        summary(conn, 1, 2);
+        summary(conn, 2, 4);
+        conn.execute_batch(
+            "INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,harness,project_path,
+                start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+             SELECT id, session_id, harness, '/project', start_message, end_message,
+                'chunk-' || sequence, 'model', 1, zeroblob(4), 1 FROM compartments;",
+        ).unwrap();
+    });
+    let plan = db
+        .with_connection(|conn| Rows::read(conn, &origin, &fork, 2, &shared(2)))
+        .unwrap();
+    let embeddings = plan
+        .0
+        .iter()
+        .find(|table| table.name == "compartment_chunk_embeddings")
+        .unwrap();
+    assert_eq!(
+        embeddings.values.len(),
+        1,
+        "only the shared summary's embedding should be selected"
+    );
+    plan.write(&db, &fork).unwrap();
+    let copied = db.with_connection(|conn| conn.query_row(
+        "SELECT e.chunk_hash, c.session_id, c.sequence FROM compartment_chunk_embeddings e
+         JOIN compartments c ON c.id=e.compartment_id WHERE e.session_id='fork' AND e.harness='host'",
+        [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    ).unwrap());
+    assert_eq!(copied, ("chunk-1".into(), "fork".into(), 1));
+}
+
+#[test]
+fn fork_does_not_inherit_the_origins_stretch_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        summary(conn, 1, 2);
+        conn.execute_batch(
+            "INSERT INTO history_stretches(session_id,harness,stretch_index,first_sequence,last_sequence,
+                first_message,last_message,members,input_tokens,input_fingerprint,created_at,p1,written_at,attempts) VALUES
+             ('origin','host',1,1,1,1,2,1,100,'input',1,'completed after retries',1,3);",
+        ).unwrap();
+    });
+    copy_through_two(&db);
+    let attempts = |session| {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT attempts FROM history_stretches WHERE session_id=?1 AND harness='host'",
+                [session],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+    };
+    assert_eq!(attempts("fork"), 0);
+    assert_eq!(attempts("origin"), 3);
+}
+
 #[test]
 fn fork_rows_recover_between_stores_and_copy_only_the_shared_prefix() {
     let dir = tempfile::tempdir().unwrap();
