@@ -424,10 +424,12 @@ impl Session {
     }
 
     fn payer_pauses_wrapup(&self, now: i64) -> bool {
-        !matches!(
-            self.payer_gate(),
-            Some(crate::summary::payer::Gate::Timed { .. })
-        ) && self.payer_blocks(now)
+        !self.wrapup_may_pass_lost_gate()
+            && !matches!(
+                self.payer_gate(),
+                Some(crate::summary::payer::Gate::Timed { .. })
+            )
+            && self.payer_blocks(now)
     }
 
     pub(super) fn move_wrapup_deadline_to_wait(&mut self) {

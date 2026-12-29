@@ -115,9 +115,9 @@ fn workspace_head_first_turn_does_not_reuse_or_supersede_legacy_project_attempts
             child: CHILD,
             shape: &Shape::default(),
         };
-        let legacy = allocate_for_owner(conn, &input, 1, None)?;
-        let own = allocate_for_owner(conn, &input, 2, Some(AGENT))?;
-        let resumed = allocate_for_owner(conn, &input, 3, Some(AGENT))?;
+        let legacy = allocate_for_owner(conn, &input, 1, None, None)?;
+        let own = allocate_for_owner(conn, &input, 2, Some(AGENT), None)?;
+        let resumed = allocate_for_owner(conn, &input, 3, Some(AGENT), None)?;
         assert_ne!(own.publication_id, legacy.publication_id);
         assert_eq!(resumed.publication_id, own.publication_id);
         assert_eq!(

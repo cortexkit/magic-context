@@ -202,7 +202,8 @@ pub struct Runner {
     end: Mutex<End>,
     /// What `run.status` answers: `None` serves no status, as an older
     /// runner; a refusal code names a child or run the runner doesn't know.
-    status_refusal: Mutex<Option<&'static str>>,
+    pub status_refusal: Mutex<Option<&'static str>>,
+    pub result_refusal: Mutex<Option<&'static str>>,
     /// A state `run.status` answers with instead.
     pub status_state: Mutex<Option<&'static str>>,
     pub status_sample: Mutex<Option<RunStatus>>,
@@ -271,6 +272,7 @@ impl Runner {
             active_reads: Mutex::new(Some(0)),
             end: Mutex::new(end),
             status_refusal: Mutex::new(None),
+            result_refusal: Mutex::new(None),
             status_state: Mutex::new(None),
             status_sample: Mutex::new(None),
             status_pause: Mutex::new(false),
@@ -312,6 +314,10 @@ impl Runner {
 
     pub fn sends(&self) -> usize {
         self.sends.lock().unwrap().len()
+    }
+
+    pub fn set_entries(&self, entries: &[Entry]) {
+        *self.entries.lock().unwrap() = entries.to_vec();
     }
 
     /// The reports routing counted.
@@ -506,6 +512,12 @@ impl RunnerClient for Runner {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         self.payer_reads.lock().unwrap().push(child.payer.clone());
+        if let Some(code) = *self.result_refusal.lock().unwrap() {
+            return Err(ClientError::refused(
+                code,
+                "the mock could not read the result",
+            ));
+        }
         if let Some(code) = *self.payer_scope_refusal.lock().unwrap() {
             return Err(ClientError::refused(
                 code,

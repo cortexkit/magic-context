@@ -384,10 +384,8 @@ impl Session {
             return None;
         }
         let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
-        let admitted = match retry_at {
-            Some(now) => self.account_wait_admits_at(usage, now),
-            None => self.account_wait_admits(usage),
-        }?;
+        let now = retry_at.unwrap_or_else(crate::summary::account_wait::now_ms);
+        let admitted = self.account_wait_admits_for(usage, now, true)?;
         let window = pass::usable_window(&self.conditions);
         let cap = trigger::per_run_cap(window, settings.execute_threshold_percentage, usage);
         let until = trigger::cap_run(

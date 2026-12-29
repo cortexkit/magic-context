@@ -313,7 +313,10 @@ async fn write<C: RunnerClient + Router>(
                             break;
                         }
                     }
-                    Failure::NeverRan(_) | Failure::HostRefused(_) | Failure::Uncertain(_) => break,
+                    Failure::NeverRan(_)
+                    | Failure::HostRefused(_)
+                    | Failure::Uncertain(_)
+                    | Failure::OutcomeUnknown(_) => break,
                     Failure::Payer(_) => unreachable!("handled above"),
                     Failure::Stopped(_) => unreachable!("handled above"),
                 }
@@ -513,7 +516,7 @@ fn failure_class(failure: &Failure) -> &'static str {
         Failure::AccountWait(_) => "account_wait",
         Failure::NeverRan(_) => "never_ran",
         Failure::HostRefused(_) => "host_refused",
-        Failure::Uncertain(_) => "unconfirmed",
+        Failure::Uncertain(_) | Failure::OutcomeUnknown(_) => "unconfirmed",
         Failure::Stopped(_) => "stopped",
     }
 }

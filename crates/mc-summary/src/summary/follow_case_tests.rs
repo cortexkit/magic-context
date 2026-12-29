@@ -240,6 +240,9 @@ async fn a_child_or_run_the_runner_no_longer_knows_is_given_up_unread() {
         );
         assert!(runner.reports().is_empty(), "{code}");
         assert_eq!(states_of(&db), ["superseded"], "{code}");
+        assert!(payer_gate(&db, &job.session)
+            .expect("an unknown chat or run is lost")
+            .blocks(run::now_ms(), job.newest_at_send));
     }
 }
 
@@ -258,7 +261,7 @@ async fn a_chunk_whose_messages_changed_is_given_up() {
         } else {
             changed[1].mid = "another message".into();
         }
-        *runner.entries.lock().unwrap() = changed;
+        runner.set_entries(&changed);
         let log = crate::test_log::capture();
         let request = following(&db, &job).unwrap();
         assert!(
@@ -271,6 +274,7 @@ async fn a_chunk_whose_messages_changed_is_given_up() {
         assert_eq!(states_of(&db), ["superseded"], "{change}");
         assert!(runner.reports().is_empty(), "{change}");
         assert!(log.text().contains("reason=chunk_changed"), "{change}");
+        assert!(payer_gate(&db, &job.session).is_none(), "{change}");
     }
 }
 
@@ -293,6 +297,10 @@ async fn an_unusable_reply_is_given_up_unreported() {
         assert!(log.text().contains(reason), "{}", log.text());
         assert_eq!(states_of(&db), ["superseded"]);
         assert!(runner.bodies("decision-1").is_empty(), "nothing reported");
+        assert!(
+            payer_gate(&db, &job.session).is_none(),
+            "the reply was read"
+        );
     }
 }
 
@@ -340,6 +348,9 @@ async fn a_record_past_three_visits_or_a_day_is_given_up() {
         .unwrap();
         assert!(following(&db, &job).is_none(), "{column}");
         assert_eq!(states_of(&db), ["superseded"], "{column}");
+        assert!(payer_gate(&db, &job.session)
+            .expect("an unread answer past its recovery limit is lost")
+            .blocks(run::now_ms(), job.newest_at_send));
     }
 }
 
@@ -361,10 +372,10 @@ async fn each_follow_counts_a_visit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_record_still_sending_is_sent_again_as_before() {
+async fn a_record_still_sending_is_closed_without_following_and_waits_for_new_history() {
     let (_dir, db) = store();
     let runner = Runner::new(End::Completed);
-    let job = job();
+    let mut job = job();
     send_and_stop(&runner, &db, &job).await;
     db.with_connection(|conn| {
         conn.execute(
@@ -373,10 +384,28 @@ async fn a_record_still_sending_is_sent_again_as_before() {
         )
     })
     .unwrap();
+    read_at_start(&db);
     assert!(following(&db, &job).is_none());
+    assert_eq!(states_of(&db), ["superseded"]);
+    let gate = payer_gate(&db, &job.session).expect("the unnamed run might have been sent");
+    assert!(gate.blocks(run::now_ms(), job.newest_at_send));
+    job.newest_at_send += 1;
+    assert!(!gate.blocks(run::now_ms(), job.newest_at_send));
     assert!(run::run(&runner, Some(&db), &job).await.unwrap().is_some());
     assert_eq!(runner.sends(), 2);
     assert_eq!(states_of(&db), ["superseded", "dispatched"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_timeout_does_not_save_a_lost_answer_gate() {
+    let (_dir, db) = store();
+    let runner = Runner::new(End::Completed);
+    *runner.active_reads.lock().unwrap() = None;
+    let job = job();
+    let error = run::run(&runner, Some(&db), &job).await.unwrap_err();
+    assert_eq!(error, SummaryError::Failed(run::TIMED_OUT.into()));
+    assert!(!runner.cancels.lock().unwrap().is_empty());
+    assert!(payer_gate(&db, &job.session).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1103,12 +1132,8 @@ async fn lose_during_retry(runner: &Runner, db: &ContextDb, job: &Request) {
 
 /// A retry's run is given up when its chat is set up, before the runner is
 /// read; nothing is reported for its routing decision, and the next pass
-/// sends the chunk once.
-async fn assert_given_up_unread_and_sent_again_once(
-    runner: &Runner,
-    db: &ContextDb,
-    job: &Request,
-) {
+/// may send once after a newer message, but not for the same history.
+async fn assert_lost_retry_waits_for_new_history(runner: &Runner, db: &ContextDb, job: &Request) {
     let reads = *runner.reads.lock().unwrap();
     let log = crate::test_log::capture();
     assert!(
@@ -1130,8 +1155,13 @@ async fn assert_given_up_unread_and_sent_again_once(
         runner.bodies("decision-1").is_empty(),
         "nothing is reported"
     );
+    let gate = payer_gate(db, &job.session).expect("the unread retry might have run");
+    assert!(gate.blocks(run::now_ms(), job.newest_at_send));
+    let mut job = job.clone();
+    job.newest_at_send += 1;
+    assert!(!gate.blocks(run::now_ms(), job.newest_at_send));
     *runner.end.lock().unwrap() = End::Completed;
-    assert!(run::run(runner, Some(db), job).await.unwrap().is_some());
+    assert!(run::run(runner, Some(db), &job).await.unwrap().is_some());
     assert_eq!(runner.sends(), 3, "the next pass sends once");
     assert!(runner.bodies("decision-1").is_empty());
 }
@@ -1140,18 +1170,18 @@ async fn assert_given_up_unread_and_sent_again_once(
 /// was lost during: the sending process would have reported both runs, so
 /// the retry is not followed.
 #[tokio::test(start_paused = true)]
-async fn a_retry_after_a_paid_first_run_is_given_up_unread_and_sent_again_once() {
+async fn a_retry_after_a_paid_first_run_is_given_up_unread_until_new_history() {
     let (_dir, db) = store();
     let runner = Runner::new(End::RetryNow);
     let job = job();
     lose_during_retry(&runner, &db, &job).await;
-    assert_given_up_unread_and_sent_again_once(&runner, &db, &job).await;
+    assert_lost_retry_waits_for_new_history(&runner, &db, &job).await;
 }
 
 /// An unpaid first run, then a paid retry that meets an account wait after
 /// the process was lost: not followed either.
 #[tokio::test(start_paused = true)]
-async fn a_retry_that_met_an_account_wait_is_given_up_unread_and_sent_again_once() {
+async fn a_retry_that_met_an_account_wait_is_given_up_unread_until_new_history() {
     let (_dir, db) = store();
     let runner = Runner::new(End::RetryNow);
     *runner.retry_end.lock().unwrap() = End::AccountWait;
@@ -1162,7 +1192,7 @@ async fn a_retry_that_met_an_account_wait_is_given_up_unread_and_sent_again_once
         .insert("run-1".into(), None);
     let job = job();
     lose_during_retry(&runner, &db, &job).await;
-    assert_given_up_unread_and_sent_again_once(&runner, &db, &job).await;
+    assert_lost_retry_waits_for_new_history(&runner, &db, &job).await;
 }
 
 /// Routing refusing a follower's report is logged with a closed word and

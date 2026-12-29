@@ -384,6 +384,7 @@ async fn pause_at_deadline(client: &PausedRunner) -> AccountWait {
             send: SendKind::TurnOne,
             send_id: "send",
             reading: None,
+            recorded_state: None,
         },
         &mut None,
         None,

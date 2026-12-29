@@ -114,6 +114,263 @@ fn payer_lost_send_admits_only_history_with_a_newer_message() {
     );
 }
 
+fn append_new_work(chat: &mut Session) {
+    use cortexkit_role_compaction::read::{Entry, Part, PartBody, Role};
+    let newest = chat.index.entries().last().unwrap().ordinal;
+    let mut part = Part::new(
+        "p",
+        PartBody::Text {
+            text: "Check the new result.".into(),
+        },
+    );
+    part.tag = Some(newest + 1);
+    chat.index.extend([Entry::new(
+        newest + 1,
+        "new-work",
+        Role::User,
+        newest + 1,
+        vec![part],
+    )]);
+}
+
+fn ready_for_an_automatic_summary(
+    chat: &mut Session,
+    runner: &crate::summary::follow::tests::Runner,
+) {
+    use cortexkit_role_compaction::read::{Entry, Part, PartBody, Role};
+    let newest = chat.index.entries().last().unwrap().ordinal;
+    // Keep a substantial older prompt to summarize after setting aside the latest reply.
+    chat.index.extend(
+        [Role::User, Role::Assistant]
+            .into_iter()
+            .enumerate()
+            .map(|(i, role)| {
+                let ordinal = newest + 1 + i as u64;
+                let mut part = Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: "The result of the inspection follows. "
+                            .repeat(4_000)
+                            .into(),
+                    },
+                );
+                part.tag = Some(ordinal);
+                Entry::new(ordinal, format!("m{ordinal}"), role, ordinal, vec![part])
+            }),
+    );
+    runner.set_entries(chat.index.entries());
+}
+
+async fn next_notice_sends(
+    chat: &mut Session,
+    settings: &Settings,
+    runner: &crate::summary::follow::tests::Runner,
+) {
+    runner.set_entries(chat.index.entries());
+    let next = chat
+        .summary_due_after(settings, true)
+        .expect("the notice can start a summary");
+    assert!(next.follow.is_none());
+    let sends = runner.sends();
+    let result = run::run(runner, chat.db.as_deref(), &next).await;
+    assert_eq!(
+        runner.sends(),
+        sends + 1,
+        "one new summary send: {result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_outcome_unknown_waits_for_a_new_message_on_notices() {
+    use crate::summary::follow::tests::{End, Runner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    let runner = Runner::new(End::Completed);
+    ready_for_an_automatic_summary(&mut chat, &runner);
+    *runner.send_transport.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { Err(crate::replaced_outcome_tests::of_a_send()) })
+    }));
+    let request = chat
+        .summary_due_after(&settings, true)
+        .expect("the original notice can start a summary");
+    let result = run::run(&runner, chat.db.as_deref(), &request).await;
+    assert!(
+        matches!(result, Err(run::SummaryError::OutcomeUnknown(_))),
+        "{result:?}"
+    );
+    chat.summary_finished(&runner, &settings, result, NOW).await;
+    *runner.send_transport.lock().unwrap() = None;
+    assert!(chat.summary_due_after(&settings, true).is_none());
+    assert_eq!(runner.sends(), 0);
+    crate::summary::follow::read_at_start(chat.db.as_deref().unwrap());
+    assert!(
+        chat.summary_due_after(&settings, true).is_none(),
+        "the gate survives a process restart"
+    );
+    append_new_work(&mut chat);
+    next_notice_sends(&mut chat, &settings, &runner).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_waits_for_new_history_after_an_unknown_chat_or_run_or_unreadable_result() {
+    use crate::summary::follow::tests::{send_and_stop, End, Runner};
+    for (status_refusal, result_refusal) in [
+        (Some("unknown_session"), None),
+        (Some("unknown_run"), None),
+        (None, Some("unavailable")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut chat, settings) = session(dir.path());
+        let runner = Runner::new(End::Completed);
+        ready_for_an_automatic_summary(&mut chat, &runner);
+        let db = chat.db.clone().unwrap();
+        let request = chat.summary_request(&settings, 1, 5, false, false);
+        send_and_stop(&runner, &db, &request).await;
+        *runner.status_refusal.lock().unwrap() = status_refusal;
+        *runner.status_state.lock().unwrap() = result_refusal.map(|_| "completed");
+        *runner.result_refusal.lock().unwrap() = result_refusal;
+        let follow = chat
+            .restart_follow(&settings, &Default::default())
+            .expect("follow the named run");
+        let result = run::run(&runner, Some(&db), &follow).await;
+        assert!(matches!(result, Ok(None)), "{status_refusal:?} {result:?}");
+        chat.summary_finished(&runner, &settings, result, NOW).await;
+        assert!(
+            chat.summary_due_after(&settings, true).is_none(),
+            "{status_refusal:?}"
+        );
+        assert_eq!(runner.sends(), 1);
+        *runner.status_refusal.lock().unwrap() = None;
+        *runner.result_refusal.lock().unwrap() = None;
+        append_new_work(&mut chat);
+        next_notice_sends(&mut chat, &settings, &runner).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_never_follows_a_sending_record_and_waits_for_a_new_message() {
+    use crate::summary::follow::tests::{End, Runner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    let runner = Runner::new(End::Completed);
+    ready_for_an_automatic_summary(&mut chat, &runner);
+    let at_send = Arc::new(tokio::sync::Notify::new());
+    *runner.send_transport.lock().unwrap() = Some(Arc::new({
+        let at_send = Arc::clone(&at_send);
+        move |_, _| {
+            let at_send = Arc::clone(&at_send);
+            Box::pin(async move {
+                at_send.notify_one();
+                std::future::pending().await
+            })
+        }
+    }));
+    let db = chat.db.clone().unwrap();
+    let request = chat.summary_request(&settings, 1, 5, false, false);
+    tokio::select! {
+        () = at_send.notified() => {},
+        result = run::run(&runner, Some(&db), &request) => panic!("the send has not answered: {result:?}"),
+    }
+    *runner.send_transport.lock().unwrap() = None;
+    assert_eq!(crate::summary::follow::tests::states_of(&db), ["sending"]);
+    crate::summary::follow::read_at_start(&db);
+    assert!(chat
+        .restart_follow(&settings, &Default::default())
+        .is_none());
+    assert!(
+        chat.summary_due_after(&settings, true).is_none(),
+        "the existing tail is newer than the chunk, not the send"
+    );
+    append_new_work(&mut chat);
+    next_notice_sends(&mut chat, &settings, &runner).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_retries_a_known_failed_run_without_a_new_message() {
+    use crate::summary::follow::tests::{send_and_stop, End, Runner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    let runner = Runner::new(End::Failed);
+    ready_for_an_automatic_summary(&mut chat, &runner);
+    let db = chat.db.clone().unwrap();
+    let request = chat.summary_request(&settings, 1, 5, false, false);
+    send_and_stop(&runner, &db, &request).await;
+    let follow = chat.restart_follow(&settings, &Default::default()).unwrap();
+    let result = run::run(&runner, Some(&db), &follow).await;
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    chat.summary_finished(&runner, &settings, result, NOW).await;
+    assert!(chat.payer_gate().is_none());
+    assert_eq!(runner.sends(), 1, "the follow did not send");
+    next_notice_sends(&mut chat, &settings, &Runner::new(End::Completed)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrapup_uses_its_next_counted_try_after_a_lost_answer() {
+    use crate::summary::follow::tests::{End, Runner};
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(NOW, async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut chat, settings) = session(dir.path());
+            with_wrapup(&mut chat);
+            let runner = Runner::new(End::Completed);
+            *runner.send_transport.lock().unwrap() = Some(Arc::new(|_, _| {
+                Box::pin(async { Err(crate::replaced_outcome_tests::of_a_send()) })
+            }));
+            let start = chat.wrapup_retry_deadline().unwrap();
+            let request = chat
+                .fire_wrapup_retry(&settings, start, start.at_ms)
+                .unwrap();
+            assert_eq!(request.trigger, Some("wrapup"));
+            let result = run::run(&runner, chat.db.as_deref(), &request).await;
+            assert!(
+                matches!(result, Err(run::SummaryError::OutcomeUnknown(_))),
+                "{result:?}"
+            );
+            chat.summary_finished(&runner, &settings, result, start.at_ms)
+                .await;
+            let next = chat
+                .wrapup_retry_deadline()
+                .expect("lost outcome does not pause the wrap-up");
+            assert_eq!(
+                next.at_ms,
+                start.at_ms + 5 * 60_000,
+                "the first charged try was not refunded"
+            );
+            *runner.send_transport.lock().unwrap() = None;
+            let request = chat.fire_wrapup_retry(&settings, next, next.at_ms).unwrap();
+            let _ = run::run(&runner, chat.db.as_deref(), &request).await;
+            assert_eq!(runner.sends(), 1, "no new message was required");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_persons_wrapup_opens_a_saved_lost_answer_gate() {
+    use crate::summary::payer::Gate;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, settings) = session(dir.path());
+    keep_dispatched(&chat);
+    keep_payer_gate(
+        &chat,
+        Gate::Lost {
+            newest: chat.index.entries().last().unwrap().ordinal,
+            by_person: false,
+        },
+    );
+    assert!(chat.summary_due_after(&settings, true).is_none());
+    with_wrapup(&mut chat);
+    assert!(chat
+        .payer_person_follow(&settings, &Arc::default())
+        .await
+        .is_none());
+    assert!(chat.payer_gate().is_none());
+
+    // An ordinary restart reloads the gate and restores the pending wrap-up's target.
+    crate::summary::follow::read_at_start(chat.db.as_deref().unwrap());
+    assert!(chat.payer_gate().is_some());
+    assert!(chat.pending_wrapup_summary(&settings).is_some());
+}
+
 #[tokio::test]
 async fn payer_switch_wrapup_reads_then_closes_a_resting_run_without_waiting_for_new_history() {
     use crate::summary::account_wait::TEST_NOW_MS;

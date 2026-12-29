@@ -598,6 +598,12 @@ async fn run_inner<C: RunnerClient + Router>(
             }
             Ok(result) => return Ok(result),
             Err(Failure::Payer(exit)) => return Err(SummaryError::Payer(exit)),
+            Err(Failure::OutcomeUnknown(error)) => {
+                return Err(SummaryError::OutcomeUnknown(with_person_ending(
+                    error,
+                    person_ending.as_ref(),
+                )));
+            }
             // Sign-in on one provider does not prevent another route from
             // serving the summary. Walk the ordinary fallback ladder first.
             Err(Failure::AccountWait(wait)) if wait.person_ending.is_some() => {
@@ -829,6 +835,8 @@ pub enum SummaryError {
     /// Delivery may have happened: reattach to the same send ID instead of
     /// starting another request.
     Uncertain(String),
+    /// The runner no longer knows the outcome, so waiting cannot recover it.
+    OutcomeUnknown(String),
     /// A session stop reached the stage before it issued this send.
     StoppedBeforeSend,
     /// The input was built for a memory pack the recipient no longer runs.
@@ -898,6 +906,7 @@ impl std::fmt::Display for SummaryError {
             Self::Failed(error)
             | Self::TranscriptReadWait(error)
             | Self::Uncertain(error)
+            | Self::OutcomeUnknown(error)
             | Self::PaidThenWait { error, .. }
             | Self::NoModel { error, .. }
             | Self::RetryableSend { error, .. } => f.write_str(error),
@@ -1040,6 +1049,7 @@ pub enum Failure {
     NeverRan(AccountWait),
     HostRefused(String),
     Uncertain(String),
+    OutcomeUnknown(String),
     Stopped(Box<SummaryError>),
     PaidThenWait {
         error: String,
@@ -1058,8 +1068,11 @@ impl Failure {
             | Self::NeverRan(_)
             | Self::HostRefused(_)
             | Self::Stopped(_) => Outcome::Cancelled,
-            Self::Uncertain(_) if !has_usage => Outcome::Cancelled,
-            Self::Failed(_) | Self::Uncertain(_) | Self::PaidThenWait { .. } => Outcome::Failed,
+            Self::Uncertain(_) | Self::OutcomeUnknown(_) if !has_usage => Outcome::Cancelled,
+            Self::Failed(_)
+            | Self::Uncertain(_)
+            | Self::OutcomeUnknown(_)
+            | Self::PaidThenWait { .. } => Outcome::Failed,
         }
     }
 }
@@ -1119,6 +1132,7 @@ impl From<SummaryError> for Failure {
             // Known before any send, so no send ends with it.
             SummaryError::NothingToShow { .. } => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
+            SummaryError::OutcomeUnknown(error) => Self::OutcomeUnknown(error),
             SummaryError::StoppedBeforeSend | SummaryError::PackChanged => {
                 Self::Stopped(Box::new(error))
             }
@@ -1519,6 +1533,7 @@ async fn summarize_on<C: RunnerClient>(
                             },
                             now_ms(),
                             job.own_agent(),
+                            Some(job.newest_at_send),
                         )
                     })
                     .map_err(|error| Failure::NotSent(format!("recording the send: {error}")))?,
@@ -1574,6 +1589,22 @@ async fn summarize_on<C: RunnerClient>(
             )
             .await;
             return Err(Failure::Payer(exit));
+        }
+        Err(failure)
+            if matches!(&failure, Failure::OutcomeUnknown(_))
+                || matches!(&failure, Failure::Stopped(error) if matches!(**error, SummaryError::OutcomeUnknown(_))) =>
+        {
+            if let Some(dispatch) = &dispatch {
+                super::follow::save_lost_send(
+                    dispatch.db,
+                    dispatch.stage_key,
+                    &job.session,
+                    job.newest_at_send,
+                    job.trigger == Some("wrapup"),
+                )
+                .await;
+            }
+            return Err(failure);
         }
         Err(failure) => {
             release();
@@ -1914,6 +1945,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                     SummaryError::AccountWait(_)
                         | SummaryError::NeverRan(_)
                         | SummaryError::Uncertain(_)
+                        | SummaryError::OutcomeUnknown(_)
                         | SummaryError::Payer(_)
                 ),
                 _ => true,
@@ -2170,6 +2202,7 @@ pub struct Reply {
 /// The run a send started, as it ended: completed with its reply, or
 /// stopped at its step limit.
 pub struct Ended {
+    pub(super) has_final_message: bool,
     /// The runner's id for the send, usable for another read on this child.
     run_id: String,
     /// The completed run's reply. For a run stopped at its step limit, the
@@ -2397,6 +2430,7 @@ impl ObservedSend {
                         send: SendKind::Dream,
                         send_id: &request.send_id,
                         reading: None,
+                        recorded_state: None,
                     },
                     usage,
                     Some(self),
@@ -2404,6 +2438,7 @@ impl ObservedSend {
                 .await
                 .map_err(|error| error.into_summary(SendKind::Dream)),
             ),
+            Retraction::OutcomeUnknown(error) => Some(Err(SummaryError::OutcomeUnknown(error))),
             Retraction::StartedWithoutId | Retraction::Refused | Retraction::Unconfirmed => None,
         }
     }
@@ -2692,6 +2727,12 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 }
                 return Err(SummaryError::PackChanged.into());
             }
+            Ok(Err(error)) if error.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) => {
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.queued_request = None;
+                }
+                return Err(SummaryError::OutcomeUnknown(send_error(&error)).into());
+            }
             Ok(Err(error)) if pending && permanent_send_refusal(&error) => {
                 // The retry was refused, but that says nothing about the
                 // earlier send, which the runner may hold or have started. Do
@@ -2744,9 +2785,6 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 )
                 .await;
                 continue;
-            }
-            Ok(Err(error)) if error.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) => {
-                return Err(SummaryError::Uncertain(send_error(&error)).into());
             }
             Ok(Err(error)) if error.outcome_unknown || pending => {
                 // Only replay the identical send. Another route or child
@@ -2918,6 +2956,7 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
         send: how.send,
         send_id: &request.send_id,
         reading: reading.as_ref(),
+        recorded_state: None,
     };
     let (run_id, after_withdrawal) = match named {
         Ok(run_id) => (run_id, false),
@@ -3252,6 +3291,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
         }
         if failure.state == states::MAX_STEPS {
             return Ok(Ended {
+                has_final_message: result.final_message.is_some(),
                 run_id,
                 reply: Reply {
                     length_capped: false,
@@ -3272,6 +3312,7 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
 
 fn completed_result(result: RunResult) -> Ended {
     Ended {
+        has_final_message: result.final_message.is_some(),
         run_id: result.run_id,
         reply: Reply {
             length_capped: result.finish == Some(Finish::Length),
@@ -3385,6 +3426,14 @@ async fn queued_timeout<C: RunnerClient>(
                 return Ok(run_id);
             }
             Retraction::StartedWithoutId => return Err(withdrawal_uncertain(wait.reading)),
+            Retraction::OutcomeUnknown(error) => {
+                let error = SummaryError::OutcomeUnknown(error);
+                if let Some(reading) = wait.reading.filter(|_| stop.is_some()) {
+                    reading.completed(Outcome::Unconfirmed);
+                    return Err(error.interrupted_by_stop());
+                }
+                return Err(error);
+            }
             Retraction::Refused => outcome = Outcome::Refused,
             Retraction::Unconfirmed => {}
         }
@@ -3408,6 +3457,7 @@ enum Retraction {
     NotDelivered(NotDelivered, Option<String>),
     Started(String),
     StartedWithoutId,
+    OutcomeUnknown(String),
     Refused,
     Unconfirmed,
 }
@@ -3458,13 +3508,19 @@ async fn retract_queued<C: RunnerClient>(
                 }
             })
             .await;
-            if let Ok(Ok(reply)) = reply {
-                if let Some(why) = NotDelivered::of(&reply) {
-                    return Retraction::NotDelivered(why, reply.run_id);
+            match reply {
+                Ok(Ok(reply)) => {
+                    if let Some(why) = NotDelivered::of(&reply) {
+                        return Retraction::NotDelivered(why, reply.run_id);
+                    }
+                    if let Some(run_id) = named_send_run(&reply) {
+                        return Retraction::Started(run_id.to_owned());
+                    }
                 }
-                if let Some(run_id) = named_send_run(&reply) {
-                    return Retraction::Started(run_id.to_owned());
+                Ok(Err(error)) if error.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) => {
+                    return Retraction::OutcomeUnknown(error.to_string());
                 }
+                _ => {}
             }
             tracing::warn!(target: "mc_module::summary::run",
                 %submission,
@@ -3608,6 +3664,11 @@ async fn resolve_permanent_refusal<C: RunnerClient>(
             } else {
                 Err(SummaryError::Uncertain(reason))
             }
+        }
+        Ok(Some(Err(status))) if status.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) => {
+            Err(SummaryError::OutcomeUnknown(format!(
+                "{reason}; send status: {status}"
+            )))
         }
         Ok(Some(Err(status))) => Err(SummaryError::Uncertain(format!(
             "{reason}; send status: {status}"
@@ -4022,6 +4083,7 @@ pub(super) struct RunWait<'a> {
     pub(super) send: SendKind,
     pub(super) send_id: &'a str,
     pub(super) reading: Option<&'a crate::stop_session::Reading>,
+    pub(super) recorded_state: Option<&'a str>,
 }
 
 /// Wait for a run's result until its deadline or when a session stop wakes
@@ -4039,6 +4101,7 @@ async fn wait_for<C: RunnerClient>(
         send,
         send_id,
         reading,
+        recorded_state,
     }: RunWait<'_>,
     usage: &mut Option<StepUsage>,
     mut observed: Option<&mut ObservedSend>,
@@ -4059,6 +4122,11 @@ async fn wait_for<C: RunnerClient>(
             _ = Reading::requested(reading) => break,
         };
         let result = match answer {
+            Ok(Ok(result)) if recorded_state.is_some() && result.state == "unknown" => {
+                return Err(SummaryError::OutcomeUnknown(
+                    "the runner does not know the run".into(),
+                ));
+            }
             Ok(Ok(result)) => {
                 payer_pending_until = None;
                 result
@@ -4088,6 +4156,15 @@ async fn wait_for<C: RunnerClient>(
                         return Err(SummaryError::Payer(exit));
                     }
                 }
+            }
+            Ok(Err(error))
+                if recorded_state.is_some()
+                    && matches!(
+                        error.code.as_deref(),
+                        Some(crate::client::OUTCOME_UNKNOWN | "unknown_run" | "unknown_session")
+                    ) =>
+            {
+                return Err(SummaryError::OutcomeUnknown(error.to_string()));
             }
             // A lost read does not end a named run. Retry the same run on
             // the next poll rather than abandoning it for another child.
@@ -4150,7 +4227,7 @@ async fn wait_for<C: RunnerClient>(
             }
         }
     } else {
-        stop_waiting(client, child, run_id, last, send, reading).await
+        stop_waiting(client, child, run_id, last, send, reading, recorded_state).await
     };
     if let Ok(result) = &result {
         remember_usage(result, observed.as_deref_mut(), &mut reported);
@@ -4200,6 +4277,7 @@ async fn stop_waiting<C: RunnerClient>(
     last: Option<RunResult>,
     send: SendKind,
     reading: Option<&crate::stop_session::Reading>,
+    recorded_state: Option<&str>,
 ) -> Result<RunResult, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
@@ -4238,13 +4316,21 @@ async fn stop_waiting<C: RunnerClient>(
         return Ok(result);
     }
     let stop_deadline = reading.and_then(Reading::deadline);
+    let status_state = status.as_ref().map(|status| status.state.as_str());
+    if recorded_state.is_some() && status_state == Some("unknown") && stop_deadline.is_none() {
+        return Err(SummaryError::OutcomeUnknown(
+            "the runner does not know the run".into(),
+        ));
+    }
+    let run_state = status_state.or(recorded_state);
+    let unread = recorded_state.is_some() && status.is_none() && last.is_none();
     let resume = status
         .as_ref()
         .and_then(|status| status.resume_not_before_ms);
     let mut run = last.unwrap_or_else(|| RunResult::new(run_id, states::ACTIVE));
-    let cancel = status.as_ref().map_or_else(
+    let cancel = run_state.map_or_else(
         || still_running(&run.state),
-        |status| still_running(&status.state) || status.state == "unknown",
+        |state| still_running(state) || state == "unknown",
     );
     if let Some(deadline) = stop_deadline.filter(|_| !cancel) {
         return finished_before_cancel(
@@ -4271,6 +4357,11 @@ async fn stop_waiting<C: RunnerClient>(
             if !still_running(&result.state) && result.state != "unknown" {
                 return Ok(result);
             }
+        }
+        if recorded_state.is_some() && run_state == Some(states::COMPLETED) {
+            return Err(SummaryError::OutcomeUnknown(
+                "the completed run's result could not be read".into(),
+            ));
         }
         return Err(SummaryError::Failed(TIMED_OUT.into()));
     }
@@ -4337,6 +4428,9 @@ async fn stop_waiting<C: RunnerClient>(
             SummaryError::Uncertain(LIMITED_RUN_LEFT.into())
         }
         Some(wait) => SummaryError::AccountWait(wait),
+        None if unread && outcome != Outcome::Stopped && stop_deadline.is_none() => {
+            SummaryError::OutcomeUnknown("the run's result could not be read".into())
+        }
         None if !cancelled => SummaryError::Uncertain(TIMED_OUT.into()),
         None => SummaryError::Failed(TIMED_OUT.into()),
     };

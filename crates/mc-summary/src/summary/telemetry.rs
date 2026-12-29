@@ -492,7 +492,7 @@ pub fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::Payer(_) => "payer_wait",
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
-        SummaryError::Uncertain(_) => "unconfirmed",
+        SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_) => "unconfirmed",
         SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
         SummaryError::PackChanged => "pack_changed",
         SummaryError::NothingToShow { .. } => "nothing_to_show",

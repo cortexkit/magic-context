@@ -18,19 +18,17 @@
 //! and reported to routing as the process that sent it would have reported
 //! it. Billing-scope refusals keep the original dispatch until its result
 //! can be read, non-delivery is proved, or the dispatch is closed as lost.
-//! An ordinary end without a usable answer gives the record up: a run that failed, met an
-//! account wait or a runner-scheduled retry time, was cut off at its
-//! output limit, or answered with a reply that does not validate; a
-//! result, status or transcript that cannot be read; a changed question.
-//! Giving up supersedes the record and nothing else: no routing report, and
+//! An end without a usable answer gives the record up. A known failure,
+//! an invalid reply or a changed question leaves the next pass free to try
+//! again. If the answer is lost, the record holds a gate until the chat has
+//! a new message or a person requests a wrap-up.
+//! Giving up supersedes the record without a routing report, and
 //! the session's wrap-up, failure, wait and budget state stay as the restart
 //! left them, and the one-time permission to summarize past the newest user
-//! message (the floor lift), if the run spent it, is given back. The session's
-//! next ordinary pass then sends the chunk again and meets any wait itself,
-//! as it did before runs were followed. The cost: a run that failed is not
+//! message (the floor lift), if the run spent it, is given back. A run that failed is not
 //! reported to routing, and its share of the summary budget stays spent. A
 //! record still in `sending` (the process stopped before the runner named
-//! the run) is never followed. A stop of the chat during a follow is a
+//! the run) is closed as lost at startup. A stop of the chat during a follow is a
 //! stop, as for a sent run.
 //!
 //! The answer is used only for the question this build would ask now. The
@@ -81,6 +79,7 @@ use serde_json::Value;
 
 use super::account_wait::SendKind;
 use super::hold::Hold;
+use super::payer::Gate;
 use super::placement;
 use super::prompts::SummaryPrompts;
 use super::run::{
@@ -130,6 +129,41 @@ pub fn clear_payer_gate(db: &ContextDb, session: &SessionRef) {
         .get_mut(&db.path)
     {
         chats.remove(&chat_of(session));
+    }
+}
+
+fn remember_gate(db: &ContextDb, session: &SessionRef, stage: String, gate: Gate) {
+    gates()
+        .lock()
+        .expect("summary payer gates")
+        .entry(db.path.clone())
+        .or_default()
+        .insert(chat_of(session), (stage, gate));
+}
+
+pub(super) async fn save_lost_send(
+    db: &ContextDb,
+    stage: &str,
+    session: &SessionRef,
+    newest: u64,
+    by_person: bool,
+) {
+    let gate = Gate::Lost { newest, by_person };
+    let stage = stage.to_owned();
+    remember_gate(db, session, stage.clone(), gate.clone());
+    let path = db.path.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        use rusqlite::OpenFlags;
+        let conn = crate::context_db::open_connection(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
+        turn_one::lose(&conn, &stage, &gate)
+    })
+    .await;
+    if !matches!(saved, Ok(Ok(true))) {
+        log_gate_save_failed(session);
     }
 }
 
@@ -188,12 +222,7 @@ pub(super) async fn save_payer_exit(
     }
     let Some(db) = db else { return };
     let stage = stage.unwrap_or_default().to_owned();
-    gates()
-        .lock()
-        .expect("summary payer gates")
-        .entry(db.path.clone())
-        .or_default()
-        .insert(chat_of(session), (stage.clone(), gate.clone()));
+    remember_gate(db, session, stage.clone(), gate.clone());
     if stage.is_empty() {
         return;
     }
@@ -219,9 +248,13 @@ pub(super) async fn save_payer_exit(
         )
     }).await;
     if !matches!(result, Ok(Ok(1))) {
-        tracing::warn!(target: "mc_module::summary::follow", session = %session.session,
-            "ck-mc: historian: saving the summary payer state failed");
+        log_gate_save_failed(session);
     }
+}
+
+fn log_gate_save_failed(session: &SessionRef) {
+    tracing::warn!(target: "mc_module::summary::follow", session = %session.session,
+        "ck-mc: historian: saving the summary payer state failed");
 }
 
 fn chat_of(session: &SessionRef) -> Chat {
@@ -249,6 +282,7 @@ pub fn read_at_start(db: &ContextDb) {
             "ck-mc: history stretch: reading payer holds after restart failed");
     }
     let stored = db.with_connection(|conn| -> rusqlite::Result<_> {
+        turn_one::close_sending_at_start(conn)?;
         let mut query = conn.prepare(
             "SELECT a.session_id, a.harness, a.carrier, a.stage_key, a.state, json_extract(a.request_json, '$.payerGate')
              FROM memory_stage_attempts a WHERE a.stage = 'turn_one' AND a.carrier LIKE 'ck-mc:%'
@@ -425,8 +459,8 @@ pub enum Inherited {
     /// A run this process follows.
     Follow(Box<Follow>),
     /// The record was given up without a run: the floor lift the earlier
-    /// process spent for it, if it spent one, goes back to the session, so
-    /// its next ordinary pass can ask the same question.
+    /// process spent for it, if it spent one, goes back to the session for
+    /// its next eligible pass.
     GivenUp(Option<FloorLift>),
 }
 
@@ -479,9 +513,26 @@ fn inherited_matching(
 ) -> Option<Inherited> {
     let chat = chat_of(session);
     let stage = take_listed(db, &chat)?;
-    let resting = payer_gate(db, session) == Some(super::payer::Gate::Resting);
-    let record = match db.with_connection(|conn| turn_one::inherited(conn, &stage)) {
-        Ok(Some(record)) => record,
+    let gate = payer_gate(db, session);
+    if matches!(gate, Some(Gate::Lost { .. })) {
+        return None;
+    }
+    let resting = gate == Some(Gate::Resting);
+    let record = match db.with_connection(|conn| turn_one::open_record(conn, &stage)) {
+        Ok(Some(turn_one::Open::Dispatched(record))) => *record,
+        Ok(Some(turn_one::Open::Incomplete(gate))) => {
+            if !supersede(
+                db,
+                session,
+                &stage,
+                Why::RecordIncomplete,
+                Some(gate),
+                Ending::Setup(stops),
+            ) {
+                relist(db, chat, stage);
+            }
+            return None;
+        }
         // Published, superseded or sent again since: nothing to follow.
         Ok(None) => return None,
         Err(error) => {
@@ -534,7 +585,7 @@ fn inherited_matching(
         relist(db, chat.clone(), stage.clone());
         None
     };
-    let give_up = |reason: &'static str| {
+    let give_up = |reason: Why| {
         if resting {
             relist(db, chat.clone(), stage.clone());
             return None;
@@ -544,6 +595,7 @@ fn inherited_matching(
             session,
             &record.send.stage_key,
             reason,
+            reason.gate(record.newest_at_send, record.wrapup),
             Ending::Setup(stops),
         ) {
             Some(Inherited::GivenUp(floor_lift.clone()))
@@ -554,17 +606,17 @@ fn inherited_matching(
     // The sending process reports every run of a routing decision together
     // at its end, and the record names only the newest one. A retry's
     // earlier runs cannot be reported as the sender would have, so a retry
-    // is never followed: its usage goes unreported, as for any run a
-    // restart interrupts, and the next pass sends again.
+    // is never followed: its usage goes unreported, and without its answer
+    // a fresh send must wait for new work.
     // A replacement for a proved unsent request has no earlier usage to report.
     if !resting && !payer_retry(&record.child) && retry_of(&record.child) > 0 {
-        return give_up("retry_run");
+        return give_up(Why::RetryRun);
     }
     if !resting && record.visits >= turn_two::UNKNOWN_MAX_VISITS {
-        return give_up("too_many_visits");
+        return give_up(Why::TooManyVisits);
     }
     if !resting && run::now_ms() - record.started_at >= turn_two::UNREACHABLE_MAX_AGE_MS {
-        return give_up("too_old");
+        return give_up(Why::TooOld);
     }
     // A record that does not say what was sent, or what the send carried
     // that the store cannot give back, cannot be compared with this build's
@@ -574,11 +626,14 @@ fn inherited_matching(
         record.sent.clone(),
         record.send_digest.as_ref(),
     ) else {
-        return give_up("record_incomplete");
+        return give_up(Why::RecordIncomplete);
     };
+    if !resting && record.run_id.is_empty() {
+        return give_up(Why::RecordIncomplete);
+    }
     let chunk_moved = record.send.chunk.0 != from || cut.is_some_and(|cut| cut >= from);
     if chunk_moved && !resting {
-        return give_up("chunk_moved");
+        return give_up(Why::ChunkMoved);
     }
     // The visit is counted under the lock that admits stops too, so a stop
     // is either seen here or admitted after Setup chose to follow.
@@ -620,7 +675,83 @@ enum Ending<'a> {
     Follow(&'a str),
 }
 
-/// Give the record up, so the next pass sends its chunk again, unless a stop
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    ChildUnknown,
+    RunUnknown,
+    Unread,
+    RetryRun,
+    TooManyVisits,
+    TooOld,
+    RecordIncomplete,
+    ChunkMoved,
+    ChunkChanged,
+    PromptsChanged,
+    PromptsUnavailable,
+    PublicationAuthorityChanged,
+    MemoryChanged,
+    RunNotCompleted,
+    ReplyCutOff,
+    ReplyMissing,
+    ReplyEmpty,
+    ReplyInvalid,
+    PlacementChanged,
+    Hold(&'static str),
+}
+
+impl Why {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ChildUnknown => "child_unknown",
+            Self::RunUnknown => "run_unknown",
+            Self::Unread => "unread",
+            Self::RetryRun => "retry_run",
+            Self::TooManyVisits => "too_many_visits",
+            Self::TooOld => "too_old",
+            Self::RecordIncomplete => "record_incomplete",
+            Self::ChunkMoved => "chunk_moved",
+            Self::ChunkChanged => "chunk_changed",
+            Self::PromptsChanged => "prompts_changed",
+            Self::PromptsUnavailable => "prompts_unavailable",
+            Self::PublicationAuthorityChanged => "publication_authority_changed",
+            Self::MemoryChanged => "memory_changed",
+            Self::RunNotCompleted => "run_not_completed",
+            Self::ReplyCutOff => "reply_cut_off",
+            Self::ReplyMissing => "reply_missing",
+            Self::ReplyEmpty => "reply_empty",
+            Self::ReplyInvalid => "reply_invalid",
+            Self::PlacementChanged => placement::CODE,
+            Self::Hold(code) => code,
+        }
+    }
+
+    fn gate(self, newest: u64, by_person: bool) -> Option<Gate> {
+        match self {
+            Self::ChildUnknown
+            | Self::RunUnknown
+            | Self::Unread
+            | Self::RetryRun
+            | Self::TooManyVisits
+            | Self::TooOld
+            | Self::RecordIncomplete
+            | Self::PromptsUnavailable
+            | Self::ReplyMissing => Some(Gate::Lost { newest, by_person }),
+            Self::ChunkMoved
+            | Self::ChunkChanged
+            | Self::PromptsChanged
+            | Self::PublicationAuthorityChanged
+            | Self::MemoryChanged
+            | Self::RunNotCompleted
+            | Self::ReplyCutOff
+            | Self::ReplyEmpty
+            | Self::ReplyInvalid
+            | Self::PlacementChanged
+            | Self::Hold(_) => None,
+        }
+    }
+}
+
+/// Give the record up and retain any lost-answer gate, unless a stop
 /// of the chat has been admitted (`ending` says which): then nothing is
 /// written and `false` is returned, and the caller ends as that stop ends it.
 /// The stop question and the store write are one step under the lock that
@@ -629,13 +760,14 @@ enum Ending<'a> {
 /// follow that ended and is answered that its run had already finished
 /// ([`crate::stop_session::end_unless_stopped`]). The store's connection is
 /// taken before that lock, so stop admission waits only for the write. A
-/// record whose update failed stays open: the next pass supersedes it when
-/// it sends, and a later process may follow it again.
+/// record whose update failed stays open for a later process; any gate is
+/// still enforced in this process.
 fn supersede(
     db: &ContextDb,
     session: &SessionRef,
     stage: &str,
-    reason: &'static str,
+    reason: Why,
+    lost: Option<Gate>,
     ending: Ending<'_>,
 ) -> bool {
     #[cfg(test)]
@@ -644,7 +776,15 @@ fn supersede(
         #[cfg(test)]
         tests::gate::pause(tests::gate::At::BeforeStopLock);
         let write = || {
-            let written = turn_one::supersede(conn, stage);
+            let written = if let Some(gate) = lost {
+                let written = turn_one::lose(conn, stage, &gate);
+                if !matches!(written, Ok(false)) {
+                    remember_gate(db, session, stage.to_owned(), gate);
+                }
+                written
+            } else {
+                turn_one::supersede(conn, stage)
+            };
             #[cfg(test)]
             tests::gate::pause(tests::gate::At::InsideTheEnding);
             written
@@ -659,6 +799,7 @@ fn supersede(
     };
     #[cfg(test)]
     tests::gate::pause(tests::gate::At::AfterTheEnding);
+    let reason = reason.label();
     match written {
         Ok(_) => ended(session, stage, "given_up", reason),
         Err(error) => tracing::warn!(target: "mc_module::summary::follow",
@@ -690,6 +831,8 @@ struct AfterResult<'a> {
     deadline: tokio::time::Instant,
     usage: &'a [(String, StepUsage)],
     run_id: &'a str,
+    newest: u64,
+    by_person: bool,
 }
 
 impl AfterResult<'_> {
@@ -716,13 +859,14 @@ impl AfterResult<'_> {
     async fn give_up<C: Router>(
         &self,
         client: &C,
-        reason: &'static str,
+        reason: Why,
     ) -> Result<Option<Summarized>, SummaryError> {
         if supersede(
             self.db,
             self.session,
             self.stage,
             reason,
+            reason.gate(self.newest, self.by_person),
             Ending::Follow(self.run_id),
         ) {
             return Ok(None);
@@ -747,7 +891,7 @@ fn store_error_class(error: &rusqlite::Error) -> &'static str {
 
 /// One log line for how following a first turn ended: `validated` (the
 /// answer went to the session's publication, which logs when it is
-/// stored), `given_up` (superseded; the next pass sends again) or `kept`
+/// stored), `given_up` (superseded, possibly with a gate) or `kept`
 /// (the outcome is still unknown; a later module process may read it).
 /// `reason` is one of the fixed labels the callers pass.
 fn ended(session: &SessionRef, stage: &str, outcome: &'static str, reason: &'static str) {
@@ -761,12 +905,19 @@ fn ended(session: &SessionRef, stage: &str, outcome: &'static str, reason: &'sta
 }
 
 /// What a refusal says about a child or run the runner no longer knows.
-fn unknown(error: &ClientError) -> Option<&'static str> {
+fn unknown(error: &ClientError) -> Option<Why> {
     match error.code.as_deref()? {
-        "unknown_session" => Some("child_unknown"),
-        "unknown_run" => Some("run_unknown"),
+        "unknown_session" => Some(Why::ChildUnknown),
+        "unknown_run" => Some(Why::RunUnknown),
+        crate::client::OUTCOME_UNKNOWN => Some(Why::Unread),
         _ => None,
     }
+}
+
+enum StateRead {
+    GiveUp(Why),
+    PlacementChanged,
+    Payer(&'static str),
 }
 
 /// The model and routing decision the record names, as the second turn
@@ -807,21 +958,21 @@ async fn run_state<C: RunnerClient>(
     child: &Child,
     run_id: &str,
     deadline: tokio::time::Instant,
-) -> Result<String, &'static str> {
+) -> Result<String, StateRead> {
     let status = tokio::time::timeout_at(
         deadline,
         client.child_status(child, RunStatusRequest::new().with_run_id(run_id)),
     )
     .await;
     match status {
-        Ok(Ok(status)) if placement::in_status(&status) => Err(placement::CODE),
-        Ok(Ok(status)) if status.state == "unknown" => Err("run_unknown"),
+        Ok(Ok(status)) if placement::in_status(&status) => Err(StateRead::PlacementChanged),
+        Ok(Ok(status)) if status.state == "unknown" => Err(StateRead::GiveUp(Why::RunUnknown)),
         Ok(Ok(status)) => Ok(status.state.to_string()),
         Ok(Err(error)) if super::payer::refusal(error.code.as_deref()).is_some() => {
             Ok(error.code.expect("payer refusal"))
         }
         Ok(Err(error)) => match unknown(&error) {
-            Some(reason) => Err(reason),
+            Some(reason) => Err(StateRead::GiveUp(reason)),
             // A runner that serves no status still answers the result read.
             None => match tokio::time::timeout_at(
                 deadline,
@@ -829,16 +980,19 @@ async fn run_state<C: RunnerClient>(
             )
             .await
             {
-                Ok(Ok(result)) if placement::in_result(&result) => Err(placement::CODE),
+                Ok(Ok(result)) if placement::in_result(&result) => Err(StateRead::PlacementChanged),
+                Ok(Ok(result)) if result.state == "unknown" => {
+                    Err(StateRead::GiveUp(Why::RunUnknown))
+                }
                 Ok(Ok(result)) => Ok(result.state.to_string()),
                 Ok(Err(error)) => match super::payer::refusal(error.code.as_deref()) {
-                    Some(code) => Err(code),
-                    None => Err(unknown(&error).unwrap_or("unread")),
+                    Some(code) => Err(StateRead::Payer(code)),
+                    None => Err(StateRead::GiveUp(unknown(&error).unwrap_or(Why::Unread))),
                 },
-                Err(_) => Err("unread"),
+                Err(_) => Err(StateRead::GiveUp(Why::Unread)),
             },
         },
-        Err(_) => Err("unread"),
+        Err(_) => Err(StateRead::GiveUp(Why::Unread)),
     }
 }
 
@@ -859,24 +1013,24 @@ fn rebuild(
     job: &Request,
     recorded: run::Recorded<'_>,
     prompts: &Arc<SummaryPrompts>,
-) -> Result<Rebuilt, &'static str> {
+) -> Result<Rebuilt, Why> {
     let Follow { record, shape, .. } = follow;
     let (start, end) = record.send.chunk;
     let built = match run::rebuild_turn_one(db, job, &entries, recorded, prompts) {
         Ok(Some(built)) => built,
-        Ok(None) => return Err("chunk_changed"),
-        Err(_) => return Err("prompts_unavailable"),
+        Ok(None) => return Err(Why::ChunkChanged),
+        Err(_) => return Err(Why::PromptsUnavailable),
     };
     if built.chunk.validation.start_index != start
         || built.chunk.validation.end_index != end
         || turn_one::source_digest(&entries, start, end) != shape.source_digest
     {
-        return Err("chunk_changed");
+        return Err(Why::ChunkChanged);
     }
     // A new build, a changed setting or a changed store would send another
     // question; the answer to the old one is not used.
     if record.send_digest.as_deref() != Some(built.identity.as_str()) {
-        return Err("prompts_changed");
+        return Err(Why::PromptsChanged);
     }
     Ok(Rebuilt {
         entries,
@@ -980,6 +1134,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let mut recovered = None;
     let mut reading = None;
+    let by_person = record.wrapup || follow.person;
     if follow.resting {
         let Ok(started) = Reading::start() else {
             relist(db, chat_of(session), stage.to_owned());
@@ -1008,12 +1163,19 @@ pub(super) async fn run<C: RunnerClient + Router>(
     }
     // Before the run is read, a stop the give-up sees ends the follow as a
     // stop before an ordinary run's send.
-    let give_up = |reason| {
+    let give_up = |reason: Why| {
         if follow.resting {
             relist(db, chat_of(session), stage.to_owned());
             return Ok(None);
         }
-        if supersede(db, session, stage, reason, Ending::Follow(&record.run_id)) {
+        if supersede(
+            db,
+            session,
+            stage,
+            reason,
+            reason.gate(record.newest_at_send, by_person),
+            Ending::Follow(&record.run_id),
+        ) {
             Ok(None)
         } else {
             Err(stopped_before_read(session, stage))
@@ -1033,16 +1195,16 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
     };
     if !follow.publication_admitted {
-        return early_unusable("publication_authority_changed").await;
+        return early_unusable(Why::PublicationAuthorityChanged).await;
     }
     let Some((model, decision_id)) = recorded_model(&record.model, shape) else {
-        return early_unusable("record_incomplete").await;
+        return early_unusable(Why::RecordIncomplete).await;
     };
     let summary_only = follow.summary_only();
     if !summary_only && job.memory_enabled != shape.memory_enabled {
         // The reply was asked for facts, or for none, under the other
         // setting; the next pass asks again under this one.
-        return early_unusable("memory_changed").await;
+        return early_unusable(Why::MemoryChanged).await;
     }
     let prompts = if summary_only {
         SummaryPrompts::for_recorded_summary(
@@ -1054,7 +1216,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         SummaryPrompts::for_context(job.memory_context.as_ref())
     };
     let Ok(prompts) = prompts else {
-        return early_unusable("prompts_unavailable").await;
+        return early_unusable(Why::PromptsUnavailable).await;
     };
     // The reply is checked with the options it was asked under, and the
     // send is rebuilt from the same messages it was built from.
@@ -1101,12 +1263,19 @@ pub(super) async fn run<C: RunnerClient + Router>(
     // While the run's state and messages are read, a stop admitted before a
     // give-up is written is met as these reads meet a stop: the give-up is
     // not written, and the result wait below ends the run as a stop.
-    let given_up = |reason| {
+    let given_up = |reason: Why| {
         if follow.resting {
             relist(db, chat_of(session), stage.to_owned());
             true
         } else {
-            supersede(db, session, stage, reason, Ending::Follow(&run_id))
+            supersede(
+                db,
+                session,
+                stage,
+                reason,
+                reason.gate(record.newest_at_send, by_person),
+                Ending::Follow(&run_id),
+            )
         }
     };
     let state = if recovered.is_some() {
@@ -1120,7 +1289,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
     };
     let state = match state {
         Some(Ok(state)) => Some(state),
-        Some(Err(reason)) if reason == placement::CODE => {
+        Some(Err(StateRead::PlacementChanged)) => {
             // The followed run ended on a changed spending approval: leave the
             // session the hold it would get had it seen the refusal itself,
             // instead of giving up to an immediate new run on the same pass.
@@ -1128,14 +1297,15 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 db,
                 session,
                 stage,
-                placement::CODE,
+                Why::PlacementChanged,
+                None,
                 Ending::Follow(&record.run_id),
             ) {
                 return Err(placement::summary_error(SendKind::TurnOne));
             }
             return Err(stopped_before_read(session, stage));
         }
-        Some(Err(reason)) if super::payer::refusal(Some(reason)).is_some() => {
+        Some(Err(StateRead::Payer(reason))) => {
             if reason == super::payer::PENDING {
                 Some("pending".into())
             } else {
@@ -1146,7 +1316,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 Some("completed".into())
             }
         }
-        Some(Err(reason)) => {
+        Some(Err(StateRead::GiveUp(reason))) => {
             if given_up(reason) {
                 return Ok(None);
             }
@@ -1193,7 +1363,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                     Err(reason) => Some(reason),
                 }
             }
-            Some(_) => Some("unread"),
+            Some(_) => Some(Why::Unread),
             None => None,
         };
         if let Some(reason) = unusable {
@@ -1236,6 +1406,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 send: SendKind::TurnOne,
                 send_id: &send_id,
                 reading: reading.as_ref(),
+                recorded_state: state.as_deref(),
             },
             &mut spent,
             Some(&mut observed),
@@ -1264,7 +1435,10 @@ pub(super) async fn run<C: RunnerClient + Router>(
         deadline,
         usage: &usage,
         run_id: &record.run_id,
+        newest: record.newest_at_send,
+        by_person,
     };
+    let has_final_message = result.as_ref().is_ok_and(|ended| ended.has_final_message);
     let reply = match result.and_then(|ended| ended.completed().map_err(CallError::from)) {
         Ok(reply) => reply,
         Err(CallError::Summary(SummaryError::Payer(exit))) => return save_payer(exit).await,
@@ -1273,7 +1447,8 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 db,
                 session,
                 stage,
-                error.hold().map_or("hold", Hold::code),
+                Why::Hold(error.hold().map_or("hold", Hold::code)),
+                None,
                 Ending::Follow(&record.run_id),
             ) {
                 let outcome = if matches!(error.bookkeeping(), SummaryError::NeverRan(_)) {
@@ -1301,7 +1476,8 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 db,
                 session,
                 stage,
-                placement::CODE,
+                Why::PlacementChanged,
+                None,
                 Ending::Follow(&record.run_id),
             ) {
                 // Nothing is reported to routing: the placement refusal says
@@ -1311,6 +1487,9 @@ pub(super) async fn run<C: RunnerClient + Router>(
             after.stopped(client).await;
             return Err(error.interrupted_by_stop());
         }
+        Err(CallError::Summary(SummaryError::OutcomeUnknown(_))) => {
+            return after.give_up(client, Why::Unread).await;
+        }
         Err(error) => {
             return match stopped(error) {
                 Some(error) => {
@@ -1319,7 +1498,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                 }
                 // Errors, refusals, waits and runs still going at the
                 // deadline are the ordinary path's to meet again.
-                None => after.give_up(client, "run_not_completed").await,
+                None => after.give_up(client, Why::RunNotCompleted).await,
             };
         }
     };
@@ -1338,12 +1517,15 @@ pub(super) async fn run<C: RunnerClient + Router>(
         }
     };
     if reply.length_capped {
-        return give_up_reply("reply_cut_off").await;
+        return give_up_reply(Why::ReplyCutOff).await;
     }
-    // Named apart from an invalid reply: the model may have answered, and the
-    // runner lost the answer over the restart.
+    // Completion without a final message does not tell us what the model
+    // answered. An empty message did arrive, but is not a usable reply.
+    if !has_final_message {
+        return give_up_reply(Why::ReplyMissing).await;
+    }
     if reply.text.trim().is_empty() {
-        return give_up_reply("reply_empty").await;
+        return give_up_reply(Why::ReplyEmpty).await;
     }
     let rebuilt = match rebuilt {
         Some(rebuilt) => rebuilt,
@@ -1356,7 +1538,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
                         Err(reason) => return give_up_reply(reason).await,
                     }
                 }
-                _ => return give_up_reply("unread").await,
+                _ => return give_up_reply(Why::Unread).await,
             }
         }
     };
@@ -1395,7 +1577,7 @@ pub(super) async fn run<C: RunnerClient + Router>(
         publication_scope,
         telemetry,
     ) else {
-        return give_up_reply("reply_invalid").await;
+        return give_up_reply(Why::ReplyInvalid).await;
     };
     // The report the process that sent the run would have sent for it.
     report(

@@ -512,7 +512,7 @@ async fn a_send_that_the_runner_only_knows_from_its_list_stays_uncertain() {
             )
             .await;
             assert!(
-                matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("outcome_unknown")),
+                matches!(&result, Err(SummaryError::OutcomeUnknown(_))),
                 "{send:?} after {earlier:?}: {:?}",
                 result.err()
             );
@@ -522,4 +522,39 @@ async fn a_send_that_the_runner_only_knows_from_its_list_stays_uncertain() {
             assert!(sends.iter().all(|body| body == &sends[0]));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receipt_refused_outcome_unknown_cannot_clear_a_previously_unanswered_send() {
+    use crate::replaced_outcome_tests::of_a_status;
+
+    let mut runner = Runner::ended(completed());
+    runner.send_status_answer = Some(Err(of_a_status()));
+    runner.send_answers.get_mut().unwrap().extend([
+        Err(ClientError::unanswered("timeout")),
+        Err(ClientError::refused(
+            "invalid_request",
+            "cannot resend to the child",
+        )),
+    ]);
+    let model = ModelRef::new("test", "model");
+    let mut how = how(&model, Instant::now() + Duration::from_secs(60));
+    how.send = SendKind::TurnOne;
+    let result = send_and_wait_recorded(
+        &runner,
+        &child(),
+        "send",
+        "prompt",
+        &how,
+        &mut None,
+        &mut ObservedSend::default(),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(SummaryError::OutcomeUnknown(_))),
+        "unexpected error: {:?}",
+        result.err()
+    );
+    assert_eq!(*runner.queried_sends.lock().unwrap(), ["send"]);
+    assert_eq!(*runner.sent_ids.lock().unwrap(), ["send", "send"]);
 }

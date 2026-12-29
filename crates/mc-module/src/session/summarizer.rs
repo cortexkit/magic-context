@@ -116,7 +116,11 @@ impl Session {
             return None;
         }
         if self.payer_blocks(crate::summary::account_wait::now_ms()) {
-            return None;
+            // Only the person's wrap-up may reuse work behind a lost-answer gate.
+            return self
+                .wrapup_may_pass_lost_gate()
+                .then(|| self.wrapup_summary_due(settings))
+                .flatten();
         }
         // No view may cut before history the runner serves without part
         // numbers, so a summary through it comes before any other.
@@ -1000,7 +1004,16 @@ impl Session {
     }
 
     pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
-        if self.payer_blocks(now) {
+        self.account_wait_admits_for(usage, now, false)
+    }
+
+    pub(super) fn account_wait_admits_for(
+        &mut self,
+        usage: f64,
+        now: i64,
+        wrapup: bool,
+    ) -> Option<AccountAdmit> {
+        if self.payer_blocks(now) && !(wrapup && self.wrapup_may_pass_lost_gate()) {
             return None;
         }
         let placement_hold = self.placement_hold_until(now);
@@ -1167,6 +1180,14 @@ impl Session {
         })
     }
 
+    pub(super) fn wrapup_may_pass_lost_gate(&self) -> bool {
+        self.wrapup_target.is_some()
+            && matches!(
+                self.payer_gate(),
+                Some(crate::summary::payer::Gate::Lost { .. })
+            )
+    }
+
     fn restore_floor_lift(&mut self, lift: Option<SpentLift>) {
         if let Some(lift) = lift {
             self.floor_pending_for = lift.mark;
@@ -1311,6 +1332,14 @@ impl Session {
                     now_ms,
                     Cause::Waiting(crate::summary::account_wait::Party::Capacity),
                 );
+                return None;
+            }
+            Err(run::SummaryError::OutcomeUnknown(_)) if !self.wrapup_attempt => {
+                if let Some(reservation) = reservation {
+                    self.drain.release(reservation);
+                }
+                self.restore_floor_lift(lift);
+                self.wrapup_without_publication(now_ms, Cause::Failure);
                 return None;
             }
             // The summarizer failed: the reservation stays spent, so a broken

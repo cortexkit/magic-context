@@ -255,7 +255,7 @@ pub fn allocate(
     input: &SendInput<'_>,
     now_ms: i64,
 ) -> rusqlite::Result<Send> {
-    allocate_for_owner(conn, input, now_ms, None)
+    allocate_for_owner(conn, input, now_ms, None, None)
 }
 
 pub(in crate::summary) fn allocate_for_owner(
@@ -263,6 +263,7 @@ pub(in crate::summary) fn allocate_for_owner(
     input: &SendInput<'_>,
     now_ms: i64,
     agent: Option<&str>,
+    newest_at_send: Option<u64>,
 ) -> rusqlite::Result<Send> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
@@ -320,6 +321,9 @@ pub(in crate::summary) fn allocate_for_owner(
         "model": input.model,
     });
     input.shape.write(&mut request);
+    if let Some(newest) = newest_at_send {
+        request["newestAtSend"] = json!(newest);
+    }
     if let Some(agent) = agent {
         // Distinguish new agent work from any project registered under the
         // same string before the registry reserved the agent namespace.
@@ -381,8 +385,7 @@ impl Dispatch<'_> {
     /// `send_digest`, the identity of what was sent
     /// ([`crate::summary::run::send_identity`]), and what the send carried
     /// (`sent`). One single-row update; a failure is logged and leaves the
-    /// record as it was, so a later module process sends the chunk again as
-    /// before.
+    /// record as it was, so a later module process cannot follow this run.
     pub(crate) fn record(
         &self,
         child: &str,
@@ -447,7 +450,7 @@ pub fn dispatched(
     )
 }
 
-/// Give up an open send record: the next pass sends its chunk again.
+/// Give up an open send record whose outcome need not block future sends.
 /// Returns whether it was still open.
 pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
     conn.execute(
@@ -461,6 +464,70 @@ pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
     .map(|changed| changed > 0)
 }
 
+/// Close the send and save its gate together, before another process can read it.
+pub(in crate::summary) fn lose(
+    conn: &Connection,
+    stage: &str,
+    gate: &crate::summary::payer::Gate,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let closed = lose_in(&tx, stage, gate)?;
+    tx.commit()?;
+    Ok(closed)
+}
+
+fn lose_in(
+    tx: &rusqlite::Transaction<'_>,
+    stage: &str,
+    gate: &crate::summary::payer::Gate,
+) -> rusqlite::Result<bool> {
+    if !supersede(tx, stage)? {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE memory_stage_attempts
+         SET request_json = json_set(CASE WHEN json_valid(request_json) THEN request_json ELSE '{}' END,
+                                    '$.payerGate', json(?2)) WHERE stage_key = ?1",
+        params![
+            stage,
+            serde_json::to_string(gate).expect("summary gate serializes")
+        ],
+    )?;
+    Ok(true)
+}
+
+fn lost_gate(request: &Value) -> crate::summary::payer::Gate {
+    crate::summary::payer::Gate::Lost {
+        // Older builds stored the newest message ordinal only after the runner
+        // named the run. Fall back to a boundary the older record actually kept.
+        newest: request["newestAtSend"]
+            .as_u64()
+            .or_else(|| request["until"].as_u64())
+            .or_else(|| request["chunkEnd"].as_u64())
+            .unwrap_or_default(),
+        by_person: request["wrapup"].as_bool().unwrap_or_default(),
+    }
+}
+
+/// These sends have no named run to follow. Close them before loading the gates.
+pub(in crate::summary) fn close_sending_at_start(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows = tx
+        .prepare(
+            "SELECT stage_key, request_json FROM memory_stage_attempts
+                  WHERE stage = 'turn_one' AND state = 'sending' AND carrier LIKE 'ck-mc:%'",
+        )?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (stage, request) in rows {
+        let request = serde_json::from_str(&request).unwrap_or(Value::Null);
+        lose_in(&tx, &stage, &lost_gate(&request))?;
+    }
+    tx.commit()
+}
+
 /// A first turn whose run an earlier module process started and never read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dispatched {
@@ -468,6 +535,7 @@ pub struct Dispatched {
     pub run_id: String,
     pub send_id: Option<String>,
     pub newest_at_send: u64,
+    pub wrapup: bool,
     /// The identity of what was sent, written with the run's id; `None` in a
     /// record that lacks it.
     pub send_digest: Option<String>,
@@ -504,7 +572,22 @@ pub fn open_at_start(conn: &Connection) -> rusqlite::Result<Vec<(String, String,
 
 /// The first turn `stage_key` names, while it is still `dispatched` and was
 /// sent by another module process than this one.
+pub(in crate::summary) enum Open {
+    Dispatched(Box<Dispatched>),
+    Incomplete(crate::summary::payer::Gate),
+}
+
 pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<Dispatched>> {
+    Ok(match open_record(conn, stage_key)? {
+        Some(Open::Dispatched(record)) => Some(*record),
+        _ => None,
+    })
+}
+
+pub(in crate::summary) fn open_record(
+    conn: &Connection,
+    stage_key: &str,
+) -> rusqlite::Result<Option<Open>> {
     let row: Option<(String, String, i64, Option<String>, i64, String)> = conn
         .query_row(
             "SELECT stage_key, publication_id, run_attempt, child_session_id, started_at, request_json
@@ -538,9 +621,9 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
         request["chunkStart"].as_u64(),
         request["chunkEnd"].as_u64(),
     ) else {
-        return Ok(None);
+        return Ok(Some(Open::Incomplete(lost_gate(&request))));
     };
-    Ok(Some(Dispatched {
+    Ok(Some(Open::Dispatched(Box::new(Dispatched {
         agent_memory_owner: request["agentMemoryOwner"].as_str().map(str::to_owned),
         send: Send {
             publication_id,
@@ -551,6 +634,7 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
         run_id: run_id.to_owned(),
         send_id: request["sendId"].as_str().map(str::to_owned),
         newest_at_send: request["newestAtSend"].as_u64().unwrap_or(end),
+        wrapup: request["wrapup"].as_bool().unwrap_or_default(),
         send_digest: request
             .get("sendDigest")
             .and_then(Value::as_str)
@@ -578,7 +662,7 @@ pub fn inherited(conn: &Connection, stage_key: &str) -> rusqlite::Result<Option<
             .and_then(Value::as_str)
             .map(str::to_owned),
         visits: request["recoveryVisits"].as_i64().unwrap_or(0),
-    }))
+    }))))
 }
 
 /// A random UUID v4 in its canonical text form.
