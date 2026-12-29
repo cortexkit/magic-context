@@ -104,18 +104,35 @@ impl SourceKey<'_> {
     }
 }
 
+/// The destination table and a condition that finds the row of key `?1`.
 /// Only tables and destination-key expressions used by the project copier.
-fn destination_shape(source: &str) -> rusqlite::Result<(&str, &str)> {
+fn destination_shape(source: &str) -> rusqlite::Result<(&str, String)> {
     if matches!(source, "memories" | "user_memories") {
-        return Ok(("memories", "CAST(id AS TEXT)"));
+        return Ok(("memories", by_key("CAST(id AS TEXT)")));
     }
-    if let Some(key) = super::project::child_destination_key(source) {
-        return Ok((source, key));
+    super::project::child_destination_key(source)
+        .or_else(|| super::project_tables::destination_key(source))
+        .map(|key| (source, by_key(key)))
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+/// `key` builds a row's key from its columns. Comparing that expression with
+/// `?1` would read the whole table for every row, inside a write transaction.
+/// Taking `?1` apart instead lets SQLite use the table's own index.
+fn by_key(key: &str) -> String {
+    let inner = |start: &str, end: &str| key.strip_prefix(start)?.strip_suffix(end);
+    if let Some(column) = inner("CAST(", " AS TEXT)") {
+        return format!("{column}=CAST(?1 AS INTEGER)");
     }
-    if let Some(key) = super::project_tables::destination_key(source) {
-        return Ok((source, key));
+    if let Some(columns) = inner("json_array(", ")") {
+        return columns
+            .split(", ")
+            .enumerate()
+            .map(|(at, column)| format!("{column}=json_extract(?1,'$[{at}]')"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
     }
-    Err(rusqlite::Error::InvalidQuery)
+    format!("{key}=?1")
 }
 
 pub(crate) fn destination_stamp(
@@ -130,7 +147,7 @@ pub(crate) fn destination_stamp(
         "memory_verifications" => "memory_id,file_path,mapped_at,mapping_origin",
         _ => "*",
     };
-    let sql = format!("SELECT {cols} FROM main.{table} AS c WHERE ({by})=?1");
+    let sql = format!("SELECT {cols} FROM main.{table} AS c WHERE {by}");
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
@@ -148,7 +165,7 @@ pub(crate) fn destination_exists(
 ) -> rusqlite::Result<bool> {
     let (table, by) = destination_shape(source)?;
     conn.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM main.{table} AS c WHERE ({by})=?1)"
+        "SELECT EXISTS(SELECT 1 FROM main.{table} AS c WHERE {by})"
     ))?
     .query_row([key], |r| r.get(0))
 }
@@ -159,7 +176,7 @@ pub(crate) fn delete_destination(
     key: &str,
 ) -> rusqlite::Result<()> {
     let (table, by) = destination_shape(source)?;
-    conn.prepare_cached(&format!("DELETE FROM main.{table} AS c WHERE ({by})=?1"))?
+    conn.prepare_cached(&format!("DELETE FROM main.{table} AS c WHERE {by}"))?
         .execute([key])?;
     Ok(())
 }
@@ -186,4 +203,34 @@ pub(crate) fn hash_row(digest: &mut Sha256, row: &rusqlite::Row<'_>) -> rusqlite
         digest.update(bytes);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_row_is_found_through_an_index_of_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        drop(crate::context_db::ContextDb::create(&path).unwrap());
+        let conn = Connection::open(path).unwrap();
+        let children = super::super::project::child_tables();
+        let tables = super::super::project_tables::copied_tables();
+        for source in ["memories", "user_memories"]
+            .into_iter()
+            .chain(children)
+            .chain(tables)
+        {
+            let (table, by) = destination_shape(source).unwrap();
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN SELECT * FROM main.{table} AS c WHERE {by}"),
+                    [r#"["a","b","c"]"#],
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(plan.starts_with("SEARCH"), "{source}: {plan}");
+        }
+    }
 }

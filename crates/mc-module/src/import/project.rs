@@ -537,6 +537,11 @@ pub(super) fn child_destination_key(table: &str) -> Option<&'static str> {
         .map(|child| child.source_key)
 }
 
+#[cfg(test)]
+pub(super) fn child_tables() -> impl Iterator<Item = &'static str> {
+    CHILDREN.iter().map(|child| child.table)
+}
+
 struct ChildSource {
     rowid: i64,
     namespace: String,
