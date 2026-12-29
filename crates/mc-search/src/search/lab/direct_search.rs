@@ -315,6 +315,7 @@ fn lexical_summaries(
             start,
             end,
             window: (start, end),
+            message_window: false,
             score,
             match_type: "lexical",
             snippet,

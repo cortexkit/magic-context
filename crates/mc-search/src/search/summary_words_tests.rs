@@ -115,6 +115,7 @@ fn summary_words_use_current_chat_scope_cutoff_dates_and_rendered_tier() {
         .unwrap();
     let ids = |scope: &Scope, dates| {
         let mut ids: Vec<_> = search(&conn, scope, Some(&name), "commonword", dates, 25)
+            .hits
             .into_iter()
             .map(|hit| hit.compartment_id)
             .collect();
@@ -166,6 +167,128 @@ fn two_summaries(messages: &[i64]) -> Connection {
         message(&conn, ordinal, "Raw hawthorn line.");
     }
     conn
+}
+
+#[test]
+fn the_visible_best_summary_is_named_last_without_changing_real_rank_or_scores() {
+    let conn = two_summaries(&[]);
+    conn.execute_batch(
+        "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,p1,created_at)
+         VALUES(43,'main','mock',9,20,29,'Hawthorn','',
+                'Hawthorn hawthorn hawthorn hawthorn hawthorn hawthorn hawthorn hawthorn hawthorn hawthorn',0);",
+    ).unwrap();
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    let input = json!({"query":"hawthorn", "sources":["message"], "limit":2});
+    let search =
+        |scope: &Scope| prepare(&conn, &mut Default::default(), scope, &input, Some(10)).unwrap();
+    let unfiltered = search(&scope);
+    assert_eq!(rerank::key(&unfiltered.hits[0]), "compartment:43");
+    scope.cutoff = 19;
+    let control = search(&scope);
+    scope.cutoff = 30;
+    scope.visible_summaries = vec![9];
+    let mut visible = search(&scope);
+    assert_eq!(visible.hits, control.hits);
+    assert_eq!(visible.pool, control.pool);
+    assert_eq!(visible.candidates(), control.candidates());
+    visible.reorder(&[0.1, 0.9]);
+    let reply = super::super::reply(&scope, visible);
+    assert!(!reply.contains("compartment_id=43"), "{reply}");
+    assert!(reply.ends_with("Already in your history above: 20-29 \"Hawthorn\"; ctx_expand(start=20, end=29) opens the messages behind it."), "{reply}");
+}
+
+#[test]
+fn a_visible_tenth_summary_does_not_get_a_notice_or_displace_any_real_hit() {
+    let conn = ContextDb::fresh_in_memory();
+    for sequence in 1..=11 {
+        conn.execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,title,content,created_at)
+             VALUES('main','mock',?1,?1,?1,'Hawthorn','Hawthorn',0)", [sequence],
+        ).unwrap();
+    }
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    let input = json!({"query":"hawthorn", "sources":["message"], "limit":10});
+    let search =
+        |scope: &Scope| prepare(&conn, &mut Default::default(), scope, &input, None).unwrap();
+    assert_eq!(rerank::key(&search(&scope).hits[9]), "compartment:10");
+    scope.visible_summaries = vec![10];
+    let prepared = search(&scope);
+    assert_eq!(prepared.hits.len(), 10);
+    assert_eq!(rerank::key(&prepared.hits[9]), "compartment:11");
+    let reply = super::super::reply(&scope, prepared);
+    assert!(!reply.contains("Already in your history above:"), "{reply}");
+}
+
+#[test]
+fn no_summary_notice_when_its_unseen_raw_message_is_returned() {
+    let conn = two_summaries(&[5]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    scope.visible_summaries = vec![7];
+    let prepared = prepare(
+        &conn,
+        &mut Default::default(),
+        &scope,
+        &json!({"query":"hawthorn", "sources":["message"]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prepared.diagnostics.visible_history[0].compartment_id, 41);
+    let reply = super::super::reply(&scope, prepared);
+    assert!(reply.contains("Raw hawthorn line."), "{reply}");
+    assert!(!reply.contains("Already in your history above:"), "{reply}");
+}
+
+#[test]
+fn the_visible_semantic_match_is_named_in_the_tool_but_absent_from_the_automatic_hint() {
+    let conn = two_summaries(&[]);
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    scope.visible_summaries = vec![7];
+    for (id, vector) in [(41, [1.0, 0.0]), (42, [0.8, 0.6])] {
+        conn.execute("INSERT INTO compartment_chunk_embeddings(compartment_id,session_id,project_path,harness,window_index,start_ordinal,end_ordinal,chunk_hash,model_id,dims,vector,created_at)
+                      SELECT id, session_id, 'project', harness, ?2, start_message, end_message, 'hash', 'model', 2, ?3, 1 FROM compartments WHERE id=?1",
+            params![id, crate::chunk_embedding::SUMMARY_WINDOW as i64, crate::embedding::encode(&vector)]).unwrap();
+    }
+    scope.semantic = Some(super::super::sources::Semantic {
+        vector: &[1.0, 0.0],
+        model_id: "model",
+        chunk_model_id: "model",
+    });
+    let query = "planting schedule";
+    let explicit = prepare(
+        &conn,
+        &mut Default::default(),
+        &scope,
+        &json!({"query":query,"sources":["message"]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        explicit.hits.iter().map(rerank::key).collect::<Vec<_>>(),
+        ["compartment:42"]
+    );
+    let reply = super::super::reply(&scope, explicit);
+    assert!(
+        reply.contains("Already in your history above: 1-9 \"Hawthorn\""),
+        "{reply}"
+    );
+    let hits = super::super::auto_hits(&conn, &mut Default::default(), &scope, query);
+    assert_eq!(
+        hits.iter()
+            .map(|(hit, _)| rerank::key(hit))
+            .collect::<Vec<_>>(),
+        ["compartment:42"]
+    );
+    let hint = super::super::build_hint(hits, 0.1, query, 0).unwrap();
+    assert!(
+        hint.contains("Garden")
+            && !hint.contains("Hawthorn")
+            && !hint.contains("Already in your history above:"),
+        "{hint}"
+    );
 }
 
 fn found(conn: &Connection) -> Vec<String> {
@@ -243,7 +366,9 @@ fn summary_dates_ignore_timed_rows_from_outside_the_storage_harness() {
         from: 4500,
         to: 5500,
     });
-    assert!(search(&conn, &scope, Some(&storage), "hawthorn", dates, 10).is_empty());
+    assert!(search(&conn, &scope, Some(&storage), "hawthorn", dates, 10)
+        .hits
+        .is_empty());
     conn.execute(
         "UPDATE message_history_source SET harness='previous' WHERE session_id='main'",
         [],
@@ -251,7 +376,10 @@ fn summary_dates_ignore_timed_rows_from_outside_the_storage_harness() {
     .unwrap();
     let own = search(&conn, &scope, Some(&storage), "hawthorn", dates, 10);
     assert_eq!(
-        own.iter().map(|hit| hit.compartment_id).collect::<Vec<_>>(),
+        own.hits
+            .iter()
+            .map(|hit| hit.compartment_id)
+            .collect::<Vec<_>>(),
         [41]
     );
 }
@@ -535,7 +663,7 @@ fn many_messages_of_one_summary_lift_it_once() {
             score: 1.0 - rank as f64 / 10.0,
         })
         .collect();
-    let ranked = super::super::fuse_history(messages, &words, Vec::new(), 10);
+    let ranked = super::super::fuse_history(messages, &words.hits, Vec::new(), 10);
     assert_eq!(
         ranked.iter().map(rerank::key).collect::<Vec<_>>(),
         ["compartment:41", "compartment:42"]
@@ -570,12 +698,11 @@ fn summary_query_drives_from_fts_to_compartment_primary_key() {
                 "mock",
                 "main",
                 "commonword",
-                "[]",
+                25,
                 "main",
                 30,
                 1000,
                 9000,
-                25,
                 "mock",
             ],
             |row| row.get(3),
@@ -659,6 +786,7 @@ fn passages_are_added_only_where_no_message_speaks_and_the_text_is_readable() {
             start: 1,
             end: 9,
             window: (1, 9),
+            message_window: false,
             score: 0.5,
             match_type: "semantic",
             snippet: snippet.map(str::to_owned),

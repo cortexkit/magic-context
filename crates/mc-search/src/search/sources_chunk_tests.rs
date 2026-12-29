@@ -692,13 +692,22 @@ fn search_chunks_collecting_reference(
     if limit == 0 {
         return Vec::new();
     }
-    type Row = (i64, String, i64, i64, Vec<u8>, (i64, i64), Option<String>);
+    type Row = (
+        i64,
+        String,
+        i64,
+        i64,
+        Vec<u8>,
+        (i64, i64),
+        Option<String>,
+        i64,
+    );
     let read = || -> rusqlite::Result<Vec<Row>> {
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
                     e.vector, e.start_ordinal, e.end_ordinal,
                     CASE WHEN c.start_message=0 AND c.end_message=0
-                         THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
+                          THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END, e.window_index
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                WHERE e.session_id = ?1 AND e.project_path = ?2 AND e.model_id = ?3
@@ -723,6 +732,7 @@ fn search_chunks_collecting_reference(
                     row.get(4)?,
                     (row.get(5)?, row.get(6)?),
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )?;
@@ -749,7 +759,7 @@ fn search_chunks_collecting_reference(
     } else {
         BTreeMap::new()
     };
-    for (id, title, start, end, blob, window, snippet) in read().unwrap_or_default() {
+    for (id, title, start, end, blob, window, snippet, index) in read().unwrap_or_default() {
         if end > cutoff {
             continue;
         }
@@ -779,6 +789,7 @@ fn search_chunks_collecting_reference(
                     start,
                     end,
                     window,
+                    message_window: index != crate::chunk_embedding::SUMMARY_WINDOW as i64,
                     score,
                     match_type: "semantic",
                     snippet,

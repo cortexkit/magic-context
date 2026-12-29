@@ -246,6 +246,36 @@ pub fn quote_fts_term(term: &str) -> String {
     format!("\"{}\"", crate::cjk::cjk_split(term).replace('"', "\"\""))
 }
 
+/// A whole-query literal, not a quoted term embedded in a larger query.
+pub(super) fn quoted_query(query: &str) -> Option<&str> {
+    let query = query.trim();
+    let quote = query
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '"' | '\'' | '`'))?;
+    let body = query.strip_prefix(quote)?.strip_suffix(quote)?;
+    let mut chars = body.chars().peekable();
+    let mut previous: Option<char> = None;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            // An apostrophe in a contraction does not end a single-quoted query.
+            let apostrophe = quote == '\''
+                && previous.is_some_and(char::is_alphanumeric)
+                && chars.peek().is_some_and(|next| next.is_alphanumeric());
+            if !apostrophe {
+                return None;
+            }
+        }
+        previous = Some(ch);
+    }
+    (!escaped && !body.is_empty()).then_some(body)
+}
+
 fn word_regex() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     regex(&CELL, r"[\p{L}\p{N}_]+")

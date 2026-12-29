@@ -31,6 +31,7 @@ fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
                     start: id,
                     end: id,
                     window: (id, id),
+                    message_window: false,
                     score: 1.0 / id as f64,
                     match_type: "lexical",
                     snippet: (id > 1).then(|| content.clone()),
@@ -46,6 +47,7 @@ fn search_admits_whole_ranked_hits_before_byte_and_line_caps() {
                 texts: vec![],
                 limit: 3,
                 diagnostics: Diagnostics::default(),
+                stretches: Default::default(),
             },
         );
         let result = ToolResult::new(vec![ContentPart::text(&answer)]);

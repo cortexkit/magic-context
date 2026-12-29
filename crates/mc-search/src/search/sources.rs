@@ -1283,6 +1283,8 @@ pub struct ChunkHit {
     pub end: i64,
     /// Ordinal bounds of the window whose vector matched, within the summary.
     pub window: (i64, i64),
+    /// The matched vector came from raw messages, not the summary's own text.
+    pub(super) message_window: bool,
     pub score: f64,
     pub match_type: &'static str,
     /// The best message hit in the covered range. Without one, the passage of
@@ -1355,8 +1357,9 @@ pub(super) fn search_chunks_in_chat(
     limit: usize,
     dates: Option<DateRange>,
     semantic: Semantic<'_>,
-) -> Vec<ChunkHit> {
-    search_chunks_scoped(
+    report_visible: bool,
+) -> super::summary_words::SummaryRanks {
+    search_chunks_ranked(
         conn,
         ChunkSession {
             id: scope.session,
@@ -1372,6 +1375,7 @@ pub(super) fn search_chunks_in_chat(
         scope.cutoff,
         dates,
         semantic,
+        report_visible && !scope.visible_summaries.is_empty(),
     )
 }
 
@@ -1450,8 +1454,26 @@ fn search_chunks_scoped(
     dates: Option<DateRange>,
     semantic: Semantic<'_>,
 ) -> Vec<ChunkHit> {
+    search_chunks_ranked(
+        conn, session, project, limit, cutoff, dates, semantic, false,
+    )
+    .hits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_chunks_ranked(
+    conn: &Connection,
+    session: ChunkSession<'_>,
+    project: &str,
+    limit: usize,
+    cutoff: i64,
+    dates: Option<DateRange>,
+    semantic: Semantic<'_>,
+    report_visible: bool,
+) -> super::summary_words::SummaryRanks {
+    use super::summary_words::SummaryRanks;
     if limit == 0 {
-        return Vec::new();
+        return SummaryRanks::default();
     }
     let mut norm = 0.0;
     for &value in semantic.vector {
@@ -1477,8 +1499,10 @@ fn search_chunks_scoped(
         VectorBlob,
         (i64, i64),
         Option<String>,
+        bool,
+        bool,
     );
-    let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
+    let read = || -> rusqlite::Result<_> {
         // A time from a row the indexer has marked out of date can belong to
         // another message, so a dated search ends before the first such row.
         let through = match session.stored.filter(|_| dates.is_some()) {
@@ -1501,12 +1525,15 @@ fn search_chunks_scoped(
                     e.vector, e.start_ordinal, e.end_ordinal,
                     CASE WHEN c.start_message=0 AND c.end_message=0
                                AND COALESCE(c.start_message_id,'')='' AND COALESCE(c.end_message_id,'')=''
-                         THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END
+                          THEN COALESCE(NULLIF(trim(c.p1),''),c.content) END,
+                     e.window_index = {summary_window} AND ?12
+                         AND c.sequence IN (SELECT value FROM json_each(?11)),
+                     e.window_index <> {summary_window}
                FROM compartment_chunk_embeddings e
                JOIN compartments c ON c.id = e.compartment_id
                WHERE e.session_id = ?1 AND +e.project_path = ?2 AND e.model_id = ?3
                  AND (?10 IS NULL OR (e.harness = ?10 AND c.harness = ?10 AND c.session_id = ?1))
-                 AND (e.window_index <> {summary_window} OR ?11 IS NULL
+                  AND (e.window_index <> {summary_window} OR ?11 IS NULL OR ?12
                       OR c.sequence NOT IN (SELECT value FROM json_each(?11)))
                  AND (?4 = 0 OR (e.session_id = c.session_id AND e.harness = c.harness AND EXISTS (
                        SELECT 1 FROM session_projects p WHERE p.session_id = c.session_id
@@ -1532,6 +1559,7 @@ fn search_chunks_scoped(
                 (!session.visible_summaries.is_empty())
                     .then(|| serde_json::to_string(session.visible_summaries)
                         .expect("summary sequences serialize")),
+                report_visible,
             ],
             |row| -> rusqlite::Result<Row> {
                 Ok((
@@ -1542,20 +1570,27 @@ fn search_chunks_scoped(
                     row.get(4)?,
                     (row.get(5)?, row.get(6)?),
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )?;
         // A session's vector blobs can total hundreds of megabytes. Score each
         // row as SQLite reads it and keep only the best hit for each summary.
         let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
+        let mut visible: BTreeMap<i64, ChunkHit> = BTreeMap::new();
         for row in rows {
-            let (id, title, start, end, blob, window, snippet) = row?;
+            let (id, title, start, end, blob, window, snippet, shown, message_window) = row?;
             let score = score_blob(blob.as_ref());
             if score <= 0.0 {
                 continue;
             }
-            if best.get(&id).is_none_or(|existing| score > existing.score) {
-                best.insert(
+            let target = if shown { &mut visible } else { &mut best };
+            if target
+                .get(&id)
+                .is_none_or(|existing| score > existing.score)
+            {
+                target.insert(
                     id,
                     ChunkHit {
                         compartment_id: id,
@@ -1563,6 +1598,7 @@ fn search_chunks_scoped(
                         start,
                         end,
                         window,
+                        message_window,
                         score,
                         match_type: "semantic",
                         snippet,
@@ -1570,23 +1606,48 @@ fn search_chunks_scoped(
                 );
             }
         }
-        Ok(best)
+        Ok((best, visible))
     };
     // A failed read gives no hits, even if earlier rows scored successfully.
-    let mut hits: Vec<ChunkHit> = read().unwrap_or_default().into_values().collect();
-    hits.sort_by(|left, right| {
+    let (best, visible) = read().unwrap_or_default();
+    let compare = |left: &ChunkHit, right: &ChunkHit| {
         right
             .score
             .partial_cmp(&left.score)
             .unwrap_or(Ordering::Equal)
             .then_with(|| session.tie.map_or(Ordering::Equal, |tie| tie(left, right)))
             .then(left.start.cmp(&right.start))
-    });
+            .then(left.compartment_id.cmp(&right.compartment_id))
+    };
+    let mut hits: Vec<_> = best.into_values().collect();
+    hits.sort_by(compare);
     hits.truncate(limit);
+    let unfiltered = (!visible.is_empty()).then(|| {
+        let mut all: BTreeMap<_, _> = hits
+            .iter()
+            .map(|hit| (hit.compartment_id, hit.clone()))
+            .collect();
+        for (&id, hit) in &visible {
+            if all.get(&id).is_none_or(|hidden| hit.score > hidden.score) {
+                all.insert(id, hit.clone());
+            }
+        }
+        let mut all: Vec<_> = all.into_values().collect();
+        all.sort_by(compare);
+        all.truncate(limit);
+        for hit in &mut all {
+            hit.score *= SINGLE_SOURCE_PENALTY;
+        }
+        all
+    });
     for hit in &mut hits {
         hit.score *= SINGLE_SOURCE_PENALTY;
     }
-    hits
+    SummaryRanks {
+        hits,
+        unfiltered,
+        visible: visible.into_keys().collect(),
+    }
 }
 
 /// Add one to each memory's retrieval count: a search the agent asked for

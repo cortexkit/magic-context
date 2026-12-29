@@ -1,6 +1,6 @@
 //! Lexical history hits sourced from summaries, not from their messages.
 
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use rusqlite::{params, Connection};
 
@@ -40,19 +40,34 @@ fn query_sql() -> String {
     let chat = schema::SCOPE.replace("%h", "?1").replace("%s", "?2");
     let body = schema::body("c");
     let clean_slate = crate::preset::HistorySource::is_clean_slate("c");
-    let overlap = date_overlap("?10");
+    let overlap = date_overlap("?9");
     format!(
         "SELECT c.id, c.title, c.start_message, c.end_message,
-                CASE WHEN c.start_message=0 AND c.end_message=0 THEN {body} END
+                CASE WHEN c.start_message=0 AND c.end_message=0 THEN {body} END,
+                c.sequence
            FROM compartments_fts
           CROSS JOIN compartments c ON c.id = compartments_fts.rowid
           WHERE compartments_fts MATCH ('chat : ' || {chat} || ' AND {{title body}} : (' || ?3 || ')')
             AND c.harness = ?1 AND c.session_id = ?2 AND NOT {clean_slate}
-            AND c.sequence NOT IN (SELECT value FROM json_each(?4))
             AND c.end_message <= ?6
             AND {overlap}
-          ORDER BY bm25(compartments_fts, 1.0, 1.0, 0.0), c.start_message, c.id LIMIT ?9",
+          ORDER BY bm25(compartments_fts, 1.0, 1.0, 0.0), c.start_message, c.id LIMIT ?4",
     )
+}
+
+/// Rank with visibility applied for results and, only when it differs, with
+/// visibility ignored for deciding whether the reply should name a summary.
+#[derive(Default)]
+pub(super) struct SummaryRanks {
+    pub(super) hits: Vec<ChunkHit>,
+    pub(super) unfiltered: Option<Vec<ChunkHit>>,
+    pub(super) visible: BTreeSet<i64>,
+}
+
+impl SummaryRanks {
+    pub(super) fn all(&self) -> &[ChunkHit] {
+        self.unfiltered.as_deref().unwrap_or(&self.hits)
+    }
 }
 
 pub(super) fn search(
@@ -62,61 +77,77 @@ pub(super) fn search(
     query: &str,
     dates: Option<DateRange>,
     limit: usize,
-) -> Vec<ChunkHit> {
-    let run = || -> rusqlite::Result<Vec<ChunkHit>> {
+) -> SummaryRanks {
+    let run = || -> rusqlite::Result<SummaryRanks> {
         let through = match name.filter(|_| dates.is_some()) {
             Some(name) => crate::storage_name::rows_through(conn, name)?,
             None => i64::MAX,
         };
-        let visible =
-            serde_json::to_string(&scope.visible_summaries).expect("summary sequences serialize");
+        let visible: BTreeSet<_> = scope.visible_summaries.iter().copied().collect();
         let mut stmt = conn.prepare_cached(statement())?;
-        let mut read = |terms: String| -> rusqlite::Result<Vec<ChunkHit>> {
+        let mut read = |terms: String| -> rusqlite::Result<SummaryRanks> {
             if terms.is_empty() {
-                return Ok(Vec::new());
+                return Ok(SummaryRanks::default());
             }
-            let rows = stmt.query_map(
-                params![
-                    scope.harness,
-                    scope.session,
-                    terms,
-                    visible,
-                    name.map(StorageName::id),
-                    scope.cutoff.min(through),
-                    dates.map(|d| d.from),
-                    dates.map(|d| d.to),
-                    limit as i64,
-                    name.map(StorageName::harness),
-                ],
-                |row| {
-                    let start = row.get(2)?;
-                    let end = row.get(3)?;
-                    Ok(ChunkHit {
-                        compartment_id: row.get(0)?,
-                        title: row.get(1)?,
-                        start,
-                        end,
-                        window: (start, end),
-                        score: 0.0,
-                        match_type: "fts",
-                        snippet: row.get(4)?,
-                    })
-                },
-            )?;
-            rows.enumerate()
-                .map(|(rank, row)| {
-                    let mut hit = row?;
-                    hit.score = 1.0 / (rank as f64 + 1.0);
-                    Ok(hit)
-                })
-                .collect()
+            let mut rows = stmt.query(params![
+                scope.harness,
+                scope.session,
+                terms,
+                limit.saturating_add(visible.len()) as i64,
+                name.map(StorageName::id),
+                scope.cutoff.min(through),
+                dates.map(|d| d.from),
+                dates.map(|d| d.to),
+                name.map(StorageName::harness),
+            ])?;
+            let mut ranked = SummaryRanks::default();
+            while ranked.hits.len() < limit {
+                let Some(row) = rows.next()? else { break };
+                let start = row.get(2)?;
+                let end = row.get(3)?;
+                let hit = ChunkHit {
+                    compartment_id: row.get(0)?,
+                    title: row.get(1)?,
+                    start,
+                    end,
+                    window: (start, end),
+                    message_window: false,
+                    score: 1.0 / (ranked.hits.len() as f64 + 1.0),
+                    match_type: "fts",
+                    snippet: row.get(4)?,
+                };
+                let shown = visible.contains(&row.get::<_, i64>(5)?);
+                if shown {
+                    ranked.visible.insert(hit.compartment_id);
+                    ranked.unfiltered.get_or_insert_with(|| ranked.hits.clone());
+                }
+                if let Some(all) = &mut ranked.unfiltered {
+                    if all.len() < limit {
+                        let score = 1.0 / (all.len() as f64 + 1.0);
+                        all.push(ChunkHit {
+                            score,
+                            ..hit.clone()
+                        });
+                    }
+                }
+                if !shown {
+                    ranked.hits.push(hit);
+                }
+            }
+            Ok(ranked)
         };
-        let strict = read(text::sanitize_fts_query(query))?;
-        if strict.is_empty() {
-            read(text::relaxed_fts_query(query))
-        } else {
-            Ok(strict)
+        let mut strict = read(text::sanitize_fts_query(query))?;
+        if strict.hits.is_empty() {
+            let relaxed = read(text::relaxed_fts_query(query))?;
+            // A visible strict match still wins in the counterfactual, but
+            // must not prevent the real lane from trying the relaxed query.
+            if strict.unfiltered.is_some() {
+                strict.hits = relaxed.hits;
+            } else {
+                return Ok(relaxed);
+            }
         }
+        Ok(strict)
     };
     run().unwrap_or_default()
 }

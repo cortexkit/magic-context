@@ -18,6 +18,7 @@ pub mod rerank;
 pub mod retired_text;
 pub mod sources;
 pub mod stop;
+mod stretches;
 mod summary_words;
 pub mod text;
 
@@ -253,6 +254,7 @@ struct Diagnostics {
     /// Memories the search found that the head already shows, by id, with
     /// the level whose block shows each.
     suppressed_visible: Vec<(i64, MemoryLevel)>,
+    visible_history: Vec<ChunkHit>,
     live_message_matches: u64,
     visibility_from_view: bool,
     no_git_repository: bool,
@@ -592,18 +594,47 @@ fn format_results(
 ) -> (String, usize) {
     let lines = diagnostic_lines(hits, diagnostics);
     let unreadable = diagnostics.unreadable_messages.as_deref();
+    let history = |shown: &[Hit]| {
+        use std::fmt::Write as _;
+        let mut lines = String::new();
+        for summary in &diagnostics.visible_history {
+            if shown.iter().any(|hit| match hit {
+                Hit::Message(message) => (summary.start..=summary.end).contains(&message.number),
+                Hit::Chunk(chunk) => chunk.compartment_id == summary.compartment_id,
+                _ => false,
+            }) {
+                continue;
+            }
+            let title = text::preview_within(&text::collapse_whitespace(&summary.title), 160);
+            if summary.detached() {
+                let _ = write!(lines, "\n\nAlready in your history above: \"{title}\".");
+            } else {
+                let (start, end) = (summary.start, summary.end);
+                let _ = write!(lines, "\n\nAlready in your history above: {start}-{end} \"{title}\"; ctx_expand(start={start}, end={end}) opens the messages behind it.");
+            }
+        }
+        lines
+    };
     if hits.is_empty() {
-        if !lines.is_empty() || unreadable.is_some() {
+        if !lines.is_empty() || unreadable.is_some() || !diagnostics.visible_history.is_empty() {
+            let history = history(&[]);
             let render = |query: &str| {
                 let remarks = unreadable
                     .into_iter()
                     .chain(lines.iter().map(String::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
-                format!("No hidden results found for \"{query}\".\n\n{remarks}{notices}")
+                let details = if remarks.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{remarks}")
+                };
+                format!("No hidden results found for \"{query}\".{details}{notices}{history}")
             };
             let page = render(query);
-            let page = if unreadable.is_some() && !crate::tool_output::fits(&page) {
+            let page = if (unreadable.is_some() || !history.is_empty())
+                && !crate::tool_output::fits(&page)
+            {
                 render(&text::preview(query))
             } else {
                 page
@@ -642,10 +673,11 @@ fn format_results(
             parts.push(&continuation);
         }
         format!(
-            "Found {} result{} for \"{query}\":\n\n{}{notices}",
+            "Found {} result{} for \"{query}\":\n\n{}{notices}{}",
             hits.len(),
             if hits.len() == 1 { "" } else { "s" },
-            parts.join("\n\n")
+            parts.join("\n\n"),
+            history(shown),
         )
     };
     for count in (1..=hits.len()).rev() {
@@ -1024,7 +1056,7 @@ pub struct MessageWords {
     live_message_matches: u64,
     found: Vec<MessageHit>,
     deeper: Vec<MessageHit>,
-    summaries: Vec<ChunkHit>,
+    summaries: summary_words::SummaryRanks,
 }
 
 /// Resolve the optional word read after the other lanes have run. `None`
@@ -1198,7 +1230,7 @@ fn read_words(
         go_on()?;
         hits
     } else {
-        Vec::new()
+        summary_words::SummaryRanks::default()
     };
     Ok(MessageWords {
         name,
@@ -1312,7 +1344,7 @@ fn collect(
             conn, coverage, scope, &wanted, name, explicit, reranked, stamps, &go_on,
         )
     };
-    let mut fused_history = Vec::new();
+    let mut history = HistoryRanking::default();
     let mut deferred = None;
     if active("message") {
         let name = message_name(conn, coverage, scope)?;
@@ -1337,15 +1369,16 @@ fn collect(
                     lane_tier,
                     dates,
                     semantic,
+                    explicit,
                 );
                 stamps.mark("message_vector");
                 chunks
             }
-            _ => Vec::new(),
+            _ => summary_words::SummaryRanks::default(),
         };
         go_on()?;
         if let Some(words) = words {
-            fused_history = add_history(
+            history = add_history(
                 &mut hits,
                 diagnostics,
                 lanes.as_deref_mut(),
@@ -1405,7 +1438,7 @@ fn collect(
             Some(words) if words.reranked == reranked && words.name == name => words,
             _ => load_words(coverage, name, stamps)?,
         };
-        fused_history = add_history(
+        history = add_history(
             &mut hits,
             diagnostics,
             lanes,
@@ -1416,19 +1449,69 @@ fn collect(
             tier,
         );
     }
+
+    if let Some(ShadowHistory {
+        hits: with_visible,
+        visible,
+        ordered,
+    }) = history.with_visible
+    {
+        let mut shadow: Vec<_> = hits
+            .iter()
+            .filter(|hit| !history_hit(hit))
+            .cloned()
+            .collect();
+        if ordered {
+            shadow.extend(with_visible.iter().cloned());
+            rank_local(&mut shadow, with_visible);
+        } else {
+            shadow.extend(with_visible);
+            rank_local(&mut shadow, Vec::new());
+        }
+        diagnostics.visible_history = shadow
+            .into_iter()
+            .take(3)
+            .filter_map(|hit| match hit {
+                Hit::Chunk(chunk) if visible.contains(&chunk.compartment_id) => Some(chunk),
+                _ => None,
+            })
+            .collect();
+    }
+    rank_local(&mut hits, history.ordered);
+    if !explicit {
+        hits.truncate(limit);
+    }
+    Ok(hits)
+}
+
+fn history_hit(hit: &Hit) -> bool {
+    matches!(hit, Hit::Message(_) | Hit::Chunk(_))
+}
+
+fn rank_local(hits: &mut [Hit], fused_history: Vec<Hit>) {
     hits.sort_by(compare);
     // Keep the cross-source slots chosen by the boosted scores, but rank the
     // history results in those slots by their three lanes' reciprocal ranks.
     if !fused_history.is_empty() {
         let mut history = fused_history.into_iter();
-        for hit in &mut hits {
-            if matches!(hit, Hit::Message(_) | Hit::Chunk(_)) {
+        for hit in hits {
+            if history_hit(hit) {
                 *hit = history.next().expect("one ranked hit per history slot");
             }
         }
     }
-    hits.truncate(limit);
-    Ok(hits)
+}
+
+#[derive(Default)]
+struct HistoryRanking {
+    ordered: Vec<Hit>,
+    with_visible: Option<ShadowHistory>,
+}
+
+struct ShadowHistory {
+    hits: Vec<Hit>,
+    visible: BTreeSet<i64>,
+    ordered: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1437,11 +1520,11 @@ fn add_history(
     diagnostics: &mut Diagnostics,
     lanes: Option<&mut rerank::Lanes>,
     words: MessageWords,
-    chunks: Vec<ChunkHit>,
+    chunks: summary_words::SummaryRanks,
     scope: &Scope,
     explicit: bool,
     tier: usize,
-) -> Vec<Hit> {
+) -> HistoryRanking {
     if explicit {
         diagnostics.live_message_matches = words.live_message_matches;
         diagnostics.visibility_from_view = scope.visible_messages.is_some();
@@ -1454,6 +1537,7 @@ fn add_history(
             .map(Hit::Message)
             .collect();
         lanes.chunk_vector = chunks
+            .hits
             .iter()
             .take(rerank::LANE_LIMIT)
             .cloned()
@@ -1461,19 +1545,44 @@ fn add_history(
             .collect();
         lanes.chunk_fts = words
             .summaries
+            .hits
             .iter()
             .take(rerank::LANE_LIMIT)
             .cloned()
             .map(Hit::Chunk)
             .collect();
     }
-    let history = fuse_history(words.found, &words.summaries, chunks, tier);
-    if words.summaries.is_empty() {
+    let with_visible =
+        (words.summaries.unfiltered.is_some() || chunks.unfiltered.is_some()).then(|| {
+            let ranked = fuse_history(
+                words.found.clone(),
+                words.summaries.all(),
+                chunks.all().to_vec(),
+                tier,
+            );
+            let visible = words
+                .summaries
+                .visible
+                .union(&chunks.visible)
+                .copied()
+                .collect();
+            ShadowHistory {
+                hits: ranked,
+                visible,
+                ordered: !words.summaries.all().is_empty(),
+            }
+        });
+    let history = fuse_history(words.found, &words.summaries.hits, chunks.hits, tier);
+    let ordered = if words.summaries.hits.is_empty() {
         hits.extend(history);
         Vec::new()
     } else {
         hits.extend(history.iter().cloned());
         history
+    };
+    HistoryRanking {
+        ordered,
+        with_visible,
     }
 }
 
@@ -1486,6 +1595,7 @@ pub struct Prepared {
     texts: Vec<String>,
     limit: usize,
     diagnostics: Diagnostics,
+    stretches: stretches::Stretches,
 }
 
 impl Prepared {
@@ -1504,7 +1614,9 @@ impl Prepared {
     /// unscored tail in fused order, cut to the search's limit.
     pub fn reorder(&mut self, scores: &[f64]) {
         if !scores.is_empty() && scores.len() <= self.pool.len() {
-            self.hits = rerank::order(std::mem::take(&mut self.pool), scores, self.limit);
+            let depth = self.pool.len();
+            let ranked = rerank::order(std::mem::take(&mut self.pool), scores, depth);
+            self.hits = self.stretches.select(ranked, self.limit);
         }
     }
 
@@ -1550,7 +1662,7 @@ pub fn prepare_stamped(
     let request = parse(input)?;
     let mut diagnostics = Diagnostics::default();
     let mut lanes = pool.map(|_| rerank::Lanes::default());
-    let mut hits = collect(
+    let hits = collect(
         conn,
         coverage,
         scope,
@@ -1592,6 +1704,8 @@ pub fn prepare_stamped(
     if pool.is_some() {
         stamps.mark("candidates");
     }
+    let stretches = stretches::Stretches::for_results(conn, scope, &request, &hits, &candidates);
+    let mut hits = stretches.select(hits, request.limit());
     for found in [&mut hits, &mut candidates] {
         summary_words::add_passages(conn, scope.session, request.query, found);
     }
@@ -1600,8 +1714,9 @@ pub fn prepare_stamped(
         hits,
         pool: candidates,
         texts,
-        limit: request.tool_limit.clamp(1, MAX_LIMIT),
+        limit: request.limit(),
         diagnostics,
+        stretches,
     })
 }
 
@@ -1874,6 +1989,7 @@ mod tests {
             start,
             end: start,
             window: (start, start),
+            message_window: false,
             score,
             match_type: "lexical",
             snippet: None,

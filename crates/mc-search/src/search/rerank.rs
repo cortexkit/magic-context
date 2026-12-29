@@ -53,22 +53,21 @@ pub const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
 const DOCUMENT_BYTES: usize = 1024;
 const RRF_K: f64 = 60.0;
 
-/// Same rule as the 0.49 plugin's `isProseQuery`, extended to yes/no
-/// questions: questions, including yes/no questions, are reranked with
-/// at least three plain words even when they cite a path or symbol. Descriptive
-/// phrases need four words, at least three plain, and no path or code symbols.
-/// Quoted strings and error lines keep their ordinary ranking.
+/// In a sentence, punctuation and code references do not outweigh six plain
+/// words when those words make up at least half of the query. Shorter phrases
+/// keep the stricter question and symbol checks to distinguish them from code.
 pub fn is_prose_query(query: &str) -> bool {
     use std::sync::OnceLock;
-    static PATTERNS: OnceLock<[regex::Regex; 6]> = OnceLock::new();
-    let [special, error_start, error_line, plain_word, question, symbols] =
+    static PATTERNS: OnceLock<[regex::Regex; 7]> = OnceLock::new();
+    let [special, error_start, error_line, label, plain_word, question, symbols] =
         PATTERNS.get_or_init(|| {
             [
                 regex::Regex::new(r#"[\n;]|^["'`]|["'`]$"#),
                 regex::Regex::new(
                     r"(?i)^(?:error\b|cannot\b|failed\b|panic\b|traceback\b|assertion\b|SQLITE_|TypeError\b|ReferenceError\b|SyntaxError\b)",
                 ),
-                regex::Regex::new(r"\b(?:[A-Z][A-Z_]+:|\w*(?:Error|Exception):)|\bat\s+\S+\s*\("),
+                regex::Regex::new(r"\b\w*(?:Error|Exception):|\bat\s+\S+\s*\("),
+                regex::Regex::new(r"\b[A-Z][A-Z_]+:"),
                 regex::Regex::new(r"^[a-zA-Z]+(?:['’-][a-zA-Z]+)*$"),
                 regex::Regex::new(r"(?i)^(?:how|why|what|where|when|which|who|is|are|was|were|do|does|did|has|have|had|can|could|should|will|would)\b"),
                 regex::Regex::new(r"[\\/]|::|="),
@@ -77,7 +76,8 @@ pub fn is_prose_query(query: &str) -> bool {
         });
     let text = query.trim();
     if text.is_empty()
-        || special.is_match(text)
+        || query.contains(['\n', '\r'])
+        || super::text::quoted_query(text).is_some()
         || error_start.is_match(text)
         || error_line.is_match(text)
     {
@@ -86,6 +86,16 @@ pub fn is_prose_query(query: &str) -> bool {
     let stripped = text.strip_suffix(['?', '!', '.']).unwrap_or(text);
     let words: Vec<&str> = stripped.split_whitespace().collect();
     if words.len() < 3 {
+        return false;
+    }
+    let sentence_words = words
+        .iter()
+        .filter(|word| plain_word.is_match(word.trim_end_matches([',', ';', '.', '?', '!'])))
+        .count();
+    if sentence_words >= 6 {
+        return sentence_words >= words.len() - sentence_words;
+    }
+    if special.is_match(text) || label.is_match(text) {
         return false;
     }
     let plain = words
@@ -1362,6 +1372,7 @@ mod tests {
             window: (start, end),
             score: 0.5,
             match_type: "semantic",
+            message_window: true,
             snippet: None,
         })
     }
@@ -1494,6 +1505,87 @@ mod tests {
         ] {
             assert!(!is_prose_query(not), "{not}");
         }
+    }
+
+    #[test]
+    fn prose_sentence_with_a_semicolon() {
+        assert!(is_prose_query("The window closes; the bell rings"));
+    }
+
+    #[test]
+    fn prose_sentence_with_a_slash() {
+        for reference in ["48/49", "bin/plant.sh", "garden/tools"] {
+            assert!(is_prose_query(&format!(
+                "The planting instructions in {reference} need to show where the bulbs go"
+            )));
+        }
+    }
+
+    #[test]
+    fn prose_sentence_with_an_uppercase_label() {
+        assert!(is_prose_query(
+            "GARDEN: which flowers will need the most shade in summer"
+        ));
+    }
+
+    #[test]
+    fn prose_sentence_with_an_assignment_or_namespace() {
+        for symbol in ["soil=dry", "Garden::Beds"] {
+            assert!(is_prose_query(&format!(
+                "The order of watering with {symbol} depends on which flowers were planted"
+            )));
+        }
+    }
+
+    #[test]
+    fn prose_sentence_needs_a_plain_word_majority_or_tie() {
+        assert!(is_prose_query("One two three four five six / / / / / /"));
+        assert!(!is_prose_query("One two three four five six / / / / / / /"));
+        assert!(!is_prose_query("One two three four five /"));
+    }
+
+    #[test]
+    fn prose_sentence_ignores_quotes_around_a_term_but_not_around_everything() {
+        assert!(is_prose_query(
+            "The team labels the southern flower bed `roses`"
+        ));
+        assert!(!is_prose_query(
+            "`The team labels the southern flower bed roses`"
+        ));
+        assert!(!is_prose_query(
+            "'We're putting new labels on every southern flower bed'"
+        ));
+        assert!(is_prose_query(
+            "\"spring\" is the time to plant bulbs but not \"roses\""
+        ));
+    }
+
+    #[test]
+    fn multiline_text_is_not_prose_even_with_many_plain_words() {
+        assert!(!is_prose_query(
+            "The team labels\nthe southern flower bed roses"
+        ));
+    }
+
+    #[test]
+    fn error_starts_are_not_prose_even_with_many_plain_words() {
+        assert!(!is_prose_query(
+            "Failed to plant the flowers in the southern bed"
+        ));
+    }
+
+    #[test]
+    fn stack_frames_are_not_prose_even_with_many_plain_words() {
+        assert!(!is_prose_query(
+            "The team plants the flowers at sow (garden:5) in the southern bed"
+        ));
+    }
+
+    #[test]
+    fn typed_errors_are_not_prose_even_with_many_plain_words() {
+        assert!(!is_prose_query(
+            "The team saw GardenError: the southern flower beds were dry"
+        ));
     }
 
     #[test]
