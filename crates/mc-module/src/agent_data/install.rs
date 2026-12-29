@@ -437,6 +437,7 @@ fn plan_steps(
         let derived = |name| matches!(name, "session_meta" | "session_meta_collection_revisions");
         for other in NOT_MOVED.iter().filter(|other| !derived(other.name)) {
             if let Install::DeletedOnOtherLineage(key, _) = other.install {
+                let before = steps.len();
                 deletes(
                     conn,
                     &mut steps,
@@ -444,6 +445,17 @@ fn plan_steps(
                     key.predicate(),
                     kept_under(other.name, key, &index, session, harness).as_slice(),
                 )?;
+                if other.name == "message_history_index" && steps.len() > before {
+                    // Delete the gap record in the same batch as the watermark:
+                    // its ranges belong to the transcript being discarded.
+                    steps.push(Step {
+                        phase: "agent_data/delete/message_history_index".into(),
+                        sql: "DELETE FROM schema_migrations_meta WHERE key=?1".into(),
+                        args: vec![SqlValue::Text(crate::metadata_keys::search_gaps::key(
+                            session,
+                        ))],
+                    });
+                }
             }
         }
         // The triggers write the metadata under the name on the deleted row,

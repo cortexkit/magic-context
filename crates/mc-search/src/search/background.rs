@@ -10,7 +10,7 @@ use cortexkit_role_compaction::read::{Cursor, Detail, Entry, SessionRef};
 use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::Notify;
 
-use crate::client::RunnerClient;
+use crate::client::{ClientError, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::reads::EntryReader;
 use crate::storage_name::storage_of;
@@ -22,6 +22,7 @@ const ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
 use super::messages::{end_stopped, read_hold, write_hold, write_name, WriteOutcome, LEFT_BEHIND};
 use mc_db::local_moves::LocalMoveHold;
+use mc_db::search_gaps::{self, Gap, Reason};
 
 #[derive(Debug)]
 enum Progress<T> {
@@ -92,6 +93,7 @@ struct Pending {
     warned_non_wal: bool,
     logged_move_hold: bool,
     activity: Activity,
+    setup_probes: usize,
 }
 
 #[derive(Default)]
@@ -364,7 +366,7 @@ impl Background {
                             continue;
                         }
                     };
-                    let (mut mark, generation, mut activity) = {
+                    let (mut mark, generation, mut activity, setup_probes) = {
                         let mut state = own.state.lock().unwrap();
                         while state.paused {
                             state = own.resumed.wait(state).unwrap();
@@ -382,6 +384,7 @@ impl Background {
                             pending.mark.take().expect("dirty search session"),
                             pending.generation,
                             std::mem::take(&mut pending.activity),
+                            std::mem::take(&mut pending.setup_probes),
                         )
                     };
                     #[cfg(any(test, feature = "test-support"))]
@@ -404,6 +407,7 @@ impl Background {
                                 &key,
                                 &mut mark,
                                 &mut activity,
+                                setup_probes,
                             ))
                         })
                     }));
@@ -458,6 +462,7 @@ impl Background {
                             // A notice can arrive while a batch owns the
                             // indexer. Its work belongs to the held name too.
                             pending.mark = None;
+                            pending.setup_probes = 0;
                             pending.error = None;
                             pending.activity = Activity::default();
                         }
@@ -507,6 +512,14 @@ impl Background {
     }
 
     pub fn mark(&self, key: &SessionRef, mark: Mark) {
+        self.enqueue(key, mark, false);
+    }
+
+    pub fn mark_setup(&self, key: &SessionRef, mark: Mark) {
+        self.enqueue(key, mark, true);
+    }
+
+    fn enqueue(&self, key: &SessionRef, mark: Mark, setup: bool) {
         let mut state = self.shared.state.lock().unwrap();
         if !state.sessions.contains_key(key) {
             state.serial = state.serial.wrapping_add(1);
@@ -520,6 +533,7 @@ impl Background {
             );
         }
         let p = state.sessions.get_mut(key).unwrap();
+        p.setup_probes += usize::from(setup);
         merge(&mut p.mark, mark);
         p.generation += 1;
         p.error = None;
@@ -627,6 +641,7 @@ async fn batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
+    setup_probes: usize,
 ) -> Result<Progress<bool>, BatchError> {
     // A chat that is being moved to another name, or has moved away, has a
     // move record in the store, and nothing may be indexed for it. Check
@@ -636,7 +651,7 @@ async fn batch<C: EntryReader>(
     if let Some(hold) = read_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
         return Ok(Progress::Stopped(hold));
     }
-    let progress = index_batch(client, conn, index, key, mark, activity).await?;
+    let progress = index_batch(client, conn, index, key, mark, activity, setup_probes).await?;
     if matches!(progress, Progress::Stopped(_)) {
         return Ok(progress);
     }
@@ -656,6 +671,7 @@ async fn index_batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
+    setup_probes: usize,
 ) -> Result<Progress<bool>, BatchError> {
     let _timing = crate::notice_cost_timing::span("search.background_batch");
     let mode: String = conn
@@ -668,6 +684,13 @@ async fn index_batch<C: EntryReader>(
         ));
     }
     let session = &key.session;
+    if setup_probes > 0 {
+        if let Some(first) = restored_gap(client, conn, key, mark.limits, setup_probes).await? {
+            // The rewind removes the gap record in the same commit that
+            // lowers the watermark, even if catch-up is interrupted.
+            mark.from = Some(mark.from.map_or(first, |from| from.min(first)));
+        }
+    }
     let dirty: u64 = conn
         .query_row(
             "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id=?1",
@@ -756,11 +779,25 @@ async fn index_batch<C: EntryReader>(
                 Detail::Compact,
             );
             request.max_bytes = Some(request.max_bytes.unwrap_or(PAGE_BYTES).min(PAGE_BYTES));
-            let page =
-                tokio::time::timeout(Duration::from_secs(10), client.read_entries(key, request))
-                    .await
-                    .map_err(|_| "search gap read timed out".to_owned())?
-                    .map_err(|e| e.to_string())?;
+            let page = match tokio::time::timeout(
+                Duration::from_secs(10),
+                client.read_entries(key, request),
+            )
+            .await
+            .map_err(|_| "search gap read timed out")?
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    let Some(gap) = lasting_gap(&error, next, newest) else {
+                        return Err(error.to_string().into());
+                    };
+                    match skip_gap(conn, key, gap)? {
+                        Progress::Indexed(()) => watermark = gap.through,
+                        Progress::Stopped(hold) => return Ok(Progress::Stopped(hold)),
+                    }
+                    continue;
+                }
+            };
             crate::reads::check_page(key, (watermark > 0).then_some(watermark), &page)
                 .map_err(|e| e.to_string())?;
             let actual_newest = page.head.newest.as_ref().map_or(0, |cursor| cursor.ordinal);
@@ -794,6 +831,73 @@ async fn index_batch<C: EntryReader>(
         watermark = updated;
     }
     Ok(Progress::Indexed(watermark < newest))
+}
+
+async fn restored_gap<C: EntryReader>(
+    client: &C,
+    conn: &Connection,
+    key: &SessionRef,
+    limits: crate::reads::Limits,
+    setup_probes: usize,
+) -> Result<Option<u64>, BatchError> {
+    let gaps = search_gaps::read(conn, &key.session).map_err(|e| e.to_string())?;
+    let Some(first) = gaps.first().map(|gap| gap.first).filter(|first| *first > 0) else {
+        return Ok(None);
+    };
+    let after = (first > 1).then_some(first - 1);
+    for _ in 0..setup_probes {
+        let request = limits.after(after, Some(1), Detail::Compact);
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_entries(key, request));
+        if let Ok(Ok(page)) = read.await {
+            if matches!(page.entries.as_slice(), [entry] if entry.ordinal == first) {
+                return Ok(Some(first));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn lasting_gap(error: &ClientError, next: u64, newest: u64) -> Option<Gap> {
+    if error.code.as_deref() != Some("sealed_part_unreadable") {
+        return None;
+    }
+    let detail = error.detail.as_ref()?;
+    let through = detail.get("through")?.as_u64()?;
+    if !(next..=newest).contains(&through) {
+        return None;
+    }
+    Some(Gap {
+        first: next,
+        through,
+        reason: Reason::lasting(detail.get("reason")?.as_str()?)?,
+    })
+}
+
+fn skip_gap(conn: &mut Connection, key: &SessionRef, gap: Gap) -> Result<Progress<()>, BatchError> {
+    use super::messages::{set_watermark, watermark};
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(BatchError::sqlite_write)?;
+    if let Err(hold) =
+        write_name(&tx, &key.harness, &key.session).map_err(BatchError::sqlite_write)?
+    {
+        end_stopped(tx, hold).map_err(BatchError::sqlite_write)?;
+        return Ok(Progress::Stopped(hold));
+    }
+    let last = watermark(&tx, &key.session).map_err(|e| e.to_string())?;
+    if last.max(0) as u64 != gap.first - 1 {
+        return Err("search index changed while reading a sealed part".into());
+    }
+    search_gaps::append(&tx, &key.session, gap).map_err(BatchError::sqlite_write)?;
+    let through =
+        mc_base::storage_values::bind_unsigned(gap.through).map_err(BatchError::sqlite_write)?;
+    set_watermark(&tx, &key.harness, &key.session, through).map_err(BatchError::sqlite_write)?;
+    tx.commit().map_err(BatchError::sqlite_write)?;
+    tracing::warn!(target: "mc_module::search::background", session = %key.session,
+        first = gap.first, through = gap.through, reason = gap.reason.code(),
+        "ck-mc: session: search indexing skipped an unreadable sealed part");
+    Ok(Progress::Indexed(()))
 }
 
 fn index_page(
@@ -852,6 +956,7 @@ fn truncate_chunk(
         }
     };
     tx.execute("INSERT INTO message_history_index (session_id,last_indexed_ordinal,dirty_floor_ordinal,updated_at,harness) VALUES (?1,0,?2,0,?3) ON CONFLICT(session_id) DO UPDATE SET last_indexed_ordinal=MIN(last_indexed_ordinal,excluded.dirty_floor_ordinal-1), dirty_floor_ordinal=excluded.dirty_floor_ordinal", params![key.session, from as i64, key.harness])?;
+    search_gaps::truncate(&tx, &key.session, from)?;
     let mut through = i64::MAX;
     // Imported text can have a map entry without a source record. Bound both
     // tables so that either kind of suffix takes multiple small commits.

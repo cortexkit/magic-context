@@ -572,7 +572,8 @@ pub fn content_hash(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
-/// The session's index watermark: every message up to it is indexed.
+/// The session's index watermark: all ordinals through it have been processed,
+/// but the ranges in `mc_db::search_gaps` may not have source rows.
 pub fn watermark(conn: &Connection, session: &str) -> rusqlite::Result<i64> {
     Ok(conn
         .query_row(
@@ -582,6 +583,17 @@ pub fn watermark(conn: &Connection, session: &str) -> rusqlite::Result<i64> {
         )
         .optional()?
         .unwrap_or(0))
+}
+
+fn indexed_corpus(conn: &Connection, session: &str, cutoff: i64) -> i64 {
+    let through = watermark(conn, session).unwrap_or(0).min(cutoff).max(0) as u64;
+    let skipped: u64 = mc_db::search_gaps::read(conn, session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|gap| gap.first <= through)
+        .map(|gap| gap.through.min(through) - gap.first + 1)
+        .sum();
+    through.saturating_sub(skipped) as i64
 }
 
 fn delete_from(
@@ -599,7 +611,7 @@ fn delete_from(
     Ok(mapped || legacy)
 }
 
-fn set_watermark(
+pub(super) fn set_watermark(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -659,12 +671,17 @@ fn reconcile_batches(
         return Ok(WriteOutcome::Stopped(LEFT_BEHIND));
     };
     let mark = watermark(conn, session)?.max(0) as u64;
+    let gaps = mc_db::search_gaps::read(conn, session)?;
     let mut changed = Vec::new();
     {
         let mut source = conn.prepare_cached(
             "SELECT message_id,source_version,normalized_content_hash,role FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
         )?;
         for entry in entries.iter().filter(|entry| entry.ordinal <= mark) {
+            let gap = gaps.partition_point(|gap| gap.through < entry.ordinal);
+            if gaps.get(gap).is_some_and(|gap| gap.first <= entry.ordinal) {
+                continue;
+            }
             let stored: Option<(String, String, String, String)> = source
                 .query_row(params![name.id(), entry.ordinal as i64], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1244,6 +1261,7 @@ fn index_batches(
                     continue;
                 }
                 index_changed |= delete_from(&tx, &name, number, &legacy)?;
+                mc_db::search_gaps::truncate(&tx, session, entry.ordinal)?;
             }
             index_changed |= insert(&tx, &name, &prepared)?;
             #[cfg(any(test, feature = "context-db-timing"))]
@@ -1366,6 +1384,7 @@ fn forget_with_generation(
     if watermark(&tx, session)? >= from_number {
         set_watermark(&tx, harness, session, from_number - 1)?;
     }
+    mc_db::search_gaps::truncate(&tx, session, from_ordinal)?;
     generation.commit(tx, changed)
 }
 
@@ -2243,7 +2262,7 @@ fn search_ranked(
         limits,
         within.cutoff,
         relaxed,
-        || watermark(conn, name.chat()).unwrap_or(0),
+        || indexed_corpus(conn, name.chat(), within.cutoff),
         |fts, counted| query_raw(conn, within, fts, (deepest, 0), counted),
     )
 }
@@ -2459,7 +2478,7 @@ pub(super) fn rank_each_chat(
                 &[wanted.limit],
                 cutoffs[index],
                 true,
-                || watermark(conn, name.chat()).unwrap_or(0),
+                || indexed_corpus(conn, name.chat(), cutoffs[index]),
                 |fts, _| of(fts, index).clone(),
             )
             .pop()

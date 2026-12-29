@@ -336,3 +336,36 @@ pub(super) fn hand_over(
     storage_name::clear(tx, source).map_err(text)?;
     storage_name::set(tx, target, &stored).map_err(text)
 }
+
+pub(super) fn first_search_gap(conn: &Connection, session: &str) -> Result<Option<i64>, String> {
+    mc_db::search_gaps::read(conn, session)
+        .and_then(|gaps| {
+            gaps.first()
+                .map(|gap| crate::store::bind_unsigned(gap.first))
+                .transpose()
+        })
+        .map_err(text)
+}
+
+/// A search gap records unreadable ordinals in this store. The destination
+/// keeps the readable prefix but must try its own reads of the suffix.
+pub(super) fn rewind_search_gap(
+    tx: &Connection,
+    source: &str,
+    target: (&str, &str),
+    floor: i64,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE message_history_index
+            SET last_indexed_ordinal=MIN(last_indexed_ordinal,?3-1),
+                dirty_floor_ordinal=MIN(COALESCE(NULLIF(dirty_floor_ordinal,0),?3),?3)
+          WHERE harness=?1 AND session_id=?2",
+        params![target.0, target.1, floor],
+    )
+    .map_err(text)?;
+    mc_db::search_gaps::clear(tx, source).map_err(text)?;
+    if source != target.1 {
+        mc_db::search_gaps::clear(tx, target.1).map_err(text)?;
+    }
+    Ok(())
+}

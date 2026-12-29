@@ -1375,6 +1375,19 @@ impl Numbering {
             .map_or(0, |entry| entry as i64)
     }
 
+    /// Begin catch-up at the first unreadable entry under the new numbering.
+    /// When it has no destination row of its own, keep only the prefix that
+    /// the move's position mapping can place before it.
+    pub(crate) fn search_gap_floor(&self, first: i64) -> i64 {
+        if self.closed_ordinal(first) {
+            return first;
+        }
+        self.at(first)
+            .and_then(|row| row.entry)
+            .or_else(|| self.merged.get(&first).copied())
+            .map_or_else(|| self.position(first - 1) + 1, |entry| entry as i64)
+    }
+
     pub(crate) fn stage_search_progress(
         &self,
         conn: &Connection,

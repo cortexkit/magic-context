@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 #[path = "move_stop_tests.rs"]
 mod move_stop_tests;
+#[cfg(test)]
+#[path = "search_gap_tests.rs"]
+mod search_gap_tests;
 
 type ReadRange = (Option<u64>, Option<u64>);
 
@@ -25,6 +28,8 @@ pub struct Fake {
     active: Arc<Mutex<std::collections::HashSet<SessionRef>>>,
     pub pause: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     pub started: Arc<Notify>,
+    #[cfg(test)]
+    sealed: Arc<Mutex<Vec<(std::ops::RangeInclusive<u64>, ClientError)>>>,
 }
 
 pub fn entries(count: u64, prefix: &str) -> Vec<Entry> {
@@ -106,6 +111,7 @@ pub async fn index_moved_window(
         key,
         &mut mark,
         &mut Activity::default(),
+        0,
     )
     .await;
     (
@@ -224,6 +230,7 @@ pub fn replace_move_test_suffix(conn: &mut Connection, key: &SessionRef, entries
             key,
             &mut mark,
             &mut Activity::default(),
+            0,
         ))
         .unwrap()
         .indexed();
@@ -270,6 +277,21 @@ impl RunnerClient for Fake {
             .push((after_ordinal, limit));
         if let Some(limit) = limit {
             assert!((1..=PAGE_ENTRIES).contains(&limit));
+        }
+        #[cfg(test)]
+        {
+            let after = after_ordinal.unwrap_or(0);
+            let end = limit.map_or(u64::MAX, |limit| after + limit);
+            if let Some((_, error)) = self
+                .sealed
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(range, _)| *range.start() <= end && *range.end() > after)
+            {
+                self.active.lock().unwrap().remove(key);
+                return Err(error.clone());
+            }
         }
         let all = self.entries.lock().unwrap();
         let page: Vec<_> = all
@@ -557,7 +579,8 @@ async fn runner_activity_uses_the_newest_entry_actually_indexed_in_the_batch() {
         &Default::default(),
         &f.key,
         &mut mark,
-        &mut activity
+        &mut activity,
+        0,
     )
     .await
     .unwrap()
@@ -582,6 +605,7 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
+        0,
     )
     .await
     .unwrap();
@@ -600,6 +624,7 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
+        0,
     )
     .await
     .unwrap();
@@ -675,6 +700,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
+        0,
     )
     .await
     .unwrap();
@@ -698,6 +724,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut mark,
         &mut activity,
+        0,
     )
     .await
     .unwrap();
@@ -722,6 +749,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &collision,
         &mut mark,
         &mut other,
+        0,
     )
     .await
     .unwrap();
@@ -1007,7 +1035,8 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &generation,
         &f.key,
         &mut mark,
-        &mut activity
+        &mut activity,
+        0,
     )
     .await
     .unwrap_err()
@@ -1021,7 +1050,8 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &generation,
         &f.key,
         &mut mark,
-        &mut activity
+        &mut activity,
+        0,
     )
     .await
     .unwrap()
@@ -1239,7 +1269,15 @@ pub fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
             .unwrap();
         for _ in 0..200 {
             let more = runtime
-                .block_on(batch(&client, conn, &index, key, &mut mark, &mut activity))
+                .block_on(batch(
+                    &client,
+                    conn,
+                    &index,
+                    key,
+                    &mut mark,
+                    &mut activity,
+                    0,
+                ))
                 .unwrap()
                 .indexed();
             if !more {

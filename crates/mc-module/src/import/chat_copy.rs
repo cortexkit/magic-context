@@ -145,6 +145,9 @@ pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Res
                 &sql,
                 params![target.session, target.harness, IMPORT_BATCH as i64],
             )?;
+            if *table == "message_history_index" && deleted > 0 {
+                mc_db::search_gaps::clear(&tx, &target.session)?;
+            }
             tx.commit()?;
             if deleted < IMPORT_BATCH {
                 break;

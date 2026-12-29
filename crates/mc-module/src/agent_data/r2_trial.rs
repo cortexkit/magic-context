@@ -107,6 +107,53 @@ const VECTOR: &str =
     VALUES (?1,?2,'project','pi',?3,?1,?1,'h','m',128,zeroblob(512),1) RETURNING id";
 
 #[test]
+fn replacing_the_transcript_discards_its_search_gaps_with_its_watermark() {
+    use mc_db::search_gaps::{self, Gap, Reason};
+
+    for (mode, retains_index) in [
+        (InstallMode::SameLineage, true),
+        (InstallMode::OtherLineage, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut live = crate::agent_data::source::connect(&path).unwrap();
+        let key =
+            cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "chat");
+        live.execute(SUMMARY, params![1, "chat"]).unwrap();
+        let outgoing = crate::agent_data::snapshot::read(&mut live, &key).unwrap();
+        let incoming = crate::agent_data::snapshot::decode(&outgoing.bytes).unwrap();
+        let tx = live.transaction().unwrap();
+        tx.execute("INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at) VALUES ('chat','pi',2,0)", []).unwrap();
+        search_gaps::append(
+            &tx,
+            "chat",
+            Gap {
+                first: 2,
+                through: 2,
+                reason: Reason::Missing,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        install::prepare(&live, &incoming, "cut", mode)
+            .unwrap()
+            .stage(&mut live)
+            .unwrap();
+
+        assert_eq!(
+            !search_gaps::read(&live, "chat").unwrap().is_empty(),
+            retains_index
+        );
+        assert_eq!(
+            crate::search::messages::watermark(&live, "chat").unwrap(),
+            if retains_index { 2 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn summary_vector_deletes_do_linear_sqlite_work() {
     use std::sync::{
         atomic::{AtomicU64, Ordering},

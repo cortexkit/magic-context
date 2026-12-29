@@ -160,7 +160,11 @@ impl Replica {
                 Ok(json!({"session":key, "message_id":hit.message_id, "role":hit.role, "at_ms":at_ms, "snippet":hit.content, "match_ranges":match_ranges(&hit.content, query), "source":"message", "ordinal":hit.number, "score":hit.score, "compartment_id":compartment.map(|c| c.id()), "agent_id":null, "agent_resolution":"client", "project":null, "project_source":null, "ref":null}))
             })
             .collect::<Result<_, Refusal>>()?;
-        let mut fields = json!({"next_cursor":next_cursor, "hits":hits, "complete":true, "agent_resolution":"client", "diagnostics":{"omitted_sessions":0, "project_resolution":{"status":"ok"}}, "source_status":{"message":"ok"}});
+        let complete = name.is_none()
+            || mc_db::search_gaps::read(conn, &key.session)
+                .map_err(|_| store_unavailable())?
+                .is_empty();
+        let mut fields = json!({"next_cursor":next_cursor, "hits":hits, "complete":complete, "agent_resolution":"client", "diagnostics":{"omitted_sessions":0, "project_resolution":{"status":"ok"}}, "source_status":{"message":"ok"}});
         envelope("context.search", &mut fields);
         Ok(fields)
     }

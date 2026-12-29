@@ -43,6 +43,14 @@ pub mod stored_text {
     pub const CURSOR: &str = "ck_mc_stored_text:";
 }
 
+pub mod search_gaps {
+    pub const PREFIX: &str = "ck_mc_search_gaps:";
+
+    pub fn key(session: &str) -> String {
+        format!("{PREFIX}{session}")
+    }
+}
+
 pub mod spend_restrictions {
     pub const PREFIX: &str = "ck_mc_spend_restriction:";
 }
@@ -133,6 +141,7 @@ const FAMILIES: &[(&str, Class)] = &[
     // The nightly task kinds of the last memory pack install ck-mc
     // acknowledged, for the settings it declares. No chat data.
     (crate::memory_profile::TASK_KINDS_RECORD_KEY, Global),
+    (search_gaps::PREFIX, Session),
     // Standalone plugin keys (including families the Rust mover can update).
     (move_batches::SEARCH_SKIP_PREFIX, IndexSkip),
     ("retrospective_activity:", Session),

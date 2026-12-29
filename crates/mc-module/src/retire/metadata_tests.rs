@@ -37,6 +37,7 @@ fn session_keys(chat: &str) -> Vec<String> {
         "legacy_ck_tag_import:",
         "pi_identity_fold_guards:",
         "hidden_child:",
+        "ck_mc_search_gaps:",
     ]
     .into_iter()
     .map(|prefix| format!("{prefix}{chat}"))

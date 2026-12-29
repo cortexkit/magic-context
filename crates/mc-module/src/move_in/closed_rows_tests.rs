@@ -312,6 +312,45 @@ const SECOND: Name = ("broca", "middle");
 const THIRD: Name = ("pi", "next");
 
 #[test]
+fn a_switch_rewinds_to_the_first_unreadable_message_without_carrying_the_record() {
+    use mc_db::search_gaps::{self, Gap, Reason};
+
+    let mut chat = Chat::new();
+    let conn = chat.conn();
+    let tx = conn.unchecked_transaction().unwrap();
+    crate::search::messages::test_support::delete_mapped(
+        &tx,
+        &crate::storage_name::StorageId::own(FIRST.1),
+        3,
+        4,
+    )
+    .unwrap();
+    tx.execute(
+        "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal BETWEEN 3 AND 4",
+        [FIRST.1],
+    ).unwrap();
+    search_gaps::append(
+        &tx,
+        FIRST.1,
+        Gap {
+            first: 3,
+            through: 4,
+            reason: Reason::Missing,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    chat.switch(SECOND, LAST_CLOSED, "b", None);
+    assert_eq!(progress(&conn, SECOND), Some((2, 3)));
+    assert!(search_gaps::read(&conn, FIRST.1).unwrap().is_empty());
+    assert!(search_gaps::read(&conn, SECOND.1).unwrap().is_empty());
+    chat.index();
+    assert_eq!(progress(&conn, SECOND), Some((12, 0)));
+    chat.finds_all("after reading the previously skipped part");
+}
+
+#[test]
 fn a_switch_writes_no_stored_message_and_hands_over_the_progress() {
     let mut chat = Chat::new();
     let conn = chat.conn();

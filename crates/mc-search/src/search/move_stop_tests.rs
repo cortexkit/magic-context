@@ -60,6 +60,7 @@ async fn parked_move_revert_notice_truncates_nothing() {
         &f.key,
         &mut f.client.mark(Some(3)),
         &mut Activity::default(),
+        0,
     )
     .await
     .unwrap();
@@ -87,6 +88,7 @@ async fn parked_move_does_not_publish_already_indexed_activity() {
         &f.key,
         &mut mark,
         &mut activity,
+        0,
     )
     .await
     .unwrap();
@@ -102,6 +104,26 @@ async fn parked_move_does_not_publish_already_indexed_activity() {
         "the parked old name's activity was published"
     );
     assert!(matches!(result, Progress::Stopped(LocalMoveHold::Moving)));
+}
+
+#[tokio::test]
+async fn a_move_that_starts_during_a_sealed_read_prevents_the_skip_write() {
+    let f = Fixture::new(4);
+    let mut error = ClientError::refused("sealed_part_unreadable", "missing part");
+    error.detail = Some(serde_json::json!({"through":2,"reason":"missing"}));
+    f.client.sealed.lock().unwrap().push((1..=2, error));
+    let pause = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.client.pause.lock().unwrap() = Some(pause.clone());
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    f.client.started.notified().await;
+    let conn = Connection::open(&f.path).unwrap();
+    moving(&conn, &f.key);
+    pause.add_permits(1);
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(f.client.reads.load(Ordering::SeqCst), 1);
+    f.assert_rows(0);
+    assert!(search_gaps::read(&conn, &f.key.session).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -133,6 +155,7 @@ async fn held_move_notice_skips_runner_read_and_write_transaction() {
         &f.key,
         &mut f.client.mark(None),
         &mut Activity::default(),
+        0,
     )
     .await
     .unwrap();

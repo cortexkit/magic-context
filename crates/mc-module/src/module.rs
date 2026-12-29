@@ -1446,7 +1446,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Stretch(_)
                         | Job::StretchOrdinaryEnded
                 );
-                let refresh_search = matches!(&job, Job::Setup(..) | Job::Notice(..));
+                let search_setup = matches!(&job, Job::Setup(..));
+                let refresh_search = search_setup || matches!(&job, Job::Notice(..));
                 let app_checkpoint = matches!(&job, Job::Setup(..))
                     || (session.is_none() && matches!(&job, Job::Tool { .. }));
                 // A quiet session's workspace answer changes nothing the apps
@@ -2239,7 +2240,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {
                             let key = session.key().clone();
-                            search.mark(&key, session.search_mark());
+                            let mark = session.search_mark();
+                            if search_setup {
+                                search.mark_setup(&key, mark);
+                            } else {
+                                search.mark(&key, mark);
+                            }
                         }
                     }
                 }

@@ -1,0 +1,278 @@
+use super::*;
+use crate::search::{self, messages};
+use serde_json::{json, Value};
+
+fn refusal(detail: Value) -> ClientError {
+    let mut error = ClientError::refused("sealed_part_unreadable", "the page can't be read");
+    error.detail = Some(detail);
+    error
+}
+
+fn seal(f: &Fixture, first: u64, through: u64, reason: &str) {
+    f.client.sealed.lock().unwrap().push((
+        first..=through,
+        refusal(json!({"through": through, "reason": reason})),
+    ));
+}
+
+fn index_state(f: &Fixture) -> (i64, Vec<Gap>, Vec<i64>) {
+    let conn = Connection::open(&f.path).unwrap();
+    let source = conn
+        .prepare("SELECT message_ordinal FROM message_history_source ORDER BY message_ordinal")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    (
+        messages::watermark(&conn, &f.key.session).unwrap(),
+        search_gaps::read(&conn, &f.key.session).unwrap(),
+        source,
+    )
+}
+
+fn gap(first: u64, through: u64, reason: Reason) -> Gap {
+    Gap {
+        first,
+        through,
+        reason,
+    }
+}
+
+#[tokio::test]
+async fn each_lasting_reason_skips_a_part_and_indexes_the_next_one() {
+    for (code, reason) in [
+        ("missing", Reason::Missing),
+        ("damaged", Reason::Damaged),
+        ("unsupported", Reason::Unsupported),
+        ("mismatch", Reason::Mismatch),
+    ] {
+        let f = Fixture::new(4);
+        seal(&f, 1, 2, code);
+        let worker = f.worker();
+        worker.mark(&f.key, f.client.mark(None));
+        worker.idle(&f.key).await.unwrap();
+        assert_eq!(index_state(&f), (4, vec![gap(1, 2, reason)], vec![3, 4]));
+        assert_eq!(
+            f.client.read_ranges.lock().unwrap().as_slice(),
+            &[(None, Some(4)), (Some(2), Some(2))]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_untrusted_refusal_stays_dirty_and_retries_the_same_page() {
+    let f = Fixture::new(4);
+    let worker = f.worker();
+    let mut misleading_code = refusal(json!({"through": 2, "reason": "missing"}));
+    misleading_code.code = Some("other_refusal".into());
+    misleading_code.message = "sealed_part_unreadable through=2 missing".into();
+    let refusals = [
+        refusal(json!({"through": 2, "reason": "key_unavailable"})),
+        refusal(json!({"through": 2, "reason": "io"})),
+        refusal(json!({"through": 2, "reason": "unrecognized"})),
+        refusal(json!({"through": 2})),
+        refusal(json!({"reason": "missing"})),
+        refusal(json!({"through": 0, "reason": "missing"})),
+        refusal(json!({"through": 5, "reason": "missing"})),
+        refusal(json!({"through": "2", "reason": "missing"})),
+        misleading_code,
+    ];
+    let count = refusals.len();
+    for error in refusals {
+        *f.client.sealed.lock().unwrap() = vec![(1..=2, error)];
+        worker.mark(&f.key, f.client.mark(None));
+        worker.idle(&f.key).await.unwrap_err();
+        assert_eq!(index_state(&f), (0, vec![], vec![]));
+    }
+    assert_eq!(
+        f.client.read_ranges.lock().unwrap().as_slice(),
+        vec![(None, Some(4)); count]
+    );
+    f.client.sealed.lock().unwrap().clear();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(4);
+}
+
+#[tokio::test]
+async fn neighboring_skips_merge_by_reason_and_notices_do_not_log_them_again() {
+    let f = Fixture::new(8);
+    seal(&f, 1, 2, "missing");
+    seal(&f, 3, 4, "missing");
+    seal(&f, 5, 6, "damaged");
+    let observer = WorkObserver {
+        log: crate::test_log::ThreadLog::new(),
+        started: Arc::default(),
+    };
+    OBSERVE_NEXT_WORKER.with_borrow_mut(|next| {
+        assert!(next.replace(observer.clone()).is_none());
+    });
+    let worker = f.worker();
+    for _ in 0..3 {
+        worker.mark(&f.key, f.client.mark(None));
+        worker.idle(&f.key).await.unwrap();
+    }
+    assert_eq!(
+        index_state(&f),
+        (
+            8,
+            vec![gap(1, 4, Reason::Missing), gap(5, 6, Reason::Damaged)],
+            vec![7, 8]
+        )
+    );
+    let log = observer.log.text();
+    assert_eq!(
+        log.matches("search indexing skipped an unreadable sealed part")
+            .count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        !log.contains("updating the background search index failed"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn restart_after_a_committed_skip_reads_the_next_page_not_the_gap() {
+    let f = Fixture::new(6);
+    seal(&f, 1, 4, "missing");
+    f.client.fail_read.store(2, Ordering::SeqCst);
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    assert!(worker
+        .idle(&f.key)
+        .await
+        .unwrap_err()
+        .contains("injected read failure"));
+    assert_eq!(
+        index_state(&f),
+        (4, vec![gap(1, 4, Reason::Missing)], vec![])
+    );
+    drop(worker);
+
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(
+        index_state(&f),
+        (6, vec![gap(1, 4, Reason::Missing)], vec![5, 6])
+    );
+    assert_eq!(
+        f.client.read_ranges.lock().unwrap().as_slice(),
+        &[(None, Some(6)), (Some(4), Some(2))]
+    );
+}
+
+fn answer(f: &Fixture, session: &str, query: &str, source: &str) -> String {
+    let mut conn = Connection::open(&f.path).unwrap();
+    let scope = search::Scope {
+        harness: &f.key.harness,
+        session,
+        project: None,
+        workspace: None,
+        agent: None,
+        memory_reader: Default::default(),
+        cutoff: i64::MAX,
+        visible_messages: None,
+        visible_summaries: Vec::new(),
+        seen: &Default::default(),
+        memory_enabled: false,
+        git_commits_enabled: false,
+        git_repository: None,
+        semantic: None,
+    };
+    search::run(
+        &mut conn,
+        &scope,
+        &json!({"query":query,"sources":[source]}),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn search_names_the_unreadable_ranges_with_or_without_hits() {
+    let f = Fixture::new(1_208);
+    seal(&f, 1, 1203, "missing");
+    seal(&f, 1204, 1204, "damaged");
+    seal(&f, 1206, 1207, "missing");
+    let worker = f.worker();
+    let mut mark = f.client.mark(None);
+    mark.limits.page_entries = Some(1);
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    let expected = "Messages 1 to 1,204; 1,206 to 1,207 of this chat can't be searched on this computer, because their stored copy can't be read.";
+    let hit = answer(&f, &f.key.session, "searchable", "message");
+    assert!(hit.contains("Found 2 results"), "{hit}");
+    assert!(hit.lines().any(|line| line == expected), "{hit}");
+    let miss = answer(&f, &f.key.session, "zoological", "message");
+    assert!(miss.starts_with("No hidden results found"), "{miss}");
+    assert!(miss.lines().any(|line| line == expected), "{miss}");
+    assert!(!answer(&f, "other-chat", "searchable", "message").contains("stored copy"));
+    assert!(!answer(&f, &f.key.session, "searchable", "note").contains("stored copy"));
+}
+
+#[tokio::test]
+async fn setup_only_probes_one_message_and_rebuilds_if_it_is_restored() {
+    let f = Fixture::new(6);
+    seal(&f, 3, 4, "missing");
+    let worker = f.worker();
+    let mut mark = f.client.mark(None);
+    mark.limits.page_entries = Some(2);
+    worker.mark_setup(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    let skipped = (6, vec![gap(3, 4, Reason::Missing)], vec![1, 2, 5, 6]);
+    assert_eq!(index_state(&f), skipped);
+    assert!(answer(&f, &f.key.session, "searchable", "message").contains("Messages 3 to 4"));
+    f.client.read_ranges.lock().unwrap().clear();
+
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    assert!(f.client.read_ranges.lock().unwrap().is_empty());
+
+    worker.mark_setup(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(index_state(&f), skipped);
+    assert_eq!(
+        *f.client.read_ranges.lock().unwrap(),
+        vec![(Some(2), Some(1))]
+    );
+    f.client.read_ranges.lock().unwrap().clear();
+    f.client.sealed.lock().unwrap().clear();
+
+    worker.mark_setup(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(
+        *f.client.read_ranges.lock().unwrap(),
+        vec![(Some(2), Some(1)), (Some(2), Some(4))]
+    );
+    assert_eq!(index_state(&f), (6, vec![], vec![1, 2, 3, 4, 5, 6]));
+    assert!(!answer(&f, &f.key.session, "searchable", "message").contains("stored copy"));
+}
+
+#[tokio::test]
+async fn undo_below_inside_and_above_a_gap_updates_its_record() {
+    for (from, gaps, rows) in [
+        (2, vec![], vec![1]),
+        (5, vec![gap(3, 4, Reason::Missing)], vec![1, 2]),
+        (8, vec![gap(3, 6, Reason::Missing)], vec![1, 2, 7]),
+    ] {
+        let f = Fixture::new(9);
+        seal(&f, 3, 6, "missing");
+        let worker = f.worker();
+        let mut mark = f.client.mark(None);
+        mark.limits.page_entries = Some(2);
+        worker.mark(&f.key, mark);
+        worker.idle(&f.key).await.unwrap();
+        assert_eq!(
+            index_state(&f),
+            (9, vec![gap(3, 6, Reason::Missing)], vec![1, 2, 7, 8, 9])
+        );
+
+        f.client.entries.lock().unwrap().truncate(from - 1);
+        worker.mark(&f.key, f.client.mark(Some(from as u64)));
+        worker.idle(&f.key).await.unwrap();
+        assert_eq!(index_state(&f), (from as i64 - 1, gaps, rows));
+    }
+}

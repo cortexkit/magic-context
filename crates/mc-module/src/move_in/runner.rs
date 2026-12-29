@@ -1012,6 +1012,22 @@ fn run(
                 request.translates_ids(),
             )?;
         }
+        let search_gap = stored_rows::first_search_gap(conn, session_id)?;
+        let search_floor = search_gap
+            .map(|first| {
+                let messages = request.messages.as_deref().expect("runner move list");
+                let numbering = match movement.sealed {
+                    Some(sealed) => Numbering::runner_closed(
+                        messages,
+                        &request.newest,
+                        sealed.closed.border.as_ref(),
+                        &sealed.checksum,
+                    ),
+                    None => Numbering::runner_for_move(messages, &request.newest, request.changes_name()),
+                }?;
+                Ok::<_, String>(numbering.search_gap_floor(first))
+            })
+            .transpose()?;
         move_batches::transaction_measured(conn, "fence", |tx| {
             if guarded {
                 if let Some(existing) = move_batches::record(tx, from_fence)?
@@ -1083,6 +1099,12 @@ fn run(
             } else {
                 snapshot::LateSource::default()
             };
+            if stored_rows::first_search_gap(tx, session_id)? != search_gap {
+                return Err("move_source_changed: the first unreadable search message changed before finalization".into());
+            }
+            if let Some(floor) = search_floor {
+                stored_rows::rewind_search_gap(tx, session_id, (&target.harness, &target.session), floor)?;
+            }
             let mut outgoing = fence.clone();
             if late.any() {
                 outgoing["late_source"] =

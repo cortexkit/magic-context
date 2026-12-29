@@ -249,6 +249,7 @@ fn compare(left: &Hit, right: &Hit) -> std::cmp::Ordering {
 #[derive(Default)]
 struct Diagnostics {
     message_index_ambiguous: bool,
+    unreadable_messages: Option<String>,
     /// Memories the search found that the head already shows, by id, with
     /// the level whose block shows each.
     suppressed_visible: Vec<(i64, MemoryLevel)>,
@@ -549,6 +550,53 @@ fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
     lines
 }
 
+fn unreadable_messages(gaps: &[mc_db::search_gaps::Gap]) -> Option<String> {
+    fn ordinal(number: u64) -> String {
+        let digits = number.to_string();
+        let mut result = String::new();
+        for (index, digit) in digits.bytes().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                result.push(',');
+            }
+            result.push(char::from(digit));
+        }
+        result
+    }
+
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for gap in gaps {
+        match ranges.last_mut() {
+            Some((_, through)) if through.checked_add(1) == Some(gap.first) => {
+                *through = gap.through;
+            }
+            _ => ranges.push((gap.first, gap.through)),
+        }
+    }
+    let noun = if let [(first, through)] = ranges.as_slice() {
+        if first == through {
+            "Message"
+        } else {
+            "Messages"
+        }
+    } else {
+        "Messages"
+    };
+    let names = ranges
+        .into_iter()
+        .map(|(first, through)| {
+            if first == through {
+                ordinal(first)
+            } else {
+                format!("{} to {}", ordinal(first), ordinal(through))
+            }
+        })
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| format!(
+        "{noun} {} of this chat can't be searched on this computer, because their stored copy can't be read.",
+        names.join("; ")
+    ))
+}
+
 fn format_results(
     query: &str,
     hits: &[Hit],
@@ -557,15 +605,24 @@ fn format_results(
     notices: &str,
 ) -> (String, usize) {
     let lines = diagnostic_lines(hits, diagnostics);
+    let unreadable = diagnostics.unreadable_messages.as_deref();
     if hits.is_empty() {
-        if !lines.is_empty() {
-            return (
-                crate::tool_output::bounded(format!(
-                    "No hidden results found for \"{query}\".\n\n{}{notices}",
-                    lines.join("\n")
-                )),
-                0,
-            );
+        if !lines.is_empty() || unreadable.is_some() {
+            let render = |query: &str| {
+                let remarks = unreadable
+                    .into_iter()
+                    .chain(lines.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("No hidden results found for \"{query}\".\n\n{remarks}{notices}")
+            };
+            let page = render(query);
+            let page = if unreadable.is_some() && !crate::tool_output::fits(&page) {
+                render(&text::preview(query))
+            } else {
+                page
+            };
+            return (crate::tool_output::bounded(page), 0);
         }
         return (crate::tool_output::bounded(format!(
             "No results found for \"{query}\" across notes, memories, primers, git commits, or message history.{notices}"
@@ -579,6 +636,7 @@ fn format_results(
         .collect();
     let render = |count: usize, query: &str, diagnostics: bool| {
         let mut parts: Vec<&str> = rows[..count].iter().map(String::as_str).collect();
+        parts.extend(unreadable);
         let diagnostic = lines.join("\n");
         if diagnostics && !lines.is_empty() {
             parts.push(&diagnostic);
@@ -1273,6 +1331,11 @@ fn collect(
     if active("message") {
         let name = message_name(conn, coverage, scope)?;
         diagnostics.message_index_ambiguous = explicit && name == MessageName::Ambiguous;
+        if explicit && name.storage().is_some() {
+            let gaps = mc_db::search_gaps::read(conn, scope.session)
+                .map_err(|error| format!("Error: could not read the message index: {error}"))?;
+            diagnostics.unreadable_messages = unreadable_messages(&gaps);
+        }
         let words = if ahead.is_none() {
             Some(load_words(coverage, name.clone(), stamps)?)
         } else {

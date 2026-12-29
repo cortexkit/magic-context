@@ -241,6 +241,45 @@ fn assert_pages(first: &Value, second: &Value) {
 }
 
 #[test]
+fn search_marks_a_page_incomplete_if_its_chat_has_unreadable_messages() {
+    use mc_db::search_gaps::{self, Gap, Reason};
+
+    let fixture = SearchFixture::new();
+    let conn = Connection::open(fixture.context_path()).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let key = hits_key();
+    crate::search::messages::test_support::delete_mapped(
+        &tx,
+        &crate::storage_name::StorageId::own(&key.session),
+        1,
+        2,
+    )
+    .unwrap();
+    tx.execute(
+        "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal<=2",
+        [&key.session],
+    )
+    .unwrap();
+    search_gaps::append(
+        &tx,
+        &key.session,
+        Gap {
+            first: 1,
+            through: 2,
+            reason: Reason::Missing,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let reply = fixture.read(&hits_request()).unwrap();
+    assert_eq!(reply["complete"], false);
+    assert_eq!(reply["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["hits"][0]["ordinal"], 3);
+    assert_eq!(fixture.read(&markdown_request()).unwrap()["complete"], true);
+}
+
+#[test]
 fn search_store_failures_answer_store_unavailable() {
     let fixture = SearchFixture::new();
     let params = hits_request();
