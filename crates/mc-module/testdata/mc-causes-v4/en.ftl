@@ -12,6 +12,9 @@ chats_unreadable = This chat’s details can’t be read at the moment.
 search_unreadable = The chat’s messages can’t be searched at the moment.
     .help = Try again in a moment. If this continues, let { -cortexkit } check itself.
     .command = ck doctor
+# Stands below the hits of a search inside one chat, or in place of "No results". The search worked, but some old messages of the chat
+# are gone from the computer's storage for good. There is nothing to do about it. This can be read on a phone, so it doesn't say "here" or "on this computer".
+messages_lost = Some older messages in this chat can’t be searched because their saved copy can’t be read.
 # "This" is whatever the person wanted to look at. A chat that was brought here needs a new message before it can be shown.
 chat_ready_with_next_message = This shows after the next message in the chat.
     .help = Send a message in the chat to see this.

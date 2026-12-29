@@ -363,7 +363,7 @@ pub(super) fn candidate_texts_with_view(
         .collect()
 }
 
-fn source_name(hit: &Hit) -> &'static str {
+pub(super) fn source_name(hit: &Hit) -> &'static str {
     match hit {
         Hit::Memory(_) => "memory",
         Hit::Primer(_) => "primer",

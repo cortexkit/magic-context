@@ -93,7 +93,9 @@ struct Pending {
     warned_non_wal: bool,
     logged_move_hold: bool,
     activity: Activity,
-    setup_probes: usize,
+    /// A Setup came since the last batch: look once whether a skipped part
+    /// can be read again.
+    after_setup: bool,
 }
 
 #[derive(Default)]
@@ -366,7 +368,7 @@ impl Background {
                             continue;
                         }
                     };
-                    let (mut mark, generation, mut activity, setup_probes) = {
+                    let (mut mark, generation, mut activity, after_setup) = {
                         let mut state = own.state.lock().unwrap();
                         while state.paused {
                             state = own.resumed.wait(state).unwrap();
@@ -384,7 +386,7 @@ impl Background {
                             pending.mark.take().expect("dirty search session"),
                             pending.generation,
                             std::mem::take(&mut pending.activity),
-                            std::mem::take(&mut pending.setup_probes),
+                            std::mem::take(&mut pending.after_setup),
                         )
                     };
                     #[cfg(any(test, feature = "test-support"))]
@@ -407,7 +409,7 @@ impl Background {
                                 &key,
                                 &mut mark,
                                 &mut activity,
-                                setup_probes,
+                                after_setup,
                             ))
                         })
                     }));
@@ -462,7 +464,7 @@ impl Background {
                             // A notice can arrive while a batch owns the
                             // indexer. Its work belongs to the held name too.
                             pending.mark = None;
-                            pending.setup_probes = 0;
+                            pending.after_setup = false;
                             pending.error = None;
                             pending.activity = Activity::default();
                         }
@@ -533,7 +535,7 @@ impl Background {
             );
         }
         let p = state.sessions.get_mut(key).unwrap();
-        p.setup_probes += usize::from(setup);
+        p.after_setup |= setup;
         merge(&mut p.mark, mark);
         p.generation += 1;
         p.error = None;
@@ -641,7 +643,7 @@ async fn batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-    setup_probes: usize,
+    after_setup: bool,
 ) -> Result<Progress<bool>, BatchError> {
     // A chat that is being moved to another name, or has moved away, has a
     // move record in the store, and nothing may be indexed for it. Check
@@ -651,7 +653,7 @@ async fn batch<C: EntryReader>(
     if let Some(hold) = read_hold(conn, &key.harness, &key.session).map_err(|e| e.to_string())? {
         return Ok(Progress::Stopped(hold));
     }
-    let progress = index_batch(client, conn, index, key, mark, activity, setup_probes).await?;
+    let progress = index_batch(client, conn, index, key, mark, activity, after_setup).await?;
     if matches!(progress, Progress::Stopped(_)) {
         return Ok(progress);
     }
@@ -671,7 +673,7 @@ async fn index_batch<C: EntryReader>(
     key: &SessionRef,
     mark: &mut Mark,
     activity: &mut Activity,
-    setup_probes: usize,
+    after_setup: bool,
 ) -> Result<Progress<bool>, BatchError> {
     let _timing = crate::notice_cost_timing::span("search.background_batch");
     let mode: String = conn
@@ -684,8 +686,8 @@ async fn index_batch<C: EntryReader>(
         ));
     }
     let session = &key.session;
-    if setup_probes > 0 {
-        if let Some(first) = restored_gap(client, conn, key, mark.limits, setup_probes).await? {
+    if after_setup {
+        if let Some(first) = restored_gap(client, conn, key, mark.limits).await? {
             // The rewind removes the gap record in the same commit that
             // lowers the watermark, even if catch-up is interrupted.
             mark.from = Some(mark.from.map_or(first, |from| from.min(first)));
@@ -788,9 +790,11 @@ async fn index_batch<C: EntryReader>(
             {
                 Ok(page) => page,
                 Err(error) => {
-                    let Some(gap) = lasting_gap(&error, next, newest) else {
+                    let Some(mut gap) = lasting_gap(&error, next, newest) else {
                         return Err(error.to_string().into());
                     };
+                    // The entries held here can be indexed without a read.
+                    gap.through = gap.through.min(before_cached - 1);
                     match skip_gap(conn, key, gap)? {
                         Progress::Indexed(()) => watermark = gap.through,
                         Progress::Stopped(hold) => return Ok(Progress::Stopped(hold)),
@@ -833,28 +837,23 @@ async fn index_batch<C: EntryReader>(
     Ok(Progress::Indexed(watermark < newest))
 }
 
+/// The first skipped message, when the runner can read it again.
 async fn restored_gap<C: EntryReader>(
     client: &C,
     conn: &Connection,
     key: &SessionRef,
     limits: crate::reads::Limits,
-    setup_probes: usize,
 ) -> Result<Option<u64>, BatchError> {
     let gaps = search_gaps::read(conn, &key.session).map_err(|e| e.to_string())?;
     let Some(first) = gaps.first().map(|gap| gap.first).filter(|first| *first > 0) else {
         return Ok(None);
     };
     let after = (first > 1).then_some(first - 1);
-    for _ in 0..setup_probes {
-        let request = limits.after(after, Some(1), Detail::Compact);
-        let read = tokio::time::timeout(Duration::from_secs(10), client.read_entries(key, request));
-        if let Ok(Ok(page)) = read.await {
-            if matches!(page.entries.as_slice(), [entry] if entry.ordinal == first) {
-                return Ok(Some(first));
-            }
-        }
-    }
-    Ok(None)
+    let request = limits.after(after, Some(1), Detail::Compact);
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read_entries(key, request));
+    let back = matches!(read.await, Ok(Ok(page))
+        if matches!(page.entries.as_slice(), [entry] if entry.ordinal == first));
+    Ok(back.then_some(first))
 }
 
 fn lasting_gap(error: &ClientError, next: u64, newest: u64) -> Option<Gap> {

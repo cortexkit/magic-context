@@ -16,6 +16,9 @@ mod move_stop_tests;
 mod search_gap_tests;
 
 type ReadRange = (Option<u64>, Option<u64>);
+/// A closed part's messages and how the runner refuses to read them.
+#[cfg(test)]
+type SealedPart = (std::ops::RangeInclusive<u64>, ClientError);
 
 #[derive(Clone, Default)]
 pub struct Fake {
@@ -29,7 +32,7 @@ pub struct Fake {
     pub pause: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     pub started: Arc<Notify>,
     #[cfg(test)]
-    sealed: Arc<Mutex<Vec<(std::ops::RangeInclusive<u64>, ClientError)>>>,
+    sealed: Arc<Mutex<Vec<SealedPart>>>,
 }
 
 pub fn entries(count: u64, prefix: &str) -> Vec<Entry> {
@@ -111,7 +114,7 @@ pub async fn index_moved_window(
         key,
         &mut mark,
         &mut Activity::default(),
-        0,
+        false,
     )
     .await;
     (
@@ -230,7 +233,7 @@ pub fn replace_move_test_suffix(conn: &mut Connection, key: &SessionRef, entries
             key,
             &mut mark,
             &mut Activity::default(),
-            0,
+            false,
         ))
         .unwrap()
         .indexed();
@@ -580,7 +583,7 @@ async fn runner_activity_uses_the_newest_entry_actually_indexed_in_the_batch() {
         &f.key,
         &mut mark,
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap()
@@ -605,7 +608,7 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap();
@@ -624,7 +627,7 @@ async fn runner_activity_throttles_batches_for_sixty_seconds_and_keeps_pending_a
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap();
@@ -700,7 +703,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut f.client.mark(None),
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap();
@@ -724,7 +727,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &f.key,
         &mut mark,
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap();
@@ -749,7 +752,7 @@ async fn runner_activity_is_monotonic_and_scoped_to_the_harness_and_session() {
         &collision,
         &mut mark,
         &mut other,
-        0,
+        false,
     )
     .await
     .unwrap();
@@ -1036,7 +1039,7 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &f.key,
         &mut mark,
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap_err()
@@ -1051,7 +1054,7 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
         &f.key,
         &mut mark,
         &mut activity,
-        0,
+        false,
     )
     .await
     .unwrap()
@@ -1276,7 +1279,7 @@ pub fn run_indexer(conn: &mut Connection, key: &SessionRef, entries: &[Entry]) {
                     key,
                     &mut mark,
                     &mut activity,
-                    0,
+                    false,
                 ))
                 .unwrap()
                 .indexed();

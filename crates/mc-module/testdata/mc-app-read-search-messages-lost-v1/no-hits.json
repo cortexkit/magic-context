@@ -1,0 +1,46 @@
+{
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "zoological",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-hits"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "agent_resolution": "client",
+    "as_of_ms": 1700000000000,
+    "cause": {
+      "causes": [
+        {
+          "code": "messages_lost",
+          "group": "disk"
+        }
+      ],
+      "code": "messages_lost",
+      "message": "Some older messages in this chat can't be searched because their saved copy can't be read."
+    },
+    "complete": false,
+    "diagnostics": {
+      "omitted_sessions": 0,
+      "project_resolution": {
+        "status": "ok"
+      }
+    },
+    "hits": [],
+    "next_cursor": null,
+    "op": "context.search",
+    "schema": 1,
+    "source_status": {
+      "message": "ok"
+    }
+  }
+}

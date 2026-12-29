@@ -1,0 +1,230 @@
+{
+  "request": {
+    "method": "context.search",
+    "params": {
+      "cursor": "mca3:6e85de19b573152dce113631fa571657023fc30aacd4e395c0037794da8691bf:beb0ce64ccf564e3,50,54,50",
+      "query": "lantern",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "agent_resolution": "client",
+    "as_of_ms": 1700000000000,
+    "cause": {
+      "causes": [
+        {
+          "code": "messages_lost",
+          "group": "disk"
+        }
+      ],
+      "code": "messages_lost",
+      "message": "Some older messages in this chat can't be searched because their saved copy can't be read."
+    },
+    "complete": false,
+    "diagnostics": {
+      "omitted_sessions": 0,
+      "project_resolution": {
+        "status": "ok"
+      }
+    },
+    "hits": [
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000510,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-51",
+        "ordinal": 51,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.0196078431372549,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 51 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000520,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-52",
+        "ordinal": 52,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.019230769230769232,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 52 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000530,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-53",
+        "ordinal": 53,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.018867924528301886,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 53 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000540,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-54",
+        "ordinal": 54,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.018518518518518517,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 54 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000550,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-55",
+        "ordinal": 55,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.01818181818181818,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 55 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000560,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-56",
+        "ordinal": 56,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.017857142857142856,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 56 glows beside the harbor wall",
+        "source": "message"
+      },
+      {
+        "agent_id": null,
+        "agent_resolution": "client",
+        "at_ms": 1700000000570,
+        "compartment_id": null,
+        "match_ranges": [
+          [
+            0,
+            7
+          ]
+        ],
+        "message_id": "page-57",
+        "ordinal": 57,
+        "project": null,
+        "project_source": null,
+        "ref": null,
+        "role": "assistant",
+        "score": 0.017543859649122806,
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        },
+        "snippet": "lantern 57 glows beside the harbor wall",
+        "source": "message"
+      }
+    ],
+    "next_cursor": null,
+    "op": "context.search",
+    "schema": 1,
+    "source_status": {
+      "message": "ok"
+    }
+  }
+}

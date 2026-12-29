@@ -21,6 +21,7 @@ pub mod markup;
 pub mod model_family;
 pub mod neutral;
 pub mod notice_cost_timing;
+pub mod number_text;
 pub mod private_permissions;
 #[cfg(any(test, feature = "test-support", feature = "context-db-timing"))]
 pub mod search_write_timing;

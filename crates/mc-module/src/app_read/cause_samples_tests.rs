@@ -365,12 +365,14 @@ async fn app_read_cause_samples_preserve_legacy_app_read_refusals() {
                 "summary_without_model" | "summary_approval_changed" | "summary_totals_missing"
             )
         })
+        // This one stands in a search's ordinary answer and has its own set.
+        .filter(|code| *code != "messages_lost")
         .collect::<HashSet<_>>();
     assert_eq!(
         seen, active,
         "every published cause needs an app read that sends it"
     );
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-causes-v3");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-causes-v4");
     for name in ["en.ftl", "steps.json"] {
         samples.insert(name.into(), std::fs::read(root.join(name)).unwrap());
     }

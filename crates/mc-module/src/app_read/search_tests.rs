@@ -270,13 +270,55 @@ fn search_marks_a_page_incomplete_if_its_chat_has_unreadable_messages() {
         },
     )
     .unwrap();
+    // This chat has more hits than one page holds.
+    search_gaps::append(
+        &tx,
+        &pages_key().session,
+        Gap {
+            first: 101,
+            through: 120,
+            reason: Reason::Damaged,
+        },
+    )
+    .unwrap();
     tx.commit().unwrap();
 
     let reply = fixture.read(&hits_request()).unwrap();
     assert_eq!(reply["complete"], false);
     assert_eq!(reply["hits"].as_array().unwrap().len(), 1);
     assert_eq!(reply["hits"][0]["ordinal"], 3);
-    assert_eq!(fixture.read(&markdown_request()).unwrap()["complete"], true);
+    let whole = fixture.read(&markdown_request()).unwrap();
+    assert_eq!(whole["complete"], true);
+    assert!(whole.get("cause").is_none(), "{whole}");
+
+    let mut nothing_found = hits_request();
+    nothing_found["query"] = json!("zoological");
+    let mut samples = std::collections::BTreeMap::new();
+    let mut second_page = page_request();
+    second_page["cursor"] = fixture.read(&page_request()).unwrap()["next_cursor"].clone();
+    for (name, params) in [
+        ("hits", hits_request()),
+        ("no-hits", nothing_found),
+        ("page-1", page_request()),
+        ("page-2", second_page),
+    ] {
+        let mut response = fixture.read(&params).unwrap();
+        assert_eq!(response["cause"]["causes"][0]["code"], "messages_lost");
+        response["as_of_ms"] = json!(1_700_000_000_000_u64);
+        let sample = json!({
+            "request": {"method": "context.search", "params": params},
+            "response": response,
+        });
+        samples.insert(
+            format!("{name}.json"),
+            format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes(),
+        );
+    }
+    let set = "testdata/mc-app-read-search-messages-lost-v1";
+    super::tests::check_samples(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(set),
+        samples,
+    );
 }
 
 #[test]

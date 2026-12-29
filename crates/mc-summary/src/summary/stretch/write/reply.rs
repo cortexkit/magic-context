@@ -1,4 +1,5 @@
 use crate::memory_profile::history_settings;
+use mc_base::number_text::with_commas;
 
 const MARKERS: [&str; 4] = ["=== P1 ===", "=== P2 ===", "=== P3 ===", "=== P4 ==="];
 
@@ -70,8 +71,8 @@ impl InitialReply<'_> {
                     format!(
                         "P{} is {} characters; the limit is {}.",
                         i + 1,
-                        commas(size),
-                        commas(asked[i])
+                        with_commas(size as u64),
+                        with_commas(asked[i] as u64)
                     )
                 })
             })
@@ -181,16 +182,4 @@ fn valid_citations(body: &str, first: i64, last: i64) -> bool {
                         .parse::<i64>()
                         .is_ok_and(|start| (first..=end).contains(&start)))
         })
-}
-
-fn commas(value: usize) -> String {
-    let text = value.to_string();
-    let mut result = String::with_capacity(text.len() + text.len() / 3);
-    for (i, digit) in text.chars().enumerate() {
-        if i != 0 && (text.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
 }

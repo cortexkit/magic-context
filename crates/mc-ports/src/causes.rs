@@ -44,6 +44,7 @@ without_values! {
     head_changed_meanwhile, "wait", "The app requested part of a previously confirmed context view after a replacement was offered. The app reloads the context.";
     memories_unreadable, "disk", "The requested memories or their information could not be read. Try opening the same view again later.";
     memory_gone, "not_found", "The requested memory is no longer available to the app. Return to the memory list.";
+    messages_lost, "disk", "Some older messages of the chat can't be searched, because the stored part that holds them can't be opened. The search still answers with everything else. There is nothing the person needs to do.";
     search_unreadable, "disk", "The chat's message search could not read its data. Try searching again later.";
     summary_approval_changed, "wait", "The earlier spending check of a chat's summary no longer fits its account or price. After a short pause a new summary is started, with a new check.";
     summary_gone, "not_found", "The requested summary could not be found among this chat's summaries. Return to the chat.";

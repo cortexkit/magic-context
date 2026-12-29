@@ -60,6 +60,23 @@ async fn each_lasting_reason_skips_a_part_and_indexes_the_next_one() {
     }
 }
 
+/// The newest entries come with the notice. A part that ends among them must
+/// not keep them out of the index.
+#[tokio::test]
+async fn a_lost_part_never_hides_entries_that_came_with_the_notice() {
+    let f = Fixture::new(6);
+    seal(&f, 1, 5, "missing");
+    let mut mark = f.client.mark(None);
+    mark.entries = Arc::new(f.client.entries.lock().unwrap()[3..].to_vec());
+    let worker = f.worker();
+    worker.mark(&f.key, mark);
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(
+        index_state(&f),
+        (6, vec![gap(1, 3, Reason::Missing)], vec![4, 5, 6])
+    );
+}
+
 #[tokio::test]
 async fn an_untrusted_refusal_stays_dirty_and_retries_the_same_page() {
     let f = Fixture::new(4);

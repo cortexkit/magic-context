@@ -3669,6 +3669,7 @@ const TEMPLATE_DATA = [
 "turn two: closing child \x01 failed \x01\x020s",
 "WARN: model chain check failed: \x01",
 "ck-mc: managed settings: failed",
+"ck-mc: session: search answered",
 "ck-mc: Spending Tracker verdict",
 "ck-mc: user command read failed",
 "command result delivery failed:",

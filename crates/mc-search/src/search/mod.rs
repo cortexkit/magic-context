@@ -550,18 +550,9 @@ fn diagnostic_lines(hits: &[Hit], diagnostics: &Diagnostics) -> Vec<String> {
     lines
 }
 
+/// The line that tells the agent which messages a search can't reach.
 fn unreadable_messages(gaps: &[mc_db::search_gaps::Gap]) -> Option<String> {
-    fn ordinal(number: u64) -> String {
-        let digits = number.to_string();
-        let mut result = String::new();
-        for (index, digit) in digits.bytes().enumerate() {
-            if index > 0 && (digits.len() - index).is_multiple_of(3) {
-                result.push(',');
-            }
-            result.push(char::from(digit));
-        }
-        result
-    }
+    use mc_base::number_text::with_commas;
 
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for gap in gaps {
@@ -572,22 +563,17 @@ fn unreadable_messages(gaps: &[mc_db::search_gaps::Gap]) -> Option<String> {
             _ => ranges.push((gap.first, gap.through)),
         }
     }
-    let noun = if let [(first, through)] = ranges.as_slice() {
-        if first == through {
-            "Message"
-        } else {
-            "Messages"
-        }
-    } else {
-        "Messages"
+    let noun = match ranges.as_slice() {
+        [(first, through)] if first == through => "Message",
+        _ => "Messages",
     };
     let names = ranges
         .into_iter()
         .map(|(first, through)| {
             if first == through {
-                ordinal(first)
+                with_commas(first)
             } else {
-                format!("{} to {}", ordinal(first), ordinal(through))
+                format!("{} to {}", with_commas(first), with_commas(through))
             }
         })
         .collect::<Vec<_>>();
@@ -1645,6 +1631,11 @@ pub fn render_reply(
         })
         .collect();
     moved_numbers::shown_in_answer(conn, scope.harness, scope.session, &returned, &notes);
+    tracing::info!(target: "mc_module::search",
+        session = %scope.session,
+        shown = %kinds(&prepared.hits[..shown]),
+        "ck-mc: session: search answered"
+    );
     if let Err(error) = sources::count_retrievals(conn, &returned) {
         tracing::warn!(target: "mc_module::search",
             session = %scope.session,
@@ -1653,6 +1644,22 @@ pub fn render_reply(
         );
     }
     page
+}
+
+/// How many results of each kind an answer shows, such as `memory=2
+/// message=5`. The log is the only record of how often the kinds without a
+/// counter of their own (recurring answers, notes, summaries, commits) reach
+/// an agent.
+fn kinds(shown: &[Hit]) -> String {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for hit in shown {
+        *counts.entry(rerank::source_name(hit)).or_default() += 1;
+    }
+    counts
+        .iter()
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Write the reply without counting any retrieval, for a call that must

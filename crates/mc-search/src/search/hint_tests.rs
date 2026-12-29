@@ -214,13 +214,31 @@ fn memory_hint_scores_use_full_text_but_search_output_keeps_the_preview() {
             .contains("historian"));
         let hint = build_hint(vec![(long_hit, 0.8000000000000002)], 0.6, query, 0).unwrap();
         assert!(!hint.contains("historian"));
-        let output = finish(&mut conn, &scope, explicit);
+        let (output, logs) = crate::test_log::logged(|| finish(&mut conn, &scope, explicit));
+        assert!(logs.contains("search answered"), "{logs}");
+        assert!(logs.contains("shown=memory=2"), "{logs}");
         assert_eq!(
             output.matches("historian cache wiring").count(),
             2,
             "{output}"
         );
     }
+}
+
+/// The log line of an answered search counts each kind that the agent saw.
+#[test]
+fn an_answered_search_logs_how_many_of_each_kind_it_shows() {
+    let primer = |id| {
+        Hit::Primer(PrimerHit {
+            id,
+            support: 3,
+            content: "How is the cache wired?".into(),
+            score: 0.5,
+            match_type: "fts",
+        })
+    };
+    assert_eq!(kinds(&[primer(1), primer(2)]), "primer=2");
+    assert_eq!(kinds(&[]), "");
 }
 
 mod cut_short {
