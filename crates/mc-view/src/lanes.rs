@@ -87,13 +87,8 @@ impl Edited {
     /// Earlier lanes have already reduced these parts in the view being built.
     pub fn including(&self, covered: &[PartKey]) -> Self {
         let mut edited = self.clone();
-        edited.include(covered);
+        edited.parts.extend(covered.iter().cloned());
         edited
-    }
-
-    /// Record the parts removed by another lane in the same pass.
-    pub fn include(&mut self, covered: &[PartKey]) {
-        self.parts.extend(covered.iter().cloned());
     }
 
     /// What `view` changes, plus every message at or before `cut`, the

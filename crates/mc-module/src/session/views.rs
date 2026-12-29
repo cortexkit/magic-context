@@ -840,6 +840,36 @@ impl Session {
                 self.next_latch = true;
             }
         }
+        // A replacement result must survive the edits already chosen for this
+        // pass, including the age sweep and any emergency batch.
+        let cleanup_edited = edited.including(&self.renderable_covered(&ops, &covered));
+        let cleanup_context = lanes::Context {
+            edited: &cleanup_edited,
+            ..context
+        };
+        let replacements = lanes::lookup_replacements(&cleanup_context, cutoff);
+        let mut cleanup = lanes::superseded_edits(&cleanup_context, cutoff, self.reclaim_bookmark);
+        cleanup.extend(
+            replacements
+                .iter()
+                .map(|(old, _)| (old.clone(), lanes::Shape::Whole)),
+        );
+        cleanup.retain(|(key, _)| !kept(key) && !self.failed_parts.contains(key));
+        let (cleanup_ops, cleanup_covered) = if cleanup.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            lanes::drop_ops(&cleanup_context, &cleanup)
+        };
+        let preserve_replacements: BTreeSet<_> = {
+            let dropped: BTreeSet<_> = cleanup_covered.iter().collect();
+            replacements
+                .iter()
+                .filter(|(old, _)| dropped.contains(old))
+                .map(|(_, replacement)| replacement)
+                .collect()
+        };
+        ops.extend(cleanup_ops);
+        covered.extend(cleanup_covered);
         // Answered images go once content at least as new has been dropped,
         // by an earlier view or by this pass.
         // Parts set aside after a view failed ck-mc's own checks stay out of
@@ -948,39 +978,8 @@ impl Session {
             }
             self.next_caveman = Some(next);
         }
-        // A replacement result must survive the edits already chosen for this
-        // pass, including the age sweep and any emergency batch.
-        let mut renderable_covered = self.renderable_covered(&ops, &covered);
-        let mut pass_edited = edited.including(&renderable_covered);
-        let cleanup_context = lanes::Context {
-            edited: &pass_edited,
-            ..context
-        };
-        let replacements = lanes::lookup_replacements(&cleanup_context, cutoff);
-        let mut cleanup = lanes::superseded_edits(&cleanup_context, cutoff, self.reclaim_bookmark);
-        cleanup.extend(
-            replacements
-                .iter()
-                .map(|(old, _)| (old.clone(), lanes::Shape::Whole)),
-        );
-        cleanup.retain(|(key, _)| !kept(key) && !self.failed_parts.contains(key));
-        let (cleanup_ops, cleanup_covered) = if cleanup.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            lanes::drop_ops(&cleanup_context, &cleanup)
-        };
-        let dropped: BTreeSet<_> = cleanup_covered.iter().collect();
-        let preserve_replacements: BTreeSet<_> = replacements
-            .iter()
-            .filter(|(old, _)| dropped.contains(old))
-            .map(|(_, replacement)| replacement)
-            .collect();
-        let renderable_cleanup = self.renderable_covered(&cleanup_ops, &cleanup_covered);
-        pass_edited.include(&renderable_cleanup);
-        renderable_covered.extend(renderable_cleanup);
-        ops.extend(cleanup_ops);
-        covered.extend(cleanup_covered);
-
+        let renderable_covered = self.renderable_covered(&ops, &covered);
+        let pass_edited = edited.including(&renderable_covered);
         // A rewrite with no batch rearms the emergency lane, so outputs that
         // become droppable later can still form one (the plugin keeps the
         // episode armed on such a pass). A changed prefix loses the cache
