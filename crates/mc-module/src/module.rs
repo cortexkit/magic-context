@@ -60,6 +60,10 @@ mod dreamer;
 mod dreamer_restart_tests;
 #[cfg(test)]
 mod first_view_tests;
+#[path = "module/fork.rs"]
+mod fork;
+#[path = "module/fork_rows.rs"]
+mod fork_rows;
 mod lifecycle;
 mod memory_packs;
 mod moves;
@@ -951,6 +955,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // could not be read, in the order they arrived.
             let mut unread: VecDeque<Job> = VecDeque::new();
             let mut read_again = saved_state::Again::default();
+            let mut fork_waiting: Option<fork::Waiting> = None;
             // Every session withdraws pending tool-result sends at run end.
             // Only a session without a summarizer is then freed sooner.
             let run_end = inner.client.run_ends().map(|ends| {
@@ -1041,6 +1046,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             !finishing_write
                         };
                         let read_again_at = read_again.due(!unread.is_empty());
+                        let fork_at = fork_waiting.as_ref().map(|waiting| waiting.next);
+                        let read_at = read_again_at.into_iter().chain(fork_at).min();
                         // Biased, so a job that is waiting always runs before
                         // the session is freed.
                         tokio::select! {
@@ -1051,7 +1058,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             },
                             event = stretches.next() => Job::Stretch(event),
                             deadline = wrapup_timer.next() => Job::WrapupRetry(deadline),
-                            () = tokio::time::sleep_until(read_again_at.unwrap_or(now)), if read_again_at.is_some() => {
+                            () = tokio::time::sleep_until(read_at.unwrap_or(now)), if read_at.is_some() => {
+                                if let Some(waiting) = fork_waiting.as_ref().filter(|waiting| waiting.next <= tokio::time::Instant::now()) {
+                                    ready.push_back(waiting.job());
+                                    continue;
+                                }
                                 read_again.tried();
                                 match saved_state::readable(&inner, &held_key, session.as_mut()) {
                                     Ok(()) => ready.extend(unread.drain(..)),
@@ -1059,7 +1070,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 }
                                 continue;
                             }
-                            () = tokio::time::sleep_until(quiet_at), if time_to_rest => {
+                            () = tokio::time::sleep_until(quiet_at), if time_to_rest && fork_waiting.is_none() => {
                                 // No further text write starts once the
                                 // quiet time has passed.
                                 stretches.go_quiet();
@@ -1071,7 +1082,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 if retry_save && held.is_empty() && unread.is_empty() {
                                     retry_save = !retry_checkpoint(session.as_mut(), &mut saved);
                                 }
-                                let freed = held.is_empty()
+                                let freed = fork_waiting.is_none() && held.is_empty()
                                     && unread.is_empty()
                                     && !retry_save
                                     // Keep the run-end watch until it can withdraw the send,
@@ -1811,106 +1822,182 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         wrapup_stop_reply = Some((mark, reply));
                     }
-                    Job::Setup(route, request, features, view_seen, mut done) => match &mut session
-                    {
-                        // A session that so far only called tools starts
-                        // afresh below, like any new one.
-                        Some(existing) if existing.compacting() => {
-                            existing.watch_setup_view(view_seen, &mut done);
-                            project_packs::ensure(&inner, &route, existing, Some(features), &own)
-                                .await;
-                            existing
-                                .setup_with_wait(
-                                    inner.client.as_ref(),
-                                    settings,
+                    Job::Setup(route, request, features, view_seen, mut done) => {
+                        match &mut session {
+                            // A session that so far only called tools starts
+                            // afresh below, like any new one.
+                            Some(existing) if existing.compacting() => {
+                                fork_waiting = None;
+                                existing.watch_setup_view(view_seen, &mut done);
+                                project_packs::ensure(
+                                    &inner,
                                     &route,
-                                    &request,
-                                    features,
-                                    done,
+                                    existing,
+                                    Some(features),
+                                    &own,
                                 )
                                 .await;
-                            crate::retire::record_setup(
-                                inner
-                                    .search
-                                    .as_ref()
-                                    .map(|search| search.context_writer())
-                                    .as_ref(),
-                                &route,
-                                existing,
-                            );
-                            // A session a tool call or app read restored before
-                            // its first Setup in this process follows an earlier
-                            // process's first turn too. One this process set up
-                            // before finds none unless a payer rest is waiting.
-                            if let Some(request) = existing
-                                .setup_follow(settings, &inner.stop_sessions)
-                                .await
-                                .or_else(|| existing.host_setup_summary(settings))
-                            {
-                                start_summary(&inner, own.clone(), request, &held_key);
-                            }
-                        }
-                        _ => {
-                            let mut fresh =
-                                Session::new(&route, &request, features, inner.db.clone());
-                            // A tools-only chat still has live memory authority
-                            // when it gets its first full Setup in the same project.
-                            if let Some(old) = session
-                                .as_ref()
-                                .filter(|old| old.config_project_id() == fresh.config_project_id())
-                            {
-                                fresh.inherit_memory_context(old);
-                            }
-                            fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
-                            fresh.set_store(inner.store.clone());
-                            fresh.share_refused_reads(&inner.refused_reads);
-                            let stored = stored.take().expect("a first Setup reads the stores");
-                            if let Some(summaries) = stored.summaries {
-                                fresh.take_summaries(summaries);
-                            }
-                            match stored.state {
-                                Some(durable) => fresh.restore(durable),
-                                None => fresh.arrived_without_state(),
-                            }
-                            fresh.watch_setup_view(view_seen, &mut done);
-                            project_packs::ensure(&inner, &route, &mut fresh, Some(features), &own)
-                                .await;
-                            fresh
-                                .setup_with_wait(
-                                    inner.client.as_ref(),
-                                    settings,
+                                existing
+                                    .setup_with_wait(
+                                        inner.client.as_ref(),
+                                        settings,
+                                        &route,
+                                        &request,
+                                        features,
+                                        done,
+                                    )
+                                    .await;
+                                crate::retire::record_setup(
+                                    inner
+                                        .search
+                                        .as_ref()
+                                        .map(|search| search.context_writer())
+                                        .as_ref(),
                                     &route,
-                                    &request,
-                                    features,
-                                    done,
+                                    existing,
+                                );
+                                // Even if a tool call or app read loaded this session,
+                                // Setup can still reattach an earlier process's
+                                // summary run or resume one held by the payer.
+                                if let Some(request) = existing
+                                    .setup_follow(settings, &inner.stop_sessions)
+                                    .await
+                                    .or_else(|| existing.host_setup_summary(settings))
+                                {
+                                    start_summary(&inner, own.clone(), request, &held_key);
+                                }
+                            }
+                            _ => {
+                                let mut fresh =
+                                    Session::new(&route, &request, features, inner.db.clone());
+                                // Carry the tools-only chat's memory context into its
+                                // first Setup in the same project.
+                                if let Some(old) = session.as_ref().filter(|old| {
+                                    old.config_project_id() == fresh.config_project_id()
+                                }) {
+                                    fresh.inherit_memory_context(old);
+                                }
+                                fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
+                                fresh.set_store(inner.store.clone());
+                                fresh.share_refused_reads(&inner.refused_reads);
+                                let mut stored =
+                                    stored.take().expect("a first Setup reads the stores");
+                                let copying_fork = (session.is_none() || fork_waiting.is_some())
+                                    && stored.state.is_none()
+                                    && request.forked_from.is_some();
+                                if let Some(db) = &inner.db {
+                                    match fork_rows::clean(db, &held_key, stored.state.is_some()) {
+                                        Ok(true) if stored.state.is_none() => {
+                                            // The read before this job can have seen the staged rows.
+                                            stored.summaries = None;
+                                        }
+                                        Err(error) if copying_fork => {
+                                            tracing::debug!(session = %held_key.session, %error, "ck-mc: waiting to clear an interrupted fork copy");
+                                            fork_waiting = Some(fork::Waiting::again(
+                                                fork_waiting.take(),
+                                                route,
+                                                request,
+                                                features,
+                                                view_seen,
+                                            ));
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if fork_waiting.as_ref().is_some_and(fork::Waiting::expired) {
+                                    tracing::warn!(session = %held_key.session, "ck-mc: fork copy did not finish within one hour; treating the fork as a new session");
+                                } else if let Some(member) =
+                                    request.forked_from.as_ref().filter(|_| copying_fork)
+                                {
+                                    match fork::copy(&inner, &route, member).await {
+                                        Ok(state) => {
+                                            stored.state = Some(state);
+                                            if let Some(db) = &inner.db {
+                                                stored.summaries = db
+                                                    .readable_summaries(
+                                                        &held_key.harness,
+                                                        &held_key.session,
+                                                    )
+                                                    .ok();
+                                            }
+                                        }
+                                        Err(fork::Error::New(reason)) => {
+                                            tracing::info!(session = %held_key.session, %reason, "ck-mc: treating the fork as a new session")
+                                        }
+                                        Err(fork::Error::Wait(error)) => {
+                                            tracing::debug!(session = %held_key.session, %error, "ck-mc: waiting to copy the fork's shared prefix");
+                                            fork_waiting = Some(fork::Waiting::again(
+                                                fork_waiting.take(),
+                                                route,
+                                                request,
+                                                features,
+                                                view_seen,
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                fork_waiting = None;
+                                if let Some(summaries) = stored.summaries {
+                                    fresh.take_summaries(summaries);
+                                }
+                                match stored.state {
+                                    Some(durable) => fresh.restore(durable),
+                                    None => fresh.arrived_without_state(),
+                                }
+                                fresh.watch_setup_view(view_seen, &mut done);
+                                project_packs::ensure(
+                                    &inner,
+                                    &route,
+                                    &mut fresh,
+                                    Some(features),
+                                    &own,
                                 )
                                 .await;
-                            crate::retire::record_setup(
-                                inner
-                                    .search
-                                    .as_ref()
-                                    .map(|search| search.context_writer())
-                                    .as_ref(),
-                                &route,
-                                &mut fresh,
-                            );
-                            if fresh.supports_stretch_writes() {
-                                stretches.request();
+                                fresh
+                                    .setup_with_wait(
+                                        inner.client.as_ref(),
+                                        settings,
+                                        &route,
+                                        &request,
+                                        features,
+                                        done,
+                                    )
+                                    .await;
+                                crate::retire::record_setup(
+                                    inner
+                                        .search
+                                        .as_ref()
+                                        .map(|search| search.context_writer())
+                                        .as_ref(),
+                                    &route,
+                                    &mut fresh,
+                                );
+                                if fresh.supports_stretch_writes() {
+                                    stretches.request();
+                                }
+                                // A first turn an earlier module process sent for
+                                // this session is followed now, before any pass
+                                // could send its chunk again.
+                                if let Some(request) = fresh
+                                    .setup_follow(settings, &inner.stop_sessions)
+                                    .await
+                                    .or_else(|| fresh.host_setup_summary(settings))
+                                {
+                                    start_summary(&inner, own.clone(), request, &held_key);
+                                }
+                                session = Some(fresh);
                             }
-                            // A first turn an earlier module process sent for
-                            // this session is followed now, before any pass
-                            // could send its chunk again.
-                            if let Some(request) = fresh
-                                .setup_follow(settings, &inner.stop_sessions)
-                                .await
-                                .or_else(|| fresh.host_setup_summary(settings))
-                            {
-                                start_summary(&inner, own.clone(), request, &held_key);
-                            }
-                            session = Some(fresh);
                         }
-                    },
+                    }
                     Job::Notice(notice) => {
+                        if let Some(waiting) = &mut fork_waiting {
+                            waiting.request.newest = notice.newest;
+                            waiting.request.host_compacted_through = notice.host_compacted_through;
+                            ready.push_back(waiting.job());
+                            continue;
+                        }
                         if let Some(session) = &mut session {
                             if let Some(request) = session
                                 .notice(inner.client.as_ref(), settings, notice)
@@ -1996,6 +2083,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::ProjectPack(..) => unreachable!("pack answers bypass work dispatch"),
                     Job::Ride(ride, reply) => {
+                        if fork_waiting.is_some() {
+                            let _ = reply.send(Ok(None));
+                            continue;
+                        }
                         // A held session checks its summaries again first,
                         // and once they pass reads the transcript here.
                         if let Some(session) = session.as_mut() {
@@ -2066,6 +2157,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         mut timing,
                     } => {
                         timing.mark("settings");
+                        if fork_waiting.is_some()
+                            && matches!(
+                                name.as_str(),
+                                "ctx_expand" | "ctx_note" | "ctx_reduce" | "ctx_keep"
+                            )
+                        {
+                            let _ = reply.send(Err(saved_state::Refused::ForNow.tool()));
+                            continue;
+                        }
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
                             if !without_state {

@@ -42,6 +42,33 @@ impl RefusalBasis {
 }
 
 impl Session {
+    pub(super) async fn offer_fork_view<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+    ) -> bool {
+        let Some(prepared) = self.fork_view.take() else {
+            return false;
+        };
+        let mut ops = prepared.ops.clone();
+        if !prepared.frozen {
+            self.fold_due = true;
+            let (mut head, _) = self.history_ops(settings, false);
+            head.append(&mut ops);
+            ops = head;
+        }
+        if !ops.is_empty() {
+            let delivered = match self.seal(ops, &[]) {
+                Some(view) => self.publish(client, view).await,
+                None => false,
+            };
+            if !delivered {
+                self.fork_view = Some(prepared);
+            }
+        }
+        true
+    }
+
     /// The view that answers a ride, if any. When the ride's request does not
     /// fit even then, a summary is asked for ([`Session::refusal_summary`]).
     pub fn ride(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
@@ -1177,7 +1204,6 @@ impl Session {
 
     /// Turn a pass's edits into the next view, and forget the queued drops
     /// it covers.
-    #[cfg(test)]
     pub(super) fn seal(&mut self, ops: Vec<EditOp>, covered: &[lanes::PartKey]) -> Option<View> {
         let remaining = ops
             .iter()

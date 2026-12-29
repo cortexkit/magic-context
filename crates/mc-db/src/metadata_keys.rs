@@ -13,6 +13,10 @@ pub mod runner_move {
     pub const PROGRESS_PREFIX: &str = "mode3_runner_move:";
 }
 
+pub mod fork_copy {
+    pub const PREFIX: &str = "ck_mc_fork_pending:";
+}
+
 pub mod move_renumber {
     pub const PROGRESS_PREFIX: &str = "mode3_renumber:";
 }
@@ -147,6 +151,7 @@ const FAMILIES: &[(&str, Class)] = &[
     // acknowledged, for the settings it declares. No chat data.
     (crate::memory_profile::TASK_KINDS_RECORD_KEY, Global),
     (search_gaps::PREFIX, Session),
+    (fork_copy::PREFIX, Session),
     // Standalone plugin keys (including families the Rust mover can update).
     (move_batches::SEARCH_SKIP_PREFIX, IndexSkip),
     ("retrospective_activity:", Session),

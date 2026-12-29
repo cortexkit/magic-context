@@ -417,6 +417,9 @@ impl Session {
         self.log_render_location(&notice.events);
         self.forget_missing();
         self.note_keep_index();
+        if self.offer_fork_view(client, settings).await {
+            return None;
+        }
         if render_repeat {
             return None;
         }

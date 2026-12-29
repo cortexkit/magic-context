@@ -80,6 +80,8 @@ pub struct Durable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_compaction: Option<crate::session::host_compaction::Boundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_view: Option<crate::session::ForkView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_retry: Option<crate::session::wrapup_retry::Retry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summarizer_status: Option<crate::app_read::summarizer::Saved>,

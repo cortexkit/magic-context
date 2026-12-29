@@ -56,7 +56,7 @@ pub mod closed;
 mod closed_edits;
 mod list;
 pub use list::MoveList;
-mod runner;
+pub(crate) mod runner;
 pub(crate) use runner::{source_name, tables as session_row_tables};
 pub(crate) mod stalled;
 

@@ -92,6 +92,7 @@ pub struct Session {
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
     host_compaction: Option<host_compaction::Boundary>,
+    fork_view: Option<ForkView>,
     wrapup_retry: Option<wrapup_retry::Retry>,
     wrapup_timer_ready: bool,
     wrapup_ask_spend_limit: bool,
@@ -553,6 +554,14 @@ pub struct Session {
     agent_recorded: bool,
 }
 
+/// A copied fork is already durable when its first view is prepared. This
+/// records the edits still to offer if the process stops after the copy.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForkView {
+    pub(crate) frozen: bool,
+    pub(crate) ops: Vec<EditOp>,
+}
+
 /// A view the runner took (an `apply_view` it accepted, or a ride's answer)
 /// and has not yet reported applying. The runner can still refuse it at a
 /// step boundary (a `view_refused` event), and then ck-mc puts back what
@@ -632,6 +641,10 @@ pub struct Unconfirmed {
 }
 
 impl Unconfirmed {
+    pub(crate) fn fork_prior_baseline(&self) -> Option<&Arc<Baseline>> {
+        self.before.baseline.as_ref()
+    }
+
     pub(crate) fn move_prior_cut(&self) -> Option<u64> {
         self.before.cut
     }

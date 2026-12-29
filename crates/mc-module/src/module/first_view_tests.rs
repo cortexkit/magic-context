@@ -23,6 +23,8 @@ use tokio::time::{advance, Instant};
 struct Client {
     entries: Mutex<Vec<Entry>>,
     offered: Mutex<Vec<(SessionRef, View)>>,
+    fork_source_reads: AtomicUsize,
+    fork_source_unavailable: AtomicBool,
     hold_offer: Option<Hold>,
     hold_read: Option<Hold>,
     hold_media: Option<Hold>,
@@ -53,6 +55,12 @@ fn cursor(entry: &Entry) -> Cursor {
 
 impl RunnerClient for Client {
     async fn read(&self, key: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        if key.session == "fork-origin" {
+            self.fork_source_reads.fetch_add(1, Ordering::Relaxed);
+            if self.fork_source_unavailable.load(Ordering::Relaxed) {
+                return Err(ClientError::refused("transient", "origin read busy"));
+            }
+        }
         if key.session == "first" {
             let hold = match request.select {
                 Select::After { .. } => self.hold_read.as_ref(),
@@ -156,6 +164,41 @@ impl Fixture {
         self.module.inner.client.as_ref()
     }
 
+    fn with_fork_source() -> (Self, SetupRequest) {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            text(1, Role::User),
+            text(2, Role::Assistant),
+            text(3, Role::User),
+            text(4, Role::Assistant),
+        ];
+        let shared = cursor(&entries[3]);
+        let client = Client {
+            entries: Mutex::new(entries),
+            ..Client::default()
+        };
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let origin = SessionRef::new("runner", "mock", "fork-origin");
+        store
+            .save(&origin, &crate::store::Durable::default())
+            .unwrap();
+        db.with_connection(|conn| conn.execute(
+            "INSERT INTO compartments (session_id, harness, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at)
+             VALUES ('fork-origin', 'mock', 1, 1, 2, 'm1', 'm2', 'title', 'summary text', 'summary text', 1)", [],
+        )).unwrap();
+        let module = Module::new(client, Settings::default(), Some(db), Some(store));
+        let f = Self { module, dir };
+        let mut setup = f.request();
+        setup.forked_from = Some(cortexkit_role_compaction::setup::ForkedFrom::new(
+            "mock",
+            "fork-origin",
+            shared,
+            "m4",
+        ));
+        (f, setup)
+    }
+
     fn route(&self, chat: &str) -> Route {
         Route {
             session: SessionRef::new("runner", "mock", chat),
@@ -184,6 +227,160 @@ impl Fixture {
         request.view_in_setup = Some(true);
         request
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_transient_read_retries_without_another_setup_or_saving_first() {
+    without_auto_advance("fork read timer", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        let store = f.module.inner.store.as_ref().unwrap();
+        f.client()
+            .fork_source_unavailable
+            .store(true, Ordering::Relaxed);
+        assert_eq!(
+            f.module.setup_ready(route.clone(), setup).await.unwrap(),
+            SetupAnswer::Ready
+        );
+        assert!(store.read_state(&route.session).unwrap().is_none());
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 1);
+        f.client()
+            .fork_source_unavailable
+            .store(false, Ordering::Relaxed);
+        advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert!(store.read_state(&route.session).unwrap().is_some());
+        let views = f.client().offered.lock().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].0, route.session);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_final_mismatch_never_retries() {
+    without_auto_advance("fork mismatch", async {
+        let (f, mut setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        setup.forked_from.as_mut().unwrap().origin_mid = "old-m4".into();
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        advance(Duration::from_secs(10)).await;
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 1);
+        assert!(f
+            .module
+            .inner
+            .db
+            .as_ref()
+            .unwrap()
+            .compartments("mock", "fork")
+            .unwrap()
+            .is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fork_gives_up_on_transient_reads_after_one_hour() {
+    without_auto_advance("fork deadline", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        let store = f.module.inner.store.as_ref().unwrap();
+        f.client()
+            .fork_source_unavailable
+            .store(true, Ordering::Relaxed);
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        assert!(store.read_state(&route.session).unwrap().is_none());
+        advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert!(store.read_state(&route.session).unwrap().is_some());
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn setup_recovers_host_compaction_after_notice_answer_without_checkpoint() {
+    let (f, mut request) = Fixture::with_fork_source();
+    request.forked_from = None;
+    let route = f.route("host-compacted");
+    f.module
+        .setup_ready(route.clone(), request.clone())
+        .await
+        .unwrap();
+    f.module.idle_foreground(&route.session).await.unwrap();
+    let before_checkpoint = f
+        .module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .read_state(&route.session)
+        .unwrap()
+        .unwrap();
+    assert!(before_checkpoint.wrapup_target.is_none());
+
+    let (paused, release) = f.module.stop_worker_save(&route.session);
+    let mut notice = NoticeRequest::new(
+        1,
+        Conditions::new(
+            request.model.clone(),
+            request.context_window,
+            request.output_reserve,
+            request.rules.clone(),
+        ),
+    );
+    notice.newest = request.newest.clone();
+    notice.host_compacted_through = request.newest.clone();
+    assert_eq!(
+        f.module.notice(&route.session, notice).unwrap(),
+        NoticeAnswer::Received
+    );
+    paused.await.unwrap();
+    assert_eq!(
+        f.module
+            .inner
+            .store
+            .as_ref()
+            .unwrap()
+            .read_state(&route.session)
+            .unwrap(),
+        Some(before_checkpoint)
+    );
+
+    // The restarted module sees exactly the last checkpoint, not the state
+    // of the worker still paused after acknowledging the notice.
+    let recovered = Module::new(
+        Client {
+            entries: Mutex::new(f.client().entries.lock().unwrap().clone()),
+            ..Client::default()
+        },
+        Settings::default(),
+        Some(ContextDb::create_for_tests(&f.dir.path().join("recovered.db")).unwrap()),
+        Some(Store::open(&f.dir.path().join("sessions.db")).unwrap()),
+    );
+    request.host_compacted_through = request.newest.clone();
+    recovered.setup_ready(route.clone(), request).await.unwrap();
+    recovered.idle_foreground(&route.session).await.unwrap();
+    let durable = recovered
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .read_state(&route.session)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        durable
+            .wrapup_target
+            .as_ref()
+            .map(|target| (target.host, target.until)),
+        Some((true, 5))
+    );
+    release.send(()).unwrap();
+    f.module.idle_foreground(&route.session).await.unwrap();
 }
 
 /// Poll exactly once, without waiting or allowing the virtual clock to jump.
