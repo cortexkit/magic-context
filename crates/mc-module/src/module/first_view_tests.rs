@@ -25,6 +25,9 @@ struct Client {
     offered: Mutex<Vec<(SessionRef, View)>>,
     fork_source_reads: AtomicUsize,
     fork_source_unavailable: AtomicBool,
+    /// Reads of the origin after which its last shared message is another one.
+    fork_source_undone_after: AtomicUsize,
+    refuse_views: AtomicUsize,
     hold_offer: Option<Hold>,
     hold_read: Option<Hold>,
     hold_media: Option<Hold>,
@@ -79,7 +82,17 @@ impl RunnerClient for Client {
             Select::Mids { mids } => mids.contains(&entry.mid),
             _ => false,
         });
-        Ok(ReadPage::new(selected.cloned().collect(), head))
+        let mut selected: Vec<_> = selected.cloned().collect();
+        let undone = self.fork_source_undone_after.load(Ordering::Relaxed);
+        if key.session == "fork-origin"
+            && undone > 0
+            && self.fork_source_reads.load(Ordering::Relaxed) > undone
+        {
+            for entry in selected.iter_mut().filter(|entry| entry.ordinal == 4) {
+                entry.mid = "another-m4".into();
+            }
+        }
+        Ok(ReadPage::new(selected, head))
     }
 
     async fn apply_view(
@@ -95,6 +108,19 @@ impl RunnerClient for Client {
             if let Some(hold) = &self.hold_offer {
                 hold.pass().await;
             }
+        }
+        if self
+            .refuse_views
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(ApplyViewAnswer::Refused {
+                refusal: cortexkit_role_compaction::view::ViewRefusal::UnsupportedEdit {
+                    edit_index: 0,
+                },
+            });
         }
         Ok(ApplyViewAnswer::Accepted)
     }
@@ -258,6 +284,70 @@ async fn fork_transient_read_retries_without_another_setup_or_saving_first() {
         let views = f.client().offered.lock().unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].0, route.session);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_origin_undone_while_its_rows_were_read_gives_the_fork_nothing() {
+    without_auto_advance("fork undone", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        // The boundary, then the prefix; the third read is the second look.
+        f.client()
+            .fork_source_undone_after
+            .store(2, Ordering::Relaxed);
+        f.module.setup_ready(route.clone(), setup).await.unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        assert_eq!(f.client().fork_source_reads.load(Ordering::Relaxed), 3);
+        let db = f.module.inner.db.as_ref().unwrap();
+        assert!(db.compartments("mock", "fork").unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fork_whose_first_view_is_refused_goes_on_with_a_new_one() {
+    without_auto_advance("fork refused", async {
+        let (f, setup) = Fixture::with_fork_source();
+        let route = f.route("fork");
+        f.client().refuse_views.store(3, Ordering::Relaxed);
+        f.module
+            .setup_ready(route.clone(), setup.clone())
+            .await
+            .unwrap();
+        f.module.idle_foreground(&route.session).await.unwrap();
+        for seq in 1..=4 {
+            let mut notice = NoticeRequest::new(
+                seq,
+                Conditions::new(
+                    setup.model.clone(),
+                    setup.context_window,
+                    setup.output_reserve,
+                    setup.rules.clone(),
+                ),
+            );
+            notice.newest = setup.newest.clone();
+            f.module.notice(&route.session, notice).unwrap();
+            f.module.idle_foreground(&route.session).await.unwrap();
+        }
+        let state = f
+            .module
+            .inner
+            .store
+            .as_ref()
+            .unwrap()
+            .read_state(&route.session)
+            .unwrap()
+            .unwrap();
+        assert!(state.fork_view.is_none());
+        let offered = f.client().offered.lock().unwrap();
+        assert_eq!(offered.len(), 4, "three refused, one taken");
+        assert!(offered[3].1.edits.iter().any(|edit| matches!(
+            &edit.op,
+            cortexkit_role_compaction::view::EditOp::Insert { message, .. }
+                if format!("{message:?}").contains("summary text")
+        )));
     })
     .await;
 }

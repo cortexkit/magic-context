@@ -266,12 +266,11 @@ impl Rows {
                             let Value::Integer(ordinal) = coordinate else {
                                 return Err("non-integer summary endpoint".into());
                             };
-                            let Some((source, dest)) = mids.get(&(*ordinal as u64)) else {
+                            // Positions place a summary. Its stored ids can be empty (an
+                            // imported chat) or older than a move to another harness.
+                            let Some((_, dest)) = mids.get(&(*ordinal as u64)) else {
                                 return Err("shared summary endpoint not in transcript".into());
                             };
-                            if value[i] != Value::Text(source.clone()) {
-                                return Err("summary endpoint no longer matches the origin".into());
-                            }
                             value[i] = Value::Text(dest.clone());
                         }
                         _ => {}

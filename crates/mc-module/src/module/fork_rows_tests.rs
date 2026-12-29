@@ -65,6 +65,30 @@ fn fork_rows_recover_between_stores_and_copy_only_the_shared_prefix() {
 }
 
 #[test]
+fn a_summary_with_an_empty_or_older_id_is_copied_by_its_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let (origin, fork) = keys();
+    db.with_connection(|conn| {
+        summary(conn, 1, 2);
+        summary(conn, 2, 3);
+        conn.execute(
+            "UPDATE compartments SET start_message_id = '', end_message_id = 'before-the-move' WHERE sequence = 1",
+            [],
+        )
+        .unwrap();
+    });
+    db.with_connection(|conn| Rows::read(conn, &origin, &fork, 3, &shared(3)))
+        .unwrap()
+        .write(&db, &fork)
+        .unwrap();
+    let rows = db.compartments("host", "fork").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].end_message_id, "fork-2");
+    assert_eq!(rows[1].end_message_id, "fork-3");
+}
+
+#[test]
 fn fork_rows_do_not_copy_a_fact_in_flight_or_its_publication() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

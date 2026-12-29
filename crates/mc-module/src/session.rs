@@ -561,6 +561,9 @@ pub struct Session {
 pub struct ForkView {
     pub(crate) frozen: bool,
     pub(crate) ops: Vec<EditOp>,
+    /// How often the runner didn't take it.
+    #[serde(default)]
+    pub(crate) tries: u8,
 }
 
 /// A view the runner took (an `apply_view` it accepted, or a ride's answer)

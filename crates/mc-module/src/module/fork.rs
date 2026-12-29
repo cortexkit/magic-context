@@ -94,12 +94,7 @@ pub(super) async fn copy<C: RunnerClient>(
     let Some(previous) = ordinal.checked_sub(1) else {
         return Err(Error::New("the shared boundary has no entry"));
     };
-    let boundary = read_page(inner.client.as_ref(), &origin, previous, 1).await?;
-    if !boundary
-        .entries
-        .first()
-        .is_some_and(|entry| entry.ordinal == ordinal && entry.mid == fork.origin_mid)
-    {
+    if !boundary_holds(inner.client.as_ref(), &origin, previous, fork).await? {
         return Err(Error::New(
             "the origin's entry at the shared boundary does not match",
         ));
@@ -129,6 +124,12 @@ pub(super) async fn copy<C: RunnerClient>(
     let rows = db
         .with_connection(|conn| fork_rows::Rows::read(conn, &origin, key, ordinal, &mids))
         .map_err(Error::Wait)?;
+    // The rows say nothing about when the transcript they summarize was read.
+    if !boundary_holds(inner.client.as_ref(), &origin, previous, fork).await? {
+        return Err(Error::New(
+            "the origin changed before the shared boundary during the copy",
+        ));
+    }
     let state = prepare_state(saved, view, &mids, ordinal, &rows.summary_sequences());
     let longest_write = rows.write(db, key).map_err(Error::Wait)?;
     // A restart before this save leaves only the marked rows. The next
@@ -148,6 +149,20 @@ fn read_error(error: crate::client::ClientError) -> Error {
         }
         _ => Error::Wait(error.to_string()),
     }
+}
+
+/// Whether the origin still holds the message the fork shares with it last.
+async fn boundary_holds<C: RunnerClient>(
+    client: &C,
+    origin: &SessionRef,
+    previous: u64,
+    fork: &ForkedFrom,
+) -> Result<bool, Error> {
+    let page = read_page(client, origin, previous, 1).await?;
+    Ok(page
+        .entries
+        .first()
+        .is_some_and(|entry| entry.ordinal == previous + 1 && entry.mid == fork.origin_mid))
 }
 
 async fn read_page<C: RunnerClient>(
@@ -282,7 +297,11 @@ fn prepare_state(
     crate::store::Durable {
         queued,
         baseline: baseline.filter(|_| frozen).cloned(),
-        fork_view: Some(crate::session::ForkView { frozen, ops }),
+        fork_view: Some(crate::session::ForkView {
+            frozen,
+            ops,
+            tries: 0,
+        }),
         ..Default::default()
     }
 }

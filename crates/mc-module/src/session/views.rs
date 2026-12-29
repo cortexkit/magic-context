@@ -42,12 +42,16 @@ impl RefusalBasis {
 }
 
 impl Session {
+    /// Offer a new fork its first view, and say whether that was this pass's
+    /// work. The origin's frozen bytes are tried twice, in case the runner was
+    /// only out of reach, then the shared drops under a freshly rendered head.
+    /// After that the fork goes on like any chat whose head is stale.
     pub(super) async fn offer_fork_view<C: RunnerClient>(
         &mut self,
         client: &C,
         settings: &Settings,
     ) -> bool {
-        let Some(prepared) = self.fork_view.take() else {
+        let Some(mut prepared) = self.fork_view.take() else {
             return false;
         };
         let mut ops = prepared.ops.clone();
@@ -63,6 +67,19 @@ impl Session {
                 None => false,
             };
             if !delivered {
+                prepared.tries += 1;
+                if prepared.tries == 3 {
+                    tracing::warn!(session = %self.key.session, "ck-mc: session: the runner did not take a fork's first view; the chat goes on with a new one");
+                    self.fold_due = true;
+                    self.head_stale = true;
+                    return false;
+                }
+                if prepared.tries == 2 {
+                    prepared.frozen = false;
+                    prepared
+                        .ops
+                        .retain(|op| matches!(op, EditOp::Drop { .. } | EditOp::Replace { .. }));
+                }
                 self.fork_view = Some(prepared);
             }
         }
