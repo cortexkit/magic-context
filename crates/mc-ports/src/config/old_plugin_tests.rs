@@ -316,6 +316,12 @@ fn settings_do_not_forward_expansion_keys_or_credentials_in_other_values() {
         for section in ["embedding", "rerank", "rerank_backend"] {
             assert!(settings[section].get("api_key").is_none());
         }
+        // `keys` already asks for them. As settings without a counterpart they
+        // would look lost.
+        assert!(!report
+            .left
+            .iter()
+            .any(|left| left.setting.contains("api_key")));
         for printable in [
             serde_json::to_string(&report).unwrap(),
             format!("{report:?}"),
@@ -326,6 +332,58 @@ fn settings_do_not_forward_expansion_keys_or_credentials_in_other_values() {
                 assert!(!printable.contains("PRIVATE_EMBEDDING"));
             }
         }
+    }
+}
+
+#[test]
+fn a_credential_inside_a_name_never_leaves_the_file() {
+    let report = report(
+        &json!({
+            "embedding": {"api_key": "PRIVATE_EMBEDDING"},
+            "execute_threshold_percentage": {
+                "default": 70,
+                "example/model": 75,
+                "example/PRIVATE_EMBEDDING": 80
+            }
+        }),
+        &[],
+    );
+    let thresholds = &report.settings["execute_threshold_percentage"];
+    assert_eq!(*thresholds, json!({"default": 70, "example/model": 75}));
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(!serialized.contains("PRIVATE_EMBEDDING"), "{serialized}");
+}
+
+#[test]
+fn every_value_that_the_module_refuses_is_named() {
+    for (user, name) in [
+        (
+            json!({"memory": {"enabled": "sometimes"}}),
+            "memory.enabled",
+        ),
+        (json!({"language": 7}), "language"),
+        // Outside the limits of the module's own schema.
+        (
+            json!({"embedding": {"provider": "local", "dimensions": 99_999}}),
+            "embedding.dimensions",
+        ),
+        (json!({"rerank": {"top_n": 99}}), "rerank.top_n"),
+        (json!({"clock_note": "often"}), "clock_note"),
+        (
+            json!({"memory": {"auto_search": {"min_prompt_chars": 9_999}}}),
+            "memory.auto_search.min_prompt_chars",
+        ),
+        (
+            json!({"execute_threshold_percentage": {"default": 65, "example/model": "high"}}),
+            "execute_threshold_percentage.example/model",
+        ),
+    ] {
+        let left: Vec<_> = report(&user, &[])
+            .left
+            .into_iter()
+            .map(|left| left.setting)
+            .collect();
+        assert_eq!(left, [name], "{user}");
     }
 }
 

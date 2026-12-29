@@ -13,7 +13,7 @@ The answer never contains a key, a token, or a `{env:…}` or `{file:…}` refer
 | `summaries` | `false` when the person had switched summaries off. | The same. |
 | `keys` | Services whose key was in the old file, or named there by a reference: `embedding`, `rerank`. The key itself is never here. | Asks for the key and stores it in the vault. |
 | `lost` | Functions that end with the old plugin. | Shows one sentence for each. |
-| `left` | Settings that have no counterpart or a value that the new module refuses, by name. Missing when there are none. | Shows the names. |
+| `left` | Settings that had a value which the new module refuses, by name. Missing when there are none. A setting that the new module simply doesn't have isn't listed: what the person loses by it stands in `lost`, and a key stands in `keys`. | Shows the names. |
 | `plugin` | Settings that only the plugin inside the app reads. Missing when there are none. | Passes it on to the plugin. |
 
 ## Nightly work
