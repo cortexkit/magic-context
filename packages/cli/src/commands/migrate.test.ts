@@ -17,6 +17,7 @@ import { convertEntriesToRawMessages } from "@magic-context/pi-core/read-session
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { writeFileAtomic } from "../lib/atomic-write";
 import {
+    assertMigrationParentChain,
     type MigrationPendingRow,
     migrateOpenCodeSessionToPi,
     migrationKeyFor,
@@ -281,6 +282,75 @@ afterEach(() => {
 });
 
 describe("migrateOpenCodeSessionToPi", () => {
+    it.each([
+        [
+            "duplicate entry ID",
+            [
+                { id: "a", parentId: null },
+                { id: "a", parentId: null },
+            ],
+        ],
+        ["missing parent", [{ id: "a", parentId: "absent" }]],
+        [
+            "parent chain loops",
+            [
+                { id: "a", parentId: "b" },
+                { id: "b", parentId: "a" },
+            ],
+        ],
+        [
+            "does not reach every entry",
+            [
+                { id: "a", parentId: null },
+                { id: "b", parentId: null },
+            ],
+        ],
+    ] as const)("refuses to publish a branch with %s", (reason, branch) => {
+        expect(() => assertMigrationParentChain([{ type: "session" }, ...branch])).toThrow(reason);
+    });
+
+    it.each([
+        "pi",
+        "omp",
+    ] as const)("reserves source and generated entry IDs on one %s branch", (targetHarness) => {
+        const db = makeDb();
+        const cortexkitDb = makeCortexkitDb();
+        const { sessionId } = insertSyntheticSession(db);
+        db.exec("UPDATE part SET data = json_set(data, '$.callID', '00000000') WHERE id = 'prt_7'");
+        cortexkitDb
+            .prepare(`INSERT INTO compartments
+            (session_id,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
+            VALUES (?,0,1,1,'msg_1','msg_1','one','summary',5)`)
+            .run(sessionId);
+
+        // Every candidate collides once; the first also matches a source tool-call ID.
+        let draws = 0;
+        const options = {
+            db,
+            sessionId,
+            cortexkitDb,
+            targetHarness,
+            piSessionsRoot: join(tempDir(), "sessions"),
+            drawEntryId: () =>
+                Math.floor(draws++ / 2)
+                    .toString(16)
+                    .padStart(8, "0"),
+        };
+        const result = migrateOpenCodeSessionToPi(options);
+        const entries = readJsonl(result.outputPath).slice(1);
+        expect(draws).toBe(2 * entries.length + 1);
+        expect(entries.some((entry) => entry.type === "compaction")).toBe(true);
+        expect(
+            entries
+                .flatMap((entry) => entry.message?.content ?? [])
+                .find((part) => part.type === "toolCall")?.id,
+        ).toBe("00000000");
+        const ids = entries.map((entry) => entry.id);
+        expect(ids).not.toContain("00000000");
+        expect(new Set(ids).size).toBe(entries.length);
+        expect(entries.map((entry) => entry.parentId)).toEqual([null, ...ids.slice(0, -1)]);
+    });
+
     it("converts text, reasoning, tools, skips steps, and marks files", () => {
         const db = makeDb();
         const { sessionId, cwd } = insertSyntheticSession(db);

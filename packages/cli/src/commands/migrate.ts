@@ -51,6 +51,8 @@ export interface MigrateOpenCodeSessionToPiOptions {
     cortexkitDb?: DatabaseLike | null;
     fs?: FileSystemLike;
     now?: Date;
+    /** Supply candidate short IDs instead of drawing them from the system RNG. */
+    drawEntryId?: () => string;
     sessionId: string;
     maxMessages?: number;
     dryRun?: boolean;
@@ -556,19 +558,23 @@ function newestModel(rows: readonly OpenCodeMessageRow[], targetHarness: "pi" | 
     return { provider: DEFAULT_PROVIDER, modelId: DEFAULT_MODEL };
 }
 
-function normalizeOpenCodeTool(part: OpenCodePartData): {
+function sourceToolCallId(part: OpenCodePartData): string | undefined {
+    return part.callID ?? part.call_id ?? part.toolCallId ?? part.tool_call_id;
+}
+
+type AllocateEntryId = (prefix?: string) => string;
+
+function normalizeOpenCodeTool(
+    part: OpenCodePartData,
+    allocateId: AllocateEntryId,
+): {
     callId: string;
     name: string;
     input: unknown;
     output: unknown;
     isError: boolean;
 } {
-    const callId =
-        part.callID ??
-        part.call_id ??
-        part.toolCallId ??
-        part.tool_call_id ??
-        `migrated_${shortId()}`;
+    const callId = sourceToolCallId(part) ?? allocateId("migrated_");
     const name = part.tool ?? part.tool_name ?? part.name ?? part.state?.title ?? "unknown_tool";
     const input = part.input ?? part.state?.input ?? {};
     const output = part.output ?? part.state?.output ?? part.state?.metadata?.output ?? "";
@@ -626,6 +632,7 @@ interface AnswerSource {
 }
 
 function makeMessageEntry(
+    id: string,
     role: "user" | "assistant",
     text: string,
     timestamp: string,
@@ -640,7 +647,7 @@ function makeMessageEntry(
     };
     return {
         type: "message",
-        id: shortId(),
+        id,
         parentId,
         timestamp,
         message,
@@ -648,6 +655,7 @@ function makeMessageEntry(
 }
 
 function makeThinkingEntry(
+    id: string,
     text: string,
     timestamp: string,
     parentId: string | null,
@@ -655,7 +663,7 @@ function makeThinkingEntry(
 ): PiJson {
     return {
         type: "message",
-        id: shortId(),
+        id,
         parentId,
         timestamp,
         message: {
@@ -668,6 +676,7 @@ function makeThinkingEntry(
 }
 
 function makeToolCallEntry(
+    id: string,
     tool: { callId: string; name: string; input: unknown },
     timestamp: string,
     parentId: string | null,
@@ -675,7 +684,7 @@ function makeToolCallEntry(
 ): PiJson {
     return {
         type: "message",
-        id: shortId(),
+        id,
         parentId,
         timestamp,
         message: {
@@ -695,13 +704,14 @@ function makeToolCallEntry(
 }
 
 function makeToolResultEntry(
+    id: string,
     tool: { callId: string; name: string; output: unknown; isError: boolean },
     timestamp: string,
     parentId: string | null,
 ): PiJson {
     return {
         type: "message",
-        id: shortId(),
+        id,
         parentId,
         timestamp,
         message: {
@@ -717,14 +727,15 @@ function makeToolResultEntry(
 
 interface ConvertPartContext {
     role: "user" | "assistant";
-    row: OpenCodePartRow;
+    part: OpenCodePartData;
+    allocateId: AllocateEntryId;
     timestamp: string;
     parentId: string | null;
     source: AnswerSource;
 }
 
 function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
-    const part = parseJsonObject<OpenCodePartData>(ctx.row.data);
+    const { part, allocateId } = ctx;
     switch (part.type) {
         case "step-start":
         case "step-finish":
@@ -735,22 +746,51 @@ function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
             // model as if the person had written it.
             if (part.ignored === true) return [];
             return part.text
-                ? [makeMessageEntry(ctx.role, part.text, ctx.timestamp, ctx.parentId, ctx.source)]
+                ? [
+                      makeMessageEntry(
+                          allocateId(),
+                          ctx.role,
+                          part.text,
+                          ctx.timestamp,
+                          ctx.parentId,
+                          ctx.source,
+                      ),
+                  ]
                 : [];
         case "reasoning":
             return part.text
-                ? [makeThinkingEntry(part.text, ctx.timestamp, ctx.parentId, ctx.source)]
+                ? [
+                      makeThinkingEntry(
+                          allocateId(),
+                          part.text,
+                          ctx.timestamp,
+                          ctx.parentId,
+                          ctx.source,
+                      ),
+                  ]
                 : [];
         case "tool": {
-            const tool = normalizeOpenCodeTool(part);
-            const call = makeToolCallEntry(tool, ctx.timestamp, ctx.parentId, ctx.source);
-            const result = makeToolResultEntry(tool, ctx.timestamp, call.id as string);
+            const tool = normalizeOpenCodeTool(part, allocateId);
+            const call = makeToolCallEntry(
+                allocateId(),
+                tool,
+                ctx.timestamp,
+                ctx.parentId,
+                ctx.source,
+            );
+            const result = makeToolResultEntry(
+                allocateId(),
+                tool,
+                ctx.timestamp,
+                call.id as string,
+            );
             return [call, result];
         }
         case "file": {
             const name = part.filename ?? part.name ?? "attachment";
             return [
                 makeMessageEntry(
+                    allocateId(),
                     ctx.role,
                     `<file omitted: ${name}>`,
                     ctx.timestamp,
@@ -766,6 +806,7 @@ function convertPartToEntries(ctx: ConvertPartContext): PiJson[] {
 
 interface BuildEntriesResult {
     entries: PiJson[];
+    allocateId: AllocateEntryId;
     piSessionId: string;
     /**
      * Map from OpenCode message_id → the FIRST Pi entry id derived from that
@@ -791,6 +832,7 @@ function buildPiEntries(params: {
     provider: string;
     modelId: string;
     targetHarness: "pi" | "omp";
+    drawEntryId: () => string;
     /**
      * The Pi session identity for the migrated JSONL. Minted by the caller (or
      * reused from the migration journal on retry) rather than here, so the
@@ -800,7 +842,27 @@ function buildPiEntries(params: {
 }): BuildEntriesResult {
     const sessionUuid = params.piSessionId;
     const nowIso = params.now.toISOString();
-    const modelChangeId = shortId();
+    const takenIds = new Set([sessionUuid, params.session.id]);
+    for (const message of params.messages) takenIds.add(message.id);
+    const partsByMessage = new Map<string, OpenCodePartData[]>();
+    for (const row of params.parts) {
+        const part = parseJsonObject<OpenCodePartData>(row.data);
+        takenIds.add(row.id);
+        // A later tool can bring its own ID, so reserve it before drawing any IDs.
+        const callId = part.type === "tool" ? sourceToolCallId(part) : undefined;
+        if (callId !== undefined) takenIds.add(callId);
+        const list = partsByMessage.get(row.message_id) ?? [];
+        list.push(part);
+        partsByMessage.set(row.message_id, list);
+    }
+    const allocateId: AllocateEntryId = (prefix = "") => {
+        let id: string;
+        do id = prefix + params.drawEntryId();
+        while (takenIds.has(id));
+        takenIds.add(id);
+        return id;
+    };
+    const modelChangeId = allocateId();
     const entries: PiJson[] = [
         {
             type: "session",
@@ -827,19 +889,13 @@ function buildPiEntries(params: {
     // the migrated session. Its parent is the model change: both hosts read only
     // the entries on the way from the newest one back to the first.
     const boundary = makeMessageEntry(
+        allocateId(),
         "user",
         `<!-- migrated from OpenCode session ${params.session.id} at ${nowIso} -->\n\nThe following conversation was migrated from a different harness. Reasoning context from prior turns may be incomplete; tool calls reference tools that may not exist in this environment.`,
         nowIso,
         modelChangeId,
     );
     entries.push(boundary);
-
-    const partsByMessage = new Map<string, OpenCodePartRow[]>();
-    for (const part of params.parts) {
-        const list = partsByMessage.get(part.message_id) ?? [];
-        list.push(part);
-        partsByMessage.set(part.message_id, list);
-    }
 
     const messageIdToFirstPiEntryId = new Map<string, string>();
     const messageIdToLastPiEntryId = new Map<string, string>();
@@ -864,7 +920,8 @@ function buildPiEntries(params: {
         for (const part of partsByMessage.get(message.id) ?? []) {
             const newEntries = convertPartToEntries({
                 role,
-                row: part,
+                part,
+                allocateId,
                 timestamp,
                 parentId,
                 source,
@@ -886,10 +943,50 @@ function buildPiEntries(params: {
 
     return {
         entries,
+        allocateId,
         piSessionId: sessionUuid,
         messageIdToFirstPiEntryId,
         messageIdToLastPiEntryId,
     };
+}
+
+export function assertMigrationParentChain(entries: readonly PiJson[]): void {
+    // The session header is not a branch entry. Everything after it must be
+    // reachable exactly once from the leaf, or the host can silently lose history.
+    const parents = new Map<string, string | null>();
+    for (let index = 1; index < entries.length; index++) {
+        const { id, parentId } = entries[index];
+        if (typeof id !== "string" || !id || (parentId !== null && typeof parentId !== "string")) {
+            throw new Error(
+                "Cannot publish the migrated session: an entry has an invalid ID or parent ID.",
+            );
+        }
+        if (parents.has(id)) {
+            throw new Error(`Cannot publish the migrated session: duplicate entry ID ${id}.`);
+        }
+        parents.set(id, parentId);
+    }
+    const visited = new Set<string>();
+    let id = entries.at(-1)?.id as string | null | undefined;
+    while (id !== null) {
+        if (id === undefined) {
+            throw new Error(
+                "Cannot publish the migrated session: the branch has a missing parent or leaf.",
+            );
+        }
+        if (visited.has(id)) {
+            throw new Error(
+                `Cannot publish the migrated session: the parent chain loops at entry ${id}.`,
+            );
+        }
+        visited.add(id);
+        id = parents.get(id);
+    }
+    if (visited.size !== parents.size) {
+        throw new Error(
+            "Cannot publish the migrated session: the leaf does not reach every entry.",
+        );
+    }
 }
 
 function fetchRows(
@@ -1053,6 +1150,7 @@ interface CompactionMarkerResult {
 function insertCompactionMarker(
     entries: PiJson[],
     boundaryEntryId: string | undefined,
+    allocateId: AllocateEntryId,
 ): CompactionMarkerResult {
     if (boundaryEntryId === undefined) return { written: false };
 
@@ -1065,7 +1163,7 @@ function insertCompactionMarker(
     const compactedPrefixChars = entries
         .slice(0, boundaryIndex + 1)
         .reduce((total, entry) => total + JSON.stringify(entry.message ?? "").length, 0);
-    const compactionId = shortId();
+    const compactionId = allocateId();
     const marker: PiJson = {
         type: "compaction",
         id: compactionId,
@@ -1622,6 +1720,7 @@ export function migrateOpenCodeSessionToPi(
             modelId,
             targetHarness,
             piSessionId,
+            drawEntryId: opts.drawEntryId ?? shortId,
         });
         // Copy magic-context durable state (compartments, facts, notes) to the
         // new Pi session_id when the cortexkit DB is reachable.
@@ -1650,7 +1749,9 @@ export function migrateOpenCodeSessionToPi(
         const compactionMarker = insertCompactionMarker(
             buildResult.entries,
             copyResult.lastCompartmentEndPiEntryId,
+            buildResult.allocateId,
         );
+        assertMigrationParentChain(buildResult.entries);
 
         // Compartment ordinals are derived from the POST-INSERTION entry array
         // (the compaction marker above has mutated it) in the runtime reader's
