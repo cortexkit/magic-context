@@ -278,6 +278,84 @@ async fn project_leftovers_rejects_timeout_and_refusal_but_accepts_a_legacy_repl
 }
 
 #[tokio::test]
+async fn deletes_only_chats_that_still_belong_to_the_removed_project() {
+    let f = Leftovers::new().await;
+    let store = Store::open(&f.fixture.dir.path().join("sessions.db")).unwrap();
+    for (chat, runner, project) in [
+        ("reopened", "thalamus-harness", None),
+        ("stayed", "thalamus-harness", Some(PROJECT)),
+        ("disputed", "thalamus-harness", Some(PROJECT)),
+        ("disputed", "other-runner", None),
+    ] {
+        store
+            .save(
+                &SessionRef::new(runner, "opencode2", chat),
+                &crate::store::Durable {
+                    preset: Some("head".into()),
+                    setup_scope: Some(crate::store::SetupScope {
+                        workdir: Some("/work".into()),
+                        project: project.map(|id| crate::route::Project {
+                            id: id.into(),
+                            root: "/work".into(),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+    let context = f.fixture.context();
+    // Limit this review to the three chats with known outcomes.
+    context
+        .execute(
+            "DELETE FROM session_projects WHERE project_path = ?1",
+            [PROJECT],
+        )
+        .unwrap();
+    for chat in ["reopened", "stayed", "disputed"] {
+        context
+            .execute(
+                "INSERT INTO session_projects(session_id,harness,project_path,updated_at)
+             VALUES (?1,'opencode2',?2,1)",
+                rusqlite::params![chat, PROJECT],
+            )
+            .unwrap();
+        context.execute(
+            "INSERT INTO notes(type,status,content,harness,session_id,project_path,created_at,updated_at)
+             VALUES ('session','active','My handover note','opencode2',?1,?2,1,1)",
+            rusqlite::params![chat, PROJECT],
+        ).unwrap();
+    }
+
+    let params = f.review("chats").await;
+    let preview = f.preview(params.clone()).await;
+    assert_eq!(preview["available"], true, "{preview}");
+    let chats = preview["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["label"] == "Chat summaries and search entries: chats")
+        .expect("the preview counts the chats");
+    assert_eq!(chats["value"].as_f64(), Some(1.0), "{preview}");
+    let result = f
+        .run(run_params(params, &preview, "projectless-chat"), &yes)
+        .await;
+    assert_eq!(result["outcome"], "applied", "{result}");
+    let kept: Vec<String> = context
+        .prepare(
+            "SELECT session_id FROM notes WHERE content='My handover note' ORDER BY session_id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(kept, ["disputed", "reopened"]);
+}
+
+#[tokio::test]
 async fn deletes_only_reviewed_groups_and_keeps_revised_memory() {
     let f = Leftovers::new().await;
     let params = f.review("memories_local,notes").await;

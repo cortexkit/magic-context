@@ -206,12 +206,16 @@ pub(super) fn reviewed_chats_in(
     removal
 }
 
-/// Save what a Setup of the chat in `project` leaves in `sessions.db`.
-fn set_up_in(module: &Module<crate::transport::SubcRunnerClient>, session: &str, project: &str) {
+/// Save what the chat's Setup leaves in `sessions.db`, with or without a project.
+fn set_up_in(
+    module: &Module<crate::transport::SubcRunnerClient>,
+    session: &str,
+    project: Option<&str>,
+) {
     let state = crate::store::Durable {
         preset: Some(Preset::Head.as_str().into()),
         setup_scope: Some(crate::store::SetupScope {
-            project: Some(crate::route::Project {
+            project: project.map(|project| crate::route::Project {
                 id: project.into(),
                 root: "/work".into(),
             }),
@@ -232,7 +236,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
     let module = module_in(dir.path());
     let db = module.inner.db.clone().unwrap();
     db.with_connection(|conn| {
-        for session in ["went-on", "no-state", "moves-on"] {
+        for session in ["went-on", "reopened", "no-state", "moves-on"] {
             conn.execute(
                 "INSERT INTO session_projects(session_id,harness,project_path,updated_at)
                  VALUES (?1,'opencode','pj-remove',1)",
@@ -240,7 +244,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
             )
             .unwrap();
         }
-        for session in ["went-on", "no-state", "moves-on", "no-summary"] {
+        for session in ["went-on", "reopened", "no-state", "moves-on", "no-summary"] {
             conn.execute(
                 "INSERT INTO notes(type,status,content,harness,session_id,project_path,created_at,updated_at)
                  VALUES ('session','active','A note.','opencode',?1,'pj-remove',1,1)",
@@ -256,9 +260,10 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
         )
         .unwrap();
     });
-    set_up_in(&module, "went-on", "pj-other");
-    set_up_in(&module, "moves-on", "pj-remove");
-    set_up_in(&module, "no-summary", "pj-remove");
+    set_up_in(&module, "went-on", Some("pj-other"));
+    set_up_in(&module, "reopened", None);
+    set_up_in(&module, "moves-on", Some("pj-remove"));
+    set_up_in(&module, "no-summary", Some("pj-remove"));
 
     let sessions = dir.path().join("sessions.db");
     let review = project_removal::review(
@@ -300,7 +305,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
         }],
     };
     project_removal::local::apply_with_sharing(&db, &removal, BOX_ID, 101, || false).unwrap();
-    set_up_in(&module, "moves-on", "pj-other");
+    set_up_in(&module, "moves-on", None);
     module
         .erase_reviewed_project_chats(&db, &removal, BOX_ID)
         .await
@@ -314,7 +319,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(kept, ["moves-on", "went-on"]);
+        assert_eq!(kept, ["moves-on", "reopened", "went-on"]);
         assert_eq!(
             crate::base_joined_tests::storage_name_chat_tests::rows_of(conn, "no-summary"),
             0
@@ -326,7 +331,7 @@ async fn project_removal_goes_by_the_project_a_chat_is_set_up_in_now() {
             .has_rows(&SessionRef::new("thalamus-harness", "opencode", session))
             .unwrap()
     };
-    assert!(saved("went-on") && saved("moves-on") && !saved("no-summary"));
+    assert!(saved("went-on") && saved("reopened") && saved("moves-on") && !saved("no-summary"));
 }
 
 fn chat_fixture() -> (
