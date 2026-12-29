@@ -91,6 +91,10 @@ pub type DispatchCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub const INPUT_NOT_ADMITTED: &str = "local_input_not_admitted";
 
+/// The runner's store was exchanged since the send, and it can't say any more
+/// whether the message ran. That answer is final.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
 impl ClientError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {

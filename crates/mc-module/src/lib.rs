@@ -225,6 +225,8 @@ mod ports_joined_tests;
 #[cfg(test)]
 mod pre_tool_hook_tests;
 #[cfg(test)]
+mod replaced_outcome_tests;
+#[cfg(test)]
 mod search_joined_tests;
 pub use mc_base::private_permissions;
 #[cfg(test)]

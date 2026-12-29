@@ -2723,6 +2723,9 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 .await;
                 continue;
             }
+            Ok(Err(error)) if error.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) => {
+                return Err(SummaryError::Uncertain(send_error(&error)).into());
+            }
             Ok(Err(error)) if error.outcome_unknown || pending => {
                 // Only replay the identical send. Another route or child
                 // cannot tell whether the runner already accepted these words.

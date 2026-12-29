@@ -9,6 +9,8 @@ pub(super) struct Notes {
     checked: Vec<String>,
     retracted: Vec<(SessionRef, Vec<u8>)>,
     delivered: bool,
+    /// The runner's store was exchanged since the send.
+    unknowable: bool,
     refuse: bool,
 }
 
@@ -26,7 +28,9 @@ impl Notes {
     pub(super) fn status(&mut self, request: SendStatusRequest) -> Result<SendReply, ClientError> {
         assert_eq!(self.sent.last(), Some(&request.send_id));
         self.checked.push(request.send_id);
-        if self.delivered {
+        if self.unknowable {
+            Err(crate::replaced_outcome_tests::of_a_status())
+        } else if self.delivered {
             Ok(SendReply::new(states::FINISHED)
                 .with_delivered(Delivered::new(delivered_as::STEP).with_ref("row")))
         } else {
@@ -178,6 +182,25 @@ async fn the_final_answer_takes_a_waiting_clock_note_back() {
     f.notice(2, Some(answer), Some(10_000)).await;
     assert_eq!(f.client().notes.lock().unwrap().retracted.len(), 1);
     assert_eq!(saved(&f).clock_note.last_sent_ms, None);
+}
+
+#[tokio::test]
+async fn a_note_whose_fate_nobody_can_tell_any_more_is_let_go() {
+    let f = Fixture::new("head", false).await;
+    {
+        let mut notes = f.client().notes.lock().unwrap();
+        notes.modes = Some(vec![Mode::ToolResult]);
+        notes.unknowable = true;
+    }
+    tool_turn(&f, 1).await;
+    let sent = saved(&f).clock_note;
+    let log = crate::test_log::capture();
+    end(&f).await;
+    let after = saved(&f);
+    assert!(f.client().notes.lock().unwrap().retracted.is_empty());
+    assert!(!after.reminder_records.has_ride_sends());
+    assert_eq!(after.clock_note, sent, "it may have arrived");
+    assert_eq!(log.count("could not retract an idle tool-result send"), 0);
 }
 
 #[tokio::test]

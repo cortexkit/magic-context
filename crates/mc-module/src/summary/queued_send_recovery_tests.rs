@@ -466,3 +466,60 @@ async fn check_catalog_withdrawn_after_retract(nightly: bool) {
     assert_eq!(*runner.sent_ids.lock().unwrap(), ["send"]);
     assert!(runner.cancel_calls.lock().unwrap().is_empty());
 }
+
+/// The runner's store was exchanged since the send, so nobody can tell any
+/// more whether it ran.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_the_runner_only_knows_from_its_list_stays_uncertain() {
+    use crate::replaced_outcome_tests::{of_a_send, of_a_status};
+
+    for send in [SendKind::TurnOne, SendKind::TurnTwo, SendKind::Stretch] {
+        // A process that sent it before asks once more under the same ID.
+        for earlier in [
+            None,
+            Some(Err(ClientError::unanswered("timeout"))),
+            Some(Ok(
+                SendReply::new(send_states::PENDING).with_submission_id("queued-1")
+            )),
+        ] {
+            if send == SendKind::TurnTwo && matches!(earlier, Some(Err(_))) {
+                // A second turn waits for its next visit after a lost answer.
+                continue;
+            }
+            let mut runner = Runner::ended(completed());
+            runner.queued = true;
+            runner.withdrawal_refused = true;
+            runner.send_status_answer = Some(Err(of_a_status()));
+            let expected = 1 + usize::from(earlier.is_some());
+            runner
+                .send_answers
+                .get_mut()
+                .unwrap()
+                .extend(earlier.clone().into_iter().chain([Err(of_a_send())]));
+            let start = Instant::now();
+            let model = ModelRef::new("test", "model");
+            let mut how = how(&model, start + Duration::from_secs(60));
+            how.send = send;
+            let mut observed = ObservedSend::default();
+            let result = send_and_wait_recorded(
+                &runner,
+                &child(),
+                "send",
+                "prompt",
+                &how,
+                &mut None,
+                &mut observed,
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(SummaryError::Uncertain(reason)) if reason.contains("outcome_unknown")),
+                "{send:?} after {earlier:?}: {:?}",
+                result.err()
+            );
+            assert!(!observed.never_delivered, "{send:?} after {earlier:?}");
+            let sends = runner.sent_bodies.lock().unwrap();
+            assert_eq!(sends.len(), expected, "{send:?} after {earlier:?}");
+            assert!(sends.iter().all(|body| body == &sends[0]));
+        }
+    }
+}

@@ -1,7 +1,10 @@
 //! The `ctx_reduce` and `ctx_keep` reminders a pass sends.
 
 use super::*;
-use crate::{client::ClientError, nudges};
+use crate::{
+    client::{ClientError, OUTCOME_UNKNOWN},
+    nudges,
+};
 use cortexkit_role_llm_runner::{
     delivery_order::Mode,
     errors,
@@ -190,7 +193,7 @@ async fn withdraw<C: RunnerClient>(
             if !error.outcome_unknown
                 && matches!(
                     error.code.as_deref(),
-                    Some(errors::UNKNOWN_SEND | errors::SEND_RETRACTED)
+                    Some(errors::UNKNOWN_SEND | errors::SEND_RETRACTED | OUTCOME_UNKNOWN)
                 ) =>
         {
             return Ok(Withdrawn::NotPending)
@@ -382,8 +385,13 @@ fn resolve_status(result: Result<SendReply, ClientError>) -> Resolution {
             Resolution::Unread
         }
         // Retraction is an explicit decision, not a reason to try the reminder again.
+        // One whose fate nobody can tell any more may have arrived.
         Err(error)
-            if !error.outcome_unknown && error.code.as_deref() == Some(errors::SEND_RETRACTED) =>
+            if !error.outcome_unknown
+                && matches!(
+                    error.code.as_deref(),
+                    Some(errors::SEND_RETRACTED | OUTCOME_UNKNOWN)
+                ) =>
         {
             Resolution::Final
         }

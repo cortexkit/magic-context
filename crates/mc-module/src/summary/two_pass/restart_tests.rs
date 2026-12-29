@@ -320,6 +320,29 @@ async fn turn_two_reattach_resends_to_a_child_less_than_a_day_old() {
     assert_eq!(row(&db, &stage).state, "resolved");
 }
 
+/// A restored runner can answer that it can't tell whether the send ran. The
+/// facts stay with it for as many visits as after a lost answer.
+#[tokio::test]
+async fn turn_two_reattach_does_not_take_an_unknowable_send_for_an_unsent_one() {
+    let (_dir, db, job) = store_with_candidates();
+    let age = HOUR_MS;
+    let stage = unanswered(&db, &job, age, Some(age), None).await;
+    for visit in 1..=UNKNOWN_MAX_VISITS {
+        let mut client = Client::new(vec![active()], vec![reply()]);
+        client.refuse_first = Some(crate::replaced_outcome_tests::of_a_send());
+        assert_eq!(recover(&client, &db, &job).await.unwrap(), None);
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].1.send_id, STORED_SEND);
+        if visit < UNKNOWN_MAX_VISITS {
+            assert_eq!(row(&db, &stage).state, "sending", "visit {visit}");
+            assert_eq!(fact_states(&db), vec![("in_flight".into(), 0); 2]);
+        }
+    }
+    assert_eq!(row(&db, &stage).state, "expired");
+    assert_eq!(fact_states(&db), vec![("retryable".into(), 1); 2]);
+}
+
 #[tokio::test]
 async fn turn_two_reattach_counts_from_turn_one_not_the_later_stage() {
     let (_dir, db, job) = store_with_candidates();

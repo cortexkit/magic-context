@@ -338,20 +338,24 @@ async fn reminder_expiry_superseded() {
 }
 
 #[tokio::test]
-async fn reminder_expiry_retracted() {
-    for kind in Kind::ALL {
+async fn reminder_expiry_retracted_or_never_to_be_known() {
+    let answers = [
+        ClientError::refused("send_retracted", "withdrawn"),
+        crate::replaced_outcome_tests::of_a_status(),
+    ];
+    for (kind, answer) in Kind::ALL
+        .into_iter()
+        .flat_map(|kind| answers.iter().map(move |answer| (kind, answer)))
+    {
         let (mut session, client, settings, clock) = session_on(kind, true);
         let id = first_send(kind, &mut session, &client, &settings).await;
         clock.set(DEADLINE + 1);
-        status(
-            &client,
-            Err(ClientError::refused("send_retracted", "withdrawn")),
-        );
+        status(&client, Err(answer.clone()));
         kind.pass(&mut session, &client, &settings, true).await;
         assert_eq!(
             kind.record(&session)["fate"],
             "delivered",
-            "{kind:?}: do not override retraction"
+            "{kind:?}: do not send it again after {answer:?}"
         );
         clock.set(DEADLINE + 1_800_001);
         kind.pass(&mut session, &client, &settings, true).await;
