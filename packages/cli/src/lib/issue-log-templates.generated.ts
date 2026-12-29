@@ -1866,6 +1866,7 @@ const TEMPLATE_DATA = [
 "ck-mc: entorhinal changes: marker task ended; reopening after backoff",
 "ck-mc: entorhinal changes: not opening a marker watch during shutdown",
 "ck-mc: harness switch: wrapup.start could not save the wrap-up target",
+"ck-mc: historian: could not close a cut-off send; its chat stays held",
 "ck-mc: session: reading its move fence failed; no move floor is known",
 "ck-mc: session: summaries wait because the runner held back a request",
 "ck-mc: settling the nights since a restore that was taken back failed",
