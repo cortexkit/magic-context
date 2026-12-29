@@ -53,6 +53,8 @@ mod catalog;
 mod child_tools;
 #[path = "transport_codemode.rs"]
 mod codemode;
+#[path = "transport_routing.rs"]
+mod model_routing;
 #[path = "transport_project_removal.rs"]
 mod project_removal;
 #[path = "transport_session_tool.rs"]
@@ -154,8 +156,6 @@ use crate::route::{ChatScope, Project, Route};
 #[path = "spend/owner_samples.rs"]
 mod owner_samples;
 use crate::routing::RouteError;
-use cortexkit_role_routing::report::ReportRequest;
-use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 
 /// How long ck-mc waits on one call to a runner.
 const RUNNER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1094,55 +1094,6 @@ impl SubcRunnerClient {
                 None => unavailable(format!("{method}: {error:?}")),
             })?;
         crate::routing::read_answer(method, &reply)
-    }
-}
-
-impl crate::routing::Router for SubcRunnerClient {
-    async fn cost_nothing_extra(&self) -> bool {
-        let Ok((consumer, module_id)) = self.routing_provider().await else {
-            return false;
-        };
-        self.routing_capabilities
-            .cost_nothing_extra(
-                &module_id,
-                consumer.current_epoch(),
-                Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
-            )
-            .await
-    }
-
-    async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {
-        let (consumer, module_id) = self.routing_provider().await?;
-        let restricted = request.cost.is_some();
-        // Discovery and selection must use the same provider: runner features
-        // cannot authorize optional fields on routing's separate role.
-        let request = self
-            .routing_capabilities
-            .select_request(
-                &module_id,
-                consumer.current_epoch(),
-                request,
-                Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
-            )
-            .await;
-        if restricted && request.cost.is_none() {
-            return Err(RouteError {
-                code: "routing_unavailable".into(),
-                message: "routing does not declare cost_nothing_extra".into(),
-                detail: None,
-            });
-        }
-        Self::route_call_on(&consumer, &module_id, "route.select", &request).await
-    }
-
-    async fn report(&self, request: ReportRequest) {
-        if let Err(error) = self.report_answer(request).await {
-            tracing::warn!(%error, "ck-mc: route.report failed");
-        }
-    }
-
-    async fn report_answer(&self, request: ReportRequest) -> Result<(), RouteError> {
-        self.route_call("route.report", &request).await.map(drop)
     }
 }
 
