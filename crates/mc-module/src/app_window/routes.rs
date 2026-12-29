@@ -288,7 +288,8 @@ mod tests {
         for id in ["wrapup", "flush"] {
             let request = window_command(
                 "commands.run",
-                json!({"id":id,"args":{},"caller":{"app":"desktop","admission":"operator_app"}}),
+                json!({"id":id,"args":{},"preview_version":"fixture-preview","request_id":"fixture-run",
+                    "caller":{"app":"desktop","admission":"operator_app"}}),
                 key.clone(),
                 None,
             )
