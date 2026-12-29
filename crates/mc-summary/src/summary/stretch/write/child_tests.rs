@@ -60,9 +60,9 @@ struct Client {
 }
 
 impl RunnerClient for Client {
-    async fn decision_accounts_only(&self, runner: &SessionRef) -> bool {
+    async fn decision_accounts_only(&self, runner: &SessionRef) -> Option<bool> {
         assert_eq!(runner.harness, "child-harness");
-        self.coverage.declared
+        Some(self.coverage.declared)
     }
 
     async fn child_on_spend_limit(&self, _: &Child) -> bool {
@@ -166,8 +166,8 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
-    async fn cost_nothing_extra(&self) -> bool {
-        self.coverage.declared
+    async fn cost_nothing_extra(&self) -> Option<bool> {
+        Some(self.coverage.declared)
     }
 
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
@@ -240,7 +240,20 @@ async fn write_with_coverage(
     coverage: Coverage,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let (outcome, client) = write_on_db(db, window, routes, answers, rewrite, coverage).await;
+    (outcome, client, dir)
+}
+
+async fn write_on_db(
+    db: ContextDb,
+    window: u64,
+    routes: usize,
+    answers: impl IntoIterator<Item = Answer>,
+    rewrite: bool,
+    coverage: Coverage,
+) -> (WriteOutcome, Client) {
+    let db = Arc::new(db);
     let client = Arc::new(Client {
         db: Arc::clone(&db),
         routes,
@@ -311,7 +324,7 @@ async fn write_with_coverage(
         0
     );
     let client = Arc::into_inner(client).expect("no runner left after telemetry flush");
-    (outcome, client, dir)
+    (outcome, client)
 }
 
 #[tokio::test(start_paused = true)]
@@ -335,6 +348,40 @@ async fn the_day_writer_can_use_a_covered_sign_in_on_the_same_model() {
         sends[1].request.route_decision_id.as_deref(),
         Some("covered-1")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stretch_first_selects_at_no_extra_cost_after_reopening_the_store() {
+    let (outcome, client, dir) = write_with_coverage(
+        400_000,
+        1,
+        [Answer::RefuseSpend],
+        false,
+        Coverage {
+            declared: true,
+            omit_echo_on_route: Some(1),
+        },
+    )
+    .await;
+    assert!(matches!(outcome, WriteOutcome::SpendHold { .. }));
+    drop(client);
+    let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
+    let (outcome, client) = write_on_db(
+        db,
+        400_000,
+        1,
+        [forms("5000-6000", "title")],
+        false,
+        Coverage {
+            declared: true,
+            omit_echo_on_route: None,
+        },
+    )
+    .await;
+    assert!(matches!(outcome, WriteOutcome::Written(_)));
+    let selects = client.selects.lock().unwrap();
+    assert_eq!(selects.len(), 1);
+    assert_eq!(selects[0].cost, Some(routing::NOTHING_EXTRA));
 }
 
 #[tokio::test(start_paused = true)]

@@ -292,7 +292,7 @@ pub async fn run<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     task: &dyn TaskInput,
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, Some(task), None, None, None).await
+    run_inner(client, job, Some(task), None, None, None, None).await
 }
 
 pub(super) async fn run_guarded<C: RunnerClient + Router>(
@@ -300,8 +300,12 @@ pub(super) async fn run_guarded<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     task: &dyn TaskInput,
     fence: SendFence<'_>,
+    work: (
+        &mc_db::context_db::ContextDb,
+        crate::summary::account_wait::WorkKey,
+    ),
 ) -> Result<TaskReply, TaskError> {
-    run_inner(client, job, Some(task), None, Some(fence), None).await
+    run_inner(client, job, Some(task), None, Some(fence), None, Some(work)).await
 }
 
 pub(crate) async fn run_keeper<C: RunnerClient + Router>(
@@ -309,12 +313,16 @@ pub(crate) async fn run_keeper<C: RunnerClient + Router>(
     job: &TaskRun<'_>,
     session: &KeeperSession,
     fence: Option<SendFence<'_>>,
+    work: Option<(
+        &mc_db::context_db::ContextDb,
+        crate::summary::account_wait::WorkKey,
+    )>,
 ) -> Result<TaskReply, TaskError> {
     let mut keeper = KeeperRun {
         session,
         can_release_slots: false,
     };
-    let result = run_inner(client, job, None, None, fence, Some(&mut keeper)).await;
+    let result = run_inner(client, job, None, None, fence, Some(&mut keeper), work).await;
     if keeper.can_release_slots && result.is_err() {
         session
             .never_ran()
@@ -358,7 +366,7 @@ pub(super) async fn run_lab<C: RunnerClient + Router>(
         capped: false,
         deadline,
     };
-    let result = run_inner(client, job, None, Some(&mut lab), None, None).await;
+    let result = run_inner(client, job, None, Some(&mut lab), None, None, None).await;
     if lab.capped {
         return Err(LabEnd::StepCap);
     }
@@ -391,6 +399,10 @@ async fn run_inner<C: RunnerClient + Router>(
     mut lab: Option<&mut LabRun<'_>>,
     fence: Option<SendFence<'_>>,
     mut keeper: Option<&mut KeeperRun<'_>>,
+    work: Option<(
+        &mc_db::context_db::ContextDb,
+        crate::summary::account_wait::WorkKey,
+    )>,
 ) -> Result<TaskReply, TaskError> {
     let deadline = lab.as_ref().map_or_else(
         || {
@@ -409,8 +421,10 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut unfit = false;
     // A route the person's spending limit holds back, kept for when no other
     // route does the work.
-    let mut spend_limit: Option<AccountWait> = None;
-    let mut reselect = Reselect::default();
+    let mut reselect = Reselect::start(client, work, SendKind::Dream, None, false, deadline)
+        .await
+        .map_err(|wait| TaskError::account_wait(wait, None))?;
+    let mut spend_limit = reselect.covered_wait().cloned();
     let mut next = None;
     let keeper_bench = keeper.as_ref().is_some_and(|run| run.session.is_bench());
     let mut selections_left = if keeper_bench { 1 } else { 1 + MAX_FALLBACKS };
@@ -768,7 +782,10 @@ async fn run_inner<C: RunnerClient + Router>(
                                 (!keeper_bench).then_some(&first_child.session),
                                 deadline,
                             )
-                            .await,
+                            .await
+                            .ok_or_else(|| {
+                                TaskError::account_wait(wait.clone(), total.map(Box::new))
+                            })?,
                     );
                     spend_limit = Some(wait.or_sooner(spend_limit));
                     continue;
@@ -1433,7 +1450,10 @@ async fn run_inner<C: RunnerClient + Router>(
                                 Some(&first_child.session),
                                 deadline,
                             )
-                            .await,
+                            .await
+                            .ok_or_else(|| {
+                                TaskError::account_wait(wait.clone(), total.map(Box::new))
+                            })?,
                     );
                     spend_limit = Some(wait.or_sooner(spend_limit));
                     continue;

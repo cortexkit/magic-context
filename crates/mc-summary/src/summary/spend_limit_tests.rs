@@ -2,7 +2,7 @@
 
 use super::super::never_ran_tests::{child, completed, direct_model};
 use super::*;
-use crate::summary::account_wait::{SpendHold, TEST_NOW_MS};
+use crate::summary::account_wait::{SpendHold, WorkKey, TEST_NOW_MS};
 use crate::summary::spend_limit_fixture::{paused, refused, stopped_step_at_limit};
 use cortexkit_role_budget::RefuseReason;
 use cortexkit_role_llm_runner::run::RunStatus;
@@ -224,6 +224,237 @@ async fn run_on_clock<C: RunnerClient + Router>(client: &C) -> Result<bool, Summ
         .scope(NOW, run(client, None, &account_wait_send_tests::job()))
         .await
         .map(|summary| summary.is_some())
+}
+
+fn no_covered_model(
+    client: account_wait_send_tests::Client,
+    after: usize,
+) -> account_wait_send_tests::Client {
+    client.with_route_refusal_after(
+        after,
+        routing::RouteError {
+            code: "no_route".into(),
+            message: "only another paid key has room".into(),
+            detail: Some(
+                serde_json::json!({"reason": "quota_or_cooldown", "reset_at_ms": NOW + MINUTE}),
+            ),
+        },
+    )
+}
+
+async fn try_with_store(
+    client: &account_wait_send_tests::Client,
+    db: &ContextDb,
+    job: &Request,
+    at: i64,
+) -> Result<bool, SummaryError> {
+    TEST_NOW_MS
+        .scope(at, run(client, Some(db), job))
+        .await
+        .map(|summary| summary.is_some())
+}
+
+fn selected_costs(client: &account_wait_send_tests::Client) -> Vec<Option<&'static str>> {
+    client
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.cost.map(|cost| cost.as_str()))
+        .collect()
+}
+
+fn key_room(reset: i64, room: u64) -> mc_ports::spend::limit_status::Status {
+    let period = serde_json::json!({
+        "resets_at_ms": reset, "limit_nanos": 100, "priced_nanos": 100 - room,
+        "held_nanos": 0, "estimated_nanos": 0, "reached": true,
+    });
+    mc_ports::spend::limit_status::Status::Reply(serde_json::json!({
+        "overall": {"day": period}, "sign_in": {"test-key": {"day": period}},
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_key_keeps_other_paid_keys_out_across_quota_reset_and_restart() {
+    use account_wait_send_tests::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let job = account_wait_send_tests::job();
+    let key = WorkKey::summary(&job.session.harness, &job.session.session);
+    let reset = NOW + 9 * HOUR;
+    {
+        let db = ContextDb::create_for_tests(&path).unwrap();
+        let client = no_covered_model(
+            covered_summary(vec![Answer::RefuseKeySpend { reset, room: 10 }]),
+            1,
+        );
+        let Err(SummaryError::AccountWait(wait)) = try_with_store(&client, &db, &job, NOW).await
+        else {
+            panic!("expected a spending wait");
+        };
+        assert_eq!(wait.until_ms, NOW + MINUTE);
+        assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+        assert_eq!(selected_costs(&client), [None, Some("nothing_extra")]);
+        assert_eq!(key.get(&db).unwrap().unwrap().limit.room_nanos, 10);
+    }
+    for (at, questions) in [(NOW + MINUTE, 1), (NOW + HOUR, 0), (NOW + HOUR + MINUTE, 1)] {
+        let db = ContextDb::open(&path).unwrap();
+        let client = no_covered_model(covered_summary(vec![Answer::Completed]), 0);
+        // The first question gets no answer. The third gets the same room, which
+        // could not fund the refused request even though it was not zero.
+        if at > NOW + HOUR {
+            *client.spend_status.lock().unwrap() = Some(key_room(reset, 10));
+        }
+        assert!(matches!(
+            try_with_store(&client, &db, &job, at).await,
+            Err(SummaryError::AccountWait(_))
+        ));
+        assert_eq!(selected_costs(&client), [Some("nothing_extra")]);
+        assert_eq!(*client.sends.lock().unwrap(), 0);
+        assert_eq!(*client.spend_status_calls.lock().unwrap(), questions);
+    }
+    let db = ContextDb::open(&path).unwrap();
+    let client = covered_summary(vec![Answer::Completed]);
+    assert_eq!(
+        try_with_store(&client, &db, &job, NOW + 2 * HOUR).await,
+        Ok(true)
+    );
+    assert_eq!(selected_costs(&client), [Some("nothing_extra")]);
+    assert!(
+        key.get(&db).unwrap().is_none(),
+        "a completed summary clears its limit"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_spend_check_inside_the_hour_uses_new_room_and_saves_the_next_refusal() {
+    use account_wait_send_tests::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let mut job = account_wait_send_tests::job();
+    let key = WorkKey::summary(&job.session.harness, &job.session.session);
+    let reset = NOW + 9 * HOUR;
+    let client = no_covered_model(
+        covered_summary(vec![Answer::RefuseKeySpend { reset, room: 10 }]),
+        1,
+    );
+    assert!(try_with_store(&client, &db, &job, NOW).await.is_err());
+    let held = no_covered_model(covered_summary(vec![Answer::Completed]), 0);
+    *held.spend_status.lock().unwrap() = Some(key_room(reset, 10));
+    assert!(try_with_store(&held, &db, &job, NOW + MINUTE)
+        .await
+        .is_err());
+
+    job.ask_spend_limit_now = true;
+    let client = no_covered_model(
+        covered_summary(vec![Answer::RefuseKeySpend { reset, room: 20 }]),
+        1,
+    );
+    *client.spend_status.lock().unwrap() = Some(key_room(reset, 20));
+    assert!(try_with_store(&client, &db, &job, NOW + 2 * MINUTE)
+        .await
+        .is_err());
+    assert_eq!(*client.spend_status_calls.lock().unwrap(), 1);
+    assert_eq!(selected_costs(&client), [None, Some("nothing_extra")]);
+    assert_eq!(key.get(&db).unwrap().unwrap().limit.room_nanos, 20);
+    let sent = client.sent.lock().unwrap();
+    assert_eq!(
+        serde_json::to_value(&sent[0].1).unwrap()["on_spend_limit"],
+        "refuse"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_only_treats_a_readable_missing_declaration_as_ordinary_routing() {
+    use account_wait_send_tests::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let job = account_wait_send_tests::job();
+    let key = WorkKey::summary(&job.session.harness, &job.session.session);
+    let reset = NOW + 9 * HOUR;
+    let client = no_covered_model(
+        covered_summary(vec![Answer::RefuseKeySpend { reset, room: 10 }]),
+        1,
+    );
+    assert!(try_with_store(&client, &db, &job, NOW).await.is_err());
+    let mut client = covered_summary(vec![Answer::Completed]);
+    client.spend_discovery_fails = true;
+    assert!(matches!(
+        try_with_store(&client, &db, &job, NOW + MINUTE).await,
+        Err(SummaryError::AccountWait(_))
+    ));
+    assert!(selected_costs(&client).is_empty());
+    assert!(key.get(&db).unwrap().is_some());
+    client.spend_discovery_fails = false;
+    client.covered_runner = false;
+    assert_eq!(
+        try_with_store(&client, &db, &job, NOW + 2 * MINUTE).await,
+        Ok(true)
+    );
+    assert_eq!(selected_costs(&client), [None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_record_is_written_before_capabilities_allow_a_covered_selection() {
+    use account_wait_send_tests::Answer;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let job = account_wait_send_tests::job();
+    let key = WorkKey::summary(&job.session.harness, &job.session.session);
+    let reset = NOW + 9 * HOUR;
+    let mut client = covered_summary(vec![
+        Answer::RefuseKeySpend { reset, room: 10 },
+        Answer::Completed,
+    ]);
+    client.spend_discovery_fails = true;
+    let Err(SummaryError::AccountWait(wait)) = try_with_store(&client, &db, &job, NOW).await else {
+        panic!("the first refusal must wait when discovery gives no answer");
+    };
+    assert_eq!(wait.spend_limit().unwrap().ends_ms, reset);
+    assert_eq!(selected_costs(&client), [None]);
+    assert!(key.get(&db).unwrap().is_none());
+
+    let mut client = no_covered_model(
+        covered_summary(vec![Answer::RefuseKeySpend { reset, room: 10 }]),
+        1,
+    );
+    client.covered_router = false;
+    assert!(try_with_store(&client, &db, &job, NOW + HOUR)
+        .await
+        .is_err());
+    assert_eq!(selected_costs(&client), [None, None]);
+    assert!(key.get(&db).unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_saved_spending_limit_reset_or_a_definitely_absent_tracker_reopens_paid_routing() {
+    use account_wait_send_tests::Answer;
+    for (tracker_absent, after, requests) in [(false, 9 * HOUR, 0), (true, HOUR, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let job = account_wait_send_tests::job();
+        let reset = NOW + 9 * HOUR;
+        let client = no_covered_model(
+            covered_summary(vec![Answer::RefuseKeySpend { reset, room: 10 }]),
+            1,
+        );
+        assert!(try_with_store(&client, &db, &job, NOW).await.is_err());
+        let client = covered_summary(vec![Answer::Completed]);
+        if tracker_absent {
+            *client.spend_status.lock().unwrap() =
+                Some(mc_ports::spend::limit_status::Status::TrackerAbsent);
+        }
+        assert_eq!(
+            try_with_store(&client, &db, &job, NOW + after).await,
+            Ok(true)
+        );
+        assert_eq!(selected_costs(&client), [None]);
+        assert_eq!(*client.spend_status_calls.lock().unwrap(), requests);
+        assert!(WorkKey::summary(&job.session.harness, &job.session.session)
+            .get(&db)
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]

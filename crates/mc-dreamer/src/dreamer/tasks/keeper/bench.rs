@@ -239,6 +239,7 @@ impl Start {
                 .map_err(display)??,
         );
         let options = SessionOptions {
+            spend_work: None,
             profile: Arc::new(crate::memory_profile::bundled_swe().map_err(|error| error.detail)?),
             task_id: "swe:keeper".into(),
             workspace_rules: None,

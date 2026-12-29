@@ -8,7 +8,7 @@ use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::routing::{self, Router};
 use crate::search::background::HistorianWriter;
-use crate::summary::account_wait::{Reselect, SendKind};
+use crate::summary::account_wait::{Reselect, SendKind, WorkKey};
 use crate::summary::fit::{routed_window, ContinuationWindow};
 use crate::summary::placement;
 use crate::summary::prompts::StretchPrompts;
@@ -58,6 +58,9 @@ pub enum WriteOutcome {
     /// The earlier spending approval no longer covered the request. Charge
     /// no attempt and start the next write no sooner than `until_ms`.
     PlacementHold {
+        until_ms: i64,
+    },
+    SpendHold {
         until_ms: i64,
     },
 }
@@ -142,7 +145,24 @@ async fn write<C: RunnerClient + Router>(
     let purpose = Purpose::summary(job.owner, job.agent_id, job.project);
     let child_harness = job.child_harness.unwrap_or(&job.owner.harness);
     let child_runner = SessionRef::new(&job.owner.runner, child_harness, &job.owner.session);
-    let mut reselect = Reselect::default();
+    let work = WorkKey::stretch(
+        &job.owner.harness,
+        &job.owner.session,
+        job.stretch.stretch_index,
+    );
+    let mut reselect = match Reselect::start(
+        client,
+        Some((db, work)),
+        SendKind::Stretch,
+        Some(&child_runner),
+        false,
+        deadline,
+    )
+    .await
+    {
+        Ok(reselect) => reselect,
+        Err(wait) => return spend_hold(telemetry, wait.until_ms),
+    };
     let mut send_errors = Vec::new();
     let mut next = None;
     let mut selections_left = 1 + MAX_FALLBACKS;
@@ -174,6 +194,7 @@ async fn write<C: RunnerClient + Router>(
                 .await
             {
                 Ok(answer) => answer,
+                Err(wait) if !accepted_send => return spend_hold(telemetry, wait.until_ms),
                 Err(_) => break,
             }
         } else {
@@ -288,29 +309,38 @@ async fn write<C: RunnerClient + Router>(
                         reselect.exclude(route);
                     }
                     Failure::AccountWait(wait) if wait.spend_limit().is_some() => {
-                        selections_left += usize::from(
-                            reselect
-                                .after_spend_refusal(
-                                    client,
-                                    route,
-                                    &wait,
-                                    usage.is_empty().then_some(&child_runner),
-                                    deadline,
-                                )
-                                .await,
-                        );
+                        let Some(added) = reselect
+                            .after_spend_refusal(
+                                client,
+                                route,
+                                &wait,
+                                usage.is_empty().then_some(&child_runner),
+                                deadline,
+                            )
+                            .await
+                        else {
+                            return spend_hold(telemetry, wait.until_ms);
+                        };
+                        selections_left += usize::from(added);
                     }
                     Failure::PaidThenWait { wait, .. } if wait.spend_limit().is_some() => {
                         reselect.exclude(route);
                     }
                     Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. } => {
                         send_errors.push(route);
-                        next = reselect
+                        match reselect
                             .after_refusal(client, select, &answer, wait, deadline)
                             .await
-                            .ok();
-                        if next.is_none() {
-                            break;
+                        {
+                            Ok(answer) => next = Some(answer),
+                            Err(wait)
+                                if !accepted_send
+                                    && reselect.covered_wait().is_some()
+                                    && wait.spend_limit().is_some() =>
+                            {
+                                return spend_hold(telemetry, wait.until_ms);
+                            }
+                            Err(_) => break,
                         }
                     }
                     Failure::NeverRan(_)
@@ -454,6 +484,9 @@ async fn write<C: RunnerClient + Router>(
         }
         return WriteOutcome::Stopped { attempted };
     }
+    if let Some(wait) = reselect.covered_wait().filter(|_| !attempted) {
+        return spend_hold(telemetry, wait.until_ms);
+    }
     if let Some(record) = telemetry {
         record.stretch_ended(attempted, ending.reason());
     }
@@ -462,6 +495,16 @@ async fn write<C: RunnerClient + Router>(
     } else {
         WriteOutcome::NotAnAttempt
     }
+}
+
+fn spend_hold(telemetry: Option<&Record>, until_ms: i64) -> WriteOutcome {
+    if let Some(record) = telemetry {
+        record.stretch_ended(
+            false,
+            cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT,
+        );
+    }
+    WriteOutcome::SpendHold { until_ms }
 }
 
 async fn shorten<C: RunnerClient>(

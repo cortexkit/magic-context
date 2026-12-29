@@ -57,6 +57,12 @@ pub struct Due {
     pub watermark: Option<Value>,
 }
 
+impl Due {
+    pub(super) fn spend_work(&self) -> mc_db::spend_restrictions::Key {
+        mc_db::spend_restrictions::Key::nightly(&self.owner.level, &self.owner.owner_id, &self.task)
+    }
+}
+
 /// Make sure `task` has a schedule row for `owner` under `schedule`.
 ///
 /// A new row is due at the schedule's next slot after `now`. A row whose
@@ -386,8 +392,21 @@ fn finish_run_slot(
     }
     let next_due = settlement.next_due;
     let changed = settle_slot_with(&tx, &due, settlement, None, now)?;
+    if changed && completed_model_work(end) {
+        due.spend_work().remove_from(&tx)?;
+    }
     tx.commit()?;
     Ok(changed.then_some(next_due).flatten())
+}
+
+fn completed_model_work(end: &RunEnd) -> bool {
+    // A task can finish without any model work, or accept a batch and still
+    // stop before it completes. Neither clears the spending restriction.
+    matches!(end.outcome.as_str(), "applied" | "nothing_to_do")
+        && end
+            .batches
+            .iter()
+            .any(|batch| batch["child"].is_string() && batch.get("error").is_none())
 }
 
 /// Take `owner`'s lock for `holder` until `expires_at`. Free, lapsed, or
@@ -1069,6 +1088,10 @@ pub fn finish_once(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     finish_run(&tx, run, end, now)?;
     settle_once(&tx, owner, task, workspace, Some(run), end, now)?;
+    if completed_model_work(end) {
+        mc_db::spend_restrictions::Key::nightly(&owner.level, &owner.owner_id, task)
+            .remove_from(&tx)?;
+    }
     tx.commit()
 }
 

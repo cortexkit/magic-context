@@ -8,10 +8,8 @@ use super::SubcRunnerClient;
 use crate::routing::{RouteError, Router};
 
 impl Router for SubcRunnerClient {
-    async fn cost_nothing_extra(&self) -> bool {
-        let Ok((consumer, module_id)) = self.routing_provider().await else {
-            return false;
-        };
+    async fn cost_nothing_extra(&self) -> Option<bool> {
+        let (consumer, module_id) = self.routing_provider().await.ok()?;
         self.routing_capabilities
             .cost_nothing_extra(
                 &module_id,
@@ -19,6 +17,10 @@ impl Router for SubcRunnerClient {
                 Self::route_call_on(&consumer, &module_id, "role.describe", &json!({})),
             )
             .await
+    }
+
+    async fn spend_limit_status(&self) -> crate::spend::limit_status::Status {
+        self.read_spend_limit_status().await
     }
 
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {

@@ -56,6 +56,7 @@ const FAILED_DISCOVERY_RETRY: Duration = Duration::from_secs(60);
 #[derive(Clone, Default)]
 struct Features {
     capabilities: HashSet<String>,
+    capabilities_readable: bool,
     delivery_order_modes: HashSet<String>,
     /// The describe carries a `delivery_order_modes` list, which narrows the
     /// list modes `delivery_order` declares to the ones it names.
@@ -193,11 +194,13 @@ impl RunnerCapabilities {
         runner: &str,
         connection_epoch: u64,
         describe: impl Future<Output = Result<Value, ClientError>>,
-    ) -> bool {
-        self.declared(runner, connection_epoch, describe)
-            .await
-            .capabilities
-            .contains(cortexkit_role_llm_runner::capabilities::DECISION_ACCOUNTS_ONLY)
+    ) -> Option<bool> {
+        let features = self.declared(runner, connection_epoch, describe).await;
+        features.capabilities_readable.then(|| {
+            features
+                .capabilities
+                .contains(cortexkit_role_llm_runner::capabilities::DECISION_ACCOUNTS_ONLY)
+        })
     }
 
     pub async fn temperature(
@@ -382,6 +385,7 @@ impl RunnerCapabilities {
                         };
                         let declared = Features {
                             capabilities: names("capabilities"),
+                            capabilities_readable: readable_capabilities(&value),
                             delivery_order_modes: names("delivery_order_modes"),
                             delivery_order_modes_listed: value["delivery_order_modes"]
                                 .is_array(),
@@ -395,7 +399,8 @@ impl RunnerCapabilities {
                         if !declared.capabilities.contains("cache_policy") {
                             tracing::info!(target: "mc_module::runner_capabilities", runner, "summarizer cache omitted: runner does not declare cache_policy");
                         }
-                        (declared, None)
+                        let unreadable = (!declared.capabilities_readable).then(Instant::now);
+                        (declared, unreadable)
                     }
                     Err(error) => {
                         tracing::warn!(target: "mc_module::runner_capabilities", runner, reason = %error.message, "summarizer cache omitted: runner discovery failed");
@@ -406,6 +411,15 @@ impl RunnerCapabilities {
             .await
             .clone()
     }
+}
+
+pub(crate) fn readable_capabilities(value: &Value) -> bool {
+    value.is_object()
+        && value.get("capabilities").is_none_or(|groups| {
+            groups
+                .as_array()
+                .is_some_and(|groups| groups.iter().all(Value::is_string))
+        })
 }
 
 #[cfg(test)]

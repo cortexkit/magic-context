@@ -84,6 +84,7 @@ async fn pass(scratch: &Path, two_lines: bool) -> Arc<Pass> {
 
 fn options() -> SessionOptions {
     SessionOptions {
+        spend_work: None,
         profile: Arc::new(crate::memory_profile::bundled_swe().unwrap()),
         task_id: "swe:keeper".into(),
         workspace_rules: Some("Only local rules.".into()),

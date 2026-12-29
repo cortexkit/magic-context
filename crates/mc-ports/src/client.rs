@@ -242,8 +242,12 @@ pub trait RunnerClient: Send + Sync + 'static {
         async { false }
     }
     /// Whether this runner and harness use only accounts granted for the decision.
-    fn decision_accounts_only(&self, _session: &SessionRef) -> impl Future<Output = bool> + Send {
-        async { false }
+    /// `None` means we could not read the runner's declaration.
+    fn decision_accounts_only(
+        &self,
+        _session: &SessionRef,
+    ) -> impl Future<Output = Option<bool>> + Send {
+        async { Some(false) }
     }
     /// Whether this child runner declares sampling temperature support.
     /// Older or undiscoverable runners keep their own sampling defaults.

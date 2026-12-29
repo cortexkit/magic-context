@@ -68,6 +68,10 @@ pub enum Answer {
     /// anew at the given time.
     PausedForSpendLimit(i64),
     RefuseSpend(i64),
+    RefuseKeySpend {
+        reset: i64,
+        room: u64,
+    },
     /// Refuses the send because routing has no free model slot until the
     /// given time: `concurrency_full`, with routing's reset as `resets_at_ms`.
     RefuseSendCapacity(i64),
@@ -91,6 +95,16 @@ impl Answer {
                 "4_account_selection_final_no_hint.new.plan.json",
             )),
             Self::RefuseSpend(reset) => Some(crate::summary::spend_limit_fixture::refused(reset)),
+            Self::RefuseKeySpend { reset, room } => {
+                let mut error = crate::summary::spend_limit_fixture::refused(reset);
+                let detail = error.detail.as_mut().unwrap();
+                detail["limit"]["scope"] = "sign_in".into();
+                detail["limit"]["id"] = "test-key".into();
+                detail["limit"]["limit_nanos"] = 100.into();
+                detail["limit"]["spent_nanos"] = (100 - room).into();
+                detail["keys_exhausted"] = true.into();
+                Some(error)
+            }
             Self::RefuseSendCapacity(reset) => {
                 let mut error = ClientError::refused(
                     cortexkit_role_llm_runner::errors::CONCURRENCY_FULL,
@@ -162,6 +176,9 @@ pub struct Client {
     pub covered_router: bool,
     pub covered_runner: bool,
     pub echo_cost: bool,
+    pub spend_status: Mutex<Option<mc_ports::spend::limit_status::Status>>,
+    pub spend_status_calls: Mutex<usize>,
+    pub spend_discovery_fails: bool,
     cancelled: Mutex<Vec<String>>,
 }
 
@@ -183,6 +200,9 @@ impl Client {
             covered_router: false,
             covered_runner: false,
             echo_cost: true,
+            spend_status: Mutex::default(),
+            spend_status_calls: Mutex::default(),
+            spend_discovery_fails: false,
             cancelled: Mutex::default(),
         }
     }
@@ -207,8 +227,8 @@ impl Client {
 }
 
 impl RunnerClient for Client {
-    async fn decision_accounts_only(&self, _: &SessionRef) -> bool {
-        self.covered_runner
+    async fn decision_accounts_only(&self, _: &SessionRef) -> Option<bool> {
+        Some(self.covered_runner)
     }
 
     async fn child_on_spend_limit(&self, _: &Child) -> bool {
@@ -320,8 +340,17 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
-    async fn cost_nothing_extra(&self) -> bool {
-        self.covered_router
+    async fn spend_limit_status(&self) -> mc_ports::spend::limit_status::Status {
+        *self.spend_status_calls.lock().unwrap() += 1;
+        self.spend_status
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(mc_ports::spend::limit_status::Status::Unavailable)
+    }
+
+    async fn cost_nothing_extra(&self) -> Option<bool> {
+        (!self.spend_discovery_fails).then_some(self.covered_router)
     }
 
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, RouteError> {
@@ -378,6 +407,7 @@ pub fn job() -> Request {
     Request {
         newest_at_send: 0,
         payer_replacement: false,
+        ask_spend_limit_now: false,
         read_wait: Default::default(),
         trigger: None,
         limits: crate::reads::Limits::default(),

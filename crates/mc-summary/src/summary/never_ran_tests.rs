@@ -84,7 +84,7 @@ impl Client {
 }
 
 impl RunnerClient for Client {
-    async fn decision_accounts_only(&self, runner: &SessionRef) -> bool {
+    async fn decision_accounts_only(&self, runner: &SessionRef) -> Option<bool> {
         self.base.decision_accounts_only(runner).await
     }
 
@@ -266,7 +266,7 @@ impl RunnerClient for Client {
 }
 
 impl Router for Client {
-    async fn cost_nothing_extra(&self) -> bool {
+    async fn cost_nothing_extra(&self) -> Option<bool> {
         self.base.cost_nothing_extra().await
     }
 

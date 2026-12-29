@@ -2788,6 +2788,7 @@ impl Engine {
                     &job,
                     batch.as_ref(),
                     crate::summary::run::SendFence::new(dispatch.check.clone()),
+                    (db, due.spend_work()),
                 ),
             )
             .await

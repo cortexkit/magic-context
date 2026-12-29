@@ -23,6 +23,7 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 mod away;
 mod budget;
 mod catalog;
+pub mod limit_status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(test)]

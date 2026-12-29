@@ -1215,10 +1215,8 @@ impl RunnerClient for SubcRunnerClient {
             .await
     }
 
-    async fn decision_accounts_only(&self, session: &SessionRef) -> bool {
-        let Ok(consumer) = self.consumer().await else {
-            return false;
-        };
+    async fn decision_accounts_only(&self, session: &SessionRef) -> Option<bool> {
+        let consumer = self.consumer().await.ok()?;
         self.runner_capabilities
             .decision_accounts_only(
                 &declarer(session),

@@ -237,12 +237,19 @@ pub fn save(
             && attempts >= REWRITE_ATTEMPT_LIMIT)
             .then_some((sent.stretch_index, attempts));
         let changed = match outcome {
-            WriteOutcome::Written(text) => write_text(&tx, rowid, text, now)?,
+            WriteOutcome::Written(text) => {
+                let changed = write_text(&tx, rowid, text, now)?;
+                if changed != 0 {
+                    mc_db::spend_restrictions::Key::stretch(harness, session, sent.stretch_index)
+                        .remove_from(&tx)?;
+                }
+                changed
+            }
             _ if exhausted.is_some() => tx.execute(
                 "UPDATE history_stretches SET attempts = 0, next_attempt_at = NULL WHERE rowid = ?1",
                 [rowid],
             )?,
-            WriteOutcome::PlacementHold { until_ms } => tx.execute(
+            WriteOutcome::PlacementHold { until_ms } | WriteOutcome::SpendHold { until_ms } => tx.execute(
                 "UPDATE history_stretches SET next_attempt_at = :until WHERE rowid = :rowid",
                 named_params! {
                     ":rowid": rowid, ":until": until_ms,

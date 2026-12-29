@@ -1681,6 +1681,25 @@ async fn a_rearmed_wrapup_saves_a_spending_limit_and_only_that() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_persons_wrapup_asks_the_spending_tracker_now() {
+    use crate::summary::account_wait::{now_ms, AccountWait, SendKind};
+    let (mut session, client, settings) = ready();
+    session.index_ready = true;
+    let now = now_ms();
+    let detail = json!({"limit": {"scope": "overall", "period": "day", "limit_nanos": 1,
+        "spent_nanos": 1, "resets_at_ms": now + 3_600_000}});
+    session.account_refused(
+        AccountWait::of_refusal("spend_limit_reached", Some(&detail), SendKind::TurnOne, now)
+            .unwrap(),
+    );
+    assert!(session.summary_due(&settings).is_none());
+    schedule(&mut session, &client, &settings, 2).await;
+    let job = session.summary_due(&settings).unwrap();
+    assert!(job.ask_spend_limit_now);
+    assert_eq!(job.trigger, Some("wrapup"));
+}
+
 #[tokio::test]
 async fn wrapup_preview_wait_duration_is_remaining_time_and_floored_at_zero() {
     let (mut session, client, settings) = ready();

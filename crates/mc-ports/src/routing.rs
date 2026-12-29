@@ -289,11 +289,17 @@ pub fn read_answer<T: DeserializeOwned>(method: &str, reply: &[u8]) -> Result<T,
     serde_json::from_value(body["result"].take()).map_err(bad_answer)
 }
 
-/// ck-mc's calls to the routing provider.
+/// Model selection and the Spending Tracker query that can lift a cost restriction.
 pub trait Router: Send + Sync + 'static {
-    /// Whether the current routing provider declares cost-restricted selection.
-    fn cost_nothing_extra(&self) -> impl Future<Output = bool> + Send {
-        async { false }
+    /// Whether routing declares cost-restricted selection. `None` means we
+    /// could not read its declaration.
+    fn cost_nothing_extra(&self) -> impl Future<Output = Option<bool>> + Send {
+        async { Some(false) }
+    }
+    fn spend_limit_status(
+        &self,
+    ) -> impl Future<Output = crate::spend::limit_status::Status> + Send {
+        async { crate::spend::limit_status::Status::Unavailable }
     }
     /// `route.select`.
     fn select(
@@ -324,7 +330,7 @@ pub trait Router: Send + Sync + 'static {
 #[derive(Clone, Copy, Default)]
 struct SelectFeatures {
     harness: bool,
-    cost: bool,
+    cost: Option<bool>,
 }
 
 type Declaration = (u64, Arc<OnceCell<SelectFeatures>>);
@@ -351,7 +357,7 @@ impl Capabilities {
         if !declaration.harness {
             request.harness = None;
         }
-        if !declaration.cost {
+        if declaration.cost != Some(true) {
             request.cost = None;
         }
         request
@@ -362,7 +368,7 @@ impl Capabilities {
         provider: &str,
         connection_epoch: u64,
         describe: impl Future<Output = Result<Value, RouteError>>,
-    ) -> bool {
+    ) -> Option<bool> {
         self.declared(provider, connection_epoch, describe)
             .await
             .cost
@@ -379,7 +385,12 @@ impl Capabilities {
             let declaration = providers
                 .entry(provider.to_owned())
                 .or_insert_with(|| (connection_epoch, Arc::new(OnceCell::new())));
-            if declaration.0 != connection_epoch {
+            if declaration.0 != connection_epoch
+                || declaration
+                    .1
+                    .get()
+                    .is_some_and(|features| features.cost.is_none())
+            {
                 *declaration = (connection_epoch, Arc::new(OnceCell::new()));
             }
             Arc::clone(&declaration.1)
@@ -396,7 +407,8 @@ impl Capabilities {
                 };
                 SelectFeatures {
                     harness: has(SELECT_HARNESS),
-                    cost: has(COST_NOTHING_EXTRA),
+                    cost: crate::runner_capabilities::readable_capabilities(&value)
+                        .then(|| has(COST_NOTHING_EXTRA)),
                 }
             })
         })

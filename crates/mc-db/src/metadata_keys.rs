@@ -43,6 +43,10 @@ pub mod stored_text {
     pub const CURSOR: &str = "ck_mc_stored_text:";
 }
 
+pub mod spend_restrictions {
+    pub const PREFIX: &str = "ck_mc_spend_restriction:";
+}
+
 pub mod child_scopes {
     pub const KEY_PREFIX: &str = "ck_mc_child_scopes:";
     pub const LINKS_PREFIX: &str = "ck_mc_child_scope_links:";
@@ -103,6 +107,7 @@ const FAMILIES: &[(&str, Class)] = &[
     (import::DELETED_CHAT_PREFIX, Retire),
     ("ck_mc_chunk_cursor:", Global),
     (stored_text::CURSOR, Global),
+    (spend_restrictions::PREFIX, Global),
     (child_scopes::KEY_PREFIX, Global),
     (child_scopes::BINDINGS_PREFIX, Global),
     (child_scopes::LINKS_PREFIX, Global),

@@ -26,7 +26,8 @@ use serde_json::{json, Map, Value};
 use tokio::time::{timeout_at, Instant};
 
 use super::account_wait::{
-    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
+    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, WorkKey,
+    MAX_RETRY_HINT,
 };
 use super::hold::Hold;
 use super::no_model::NoModel;
@@ -90,6 +91,8 @@ pub struct Request {
     pub read_wait: crate::reads::ReadWaitHandle,
     pub session: SessionRef,
     pub trigger: Option<&'static str>,
+    /// A newly requested wrap-up can check a saved spending limit right away.
+    pub ask_spend_limit_now: bool,
     /// Snapshot the child's route when the run starts. Later Setup updates
     /// affect the next run, never a child or continuation already in flight.
     pub child_harness: Option<String>,
@@ -321,6 +324,9 @@ pub async fn run_tracked<C: RunnerClient + Router>(
     let mut result = run_inner(client, db, job, telemetry.as_ref(), &mut accounting)
         .await
         .map_err(|error| accounting.classify(error));
+    if let (Ok(Some(_)), Some(db)) = (&result, db) {
+        let _ = WorkKey::summary(&job.session.harness, &job.session.session).remove(db);
+    }
     if let Some(telemetry) = telemetry {
         match &mut result {
             Ok(Some(summary)) => {
@@ -435,9 +441,6 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut failure: Option<String> = None;
     let mut paid_failure: Option<String> = None;
     let mut person_ending: Option<AccountWait> = None;
-    // A route the person's spending limit holds back. It says nothing
-    // against the model, and another route may be free or have no limit.
-    let mut spend_limit: Option<AccountWait> = None;
     // Every child the run creates is attributed to this session, its agent
     // and its project, before the child's first send.
     let purpose = crate::attribution::Purpose::summary(
@@ -449,7 +452,23 @@ async fn run_inner<C: RunnerClient + Router>(
         db,
         purpose: &purpose,
     });
-    let mut reselect = Reselect::default();
+    let mut reselect = Reselect::start(
+        client,
+        db.map(|db| {
+            (
+                db,
+                WorkKey::summary(&job.session.harness, &job.session.session),
+            )
+        }),
+        SendKind::TurnOne,
+        Some(&child_runner),
+        job.ask_spend_limit_now,
+        deadline,
+    )
+    .await
+    .map_err(SummaryError::AccountWait)?;
+    // Keep the spending limit as the reason to show if no other route works.
+    let mut spend_limit = reselect.covered_wait().cloned();
     let mut next = None;
     let mut selections_left = 1 + MAX_FALLBACKS;
     while next.is_some() || selections_left > 0 {
@@ -627,7 +646,8 @@ async fn run_inner<C: RunnerClient + Router>(
                             (!ran).then_some(&child_runner),
                             deadline,
                         )
-                        .await,
+                        .await
+                        .ok_or_else(|| SummaryError::AccountWait(wait.clone()))?,
                 );
                 spend_limit = Some(wait.or_sooner(spend_limit));
                 continue;

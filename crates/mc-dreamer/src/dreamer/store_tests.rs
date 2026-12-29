@@ -7,6 +7,76 @@ use crate::context_db::ContextDb;
 const HOUR: i64 = 3_600_000;
 
 #[test]
+fn only_successful_task_settlement_with_accepted_model_work_removes_the_restriction() {
+    use mc_db::spend_restrictions::{Limit, Record};
+    for (outcome, accepted, clears) in [
+        ("nothing_to_do", false, false),
+        ("nothing_to_do", true, true),
+        ("applied", true, true),
+        ("waiting", true, false),
+        ("failed", true, false),
+        ("budget_stopped", true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let owner = OwnerKey::project("pj-a");
+        let task = "swe:curate";
+        let start = local(10, 4);
+        let slot = db.with_connection(|conn| {
+            ensure_schedule(conn, &owner, task, "0 4 * * *", local(10, 3)).unwrap();
+            due(conn, start).unwrap().pop().unwrap()
+        });
+        let key = slot.spend_work();
+        key.save(
+            &db,
+            &Record {
+                limit: Limit {
+                    scope: "overall".into(),
+                    id: None,
+                    period: "day".into(),
+                    resets_at_ms: (start + HOUR) as u64,
+                    room_nanos: 0,
+                },
+                asked_at_ms: Some(start),
+            },
+            start,
+        )
+        .unwrap();
+        let end = RunEnd {
+            outcome: outcome.into(),
+            batches: if accepted {
+                vec![json!({"child": "a-completed-batch"})]
+            } else {
+                Vec::new()
+            },
+            ..RunEnd::default()
+        };
+        let settled = match outcome {
+            "waiting" => Settled::Waiting {
+                until: start + HOUR,
+                reason: "spend_limit".into(),
+            },
+            "failed" => Settled::Failed {
+                error: "model failed".into(),
+            },
+            status => Settled::Ran { status },
+        };
+        db.with_connection(|conn| {
+            assert!(lock(conn, &owner, "a", task, start, start + HOUR).unwrap());
+            let id = start_run(conn, &owner, task, "curate", "test", start).unwrap();
+            assert!(finish_slot(conn, &slot, id, &end, &settled, start + 1, "a")
+                .unwrap()
+                .is_some());
+        });
+        assert_eq!(
+            key.get(&db).unwrap().is_none(),
+            clears,
+            "{outcome}, accepted={accepted}"
+        );
+    }
+}
+
+#[test]
 fn finishing_after_a_clock_setback_does_not_repeat_the_scheduled_slot() {
     let mut conn = ContextDb::fresh_in_memory();
     let owner = OwnerKey::project("pj-a");

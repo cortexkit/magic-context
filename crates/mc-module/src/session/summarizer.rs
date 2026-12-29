@@ -654,6 +654,7 @@ impl Session {
             self.memory_admissions(settings) && self.writable_memory_level().is_some();
         run::Request {
             payer_replacement: false,
+            ask_spend_limit_now: false,
             newest_at_send: self.index.entries().last().map_or(0, |entry| entry.ordinal),
             read_wait: self.read_wait.handle(),
             limits: self.limits,

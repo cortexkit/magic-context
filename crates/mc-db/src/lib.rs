@@ -40,6 +40,7 @@ pub mod preset;
 pub mod replica_writer;
 pub mod restored_notices;
 pub mod schema_compat;
+pub mod spend_restrictions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_work;
 pub mod store_text;

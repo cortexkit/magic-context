@@ -399,6 +399,7 @@ pub fn recover_started(db: &ContextDb) -> Result<Vec<Recovery>, String> {
 
 #[derive(Clone)]
 pub(crate) struct SessionOptions {
+    pub(crate) spend_work: Option<crate::summary::account_wait::WorkKey>,
     pub(crate) profile: Arc<Profile>,
     pub(crate) task_id: String,
     pub(crate) workspace_rules: Option<String>,
@@ -482,7 +483,12 @@ pub(super) async fn run_session_with<C: RunnerClient + Router>(
         .authorize
         .clone()
         .map(crate::summary::run::SendFence::new);
-    let result = run::run_keeper(client, &job, &session, fence).await;
+    let work = session
+        .options
+        .spend_work
+        .clone()
+        .map(|key| (session.db.as_ref(), key));
+    let result = run::run_keeper(client, &job, &session, fence, work).await;
     let started = session.started()?;
     if !started {
         close_plan(&session.db, &session.key)?;

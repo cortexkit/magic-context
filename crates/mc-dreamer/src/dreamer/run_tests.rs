@@ -331,12 +331,12 @@ pub(crate) fn without_start(child: &str) -> String {
 }
 
 impl RunnerClient for Client {
-    async fn decision_accounts_only(&self, session: &SessionRef) -> bool {
-        self.covered_runners.contains(&session.runner.as_str())
+    async fn decision_accounts_only(&self, session: &SessionRef) -> Option<bool> {
+        Some(self.covered_runners.contains(&session.runner.as_str()))
     }
 
     async fn child_on_spend_limit(&self, child: &Child) -> bool {
-        self.decision_accounts_only(&child.session).await
+        self.decision_accounts_only(&child.session).await == Some(true)
     }
 
     async fn child_cache_policy(&self, _: &Child) -> bool {
@@ -865,8 +865,8 @@ pub(crate) fn completed(text: &str, finish: Option<Finish>) -> RunResult {
 }
 
 impl Router for Client {
-    async fn cost_nothing_extra(&self) -> bool {
-        self.covered_router
+    async fn cost_nothing_extra(&self) -> Option<bool> {
+        Some(self.covered_router)
     }
 
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
@@ -1615,6 +1615,71 @@ async fn a_covered_nightly_decision_is_cancelled_if_its_runner_cannot_use_it() {
         *client.reports.lock().unwrap(),
         ["decision-paid cancelled", "decision-free cancelled"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_nightly_batches_keep_the_task_restriction_after_a_successful_batch() {
+    use crate::summary::account_wait::WorkKey;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let task = Task { fits: true };
+    let key = WorkKey::nightly("project", "project-with-a-limit", "nightly-review");
+    let mut client = Client::new(&[], &[]);
+    client.covered_router = true;
+    client.covered_runners = vec!["rpaid"];
+    *client.route_script.get_mut().unwrap() = [Ok("metered/paid"), Ok("local/free")].into();
+    client
+        .send_errors
+        .get_mut()
+        .unwrap()
+        .push_back(crate::summary::spend_limit_fixture::refused(
+            now_ms() + 3_600_000,
+        ));
+    let db = crate::context_db::ContextDb::create_for_tests(&path).unwrap();
+    let first = run_inner(
+        &client,
+        &job(),
+        Some(&task),
+        None,
+        None,
+        None,
+        Some((&db, key.clone())),
+    )
+    .await;
+    assert!(matches!(first, Err(TaskError::AccountWait { .. })));
+    assert!(key.get(&db).unwrap().is_some());
+    drop(db);
+
+    let db = crate::context_db::ContextDb::open(&path).unwrap();
+    for (supported, next) in [(false, "unused"), (true, "ok"), (true, "ok")] {
+        let mut client = Client::new(&["local/free"], &[Ends::Reply(next)]);
+        client.covered_router = true;
+        if supported {
+            client.covered_runners = vec!["rfree"];
+        }
+        let result = run_inner(
+            &client,
+            &job(),
+            Some(&task),
+            None,
+            None,
+            None,
+            Some((&db, key.clone())),
+        )
+        .await;
+        let selects = client.selects.lock().unwrap();
+        assert_eq!(selects.len(), 1);
+        assert_eq!(selects[0].cost, Some(routing::NOTHING_EXTRA));
+        assert_eq!(result.is_ok(), supported, "{result:?}");
+        if !supported {
+            assert!(client.children().is_empty());
+            assert_eq!(*client.reports.lock().unwrap(), ["decision-free cancelled"]);
+        }
+        assert!(
+            key.get(&db).unwrap().is_some(),
+            "only the whole task can clear the restriction"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

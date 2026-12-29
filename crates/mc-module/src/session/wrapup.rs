@@ -216,6 +216,7 @@ impl Session {
     /// The person asks for summaries now and may just have raised the limit,
     /// so the next run doesn't wait for the hourly try.
     fn end_spend_limit_wait(&mut self) {
+        self.wrapup_ask_spend_limit = true;
         if let Some(waiting) = self
             .account_wait
             .as_mut()
@@ -427,11 +428,13 @@ impl Session {
             retry.started(retry_at.is_none());
         }
         request.trigger = Some("wrapup");
+        request.ask_spend_limit_now = std::mem::take(&mut self.wrapup_ask_spend_limit);
         Some(request)
     }
 
     pub(super) fn end_wrapup(&mut self, ending: Ending, now: i64) {
         self.wrapup_target = None;
+        self.wrapup_ask_spend_limit = false;
         self.wrapup_retry = None;
         self.wrapup_attempt = false;
         if let Some(wrapup) = self

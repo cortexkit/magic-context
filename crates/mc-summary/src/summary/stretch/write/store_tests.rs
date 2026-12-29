@@ -37,6 +37,51 @@ fn written() -> WriteOutcome {
     })
 }
 
+#[test]
+fn a_stretch_spend_wait_paces_the_retry_and_only_a_saved_text_clears_the_restriction() {
+    use mc_db::spend_restrictions::{Key, Limit, Record};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let sent = seed(&db, "original");
+    let key = Key::stretch("harness", "session", sent.stretch_index);
+    key.save(
+        &db,
+        &Record {
+            limit: Limit {
+                scope: "overall".into(),
+                id: None,
+                period: "day".into(),
+                resets_at_ms: 100_000,
+                room_nanos: 0,
+            },
+            asked_at_ms: None,
+        },
+        10,
+    )
+    .unwrap();
+    assert!(commit(
+        &db,
+        "harness",
+        "session",
+        &sent,
+        &WriteOutcome::SpendHold { until_ms: 20 },
+        10
+    )
+    .unwrap());
+    let waiting = row(&db);
+    assert_eq!(waiting.next_attempt_at, Some(20));
+    assert_eq!(waiting.attempts, 0);
+    assert!(key.get(&db).unwrap().is_some());
+    let stale = HistoryStretch {
+        input_fingerprint: "stale".into(),
+        ..sent
+    };
+    assert!(!commit(&db, "harness", "session", &stale, &written(), 20).unwrap());
+    assert!(key.get(&db).unwrap().is_some());
+    assert!(commit(&db, "harness", "session", &waiting, &written(), 20).unwrap());
+    assert!(key.get(&db).unwrap().is_none());
+}
+
 #[tokio::test]
 async fn payer_stretch_waits_for_setup_or_stays_abandoned_after_restart() {
     for (outcome, resumes) in [

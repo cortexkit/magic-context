@@ -93,6 +93,7 @@ pub struct Session {
     wrapup_target: Option<wrapup::Target>,
     wrapup_retry: Option<wrapup_retry::Retry>,
     wrapup_timer_ready: bool,
+    wrapup_ask_spend_limit: bool,
     summarizer_status: Option<crate::app_read::summarizer::Saved>,
     wrapup_attempt: bool,
     app: crate::app_read::SessionState,

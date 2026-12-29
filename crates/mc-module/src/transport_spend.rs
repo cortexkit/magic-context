@@ -4,6 +4,9 @@ use cortexkit_role_budget::CatalogAnswer;
 
 use super::*;
 
+#[path = "transport_spend_status.rs"]
+mod status;
+
 #[async_trait]
 impl crate::spend::Route for SharedConsumer {
     async fn push(&self, body: Vec<u8>) -> crate::spend::Delivery {

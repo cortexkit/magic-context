@@ -383,6 +383,7 @@ impl Engine {
             .await
             .ok();
         let mut options = session::SessionOptions {
+            spend_work: Some(work.due.spend_work()),
             profile: Arc::new(work.profile.clone()),
             task_id: work.due.task.clone(),
             workspace_rules: guidance,

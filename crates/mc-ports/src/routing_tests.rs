@@ -38,12 +38,13 @@ async fn select_harness_requires_the_exact_declared_group() {
 #[tokio::test]
 async fn select_cost_requires_the_routers_own_group_at_each_connection() {
     let capabilities = Capabilities::default();
-    assert!(
+    assert_eq!(
         capabilities
             .cost_nothing_extra("routing", 1, async {
                 Ok(json!({"capabilities": ["cost_nothing_extra"]}))
             })
-            .await
+            .await,
+        Some(true),
     );
     let mut restricted = request();
     restricted.cost = Some(NOTHING_EXTRA);

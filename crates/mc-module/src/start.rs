@@ -23,7 +23,8 @@ const START_BUSY_LIMIT: Duration = Duration::from_secs(30);
 ///    process's fence goes once no delete is unfinished, and is made
 ///    complete while one is;
 /// 2. release the earlier process's unanswered second turns and keep those
-///    whose reply was saved, for their chats to apply;
+///    whose reply was saved, for their chats to apply; clear expired spending
+///    restrictions;
 /// 3. read the move journal, so a session a move holds is refused from the
 ///    first request on, and name the sessions it holds;
 /// 4. delete the files of cuts that ended ([`crate::agent_data::source::sweep`])
@@ -77,6 +78,14 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
         conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
     })
     .map_err(|error| format!("earlier-process turn-two stages could not be released at start; the module does not serve: {error}"))?;
+    db.with_connection(|conn| {
+        wait(conn)?;
+        mc_db::spend_restrictions::prune_expired(conn, crate::summary::account_wait::now_ms())?;
+        conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
+    })
+    .map_err(|error| {
+        format!("expired spending restrictions could not be cleared at start: {error}")
+    })?;
     let journal = Arc::new(Journal::load(crate::agent_data::journal::path(
         context_path,
     )));
@@ -110,4 +119,64 @@ pub(crate) fn damaged_chat_gone(conn: &Connection, harness: &str, session: &str)
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_db::spend_restrictions::{Key, Limit, Record};
+
+    #[tokio::test]
+    async fn start_clears_expired_spend_restrictions_without_dropping_live_ones() {
+        use crate::transport::SubcRunnerClient;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let db = ContextDb::create_for_tests(&path).unwrap();
+        let expired = Key::summary("pi", "expired");
+        let live = Key::stretch("pi", "live", 1);
+        let now = crate::summary::account_wait::now_ms();
+        let record = |reset| Record {
+            limit: Limit {
+                scope: "overall".into(),
+                id: None,
+                period: "day".into(),
+                resets_at_ms: reset,
+                room_nanos: 0,
+            },
+            asked_at_ms: None,
+        };
+        expired
+            .save(&db, &record(now as u64 - 1), now - 60_000)
+            .unwrap();
+        live.save(&db, &record(now as u64 + 3_600_000), now - 60_000)
+            .unwrap();
+        drop(db);
+
+        start(
+            ContextDb::open(&path).unwrap(),
+            &path,
+            false,
+            |db, journal| {
+                assert!(expired.get(&db).unwrap().is_none());
+                assert!(live.get(&db).unwrap().is_some());
+                Module::with_journal(
+                    SubcRunnerClient::new(
+                        dir.path().join("connection.json"),
+                        Arc::new(
+                            crate::child_scopes::ChildScopes::open("magic-context", &path).unwrap(),
+                        ),
+                    ),
+                    crate::config::Config::Files(crate::config::Loader::with_user_path(
+                        dir.path().join("settings.json"),
+                    )),
+                    Some(db),
+                    None,
+                    journal,
+                    false,
+                )
+            },
+        )
+        .unwrap();
+    }
 }
