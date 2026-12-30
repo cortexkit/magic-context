@@ -1,7 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import { updateSessionMeta } from "../../features/magic-context/storage-meta";
-import { getOverflowState } from "../../features/magic-context/storage-meta-persisted";
-import { recordOpenCodeProvenInputFloor } from "../../hooks/magic-context/opencode-proven-floor";
+import {
+    getOverflowState,
+    loadPersistedUsage,
+} from "../../features/magic-context/storage-meta-persisted";
+import * as proof from "../../hooks/magic-context/opencode-proven-floor";
 import * as served from "../../hooks/magic-context/served-check";
 import * as models from "../../shared/models-dev-cache";
 import * as notifications from "../../shared/rpc-notifications";
@@ -82,7 +85,7 @@ test("generate respects a provider wall without clearing the primary session's p
             lastObservedModelKey: modelKey,
             observedSafeInputTokens: 500_000,
         });
-        recordOpenCodeProvenInputFloor(f.db, f.session, modelKey, 500_000);
+        proof.recordOpenCodeProvenInputFloor(f.db, f.session, modelKey, 500_000);
         const changes = () => f.db.prepare("SELECT total_changes() AS n").get();
         const before = changes();
         await f.generate("A short question.");
@@ -117,6 +120,42 @@ test("generate uses model-matched usage but not a denominator invalidated by a l
         expect(f.sessionLogs()).toContainEqual(expect.stringContaining("input window unavailable"));
         expect(changes()).toEqual(before);
     } finally {
+        await f.cleanup();
+    }
+});
+
+test("generate falls back to saved usage without repairing a legacy floor after a failed proof read", async () => {
+    const f = await oc2ContextFixture(12296, {
+        area: "generate-refusal",
+        appVersion: "2.6.7",
+        model: "unknown-generate-model",
+        listModels: () => [],
+        mockStorageBoot: false,
+    });
+    const read = spyOn(proof, "readOpenCodeProvenInputFloor");
+    try {
+        updateSessionMeta(f.db, f.session, {
+            lastObservedModelKey: "openai/unknown-generate-model",
+            lastInputTokens: 10_000,
+            lastUsageContextLimit: 20_000,
+            observedSafeInputTokens: 500_000,
+        });
+        const changes = () => f.db.prepare("SELECT total_changes() AS n").get();
+        const before = changes();
+        // A successful proof read would identify the legacy floor and skip the usage fallback.
+        read.mockImplementationOnce(() => {
+            throw new Error("database is busy");
+        });
+        const result = await f.generate(oversized).catch((error: unknown) => error);
+        expect(read).toHaveBeenCalled();
+        expect(loadPersistedUsage(f.db, f.session)).toMatchObject({
+            lastUsageContextLimit: 20_000,
+            observedSafeInputTokens: 500_000,
+        });
+        expect(changes()).toEqual(before);
+        expect(result).toBeInstanceOf(V2ContextRefusal);
+    } finally {
+        read.mockRestore();
         await f.cleanup();
     }
 });
