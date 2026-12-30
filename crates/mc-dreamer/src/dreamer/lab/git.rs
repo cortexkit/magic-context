@@ -9,7 +9,9 @@ use serde::Deserialize;
 use crate::dreamer::git_path::{canonicalize_for_git, git_compatible};
 
 const MAX_OUTPUT: usize = 32 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Tests run hundreds at a time, and on macOS the first git of a machine first
+/// looks for the developer tools, so they get longer than a reviewer does.
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 10 });
 /// The most commits one `log` shows, as its fixed `--max-count` says too.
 const MAX_COMMITS: usize = 40;
 
