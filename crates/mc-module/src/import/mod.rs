@@ -15,6 +15,7 @@ mod project_tables;
 pub mod projects;
 mod reconcile;
 mod records;
+pub(crate) mod session_note_origins;
 pub(crate) use mc_db::import_holds::search_import_claims_destination;
 pub(crate) use records::DELETED_CHAT_PREFIX;
 pub mod run;

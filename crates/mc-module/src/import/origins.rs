@@ -147,7 +147,7 @@ pub(crate) fn decode_proof(proof: &str) -> rusqlite::Result<CopyProof> {
 /// The destination table and a condition that finds the row of key `?1`.
 /// Only tables and destination-key expressions used by the project copier.
 fn destination_shape(source: &str) -> rusqlite::Result<(&str, String)> {
-    if source == "app_move_session_notes" {
+    if source == super::session_note_origins::TABLE {
         return Ok(("notes", by_key("CAST(id AS TEXT)")));
     }
     if matches!(source, "memories" | "user_memories") {

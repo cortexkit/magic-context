@@ -52,6 +52,76 @@ async fn give_up_keeps_a_memory_with_a_new_file_mapping() {
 }
 
 #[tokio::test]
+async fn give_up_preserves_every_authored_memory_field_even_at_the_copied_revision() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let project = f.seed_one(&old, "managed", 1);
+    let edits = [
+        ("content", json!("Review the north gate first.")),
+        ("category", json!("swe:project-rules")),
+        ("importance", json!(92)),
+        ("status", json!("archived")),
+        ("expires_at", json!(4_000_000_000_000_i64)),
+    ];
+    for (offset, (field, _)) in edits.iter().enumerate() {
+        memory(&old, offset as i64 + 2, &project, field, "active");
+    }
+    drop(old);
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+
+    let dest = f.dest();
+    let mut changed = Vec::new();
+    for (field, value) in edits {
+        let query =
+            format!("SELECT id, revision, json_quote({field}) FROM memories WHERE content=?1");
+        let (id, revision, before): (i64, i64, String) = dest
+            .query_row(&query, [field], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_ne!(before, value.to_string(), "fixture must change {field}");
+        dest.execute(
+            &format!("UPDATE memories SET {field}=json_extract(?2,'$') WHERE id=?1"),
+            params![id, value.to_string()],
+        )
+        .unwrap();
+        changed.push((id, revision, field, value));
+    }
+
+    ask(&engine, "give_up").await;
+    let status = run(&engine).await;
+    assert_eq!(status["state"], "given_up", "{status}");
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memories WHERE content='managed'"
+        ),
+        0
+    );
+    for (id, revision, field, value) in changed {
+        let query = format!("SELECT revision, json_quote({field}) FROM memories WHERE id=?1");
+        let actual: (i64, String) = dest
+            .query_row(&query, [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap_or_else(|e| panic!("a memory with a changed {field} was not kept: {e}"));
+        assert_eq!(actual, (revision, value.to_string()), "changed {field}");
+    }
+    assert!(
+        status["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"memory","reason":"changed_since","count":4})),
+        "{status}"
+    );
+    assert!(
+        status["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"archived_memory","reason":"changed_since","count":1})),
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn account_classifies_an_identical_existing_primer_as_already_there() {
     let f = Fixture::new();
     let old = f.legacy();

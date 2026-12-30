@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::harness_map::stored_harnesses;
 use super::positions::Positions;
+use super::session_note_origins::{self, Writer as NoteReceipts};
 use super::tags::TagPlan;
 use super::wire::{Destination, RunParams, Source};
 use crate::legacy_projects::IMPORT_BATCH;
@@ -69,6 +70,7 @@ pub fn copy(
             source: &request.source,
             target: &request.destination,
             project: Some(&request.project_id),
+            note_receipts: None,
         },
         positions,
         tags,
@@ -80,6 +82,7 @@ pub(crate) struct CopyChat<'a> {
     pub source: &'a Source,
     pub target: &'a Destination,
     pub project: Option<&'a str>,
+    pub note_receipts: Option<NoteReceipts<'a>>,
 }
 
 pub(crate) fn copy_to(
@@ -114,7 +117,7 @@ pub(crate) fn copy_to(
         copier.history_version(db)?;
         copier.tags(db, tags, &queued_drops(Some(snapshot), chat.source, tags)?)?;
         copier.meta(db)?;
-        reset_note_anchors = copier.notes(db)?;
+        reset_note_anchors = copier.notes(db, chat.note_receipts)?;
         copier.search(db)?;
     }
     if let Some(project) = chat.project {
@@ -140,6 +143,21 @@ fn own_storage(db: &Connection, target: &Destination) -> rusqlite::Result<Option
 /// Delete only this import's payload. The caller must still hold the session
 /// id across harnesses and prove that its unfinished record owns the rows.
 pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Result<()> {
+    clear_rows(db, target, false)
+}
+
+pub(crate) fn clear_partial_move(
+    db: &mut Connection,
+    target: &Destination,
+) -> rusqlite::Result<()> {
+    clear_rows(db, target, true)
+}
+
+fn clear_rows(
+    db: &mut Connection,
+    target: &Destination,
+    note_receipts: bool,
+) -> rusqlite::Result<()> {
     // Capture the held chat's FTS rowids before the map deletion phase.
     // A copy interrupted before its pointer phase can also have unmapped text.
     // If the destination id keeps another chat's rows, none is this import's.
@@ -151,6 +169,18 @@ pub fn clear_partial(db: &mut Connection, target: &Destination) -> rusqlite::Res
     for (table, key, filter) in PARTIAL_TABLES {
         if name.is_none() && storage_name::TABLES.contains(table) {
             continue;
+        }
+        if *table == "notes" && note_receipts {
+            // Keep the normal table order when a clear stops part way through.
+            // Delete notes that have receipts with their receipts, then clear
+            // any unreceipted notes in the usual note batches below.
+            session_note_origins::retire(
+                db,
+                &target.session,
+                session_note_origins::Retire::Clear {
+                    harness: &target.harness,
+                },
+            )?;
         }
         if *table == "message_history_fts" {
             batches(db, fts.iter().copied().map(Ok), |tx, rowid| {
@@ -555,18 +585,27 @@ impl Chat<'_, '_> {
         )
     }
 
-    fn notes(&self, db: &mut Connection) -> rusqlite::Result<usize> {
+    fn notes(
+        &self,
+        db: &mut Connection,
+        receipts: Option<NoteReceipts<'_>>,
+    ) -> rusqlite::Result<usize> {
         const DATA: &str = "type,status,content,surface_condition,created_at,updated_at,last_checked_at,
             ready_at,ready_reason,compiled_provider,compiled_config,compiled_at,compile_status,
             compiled_check,manifest_json,check_hash,check_cron,check_version,check_status,check_failure_count,
             check_network_failure_count,check_quarantined_until,check_next_due_at,check_compiled_at,
             check_false_since_at,check_last_liveness_at,policy_version";
         let mut reset = 0;
+        let source_key = if receipts.is_some() {
+            session_note_origins::SOURCE_KEY_SQL
+        } else {
+            "NULL"
+        };
         for &harness in self.harnesses {
             self.table(
                 db,
                 &format!(
-                    "SELECT anchor_ordinal,anchor_block_id,{DATA} FROM notes
+                    "SELECT anchor_ordinal,anchor_block_id,{source_key},{DATA} FROM notes
                 WHERE session_id=?1 AND harness=?2 AND type='session' ORDER BY id"
                 ),
                 params![self.source(), harness],
@@ -574,10 +613,11 @@ impl Chat<'_, '_> {
                     Ok((
                         row.get::<_, Option<i64>>(0)?,
                         row.get::<_, Option<String>>(1)?,
-                        payload(row, 2)?,
+                        row.get::<_, Option<String>>(2)?,
+                        payload(row, 3)?,
                     ))
                 },
-                |tx, (ordinal, block, data)| {
+                |tx, (ordinal, block, source_key, data)| {
                     let mapped_ordinal = ordinal.and_then(|old| self.ordinal(harness, old));
                     let mapped_block = block.as_deref().and_then(|block| {
                         let (mid, index) = block.rsplit_once('#')?;
@@ -587,7 +627,7 @@ impl Chat<'_, '_> {
                     });
                     reset += usize::from(ordinal.is_some() && mapped_ordinal.is_none());
                     reset += usize::from(block.is_some() && mapped_block.is_none());
-                    insert(
+                    let id = insert(
                         tx,
                         "notes",
                         &format!(
@@ -600,6 +640,10 @@ impl Chat<'_, '_> {
                         ]),
                         data,
                     )?;
+                    if let Some(receipts) = receipts {
+                        let source = source_key.as_deref().ok_or(rusqlite::Error::InvalidQuery)?;
+                        receipts.record(tx, source, id)?;
+                    }
                     Ok(())
                 },
             )?;

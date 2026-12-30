@@ -2,12 +2,10 @@
 
 use rusqlite::{params, types::Value, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::import::origins::{MoveOwner, SourceKey};
+use crate::import::session_note_origins::{Writer, SOURCE_KEY_SQL};
 use crate::legacy_projects::IMPORT_BATCH;
 
 use super::units::Key;
-
-const TABLE: &str = "app_move_session_notes";
 
 pub(super) fn bring(
     old: &Connection,
@@ -16,11 +14,12 @@ pub(super) fn bring(
     key: &Key,
     target: &str,
 ) -> rusqlite::Result<()> {
-    let mut read = old.prepare(
-        "SELECT id,content,created_at,updated_at,status,json_array(id,content,created_at) FROM notes
+    let receipts = Writer::new(target, id, &key.source);
+    let mut read = old.prepare(&format!(
+        "SELECT id,content,created_at,updated_at,status,{SOURCE_KEY_SQL} FROM notes
          WHERE session_id=?1 AND (harness=?2 OR (?2='opencode2' AND harness='opencode'))
            AND type='session' AND id>?3 ORDER BY id LIMIT ?4",
-    )?;
+    ))?;
     let project = dest
         .query_row(
             "SELECT project_path FROM session_projects WHERE session_id=?1 AND harness=?2
@@ -53,14 +52,7 @@ pub(super) fn bring(
         after = last.0;
         let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (_, content, created, updated, status, source) in notes {
-            // The old plugin can rewrite a note without giving it a new ID.
-            // A receipt prevents replaying the same text, not carrying a revision.
-            let origin = SourceKey {
-                namespace: target,
-                table: TABLE,
-                key: &source,
-            };
-            if origin.find(&tx)?.is_some() {
+            if receipts.contains(&tx, &source)? {
                 continue;
             }
             let note = tx.prepare_cached(
@@ -71,16 +63,7 @@ pub(super) fn bring(
                  RETURNING id",
             )?.query_row(params![target, key.app, content, created, updated, status, project], |r| r.get::<_, i64>(0)).optional()?;
             if let Some(note) = note {
-                origin.record_copy(
-                    &tx,
-                    &note.to_string(),
-                    id,
-                    Some(MoveOwner {
-                        id,
-                        kind: key.kind,
-                        source: &key.source,
-                    }),
-                )?;
+                receipts.record(&tx, &source, note)?;
             }
         }
         tx.commit()?;

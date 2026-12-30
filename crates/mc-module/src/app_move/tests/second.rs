@@ -42,6 +42,159 @@ fn local_id(conn: &Connection, content: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn went_back_pauses_search_for_an_open_chat_until_its_next_setup() {
+    use crate::{module::Module, pass::Settings, personal::tests as personal};
+    use cortexkit_role_compaction::notice::{Conditions, NoticeRequest};
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+    use cortexkit_role_compaction::setup::ModelRef;
+    use subc_protocol::scope::ScopeKind;
+
+    let f = Fixture::new();
+    let search = crate::search::background::test_support::Fixture::new(1);
+    let module = Module::new(
+        (*search.client).clone(),
+        Settings::default(),
+        Some(ContextDb::open(&search.path).unwrap()),
+        None,
+    );
+    let mut route = personal::route(f.dir.path(), "library", true, ScopeKind::Head);
+    route.session = search.key.clone();
+    let setup = || personal::setup("head").with_newest(search.client.cursor().unwrap());
+    let mut engine = Engine::new(
+        module.import_context().unwrap(),
+        f.store.clone(),
+        f.old.clone(),
+        f.fake.clone(),
+    );
+    engine.background = module.personal_background();
+    let engine = Arc::new(engine);
+
+    module.setup(route.clone(), setup()).unwrap();
+    module.idle(&search.key).await.unwrap();
+    search.assert_rows(1);
+
+    let reply = request(&engine, "went_back", json!({"apps":["pi"]}))
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"move":null}));
+    let second = crate::search::background::test_support::entries(2, "old")
+        .pop()
+        .unwrap();
+    search.client.entries.lock().unwrap().push(second.clone());
+    let conditions: Conditions = serde_json::from_value(json!({
+        "model":ModelRef::new("fixture", "model"),"context_window":100000,
+        "output_reserve":1000,"rules":ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        "now":2,"last_prompt_tokens":10
+    }))
+    .unwrap();
+    let mut notice = NoticeRequest::new(1, conditions).with_newest(search.client.cursor().unwrap());
+    notice.entries = vec![second];
+    module.notice(&search.key, notice).unwrap();
+    module.idle(&search.key).await.unwrap();
+    search.assert_rows(1);
+
+    module.setup(route, setup()).unwrap();
+    module.idle(&search.key).await.unwrap();
+    search.assert_rows(2);
+}
+
+#[tokio::test]
+async fn the_open_chats_memory_watch_reports_the_second_moves_new_memory() {
+    use crate::{module::Module, pass::Settings, personal::tests as personal};
+    use std::time::Duration;
+    use subc_protocol::scope::ScopeKind;
+
+    let f = Fixture::new();
+    let old = f.legacy();
+    let project = f.seed_one(&old, "managed", 1);
+    drop(old);
+    let module = Module::new(
+        personal::Runner::default(),
+        Settings::default(),
+        Some(ContextDb::open(&f.db.path).unwrap()),
+        Some(crate::store::Store::open(&f.dir.path().join("sessions.db")).unwrap()),
+    );
+    let mut engine = Engine::new(
+        module.import_context().unwrap(),
+        f.store.clone(),
+        f.old.clone(),
+        f.fake.clone(),
+    );
+    engine.auto_start = false;
+    let engine = Arc::new(engine);
+    move_to_ready(&engine, ID, false).await;
+    switch(&engine, ID).await;
+
+    let mut route = personal::route(
+        &f.dir.path().join("managed"),
+        "an-open-chat",
+        false,
+        ScopeKind::Head,
+    );
+    route.project.as_mut().unwrap().id = "pj-managed".into();
+    route.chat_scope = Some(Arc::new(crate::route::ChatScope::from_stamp(
+        &personal::stamp(ScopeKind::Head, None).with_project_id(Some("pj-managed".into())),
+    )));
+    module
+        .setup(route.clone(), personal::setup("head"))
+        .unwrap();
+    module.idle(&route.session).await.unwrap();
+    let mut watch = module
+        .app_watch(
+            "reader".into(),
+            json!({
+                "sessions":[route.session],"projects":["pj-managed"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(watch.recv().await.unwrap().unwrap()["kind"], "resync");
+    let read = || {
+        module.app_request(
+            "memories.page",
+            json!({"level":"project","owner":"pj-managed"}),
+        )
+    };
+    let first = read().await.unwrap();
+    let before = first["memories"].as_array().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["content"], "managed");
+
+    let old = Connection::open(&f.old).unwrap();
+    memory(
+        &old,
+        2,
+        &project,
+        "Return the lantern before closing.",
+        "active",
+    );
+    drop(old);
+    move_to_ready(&engine, "another_move", false).await;
+
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let change = watch.recv().await.unwrap().unwrap();
+            if change["kind"] != "changes" {
+                break change;
+            }
+        }
+    })
+    .await
+    .expect("the open chat's reader received no project change");
+    assert_eq!(next["kind"], "memories", "{next}");
+    assert_eq!(next["owner"], "pj-managed");
+    let updated = read().await.unwrap();
+    let added: Vec<_> = updated["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] != before[0]["id"])
+        .map(|row| row["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(added, ["Return the lantern before closing."]);
+}
+
+#[tokio::test]
 async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
     use crate::memory_writes::{mutate, Change, Operation, Writer};
 

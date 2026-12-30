@@ -19,6 +19,7 @@ use super::engine::{blocking, Backend};
 use super::personal::{self, Answer};
 use super::state;
 use super::units::{self, ChatReceipt, Key, Unit};
+use crate::import::session_note_origins::{self, Retire, Writer as NoteReceipts};
 
 fn key(target: &Destination) -> SessionRef {
     SessionRef::new(&target.runner, &target.harness, &target.session)
@@ -63,6 +64,16 @@ pub(super) async fn give_up(
                 let (path, id) = (path.to_owned(), id.to_owned());
                 blocking(move || {
                     let mut conn = state::work_writer(&path)?;
+                    session_note_origins::retire(
+                        &mut conn,
+                        unit.target
+                            .as_deref()
+                            .ok_or(rusqlite::Error::InvalidQuery)?,
+                        Retire::Reassign {
+                            owner: &id,
+                            earlier: &earlier.move_id,
+                        },
+                    )?;
                     let tx =
                         conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     // The newer copy is already installed. Leave it in place,
@@ -97,6 +108,7 @@ pub(super) async fn give_up(
             continue;
         };
         if unit.reason.as_deref() == Some("opened") {
+            forget_note_receipts(path, id, &target.session).await?;
             opened_count += 1;
             continue;
         }
@@ -104,6 +116,7 @@ pub(super) async fn give_up(
             let mut guard = match hold(service, id, &unit, &target) {
                 Ok(guard) => guard,
                 Err(error) if error.code == "already_open" => {
+                    forget_note_receipts(path, id, &target.session).await?;
                     unit.reason = Some("opened".into());
                     save(path, id, unit).await?;
                     opened_count += 1;
@@ -142,6 +155,9 @@ pub(super) async fn give_up(
             unit.info.earlier_chat = None;
             unit.reason = Some(if cleared { "give_up_list" } else { "opened" }.into());
             unit.state = "left".into();
+            if !cleared {
+                forget_note_receipts(path, id, &target.session).await?;
+            }
             save(path, id, unit.clone()).await?;
             guard.preserve = false;
             if !cleared {
@@ -361,6 +377,9 @@ async fn install(
                 source: &plan.source,
                 target: &target,
                 project: plan.project.as_deref(),
+                note_receipts: Some(NoteReceipts::new(
+                    &target.session, &id, &staged.key.source,
+                )),
             },
             &positions,
             &tags,
@@ -485,12 +504,24 @@ fn opened(store: &Store, target: &Destination) -> Result<bool, Refusal> {
 }
 
 fn clear(path: &Path, store: &Store, target: &Destination) -> Result<(), Refusal> {
-    chat_copy::clear_partial(
+    chat_copy::clear_partial_move(
         &mut state::work_writer(path).map_err(super::database)?,
         target,
     )
     .map_err(super::database)?;
     store.clear_session(&key(target)).map_err(super::internal)
+}
+
+async fn forget_note_receipts(path: &Path, id: &str, target: &str) -> Result<(), Refusal> {
+    let (path, id, target) = (path.to_owned(), id.to_owned(), target.to_owned());
+    blocking(move || {
+        session_note_origins::retire(
+            &mut state::work_writer(&path)?,
+            &target,
+            Retire::Forget { owner: &id },
+        )
+    })
+    .await
 }
 
 async fn save(path: &Path, id: &str, unit: Unit) -> Result<(), Refusal> {
