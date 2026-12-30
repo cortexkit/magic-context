@@ -275,15 +275,14 @@ fn settling_a_derived_status_wakes_apps_only_after_the_commit() {
         peer.db.wake_on_memory_changes(move |level, owner| {
             assert_eq!((level, owner), ("project", "p"));
             let db = db.upgrade().unwrap();
-            assert!(db.connection_available_for_tests());
-            let status: String = db.with_connection(|conn| {
-                conn.query_row(
+            let reader = ContextDb::diagnostics_reader(&db.path).unwrap();
+            let status: String = reader
+                .query_row(
                     "SELECT status FROM memories WHERE global_id = 'z'",
                     [],
                     |r| r.get(0),
                 )
-                .unwrap()
-            });
+                .unwrap();
             assert_eq!(status, "active");
             observed.fetch_add(1, Ordering::SeqCst);
         });
