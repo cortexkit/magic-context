@@ -1,42 +1,58 @@
 [
   {
-    "when": "The task needs tools (the nightly review, the standing questions, the documents). It lasts: don't ask again for this app.",
     "method": "personal.task_model",
     "reply": {
       "code": "tools_unsupported",
       "message": "This app can't run a task with tools."
-    }
+    },
+    "when": "tools_unsupported"
   },
   {
-    "when": "The chat isn't one of a person's own app, or was deleted.",
     "method": "personal.task_model",
     "reply": {
-      "code": "unknown_chat",
+      "code": "not_found",
       "message": "CortexKit doesn't have that chat."
-    }
+    },
+    "when": "not_found"
   },
   {
-    "when": "The same task_id with another content.",
     "method": "personal.task_run",
     "reply": {
       "code": "task_id_reuse",
       "message": "that task_id belongs to another task"
-    }
+    },
+    "when": "task_id_reuse"
   },
   {
-    "when": "The conversation's last question isn't answered yet.",
     "method": "personal.task_run",
     "reply": {
       "code": "conversation_busy",
       "message": "the conversation's last question isn't answered yet"
-    }
+    },
+    "when": "conversation_busy"
   },
   {
-    "when": "Nobody knows the task (any more). Results are kept until personal.task_end, and for a day at most.",
     "method": "personal.task_result",
     "reply": {
       "code": "unknown_task",
       "message": "no such task"
-    }
+    },
+    "when": "unknown_task"
+  },
+  {
+    "method": "personal.task_model",
+    "reply": {
+      "code": "chat_deleted",
+      "message": "The chat was deleted."
+    },
+    "when": "chat_deleted"
+  },
+  {
+    "method": "personal.task_run",
+    "reply": {
+      "code": "chat_deleted",
+      "message": "The chat was deleted."
+    },
+    "when": "chat_deleted"
   }
 ]

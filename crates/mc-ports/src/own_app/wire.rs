@@ -142,7 +142,7 @@ pub(super) fn failure_code(code: &str) -> &str {
         | "cost_unknown"
         | "not_runnable"
         | "tried_out"
-        | "unknown_chat"
+        | "not_found"
         | "chat_deleted"
         | "conversation_busy"
         | "task_id_reuse" => code,

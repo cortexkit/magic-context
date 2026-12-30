@@ -366,7 +366,7 @@ async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_
         ("inventory_incomplete", false),
         ("cost_unknown", true),
         ("not_runnable", true),
-        ("unknown_chat", true),
+        ("not_found", true),
     ] {
         let owner = Arc::new(Owner::new(move |method, _| {
             assert_eq!(method, "personal.task_model");
@@ -389,7 +389,7 @@ async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_
         }
         assert_eq!(
             wait.own_app_setup(),
-            (lasting && code != "unknown_chat").then_some("opencode2")
+            (lasting && code != "not_found").then_some("opencode2")
         );
         if code == "app_closed" {
             assert_eq!(wait.own_app_notice(), Some("opencode2"));

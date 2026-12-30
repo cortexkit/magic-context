@@ -1,0 +1,13 @@
+{
+  "result": {
+    "choice": {
+      "context": 400000,
+      "effort": "low",
+      "model": "gpt-6.3-astra",
+      "output": 128000,
+      "provider": "openai",
+      "sign_in": "si-fixture-openai",
+      "source": "configured"
+    }
+  }
+}

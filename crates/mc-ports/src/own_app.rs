@@ -320,7 +320,7 @@ impl<C: RunnerClient> OwnApp<C> {
             .filter(|code| {
                 matches!(
                     *code,
-                    "unknown_chat"
+                    "not_found"
                         | "chat_deleted"
                         | "tools_unsupported"
                         | "wrong_task"

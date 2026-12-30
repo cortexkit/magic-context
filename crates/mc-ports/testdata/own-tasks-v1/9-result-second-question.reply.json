@@ -1,0 +1,14 @@
+{
+  "result": {
+    "cut": false,
+    "state": "done",
+    "task_id": "task-2",
+    "text": "Two are new.",
+    "usage": {
+      "cache_read": 48210,
+      "cache_write": 0,
+      "input": 1290,
+      "output": 96
+    }
+  }
+}

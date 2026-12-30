@@ -2,8 +2,8 @@
   "result": {
     "none": {
       "code": "app_closed",
-      "retryable": true,
-      "message": "OpenCode isn't open."
+      "message": "OpenCode isn't open.",
+      "retryable": true
     }
   }
 }

@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use super::{test_support::Owner, *};
 use cortexkit_role_llm_runner::run::{states, Finish};
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/own-tasks-v1-preview");
-const CHAT: &str = "own-7c1f0a52d9e84b36-ses_00000000000000000000000000000001";
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/own-tasks-v1");
+const CHAT: &str = "own-fixture-chat";
 
 fn fixture(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(format!("{FIXTURES}/{name}.json")).unwrap()).unwrap()
@@ -48,11 +48,11 @@ fn request(answer: &SelectAnswer, send: &str, question: &str) -> SendRequest {
 }
 
 #[test]
-fn preview_sums_match_every_copied_file() {
+fn recorded_sums_match_every_copied_file() {
     let sumfile = std::fs::read(format!("{FIXTURES}/SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&sumfile)),
-        "3d7308e04ce31fed33a1c27006fac1c55a5ca1614072ad4a66598feb24985801"
+        "7d4097564f8fb3d2bc5a45e6c05518fb6c3e782667627f01dfbe5db1809de357"
     );
     for line in std::str::from_utf8(&sumfile).unwrap().lines() {
         let (expected, path) = line.split_once("  ").unwrap();
@@ -66,10 +66,7 @@ fn preview_sums_match_every_copied_file() {
 }
 
 #[tokio::test]
-async fn preview_replays_the_chat_calls_with_the_same_conversation() {
-    // The nightly and closed-app fixtures target projects directly, which
-    // the owner no longer accepts. Keep their recorded bytes, but only replay
-    // fixtures whose requests use the current chat target.
+async fn the_recorded_calls_replay_with_the_same_conversation() {
     let mut replay: VecDeque<_> = [
         ("1-model-summary", "1-model-summary"),
         ("2-model-second-try", "2-model-second-try"),
@@ -89,6 +86,11 @@ async fn preview_replays_the_chat_calls_with_the_same_conversation() {
             if expected["params"].get(field).is_some() {
                 expected["params"][field] = params[field].clone();
             }
+        }
+        if expected["params"].get("wait_ms").is_some() {
+            // The recorder chose how long it waits for an answer.
+            assert!((1..=60_000).contains(&params["wait_ms"].as_u64().unwrap()));
+            expected["params"]["wait_ms"] = params["wait_ms"].clone();
         }
         if expected["params"].get("timeout_ms").is_some() {
             assert_eq!(params["timeout_ms"], 20 * 60 * 1_000);
@@ -145,7 +147,7 @@ async fn preview_replays_the_chat_calls_with_the_same_conversation() {
 }
 
 #[test]
-fn preview_failure_and_refusal_rows_keep_their_meanings() {
+fn recorded_failures_and_refusals_keep_their_meanings() {
     let expected = [
         ("model_unavailable_now", NEVER_STARTED),
         ("limit", NEVER_STARTED),
@@ -160,6 +162,7 @@ fn preview_failure_and_refusal_rows_keep_their_meanings() {
         ("interrupted", FAILED_CLASS),
         ("ended", "cancelled"),
         ("failed", FAILED_CLASS),
+        ("chat_deleted", FAILED_CLASS),
     ];
     let cases = fixture("failures");
     assert_eq!(cases.as_array().unwrap().len(), expected.len());
@@ -182,10 +185,12 @@ fn preview_failure_and_refusal_rows_keep_their_meanings() {
     let refusals = fixture("refusals");
     let expected = [
         "tools_unsupported",
-        "unknown_chat",
+        "not_found",
         "task_id_reuse",
         "conversation_busy",
         "outcome_unknown",
+        "chat_deleted",
+        "chat_deleted",
     ];
     assert_eq!(refusals.as_array().unwrap().len(), expected.len());
     for (row, code) in refusals.as_array().unwrap().iter().zip(expected) {
@@ -196,6 +201,62 @@ fn preview_failure_and_refusal_rows_keep_their_meanings() {
         assert_eq!(error.code.as_deref(), Some(code));
         assert_eq!(error.outcome_unknown, code == "outcome_unknown");
     }
+}
+
+#[tokio::test]
+async fn a_recorded_refusal_or_closed_app_keeps_its_code_when_a_model_is_asked_for() {
+    for (reply, code, deleted) in [
+        (fixture("4-model-app-closed.reply"), "app_closed", false),
+        (fixture("refusals")[1]["reply"].clone(), "not_found", false),
+        (
+            fixture("refusals")[5]["reply"].clone(),
+            "chat_deleted",
+            true,
+        ),
+    ] {
+        let owner = Arc::new(Owner::new(move |method, params| {
+            let expected = fixture("4-model-app-closed.request");
+            assert_eq!(
+                (&expected["method"], &expected["params"]),
+                (&json!(method), params)
+            );
+            Ok(reply.clone())
+        }));
+        let app = adapter(owner);
+        assert_eq!(app.select(select()).await.unwrap_err().code, code);
+        assert_eq!(app.chat_deleted(), deleted, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_deleted_while_its_question_runs_is_remembered_as_deleted() {
+    let owner = Arc::new(Owner::new(move |method, params| {
+        Ok(match method {
+            "personal.task_model" => fixture("1-model-summary.reply"),
+            "personal.task_run" => running_task(params),
+            "personal.task_result" => {
+                let mut reply = fixture("failures")[13]["reply"].clone();
+                reply["result"]["task_id"] = params["task_id"].clone();
+                reply
+            }
+            other => panic!("{other} was not expected"),
+        })
+    }));
+    let app = adapter(owner);
+    let choice = app.select(select()).await.unwrap();
+    let child = child();
+    let run = app
+        .send_child(&child, request(&choice, "one", "Sum this up: …"))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    let ended = app
+        .child_result(&child, RunResultRequest::new(run))
+        .await
+        .unwrap();
+    assert_eq!(ended.error.unwrap().provider_code, "chat_deleted");
+    assert!(app.chat_deleted());
 }
 
 #[test]
@@ -314,7 +375,7 @@ async fn a_request_with_tools_does_not_leave_and_an_entry_survives_restart() {
         wire::RUN => {
             assert_eq!(
                 params["entry"],
-                json!({"provider":"openai","model":"gpt-6.3-astra","effort":"low","sign_in":"si-9be07f3312ac65d4"})
+                json!({"provider":"openai","model":"gpt-6.3-astra","effort":"low","sign_in":"si-fixture-openai"})
             );
             Ok(json!({"result":{"task_id":params["task_id"],"state":"running"}}))
         }
