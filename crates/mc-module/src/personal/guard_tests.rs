@@ -201,6 +201,8 @@ async fn personal_setup_holds_a_project_before_its_first_write() {
 }
 
 type ContextCalls = Arc<Mutex<Vec<(SessionRef, Value)>>>;
+/// A scope's ref and epoch.
+type NamedScope = (String, u64);
 
 #[derive(Default)]
 struct BoundaryRunner {
@@ -208,8 +210,8 @@ struct BoundaryRunner {
     entries: Vec<Entry>,
     registry_project: Option<&'static str>,
     /// The scope each chat's calls run under, and the one every call had.
-    scopes: Arc<Mutex<HashMap<String, (String, u64)>>>,
-    calls: Arc<Mutex<Vec<Option<(String, u64)>>>>,
+    scopes: Arc<Mutex<HashMap<String, NamedScope>>>,
+    calls: Arc<Mutex<Vec<Option<NamedScope>>>>,
 }
 
 impl BoundaryRunner {
