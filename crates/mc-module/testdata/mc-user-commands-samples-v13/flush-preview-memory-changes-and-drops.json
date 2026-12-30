@@ -1,0 +1,37 @@
+{
+  "available": true,
+  "effect": "Shows the changed memories and lands queued drops in one rebuild",
+  "facts": [
+    {
+      "label": "Memory changes",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "label": "Queued drops",
+      "noun": "part",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "approx": true,
+      "label": "Drops remove",
+      "unit": "tokens",
+      "value": 1194.0
+    },
+    {
+      "approx": true,
+      "label": "Rewrites once",
+      "unit": "tokens",
+      "value": 1224.0
+    }
+  ],
+  "figure": {
+    "label": "Context after",
+    "unit": "ratio",
+    "value": 0.08938383838383838,
+    "was": 0.10101010101010101
+  },
+  "version": "20efb799a94f4ba51e4d6b13d4c37a5a958aec5abd48939b98c091393bfd8dfa"
+}

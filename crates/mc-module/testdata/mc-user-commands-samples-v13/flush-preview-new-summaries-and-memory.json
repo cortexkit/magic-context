@@ -1,0 +1,31 @@
+{
+  "available": true,
+  "effect": "Replaces the summarized messages with their summaries and shows the changed memories in one rebuild",
+  "facts": [
+    {
+      "label": "Memory changes",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "approx": true,
+      "label": "Summaries replace",
+      "unit": "tokens",
+      "value": 200.0
+    },
+    {
+      "approx": true,
+      "label": "Rewrites once",
+      "unit": "tokens",
+      "value": 421.0
+    }
+  ],
+  "figure": {
+    "label": "Context after",
+    "unit": "ratio",
+    "value": 0.0,
+    "was": 0.00101010101010101
+  },
+  "version": "8efba0b0d3cf0600d1f374f8beabb3383ee5d72744e111b648bc516046fe8b3a"
+}

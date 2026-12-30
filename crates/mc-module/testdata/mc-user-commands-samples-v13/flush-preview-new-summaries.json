@@ -1,0 +1,25 @@
+{
+  "available": true,
+  "effect": "Replaces the summarized messages with their summaries in one rebuild",
+  "facts": [
+    {
+      "approx": true,
+      "label": "Summaries replace",
+      "unit": "tokens",
+      "value": 200.0
+    },
+    {
+      "approx": true,
+      "label": "Rewrites once",
+      "unit": "tokens",
+      "value": 421.0
+    }
+  ],
+  "figure": {
+    "label": "Context after",
+    "unit": "ratio",
+    "value": 0.0,
+    "was": 0.00101010101010101
+  },
+  "version": "62ae7a93907a69b4ef9e2e0e45bdd74ad0b8349f88002a2757e385af018b6a00"
+}
