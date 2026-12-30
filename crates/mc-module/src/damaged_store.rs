@@ -6,8 +6,8 @@ use subc_client_rs::{HealthReport, HealthStatus};
 /// Answers every call. Not `store_unavailable`, which callers may repeat:
 /// this passes only when a person restores the file.
 pub const REFUSAL: &str = "store_damaged";
-const CONTEXT_SUMMARY: &str = "Magic Context can't go on with any chat, because the database with its memories, notes and summaries is damaged. Run `ck doctor`.";
-const SESSIONS_SUMMARY: &str = "Magic Context can't go on with any chat, because one of its databases is damaged. Run `ck doctor`.";
+const CONTEXT_SUMMARY: &str = "Magic Context can't go on with any chat, because the database with its memories, notes and summaries is damaged. To choose a backup and see first what it would change, run `ck restore`.";
+const SESSIONS_SUMMARY: &str = "Magic Context can't go on with any chat, because one of its databases is damaged. To choose a backup and see first what it would change, run `ck restore`.";
 
 pub(crate) fn summary(damage: Damage) -> &'static str {
     match damage.store {

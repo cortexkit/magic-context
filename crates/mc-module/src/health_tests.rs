@@ -30,8 +30,21 @@ fn reasons_by_priority() -> [Reason; 14] {
 
 #[test]
 fn every_health_summary_follows_supervisor_rules() {
-    for reason in reasons_by_priority() {
-        let text = reason.summary();
+    use crate::damaged_store::{summary, Damage, StoreFile};
+    let damaged = [StoreFile::Context, StoreFile::Sessions].map(|store| {
+        let code = rusqlite::ffi::SQLITE_NOTADB;
+        (format!("{store:?}"), summary(Damage { store, code }).into())
+    });
+    let texts = reasons_by_priority()
+        .into_iter()
+        .map(|reason| (format!("{reason:?}"), reason.summary().into_owned()))
+        .chain(damaged);
+    for (reason, text) in texts {
+        // The daemon drops the whole sentence when it breaks a rule. It allows
+        // a full stop behind the command.
+        let text = text
+            .strip_suffix("`.")
+            .map_or(text.clone(), |text| format!("{text}`"));
         assert!(
             !text.is_empty() && text.chars().count() <= 200,
             "{reason:?}: {text:?}"

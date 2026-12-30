@@ -421,8 +421,9 @@ fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
         .unwrap()
         .summary();
     assert!(summary.contains("mc.db and sessions.db"));
-    assert!(summary.contains("left the contents unchanged"));
-    assert!(summary.contains("do not delete"));
+    assert!(summary.contains("changed nothing"));
+    assert!(summary.contains("Run `ck restore`"));
+    assert!(summary.contains("Don't delete"));
     CheckOutput::new(findings).unwrap();
 }
 
