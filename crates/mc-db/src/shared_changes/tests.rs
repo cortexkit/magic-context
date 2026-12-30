@@ -576,6 +576,54 @@ fn projecting_an_incoming_winner_does_not_note_a_local_edit() {
 }
 
 #[test]
+fn a_deletion_purges_history_vectors_search_and_the_visible_reverse_link() {
+    let a = Computer::new("a");
+    a.memory("gone", "deleteduniqueword");
+    a.memory("kept", "the remaining memory");
+    let kept = edited(&a.winner("kept"), |f| {
+        f.insert("overrides_memory_id".into(), json!("gone"));
+    });
+    let gone = a.winner("gone");
+    let mut b = Computer::new("b");
+    b.merge([gone.clone(), kept.clone()]);
+    b.merge([edited(&gone, |f| {
+        f.insert("importance".into(), json!(69));
+    })]);
+    b.sql(
+        "INSERT INTO memory_embeddings(memory_id, embedding, model_id)
+        SELECT id, x'00', 'model' FROM memories WHERE global_id = 'gone'",
+    );
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM memory_history"), 1);
+    assert_eq!(
+        b.value::<i64>(
+            "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'deleteduniqueword'"
+        ),
+        1
+    );
+    assert!(b
+        .value::<Option<i64>>("SELECT overrides_memory_id FROM memories WHERE global_id = 'kept'")
+        .is_some());
+    b.merge([Version::deleted("gone".into())]);
+    assert_eq!(
+        b.value::<i64>("SELECT count(*) FROM memories WHERE global_id = 'gone'"),
+        0
+    );
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM memory_history"), 0);
+    assert_eq!(b.value::<i64>("SELECT count(*) FROM memory_embeddings"), 0);
+    assert_eq!(
+        b.value::<i64>(
+            "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'deleteduniqueword'"
+        ),
+        0
+    );
+    assert_eq!(
+        b.value::<Option<i64>>("SELECT overrides_memory_id FROM memories WHERE global_id = 'kept'"),
+        None
+    );
+    assert_eq!(b.rebuild(&kept), *fields(&kept));
+}
+
+#[test]
 fn shared_capture_ignores_local_columns_and_can_be_removed() {
     let a = Computer::new("a");
     a.memory("m", "fact");

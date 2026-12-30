@@ -109,6 +109,7 @@ impl Fixture {
                         sources: Vec::new(),
                         created_at: 1,
                         updated_at: 1,
+                        revision: 1,
                     },
                     "active",
                 );

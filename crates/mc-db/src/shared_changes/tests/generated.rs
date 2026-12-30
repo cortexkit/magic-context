@@ -302,9 +302,17 @@ fn run(seed: u64) {
 
 #[test]
 fn generated_real_writers_converge() {
-    for seed in 0..200 {
-        run(seed);
-    }
+    // Each run owns its SQLite files and simulated mailbox, so the runs
+    // can use several cores without relaxing the CI time budget.
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            scope.spawn(move || {
+                for seed in (lane..200).step_by(4) {
+                    run(seed);
+                }
+            });
+        }
+    });
 }
 
 #[test]
