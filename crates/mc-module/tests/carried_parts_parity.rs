@@ -91,7 +91,7 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
         };
         let cutoff = lanes::protected_cutoff(&context, 4_000);
         let mark = u64::MAX;
-        let mut choices = lanes::superseded_edits(&context, cutoff, mark);
+        let mut choices = lanes::superseded_edits(&context, mark);
         choices.extend(lanes::superseded_reads(&context, cutoff));
         choices.extend(lanes::retried_failures(&context, cutoff));
         choices.extend(lanes::pressure_sweep(&context, mark, true, cutoff));
@@ -130,7 +130,7 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
     assert_eq!(
         (view_digest.as_str(), estimate_digest.as_str()),
         (
-            "cad1a71e67ae6d8ca616f7eceb8709a9f7c639dfb9e1174980e3cb369d8d428d",
+            "c5298cc71f0ebeb9da388e37af40868d8ecfac5a2cb042de2f6233ee3a9951d0",
             "a0558292ac4f8d539ad520b9192123e0781aaf461762e257bc3caf0d0e0e1d91",
         ),
         "serialized views and request estimates"

@@ -372,15 +372,15 @@ pub(crate) fn index_checks(entries: &[Entry], keep_first: bool) -> Checks {
     let mut choices = Vec::new();
     for (label, cut) in [("cut", cutoff), ("nocut", None)] {
         let lanes_out = [
-            ("superseded_edits", lanes::superseded_edits(&ctx, cut, mark)),
+            ("superseded_edits", lanes::superseded_edits(&ctx, mark)),
             (
                 "superseded_edits_all",
-                lanes::superseded_edits(&ctx, cut, u64::MAX),
+                lanes::superseded_edits(&ctx, u64::MAX),
             ),
             ("superseded_reads", lanes::superseded_reads(&ctx, cut)),
             ("retried_failures", lanes::retried_failures(&ctx, cut)),
             ("duplicate_lookups", lanes::duplicate_lookups(&ctx, cut)),
-            ("spent_control_plane", lanes::spent_control_plane(&ctx, cut)),
+            ("spent_control_plane", lanes::spent_control_plane(&ctx)),
             ("injected_text", lanes::injected_text(&ctx, cut)),
             (
                 "pressure_sweep",

@@ -938,7 +938,8 @@ const DEDUP_TOOLS: [&str; 9] = [
     "lsp_prepare_rename",
 ];
 
-/// Duplicate lookups in one message go whole outside the protected tail.
+/// Duplicate lookups in one message go whole, except in the newest messages of
+/// the protected tail.
 pub fn duplicate_lookups(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey, Shape)> {
     lookup_replacements(context, cutoff)
         .into_iter()
@@ -954,6 +955,7 @@ pub fn lookup_replacements(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
         completed: Option<(u64, &'a str)>,
         failed: Option<(u64, &'a str)>,
     }
+    let recent = recent_owner_messages(context);
     let mut newest = BTreeMap::<_, Latest<'_>>::new();
     let mut calls = Vec::new();
     for (entry, part, tool) in tool_parts(context) {
@@ -981,7 +983,7 @@ pub fn lookup_replacements(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
         if held.is_none_or(|(newest, _)| tag > newest) {
             *held = Some((tag, part.id.as_str()));
         }
-        if !in_tail(part, cutoff) {
+        if !in_tail(part, cutoff) || !recent.contains(entry.mid.as_str()) {
             calls.push((key, tag, part, completed));
         }
     }
@@ -1487,11 +1489,12 @@ fn recent_owner_messages<'a>(context: &'a Context) -> BTreeSet<&'a str> {
 /// Spent control-plane outputs: results that are worthless once the call
 /// ran (`todowrite`, `ctx_reduce`, `bash_status`, `bash_kill`, and `ctx_note`
 /// reads and dismissals), whatever their age, outside the newest 20 owning
-/// messages and the protected tail.
-pub fn spent_control_plane(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey, Shape)> {
+/// messages. The protected tail keeps what the model may still need, so it
+/// doesn't hold these back.
+pub fn spent_control_plane(context: &Context) -> Vec<(PartKey, Shape)> {
     let recent = recent_owner_messages(context);
     tool_parts(context)
-        .filter(|(entry, part, tool)| {
+        .filter(|(entry, _, tool)| {
             let spent = match normalize_tool_name(&tool.name).as_str() {
                 "todowrite" | "ctx_reduce" | "bash_status" | "bash_kill" => true,
                 // Writes and updates carry intent; only reads and dismissals
@@ -1502,7 +1505,7 @@ pub fn spent_control_plane(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
                 ),
                 _ => false,
             };
-            spent && !recent.contains(entry.mid.as_str()) && !in_tail(part, cutoff)
+            spent && !recent.contains(entry.mid.as_str())
         })
         .map(|(entry, part, _)| ((entry.mid.clone(), part.id.clone()), Shape::Default))
         .collect()
@@ -1512,15 +1515,11 @@ pub fn spent_control_plane(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
 /// newest successful one stays whole. A failed edit cannot supersede a
 /// successful one. An older edit becomes a marker once it is at or
 /// below the pressure sweep's bookmark (it survived an earlier pressure pass),
-/// outside the newest 20 owning messages and the protected tail. A call
-/// without a readable file path is never superseded.
+/// outside the newest 20 owning messages, also inside the protected tail. A
+/// call without a readable file path is never superseded.
 /// This can land on any rebuild: the newer edit, not the age of the old one,
 /// is what makes the older result obsolete.
-pub fn superseded_edits(
-    context: &Context,
-    cutoff: Option<u64>,
-    bookmark: u64,
-) -> Vec<(PartKey, Shape)> {
+pub fn superseded_edits(context: &Context, bookmark: u64) -> Vec<(PartKey, Shape)> {
     let recent = recent_owner_messages(context);
     let mut seen_files = BTreeMap::<String, bool>::new();
     let mut parts = Vec::new();
@@ -1531,7 +1530,6 @@ pub fn superseded_edits(
         // An edit an earlier view dropped is gone from the model's view, so
         // it does not make an older edit of the same file superseded.
         if !matches!(tool.status, ToolStatus::Completed | ToolStatus::Error)
-            || in_tail(part, cutoff)
             || context.edited.covers(&entry.mid, &part.id)
         {
             continue;
@@ -1920,6 +1918,113 @@ mod tests {
                 })
                 .collect();
             eprintln!("{length} entries: {samples:?} microseconds");
+        }
+    }
+
+    #[test]
+    fn redundant_calls_go_from_the_protected_tail_once_twenty_messages_are_newer() {
+        let call = |ordinal: u64, name: &str, input: Value| {
+            entry(
+                ordinal,
+                Role::Assistant,
+                vec![part(
+                    format!("p{ordinal}"),
+                    Some(ordinal),
+                    Seal::None,
+                    PartBody::Tool(
+                        ToolPart::new(format!("c{ordinal}"), name, input, ToolStatus::Completed)
+                            .with_output_bytes(4_000),
+                    ),
+                )],
+            )
+        };
+        let edit = json!({"filePath":"src/a.rs","oldString":"a","newString":"b"});
+        let newer = json!({"filePath":"src/b.rs","oldString":"a","newString":"b"});
+        let mut index = Index::default();
+        index.extend(
+            [
+                call(1, "ctx_reduce", json!({"drop":"1"})),
+                call(2, "edit", edit.clone()),
+                call(3, "read", json!({"filePath":"src/a.rs"})),
+            ]
+            .into_iter()
+            .chain((4..=22).map(|n| match n {
+                // Replaced as well, but still among the newest twenty.
+                10 | 21 => call(n, "edit", newer.clone()),
+                _ => call(n, "bash", json!({"command":format!("echo {n}")})),
+            }))
+            .chain([
+                call(23, "edit", edit),
+                call(24, "ctx_reduce", json!({"drop":"3"})),
+            ]),
+        );
+        let edited = Edited::default();
+        let protected_tools = BTreeMap::new();
+        let context = Context {
+            index: &index,
+            edited: &edited,
+            protected_tools: &protected_tools,
+            keep_first_message: false,
+            signed_floor: None,
+        };
+        // The whole chat is protected; the newest twenty messages begin at 5.
+        assert!((1..=24).all(|n| in_protected_tail(
+            &context,
+            &key(&format!("m{n}"), &format!("p{n}")),
+            Some(1)
+        )));
+        assert_eq!(
+            spent_control_plane(&context),
+            [(key("m1", "p1"), Shape::Default)]
+        );
+        assert_eq!(
+            superseded_edits(&context, 24),
+            [(key("m2", "p2"), Shape::EditMarker)]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_lookup_goes_from_the_protected_tail_once_twenty_messages_are_newer() {
+        let read = |tag: u64| {
+            part(
+                format!("p{tag}"),
+                Some(tag),
+                Seal::None,
+                PartBody::Tool(ToolPart::new(
+                    format!("c{tag}"),
+                    "read",
+                    json!({"filePath":"src/a.rs"}),
+                    ToolStatus::Completed,
+                )),
+            )
+        };
+        let edited = Edited::default();
+        let protected_tools = BTreeMap::new();
+        for (newer, gone) in [(19, vec![]), (20, vec![(key("m1", "p1"), Shape::Whole)])] {
+            let mut index = Index::default();
+            index.extend([entry(1, Role::Assistant, vec![read(1), read(2)])]);
+            index.extend((1..=newer).map(|n| {
+                entry(
+                    n + 1,
+                    Role::User,
+                    vec![part(
+                        format!("p{}", n + 2),
+                        Some(n + 2),
+                        Seal::None,
+                        PartBody::Text {
+                            text: format!("Message {n}").into(),
+                        },
+                    )],
+                )
+            }));
+            let context = Context {
+                index: &index,
+                edited: &edited,
+                protected_tools: &protected_tools,
+                keep_first_message: false,
+                signed_floor: None,
+            };
+            assert_eq!(duplicate_lookups(&context, Some(1)), gone, "{newer} newer");
         }
     }
 
@@ -2843,14 +2948,14 @@ mod tests {
         index.extend((4..=24).map(|n| entry(n, Role::Assistant, vec![read(n, 40)])));
         let none = BTreeMap::new();
         let nothing = Edited::default();
-        let marked: Vec<PartKey> = superseded_edits(&context(&index, &nothing, &none), None, 3)
+        let marked: Vec<PartKey> = superseded_edits(&context(&index, &nothing, &none), 3)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
         assert_eq!(marked, [key("m2", "p2"), key("m1", "p1")]);
         let mut dropped = Edited::default();
         dropped.parts.insert(key("m3", "p3"));
-        let marked: Vec<PartKey> = superseded_edits(&context(&index, &dropped, &none), None, 3)
+        let marked: Vec<PartKey> = superseded_edits(&context(&index, &dropped, &none), 3)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
@@ -2859,7 +2964,7 @@ mod tests {
         let mut failed = Index::default();
         failed.extend(transcript(ToolStatus::Error));
         failed.extend(index.entries()[3..].iter().cloned());
-        let marked: Vec<PartKey> = superseded_edits(&context(&failed, &nothing, &none), None, 3)
+        let marked: Vec<PartKey> = superseded_edits(&context(&failed, &nothing, &none), 3)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
