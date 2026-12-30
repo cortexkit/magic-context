@@ -42,6 +42,36 @@ fn damage_page(path: &Path, conn: Connection, page: u32) {
     file.write_all(&[0; 8]).unwrap();
 }
 
+/// The question that `ck restore` asks every running module, from an ordinary
+/// program on this computer.
+async fn restore_here(fixture: &Fixture) -> Value {
+    let mut client = connect(&fixture.connection).await;
+    let open = ClientControlRequest::RouteOpen {
+        busy_refusals: None,
+        role_versions: None,
+        target: RouteTarget::ManagementSurface {
+            module_id: PROVIDER.into(),
+        },
+        identity: BindIdentity::new("", "restore"),
+        consumer_identity: None,
+        consumer_capabilities: None,
+        admission_facts: None,
+        scope: None,
+    };
+    let opened = client_request(&mut client, 7, open).await;
+    let (channel, epoch) = match serde_json::from_slice(&opened.body) {
+        Ok(ClientControlResponse::RouteOpen {
+            route_channel,
+            route_epoch,
+            ..
+        }) => (route_channel, route_epoch),
+        _ => panic!("{}", String::from_utf8_lossy(&opened.body)),
+    };
+    let body = br#"{"method":"restore.here","params":{}}"#.to_vec();
+    let answer = route_call(&mut client, channel, epoch, 8, body).await;
+    serde_json::from_slice(&answer.body).unwrap()
+}
+
 async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, early: bool) {
     let mut before = None;
     let fixture = Fixture::boot(true, None, |dir| {
@@ -92,11 +122,19 @@ async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, earl
 
     let (_, route) = fixture.open_route(COMPACTION_ROLE, HARNESS, "test").await;
     let refused: Value = serde_json::from_str(&route.unwrap_err()).unwrap();
-    assert_eq!(refused["code"], "module_warming", "{refused}");
-    assert_eq!(
-        refused["detail"]["reason"], "declared_not_ready",
-        "{refused}"
-    );
+    assert_eq!(refused["code"], "store_damaged", "{refused}");
+    assert_eq!(refused["message"], summary, "{refused}");
+    let here = restore_here(&fixture).await;
+    let rows = here["here_now"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{file}: {here}"));
+    assert!(here["refused"].is_null(), "{file}: {here}");
+    if early {
+        assert!(
+            rows.iter().any(|row| row["what"] == "unreadable"),
+            "{file}: {here}"
+        );
+    }
 
     let (names, bytes) = before.unwrap();
     let (_, next) = fixture.health().await;
@@ -174,7 +212,7 @@ async fn damaged_sessions_schema_leaves_no_new_files() {
 }
 
 #[tokio::test]
-async fn damaged_pages_found_after_the_header_register_not_ready() {
+async fn damaged_pages_found_after_the_header_refuse_every_call() {
     assert_damaged(
         "mc.db",
         |path| {
@@ -260,7 +298,7 @@ async fn damaged_history_rewrite_page_does_not_stop_a_new_chat() {
 }
 
 #[tokio::test]
-async fn damaged_child_scope_rows_register_not_ready() {
+async fn damaged_child_scope_rows_refuse_every_call() {
     assert_damaged(
         "mc.db",
         |path| {
@@ -336,7 +374,7 @@ async fn damaged_closed_chats_refuse_module_start() {
 }
 
 #[tokio::test]
-async fn damaged_page_in_a_migration_registers_not_ready() {
+async fn damaged_page_in_a_migration_refuses_every_call() {
     assert_damaged(
         "mc.db",
         |path| {

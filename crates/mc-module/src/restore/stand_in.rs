@@ -1,15 +1,19 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use cortexkit_role_compaction::wire::Refusal;
 #[cfg(feature = "managed-settings")]
 use subc_client_rs::config;
 use subc_client_rs::{
     async_trait, BindDecision, DrainNotice, HandlerOutcome, HealthReport, ModuleHandle,
     ModuleHandler, RequestCtx, RequestPools, ResumeRefused, RouteBindRequest, RouteHandle,
 };
+use subc_protocol::RouteTarget;
 
+use super::routes::HereRoutes;
 use crate::damaged_store::{self, Damage};
-use crate::transport::Handler;
+use crate::transport::{refusal_outcome, Handler};
 
 #[derive(Clone, Default)]
 pub struct StandIn {
@@ -20,6 +24,10 @@ pub struct StandIn {
 struct State {
     handler: OnceLock<Handler>,
     damage: OnceLock<Damage>,
+    /// Where `mc.db` and `sessions.db` are, set with `damage`.
+    stores: OnceLock<(PathBuf, PathBuf)>,
+    /// The routes that may ask what a restore would replace.
+    here_routes: HereRoutes,
     stopping: AtomicBool,
     #[cfg(feature = "managed-settings")]
     declared: Option<config::ConfigDeclareRequest>,
@@ -48,8 +56,13 @@ impl StandIn {
         self.inner.resolved.notify_waiters();
     }
 
-    pub fn report_damage(&self, damage: Damage) {
+    /// `stores` are the paths of `mc.db` and `sessions.db`.
+    pub fn report_damage(&self, damage: Damage, stores: (PathBuf, PathBuf)) {
         assert!(self.inner.handler.get().is_none(), "already serving");
+        assert!(
+            self.inner.stores.set(stores).is_ok(),
+            "damage reported twice"
+        );
         assert!(
             self.inner.damage.set(damage).is_ok(),
             "damage reported twice"
@@ -63,6 +76,27 @@ impl StandIn {
             Some(damage) => (damaged_store::REFUSAL, damaged_store::summary(*damage)),
             None => (CODE, DETAIL),
         }
+    }
+
+    /// Admit the question what a restore would replace, and nothing else.
+    /// `ck restore` asks it of every running module and stops for all of them
+    /// when one refuses, but a damaged store is a reason to restore.
+    fn bind_here(&self, request: &RouteBindRequest) -> bool {
+        self.inner.here_routes.rebind(request.handle.channel);
+        let admitted = self.inner.damage.get().is_some()
+            && matches!(&request.target, RouteTarget::ManagementSurface { module_id }
+                if module_id == crate::MODULE_ID)
+            // The app never asks it, and would keep a route that refuses
+            // everything else.
+            && request.identity.harness != "alfonso-desktop"
+            && self.inner.here_routes.bind(request);
+        if admitted {
+            let (code, detail) = self.refusal();
+            self.inner
+                .here_routes
+                .refuse_others(request.handle.channel, Refusal::new(code, detail, None));
+        }
+        admitted
     }
 
     pub fn stopping(&self) -> bool {
@@ -112,6 +146,7 @@ impl ModuleHandler for StandIn {
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
         match self.inner.handler.get() {
             Some(handler) => handler.on_bind(request).await,
+            None if self.bind_here(request) => BindDecision::accept(),
             None => {
                 let (code, detail) = self.refusal();
                 BindDecision::reject(code, detail)
@@ -126,6 +161,7 @@ impl ModuleHandler for StandIn {
     }
 
     async fn on_route_gone(&self, handle: &RouteHandle) {
+        self.inner.here_routes.gone(handle);
         if let Some(handler) = self.inner.handler.get() {
             handler.on_route_gone(handle).await;
         }
@@ -163,6 +199,11 @@ impl ModuleHandler for StandIn {
         match self.inner.handler.get() {
             Some(handler) => handler.handle(ctx, body).await,
             None => {
+                let channel = ctx.route_handle().channel;
+                let stores = || self.inner.stores.get().cloned();
+                if let Some(answer) = self.inner.here_routes.answer(channel, &body, stores).await {
+                    return answer.map_or_else(refusal_outcome, HandlerOutcome::Response);
+                }
                 let (code, detail) = self.refusal();
                 HandlerOutcome::Error {
                     code: code.into(),
@@ -341,8 +382,8 @@ mod tests {
         use subc_client_rs::test_support::ModuleHarness;
         use subc_protocol::{BindIdentity, ErrorBody, FrameType, RouteTarget};
 
-        // The daemon doesn't forward a bind to a module that's not ready.
-        // Bypass that gate only to check a request already on a route.
+        // Every new route is refused at its bind. Pass that by, to check a
+        // request on a route that was bound before the damage was found.
         struct AlreadyBound(StandIn);
         #[async_trait]
         impl ModuleHandler for AlreadyBound {
@@ -356,10 +397,13 @@ mod tests {
             damaged_store::StoreFile::Sessions,
         ] {
             let stand_in = StandIn::default();
-            stand_in.report_damage(Damage {
-                store,
-                code: rusqlite::ffi::SQLITE_NOTADB,
-            });
+            stand_in.report_damage(
+                Damage {
+                    store,
+                    code: rusqlite::ffi::SQLITE_NOTADB,
+                },
+                Default::default(),
+            );
             let bind = RouteBindRequest::new(
                 RouteHandle::detached(7, 1),
                 RouteTarget::ToolProvider {
@@ -367,7 +411,7 @@ mod tests {
                 },
                 BindIdentity::new("test-runner", "test-chat"),
             );
-            assert!(format!("{:?}", stand_in.on_bind(&bind).await).contains("store_unavailable"));
+            assert!(format!("{:?}", stand_in.on_bind(&bind).await).contains("store_damaged"));
             let mut wire = ModuleHarness::start(|_| AlreadyBound(stand_in), []).await;
             let route = wire.bind_route(bind).await;
             let corr = wire
@@ -376,9 +420,81 @@ mod tests {
             let reply = wire.read_reply(route, corr).await;
             assert_eq!(reply.header.ty, FrameType::Error);
             let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(error.code, "store_unavailable");
+            assert_eq!(error.code, "store_damaged");
             wire.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_module_says_what_a_restore_would_replace_and_nothing_else() {
+        use cortexkit_restore::answer::HereNow;
+        use cortexkit_restore::run::HereReply;
+        use cortexkit_restore::What;
+        use subc_client_rs::{test_support::ModuleHarness, CallMode};
+        use subc_protocol::{BindIdentity, ErrorBody, FrameType, Principal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path().join("mc.db");
+        std::fs::write(&context, b"this is not SQLite").unwrap();
+        let sessions = dir.path().join("sessions.db");
+        drop(crate::store::Store::open(&sessions).unwrap());
+        let stand_in = StandIn::default();
+        stand_in.report_damage(
+            Damage {
+                store: damaged_store::StoreFile::Context,
+                code: rusqlite::ffi::SQLITE_NOTADB,
+            },
+            (context, sessions),
+        );
+        let bind = |harness: &str, principal| {
+            let mut request = RouteBindRequest::new(
+                RouteHandle::detached(7, 1),
+                RouteTarget::ManagementSurface {
+                    module_id: crate::MODULE_ID.into(),
+                },
+                BindIdentity::new(harness, "restore"),
+            )
+            .with_call_mode(CallMode::Classic);
+            request.principal = Some(principal);
+            request
+        };
+
+        let other_module = Principal::Reserved {
+            module_id: "another-module".into(),
+        };
+        for request in [
+            bind("alfonso-desktop", Principal::Direct),
+            bind("", other_module),
+        ] {
+            let decision = format!("{:?}", stand_in.on_bind(&request).await);
+            assert!(decision.contains("store_damaged"), "{decision}");
+        }
+
+        let mut wire = ModuleHarness::start(|_| stand_in, []).await;
+        let route = wire.bind_route(bind("", Principal::Direct)).await;
+        let corr = wire
+            .send_request(route, br#"{"method":"restore.here","params":{}}"#.to_vec())
+            .await;
+        let reply = wire.read_reply(route, corr).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            HereReply::read(&reply.body).unwrap().here_now,
+            [
+                HereNow::unreadable_store(),
+                HereNow::counted(What::CHATS, 0)
+            ]
+        );
+        let corr = wire
+            .send_request(
+                route,
+                br#"{"method":"commands.describe","params":{}}"#.to_vec(),
+            )
+            .await;
+        let reply = wire.read_reply(route, corr).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "store_damaged");
+        wire.shutdown().await;
     }
 
     #[cfg(feature = "managed-settings")]
@@ -400,16 +516,19 @@ mod tests {
             reviewed.as_mut().poll(&mut cx).is_pending(),
             "the restore could still install its handler"
         );
-        stand_in.report_damage(Damage {
-            store: damaged_store::StoreFile::Context,
-            code: rusqlite::ffi::SQLITE_NOTADB,
-        });
+        stand_in.report_damage(
+            Damage {
+                store: damaged_store::StoreFile::Context,
+                code: rusqlite::ffi::SQLITE_NOTADB,
+            },
+            Default::default(),
+        );
         // Poll directly so the scheduler of a waiting task cannot race the
         // assertion. Damage must resolve the waiting review on its next poll.
         let Poll::Ready(reply) = reviewed.as_mut().poll(&mut cx) else {
             panic!("a damaged stand-in should refuse the review at once");
         };
-        assert_eq!(reply.refusals[0].code, "store_unavailable");
+        assert_eq!(reply.refusals[0].code, "store_damaged");
         assert_eq!(
             reply.refusals[0].reasons,
             [damaged_store::summary(Damage {

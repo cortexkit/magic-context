@@ -3,7 +3,9 @@
 pub use mc_db::startup_error::{Damage, StartupError, StoreFile};
 use subc_client_rs::{HealthReport, HealthStatus};
 
-pub const REFUSAL: &str = "store_unavailable";
+/// Answers every call. Not `store_unavailable`, which callers may repeat:
+/// this passes only when a person restores the file.
+pub const REFUSAL: &str = "store_damaged";
 const CONTEXT_SUMMARY: &str = "Magic Context can't go on with any chat, because the database with its memories, notes and summaries is damaged. Run `ck doctor`.";
 const SESSIONS_SUMMARY: &str = "Magic Context can't go on with any chat, because one of its databases is damaged. Run `ck doctor`.";
 
