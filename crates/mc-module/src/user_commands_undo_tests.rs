@@ -62,8 +62,10 @@ async fn undoing_a_classification_puts_the_safety_flag_back_with_the_scores() {
             let id = scored(&conn, "Never push without asking.", before);
             let run = dream_run_setting(&mut conn, &[id], set);
             assert_eq!(scores(&conn, id), after);
+            assert_eq!(row(&conn, id).unwrap().4, 2);
             undo(&owner, whole_run, run, id).await;
             assert_eq!(scores(&conn, id), before, "{set}, whole run: {whole_run}");
+            assert_eq!(row(&conn, id).unwrap().4, 65_539);
         }
     }
 }
@@ -121,20 +123,32 @@ async fn an_edit_of_text_and_category_is_undone_beside_a_memory_with_the_old_tex
         text,
     );
     let args = json!({"id": id, "content": "Views never change.", "category": "swe:constraints"});
-    let (_, edited) = owner
+    let (preview, edited) = owner
         .apply("project_memory_edit", project(), args, "edit")
         .await;
     assert_eq!(edited["outcome"], "applied");
-    let (_, undone) = owner
+    let shown = &preview["table"]["rows"][2];
+    assert_eq!(shown["label"], "Revision");
+    assert_eq!(shown["cells"][1]["value"], 2.0);
+    assert_eq!(row(&conn, id).unwrap().4, 65_538);
+    let (preview, undone) = owner
         .apply(
             "project_memory_undo",
             project(),
-            json!({"id": id, "revision": 2}),
+            json!({"id": id, "revision": 65_538}),
             "undo",
         )
         .await;
     assert_eq!(undone["outcome"], "applied");
-    for (id, category, revision) in [(id, "swe:architecture", 3), (other, "swe:constraints", 1)] {
+    assert!(preview["effect"]
+        .as_str()
+        .unwrap()
+        .contains("before revision 2."));
+    assert_eq!(preview["table"]["rows"][2]["cells"][1]["value"], 3.0);
+    for (id, category, revision) in [
+        (id, "swe:architecture", 131_075),
+        (other, "swe:constraints", 1),
+    ] {
         assert_eq!(
             row(&conn, id).unwrap(),
             (
@@ -156,6 +170,46 @@ fn archived(conn: &Connection, content: &str) -> i64 {
     )
     .unwrap();
     id
+}
+
+#[tokio::test]
+async fn an_undo_that_keeps_the_current_text_reports_the_existing_revision() {
+    let owner = Owner::new();
+    let mut conn = owner.conn();
+    let id = memory(&conn, "project", PROJECT, ARCHITECTURE, "Original text.");
+    agent_update(&mut conn, id, "Edited text.");
+    agent_update(&mut conn, id, "Original text.");
+    assert_eq!(row(&conn, id).unwrap().4, 3);
+    crate::replica::test_support::mark_sent(&conn);
+
+    let (preview, answer) = owner
+        .apply(
+            "project_memory_undo",
+            project(),
+            json!({"id": id, "revision": 2}),
+            "undo-no-change",
+        )
+        .await;
+    assert_eq!(preview["table"]["rows"][2]["cells"][1]["value"], 3.0);
+    assert_eq!(answer["outcome"], "applied");
+    assert_eq!(answer["facts"][0]["value"], 0.0);
+    assert_eq!(answer["facts"][1]["value"], 3.0);
+    assert_eq!(row(&conn, id).unwrap().4, 3);
+    assert_eq!(
+        owner.memory_get(id).await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM replica_outbox WHERE local_id = ?1",
+            id
+        ),
+        0
+    );
 }
 
 fn status(conn: &Connection, id: i64) -> String {

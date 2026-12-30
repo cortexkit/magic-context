@@ -25,6 +25,17 @@ mod memory_writes_person_tests;
 /// The writer name history and the journal record for the person.
 pub(crate) const WRITER: &str = "person";
 
+/// A person's change must beat ordinary changes made without seeing it.
+/// Advance the high part so replicas can keep comparing one number, and
+/// advance the low counter unless it is full. Ordinary `+ 1` can carry into
+/// the high part when the low counter fills; that is fine.
+/// Concurrent edits from the same person-edit count still tie on that count:
+/// more ordinary changes, then the later message, decide. A later replication
+/// engine can compare the person's edits themselves first.
+pub fn next_person(revision: i64) -> i64 {
+    (((revision >> 16) + 1) << 16) | ((revision & 0xFFFF) + 1).min(0xFFFF)
+}
+
 /// The memories a write may change: one level and its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRef {
@@ -112,16 +123,20 @@ fn snapshot(tx: &Transaction, id: i64) -> Result<Value, PersonError> {
     history_snapshot(tx, id)?.ok_or(PersonError::Unrecordable)
 }
 
-/// Advance the target's revision, as every change the history records does.
-fn bump(tx: &Transaction, target: Target) -> Result<(), PersonError> {
+/// Reserve the person's revision before updating any shared fields or child
+/// rows. Capture records it as `raised` (reserved but not sent on its own),
+/// or moves the pending outbox row to it. The shared changes then use the
+/// reserved revision instead of raising it again.
+fn bump(tx: &Transaction, target: Target) -> Result<i64, PersonError> {
+    let revision = next_person(target.revision);
     let changed = tx.execute(
-        "UPDATE memories SET revision = revision + 1 WHERE id = ?1 AND revision = ?2",
-        params![target.id, target.revision],
+        "UPDATE memories SET revision = ?3 WHERE id = ?1 AND revision = ?2",
+        params![target.id, target.revision, revision],
     )?;
     if changed != 1 {
         return Err(PersonError::Stale);
     }
-    Ok(())
+    Ok(revision)
 }
 
 /// Another live memory of the owner that already holds this text in this
@@ -220,7 +235,8 @@ pub fn kept_importance(importance: i64, safety_critical: bool) -> i64 {
     }
 }
 
-/// Edit one live memory's text, category or importance.
+/// Edit one live memory's text, category or importance. A no-op returns null
+/// instead of a history decision.
 pub fn edit(
     conn: &mut Connection,
     owner: &OwnerRef,
@@ -234,45 +250,42 @@ pub fn edit(
     }
     let before = snapshot(&tx, target.id)?;
     let content = change.content.as_deref().unwrap_or(&memory.content);
-    let hash = normalized_hash(content);
-    let category_id = change
+    let category = change
         .category
         .as_ref()
-        .map_or(memory.category_id.as_str(), |(id, _)| id.as_str());
+        .map(|(id, tag)| (id.as_str(), tag.as_str()));
+    let importance = change
+        .importance
+        .map(|value| kept_importance(value, before["safetyCritical"].as_i64() == Some(1)));
+    if content == memory.content
+        && category.is_none_or(|(id, tag)| {
+            (id, tag) == (memory.category_id.as_str(), memory.category.as_str())
+        })
+        && importance.is_none_or(|value| Some(value) == before["importance"].as_i64())
+    {
+        return Ok(Value::Null);
+    }
+    let hash = normalized_hash(content);
+    let category_id = category.map_or(memory.category_id.as_str(), |(id, _)| id);
     if live_duplicate(&tx, owner, category_id, &hash, target.id)?.is_some() {
         return Err(PersonError::Duplicate);
     }
-    bump(&tx, target)?;
-    match &change.content {
-        Some(content) if *content != memory.content => {
-            let category = change
-                .category
-                .as_ref()
-                .map(|(id, tag)| (id.as_str(), tag.as_str()));
-            update_text_and_category(&tx, target.id, content, &hash, category)?;
-        }
-        _ => {
-            carry_evidence(&tx, target.id, target.revision, target.revision + 1)?;
-            if let Some((id, tag)) = &change.category {
-                tx.execute(
-                    "UPDATE memories SET category = ?2, origin_category = ?3, updated_at = ?4 WHERE id = ?1",
-                    params![target.id, id, tag, now_ms()],
-                )?;
-            }
+    let revision = bump(&tx, target)?;
+    if content != memory.content {
+        update_text_and_category(&tx, target.id, content, &hash, category)?;
+    } else {
+        carry_evidence(&tx, target.id, target.revision, revision)?;
+        if let Some((id, tag)) = category {
+            tx.execute(
+                "UPDATE memories SET category = ?2, origin_category = ?3, updated_at = ?4 WHERE id = ?1",
+                params![target.id, id, tag, now_ms()],
+            )?;
         }
     }
-    if let Some(importance) = change.importance {
+    if let Some(importance) = importance {
         tx.execute(
-            "UPDATE memories
-                SET importance = CASE WHEN safety_critical = 1 THEN MAX(?2, ?3) ELSE ?2 END,
-                    updated_at = ?4
-              WHERE id = ?1",
-            params![
-                target.id,
-                importance,
-                SAFETY_CRITICAL_MIN_IMPORTANCE,
-                now_ms()
-            ],
+            "UPDATE memories SET importance = ?2, updated_at = ?3 WHERE id = ?1",
+            params![target.id, importance, now_ms()],
         )?;
     }
     let after = snapshot(&tx, target.id)?;
@@ -356,6 +369,9 @@ pub fn set_status(
     targets: &[Target],
     change: Status,
 ) -> Result<Value, PersonError> {
+    if targets.is_empty() {
+        return Ok(Value::Null);
+    }
     let tx = immediate(conn)?;
     let (mut before, mut after, mut ids) = (Vec::new(), Vec::new(), Vec::new());
     for target in targets {
@@ -364,7 +380,8 @@ pub fn set_status(
             return Err(PersonError::Stale);
         }
         before.push(Some(snapshot(&tx, target.id)?));
-        bump(&tx, *target)?;
+        let revision = bump(&tx, *target)?;
+        carry_evidence(&tx, target.id, target.revision, revision)?;
         match change {
             Status::Archive => {
                 archive(&tx, &memory, None)?;
@@ -391,7 +408,6 @@ pub fn set_status(
                     params![target.id, restored_status(&tx, target.id)?, now_ms()],
                 )?;
                 renew_end(&tx, target.id, crate::memory_levels::Expiry::Never)?;
-                carry_evidence(&tx, target.id, target.revision, target.revision + 1)?;
             }
         }
         after.push(Some(snapshot(&tx, target.id)?));
@@ -752,6 +768,112 @@ fn run_restorable(memory: &MemoryRow, to: Option<&Value>, owner: &OwnerRef) -> b
     }
 }
 
+type RestoreColumns = Vec<(&'static str, rusqlite::types::Value)>;
+
+/// Use the same values to test for a change and to write the restored row.
+fn restore_columns(before: &Value, to: &Value) -> RestoreColumns {
+    use rusqlite::types::Value as Sql;
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .map_or(Sql::Null, Sql::Text)
+    };
+    let number = |value: Option<i64>| value.map_or(Sql::Null, Sql::Integer);
+    let (flag, importance) = restored_scores(to, before["safetyCritical"].as_i64());
+    let mut columns = vec![
+        ("origin_category", text(&to["category"])),
+        ("category", text(&to["categoryId"])),
+        ("importance", number(importance)),
+        (
+            "scope",
+            Sql::Text(to["scope"].as_str().unwrap_or("project").to_owned()),
+        ),
+        ("status", text(&to["status"])),
+        ("expires_at", number(to["expiresAt"].as_i64())),
+        (
+            "superseded_by_memory_id",
+            number(to["supersededByMemoryId"].as_i64()),
+        ),
+        ("merged_from", text(&to["mergedFrom"])),
+        ("metadata_json", text(&to["metadataJson"])),
+        ("source_session_id", text(&to["sourceSessionId"])),
+        ("source_type", text(&to["sourceType"])),
+        ("safety_critical", number(flag)),
+    ];
+    // Older history can omit fields it did not record; leave them as they are.
+    for (column, field) in [("level", "level"), ("owner_id", "projectPath")] {
+        if to[field].is_string() {
+            columns.push((column, text(&to[field])));
+        }
+    }
+    if let Some(classified) = to.get("classifiedAt") {
+        columns.push(("classified_at", number(classified.as_i64())));
+    }
+    columns
+}
+
+fn restore_changes_row(
+    conn: &Connection,
+    memory: &MemoryRow,
+    to: Option<&Value>,
+    columns: &RestoreColumns,
+) -> rusqlite::Result<bool> {
+    use crate::context_migrations::replica_schema::{shared_metadata, MEMORIES};
+    let Some(to) = to else {
+        return Ok(memory.status != "archived" || memory.superseded_by_memory_id.is_some());
+    };
+    if to["content"]
+        .as_str()
+        .is_some_and(|text| text != memory.content)
+    {
+        return Ok(true);
+    }
+    let changed = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, (column, _))| MEMORIES.replicated.contains(column))
+        .map(|(index, (column, _))| {
+            let param = format!("?{}", index + 2);
+            if *column == "metadata_json" {
+                format!(
+                    "{} IS NOT {}",
+                    shared_metadata(column),
+                    shared_metadata(&param)
+                )
+            } else {
+                format!("{column} IS NOT {param}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    conn.query_row(
+        &format!("SELECT {changed} FROM memories WHERE id = ?1"),
+        rusqlite::params_from_iter(
+            std::iter::once(&rusqlite::types::Value::Integer(memory.id))
+                .chain(columns.iter().map(|(_, value)| value)),
+        ),
+        |r| r.get(0),
+    )
+}
+
+/// Predict the revision an undo preview displays; a valid no-op keeps its revision.
+pub fn undo_revision(
+    conn: &Connection,
+    memory: &MemoryRow,
+    to: Option<&Value>,
+) -> rusqlite::Result<i64> {
+    let Some(before) = history_snapshot(conn, memory.id)? else {
+        return Ok(memory.revision);
+    };
+    let columns = to.map_or_else(Vec::new, |to| restore_columns(&before, to));
+    Ok(if restore_changes_row(conn, memory, to, &columns)? {
+        next_person(memory.revision)
+    } else {
+        memory.revision
+    })
+}
+
 /// Write `to` back onto the memory: the row as it was before a change, or,
 /// for a memory the change created, the memory archived. The revision is
 /// advanced by the caller. Successor links follow the restored row.
@@ -760,9 +882,11 @@ fn restore_row(
     memory: &MemoryRow,
     to: Option<&Value>,
     new_revision: i64,
+    mut columns: RestoreColumns,
 ) -> Result<(), PersonError> {
     let now = now_ms();
     let Some(to) = to else {
+        carry_evidence(tx, memory.id, memory.revision, new_revision)?;
         tx.execute(
             "UPDATE memories SET status = 'archived', superseded_by_memory_id = NULL, updated_at = ?2
               WHERE id = ?1",
@@ -783,54 +907,29 @@ fn restore_row(
         // and live rows are unique per category and text on every write.
         let category = to["categoryId"].as_str().zip(to["category"].as_str());
         update_text_and_category(tx, memory.id, content, &hash, category)?;
-    } else if let Some(from) = to["revision"].as_i64() {
+    }
+    if let Some(from) = to["revision"].as_i64() {
         // Evidence is kept per revision: restoring a text brings back the
         // evidence recorded for it, now at the new revision.
         carry_evidence(tx, memory.id, from, new_revision)?;
     }
     let superseded = to["supersededByMemoryId"].as_i64();
-    let flag = tx.query_row(
-        "SELECT safety_critical FROM memories WHERE id = ?1",
-        params![memory.id],
-        |row| row.get(0),
-    )?;
-    let (flag, importance) = restored_scores(to, flag);
-    // When the row was classified says whether the classify task still owes
-    // it a score, so it goes back together with the scores. An older
-    // snapshot doesn't record it, and then it stays as it is.
-    let classified = to.get("classifiedAt");
-    // The level and owner are written too: undoing a run that moved the
-    // memory to another level puts it back where it was.
+    columns.push(("updated_at", now.into()));
+    let sets = columns
+        .iter()
+        .enumerate()
+        .map(|(index, (column, _))| format!("{column} = ?{}", index + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
     tx.execute(
-        "UPDATE memories
-            SET origin_category = ?2, category = ?3, importance = ?4, scope = ?5, status = ?6,
-                expires_at = ?7, superseded_by_memory_id = ?8, merged_from = ?9,
-                metadata_json = ?10, source_session_id = ?11, source_type = ?12, updated_at = ?13,
-                level = COALESCE(?14, level), owner_id = COALESCE(?15, owner_id),
-                safety_critical = ?16,
-                classified_at = CASE WHEN ?17 THEN ?18 ELSE classified_at END
-          WHERE id = ?1",
-        params![
-            memory.id,
-            to["category"].as_str(),
-            to["categoryId"].as_str(),
-            importance,
-            to["scope"].as_str().unwrap_or("project"),
-            to["status"].as_str(),
-            to["expiresAt"].as_i64(),
-            superseded,
-            to["mergedFrom"].as_str(),
-            to["metadataJson"].as_str(),
-            to["sourceSessionId"].as_str(),
-            to["sourceType"].as_str(),
-            now,
-            to["level"].as_str(),
-            to["projectPath"].as_str(),
-            flag,
-            classified.is_some(),
-            classified.and_then(Value::as_i64)
-        ],
+        &format!("UPDATE memories SET {sets} WHERE id = ?1"),
+        rusqlite::params_from_iter(
+            std::iter::once(memory.id.into()).chain(columns.into_iter().map(|(_, value)| value)),
+        ),
     )?;
+    if superseded == memory.superseded_by_memory_id {
+        return Ok(());
+    }
     tx.execute(
         "DELETE FROM memory_successor_links WHERE source_id = ?1",
         params![memory.id],
@@ -853,16 +952,23 @@ fn restore_row(
 /// ids: what its history decision records.
 type RestoredRows = (Vec<Option<Value>>, Vec<Option<Value>>, Vec<i64>);
 
-/// Restore each target to the row it holds in `to`, as one decision. With
-/// `run`, a target a dreamer run moved away from `owner` may come back to it
+struct RestoreRow<'a> {
+    memory: MemoryRow,
+    before: Value,
+    to: Option<&'a Value>,
+    columns: RestoreColumns,
+}
+
+/// Prepare the targets that will actually change. With `run`, a target a
+/// dreamer run moved away from `owner` may come back to it
 /// ([`run_restorable`]); without it every target must be the owner's.
-fn restore_all(
+fn prepare_restores<'a>(
     tx: &Transaction,
     owner: &OwnerRef,
-    targets: &[(Target, Option<Value>)],
+    targets: &'a [(Target, Option<Value>)],
     run: bool,
-) -> Result<RestoredRows, PersonError> {
-    let (mut before, mut after, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+) -> Result<Vec<RestoreRow<'a>>, PersonError> {
+    let mut rows = Vec::new();
     for (target, to) in targets {
         let memory = if run {
             let memory = get_memory(tx, target.id)?.ok_or(PersonError::Stale)?;
@@ -881,23 +987,68 @@ fn restore_all(
             }
             memory
         };
-        let plan = restored(&memory, to.as_ref());
+        let before = snapshot(tx, target.id)?;
+        let to = to.as_ref();
+        let columns = to.map_or_else(Vec::new, |to| restore_columns(&before, to));
+        if restore_changes_row(tx, &memory, to, &columns)? {
+            rows.push(RestoreRow {
+                memory,
+                before,
+                to,
+                columns,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn restore_all(
+    tx: &Transaction,
+    owner: &OwnerRef,
+    targets: Vec<RestoreRow<'_>>,
+) -> Result<RestoredRows, PersonError> {
+    // A successor link is captured on the successor, not its source. Reserve
+    // every target before restoring any links, so one restored row can't
+    // change another target's revision ahead of its own restore.
+    let revisions = targets
+        .iter()
+        .map(|row| {
+            bump(
+                tx,
+                Target {
+                    id: row.memory.id,
+                    revision: row.memory.revision,
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mut before, mut after, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+    for (
+        RestoreRow {
+            memory,
+            before: old,
+            to,
+            columns,
+        },
+        revision,
+    ) in targets.into_iter().zip(revisions)
+    {
+        let plan = restored(&memory, to);
         if plan.live
-            && live_duplicate(tx, owner, &plan.category_id, &plan.hash, target.id)?.is_some()
+            && live_duplicate(tx, owner, &plan.category_id, &plan.hash, memory.id)?.is_some()
         {
             return Err(PersonError::Duplicate);
         }
-        before.push(Some(snapshot(tx, target.id)?));
-        bump(tx, *target)?;
-        restore_row(tx, &memory, to.as_ref(), target.revision + 1)?;
-        after.push(Some(snapshot(tx, target.id)?));
-        ids.push(target.id);
+        restore_row(tx, &memory, to, revision, columns)?;
+        before.push(Some(old));
+        after.push(Some(snapshot(tx, memory.id)?));
+        ids.push(memory.id);
     }
     Ok((before, after, ids))
 }
 
 /// Undo one history entry of a memory: put back the row as it was before
-/// `entry`.
+/// `entry`. A no-op returns null instead of a history decision.
 pub fn undo(
     conn: &mut Connection,
     owner: &OwnerRef,
@@ -905,7 +1056,12 @@ pub fn undo(
     entry: &Entry,
 ) -> Result<Value, PersonError> {
     let tx = immediate(conn)?;
-    let (before, after, ids) = restore_all(&tx, owner, &[(target, entry.before.clone())], false)?;
+    let targets = [(target, entry.before.clone())];
+    let rows = prepare_restores(&tx, owner, &targets, false)?;
+    if rows.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (before, after, ids) = restore_all(&tx, owner, rows)?;
     let decision = record(
         &tx,
         owner,
@@ -1067,7 +1223,8 @@ pub fn plan_run_undo(conn: &Connection, owner: &OwnerRef, run: i64) -> rusqlite:
     Ok(plan)
 }
 
-/// Undo a dreamer run's changes as `plan` lists them, as one decision.
+/// Undo a dreamer run's changes as `plan` lists them, as one decision. A no-op
+/// returns null instead of a history decision.
 pub fn undo_run(
     conn: &mut Connection,
     owner: &OwnerRef,
@@ -1075,19 +1232,43 @@ pub fn undo_run(
     plan: &RunUndo,
 ) -> Result<Value, PersonError> {
     let tx = immediate(conn)?;
-    let (before, after, ids) = restore_all(&tx, owner, &plan.restore, true)?;
+    let rows = prepare_restores(&tx, owner, &plan.restore, true)?;
+    let row_targets: std::collections::BTreeSet<_> = rows.iter().map(|row| row.memory.id).collect();
+    // Reserve mapping-only revisions before restoring rows: a row restore
+    // can capture a link change on one of these memories too.
+    let mut mappings = Vec::new();
+    for mapping in &plan.mappings {
+        let memory = get_memory(&tx, mapping.id)?.ok_or(PersonError::Stale)?;
+        let current = mapping_rows(&tx, mapping.id)?;
+        if memory.level != owner.level
+            || memory.owner_id != owner.owner_id
+            || !same_mapping(&current, &mapping.from)
+        {
+            return Err(PersonError::Stale);
+        }
+        if current == mapping.to {
+            continue;
+        }
+        if !row_targets.contains(&mapping.id) {
+            let revision = bump(
+                &tx,
+                Target {
+                    id: memory.id,
+                    revision: memory.revision,
+                },
+            )?;
+            carry_evidence(&tx, memory.id, memory.revision, revision)?;
+        }
+        mappings.push((mapping, current));
+    }
+    if rows.is_empty() && mappings.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (before, after, ids) = restore_all(&tx, owner, rows)?;
     let mut evidence = json!({"runId": run});
-    if !plan.mappings.is_empty() {
+    if !mappings.is_empty() {
         let mut restored = Vec::new();
-        for mapping in &plan.mappings {
-            let memory = get_memory(&tx, mapping.id)?.ok_or(PersonError::Stale)?;
-            if memory.level != owner.level
-                || memory.owner_id != owner.owner_id
-                || !same_mapping(&mapping_rows(&tx, mapping.id)?, &mapping.from)
-            {
-                return Err(PersonError::Stale);
-            }
-            let undone = mapping_rows(&tx, mapping.id)?;
+        for (mapping, undone) in mappings {
             put_mapping(&tx, mapping.id, &mapping.to)?;
             restored.push(json!({
                 "memoryId": mapping.id,

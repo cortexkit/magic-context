@@ -1,5 +1,49 @@
 use super::*;
 
+#[test]
+fn the_persons_revision_advances_the_high_part_without_spilling_the_low_part() {
+    assert_eq!(next_person(0), 0x1_0001);
+    assert_eq!(next_person(7), 0x1_0008);
+    assert_eq!(next_person(0x1_FFFE), 0x2_FFFF);
+    assert_eq!(next_person(0x1_FFFF), 0x2_FFFF);
+}
+
+#[test]
+fn undoing_a_nightly_level_change_reserves_the_persons_revision() {
+    let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+    conn.execute_batch(
+        "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                              normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+         VALUES (1, 'project', 'pj-home', 'swe:architecture', 'ARCHITECTURE', 'text', 'hash', 1, 1, 1, 1);",
+    ).unwrap();
+    let before = history_snapshot(&conn, 1).unwrap().unwrap();
+    conn.execute_batch(
+        "UPDATE memories SET level = 'workspace', owner_id = 'ws-other', revision = 7;",
+    )
+    .unwrap();
+    crate::replica_writer::test_support::mark_sent(&conn);
+    let owner = OwnerRef {
+        level: "project".into(),
+        owner_id: "pj-home".into(),
+    };
+    let plan = RunUndo {
+        restore: vec![(Target { id: 1, revision: 7 }, Some(before))],
+        ..RunUndo::default()
+    };
+    undo_run(&mut conn, &owner, 1, &plan).unwrap();
+    let restored = get_memory(&conn, 1).unwrap().unwrap();
+    assert_eq!(
+        (restored.level, restored.owner_id, restored.revision),
+        (owner.level, owner.owner_id, 65_544)
+    );
+    let revisions = conn.query_row(
+        "SELECT base_revision, revision FROM replica_outbox WHERE kind = 'memory' AND local_id = 1 AND state = 'pending'",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ).unwrap();
+    assert_eq!(revisions, (7, 65_544));
+}
+
 fn memory_ids(conn: &Connection) -> Vec<i64> {
     conn.prepare("SELECT id FROM memories ORDER BY id")
         .unwrap()

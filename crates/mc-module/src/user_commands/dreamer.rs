@@ -394,23 +394,23 @@ pub(super) fn undo_run<'a>(
     });
     // The counts: memories and, when the run wrote any, mappings restored,
     // then the memories left alone.
-    let counts = move || {
+    let counts = move |restored, mapped| {
         let mut facts = vec![count(
             "Memories restored",
-            restoring,
+            restored,
             Some(super::Noun::Memory),
         )];
         if mapping > 0 {
             facts.push(count(
                 "Mappings restored",
-                mapping,
+                mapped,
                 Some(super::Noun::Memory),
             ));
         }
         facts.push(count("Left alone", leaving, Some(super::Noun::Memory)));
         facts
     };
-    preview.facts = Some(counts());
+    preview.facts = Some(counts(restoring, mapping));
     let mut rows: Vec<TableRow> = plan
         .restore
         .iter()
@@ -436,10 +436,17 @@ pub(super) fn undo_run<'a>(
     Ok(Plan::available(
         preview,
         Box::new(move || {
-            db.with_connection(|conn| person::undo_run(conn, &owner, run, &plan))
+            let decision = db
+                .with_connection(|conn| person::undo_run(conn, &owner, run, &plan))
                 .map_err(|error| person_refused("dreamer_undo_run", error))?;
-            db.changed(crate::app_read::Change::project_memories(&owner.owner_id));
-            let mut facts = counts();
+            if !decision.is_null() {
+                db.changed(crate::app_read::Change::project_memories(&owner.owner_id));
+            }
+            let restored = decision["rows"].as_array().map_or(0, Vec::len);
+            let mapped = decision["evidence"]["mappings"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let mut facts = counts(restored, mapped);
             // Each memory left alone, with why, while the answer has room;
             // the last fact counts any it had no room to name.
             let room = MAX_FACTS - facts.len();

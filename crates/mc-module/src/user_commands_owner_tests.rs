@@ -460,6 +460,8 @@ async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
         .await;
     assert_eq!(preview["table"]["rows"][2]["cells"][1]["value"], 2.0);
     assert_eq!(answer["outcome"], "applied");
+    assert_eq!(answer["facts"][1]["label"], "Revision");
+    assert_eq!(answer["facts"][1]["value"], 2.0);
     assert_eq!(
         row(&conn, id).unwrap(),
         (
@@ -467,7 +469,7 @@ async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
             "swe:constraints".into(),
             Some(70),
             "active".into(),
-            2
+            65_538
         )
     );
     let tag: String = conn
@@ -480,7 +482,7 @@ async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
     assert_eq!(tag, "CONSTRAINTS");
     let read = owner.memory_get(id).await;
     assert_eq!(read["history"][0]["writer"], "person");
-    assert_eq!(read["history"][0]["revision"], 2);
+    assert_eq!(read["history"][0]["revision"], 65_538);
     assert_eq!(read["history"][0]["before"], "Views are immutable.");
     // A preview with nothing to change says so.
     let same = owner
@@ -497,11 +499,12 @@ async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
         .apply(
             "project_memory_undo",
             project(),
-            json!({"id": id, "revision": 2}),
+            json!({"id": id, "revision": 65_538}),
             "undo-1",
         )
         .await;
     assert_eq!(undone["outcome"], "applied");
+    assert_eq!(undone["facts"][1]["value"], 3.0);
     assert_eq!(
         row(&conn, id).unwrap(),
         (
@@ -509,7 +512,7 @@ async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
             "swe:architecture".into(),
             Some(50),
             "active".into(),
-            3
+            131_075
         )
     );
     let read = owner.memory_get(id).await;
@@ -785,7 +788,7 @@ async fn a_retried_request_after_a_restart_replays_its_answer_without_acting_aga
         .await
         .unwrap();
     assert_eq!(again, first);
-    assert_eq!(row(&conn, id).unwrap().4, 2, "the edit ran once");
+    assert_eq!(row(&conn, id).unwrap().4, 65_538, "the edit ran once");
     assert_eq!(
         count(
             &conn,
@@ -976,7 +979,7 @@ async fn undo_run_reverts_the_run_and_names_a_memory_changed_after_it() {
     );
     assert_eq!(answer["facts"][2]["state"], "stale");
     assert_eq!(row(&conn, a).unwrap().2, Some(50));
-    assert_eq!(row(&conn, a).unwrap().4, 3);
+    assert_eq!(row(&conn, a).unwrap().4, 65_539);
     let b_now = row(&conn, b).unwrap();
     assert_eq!(b_now.0, "Then an agent changed me.");
     assert_eq!(b_now.2, Some(95));
@@ -1105,8 +1108,9 @@ async fn undo_run_puts_back_the_mappings_a_map_run_wrote() {
         )
         .unwrap();
     assert_eq!(restored, ("src/old.rs".to_owned(), 3, 2));
-    // The memories themselves are untouched.
-    assert_eq!(row(&conn, a).unwrap().4, 1);
+    // The mappings travel with their memories at the new revisions.
+    assert_eq!(row(&conn, a).unwrap().4, 65_538);
+    assert_eq!(row(&conn, b).unwrap().4, 65_538);
     let again = owner
         .preview("dreamer_undo_run", project(), args)
         .await
@@ -1135,7 +1139,8 @@ async fn observations_promote_to_a_global_memory_or_leave_review() {
         )
         .await;
     let memory_id = answer["facts"][1]["value"].as_f64().unwrap() as i64;
-    let (content, category, _, status, _) = row(&conn, memory_id).unwrap();
+    let (content, category, _, status, revision) = row(&conn, memory_id).unwrap();
+    assert_eq!(revision, 65_537);
     assert_eq!(
         (content.as_str(), category.as_str(), status.as_str()),
         ("Likes terse answers.", "base:preferences", "active")

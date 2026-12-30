@@ -1556,7 +1556,13 @@ mod keeper {
                 .collect::<Vec<_>>(),
             vec![source, survivor, ends]
         );
+        // All three memories have been shared and have no outgoing changes
+        // yet. Removing the source's successor link also captures the survivor.
+        crate::replica::test_support::mark_sent(&conn);
         person::undo_run(&mut conn, &owner(), KEEPER_RUN, &plan).unwrap();
+        for (before, _) in &plan.restore {
+            assert_eq!(target(&conn, before.id).revision, before.revision + 65_537);
+        }
 
         let check = |conn: &Connection| {
             let restored = get_memory(conn, source).unwrap().unwrap();

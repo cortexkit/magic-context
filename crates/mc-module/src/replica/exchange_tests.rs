@@ -171,9 +171,12 @@ async fn check_losing_person_edit(arrives_older: bool) {
         )
     })
     .unwrap();
-    if arrives_older {
-        b.execute("UPDATE memories SET revision = revision + 2");
-    }
+    // Test protection from nightly review even when the person loses: B's ordinary
+    // writer starts at a high revision it could have inherited from a peer.
+    b.execute(&format!(
+        "UPDATE memories SET revision = {}",
+        first_memory(&a).revision + i64::from(arrives_older),
+    ));
     b.execute(
         "UPDATE memories SET content = 'Winning automatic text', normalized_hash = 'winning'",
     );

@@ -545,8 +545,13 @@ fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
         let mut f = Fixture::new();
         f.memory(1, "swe:architecture", "Source history.");
         f.memory(2, "swe:architecture", "Survivor history.");
-        let number = f.proposal(1, "merge", json!({"into":2}), &[]);
         let target = if survivor { 2 } else { 1 };
+        if action == "person" {
+            f.conn
+                .execute("UPDATE memories SET revision = 7 WHERE id = ?1", [target])
+                .unwrap();
+        }
+        let number = f.proposal(1, "merge", json!({"into":2}), &[]);
         match action {
             "person" => {
                 person::edit(
@@ -557,7 +562,7 @@ fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
                     },
                     person::Target {
                         id: target,
-                        revision: 1,
+                        revision: 7,
                     },
                     &person::Edit {
                         content: Some("Person's edit.".into()),
@@ -565,6 +570,10 @@ fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
                     },
                 )
                 .unwrap();
+                assert_eq!(
+                    f.scalar::<i64>("SELECT revision FROM memories WHERE id = ?1", [target]),
+                    65_544
+                );
             }
             "status-only" => {
                 f.conn

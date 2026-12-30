@@ -6,7 +6,7 @@
 
 use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
-use crate::memory_writes::normalized_hash;
+use crate::memory_writes::{normalized_hash, person};
 
 const ROLE: &str = "dreamer.pj-a";
 
@@ -56,6 +56,198 @@ fn count(computer: &Computer, table: &str) -> i64 {
 fn raise(computer: &Computer, times: usize) {
     for _ in 0..times {
         computer.execute("UPDATE memories SET revision = revision + 1");
+    }
+}
+
+fn person_target(computer: &Computer) -> person::Target {
+    person::Target {
+        id: computer.value("SELECT id FROM memories"),
+        revision: computer.value("SELECT revision FROM memories"),
+    }
+}
+
+fn person_owner() -> person::OwnerRef {
+    person::OwnerRef {
+        level: "project".into(),
+        owner_id: "pj-a".into(),
+    }
+}
+
+fn person_rewrite(computer: &Computer, text: &str) {
+    let target = person_target(computer);
+    computer
+        .db
+        .with_connection(|conn| {
+            person::edit(
+                conn,
+                &person_owner(),
+                target,
+                &person::Edit {
+                    content: Some(text.into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+}
+
+async fn shared_at_seven(computers: &[Computer]) {
+    memory(&computers[0], "pj-a", "Original text.");
+    computers[0].execute("UPDATE memories SET revision = 7");
+    for computer in computers {
+        computer.sync().await;
+        assert_eq!(person_target(computer).revision, 7);
+    }
+}
+
+#[tokio::test]
+async fn a_persons_edit_at_seven_beats_an_unseen_nightly_rewrite_at_nine() {
+    for size in [2, 3] {
+        for (state, person_first) in [
+            ("pending", true),
+            ("pending", false),
+            ("sending", true),
+            ("sending", false),
+            ("published", true),
+            ("published", false),
+        ] {
+            let hub = InMemoryHub::new();
+            let computers: Vec<_> = (1..=size).map(|id| Computer::new(&hub, id)).collect();
+            shared_at_seven(&computers).await;
+            let (a, b) = (&computers[0], &computers[1]);
+            dreamer_writes(b, 1, "UPDATE memories SET revision = revision + 1, importance = 75;
+                                  UPDATE memories SET revision = revision + 1, content = 'Nightly rewrite.', normalized_hash = 'nightly';");
+            assert_eq!(person_target(b).revision, 9);
+            if person_first {
+                person_rewrite(a, "Person's text.");
+                a.publish_all().await;
+            }
+            match state {
+                "sending" => {
+                    hub.lose_next_acks(1);
+                    assert_eq!(
+                        b.replica.publish().await.unwrap_err(),
+                        "publishing: acknowledgement lost"
+                    );
+                }
+                "published" => b.publish_all().await,
+                _ => {}
+            }
+            assert_eq!(b.texts("SELECT state FROM replica_outbox"), [state]);
+            if !person_first {
+                b.publish_all().await;
+                person_rewrite(a, "Person's text.");
+                a.follow_all().await;
+                assert_eq!(a.live(), ["Person's text."]);
+                a.publish_all().await;
+            }
+            let sent = hub.messages().len();
+            assert_eq!(
+                sent,
+                if state == "pending" && person_first {
+                    2
+                } else {
+                    3
+                }
+            );
+            for computer in &computers {
+                computer.follow_all().await;
+                assert_eq!(
+                    computer.live(),
+                    ["Person's text."],
+                    "{size} stores, {state}, person first: {person_first}"
+                );
+                assert_eq!(
+                    computer.value::<i64>("SELECT revision FROM replica_ids"),
+                    65_544
+                );
+                assert_eq!(count(computer, "replica_outbox"), 0);
+                assert_eq!(computer.replica.publish().await.unwrap().sent, 0);
+            }
+            assert_eq!(hub.messages().len(), sent);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_nightly_rewrite_that_saw_the_persons_edit_stays_one_revision_ahead() {
+    let hub = InMemoryHub::new();
+    let computers = [Computer::new(&hub, 1), Computer::new(&hub, 2)];
+    shared_at_seven(&computers).await;
+    let [a, b] = &computers;
+    person_rewrite(a, "Person's text.");
+    a.publish_all().await;
+    b.follow_all().await;
+    assert_eq!(person_target(b).revision, 65_544);
+    dreamer_writes(
+        b,
+        1,
+        "UPDATE memories SET content = 'Nightly follow-up.', normalized_hash = 'follow-up';",
+    );
+    assert_eq!(person_target(b).revision, 65_545);
+    b.publish_all().await;
+    for computer in &computers {
+        computer.follow_all().await;
+        assert_eq!(computer.live(), ["Nightly follow-up."]);
+    }
+    assert_eq!(hub.messages().len(), 3);
+}
+
+#[tokio::test]
+async fn the_later_of_two_persons_edits_at_the_same_revision_wins_everywhere() {
+    let hub = InMemoryHub::new();
+    let computers = [
+        Computer::new(&hub, 1),
+        Computer::new(&hub, 2),
+        Computer::new(&hub, 3),
+    ];
+    shared_at_seven(&computers).await;
+    person_rewrite(&computers[0], "First person's text.");
+    person_rewrite(&computers[1], "Second person's text.");
+    for computer in &computers[..2] {
+        assert_eq!(person_target(computer).revision, 65_544);
+        computer.publish_all().await;
+    }
+    for computer in &computers {
+        computer.follow_all().await;
+        assert_eq!(computer.live(), ["Second person's text."]);
+        assert_eq!(count(computer, "replica_outbox"), 0);
+    }
+}
+
+#[tokio::test]
+async fn the_persons_archive_or_restore_beats_an_unseen_nightly_rewrite() {
+    for status in [person::Status::Archive, person::Status::Restore] {
+        let hub = InMemoryHub::new();
+        let computers = [Computer::new(&hub, 1), Computer::new(&hub, 2)];
+        let [a, b] = &computers;
+        if status == person::Status::Archive {
+            shared_at_seven(&computers).await;
+        } else {
+            memory(a, "pj-a", "Original text.");
+            a.execute("UPDATE memories SET status = 'archived', revision = 7");
+            a.sync().await;
+            b.sync().await;
+        }
+        dreamer_writes(b, 1, "UPDATE memories SET revision = revision + 1, importance = 75;
+                              UPDATE memories SET revision = revision + 1, content = 'Nightly rewrite.', normalized_hash = 'nightly';");
+        b.publish_all().await;
+        let target = person_target(a);
+        a.db.with_connection(|conn| person::set_status(conn, &person_owner(), &[target], status))
+            .unwrap();
+        a.publish_all().await;
+        for computer in &computers {
+            computer.follow_all().await;
+            assert_eq!(row(computer).0, "Original text.");
+            assert_eq!(
+                computer.live().is_empty(),
+                status == person::Status::Archive
+            );
+            assert_eq!(
+                computer.value::<i64>("SELECT revision FROM replica_ids"),
+                65_544
+            );
+        }
     }
 }
 

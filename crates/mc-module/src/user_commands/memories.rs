@@ -17,6 +17,28 @@ use crate::context_db::ContextDb;
 use crate::memory_writes::person::{self, DeleteTarget, Edit, OwnerRef, Status, Target};
 use crate::memory_writes::{get_memory, history_snapshot, normalized_hash, MemoryRow};
 
+fn shown_revision(revision: i64) -> i64 {
+    revision & 0xFFFF
+}
+
+fn edit_facts(db: &ContextDb, owner: &OwnerRef, target: Target, decision: &Value) -> Vec<Fact> {
+    let revision = decision["rows"][0]["afterRevision"].as_i64();
+    if revision.is_some() {
+        changed(db, owner);
+    }
+    vec![
+        count(
+            "Memories changed",
+            usize::from(revision.is_some()),
+            Some(super::Noun::Memory),
+        ),
+        Fact::new(
+            "Revision",
+            plain(shown_revision(revision.unwrap_or(target.revision))),
+        ),
+    ]
+}
+
 type Stamp<'s> = &'s dyn Fn(Value) -> String;
 
 /// What a preview's version covers of one memory: the fields any of these
@@ -244,8 +266,8 @@ fn edit<'a>(
         ),
         (
             "Revision".into(),
-            plain(memory.revision),
-            plain(memory.revision + 1),
+            plain(shown_revision(memory.revision)),
+            plain(shown_revision(person::next_person(memory.revision))),
         ),
     ]);
     let target = Target {
@@ -256,13 +278,10 @@ fn edit<'a>(
         preview,
         Box::new(move || {
             let command = format!("{}_memory_edit", owner.level);
-            db.with_connection(|conn| person::edit(conn, &owner, target, &change))
+            let decision = db
+                .with_connection(|conn| person::edit(conn, &owner, target, &change))
                 .map_err(|error| person_refused(&command, error))?;
-            changed(db, &owner);
-            Ok(applied(vec![
-                count("Memories changed", 1, Some(super::Noun::Memory)),
-                Fact::new("Revision", plain(target.revision + 1)),
-            ]))
+            Ok(applied(edit_facts(db, &owner, target, &decision)))
         }),
     ))
 }
@@ -567,6 +586,9 @@ fn undo<'a>(
             return Ok(Plan::unavailable(version, "duplicate_content"));
         }
     }
+    let next = read(db, |conn| {
+        person::undo_revision(conn, &memory, entry.before.as_ref())
+    })?;
     let mut preview = Preview::new(version, true);
     let (text_after, importance_after) = match &entry.before {
         Some(before) => (
@@ -578,13 +600,15 @@ fn undo<'a>(
         ),
         None => (memory.content.clone(), importance_now),
     };
+    let display = shown_revision(revision);
     preview.effect = Some(match entry.before {
+        _ if next == memory.revision => "This memory already matches what undo would restore.".into(),
         Some(_) => format!(
-            "Restores this {} memory as it was before revision {revision}. Undo can take that back too.",
+            "Restores this {} memory as it was before revision {display}. Undo can take that back too.",
             owner.level
         ),
         None => format!(
-            "Archives this {} memory: revision {revision} created it.",
+            "Archives this {} memory: revision {display} created it.",
             owner.level
         ),
     });
@@ -602,8 +626,8 @@ fn undo<'a>(
         ),
         (
             "Revision".into(),
-            plain(memory.revision),
-            plain(memory.revision + 1),
+            plain(shown_revision(memory.revision)),
+            plain(shown_revision(next)),
         ),
     ]);
     let target = Target {
@@ -614,13 +638,10 @@ fn undo<'a>(
         preview,
         Box::new(move || {
             let command = format!("{}_memory_undo", owner.level);
-            db.with_connection(|conn| person::undo(conn, &owner, target, &entry))
+            let decision = db
+                .with_connection(|conn| person::undo(conn, &owner, target, &entry))
                 .map_err(|error| person_refused(&command, error))?;
-            changed(db, &owner);
-            Ok(applied(vec![
-                count("Memories changed", 1, Some(super::Noun::Memory)),
-                Fact::new("Revision", plain(target.revision + 1)),
-            ]))
+            Ok(applied(edit_facts(db, &owner, target, &decision)))
         }),
     ))
 }

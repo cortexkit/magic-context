@@ -2,13 +2,20 @@
 //! deletes, same-fact creates and streams made anew on three computers,
 //! checked for convergence: once every computer has sent and read all it
 //! can, every global id has the same text, importance and status on each.
+//! A surviving row must also retain the newest person-edit generation:
+//! a competing person edit at that generation, or a change that saw either
+//! edit, can win. An ordinary change from before those edits cannot.
 //!
 //! A few fixed seeds run with the rest of the tests; the long runs are
 //! ignored, to be run by hand (`--ignored`, with `FUZZ_SEEDS` and
 //! `FUZZ_STEPS` to size them and `FUZZ_ONLY` to run one seed).
 
+use rusqlite::OptionalExtension;
+use std::collections::BTreeMap;
+
 use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
+use crate::memory_writes::person;
 
 /// A small xorshift generator, so a seed always gives the same run.
 struct Rng(u64);
@@ -48,6 +55,37 @@ fn dreamer_writes(computer: &Computer, generation: i64, sql: &str) {
         super::unname_writer(&tx).unwrap();
         tx.commit().unwrap();
     });
+}
+
+/// A successful edit of a shared row, with the revision the person saw.
+fn person_writes(computer: &Computer, target: &str, content: String) -> Option<(String, i64)> {
+    computer.db.with_connection(|conn| {
+        let (id, revision, global_id) = conn
+            .query_row(
+                &format!("SELECT id, revision, global_id FROM memories WHERE id = {target}"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)),
+            )
+            .optional()
+            .unwrap()?;
+        match person::edit(
+            conn,
+            &person::OwnerRef {
+                level: "project".into(),
+                owner_id: "pj-a".into(),
+            },
+            person::Target { id, revision },
+            &person::Edit {
+                content: Some(content),
+                ..Default::default()
+            },
+        ) {
+            Ok(_) => global_id.map(|global| (global, revision)),
+            // A memory archived because it duplicates another fact isn't editable.
+            Err(person::PersonError::Stale) => None,
+            Err(error) => panic!("person edit of memory {id} failed: {error:?}"),
+        }
+    })
 }
 
 /// Every replicated memory's global id, text, importance and status.
@@ -153,6 +191,7 @@ async fn run(seed: u64, steps: usize, kinds: Steps) -> Result<(), String> {
     let mut fleet_generation: i64 = 1;
     let mut generations = [1i64, 1, 1];
     let mut log = Vec::new();
+    let mut person_generations = BTreeMap::<String, i64>::new();
     for step in 0..steps {
         let k = rng.below(3) as usize;
         let action = rng.below(11 + u64::from(kinds.deletes) + u64::from(kinds.resets));
@@ -187,6 +226,15 @@ async fn run(seed: u64, steps: usize, kinds: Steps) -> Result<(), String> {
         log.push(format!("{step}: c{} a{action} {row}", k + 1));
         let c = &computers[k];
         match action {
+            0 if step % 2 == 0 => {
+                if let Some((global, revision)) =
+                    person_writes(c, &target, format!("person text {step} by {k}"))
+                {
+                    log.push(format!("  person edited {global} at revision {revision}"));
+                    let generation = person_generations.entry(global).or_default();
+                    *generation = (*generation).max((revision >> 16) + 1);
+                }
+            }
             0 => c.execute(&format!(
                 "UPDATE memories SET content = 'text {step} by {k}' WHERE id = {target}"
             )),
@@ -256,6 +304,26 @@ async fn run(seed: u64, steps: usize, kinds: Steps) -> Result<(), String> {
                 log.join("\n"),
                 detail(&computers, &hub)
             ));
+        }
+    }
+    for (index, computer) in computers.iter().enumerate() {
+        for (global, generation) in &person_generations {
+            let deciding = computer.db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT r.revision FROM memories m LEFT JOIN replica_ids r ON m.global_id = r.global_id
+                      WHERE m.global_id = ?1",
+                    [global],
+                    |row| row.get::<_, Option<i64>>(0),
+                ).optional().unwrap()
+            });
+            if deciding.is_some_and(|revision| {
+                revision.is_none_or(|revision| revision >> 16 < *generation)
+            }) {
+                return Err(format!(
+                    "seed {seed} ({kinds:?}): c{} decided {global} at {deciding:?}, below person-edit generation {generation}\n{}{}",
+                    index + 1, log.join("\n"), detail(&computers, &hub)
+                ));
+            }
         }
     }
     Ok(())

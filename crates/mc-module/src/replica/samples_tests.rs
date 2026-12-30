@@ -67,6 +67,18 @@ fn the_original_and_extended_bodies_use_the_same_wire_format() {
         serde_json::from_slice::<OriginalBody>(&extended.to_bytes()).unwrap(),
         serde_json::from_slice::<OriginalBody>(&original.to_bytes()).unwrap(),
     );
+
+    // Keep the published samples as they are; put a person's revision into a
+    // copy and check that the original reader sees the full numbers.
+    let mut nightly = original;
+    nightly.revision = 9;
+    let mut person = extended;
+    person.base_revision = 7;
+    person.revision = crate::memory_writes::person::next_person(7);
+    let nightly = serde_json::from_slice::<OriginalBody>(&nightly.to_bytes()).unwrap();
+    let person = serde_json::from_slice::<OriginalBody>(&person.to_bytes()).unwrap();
+    assert_eq!((person.base_revision, person.revision), (7, 65_544));
+    assert!((person.revision, 1) > (nightly.revision, 2));
 }
 
 /// The memory change the samples seal: a project memory of `pj-example`
