@@ -22,6 +22,7 @@ use super::*;
 mod chunks;
 mod generated;
 mod person;
+mod undisplayed;
 
 struct Computer {
     store: SqliteStore,

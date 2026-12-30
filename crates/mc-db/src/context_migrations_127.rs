@@ -15,6 +15,9 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             private_rank BLOB,
             private_body BLOB,
             oversize_rank BLOB,
+            received_rank BLOB,
+            undisplayed_rank BLOB,
+            undisplayed_build TEXT,
             changed INTEGER NOT NULL,
             CHECK ((shared_rank IS NULL) = (shared_body IS NULL)),
             CHECK ((private_rank IS NULL) = (private_body IS NULL)),
@@ -24,6 +27,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             WHERE shared_rank IS NOT NULL AND credit_number IS NULL AND credit_file IS NULL;
          CREATE INDEX shared_rows_exportable ON shared_rows(id) WHERE shared_rank IS NOT NULL;
          CREATE INDEX shared_rows_private ON shared_rows(id) WHERE private_rank IS NOT NULL;
+          CREATE INDEX shared_rows_undisplayed ON shared_rows(id) WHERE undisplayed_rank IS NOT NULL;
 
          CREATE TABLE shared_state (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

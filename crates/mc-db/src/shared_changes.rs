@@ -16,6 +16,7 @@ pub mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use body::may_export;
 pub use body::{build_body, may_leave, ProjectEligibility};
 pub use settle::settle;
 pub(crate) use settle::{has_notes, settle_with_policy, Settled};

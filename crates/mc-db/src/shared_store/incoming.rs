@@ -4,8 +4,8 @@ use mc_share::{
 };
 
 use super::{
-    apply, get_row, records, shared_changes, state_and_change, unavailable, write_row, SqliteStore,
-    WinnerHook,
+    apply, display, get_row, records, shared_changes, state_and_change, unavailable, write_row,
+    SqliteStore, WinnerHook,
 };
 
 pub(super) struct Incoming {
@@ -18,7 +18,7 @@ enum Chunk {
         drained: bool,
         result: shared_changes::Settled,
     },
-    Projected(usize),
+    Projected(usize, Vec<display::Undisplayed>),
 }
 
 impl Incoming {
@@ -53,9 +53,9 @@ impl Incoming {
             self.versions.sort_by(|a, b| a.id().cmp(b.id()));
         }
         // The wire layer has opened and validated the entire envelope. Read
-        // existing records too, so corruption or a malformed body in its
-        // last row does not let the first chunk through. Do not retain any
-        // winner from this view: each chunk needs to see intervening writes.
+        // existing records too, so SQLite corruption in the last row cannot
+        // let the first chunk through. A body with valid wire syntax does
+        // not have to be displayable. Each chunk reads its winners afresh.
         {
             // A large part must not hold the connection that serves chat
             // writes just to read and validate old SQLite records.
@@ -64,9 +64,6 @@ impl Incoming {
             state_and_change(&tx).map_err(unavailable)?;
             let mut last = None;
             for version in &self.versions {
-                if let Some(hook) = hook {
-                    hook.validate(version).map_err(unavailable)?;
-                }
                 if last != Some(version.id()) {
                     get_row(&tx, version.id()).map_err(unavailable)?;
                     last = Some(version.id());
@@ -96,6 +93,7 @@ impl Incoming {
                 let mut change = before_change;
                 let mut end_at = offset;
                 let mut rows = 0;
+                let mut undisplayed = Vec::new();
                 loop {
                     let start_at = end_at;
                     let id = self.versions[start_at].id();
@@ -107,9 +105,17 @@ impl Incoming {
                         change = write_row(tx, id, &previous, &mut row, change)?;
                         end_at += 1;
                     }
+                    records::note_received(tx, &before, &row)?;
                     if let Some(hook) = hook {
-                        if before.winner() != row.winner() {
-                            hook.changed(tx, before.winner(), row.winner())?;
+                        if let Some(new) = row.winner().filter(|new| Some(*new) != before.winner())
+                        {
+                            undisplayed.extend(display::project(
+                                tx,
+                                hook,
+                                store.display_build.as_deref(),
+                                before.winner(),
+                                new,
+                            )?);
                         }
                     }
                     rows += 1;
@@ -130,7 +136,7 @@ impl Incoming {
                         end.take().expect("only the last chunk closes the envelope"),
                     )?;
                 }
-                Ok(Chunk::Projected(end_at))
+                Ok(Chunk::Projected(end_at, undisplayed))
             })?;
             match next {
                 Chunk::Settled { drained, result } => {
@@ -139,10 +145,13 @@ impl Incoming {
                         return Err(Unavailable);
                     }
                 }
-                Chunk::Projected(end_at) => {
+                Chunk::Projected(end_at, undisplayed) => {
                     #[cfg(test)]
                     store.incoming_sizes.borrow_mut().push(end_at - offset);
                     offset = end_at;
+                    for notice in undisplayed {
+                        notice.committed();
+                    }
                     if let Some(hook) = hook {
                         hook.committed(&store.db);
                     }

@@ -174,7 +174,7 @@ context shared_carried kept body,credit_file,credit_number,digest,extra,message_
 context shared_changes unrelated actor,change,computers,global_id,lease_created,lease_number,local_id,noted_at,revision,row_kind,run_id,sequence pending replication notes identify rows and writers, not chats
 context shared_mailbox_log unrelated bytes,key_epoch,kind,number counts and key epochs of hub messages, no chat content
 context shared_receipts unrelated digest,sequence names of settled hub messages, no chat content
-context shared_rows kept changed,credit_file,credit_number,id,oversize_rank,private_body,private_rank,shared_body,shared_rank immutable versions of project memories, not chat state
+context shared_rows kept changed,credit_file,credit_number,id,oversize_rank,private_body,private_rank,received_rank,shared_body,shared_rank,undisplayed_build,undisplayed_rank immutable versions of project memories, not chat state
 context shared_state unrelated body,change_counter,singleton reader cursor and hub recovery witnesses, no chat content
 context shadow_embedding_registrations unrelated dims,fingerprint,generation,model_id,project_path,provenance_json,scope,table_epoch,updated_at holds nothing of a chat
 context side_chat_deletion_generations kept generation,kind,name,owner protects deletes against late results, no chat text

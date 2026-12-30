@@ -15,6 +15,15 @@ pub type ProjectEligibility = dyn Fn(&Connection, &str) -> rusqlite::Result<bool
 /// reconsidered, or offered to the hub. An absent policy or a failed lookup
 /// does not authorize a project export.
 pub fn may_leave(conn: &Connection, version: &Version, fleet: Option<&ProjectEligibility>) -> bool {
+    may_export(conn, version, fleet, false)
+}
+
+pub(crate) fn may_export(
+    conn: &Connection,
+    version: &Version,
+    fleet: Option<&ProjectEligibility>,
+    received: bool,
+) -> bool {
     let Content::Body { fields } = version.content() else {
         return mc_share::may_leave(version, true, true).unwrap_or(false);
     };
@@ -38,9 +47,14 @@ pub fn may_leave(conn: &Connection, version: &Version, fleet: Option<&ProjectEli
             Some("workspace") => text("owner_id").is_some(),
             Some("agent") => text("owner_id").is_some_and(|id| !is_agent_staging_key(id)),
             Some("project") => project("owner_id"),
-            _ => false,
+            _ => received && (!fields.contains_key("project_path") || project("project_path")),
         },
-        _ => false,
+        // This exact version came from the same hub, encrypted for this
+        // person's computers. Giving it back may save the last copy without
+        // disclosing it to anyone new. Still honor a recognizable project.
+        _ if received && text("level") == Some("project") => project("owner_id"),
+        _ if received && fields.contains_key("project_path") => project("project_path"),
+        _ => received,
     };
     mc_share::may_leave(version, allowed, allowed).unwrap_or(false)
 }

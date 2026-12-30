@@ -19,6 +19,8 @@ use crate::{
 
 use super::WinnerHook;
 
+mod shape;
+
 /// Materialize shared versions for one computer, preserving its local state.
 pub struct TableProjection {
     computer: String,
@@ -56,6 +58,15 @@ impl TableProjection {
 }
 
 impl Batch {
+    fn include(&mut self, mut row: Self) {
+        self.facts.append(&mut row.facts);
+        self.inserted_targets.append(&mut row.inserted_targets);
+        self.history.append(&mut row.history);
+        for change in row.changed {
+            self.hint(Some(change));
+        }
+    }
+
     fn owner(&mut self, tx: &Connection, table: &Table, local: i64) -> rusqlite::Result<()> {
         self.hint(owner_change(tx, table, local)?);
         Ok(())
@@ -228,59 +239,13 @@ impl Batch {
 }
 
 impl WinnerHook for TableProjection {
-    fn validate(&self, version: &Version) -> rusqlite::Result<()> {
-        let Content::Body { fields } = version.content() else {
-            return Ok(());
-        };
-        let text = |keys: &[&str]| {
-            keys.iter()
-                .all(|key| fields.get(*key).is_some_and(Value::is_string))
-        };
-        let integer = |keys: &[&str]| {
-            keys.iter()
-                .all(|key| fields.get(*key).and_then(Value::as_i64).is_some())
-        };
-        let member = |key, choices: &[&str], nullable| match fields.get(key) {
-            None => true,
-            Some(Value::Null) => nullable,
-            Some(value) => value.as_str().is_some_and(|value| choices.contains(&value)),
-        };
-        let switch = |key, nullable| match fields.get(key) {
-            None => true,
-            Some(Value::Null) => nullable,
-            Some(value) => value.is_boolean() || matches!(value.as_i64(), Some(0 | 1)),
-        };
-        let valid = match fields.get("row_kind").and_then(Value::as_str) {
-            Some("memory") => {
-                text(&[
-                    "level",
-                    "owner_id",
-                    "category",
-                    "origin_category",
-                    "content",
-                    "normalized_hash",
-                ]) && integer(&["first_seen_at", "created_at"])
-                    && member("level", &["global", "workspace", "project", "agent"], false)
-                    && member("authority", &["learned", "policy"], false)
-                    && member("epistemic", &["confirmed", "claimed"], true)
-                    && switch("sensitive", false)
-                    && switch("safety_critical", true)
-                    && ["scope", "shareable", "mural_cue_rejection_count"]
-                        .iter()
-                        .all(|key| fields.get(*key).is_none_or(|value| !value.is_null()))
-            }
-            Some("observation") => text(&["content"]) && integer(&["created_at"]),
-            Some("primer") => {
-                text(&["project_path", "question", "answer"]) && integer(&["created_at"])
-            }
-            // A newer row kind is not projected, but can still be relayed.
-            _ => true,
-        };
-        if valid {
-            Ok(())
-        } else {
-            Err(rusqlite::Error::InvalidQuery)
-        }
+    fn undisplayable_reason(&self, version: &Version) -> Option<&'static str> {
+        shape::reason(version)
+    }
+
+    fn row_constraint(&self, error: &rusqlite::Error) -> Option<&'static str> {
+        (error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+            .then_some("local table constraint")
     }
 
     fn begin(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -296,12 +261,16 @@ impl WinnerHook for TableProjection {
         new: Option<&Version>,
     ) -> rusqlite::Result<()> {
         let Some(new) = new else { return Ok(()) };
-        let mut batch = self.batch();
+        // A row that fails can roll back its SQL savepoint without leaving
+        // facts, pending notices or history work in the rest of the batch.
+        let mut row = Batch::default();
         match new.content() {
-            Content::Body { fields } => batch.body(tx, new, old, fields),
+            Content::Body { fields } => row.body(tx, new, old, fields),
             Content::Removed { computers, .. } if !computers.contains(&self.computer) => Ok(()),
-            Content::Removed { .. } | Content::Deleted { .. } => batch.remove(tx, new),
-        }
+            Content::Removed { .. } | Content::Deleted { .. } => row.remove(tx, new),
+        }?;
+        self.batch().include(row);
+        Ok(())
     }
 
     fn placement_changed(&self, tx: &Transaction<'_>, version: &Version) -> rusqlite::Result<()> {

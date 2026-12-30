@@ -2,7 +2,7 @@ use mc_share::{store::ReadEntry, wire::Position};
 
 use super::*;
 
-fn mail(versions: Vec<Version>) -> Update {
+pub(super) fn mail(versions: Vec<Version>) -> Update {
     Update::Read {
         position: Position {
             number: 1,
@@ -122,25 +122,6 @@ fn a_stop_between_chunks_rechecks_an_intervening_person_or_nightly_edit() {
             assert_eq!(b.rebuild(&winner), c.rebuild(&winner));
         }
     }
-}
-
-#[test]
-fn an_unusable_last_body_refuses_the_whole_envelope_before_its_first_chunk() {
-    let a = Computer::new("a");
-    a.memory("first", "first");
-    a.memory("second", "second");
-    let invalid = edited(&a.winner("second"), |fields| {
-        fields.remove("content");
-    });
-    let mut b = Computer::new("b");
-    b.store.set_batch_rows(1);
-    assert_eq!(
-        b.store.apply(mail(vec![a.winner("first"), invalid])),
-        Err(Unavailable)
-    );
-    assert_eq!(b.value::<i64>("SELECT count(*) FROM memories"), 0);
-    assert!(b.store.row_ids(None, 10).unwrap().is_empty());
-    assert_eq!(b.store.state().unwrap().position.number, 0);
 }
 
 #[test]

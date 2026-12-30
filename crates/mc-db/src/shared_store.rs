@@ -1,5 +1,6 @@
 //! SQLite implementation of the small hub's local store.
 
+mod display;
 mod incoming;
 mod log;
 mod projection;
@@ -25,8 +26,23 @@ use self::records::{
     CARRIED_COLUMNS,
 };
 pub use self::snapshot::SqliteSnapshot;
+pub(crate) use display::{clear_undisplayed, is_undisplayed};
 pub(crate) use projection::hide_target;
 pub use projection::TableProjection;
+
+/// Recheck export just before sending. A received unknown placement may be
+/// relayed, but its exact rank must still match the recorded receipt.
+pub fn may_relay(conn: &Connection, version: &Version, fleet: Option<&ProjectEligibility>) -> bool {
+    let received = conn
+        .prepare_cached("SELECT received_rank IS ?2 FROM shared_rows WHERE id = ?1")
+        .and_then(|mut statement| {
+            statement.query_row(params![version.id(), version.rank().to_sortable()], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap_or(false);
+    shared_changes::may_export(conn, version, fleet, received)
+}
 
 /// Projection of changed winners into local tables. Each id whose visible
 /// winner differs gets one call per committed chunk, from the winner before
@@ -35,9 +51,16 @@ pub use projection::TableProjection;
 /// A refusal rolls back this chunk, not earlier chunks. The stream cursor and
 /// completed-envelope bookkeeping advance only when the last chunk commits.
 pub trait WinnerHook: Send + Sync {
-    /// Validate a body's structure before the first projected chunk commits.
-    fn validate(&self, _version: &Version) -> rusqlite::Result<()> {
-        Ok(())
+    /// Why the local tables cannot display this version, if its body uses an
+    /// unknown convention. The store still retains and credits the version.
+    fn undisplayable_reason(&self, _version: &Version) -> Option<&'static str> {
+        None
+    }
+
+    /// Recognize a row constraint that refuses projection, as distinct from
+    /// infrastructure errors, which must roll back and retry the chunk.
+    fn row_constraint(&self, _error: &rusqlite::Error) -> Option<&'static str> {
+        None
     }
 
     /// Begin projection before writing the first version in this chunk.
@@ -71,6 +94,7 @@ pub struct SqliteStore {
     reader: Option<Connection>,
     hook: Option<Box<dyn WinnerHook>>,
     fleet: Option<Box<ProjectEligibility>>,
+    display_build: Option<String>,
     ineligible: RefCell<HashMap<String, [u8; 64]>>,
     #[cfg(test)]
     cut_before_commit: bool,
@@ -100,6 +124,7 @@ impl SqliteStore {
             reader: None,
             hook: None,
             fleet: None,
+            display_build: None,
             ineligible: RefCell::default(),
             #[cfg(test)]
             cut_before_commit: false,
@@ -121,6 +146,19 @@ impl SqliteStore {
     pub fn with_winner_hook(mut self, hook: impl WinnerHook + 'static) -> Self {
         self.hook = Some(Box::new(hook));
         self
+    }
+
+    /// Identify the released program displaying the shared rows. A tool
+    /// without a release version does not retry previously held projections.
+    pub fn with_display_build(mut self, version: impl Into<String>) -> Self {
+        self.display_build = Some(version.into());
+        self
+    }
+
+    /// Try one short page of held winners that a different release could not
+    /// display. Repeat until it returns zero.
+    pub fn retry_undisplayed(&self, limit: usize) -> Result<usize, Unavailable> {
+        display::retry(self, limit)
     }
 
     /// Install the project membership lookup used both when freezing a body
@@ -534,7 +572,7 @@ impl SqliteStore {
             let sql = format!("SELECT id, shared_rank FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id");
             let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement.query([])?;
-            let mut body = tx.prepare_cached("SELECT shared_rank, shared_body FROM shared_rows WHERE id = ?1")?;
+            let mut body = tx.prepare_cached("SELECT shared_rank, shared_body, received_rank IS shared_rank FROM shared_rows WHERE id = ?1")?;
             let mut ineligible = self.ineligible.borrow_mut();
             let mut versions = Vec::new();
             while versions.len() < count {
@@ -544,10 +582,11 @@ impl SqliteStore {
                 if ineligible.get(id) == Some(&rank) {
                     continue;
                 }
-                let version = body.query_row([id], |r| {
-                    records::checked_version(r, 0, 1)?.map(|(version, _)| version).ok_or(rusqlite::Error::InvalidQuery)
+                let (version, received) = body.query_row([id], |r| {
+                    let (version, _) = records::checked_version(r, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    Ok((version, r.get(2)?))
                 })?;
-                if shared_changes::may_leave(&tx, &version, self.fleet.as_deref()) {
+                if shared_changes::may_export(&tx, &version, self.fleet.as_deref(), received) {
                     ineligible.remove(id);
                     versions.push(version);
                 } else {

@@ -7,7 +7,7 @@ use crate::{
     context_db::{Change as DbChange, ContextDb},
     replica_projection::{settle_fact, Fact},
     replica_writer,
-    shared_store::records,
+    shared_store::{clear_undisplayed, is_undisplayed, records},
 };
 
 use super::{build_body, may_leave, BatchBudget, ProjectEligibility, BATCH_ROWS};
@@ -145,8 +145,13 @@ pub(crate) fn settle_with_policy(
         let last = notes.last().ok_or(rusqlite::Error::InvalidQuery)?;
         let before = records::get_row(tx, id)?;
         let previous = before.winner();
+        let held = match previous {
+            Some(version) => is_undisplayed(tx, version)?,
+            None => false,
+        };
         if last.kind == "memory" {
-            if let Some(Content::Body { fields }) = previous.map(Version::content) {
+            if let Some(Content::Body { fields }) = previous.filter(|_| !held).map(Version::content)
+            {
                 facts.extend(Fact::from_body(fields));
             }
         }
@@ -211,7 +216,9 @@ pub(crate) fn settle_with_policy(
                 && may_leave(tx, &version, fleet);
             row.local(version, export);
             counter = records::write_row(tx, id, &before, &mut row, counter)?;
-        } else if let Some(fields) = build_body(tx, &last.kind, last.local_id, previous)? {
+        } else if let Some(fields) =
+            build_body(tx, &last.kind, last.local_id, previous.filter(|_| !held))?
+        {
             if last.kind == "memory" {
                 facts.extend(Fact::from_body(&fields));
             }
@@ -224,6 +231,11 @@ pub(crate) fn settle_with_policy(
             let export = may_leave(tx, &version, fleet);
             row.local(version, export);
             counter = records::write_row(tx, id, &before, &mut row, counter)?;
+        }
+        if held {
+            // The new local version describes what the writer actually saw,
+            // not the unsupported content previously held under this id.
+            clear_undisplayed(tx, id)?;
         }
         processed += 1;
         if budget.full(processed) {

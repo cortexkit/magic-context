@@ -157,13 +157,28 @@ pub(crate) fn write_row(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET shared_rank = excluded.shared_rank, shared_body = excluded.shared_body,
              credit_number = excluded.credit_number, credit_file = excluded.credit_file,
-             private_rank = excluded.private_rank, private_body = excluded.private_body, changed = excluded.changed",
+              private_rank = excluded.private_rank, private_body = excluded.private_body, changed = excluded.changed,
+              received_rank = CASE WHEN excluded.shared_rank IS shared_rows.shared_rank THEN received_rank END",
     )?.execute(params![
         id, shared.map(|rank| rank.to_sortable()), row.shared.as_ref().map(freeze).transpose()?,
         number, file, row.private.as_ref().map(|v| v.rank().to_sortable()),
         row.private.as_ref().map(freeze).transpose()?, ordered(row.changed_at),
     ])?;
     Ok(change)
+}
+
+pub(super) fn note_received(conn: &Connection, before: &Row, row: &Row) -> rusqlite::Result<()> {
+    let Some(version) = &row.shared else {
+        return Ok(());
+    };
+    let rank = Some(version.rank());
+    if before.shared.as_ref().map(Version::rank) != rank
+        && before.private.as_ref().map(Version::rank) != rank
+    {
+        conn.prepare_cached("UPDATE shared_rows SET received_rank = ?2 WHERE id = ?1")?
+            .execute(params![version.id(), version.rank().to_sortable()])?;
+    }
+    Ok(())
 }
 
 pub(super) const CARRIED_COLUMNS: &str =

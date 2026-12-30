@@ -62,7 +62,7 @@ impl<'a> SqliteSnapshot<'a> {
         let mut part = Part::default();
         if !self.rows_done {
             let fence = seek("id", self.row_after.as_deref());
-            let sql = format!("SELECT id, shared_rank, shared_body FROM shared_rows WHERE shared_rank IS NOT NULL AND {fence} ORDER BY id");
+            let sql = format!("SELECT id, shared_rank, shared_body, received_rank IS shared_rank FROM shared_rows WHERE shared_rank IS NOT NULL AND {fence} ORDER BY id");
             let mut statement = self.tx.prepare_cached(&sql)?;
             let mut rows = statement.query([self.row_after.as_deref().unwrap_or("")])?;
             let mut len = 0;
@@ -73,7 +73,9 @@ impl<'a> SqliteSnapshot<'a> {
                 };
                 let (version, size) =
                     records::checked_version(row, 1, 2)?.ok_or(rusqlite::Error::InvalidQuery)?;
-                if self.active && !shared_changes::may_leave(&self.tx, &version, self.fleet) {
+                if self.active
+                    && !shared_changes::may_export(&self.tx, &version, self.fleet, row.get(3)?)
+                {
                     self.row_after = Some(row.get(0)?);
                     continue;
                 }
