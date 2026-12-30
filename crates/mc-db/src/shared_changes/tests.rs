@@ -22,6 +22,8 @@ use super::*;
 mod chunks;
 mod generated;
 mod person;
+mod privacy;
+mod projection;
 mod undisplayed;
 
 struct Computer {
@@ -621,27 +623,34 @@ fn project_removal_hides_only_listed_copies_and_an_edit_can_share_the_body_again
     });
     a.merge([start.clone()]);
     let mut b = Computer::new("b");
-    b.merge([start]);
+    let mut c = Computer::new("c");
+    b.merge([start.clone()]);
+    c.merge([start]);
     a.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])
             .unwrap();
-        note_removal(&tx, &MEMORIES, local, &["a".into()]).unwrap();
+        note_removal(&tx, &MEMORIES, local, &["a".into(), "c".into()]).unwrap();
         memory_writes::person::purge_replica_tombstone(&tx, local).unwrap();
         tx.execute("DELETE FROM replica_applying", []).unwrap();
         tx.commit().unwrap();
     });
     let removal = a.winner("m");
     assert!(matches!(removal.content(), Content::Removed { .. }));
-    b.merge([removal]);
+    b.merge([removal.clone()]);
+    c.merge([removal]);
     assert_eq!(b.value::<i64>("SELECT count(*) FROM memories"), 1);
     assert_eq!(a.value::<i64>("SELECT count(*) FROM memories"), 0);
+    assert_eq!(c.value::<i64>("SELECT count(*) FROM memories"), 0);
+    assert_eq!(c.value::<i64>("SELECT count(*) FROM replica_ids WHERE global_id = 'm' AND local_id IS NULL AND deleted_at IS NULL"), 1);
     person_importance(&b, 22);
     let next = b.winner("m");
     assert_eq!(fields(&next)["overrides_memory_id"], "missing");
     assert_eq!(fields(&next)["files"][0]["file_path"], "src/lib.rs");
     a.merge([next.clone()]);
+    c.merge([next.clone()]);
     assert_eq!(a.rebuild(&next), *fields(&next));
+    assert_eq!(c.rebuild(&next), *fields(&next));
 }
 
 #[test]

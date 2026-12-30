@@ -1204,6 +1204,43 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     assert_eq!(store.recorded(), (0, 0));
 }
 
+#[test]
+fn a_failed_or_omitted_cue_for_old_text_does_not_count_against_new_text() {
+    let store = store(&[row(1), row(2)]);
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::shared_changes::install(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    let bad_reply = manifest(&[(1, "old ("), (2, "old (")]);
+    let old_batch = store.batches().remove(0);
+    for _ in 0..2 {
+        let batch = store.batches().remove(0);
+        assert_eq!(store.apply(&batch, &bad_reply).applied, 0);
+    }
+    let previous = [store.stored(1), store.stored(2)];
+    assert!(previous.iter().all(|row| row.0.is_none() && row.3 == 2));
+    store.execute(
+        "UPDATE memories SET content = content || ' Now wait for review.', revision = revision + 1",
+    );
+
+    assert_eq!(
+        store.apply(&old_batch, &manifest(&[(1, "old (")])).applied,
+        0
+    );
+    assert_eq!([store.stored(1).3, store.stored(2).3], [2, 2]);
+
+    let fresh = store.batches().remove(0);
+    let applied = store.apply(&fresh, &manifest(&[(1, "new (")]));
+    assert_eq!(applied.applied, 0);
+    for (id, before) in [1, 2].into_iter().zip(previous) {
+        let after = store.stored(id);
+        assert_eq!(after.0, None);
+        assert_eq!(after.3, 1);
+        assert_ne!(after.1, before.1);
+    }
+}
+
 /// A model may leave a memory out every time. It is not paid for without end.
 #[test]
 fn a_memory_left_out_by_three_runs_gets_a_fallback_cue() {

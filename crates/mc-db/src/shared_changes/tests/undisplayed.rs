@@ -220,6 +220,71 @@ fn a_version_built_here_does_not_acquire_relay_permission_from_its_echo() {
 }
 
 #[test]
+fn an_echo_cannot_grant_relay_permission_to_a_rank_that_was_private_here() {
+    let author = Computer::new("author");
+    author.memory("m", "fact");
+    let future = edited(&author.winner("m"), |f| {
+        f.insert("level".into(), json!(NEW_LEVEL));
+    });
+    let mut local = Computer::new("local");
+    assert!(local
+        .store
+        .commit_local(None, future.clone(), false)
+        .unwrap());
+    assert_eq!(local.store.private_count().unwrap(), 1);
+    local.store.apply(mail(vec![future.clone()])).unwrap();
+    assert_eq!(local.store.private_count().unwrap(), 0);
+    assert!(!local
+        .db
+        .with_connection(|conn| may_relay(conn, &future, None)));
+    assert!(local
+        .store
+        .snapshot()
+        .unwrap()
+        .next_part()
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn unknown_kinds_relay_only_when_their_recognizable_project_is_eligible() {
+    let author = Computer::new("author");
+    author.memory("base", "the fact");
+    let mut local = Computer::new("local");
+    local.store = local.project_store()("local")
+        .with_project_eligibility(|_, project| Ok(project == "allowed"));
+    let version = |id: &str, level: &str, owner: &str| {
+        let fields = [
+            ("row_kind".into(), json!("future-memory")),
+            ("level".into(), json!(level)),
+            ("owner_id".into(), json!(owner)),
+        ]
+        .into_iter()
+        .collect();
+        Version::new(
+            id.into(),
+            author.winner("base").rank(),
+            Content::Body { fields },
+        )
+        .unwrap()
+    };
+    let denied = version("denied", "project", "private");
+    let allowed = version("allowed", "project", "allowed");
+    let without_project = version("without-project", "future-level", "");
+    local.merge([denied, allowed.clone(), without_project.clone()]);
+    assert_eq!(
+        local.store.pending(10).unwrap(),
+        [allowed.clone(), without_project.clone()]
+    );
+    let mut snapshot = local.store.snapshot().unwrap();
+    let mut copied = Vec::new();
+    while let Some(part) = snapshot.next_part().unwrap() {
+        copied.extend(part.versions);
+    }
+    assert_eq!(copied, [allowed, without_project]);
+}
+
+#[test]
 fn an_undisplayable_body_does_not_stop_a_message_or_a_part_in_any_position() {
     let author = Computer::new("author");
     let baseline: Vec<_> = ["a", "b", "c"]
@@ -372,4 +437,71 @@ fn someone_editing_the_row_builds_from_what_is_displayed_not_the_held_body() {
     assert_eq!(fields(&own)["level"], "project");
     assert!(!fields(&own).contains_key("future_member"));
     assert_eq!(peer.value::<i64>("SELECT count(*) FROM shared_rows WHERE undisplayed_rank IS NOT NULL OR received_rank IS NOT NULL"), 0);
+}
+
+#[test]
+fn a_real_database_error_retries_the_chunk_without_marking_any_row_undisplayable() {
+    struct RejectAfterWrite {
+        projection: TableProjection,
+        sqlite_code: i32,
+    }
+    impl WinnerHook for RejectAfterWrite {
+        fn begin(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+            self.projection.begin(tx)
+        }
+
+        fn changed(
+            &self,
+            tx: &Transaction<'_>,
+            old: Option<&Version>,
+            new: Option<&Version>,
+        ) -> rusqlite::Result<()> {
+            self.projection.changed(tx, old, new)?;
+            if new.is_some_and(|version| version.id() == "z") {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(self.sqlite_code),
+                    None,
+                ));
+            }
+            Ok(())
+        }
+
+        fn row_constraint(&self, error: &rusqlite::Error) -> Option<&'static str> {
+            self.projection.row_constraint(error)
+        }
+
+        fn finish(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+            self.projection.finish(tx)
+        }
+    }
+
+    let author = Computer::new("author");
+    author.memory("a", "First fact.");
+    author.memory("z", "Last fact.");
+    let message = mail(vec![author.winner("a"), author.winner("z")]);
+    for sqlite_code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_FULL] {
+        let mut peer = Computer::new("peer");
+        peer.store = SqliteStore::new(peer.db.clone()).with_winner_hook(RejectAfterWrite {
+            projection: TableProjection::new("peer".into()),
+            sqlite_code,
+        });
+        peer.store.set_batch_rows(200);
+        assert_eq!(peer.store.apply(message.clone()), Err(Unavailable));
+        assert_eq!(peer.store.state().unwrap().position.number, 0);
+        assert!(!peer.store.opened("receipt").unwrap());
+        assert!(peer.store.row_ids(None, 10).unwrap().is_empty());
+        assert_eq!(peer.value::<i64>("SELECT count(*) FROM memories"), 0);
+
+        peer.store = peer.project_store()("peer");
+        peer.store.apply(message.clone()).unwrap();
+        assert_eq!(peer.store.state().unwrap().position.number, 1);
+        assert!(peer.store.opened("receipt").unwrap());
+        assert_eq!(peer.value::<i64>("SELECT count(*) FROM memories"), 2);
+        assert_eq!(
+            peer.value::<i64>(
+                "SELECT count(*) FROM shared_rows WHERE undisplayed_rank IS NOT NULL"
+            ),
+            0
+        );
+    }
 }
