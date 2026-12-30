@@ -1,6 +1,9 @@
 use super::*;
 use crate::client::{Child, ClientError};
-use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
+use cortexkit_role_compaction::media::MediaLimits;
+use cortexkit_role_compaction::part::{
+    Attachment, AttachmentItem, FileMedia, Part, ToolPart, ToolStatus,
+};
 use cortexkit_role_compaction::read::{Head, ReadName, ReadPage, Role};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
@@ -331,18 +334,24 @@ async fn omitted_notice_failed_named_read_keeps_the_index_and_retries_by_name() 
     }
 }
 
-fn summarized(session: &mut Session, through: u64) {
+fn summarized(session: &mut Session, ranges: &[(u64, u64)]) {
     session.features.summarizer = true;
-    session.summaries.replace(vec![StoredCompartment {
-        sequence: 1,
-        start_message: 1,
-        end_message: through as i64,
-        start_message_id: "m1".into(),
-        end_message_id: format!("m{through}"),
-        title: "Past work".into(),
-        content: "Past work covered in the summary.".into(),
-        ..Default::default()
-    }]);
+    session.summaries.replace(
+        ranges
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, end))| StoredCompartment {
+                sequence: i as i64 + 1,
+                start_message: start as i64,
+                end_message: end as i64,
+                start_message_id: format!("m{start}"),
+                end_message_id: format!("m{end}"),
+                title: "Past work".into(),
+                content: "Past work covered in the summary.".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
     session.head_stale = true;
     session.fold_due = true;
 }
@@ -364,7 +373,7 @@ async fn omitted_notice_applies_completed_and_error_results_once_and_releases_th
         assert_eq!(super::super::entry_tokens(session.index.at(2).unwrap()), 40);
         assert_eq!(session.search_mark().reconcile, Some(18));
 
-        summarized(&mut session, 16);
+        summarized(&mut session, &[(1, 16)]);
         let (view, _) = session.build(&settings, None, false, None);
         assert!(view
             .unwrap()
@@ -375,19 +384,79 @@ async fn omitted_notice_applies_completed_and_error_results_once_and_releases_th
 }
 
 #[tokio::test]
+async fn omitted_notice_rechecks_media_limits_when_a_named_result_brings_an_image() {
+    let (mut session, runner, settings) = fixture("named-image", 20, &[2], None);
+    session.conditions.rules.media = Some(MediaLimits::new().with_request_bytes(1_000));
+    omitted(&mut session, &runner, &settings).await;
+    let compact_reads = [
+        (Detail::Compact, named(&[2]), 1),
+        (Detail::Compact, range(17), 3),
+    ];
+    assert_eq!(runner.take_reads(), compact_reads);
+    assert!(session.image_outputs.is_empty());
+
+    let tool = ToolPart::new(
+        "call",
+        "read",
+        serde_json::json!({"path":"README"}),
+        ToolStatus::Completed,
+    )
+    .with_output("the image caption")
+    .with_output_bytes(17)
+    .with_attachments(vec![Attachment::new(
+        "image",
+        AttachmentItem::File(FileMedia::inline("image/png", Some(1_500))),
+    )]);
+    let result = Entry::new(
+        2,
+        "m2",
+        Role::Assistant,
+        2,
+        vec![Part::new("p", PartBody::Tool(tool)).with_tag(2)],
+    );
+    let mut compact = result.clone();
+    let PartBody::Tool(tool) = &mut compact.parts[0].body else {
+        unreachable!()
+    };
+    tool.output = None;
+    let mut head = Head::new();
+    head.newest = Some(runner.newest());
+    runner.entries.lock().unwrap()[1] = result;
+    runner
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(ReadPage::new(vec![compact], head)));
+
+    omitted(&mut session, &runner, &settings).await;
+    assert_eq!(
+        runner.take_reads(),
+        [
+            compact_reads[0].clone(),
+            compact_reads[1].clone(),
+            (Detail::Full, named(&[2]), 1)
+        ]
+    );
+    assert_eq!(
+        session.image_outputs.get(&("m2".into(), "p".into())),
+        Some(&"the image caption".into())
+    );
+}
+
+#[tokio::test]
 async fn omitted_notices_warn_once_per_chat_only_when_the_cut_holds_200_summarized_messages() {
     let log = crate::test_log::capture();
     let warning = "a running tool call keeps summarized messages in the request";
     let (mut session, runner, settings) = fixture("warn-once", 205, &[2], None);
-    summarized(&mut session, 201);
+    summarized(&mut session, &[(1, 201)]);
     omitted(&mut session, &runner, &settings).await;
     assert!(!log.text().contains(warning));
     assert_eq!(session.cut, Some(1));
-    summarized(&mut session, 202);
+    summarized(&mut session, &[(1, 202)]);
     omitted(&mut session, &runner, &settings).await;
     assert_eq!(session.cut, Some(1));
     let (mut restarted, runner, _) = fixture("warn-once", 205, &[2], None);
-    summarized(&mut restarted, 202);
+    summarized(&mut restarted, &[(1, 202)]);
     omitted(&mut restarted, &runner, &settings).await;
     let logs = log.text();
     let lines: Vec<_> = logs.lines().filter(|line| line.contains(warning)).collect();
@@ -403,6 +472,23 @@ async fn omitted_notices_warn_once_per_chat_only_when_the_cut_holds_200_summariz
         logs.matches("the cut stops before a message whose tool call is still running")
             .count(),
         3
+    );
+}
+
+#[tokio::test]
+async fn omitted_notice_does_not_warn_for_unsummarized_messages_in_a_gap() {
+    let log = crate::test_log::capture();
+    let (mut session, runner, settings) = fixture("warn-gap", 256, &[2], None);
+    // The summaries reach 250 messages past the call, but the gap leaves
+    // only 75 covered messages on each side of it after the call.
+    summarized(&mut session, &[(1, 77), (178, 252)]);
+    omitted(&mut session, &runner, &settings).await;
+    assert_eq!(session.cut, Some(1));
+    let logs = log.text();
+    assert!(logs.contains("the cut stops before a message whose tool call is still running"));
+    assert!(
+        !logs.contains("a running tool call keeps summarized messages in the request"),
+        "{logs}"
     );
 }
 
@@ -440,7 +526,7 @@ async fn omitted_notice_search_writes_the_named_result_even_when_the_view_cuts_p
     worker.idle(&session.key).await.unwrap();
     assert!(writes().is_empty());
 
-    summarized(&mut session, 16);
+    summarized(&mut session, &[(1, 16)]);
     let result = call(2, ToolStatus::Completed);
     runner.entries.lock().unwrap()[1] = result.clone();
     omitted(&mut session, &runner, &settings).await;
