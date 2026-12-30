@@ -18,14 +18,16 @@ cortexkit-agent-identity = { workspace = true }
 cortexkit-project-identity = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 mc-base = { workspace = true }
+mc-share = { workspace = true }
 mc-tokenizer = { workspace = true }
 md5 = { workspace = true }
+miniz_oxide = "0.8"
 regex = { workspace = true }
 rusqlite = { workspace = true, features = ["functions", "hooks"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_jcs = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
@@ -38,6 +40,7 @@ sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
 mc-base = { workspace = true, features = ["test-support"] }
+mc-share = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true, features = ["trace"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

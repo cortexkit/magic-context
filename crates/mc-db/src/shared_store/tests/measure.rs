@@ -1,0 +1,390 @@
+use std::{
+    hint::black_box,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use mc_share::{
+    hub::{Hub, Published, Session},
+    store::ReadEntry,
+    test_support::{FakeHub, Keys, SimTime},
+    wire::{self, FileRef, Head, Position},
+    Activity, Engine,
+};
+
+use super::*;
+
+const ROWS: u64 = 63_000;
+const LOGGED: u64 = 40_000;
+const FILE: &str = "benchmark-file";
+
+fn max_write(store: &SqliteStore) -> String {
+    let sample = store.maximum_write.get().unwrap();
+    format!(
+        "{:?} ({:?} doing work, {:?} committing)",
+        sample.total,
+        sample.work,
+        sample.total - sample.work
+    )
+}
+
+fn retry(store: &mut SqliteStore, update: Update) -> usize {
+    for tries in 0..1000 {
+        if store.apply(update.clone()).is_ok() {
+            return tries;
+        }
+        thread::sleep(Duration::from_micros(100));
+    }
+    panic!("writer did not acquire the database");
+}
+
+fn bench_version(number: u64) -> Version {
+    let mut random = (number + 1).wrapping_mul(0x9e3779b97f4a7c15);
+    let mut text = String::new();
+    for _ in 0..300 {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        text.push(char::from(33 + (random % 90) as u8));
+    }
+    text.push_str(
+        &"A memory records the durable rule, why it is needed, and the project it applies to. "
+            .repeat(16),
+    );
+    text.truncate(1500);
+    Version::new(
+        format!("r.{number:032x}"),
+        Rank {
+            tie: number,
+            ..Rank::default()
+        },
+        mc_share::Content::Body {
+            fields: serde_json::from_value(serde_json::json!({"text": text})).unwrap(),
+        },
+    )
+    .unwrap()
+}
+
+fn contending_writer(path: &Path, worker: u64, barrier: &Barrier, stop: &AtomicBool) -> usize {
+    let mut connection = Connection::open(path).unwrap();
+    connection.busy_timeout(Duration::from_secs(2)).unwrap();
+    connection
+        .execute_batch("PRAGMA synchronous=NORMAL")
+        .unwrap();
+    let mut writes = 0;
+    barrier.wait();
+    while !stop.load(Ordering::Relaxed) {
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO attribution_facts(fact_id,body,recorded_at_ms) VALUES (?1, '{}', ?2)
+             ON CONFLICT(fact_id) DO UPDATE SET recorded_at_ms = excluded.recorded_at_ms",
+            params![format!("writer-{worker}-{}", writes % 32), limit(writes)],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        writes += 1;
+        thread::sleep(Duration::from_millis(1));
+    }
+    writes
+}
+
+fn rss_kib() -> usize {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap()
+}
+
+fn plan(conn: &Connection, label: &str, sql: &str, parameters: impl rusqlite::Params) {
+    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let steps = statement
+        .query_map(parameters, |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    eprintln!("plan {label}: {}", steps.join("; "));
+}
+
+fn plans(store: &SqliteStore) {
+    store.db.with_connection(|conn| {
+        plan(conn, "state", STATE, []);
+        plan(conn, "pending exists", &format!("SELECT EXISTS(SELECT 1 FROM {PENDING_INDEX} WHERE {PENDING})"), []);
+        plan(conn, "pending page", &format!("SELECT shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT 64"), []);
+        plan(conn, "carried send", &format!("SELECT {CARRIED_COLUMNS} FROM shared_carried WHERE {OPAQUE_PENDING} ORDER BY digest LIMIT 1"), []);
+        plan(conn, "opened in file", OPENED_FILE, [FILE]);
+        plan(conn, "log suffix (kind=1: summaries)", log::AGGREGATE, params![1, ordered(20_224), ordered(u64::MAX)]);
+        plan(conn, "log retained prefix (kind=1 then kind=0)", log::REVERSE, params![1, ordered(0), ordered(20_000)]);
+        plan(conn, "row id page", "SELECT id FROM shared_rows WHERE id > '' ORDER BY id LIMIT 200", []);
+        plan(conn, "snapshot", "SELECT id, shared_body FROM shared_rows WHERE shared_rank IS NOT NULL AND id > '' ORDER BY id", []);
+        plan(conn, "reconcile", "UPDATE shared_rows SET credit_file = NULL, credit_number = NULL WHERE id = 'a' AND credit_file <> 'file'", []);
+        let (leaves, summaries): (i64, i64) = conn.query_row("SELECT sum(kind=0), sum(kind=1) FROM shared_mailbox_log", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        eprintln!("persistent log: {leaves} messages, {summaries} summaries");
+    });
+}
+
+struct Load(Arc<AtomicBool>, Vec<thread::JoinHandle<usize>>);
+
+impl Load {
+    fn start(path: &Path) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(3));
+        let writers = (0..2)
+            .map(|worker| {
+                let (path, barrier, stop) =
+                    (path.to_owned(), Arc::clone(&barrier), Arc::clone(&stop));
+                thread::spawn(move || contending_writer(&path, worker, &barrier, &stop))
+            })
+            .collect();
+        barrier.wait();
+        Self(stop, writers)
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        let counts: Vec<_> = self
+            .1
+            .drain(..)
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        eprintln!("small writes by the two other connections: {counts:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "manual file-backed cost measurement"]
+async fn measure_sqlite_shared_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database(&dir);
+    let mut store = fresh(&path);
+    let keys = Keys::new([1]);
+    let mut hub = FakeHub::new(1, 32 * 1024 * 1024, 128 * 1024 * 1024);
+    let covered = LOGGED / 2;
+    let position = |number| Position {
+        number,
+        id: Some(format!("msg-{number}")),
+    };
+    let head = Head {
+        line: "bench-line".into(),
+        created: 1,
+        at: covered,
+        at_id: position(covered).id,
+        chain: vec![],
+        parts: 0,
+        rows: 0,
+        previous: None,
+        settled: vec![],
+        written_at: 0,
+        old_stream: None,
+        extra: Default::default(),
+    };
+    {
+        let session = hub.connect().await.unwrap();
+        let mut session = hub.session(session);
+        let mail = [3; 300];
+        for n in 1..=LOGGED {
+            assert_eq!(
+                session
+                    .publish("bench", &position(n).id.unwrap(), &mail)
+                    .await
+                    .unwrap(),
+                Published::Accepted(n)
+            );
+        }
+        let head = wire::encode_head(&keys, 1, FILE, &head).await.unwrap();
+        assert!(matches!(
+            session.replace_head(None, &head).await.unwrap(),
+            Published::Accepted(_)
+        ));
+    }
+    // Prime the already-read mailbox in one setup transaction, before the
+    // timed writes and the contending connections start.
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        for n in 1..=LOGGED {
+            log::insert(
+                &tx,
+                n,
+                ReadEntry {
+                    bytes: 300,
+                    key_epoch: Some(1),
+                },
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    });
+    store
+        .apply(Update::State(State {
+            line: Some(head.line.clone()),
+            created: Some(head.created),
+            position: position(LOGGED),
+            merged: Some(FileRef {
+                file: FILE.into(),
+                parts: 0,
+            }),
+            ..State::default()
+        }))
+        .unwrap();
+    let load = Load::start(&path);
+    store.maximum_write.set(Some(WriteSample::default()));
+    let mut retries = 0;
+    let start = Instant::now();
+    for offset in (0..ROWS).step_by(200) {
+        retries += retry(
+            &mut store,
+            Update::Merge {
+                source: Some(Credit::File(FILE.into())),
+                versions: (offset..offset + 200).map(bench_version).collect(),
+                carried: vec![],
+            },
+        );
+    }
+    eprintln!(
+        "63,000 versions, 200/Merge: {:?}, max write {}, {retries} busy retries",
+        start.elapsed(),
+        max_write(&store)
+    );
+
+    let mut engine = Engine::new("bench".into());
+    let mut time = SimTime::seed(10);
+    for step in 0..100 {
+        let result = engine.step(&mut hub, &mut store, &keys, &mut time).await;
+        if result == Activity::Idle {
+            break;
+        }
+        assert!(step < 99, "engine did not reach idle: {result:?}");
+    }
+    let mut idle = Vec::new();
+    let mut idle_store = Vec::new();
+    for _ in 0..100 {
+        store.timed_reads.set(Some(Duration::ZERO));
+        let start = Instant::now();
+        assert_eq!(
+            engine.step(&mut hub, &mut store, &keys, &mut time).await,
+            Activity::Idle
+        );
+        idle.push(start.elapsed());
+        idle_store.push(store.timed_reads.replace(None).unwrap());
+    }
+    idle.sort_unstable();
+    idle_store.sort_unstable();
+    eprintln!(
+        "idle engine p50/p99/max wall: {:?}/{:?}/{:?}; store reads: {:?}/{:?}/{:?}",
+        idle[49], idle[98], idle[99], idle_store[49], idle_store[98], idle_store[99]
+    );
+    plans(&store);
+    drop(hub);
+
+    let file = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let rss_before = rss_kib();
+    let mut peak = rss_before;
+    let mut cut = store.snapshot().unwrap();
+    let mut parts = 0;
+    let mut rows = 0;
+    let mut bytes = 0;
+    let mut sealed = Vec::new();
+    while let Some(part) = cut.next_part().unwrap() {
+        rows += part.versions.len() as u64;
+        let encoded = wire::encode_part(&keys, 1, FILE, parts, &part)
+            .await
+            .unwrap();
+        bytes += encoded.len();
+        sealed.push(encoded);
+        parts += 1;
+        peak = peak.max(rss_kib());
+    }
+    drop(cut);
+    assert_eq!(rows, ROWS);
+    eprintln!("full snapshot + seal: {:?}, {parts} parts, {bytes} encoded bytes, process RSS before/peak {rss_before}/{peak} KiB (+{} KiB)", start.elapsed(), peak - rss_before);
+    for (index, encoded) in sealed.into_iter().enumerate() {
+        fs::write(file.path().join(index.to_string()), encoded).unwrap();
+    }
+
+    store.maximum_write.set(Some(WriteSample::default()));
+    let mut after = None;
+    let mut reconciled = 0;
+    let start = Instant::now();
+    loop {
+        let ids = store.row_ids(after.as_deref(), 200).unwrap();
+        if ids.is_empty() {
+            break;
+        }
+        reconciled += ids.len() as u64;
+        after = ids.last().cloned();
+        retry(
+            &mut store,
+            Update::Reconcile {
+                ids,
+                carried: vec![],
+                file: "replaced-file".into(),
+                at: covered,
+                new_line: true,
+            },
+        );
+    }
+    assert_eq!(reconciled, ROWS);
+    assert!(store.has_pending().unwrap());
+    eprintln!(
+        "full Reconcile: {:?}, max write {}",
+        start.elapsed(),
+        max_write(&store)
+    );
+    drop(load);
+    store
+        .db
+        .with_connection(|conn| conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"))
+        .unwrap();
+    eprintln!(
+        "SQLite database after WAL checkpoint: {} bytes",
+        fs::metadata(path).unwrap().len()
+    );
+
+    let dest = tempfile::tempdir().unwrap();
+    let dest_path = database(&dest);
+    let mut receiver = fresh(&dest_path);
+    receiver.maximum_write.set(Some(WriteSample::default()));
+    let load = Load::start(&dest_path);
+    let start = Instant::now();
+    let file_ref = FileRef {
+        file: FILE.into(),
+        parts,
+    };
+    for index in 0..parts {
+        let raw = fs::read(file.path().join(index.to_string())).unwrap();
+        let part = wire::open_part(&keys, &file_ref, index, &raw)
+            .await
+            .unwrap();
+        retry(
+            &mut receiver,
+            Update::Merge {
+                source: Some(Credit::File(FILE.into())),
+                versions: part.versions,
+                carried: vec![],
+            },
+        );
+    }
+    assert_eq!(receiver.snapshot().unwrap().metadata().change, ROWS);
+    eprintln!(
+        "full file read/decode/Merge: {:?}, max write {}",
+        start.elapsed(),
+        max_write(&receiver)
+    );
+    drop(load);
+    black_box(receiver);
+}

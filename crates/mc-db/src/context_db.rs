@@ -56,8 +56,6 @@ pub use crate::context_migrations::removal_120::{
     check_rollback_context_120, rollback_context_120,
 };
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::context_migrations::rewind_126_for_tests;
 pub use crate::context_migrations::storage_names_121::{
     check_rollback_context_121, rollback_context_121,
 };
@@ -70,6 +68,8 @@ pub use crate::context_migrations::{
     rollback_context_113, rollback_context_114, rollback_context_114_with, rollback_context_115,
     rollback_context_115_with, rollback_context_116, store_needed_version,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::context_migrations::{rewind_126_for_tests, rewind_127_for_tests};
 pub use crate::sqlite_checkpoint::open_context as open_connection;
 
 pub const STORAGE_SOURCE: &str =

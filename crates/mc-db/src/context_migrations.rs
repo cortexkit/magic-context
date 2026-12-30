@@ -38,10 +38,17 @@ pub(crate) mod removal_119;
 pub mod removal_120;
 #[path = "replica/schema.rs"]
 pub mod replica_schema;
+#[path = "context_migrations_127.rs"]
+mod shared_memories_127;
 #[path = "context_migrations_126.rs"]
 mod side_chat_releases_126;
 #[cfg(any(test, feature = "test-support"))]
-pub use side_chat_releases_126::rewind_126_for_tests;
+pub use shared_memories_127::rewind_127_for_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewind_126_for_tests(path: &Path) {
+    rewind_127_for_tests(path);
+    side_chat_releases_126::rewind_126_for_tests(path);
+}
 #[path = "context_migrations_121.rs"]
 pub mod storage_names_121;
 #[path = "context_migrations_123.rs"]
@@ -67,7 +74,7 @@ pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = side_chat_releases_126::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = shared_memories_127::VERSION as u32;
 
 use crate::schema_compat::{self, Step};
 
@@ -243,6 +250,16 @@ const MIGRATIONS: &[Migration] = &[
         description: "pending releases of Magic Context side chats",
         rebuilds_referenced_table: false,
         up: side_chat_releases_126::upgrade,
+    },
+    Migration {
+        step: Step::harmless(
+            shared_memories_127::VERSION as u32,
+            "The sharing tables have no triggers or foreign keys to older tables. Older \
+             programs ignore them and can still use their own tables.",
+        ),
+        description: "small hub shared memory store",
+        rebuilds_referenced_table: false,
+        up: shared_memories_127::upgrade,
     },
 ];
 

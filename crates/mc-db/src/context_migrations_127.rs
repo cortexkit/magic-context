@@ -1,0 +1,201 @@
+//! Durable copies, cursors and evidence for the shared-memory reader.
+
+use rusqlite::Transaction;
+
+pub(super) const VERSION: i64 = 127;
+
+pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE shared_rows (
+            id TEXT NOT NULL PRIMARY KEY,
+            shared_rank BLOB,
+            shared_body BLOB,
+            credit_number INTEGER,
+            credit_file TEXT,
+            private_rank BLOB,
+            private_body BLOB,
+            changed INTEGER NOT NULL,
+            CHECK ((shared_rank IS NULL) = (shared_body IS NULL)),
+            CHECK ((private_rank IS NULL) = (private_body IS NULL)),
+            CHECK (credit_number IS NULL OR credit_file IS NULL)
+         );
+         CREATE INDEX shared_rows_pending ON shared_rows(id)
+            WHERE shared_rank IS NOT NULL AND credit_number IS NULL AND credit_file IS NULL;
+         CREATE INDEX shared_rows_exportable ON shared_rows(id) WHERE shared_rank IS NOT NULL;
+         CREATE INDEX shared_rows_private ON shared_rows(id) WHERE private_rank IS NOT NULL;
+
+         CREATE TABLE shared_state (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            body BLOB,
+            change_counter INTEGER NOT NULL
+         );
+         CREATE TABLE shared_receipts (
+            sequence INTEGER PRIMARY KEY,
+            digest TEXT NOT NULL UNIQUE
+         );
+         CREATE TABLE shared_carried (
+            digest TEXT NOT NULL PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            body BLOB NOT NULL,
+            since INTEGER NOT NULL,
+            extra BLOB NOT NULL,
+            opened INTEGER NOT NULL,
+            credit_number INTEGER,
+            credit_file TEXT,
+            CHECK (credit_number IS NULL OR credit_file IS NULL)
+         );
+         CREATE INDEX shared_carried_unopened ON shared_carried(digest) WHERE opened = 0;
+         CREATE INDEX shared_carried_pending ON shared_carried(digest)
+            WHERE opened = 0 AND credit_number IS NULL AND credit_file IS NULL;
+         CREATE INDEX shared_carried_opened_file ON shared_carried(credit_file) WHERE opened = 1;
+
+         CREATE TABLE shared_mailbox_log (
+            kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
+            number INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            key_epoch INTEGER,
+            PRIMARY KEY (kind, number)
+         ) WITHOUT ROWID;",
+    )
+}
+
+/// Remove the new tables for a fixture that needs to start on an older schema.
+/// An actual rollback to an older binary leaves the tables intact.
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewind_127_for_tests(path: &std::path::Path) {
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    let tx = conn.transaction().unwrap();
+    if super::live_schema_version(&tx).unwrap() < VERSION {
+        return;
+    }
+    assert_eq!(super::live_schema_version(&tx).unwrap(), VERSION);
+    tx.execute_batch(
+        "DROP TABLE shared_mailbox_log;
+         DROP TABLE shared_carried;
+         DROP TABLE shared_receipts;
+         DROP TABLE shared_state;
+         DROP TABLE shared_rows;
+         DELETE FROM schema_migrations WHERE version=127;",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use rusqlite::{Connection, DropBehavior, TransactionBehavior};
+
+    use super::*;
+    use crate::{
+        context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION},
+        context_migrations::{live_schema_version, upgrade_through},
+        schema_compat::{self, Compatibility},
+    };
+
+    fn seed_126(path: &Path, with_rows: bool) -> Connection {
+        let mut old = Connection::open(path).unwrap();
+        crate::cjk::register(&old).unwrap();
+        old.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
+            .unwrap();
+        assert_eq!(
+            upgrade_through(&mut old, i64::from(PLUGIN_SCHEMA_VERSION), 126).unwrap(),
+            126
+        );
+        if with_rows {
+            old.execute_batch(
+                "INSERT INTO attribution_facts(fact_id,body,recorded_at_ms) VALUES ('old','{}',1);
+                 INSERT INTO side_chat_releases(runner,harness,session,enqueued_at_ms,next_attempt_at_ms)
+                 VALUES ('runner','harness','chat',2,3);",
+            ).unwrap();
+        }
+        old
+    }
+
+    fn verify(conn: &Connection, with_rows: bool) {
+        assert_eq!(live_schema_version(conn).unwrap(), VERSION);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=127",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        for table in [
+            "shared_rows",
+            "shared_state",
+            "shared_carried",
+            "shared_receipts",
+            "shared_mailbox_log",
+        ] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        for table in ["attribution_facts", "side_chat_releases"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                i64::from(with_rows)
+            );
+        }
+    }
+
+    #[test]
+    fn migration_127_is_additive_on_empty_and_populated_126_after_two_opens() {
+        for with_rows in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mc.db");
+            drop(seed_126(&path, with_rows));
+            for _ in 0..2 {
+                ContextDb::open(&path)
+                    .unwrap()
+                    .with_connection(|conn| verify(conn, with_rows));
+            }
+            let old = Connection::open(&path).unwrap();
+            assert_eq!(
+                schema_compat::compare_for_start(&old, schema_compat::CONTEXT, VERSION, 126)
+                    .unwrap(),
+                Compatibility::AheadUsable
+            );
+            old.execute("INSERT INTO attribution_facts(fact_id,body,recorded_at_ms) VALUES ('another','{}',9)", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn migration_127_uncommitted_schema_and_version_disappear_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let mut old = seed_126(&path, true);
+        let mut tx = old
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        upgrade(&tx).unwrap();
+        tx.execute("INSERT INTO schema_migrations(version,description,applied_at) VALUES (127, 'sharing', 10)", []).unwrap();
+        tx.set_drop_behavior(DropBehavior::Ignore);
+        drop(tx);
+        drop(old);
+
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(live_schema_version(&old).unwrap(), 126);
+        assert!(!old
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name LIKE 'shared_%')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        drop(old);
+        ContextDb::open(&path)
+            .unwrap()
+            .with_connection(|conn| verify(conn, true));
+    }
+}

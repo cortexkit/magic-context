@@ -71,6 +71,7 @@ mc-db = { path = "crates/mc-db" }
 mc-dreamer = { path = "crates/mc-dreamer" }
 mc-ports = { path = "crates/mc-ports" }
 mc-search = { path = "crates/mc-search" }
+mc-share = { path = "crates/mc-share" }
 mc-summary = { path = "crates/mc-summary" }
 mc-view = { path = "crates/mc-view" }
 mc-tokenizer = { path = "crates/mc-tokenizer" }

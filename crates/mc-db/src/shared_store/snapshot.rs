@@ -1,0 +1,104 @@
+use mc_share::{
+    store::{Snapshot, SnapshotReader, Unavailable},
+    wire::{Part, TARGET_PART},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+use super::{records, seek, CARRIED_COLUMNS};
+
+/// A pinned WAL read cut. Each call steps the indexed cursor only far enough
+/// to fill the next part; dropping this object drops the transaction.
+pub struct SqliteSnapshot<'a> {
+    tx: Transaction<'a>,
+    metadata: Snapshot,
+    row_after: Option<String>,
+    carried_after: Option<String>,
+    rows_done: bool,
+    carried_done: bool,
+}
+
+impl<'a> SqliteSnapshot<'a> {
+    pub(super) fn new(conn: &'a mut Connection) -> Result<Self, Unavailable> {
+        Self::begin(conn).map_err(|_| Unavailable)
+    }
+
+    fn begin(conn: &'a mut Connection) -> rusqlite::Result<Self> {
+        let tx = conn.transaction()?;
+        // BEGIN is deferred; the first SELECT pins the cut immediately,
+        // even on an empty store and before anyone asks for the first part.
+        let (state, change) = records::state_and_change(&tx)?;
+        let settled = tx
+            .prepare_cached("SELECT digest FROM shared_receipts ORDER BY sequence")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Self {
+            tx,
+            metadata: Snapshot {
+                state,
+                change,
+                settled,
+            },
+            row_after: None,
+            carried_after: None,
+            rows_done: false,
+            carried_done: false,
+        })
+    }
+
+    fn part(&mut self) -> rusqlite::Result<Option<Part>> {
+        let mut part = Part::default();
+        if !self.rows_done {
+            let fence = seek("id", self.row_after.as_deref());
+            let sql = format!("SELECT id, shared_body FROM shared_rows WHERE shared_rank IS NOT NULL AND {fence} ORDER BY id");
+            let mut statement = self.tx.prepare_cached(&sql)?;
+            let mut rows = statement.query([self.row_after.as_deref().unwrap_or("")])?;
+            let mut len = 0;
+            loop {
+                let Some(row) = rows.next()? else {
+                    self.rows_done = true;
+                    break;
+                };
+                let (version, size) = records::version(records::blob(row, 1)?)?;
+                if !part.versions.is_empty() && len + size > TARGET_PART {
+                    break;
+                }
+                self.row_after = Some(row.get(0)?);
+                part.versions.push(version);
+                len += size;
+            }
+        }
+        if !part.versions.is_empty() {
+            return Ok(Some(part));
+        }
+        if self.carried_done {
+            return Ok(None);
+        }
+        let fence = seek("digest", self.carried_after.as_deref());
+        let sql = format!("SELECT {CARRIED_COLUMNS}, digest FROM shared_carried WHERE opened = 0 AND {fence} ORDER BY digest LIMIT 1");
+        let result = self
+            .tx
+            .prepare_cached(&sql)?
+            .query_row([self.carried_after.as_deref().unwrap_or("")], |r| {
+                Ok((r.get(8)?, records::carried(r)?.message))
+            })
+            .optional()?;
+        if let Some((digest, message)) = result {
+            self.carried_after = Some(digest);
+            part.carried.push(message);
+            Ok(Some(part))
+        } else {
+            self.carried_done = true;
+            Ok(None)
+        }
+    }
+}
+
+impl SnapshotReader for SqliteSnapshot<'_> {
+    fn metadata(&self) -> Snapshot {
+        self.metadata.clone()
+    }
+
+    fn next_part(&mut self) -> Result<Option<Part>, Unavailable> {
+        self.part().map_err(|_| Unavailable)
+    }
+}

@@ -170,6 +170,11 @@ context session_moved_numbers deleted harness,memories,notes,session_id what mem
 context session_projects deleted harness,project_path,session_id,updated_at per-session state of the session
 context session_render_cache deleted cache_key,session_id,value a standalone plugin host's per-session transform state
 context session_replay_decisions deleted decision,message_id,session_id a standalone plugin host's per-session transform state
+context shared_carried kept body,credit_file,credit_number,digest,extra,message_id,number,opened,since opaque replicated project memories; the message id is a hub publication, not a chat message
+context shared_mailbox_log unrelated bytes,key_epoch,kind,number counts and key epochs of hub messages, no chat content
+context shared_receipts unrelated digest,sequence names of settled hub messages, no chat content
+context shared_rows kept changed,credit_file,credit_number,id,private_body,private_rank,shared_body,shared_rank immutable versions of project memories, not chat state
+context shared_state unrelated body,change_counter,singleton reader cursor and hub recovery witnesses, no chat content
 context shadow_embedding_registrations unrelated dims,fingerprint,generation,model_id,project_path,provenance_json,scope,table_epoch,updated_at holds nothing of a chat
 context side_chat_deletion_generations kept generation,kind,name,owner protects deletes against late results, no chat text
 context side_chat_releases kept attempts,enqueued_at_ms,harness,next_attempt_at_ms,revision,runner,session pending requests to release Magic Context's side chats, no chat text
