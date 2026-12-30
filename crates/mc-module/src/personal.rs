@@ -48,8 +48,8 @@ impl Way {
 pub(crate) fn way(personal: bool, work: Work) -> Way {
     match (personal, work) {
         (false, _) => Way::Agents,
-        (true, Work::Summary | Work::Nightly) => Way::OwnApp,
-        (true, Work::Stretch | Work::SummaryLab | Work::ManagedPayerFollow) => Way::Unavailable,
+        (true, Work::Summary | Work::Stretch | Work::Nightly) => Way::OwnApp,
+        (true, Work::SummaryLab | Work::ManagedPayerFollow) => Way::Unavailable,
     }
 }
 

@@ -107,9 +107,8 @@ impl Ending {
 
 /// Ask the historian for one text. The caller picks the stretch and its
 /// input, checks that the write is not stale and stores the result; this
-/// function picks the model and falls back to others. No send record is
-/// kept, so a write that a restart interrupts is not resumed: the caller
-/// starts it again.
+/// function picks the model and, for managed chats, falls back to others.
+/// No send record is kept, so a write interrupted by a restart is not resumed.
 pub async fn run<C: RunnerClient + Router>(
     client: &C,
     db: &ContextDb,
@@ -143,7 +142,8 @@ async fn write<C: RunnerClient + Router>(
     let prompts = StretchPrompts::bundled();
     let prompt = prompts.first(job.input);
     let purpose = Purpose::summary(job.owner, job.agent_id, job.project);
-    let child_harness = job.child_harness.unwrap_or(&job.owner.harness);
+    let app = client.own_app_harness();
+    let child_harness = app.or(job.child_harness).unwrap_or(&job.owner.harness);
     let child_runner = SessionRef::new(&job.owner.runner, child_harness, &job.owner.session);
     let work = WorkKey::stretch(
         &job.owner.harness,
@@ -165,7 +165,9 @@ async fn write<C: RunnerClient + Router>(
     };
     let mut send_errors = Vec::new();
     let mut next = None;
-    let mut selections_left = 1 + MAX_FALLBACKS;
+    // One publication pays for one app question, not a series of fresh
+    // attempts. Shortening an overlong answer still uses the same conversation.
+    let mut selections_left = if app.is_some() { 1 } else { 1 + MAX_FALLBACKS };
     let mut accepted_send = false;
     // A prompt over the window on every route it was offered is not a
     // passing condition: count it as a failed attempt so that it takes the
@@ -263,7 +265,11 @@ async fn write<C: RunnerClient + Router>(
             Ok(reply) => reply,
             Err(Failure::Payer(exit)) => return payer_outcome(job, &exit, false),
             Err(failure) => {
-                let placement_hold = placement::failure_wait(&failure).map(|wait| wait.until_ms);
+                let placement_hold = if app.is_none() {
+                    placement::failure_wait(&failure).map(|wait| wait.until_ms)
+                } else {
+                    None
+                };
                 let route_outcome = if placement_hold.is_some() {
                     Outcome::Cancelled
                 } else {
@@ -299,7 +305,7 @@ async fn write<C: RunnerClient + Router>(
                     ending.reason()
                 };
                 ending = Ending::Failed(reason);
-                if crate::stop_session::stopping() {
+                if app.is_some() || crate::stop_session::stopping() {
                     break;
                 }
                 match failure {
@@ -413,14 +419,16 @@ async fn write<C: RunnerClient + Router>(
                     }
                     // The first reply can still be written without shortening.
                 }
-                placement_hold = rewritten
-                    .as_ref()
-                    .and_then(|result| result.as_ref().err())
-                    .and_then(|error| match error {
-                        CallError::Summary(error) => placement::error_wait(error),
-                        _ => None,
-                    })
-                    .map(|wait| wait.until_ms);
+                if app.is_none() {
+                    placement_hold = rewritten
+                        .as_ref()
+                        .and_then(|result| result.as_ref().err())
+                        .and_then(|error| match error {
+                            CallError::Summary(error) => placement::error_wait(error),
+                            _ => None,
+                        })
+                        .map(|wait| wait.until_ms);
+                }
                 held = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.hold().is_some());
                 (forms, over)
             }
@@ -470,7 +478,7 @@ async fn write<C: RunnerClient + Router>(
                 ending = end;
                 // If shortening was required, wait rather than send the
                 // day again to another route that is held for the same reason.
-                if held {
+                if app.is_some() || held {
                     break;
                 }
                 reselect.exclude(route);

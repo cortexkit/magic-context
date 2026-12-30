@@ -1064,7 +1064,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 #[cfg(test)]
                 inner.jobs_unread.store(unread.len(), Ordering::Relaxed);
                 if session.as_mut().is_some_and(Session::take_stretch_check) {
-                    stretches.request();
+                    if session.as_ref().is_some_and(Session::personal) {
+                        stretches.published();
+                    } else {
+                        stretches.request();
+                    }
                 }
                 let retry = session.as_ref().and_then(Session::wrapup_retry_deadline);
                 wrapup_timer.set(retry);
@@ -1094,6 +1098,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // write's own run limit bounds that. Wait for its end
                         // or for a job, never for a time already past.
                         let finishing_write = quiet_at <= now && stretches.in_flight();
+                        if finishing_write
+                            && !stretches.is_quiet()
+                            && session.as_ref().is_some_and(Session::personal)
+                        {
+                            // Hold the worker only for the result, not for any
+                            // permission earned while the app was answering.
+                            stretches.go_quiet();
+                            #[cfg(test)]
+                            inner.worker_stretches_quiet.store(true, Ordering::Relaxed);
+                        }
                         let time_to_rest = if retry.is_some() {
                             !stretches.is_quiet()
                         } else {
@@ -1339,6 +1353,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     let resumed = resume(&inner, &held_key, quiet).await;
                     if !matches!(&job, Job::RetrySummaryRoutes(_))
                         && resumed.supports_stretch_writes()
+                        && !resumed.personal()
                     {
                         stretches.request();
                     }
@@ -1637,7 +1652,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::Resume => {
                         if inner.journal.gate().check(&held_key).is_ok() {
-                            stretches.resume_from_move();
+                            stretches
+                                .resume_from_move(session.as_ref().is_some_and(Session::personal));
                         }
                         continue;
                     }
@@ -1848,7 +1864,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             let _ = until.await;
                             if inner.journal.gate().check(&held_key).is_ok() {
-                                stretches.resume_from_move();
+                                stretches.resume_from_move(
+                                    session.as_ref().is_some_and(Session::personal),
+                                );
                             }
                         }
                         continue;
@@ -2154,7 +2172,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         &mut fresh,
                                     );
                                 }
-                                if fresh.supports_stretch_writes() {
+                                if fresh.supports_stretch_writes() && !fresh.personal() {
                                     stretches.request();
                                 }
                                 // A first turn an earlier module process sent for
@@ -2546,7 +2564,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // for the resume.
                         if let Some(quiet) = carry.take() {
                             let resumed = resume(&inner, &held_key, quiet).await;
-                            if resumed.supports_stretch_writes() {
+                            if resumed.supports_stretch_writes() && !resumed.personal() {
                                 stretches.request();
                             }
                             session = Some(resumed);

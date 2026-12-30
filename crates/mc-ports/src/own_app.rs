@@ -232,6 +232,16 @@ impl<C: RunnerClient> OwnApp<C> {
     /// Once the last publication is durable, close conversations whose last
     /// answer has been read. Leave a possibly running question for recovery.
     pub async fn finish_work(&self) {
+        self.end_work(true).await;
+    }
+
+    /// End even an unanswered question when its caller will never recover
+    /// the result. The app cancels any question still running.
+    pub async fn abandon_work(&self) {
+        self.end_work(false).await;
+    }
+
+    async fn end_work(&self, terminal_only: bool) {
         let ids: Vec<_> = self
             .conversations
             .lock()
@@ -240,7 +250,7 @@ impl<C: RunnerClient> OwnApp<C> {
             .cloned()
             .collect();
         for id in ids {
-            let _ = self.end_conversation(&id, false, true).await;
+            let _ = self.end_conversation(&id, false, terminal_only).await;
         }
     }
 

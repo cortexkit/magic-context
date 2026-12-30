@@ -21,6 +21,9 @@ use cortexkit_role_routing::{
 use std::path::PathBuf;
 use tokio::sync::{Notify, Semaphore};
 
+#[path = "personal_stretch_tests.rs"]
+mod personal_stretch;
+
 const VALID: &str = "=== P1 ===\nEarlier changes and follow-up.\n=== P2 ===\nEarlier work and follow-up.\n=== P3 ===\nEarlier work.\n=== P4 ===\nWork.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +71,7 @@ struct Trace {
     /// The context window every route reports.
     window: std::sync::atomic::AtomicU64,
     cleanup: AtomicUsize,
+    app: personal_stretch::App,
 }
 
 impl MockRunner {
@@ -96,6 +100,7 @@ impl MockRunner {
             required_shorten: Mutex::new(None),
             window: std::sync::atomic::AtomicU64::new(400_000),
             cleanup: AtomicUsize::new(0),
+            app: Default::default(),
         };
         let runner = Self(Arc::new(trace));
         set_entries(&runner, 30, 1);
@@ -145,6 +150,17 @@ impl MockRunner {
 }
 
 impl RunnerClient for MockRunner {
+    async fn own_app_call(
+        &self,
+        method: &str,
+        params: Value,
+        _: Duration,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<Value, ClientError> {
+        assert!(check.is_none_or(|check| check()));
+        self.0.app.call(self, method, params).await
+    }
+
     async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         let entries = self.0.entries.lock().unwrap();
         let mut head = Head::new();
@@ -501,10 +517,6 @@ fn summary(sequence: u64, text: &str) -> ValidatedCompartment {
 /// Set the chat up as one this ck-mc served before. Without a saved state
 /// its first Setup would offer a view of the seeded summaries.
 fn setup(module: &Module<MockRunner>, session: &SessionRef) {
-    let store = module.inner.store.as_ref().unwrap();
-    if store.load(session).is_none() {
-        store.save(session, &Default::default()).unwrap();
-    }
     let route = Route {
         session: session.clone(),
         project: None,
@@ -513,6 +525,14 @@ fn setup(module: &Module<MockRunner>, session: &SessionRef) {
         chat_scope: None,
         agent_id: None,
     };
+    setup_route(module, route);
+}
+
+fn setup_route(module: &Module<MockRunner>, route: Route) {
+    let store = module.inner.store.as_ref().unwrap();
+    if store.load(&route.session).is_none() {
+        store.save(&route.session, &Default::default()).unwrap();
+    }
     let mut request = SetupRequest::new(
         "head",
         ModelRef::new("test", "model"),
@@ -2010,9 +2030,6 @@ fn direct_settings() -> Settings {
 /// drive the stretch worker's `handle` directly instead of through the
 /// session's worker.
 fn direct_session(module: &Module<MockRunner>, owner: &SessionRef, summarizer: bool) -> Session {
-    let db = module.inner.db.as_ref().unwrap();
-    seed_history(db, owner, 2);
-    crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1).unwrap();
     let route = Route {
         session: owner.clone(),
         project: None,
@@ -2021,6 +2038,19 @@ fn direct_session(module: &Module<MockRunner>, owner: &SessionRef, summarizer: b
         chat_scope: None,
         agent_id: None,
     };
+    direct_session_with_history(module, &route, summarizer, 2)
+}
+
+fn direct_session_with_history(
+    module: &Module<MockRunner>,
+    route: &Route,
+    summarizer: bool,
+    stretches: usize,
+) -> Session {
+    let db = module.inner.db.as_ref().unwrap();
+    let owner = &route.session;
+    seed_history(db, owner, stretches);
+    crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1).unwrap();
     let request = SetupRequest::new(
         "head",
         ModelRef::new("test", "model"),
@@ -2032,7 +2062,16 @@ fn direct_session(module: &Module<MockRunner>, owner: &SessionRef, summarizer: b
     );
     let mut features = crate::preset::features("head").unwrap();
     features.summarizer = summarizer;
-    let session = Session::new(&route, &request, features, module.inner.db.clone());
+    let mut session = Session::new(route, &request, features, module.inner.db.clone());
+    if route.personal() {
+        // A live Setup installs the scope after construction. A direct worker
+        // fixture can load that stamp as a resumed session would.
+        session.restore(crate::store::Durable {
+            chat_scope: route.chat_scope.as_deref().cloned(),
+            ..session.durable()
+        });
+    }
+    assert_eq!(session.personal(), route.personal());
     assert_eq!(session.supports_stretch_writes(), summarizer);
     session
 }

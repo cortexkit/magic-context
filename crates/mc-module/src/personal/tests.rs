@@ -255,7 +255,7 @@ fn personal_background_work_never_uses_agents() {
     for (work, personal) in [
         (Work::Summary, Way::OwnApp),
         (Work::Nightly, Way::OwnApp),
-        (Work::Stretch, Way::Unavailable),
+        (Work::Stretch, Way::OwnApp),
         (Work::SummaryLab, Way::Unavailable),
         (Work::ManagedPayerFollow, Way::Unavailable),
     ] {

@@ -3,8 +3,20 @@ use crate::summary::stretch::write::schedule::{ChildOptions, Plan};
 
 impl Session {
     pub(crate) fn note_stretch_check(&mut self) {
-        if self.db.is_some() && self.features.summarizer {
+        if !self.personal() && self.db.is_some() && self.features.summarizer {
             self.stretch_check_pending = true;
+        }
+    }
+
+    pub(super) fn note_stretch_publication(&mut self, published_compartments: bool) {
+        if self.personal() {
+            // Opening or folding existing history must not spend the person's
+            // subscription. Only a summary that stored new history pays for a check.
+            if published_compartments && self.supports_stretch_writes() {
+                self.stretch_check_pending = true;
+            }
+        } else {
+            self.note_stretch_check();
         }
     }
 
@@ -13,7 +25,8 @@ impl Session {
     }
 
     pub(crate) fn supports_stretch_writes(&self) -> bool {
-        crate::personal::way(self.personal(), crate::personal::Work::Stretch).agents()
+        crate::personal::way(self.personal(), crate::personal::Work::Stretch).available()
+            && self.management.managed()
             && self.db.is_some()
             && self.features.summarizer
             && self.compacting()
@@ -22,7 +35,8 @@ impl Session {
     /// Used only by the worker's background job, not by a request or a fold.
     /// Never starts an ordinary run or changes its admission state.
     pub(crate) fn stretch_write_admitted(&mut self, settings: &Settings) -> bool {
-        crate::personal::way(self.personal(), crate::personal::Work::Stretch).agents()
+        crate::personal::way(self.personal(), crate::personal::Work::Stretch).available()
+            && self.management.managed()
             && !pass::at_execute(&self.pressure(), settings)
             && !self.summaries_wait_for_account()
             && !self.automatic_summary_startable(settings)

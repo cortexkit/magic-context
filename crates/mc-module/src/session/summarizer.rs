@@ -1772,7 +1772,7 @@ impl Session {
             telemetry,
             ..
         } = summarized;
-        self.note_stretch_check();
+        self.note_stretch_publication(!validated.compartments.is_empty());
         self.no_progress = None;
         // Stored together with these summaries, the delete is done.
         self.reverted_summaries = None;

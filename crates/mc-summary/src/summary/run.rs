@@ -1978,6 +1978,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
     dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<(String, Child), Failure> {
     let how = &first.how;
+    let app_stretch = how.send == SendKind::Stretch && client.own_app_harness().is_some();
     let mut retry = 0;
     let mut paid_failure = None;
     let mut retry_error = None;
@@ -2033,7 +2034,9 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             dispatch,
         )
         .await;
-        if result.is_err() {
+        // A personal stretch owns its app conversation until the outcome
+        // is stored or given up; it never replaces a failed first question.
+        if result.is_err() && !app_stretch {
             client.child_done(&child).await;
         }
         let paid = spent.is_some();
@@ -2073,7 +2076,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             usage.push((id, spent));
         }
         if let Err(CallError::Summary(error)) = &result {
-            if let Some(delay) = error.retry_delay(retry) {
+            if let Some(delay) = (!app_stretch).then(|| error.retry_delay(retry)).flatten() {
                 let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
@@ -2098,13 +2101,16 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             Err(CallError::Summary(SummaryError::Payer(super::payer::Exit::Held {
                 code: super::payer::OWNER_CHANGED,
                 ..
-            }))) if !payer_retry && !paid && paid_failure.is_none() => {
+            }))) if !app_stretch && !payer_retry && !paid && paid_failure.is_none() => {
                 // A receipt proved non-delivery. Never reuse this child's scope,
                 // even if the scope later names the first payer again.
                 payer_retry = true;
                 retry += 1;
             }
             Err(CallError::RetryAt { next_ms, error }) => {
+                if app_stretch {
+                    return Err(Failure::Failed(error));
+                }
                 let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
@@ -2129,7 +2135,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 retry += 1;
             }
             Err(CallError::Summary(SummaryError::NeverRan(wait)))
-                if retry < MAX_RETRIES && wait.code == "handover_failed" =>
+                if !app_stretch && retry < MAX_RETRIES && wait.code == "handover_failed" =>
             {
                 let remaining = how
                     .deadline
@@ -2901,7 +2907,8 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 // Only replay the identical send. Another route or child
                 // cannot tell whether the runner already accepted these words.
                 let delay = backoff(reattachments);
-                if matches!(how.send, SendKind::TurnOne | SendKind::Stretch)
+                if (how.send == SendKind::TurnOne
+                    || (how.send == SendKind::Stretch && client.own_app_harness().is_none()))
                     && reattachments < MAX_RETRIES
                     && tokio::time::Instant::now() + delay < how.deadline
                 {
