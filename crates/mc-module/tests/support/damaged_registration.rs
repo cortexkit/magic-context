@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
 
 use mc_module::context_db::ContextDb;
+use mc_module::damaged_store::StoreFile;
 use mc_module::store::Store;
 use rusqlite::Connection;
 
@@ -24,6 +25,13 @@ fn destroy_page(path: &Path, object: &str) {
         )
         .unwrap();
     assert!(page > 1, "the corruption must not hit the schema or header");
+    damage_page(path, conn, page);
+    let conn = mc_base::sqlite_checkpoint::immutable(path).unwrap();
+    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+        .unwrap();
+}
+
+fn damage_page(path: &Path, conn: Connection, page: u32) {
     let size: u32 = conn
         .pragma_query_value(None, "page_size", |r| r.get(0))
         .unwrap();
@@ -32,13 +40,9 @@ fn destroy_page(path: &Path, object: &str) {
     file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(size)))
         .unwrap();
     file.write_all(&[0; 8]).unwrap();
-    drop(file);
-    let conn = mc_base::sqlite_checkpoint::immutable(path).unwrap();
-    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
-        .unwrap();
 }
 
-async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), early: bool) {
+async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, early: bool) {
     let mut before = None;
     let fixture = Fixture::boot(true, None, |dir| {
         let path = dir.join(file);
@@ -75,11 +79,6 @@ async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), early: bool) {
         "Magic Context can't go on with any chat, because one of its databases is damaged. Run `ck doctor`."
     };
     assert_eq!(health["summary"], summary);
-    let code = if early {
-        "SQLITE_NOTADB"
-    } else {
-        "SQLITE_CORRUPT"
-    };
     let detail = health["detail"].as_str().unwrap();
     assert!(
         detail.starts_with(file) && detail.contains(code),
@@ -122,10 +121,56 @@ async fn damaged_headers_register_without_replacing_either_store() {
         assert_damaged(
             file,
             |path| fs::write(path, b"this is not SQLite").unwrap(),
+            "SQLITE_NOTADB",
             true,
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn damaged_sessions_schema_leaves_no_new_files() {
+    assert_damaged(
+        "sessions.db",
+        |path| {
+            // A healthy context store is already present, so the file check
+            // catches only files that should not be created by session startup.
+            drop(ContextDb::create(&path.with_file_name("mc.db")).unwrap());
+            // Create a rollback-mode database directly so no sessions.db.lock
+            // exists yet. Small pages put the schema records on separate leaves.
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch("PRAGMA page_size = 512; PRAGMA user_version = 1;")
+                .unwrap();
+            for i in 0..32 {
+                conn.execute_batch(&format!("CREATE TABLE sample_{i} (key TEXT, value TEXT);"))
+                    .unwrap();
+            }
+            let page: u32 = conn
+                .query_row(
+                    "SELECT pageno FROM dbstat('main')
+                     WHERE name = 'sqlite_schema' AND pagetype = 'leaf' AND pageno > 1 LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            damage_page(path, conn, page);
+            let conn = mc_base::sqlite_checkpoint::immutable(path).unwrap();
+            let version: u32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+            let error = conn
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt)
+            );
+        },
+        "SQLITE_CORRUPT",
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -150,6 +195,7 @@ async fn damaged_pages_found_after_the_header_register_not_ready() {
                 Some(rusqlite::ErrorCode::DatabaseCorrupt)
             );
         },
+        "SQLITE_CORRUPT",
         false,
     )
     .await;
@@ -159,6 +205,7 @@ async fn damaged_pages_found_after_the_header_register_not_ready() {
             drop(Store::open(path).unwrap());
             destroy_page(path, "view_decisions_at");
         },
+        "SQLITE_CORRUPT",
         false,
     )
     .await;
@@ -213,6 +260,82 @@ async fn damaged_history_rewrite_page_does_not_stop_a_new_chat() {
 }
 
 #[tokio::test]
+async fn damaged_child_scope_rows_register_not_ready() {
+    assert_damaged(
+        "mc.db",
+        |path| {
+            let db = ContextDb::create(path).unwrap();
+            db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, '[]')",
+                    [format!(
+                        "{}{PROVIDER}",
+                        mc_db::metadata_keys::child_scopes::KEY_PREFIX
+                    )],
+                )
+                .unwrap();
+            });
+            drop(db);
+            destroy_page(path, "schema_migrations_meta");
+        },
+        "SQLITE_CORRUPT",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn damaged_closed_chats_refuse_module_start() {
+    use mc_module::{
+        agent_data::Journal, child_scopes::ChildScopes, module::Module, pass::Settings,
+        transport::SubcRunnerClient,
+    };
+
+    let dir = ScratchDir::new("mc-closed-chats-damage");
+    let path = dir.join("mc.db");
+    let db = ContextDb::create(&path).unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('closed-chat', 'retired-agent', 'deleted', 1)",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    destroy_page(&path, "retire_chats");
+
+    // The full start reads this table earlier to check for unfinished deletions.
+    // Enter at module construction so that an earlier refusal cannot mask a
+    // regression in reading the list of chats that must not be served.
+    let result = Module::with_journal_for_start(
+        SubcRunnerClient::new(
+            dir.join("unused-connection.json"),
+            Arc::new(ChildScopes::new(PROVIDER)),
+        ),
+        Settings::default(),
+        ContextDb::open(&path).unwrap(),
+        Store::open(&dir.join("sessions.db")).unwrap(),
+        Arc::new(Journal::in_memory()),
+        false,
+    );
+    let Err(error) = result else {
+        panic!("the module started without knowing which chats were closed");
+    };
+    let damage = error
+        .damage()
+        .unwrap_or_else(|| panic!("expected typed closed-chat damage: {error}"));
+    assert_eq!(damage.store, StoreFile::Context);
+    assert_eq!(damage.code, rusqlite::ffi::SQLITE_CORRUPT);
+    assert!(
+        error
+            .to_string()
+            .contains("the chats a retire closed could not be read"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn damaged_page_in_a_migration_registers_not_ready() {
     assert_damaged(
         "mc.db",
@@ -222,6 +345,7 @@ async fn damaged_page_in_a_migration_registers_not_ready() {
             mc_module::context_db::rollback_context_124(path).unwrap();
             destroy_page(path, "memory_stage_attempts");
         },
+        "SQLITE_CORRUPT",
         false,
     )
     .await;

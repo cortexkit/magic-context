@@ -121,3 +121,54 @@ pub fn raise_needed(
     )?;
     record_needed(tx, namespace, version.max(marked))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::*;
+
+    #[test]
+    fn damaged_mark_in_a_newer_store_is_not_a_version_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.pragma_update(None, "user_version", 126).unwrap();
+        record_needed(&tx, SESSIONS, 125).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            compare_for_start(&conn, SESSIONS, 126, 125).unwrap(),
+            Compatibility::AheadUsable
+        );
+        let page: u32 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'cortexkit_schema_needed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size: u32 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        assert!(page > 1, "the schema itself must stay readable");
+        drop(conn);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(size)))
+            .unwrap();
+        file.write_all(&[0; 8]).unwrap();
+        drop(file);
+
+        let conn = mc_base::sqlite_checkpoint::immutable(&path).unwrap();
+        let found: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(found, 126);
+        let error = compare_for_start(&conn, SESSIONS, found, 125).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        );
+    }
+}
