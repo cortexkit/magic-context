@@ -10,7 +10,7 @@ import {
 import { setHarness } from "../shared/harness";
 import { flushLogger, log, logImmediately } from "../shared/logger";
 import { getOpenCodeConfigDir } from "../shared/opencode-config-dir";
-import { ownAppNotice, ownAppStartup } from "../shared/own-app-record";
+import { noteStepsAside, ownAppNotice, ownAppStartup } from "../shared/own-app-record";
 import { registerStandalonePluginMarker } from "../standalone-plugin-marker";
 import { interruptBeforeProvider, V2ContextRefusal } from "./hooks/refusal";
 import type { V2Context } from "./hooks/types";
@@ -64,8 +64,11 @@ export async function setup(context: V2Context) {
             setHarness("opencode2");
             logImmediately(`[magic-context] ${message}`);
         }
+        if (ownership.state === "new_plugin") {
+            const takeBack = noteStepsAside(packageMetadata.name, context.location.directory);
+            return async () => takeBack();
+        }
         if (
-            ownership.state === "moving" &&
             isCompactionEnabled(loadPluginConfigDetailed(context.location.directory, false).config)
         ) {
             const refuse = async ({ sessionID }: { sessionID: string }) => {

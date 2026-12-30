@@ -8,6 +8,7 @@ import type { V2Context } from "./hooks/types";
 import { setup } from "./server";
 
 const markerSymbol = Symbol.for("cortexkit.standalone-plugins");
+const stepsAsideSymbol = Symbol.for("cortexkit.steps-aside/v1");
 const globals = globalThis as typeof globalThis & Record<symbol, unknown>;
 let originalMarker: unknown;
 let temp: ReturnType<typeof createTestTempDir>;
@@ -48,6 +49,7 @@ afterEach(() => {
     temp.cleanup();
     if (originalMarker === undefined) delete globals[markerSymbol];
     else globals[markerSymbol] = originalMarker;
+    delete globals[stepsAsideSymbol];
 });
 
 function writeRecord(state: "moving" | "new_plugin") {
@@ -149,6 +151,24 @@ test.each([
     rmSync(recordPath);
     const next = fakeHost();
     await (await setup(next.context))();
+    // Only a plugin that is replaced tells the new one so, never one that waits.
+    const note = (directory: string) => `@cortexkit/opencode-magic-context\n${directory}`;
+    const notes = () => [...((globals[stepsAsideSymbol] as Set<string> | undefined) ?? [])];
+    const first = await setup(fakeHost().context);
+    const other = fakeHost().context;
+    other.location.directory = join(temp.dir, "Other");
+    const second = await setup(other);
+    expect(notes()).toEqual(
+        state === "new_plugin" ? [note(temp.dir), note(join(temp.dir, "Other"))] : [],
+    );
+    // The same folder a second time, as with a workspace: the last start takes the note back.
+    const again = await setup(fakeHost().context);
+    await first();
+    expect(notes().includes(note(temp.dir))).toBe(state === "new_plugin");
+    await again();
+    expect(notes()).toEqual(state === "new_plugin" ? [note(join(temp.dir, "Other"))] : []);
+    await second();
+    expect(notes()).toEqual([]);
     expect([...next.hooks.keys()]).toEqual([...hooks.keys()]);
     expect(registry.has("magic-context")).toBe(false);
 });

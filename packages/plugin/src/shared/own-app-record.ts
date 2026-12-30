@@ -169,3 +169,34 @@ export function ownAppStartup(app: OwnApp, configDir: string): StartupDecision {
     }
     return decision;
 }
+
+const stepsAsideKey = Symbol.for("cortexkit.steps-aside/v1");
+const stepsAsideStartsKey = Symbol.for("magic-context.steps-aside-starts");
+
+/**
+ * Tell CortexKit's new plugin in this process that the old one does nothing.
+ * Beside an old plugin the new one leaves every chat alone, because two would
+ * rewrite the same history. A project that still names the old plugin would
+ * therefore get neither of them. All CortexKit plugins use this key and form.
+ *
+ * OpenCode 2 runs all folders in one process, and another folder may load a
+ * version that doesn't step aside, so its note names the folder as the host
+ * spells it. It can start one folder twice, with and without a workspace, so
+ * the note goes only with the last start. Returns a function that ends this one.
+ */
+export function noteStepsAside(packageName: string, directory?: string): () => void {
+    const notes = globalThis as typeof globalThis & {
+        [stepsAsideKey]?: Set<string>;
+        [stepsAsideStartsKey]?: Map<string, number>;
+    };
+    const entries = (notes[stepsAsideKey] ??= new Set());
+    const starts = (notes[stepsAsideStartsKey] ??= new Map());
+    const entry = directory === undefined ? packageName : `${packageName}\n${directory}`;
+    entries.add(entry);
+    starts.set(entry, (starts.get(entry) ?? 0) + 1);
+    return () => {
+        const left = (starts.get(entry) ?? 1) - 1;
+        starts.set(entry, left);
+        if (left === 0) entries.delete(entry);
+    };
+}

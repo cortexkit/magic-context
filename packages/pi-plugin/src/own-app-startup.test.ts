@@ -8,6 +8,7 @@ import packageMetadata from "../package.json";
 import { __setPiHarnessKindForTesting } from "./pi-harness-kind";
 
 const marker = Symbol.for("cortexkit.standalone-plugins");
+const stepsAside = Symbol.for("cortexkit.steps-aside/v1");
 const globals = globalThis as Record<symbol, unknown>;
 const keys = [
 	"PI_CODING_AGENT_DIR",
@@ -41,6 +42,7 @@ afterEach(() => {
 	}
 	if (savedMarker === undefined) delete globals[marker];
 	else globals[marker] = savedMarker;
+	delete globals[stepsAside];
 	__setPiHarnessKindForTesting(undefined);
 	_resetHarnessForTesting();
 	temp.cleanup();
@@ -118,6 +120,12 @@ test.each([
 	expect(registerTool).not.toHaveBeenCalled();
 	expect(registerCommand).not.toHaveBeenCalled();
 	expect(registry.has("magic-context")).toBe(false);
+	// Only a plugin that is replaced tells the new one so, never one that waits.
+	expect(globals[stepsAside]).toEqual(
+		state === "new_plugin"
+			? new Set(["@cortexkit/pi-magic-context"])
+			: undefined,
+	);
 	expect(
 		existsSync(join(process.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db")),
 	).toBe(false);

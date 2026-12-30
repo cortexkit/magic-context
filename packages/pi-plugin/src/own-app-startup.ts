@@ -3,9 +3,11 @@ import { isCompactionEnabled } from "@magic-context/core/config/agent-disable";
 import { setHarness } from "@magic-context/core/shared/harness";
 import { logImmediately } from "@magic-context/core/shared/logger";
 import {
+	noteStepsAside,
 	ownAppNotice,
 	ownAppStartup,
 } from "@magic-context/core/shared/own-app-record";
+import packageMetadata from "../package.json";
 import { loadPiConfigDetailed } from "./config";
 import { getPiAgentSettingsDir } from "./pi-agent-settings-dir";
 import { piRefusedPayload } from "./pi-dispatch-refused";
@@ -32,6 +34,7 @@ export function stepAsideForPiOwnership(
 		setHarness("pi");
 		logImmediately(`[magic-context][pi] ${message}`);
 	}
+	if (ownership.state === "new_plugin") noteStepsAside(packageMetadata.name);
 	pi.on("session_start", (_event, ctx) => {
 		if (!ctx.hasUI || ownership.shown) return;
 		ownership.shown = true;
