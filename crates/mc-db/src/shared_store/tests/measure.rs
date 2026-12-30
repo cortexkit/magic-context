@@ -22,18 +22,11 @@ const ROWS: u64 = 63_000;
 const LOGGED: u64 = 40_000;
 const FILE: &str = "benchmark-file";
 
-#[test]
+#[tokio::test]
 #[ignore = "manual steady-state engine measurement"]
-fn measure_pending_with_five_thousand_ineligible_versions() {
-    use mc_share::{
-        test_support::{FakeHub, Keys, SimTime},
-        Activity, Content, Engine,
-    };
-    use std::{
-        future::Future,
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Poll, Waker},
-    };
+async fn measure_pending_with_five_thousand_ineligible_versions() {
+    use mc_share::Content;
+    use std::sync::atomic::AtomicUsize;
 
     let dir = tempfile::tempdir().unwrap();
     let looked_up = Arc::new(AtomicUsize::new(0));
@@ -78,35 +71,61 @@ fn measure_pending_with_five_thousand_ineligible_versions() {
         tx.commit().unwrap();
     });
 
-    let mut engine = Engine::new("benchmark".into());
     let mut hub = FakeHub::new(1, 8 << 20, 128 << 20);
-    let seal = Keys::new([1]);
-    let mut clock = SimTime::seed(1);
-    let mut step = || {
-        let mut future = std::pin::pin!(engine.step(&mut hub, &mut store, &seal, &mut clock));
-        let Poll::Ready(result) = future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("the in-memory hub yielded");
-        };
-        result
+    let keys = Keys::new([1]);
+    let head = Head {
+        line: "bench-line".into(),
+        created: 1,
+        at: 0,
+        at_id: None,
+        chain: vec![],
+        parts: 0,
+        rows: 0,
+        previous: None,
+        settled: vec![],
+        written_at: 0,
+        old_stream: None,
+        extra: Default::default(),
     };
+    {
+        // The empty checkpoint prevents timing a full-set bootstrap instead
+        // of a normal step that checks whether there's anything to publish.
+        let session = hub.connect().await.unwrap();
+        let mut session = hub.session(session);
+        let head = wire::encode_head(&keys, 1, FILE, &head).await.unwrap();
+        assert!(matches!(
+            session.replace_head(None, &head).await.unwrap(),
+            Published::Accepted(_)
+        ));
+    }
+    let mut engine = Engine::new("benchmark".into());
+    let mut clock = SimTime::seed(1);
     let cold = Instant::now();
-    assert!((0..20).any(|_| step() == Activity::Idle));
+    for _ in 0..20 {
+        if engine.step(&mut hub, &mut store, &keys, &mut clock).await == Activity::Idle {
+            break;
+        }
+    }
     let cold = cold.elapsed();
     assert_eq!(looked_up.load(Ordering::Relaxed), 5_000);
+    assert_eq!(store.ineligible.borrow().len(), 5_000);
 
     let mut warm = Vec::new();
     for _ in 0..11 {
         let start = Instant::now();
-        assert_eq!(step(), Activity::Idle);
+        assert_eq!(
+            engine.step(&mut hub, &mut store, &keys, &mut clock).await,
+            Activity::Idle
+        );
         warm.push(start.elapsed());
     }
     warm.sort();
     assert_eq!(looked_up.load(Ordering::Relaxed), 5_000);
+    let start = Instant::now();
+    assert!(!store.has_pending().unwrap());
+    let pending = start.elapsed();
     println!(
-        "5,000 blocked ranks: cold {cold:?}, warm step median {:?}; max {:?}",
+        "5,000 blocked ranks: cold {cold:?}, warm step median {:?}; max {:?}; cached has_pending {pending:?}",
         warm[5], warm[10]
     );
 }

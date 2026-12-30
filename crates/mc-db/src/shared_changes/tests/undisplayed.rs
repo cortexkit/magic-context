@@ -22,7 +22,12 @@ fn adapt_level(version: &Version) -> Version {
     }
     let mut fields = fields.clone();
     fields.insert("level".into(), json!("workspace"));
-    version.edit_body(version.rank(), fields).unwrap()
+    Version::new(
+        version.id().to_owned(),
+        version.rank(),
+        Content::Body { fields },
+    )
+    .unwrap()
 }
 
 impl WinnerHook for NewProjection {
@@ -357,7 +362,8 @@ fn someone_editing_the_row_builds_from_what_is_displayed_not_the_held_body() {
         fields.insert("content".into(), json!("hidden fact"));
     });
     let mut peer = Computer::new("peer");
-    peer.merge([old, held.clone()]);
+    peer.merge([old]);
+    peer.merge([held.clone()]);
     person_importance(&peer, 57);
     let own = peer.winner("m");
     assert!(own.rank().person > held.rank().person);
