@@ -371,7 +371,9 @@ async fn startup_drains_damaged_store_cleanly() {
     };
     assert_eq!(hello.header.ty, FrameType::Hello);
     let body: serde_json::Value = serde_json::from_slice(&hello.body).unwrap();
-    assert_eq!(body["manifest"]["ready"], false);
+    // It takes calls at once: `ck restore` asks it what a backup would replace.
+    // A manifest names `ready` only to say no.
+    assert_ne!(body["manifest"]["ready"], false);
 
     let frame = |ty, corr, body| {
         Frame::build(
@@ -554,8 +556,8 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     drop(conn);
     assert_startup_refused(root.path(), &context, "this ck-mc reads version");
 
-    // Promise SQLite that the app-move tables have not been created, but leave
-    // them in place. Its ordinary duplicate-table error is not corruption.
+    // Promise SQLite that the newest migration has not run, but leave its
+    // tables in place. The ordinary duplicate-table error is not corruption.
     let conn = rusqlite::Connection::open(&context).unwrap();
     conn.execute(
         "DELETE FROM schema_migrations WHERE version > ?1",
@@ -563,7 +565,7 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     )
     .unwrap();
     drop(conn);
-    assert_startup_refused(root.path(), &context, "table app_moves already exists");
+    assert_startup_refused(root.path(), &context, "already exists");
 }
 
 #[cfg(unix)]
