@@ -438,7 +438,6 @@ impl Worker {
                 }
             }
             Event::Completed(completed) => {
-                let app_write = completed.app.is_some();
                 let rewrite = completed.stretch.rewrite_pending();
                 let saved = store::save(
                     db,
@@ -451,7 +450,7 @@ impl Worker {
                 );
                 let saved = match saved {
                     Ok(saved) => saved,
-                    Err(_) if !app_write && completed.failed_saves < SAVE_RETRIES => {
+                    Err(_) if completed.failed_saves < SAVE_RETRIES => {
                         // A busy or briefly failing store: keep the paid
                         // result, with its key and permit, and try again.
                         let mut completed = completed;

@@ -76,23 +76,8 @@ fn module(f: &Fixture, entries: Vec<Entry>) -> Module<SetupProbe> {
     )
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn app_move_first_view_keeps_prepared_edits_without_a_scope_change() {
-    use tracing::instrument::WithSubscriber;
-
     let (f, folder, entries) = unopened_move().await;
     let route = crate::personal::tests::route(&folder, MOVED, true, ScopeKind::Head);
     let mut setup = crate::personal::tests::setup("head");
@@ -107,23 +92,20 @@ async fn app_move_first_view_keeps_prepared_edits_without_a_scope_change() {
         first_allowed: 2,
         ..SetupProbe::default()
     };
-    let errors = Log::default();
-    let writer = errors.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::ERROR)
-        .with_writer(move || writer.clone())
-        .finish();
-    session
-        .setup(&probe, &Settings::default(), &route, &setup, features)
-        .with_subscriber(subscriber)
-        .await;
+    let (_, log) = crate::test_log::logged_async(session.setup(
+        &probe,
+        &Settings::default(),
+        &route,
+        &setup,
+        features,
+    ))
+    .await;
     let views = probe.views.lock().unwrap();
     let [view] = views.as_slice() else {
         panic!("expected one prepared view")
     };
     assert!(view.edits.iter().any(|edit| matches!(&edit.op, EditOp::Drop { mid, part: Some(part) } if mid == "m4" && part == "edited")));
-    let errors = errors.0.lock().unwrap();
-    assert!(errors.is_empty(), "{}", String::from_utf8_lossy(&errors));
+    assert!(!log.contains("ERROR"), "{log}");
 }
 
 #[tokio::test]

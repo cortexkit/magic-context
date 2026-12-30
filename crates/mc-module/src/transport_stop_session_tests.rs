@@ -748,6 +748,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             step::PROVIDES,
             scope::BIND_NO_PROJECT_CAPABILITY,
             scope::SCOPE_WORKDIR_CAPABILITY,
+            "scope-personal/v1",
             scope::FLOW_SCOPES_CAPABILITY,
             scope::SCOPE_ON_BEHALF_OF_CAPABILITY,
             scope::SCOPE_BILLED_TO_PARENT_CAPABILITY,

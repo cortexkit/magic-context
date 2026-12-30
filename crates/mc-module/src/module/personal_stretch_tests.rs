@@ -439,30 +439,51 @@ async fn personal_stretch_quiet_time_finishes_the_write_without_starting_another
 }
 
 #[tokio::test]
-async fn personal_stretch_ends_after_a_failed_save_without_retrying() {
-    let f = Fixture::new(None);
-    let module = f.module();
-    let mut session = direct_session_with_history(&module, &personal_route(&f, "store"), true, 2);
-    module
-        .inner
-        .db
-        .as_ref()
-        .unwrap()
-        .with_connection(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER refuse_stretch_text BEFORE UPDATE OF p4 ON history_stretches
+async fn personal_stretch_saves_a_paid_text_again_but_never_asks_for_it_twice() {
+    for store_recovers in [true, false] {
+        let f = Fixture::new(None);
+        let module = f.module();
+        let mut session =
+            direct_session_with_history(&module, &personal_route(&f, "store"), true, 2);
+        let store = |sql: &str| {
+            module
+                .inner
+                .db
+                .as_ref()
+                .unwrap()
+                .with_connection(|conn| conn.execute_batch(sql))
+                .unwrap();
+        };
+        store(
+            "CREATE TRIGGER refuse_stretch_text BEFORE UPDATE OF p4 ON history_stretches
             BEGIN SELECT RAISE(FAIL, 'could not store stretch'); END;",
-            )
-        })
-        .unwrap();
-    let mut worker = stretch_worker::Worker::default();
-    worker.published();
-    send(&mut worker, &module, &mut session);
-    settle(&mut worker, &module, &mut session).await;
-    let app = &f.runner.0.app;
-    app.wait_for("personal.task_end", 1).await;
-    app.assert_ended(1);
-    assert!(!rows(&module, session.key())[0].has_text());
+        );
+        let mut worker = stretch_worker::Worker::default();
+        worker.published();
+        send(&mut worker, &module, &mut session);
+        let app = &f.runner.0.app;
+        let mut saves = 0;
+        while worker.phase_name() != "idle" {
+            let event = tokio::time::timeout(Duration::from_secs(10), worker.next())
+                .await
+                .unwrap();
+            assert!(matches!(event, stretch_worker::Event::Completed(_)));
+            assert_eq!(
+                app.count("personal.task_end"),
+                0,
+                "the text isn't stored yet"
+            );
+            handle(&mut worker, &module, &mut session, event);
+            saves += 1;
+            if saves == 1 && store_recovers {
+                store("DROP TRIGGER refuse_stretch_text");
+            }
+        }
+        assert_eq!(saves, if store_recovers { 2 } else { 4 });
+        app.wait_for("personal.task_end", 1).await;
+        app.assert_ended(1);
+        assert_eq!(rows(&module, session.key())[0].has_text(), store_recovers);
+    }
 }
 
 #[tokio::test]
