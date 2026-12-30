@@ -37,7 +37,7 @@ pub trait ModelStore: Store + 'static {
     fn backup(&self) -> Self::Backup;
     fn restore(&mut self, backup: &Self::Backup);
     fn fork(&self) -> Self;
-    fn cut_after(&mut self, updates: usize);
+    fn cut_after(&mut self, updates: usize, before_commit: bool);
 }
 
 #[cfg(test)]
@@ -68,8 +68,9 @@ impl ModelStore for MemoryStore {
         self.clone()
     }
 
-    fn cut_after(&mut self, updates: usize) {
+    fn cut_after(&mut self, updates: usize, before_commit: bool) {
         self.interrupt_after = Some(updates);
+        self.interrupt_before_commit = before_commit;
     }
 }
 
@@ -449,7 +450,7 @@ fn action(detail: String) {
     OBSERVER.with_borrow_mut(|oracle| oracle.trace.push(detail));
 }
 
-fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S) {
+fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool) {
     OBSERVER.with_borrow_mut(|oracle| {
         *oracle = Oracle {
             seed,
@@ -519,7 +520,7 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S) {
                 node.store
                     .0
                     .borrow_mut()
-                    .cut_after(1 + time.draw(6) as usize);
+                    .cut_after(1 + time.draw(6) as usize, before_commit);
             }
             7 => {
                 action(format!("{step}: give key 2 to {choose}"));
@@ -737,6 +738,27 @@ pub fn run_generated<S: ModelStore>(
     workers: u64,
     new_store: impl Fn() -> S + Sync,
 ) {
+    schedule(first, count, workers, new_store, false);
+}
+
+/// Also test an uncommitted cut without altering the established schedules.
+/// Even seeds cut before commit; odd seeds cut after commit but before the answer.
+pub fn run_generated_mixed<S: ModelStore>(
+    first: u64,
+    count: u64,
+    workers: u64,
+    new_store: impl Fn() -> S + Sync,
+) {
+    schedule(first, count, workers, new_store, true);
+}
+
+fn schedule<S: ModelStore>(
+    first: u64,
+    count: u64,
+    workers: u64,
+    new_store: impl Fn() -> S + Sync,
+    mixed: bool,
+) {
     assert!(workers > 0);
     let started = Instant::now();
     eprintln!("mc-share generated runs: seed {first}, count {count}, workers {workers}");
@@ -745,7 +767,8 @@ pub fn run_generated<S: ModelStore>(
         for worker in 0..workers {
             scope.spawn(move || {
                 for offset in (worker..count).step_by(workers as usize) {
-                    one(first.wrapping_add(offset), new_store);
+                    let seed = first.wrapping_add(offset);
+                    one(seed, new_store, mixed && seed.is_multiple_of(2));
                 }
             });
         }
@@ -770,6 +793,22 @@ fn long_generated_courses() {
     run_generated(
         param("MC_SHARE_SEED", 0),
         param("MC_SHARE_RUNS", 300_000),
+        param(
+            "MC_SHARE_WORKERS",
+            std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
+        ),
+        MemoryStore::default,
+    );
+}
+
+#[test]
+#[ignore = "manual exploration of both transaction cut boundaries"]
+fn mixed_transaction_cut_courses() {
+    let param =
+        |name, default| std::env::var(name).map_or(default, |v| v.parse::<u64>().expect(name));
+    run_generated_mixed(
+        param("MC_SHARE_SEED", 0),
+        param("MC_SHARE_RUNS", 8_000),
         param(
             "MC_SHARE_WORKERS",
             std::thread::available_parallelism().map_or(1, |n| n.get() as u64),

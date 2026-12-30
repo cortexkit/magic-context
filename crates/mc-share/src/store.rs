@@ -372,6 +372,8 @@ pub struct MemoryStore {
     read_log: BTreeMap<u64, ReadEntry>,
     #[cfg(test)]
     pub(crate) interrupt_after: Option<usize>,
+    #[cfg(test)]
+    pub(crate) interrupt_before_commit: bool,
 }
 
 impl MemoryStore {
@@ -574,6 +576,10 @@ impl Store for MemoryStore {
     }
 
     fn apply(&mut self, update: Update) -> Result<(), Unavailable> {
+        #[cfg(test)]
+        if self.interrupted(true) {
+            return Err(Unavailable);
+        }
         match update {
             Update::State(state) => self.state = state,
             Update::Rewind(state) => {
@@ -659,12 +665,8 @@ impl Store for MemoryStore {
             }
         }
         #[cfg(test)]
-        if let Some(steps) = self.interrupt_after.as_mut() {
-            *steps -= 1;
-            if *steps == 0 {
-                self.interrupt_after = None;
-                return Err(Unavailable);
-            }
+        if self.interrupted(false) {
+            return Err(Unavailable);
         }
         Ok(())
     }
@@ -720,6 +722,22 @@ impl SnapshotReader for MemorySnapshot<'_> {
 
 #[cfg(test)]
 impl MemoryStore {
+    fn interrupted(&mut self, before_commit: bool) -> bool {
+        if self.interrupt_before_commit != before_commit {
+            return false;
+        }
+        let Some(steps) = self.interrupt_after.as_mut() else {
+            return false;
+        };
+        *steps -= 1;
+        if *steps == 0 {
+            self.interrupt_after = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn carried(&self) -> Result<Vec<RememberedMessage>, Unavailable> {
         Ok(self.carried.values().cloned().collect())
     }

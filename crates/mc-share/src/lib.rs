@@ -15,7 +15,7 @@ mod tests;
 #[cfg(feature = "test-support")]
 pub mod test_support {
     pub use crate::tests::{
-        model::{run_generated, ModelStore},
+        model::{run_generated, run_generated_mixed, ModelStore},
         FakeHub, Keys, SimTime,
     };
 }
