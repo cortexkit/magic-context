@@ -194,6 +194,7 @@ struct Inner<C> {
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
     app_dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
     personal_activity: Mutex<HashMap<SessionRef, i64>>,
+    personal_background: Arc<crate::personal::Background>,
     /// Once the dreamer has learned a project, its last chat can go quiet
     /// without taking the project out of maintenance.
     dreamer_folders: Mutex<DreamerFolders>,
@@ -614,6 +615,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             gate: journal.gate().clone(),
         });
         let dreamer_enabled = dreamer.is_some() && config.initial_dreamer_enabled();
+        let personal_background = Arc::new(db.as_ref().map_or_else(Default::default, |db| {
+            db.with_connection(|conn| crate::personal::Background::load(conn))
+        }));
         let (stretch_lifetime, stretch_live) = watch::channel(());
         let module = Self {
             inner: Arc::new(Inner {
@@ -655,6 +659,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .map(|engine| Arc::new(engine.for_personal_projects())),
                 dreamer,
                 personal_activity: Mutex::default(),
+                personal_background,
                 dreamer_folders: Mutex::default(),
                 labs: Arc::default(),
                 dreamer_enabled: AtomicBool::new(dreamer_enabled),
@@ -794,6 +799,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     pub(crate) fn import_context(&self) -> Option<Arc<ContextDb>> {
         self.inner.db.clone()
+    }
+
+    pub(crate) fn personal_background(&self) -> Arc<crate::personal::Background> {
+        self.inner.personal_background.clone()
     }
 
     pub(crate) fn app_move_store(&self) -> Option<Arc<Store>> {
@@ -1453,6 +1462,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             inner.db.clone(),
                             inner.store.clone(),
                         );
+                        cold.personal_background = Some(inner.personal_background.clone());
                         project_packs::load_saved(&inner, agent.as_deref(), &mut cold);
                         cold.memory_context_not_read_yet();
                         session = Some(cold);
@@ -2072,6 +2082,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     fresh.inherit_memory_context(old);
                                 }
                                 fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
+                                fresh.personal_background = Some(inner.personal_background.clone());
                                 fresh.set_store(inner.store.clone());
                                 fresh.share_refused_reads(&inner.refused_reads);
                                 let mut stored =
@@ -2427,6 +2438,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
+                            fresh.personal_background = Some(inner.personal_background.clone());
                             if !without_state {
                                 fresh.set_store(inner.store.clone());
                             }
@@ -2668,7 +2680,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if let Some(search) = &inner.search {
                             let key = session.key().clone();
                             let mark = session.search_mark();
-                            if search_setup {
+                            if session.personal() {
+                                let background = inner.personal_background.clone();
+                                let harness = key.harness.clone();
+                                search.mark_when(
+                                    &key,
+                                    mark,
+                                    search_setup,
+                                    Arc::new(move || {
+                                        background
+                                            .way(true, &harness, crate::personal::Work::Index)
+                                            .available()
+                                    }),
+                                );
+                            } else if search_setup {
                                 search.mark_setup(&key, mark);
                             } else {
                                 search.mark(&key, mark);
@@ -3427,7 +3452,7 @@ async fn settle_summary<C: RunnerClient + Router + Send + Sync + 'static>(
     continuation: Option<run::Continuation>,
     app: Option<AppSummary<C>>,
 ) {
-    let own_app = session.summary_way() == crate::personal::Way::OwnApp;
+    let own_app = session.personal();
     if app.is_some() == own_app {
         if let Some(job) =
             continuation.and_then(|continuation| session.turn_two_job(settings, continuation))
@@ -3465,8 +3490,7 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
     let counted = inner.runs.start(session.key());
     let authority = session.live_pack_authority();
     let app = app.or_else(|| {
-        (matches!(kind, SecondTurn::Saved { .. })
-            && session.summary_way() == crate::personal::Way::OwnApp)
+        (matches!(kind, SecondTurn::Saved { .. }) && session.personal())
             .then(|| summary_work::app(&inner.client, session.key()))
     });
     let chat_sources = Module::<C>::chat_source_reader(inner, true);

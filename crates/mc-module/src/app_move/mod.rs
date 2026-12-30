@@ -23,7 +23,7 @@ use cortexkit_role_compaction::wire::Refusal;
 pub(crate) use engine::Engine;
 pub(crate) use unmanaged::{lookup_root, UnmanagedRoot};
 pub(crate) const SERVICE_ID: &str = "mc-app-move/v1";
-pub(crate) const OPS: [&str; 7] = wire::OPS;
+pub(crate) const OPS: [&str; 8] = wire::OPS;
 
 fn busy() -> Refusal {
     Refusal::new("busy", "The database is busy. Try again shortly.", None)

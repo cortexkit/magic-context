@@ -422,7 +422,7 @@ async fn advance_to(f: &Fixture, engine: &Arc<Engine>, stop: &str) {
     let mut prepared = None;
     for _ in 0..16 {
         let record = state::load(&f.dest(), ID).unwrap().unwrap();
-        assert_eq!(record.state, "running");
+        assert_eq!(record.state(), "running");
         if record.step == stop {
             return;
         }
@@ -512,7 +512,7 @@ async fn move_resumes_at_every_step_and_restarts_a_committed_copying_unit() {
         let engine = f.engine();
         let conn = f.dest();
         let record = state::load(&conn, ID).unwrap().unwrap();
-        if record.state != "running" {
+        if record.state() != "running" {
             break;
         }
         steps.insert(record.step.clone());

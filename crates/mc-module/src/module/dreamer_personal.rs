@@ -127,11 +127,18 @@ impl<C: RunnerClient + Router> Module<C> {
         };
         let projects = self.nightly_personal_projects(now).await;
         let mut candidates: HashMap<String, (i64, SessionRef, String)> = HashMap::new();
+        let allowed = |chat: &SessionRef| {
+            self.inner
+                .personal_background
+                .way(true, &chat.harness, crate::personal::Work::Nightly)
+                .available()
+        };
         for (chat, scope) in chats {
             let (Some(project), Some(folder)) = (scope.project, scope.folder) else {
                 continue;
             };
-            if !projects.contains(&project)
+            if !allowed(&chat)
+                || !projects.contains(&project)
                 || !settings.runs_for(&project)
                 || engine.app_chat_deleted(db, &chat)
             {
@@ -164,6 +171,7 @@ impl<C: RunnerClient + Router> Module<C> {
                 }
             }
         }
+        targets.retain(|_, chat| allowed(chat));
         engine.tick_personal(db, &self.inner.client, &settings, now, &targets);
     }
 
@@ -249,6 +257,15 @@ mod tests {
 
     #[tokio::test]
     async fn personal_nightly_opt_in_asks_only_the_last_used_app_once() {
+        run_personal_nightly(false).await;
+    }
+
+    #[tokio::test]
+    async fn personal_nightly_keeps_working_in_the_other_app_after_disconnect() {
+        run_personal_nightly(true).await;
+    }
+
+    async fn run_personal_nightly(disconnected: bool) {
         use mc_ports::own_app::test_support::Owner;
         use serde_json::json;
 
@@ -257,10 +274,16 @@ mod tests {
         let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
         let now = now_ms();
         seed_nightly_chats(dir.path(), &db, &store, now);
-        let owner = Owner::new(|method, params| {
+        if disconnected {
+            crate::personal::Background::default().test_pause(&db, "opencode2");
+        }
+        let owner = Owner::new(move |method, params| {
             Ok(match method {
                 "personal.task_model" => {
-                    assert_eq!(params["chat"], "newest");
+                    assert_eq!(
+                        params["chat"],
+                        if disconnected { "older" } else { "newest" }
+                    );
                     assert_eq!(params["task"], "magic-context.dream.curate");
                     json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"fixture", "context":400_000,"output":4_000,"source":"configured"}}})
                 }

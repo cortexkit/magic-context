@@ -30,7 +30,10 @@ impl<C: RunnerClient> SummaryWork<C> {
         client: &Arc<C>,
         session: &Session,
     ) -> Option<(Arc<()>, AppSummary<C>)> {
-        let next = (session.summary_way() == crate::personal::Way::OwnApp)
+        // The worker has already admitted this run. A disconnect can prevent
+        // the next one, but cannot turn this personal run into an agent run.
+        let next = session
+            .personal()
             .then(|| (Arc::new(()), app(client, session.key())));
         let slot = next
             .as_ref()

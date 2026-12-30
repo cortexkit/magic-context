@@ -133,6 +133,113 @@ async fn switched_requires_an_unchanged_second_look() {
 }
 
 #[tokio::test]
+async fn went_back_is_terminal_and_replaying_it_does_not_pause_an_app_again() {
+    use crate::personal::{Way, Work};
+
+    let f = Fixture::new();
+    drop(f.legacy());
+    let engine = f.engine();
+    let disconnect = |apps| request(&engine, "went_back", json!({"move_id":ID,"apps":apps}));
+    assert_eq!(
+        disconnect(json!(["opencode2"])).await.unwrap_err().code,
+        "unknown_move"
+    );
+    request(&engine, "start", json!({"move_id":ID,"apps":["opencode2"]}))
+        .await
+        .unwrap();
+    let error = disconnect(json!(["opencode2"])).await.unwrap_err();
+    assert_eq!(error.code, "not_switched");
+    assert_eq!(
+        error.message,
+        "The new plugin doesn't use this move's data yet."
+    );
+    assert_eq!(run(&engine).await["state"], "ready");
+    ask(&engine, "look_again").await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    ask(&engine, "switched").await;
+    assert_eq!(
+        disconnect(json!(["pi"])).await.unwrap_err().code,
+        "request_conflict"
+    );
+    let went_back = disconnect(json!(["opencode2"])).await.unwrap();
+    assert_eq!(went_back["move"]["state"], "went_back");
+    assert!(went_back["move"]["went_back_at_ms"].is_i64());
+    assert_eq!(went_back, ask(&engine, "status").await);
+    assert_eq!(state::open_id(&f.dest()).unwrap(), None);
+
+    for method in ["switched", "look_again", "give_up"] {
+        let error = request(&engine, method, json!({"move_id":ID}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "already_switched");
+        assert!(error.message.contains("going back"));
+    }
+    for work in [Work::Nightly, Work::Summary, Work::Index] {
+        assert_eq!(
+            engine.background.way(true, "opencode2", work),
+            Way::Unavailable
+        );
+        assert_eq!(engine.background.way(false, "opencode2", work), Way::Agents);
+        assert_eq!(engine.background.way(true, "pi", work), Way::OwnApp);
+        assert_eq!(
+            f.engine().background.way(true, "opencode2", work),
+            Way::Unavailable
+        );
+    }
+
+    // Load and save the ledger again as other operations do when they write totals.
+    let conn = f.dest();
+    let totals = state::load(&conn, ID).unwrap().unwrap().totals;
+    conn.execute(
+        "UPDATE app_moves SET totals=?2 WHERE move_id=?1",
+        params![ID, state::encode(&totals).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    engine.background.setup(&f.db, "opencode2").unwrap();
+    assert_eq!(went_back, disconnect(json!(["opencode2"])).await.unwrap());
+    assert_eq!(
+        f.engine().background.way(true, "opencode2", Work::Summary),
+        Way::OwnApp
+    );
+}
+
+#[tokio::test]
+async fn two_disconnects_without_a_move_are_saved_per_app() {
+    use crate::personal::{Way, Work};
+    let f = Fixture::new();
+    let engine = f.engine();
+    for _ in 0..2 {
+        for _ in 0..2 {
+            assert_eq!(
+                request(&engine, "went_back", json!({"apps":["pi"]}))
+                    .await
+                    .unwrap(),
+                json!({"move":null})
+            );
+        }
+        assert_eq!(
+            engine.background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        assert_eq!(
+            f.engine().background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        engine.background.setup(&f.db, "opencode2").unwrap();
+        assert_eq!(
+            engine.background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        engine.background.setup(&f.db, "pi").unwrap();
+        assert_eq!(
+            f.engine().background.way(true, "pi", Work::Summary),
+            Way::OwnApp
+        );
+    }
+}
+
+#[tokio::test]
 async fn restarting_a_cut_off_project_releases_its_deleted_note_and_recopies_the_rest() {
     let f = Fixture::new();
     let old = f.legacy();

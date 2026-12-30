@@ -2,7 +2,10 @@
 
 use cortexkit_role_compaction::read::SessionRef;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
+
+use rusqlite::{Connection, Transaction};
 
 #[cfg(test)]
 mod guard_tests;
@@ -24,6 +27,7 @@ pub(crate) enum Work {
     SummaryLab,
     ManagedPayerFollow,
     Nightly,
+    Index,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,8 +52,127 @@ impl Way {
 pub(crate) fn way(personal: bool, work: Work) -> Way {
     match (personal, work) {
         (false, _) => Way::Agents,
-        (true, Work::Summary | Work::Stretch | Work::Nightly) => Way::OwnApp,
+        (true, Work::Summary | Work::Stretch | Work::Nightly | Work::Index) => Way::OwnApp,
         (true, Work::SummaryLab | Work::ManagedPayerFollow) => Way::Unavailable,
+    }
+}
+
+/// Local to these installations of the apps. The ledger records a move's
+/// history, whereas a new Setup can clear this pause without rewriting it.
+#[derive(Default)]
+pub(crate) struct Background {
+    paused: AtomicU8,
+    edits: Mutex<()>,
+}
+
+const APPS: [&str; 2] = ["opencode2", "pi"];
+
+fn bit(harness: &str) -> u8 {
+    APPS.iter()
+        .position(|app| *app == harness)
+        .map_or(0, |i| 1 << i)
+}
+
+fn pause_key(harness: &str) -> String {
+    format!("personal:went_back:{harness}")
+}
+
+impl Background {
+    pub(crate) fn load(conn: &Connection) -> Self {
+        let paused = APPS.into_iter().fold(0, |set, harness| {
+            let paused = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key=?1)",
+                    [pause_key(harness)],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true);
+            set | if paused { bit(harness) } else { 0 }
+        });
+        Self {
+            paused: AtomicU8::new(paused),
+            edits: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn way(&self, personal: bool, harness: &str, work: Work) -> Way {
+        if personal && self.paused(harness) {
+            Way::Unavailable
+        } else {
+            way(personal, work)
+        }
+    }
+
+    pub(crate) fn paused(&self, harness: &str) -> bool {
+        self.paused.load(Ordering::Acquire) & bit(harness) != 0
+    }
+
+    pub(crate) fn edit(&self) -> BackgroundEdit<'_> {
+        BackgroundEdit {
+            background: self,
+            _guard: self.edits.lock().expect("personal background state"),
+        }
+    }
+
+    pub(crate) fn setup(
+        &self,
+        db: &crate::context_db::ContextDb,
+        harness: &str,
+    ) -> rusqlite::Result<()> {
+        let bit = bit(harness);
+        if self.paused.load(Ordering::Acquire) & bit == 0 {
+            return Ok(());
+        }
+        // Setup and disconnect serialize only while changing persistent state.
+        let _edit = self.edit();
+        if self.paused.load(Ordering::Acquire) & bit != 0 {
+            db.with_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM context_store_meta WHERE key=?1",
+                    [pause_key(harness)],
+                )
+            })?;
+            self.paused.fetch_and(!bit, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pause(&self, db: &crate::context_db::ContextDb, harness: &str) {
+        let edit = self.edit();
+        db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            edit.checkpoint_pause(&tx, &[harness], 1).unwrap();
+            tx.commit().unwrap();
+        });
+        edit.publish_pause(&[harness]);
+    }
+}
+
+pub(crate) struct BackgroundEdit<'a> {
+    background: &'a Background,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl BackgroundEdit<'_> {
+    pub(crate) fn checkpoint_pause(
+        &self,
+        tx: &Transaction<'_>,
+        apps: &[&str],
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        for app in apps {
+            tx.execute(
+                "INSERT OR IGNORE INTO context_store_meta (key,value) VALUES (?1,?2)",
+                rusqlite::params![pause_key(app), at.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_pause(&self, apps: &[&str]) {
+        let paused = apps.iter().fold(0, |set, app| set | bit(app));
+        self.background.paused.fetch_or(paused, Ordering::Release);
     }
 }
 

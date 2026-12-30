@@ -4,13 +4,14 @@ use cortexkit_role_compaction::wire::Refusal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(super) const OPS: [&str; 7] = [
+pub(super) const OPS: [&str; 8] = [
     "app_move.start",
     "app_move.status",
     "app_move.look_again",
     "app_move.report",
     "app_move.settings",
     "app_move.switched",
+    "app_move.went_back",
     "app_move.give_up",
 ];
 
@@ -19,6 +20,15 @@ pub(super) const OPS: [&str; 7] = [
 pub(super) enum App {
     Opencode2,
     Pi,
+}
+
+impl App {
+    pub fn harness(self) -> &'static str {
+        match self {
+            Self::Opencode2 => "opencode2",
+            Self::Pi => "pi",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +81,8 @@ pub(super) enum Request {
     Settings(Settings),
     #[serde(rename = "app_move.switched")]
     Switched(Id),
+    #[serde(rename = "app_move.went_back")]
+    WentBack(Settings),
     #[serde(rename = "app_move.give_up")]
     GiveUp(Id),
 }
@@ -93,7 +105,7 @@ impl Request {
                 }
                 Some(start.move_id.as_str())
             }
-            Self::Settings(settings) => {
+            Self::Settings(settings) | Self::WentBack(settings) => {
                 if !apps_valid(&settings.apps) {
                     return Err(invalid());
                 }
@@ -197,6 +209,8 @@ pub(super) struct Status {
     pub started_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_back_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projects: Option<Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]

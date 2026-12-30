@@ -43,6 +43,8 @@ pub(super) struct Totals {
     #[serde(default)]
     pub removal_checked: std::collections::BTreeSet<String>,
     pub checked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_back_at_ms: Option<i64>,
     #[serde(default)]
     pub clean_look: bool,
     #[serde(default)]
@@ -64,7 +66,7 @@ impl Totals {
 
 pub(super) struct Move {
     pub id: String,
-    pub state: String,
+    state: String,
     pub step: String,
     pub apps: Vec<App>,
     pub after_switch: bool,
@@ -72,6 +74,17 @@ pub(super) struct Move {
     pub totals: Totals,
     pub problem: Option<Problem>,
     pub started: i64,
+}
+
+impl Move {
+    pub fn state(&self) -> &str {
+        // The schema still accepts only the original terminal states.
+        if self.state == "switched" && self.totals.went_back_at_ms.is_some() {
+            "went_back"
+        } else {
+            &self.state
+        }
+    }
 }
 
 pub(super) fn load(conn: &Connection, id: &str) -> rusqlite::Result<Option<Move>> {
@@ -138,6 +151,7 @@ pub(super) fn require(conn: &Connection, id: &str) -> Result<Move, Refusal> {
 
 pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
     let record = require(conn, id)?;
+    let state = record.state().to_owned();
     let (projects, chats, messages) = if record.totals.listed {
         conn.query_row(
             "SELECT count(*) FILTER (WHERE kind='project' AND state IN ('done','left')),
@@ -162,9 +176,10 @@ pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
         apps: record.apps,
         old_store: record.old.public(),
         started_at_ms: record.started,
-        step: matches!(record.state.as_str(), "running" | "failed").then_some(record.step),
-        state: record.state,
+        step: matches!(state.as_str(), "running" | "failed").then_some(record.step),
+        state,
         checked_at_ms: record.totals.switch_checked_at(),
+        went_back_at_ms: record.totals.went_back_at_ms,
         projects,
         chats,
         messages,

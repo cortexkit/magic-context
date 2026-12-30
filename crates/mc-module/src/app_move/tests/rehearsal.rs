@@ -338,7 +338,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
         let row = state::load(&state::read(&database).unwrap(), ID)
             .unwrap()
             .unwrap();
-        if row.state != "running" {
+        if row.state() != "running" {
             break;
         }
         let chat = (row.step == "chats")

@@ -101,6 +101,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     ) -> Result<QueuedSetup, ModuleError> {
         use crate::agent_data::gate::SetupMoves;
 
+        // A Setup which arrived before the pause is not proof of reconnection.
+        let after_disconnect = route.personal()
+            && self
+                .inner
+                .personal_background
+                .paused(&route.session.harness);
         let deadline = tokio::time::Instant::now() + FIRST_VIEW_SETUP_WAIT;
         let gate = self.inner.journal.gate();
         gate.check_journal(&route.session)
@@ -109,6 +115,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             request.preset = crate::catalog::Preset::Worker.as_str().to_owned();
         } else if route.personal() && preset::features(&request.preset).is_some() {
             self.hold_personal_project(&route)?;
+        }
+        if after_disconnect && preset::features(&request.preset).is_some() {
+            if let Some(db) = &self.inner.db {
+                if let Err(error) = self
+                    .inner
+                    .personal_background
+                    .setup(db, &route.session.harness)
+                {
+                    tracing::warn!(%error, "ck-mc: could not resume personal background work at Setup");
+                }
+            }
         }
         // The worker reads the move fence too late to refuse Setup. Read
         // the fence before taking the Setup lock or creating any live state.

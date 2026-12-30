@@ -86,6 +86,7 @@ pub struct Mark {
 struct Pending {
     instance: u64,
     mark: Option<Mark>,
+    admit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     generation: u64,
     queued: bool,
     running: bool,
@@ -96,6 +97,12 @@ struct Pending {
     /// The Setup's wall-clock second selects which gaps to probe.
     after_setup: Option<u64>,
     repair: Option<Gap>,
+}
+
+impl Pending {
+    fn admitted(&self) -> bool {
+        self.admit.as_ref().is_none_or(|admit| admit())
+    }
 }
 
 #[derive(Default)]
@@ -381,6 +388,12 @@ impl Background {
                             continue;
                         };
                         pending.queued = false;
+                        if !pending.admitted() {
+                            // Keep the dirty range for the next mark at Setup,
+                            // but do not spin or make an idle waiter wait for it.
+                            own.changed.notify_waiters();
+                            continue;
+                        }
                         pending.running = true;
                         (
                             pending.mark.take().expect("dirty search session"),
@@ -500,6 +513,7 @@ impl Background {
                     // A newer notice retries it; successful bounded catch-up yields
                     // to the other sessions already in the queue between batches.
                     if pending.mark.is_some()
+                        && pending.admitted()
                         && (pending.error.is_none() || pending.generation != generation)
                     {
                         pending.queued = true;
@@ -519,18 +533,30 @@ impl Background {
     }
 
     pub fn mark(&self, key: &SessionRef, mark: Mark) {
-        self.enqueue(key, mark, None);
+        self.enqueue(key, mark, false, None);
     }
 
     pub fn mark_setup(&self, key: &SessionRef, mark: Mark) {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.enqueue(key, mark, Some(seconds));
+        self.enqueue(key, mark, true, None);
     }
 
-    fn enqueue(&self, key: &SessionRef, mark: Mark, setup: Option<u64>) {
+    pub fn mark_when(
+        &self,
+        key: &SessionRef,
+        mark: Mark,
+        setup: bool,
+        admit: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.enqueue(key, mark, setup, Some(admit));
+    }
+
+    fn enqueue(
+        &self,
+        key: &SessionRef,
+        mark: Mark,
+        setup: bool,
+        admit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
         let mut state = self.shared.state.lock().unwrap();
         if !state.sessions.contains_key(key) {
             state.serial = state.serial.wrapping_add(1);
@@ -544,13 +570,19 @@ impl Background {
             );
         }
         let p = state.sessions.get_mut(key).unwrap();
-        if setup.is_some() {
-            p.after_setup = setup;
+        if setup {
+            p.after_setup = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            );
         }
+        p.admit = admit;
         merge(&mut p.mark, mark);
         p.generation += 1;
         p.error = None;
-        if !p.queued && !p.running {
+        if !p.queued && !p.running && p.admitted() {
             p.queued = true;
             if self
                 .tx

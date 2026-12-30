@@ -88,6 +88,7 @@ enum MediaTexts {
 #[derive(Clone)]
 pub struct Session {
     live_move_gate: Option<Arc<crate::agent_data::gate::Gate>>,
+    pub(crate) personal_background: Option<Arc<crate::personal::Background>>,
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,

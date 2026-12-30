@@ -28,6 +28,7 @@ impl Session {
     ) -> Self {
         Self {
             live_move_gate: None,
+            personal_background: None,
             build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,

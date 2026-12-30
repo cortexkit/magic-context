@@ -61,10 +61,10 @@ impl Engine {
             Request::LookAgain(request) => {
                 let id = request.move_id;
                 let mut record = require(&read, &id)?;
-                if record.state == "running" {
+                if record.state() == "running" {
                     return reply(&read, &id, false);
                 }
-                ready(&record.state)?;
+                ready(record.state())?;
                 let changed = source::fingerprint(&self.old)? != record.old.fingerprint;
                 if changed {
                     source::probe(&self.old, &self.db, self.free_bytes)?;
@@ -88,10 +88,10 @@ impl Engine {
             Request::Switched(request) => {
                 let id = request.move_id;
                 let record = require(&read, &id)?;
-                if record.state == "switched" {
+                if record.state() == "switched" {
                     return reply(&read, &id, false);
                 }
-                ready(&record.state)?;
+                ready(record.state())?;
                 if record.totals.switch_checked_at().is_none() {
                     return Err(Refusal::new(
                         "not_ready",
@@ -105,8 +105,8 @@ impl Engine {
                     params![id, now()]).map_err(super::database)?;
                 if updated == 0 {
                     let current = require(&conn, &id)?;
-                    if current.state != "switched" {
-                        ready(&current.state)?;
+                    if current.state() != "switched" {
+                        ready(current.state())?;
                         return Err(Refusal::new(
                             "not_ready",
                             "Check for changes before switching.",
@@ -116,14 +116,60 @@ impl Engine {
                 }
                 reply(&conn, &id, false)
             }
+            Request::WentBack(mut request) => {
+                request.apps.sort_unstable();
+                let apps: Vec<_> = request.apps.iter().map(|app| app.harness()).collect();
+                let mut conn = state::write(path).map_err(super::database)?;
+                let edit = self.background.edit();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(super::database)?;
+                let at = now();
+                if let Some(id) = &request.move_id {
+                    let mut record = require(&tx, id)?;
+                    if record.apps != request.apps {
+                        return Err(Refusal::new(
+                            "request_conflict",
+                            "This move was started for different apps.",
+                            None,
+                        ));
+                    }
+                    match record.state() {
+                        "went_back" => return reply(&tx, id, false),
+                        "switched" => (),
+                        _ => {
+                            return Err(Refusal::new(
+                                "not_switched",
+                                "The new plugin doesn't use this move's data yet.",
+                                None,
+                            ))
+                        }
+                    }
+                    record.totals.went_back_at_ms = Some(at);
+                    tx.execute(
+                        "UPDATE app_moves SET totals=?2,updated_at_ms=?3 WHERE move_id=?1",
+                        params![id, encode(&record.totals).map_err(super::database)?, at],
+                    )
+                    .map_err(super::database)?;
+                }
+                edit.checkpoint_pause(&tx, &apps, at)
+                    .map_err(super::database)?;
+                let answer = match &request.move_id {
+                    Some(id) => reply(&tx, id, false)?,
+                    None => (json!({"move": null}), false),
+                };
+                tx.commit().map_err(super::database)?;
+                edit.publish_pause(&apps);
+                Ok(answer)
+            }
             Request::GiveUp(request) => {
                 let id = request.move_id;
                 let mut record = require(&read, &id)?;
-                if record.state == "switched" {
-                    return Err(already_switched());
+                if matches!(record.state(), "switched" | "went_back") {
+                    return Err(already_switched(record.state()));
                 }
-                if record.state == "given_up"
-                    || (record.state == "running" && record.step == "removing")
+                if record.state() == "given_up"
+                    || (record.state() == "running" && record.step == "removing")
                 {
                     return reply(&read, &id, false);
                 }
@@ -159,7 +205,7 @@ impl Engine {
                     None,
                 ));
             }
-            if record.state != "failed" {
+            if record.state() != "failed" {
                 return reply(read, &id, false);
             }
             let conn = state::write(&self.db.path).map_err(super::database)?;
@@ -191,7 +237,7 @@ impl Engine {
 pub(super) fn ready(state: &str) -> Result<(), Refusal> {
     match state {
         "ready" => Ok(()),
-        "switched" => Err(already_switched()),
+        "switched" | "went_back" => Err(already_switched(state)),
         _ => Err(Refusal::new(
             "not_ready",
             "This move is not ready yet.",
@@ -200,10 +246,14 @@ pub(super) fn ready(state: &str) -> Result<(), Refusal> {
     }
 }
 
-fn already_switched() -> Refusal {
+fn already_switched(state: &str) -> Refusal {
     Refusal::new(
         "already_switched",
-        "The new plugin already uses this data, so it stays.",
+        if state == "went_back" {
+            "This move's data stays, even after going back to the old plugin."
+        } else {
+            "The new plugin already uses this data, so it stays."
+        },
         None,
     )
 }

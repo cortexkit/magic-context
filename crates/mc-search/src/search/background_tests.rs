@@ -779,6 +779,26 @@ async fn coalesced_batches_fill_the_gap_in_order_without_duplicate_fts_rows() {
 }
 
 #[tokio::test]
+async fn own_app_indexing_waits_for_the_next_admitted_setup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new(4);
+    let worker = f.worker();
+    let allowed = Arc::new(AtomicBool::new(false));
+    let gate = {
+        let allowed = allowed.clone();
+        Arc::new(move || allowed.load(Ordering::Acquire))
+    };
+    worker.mark_when(&f.key, f.client.mark(None), false, gate.clone());
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(0);
+    allowed.store(true, Ordering::Release);
+    worker.mark_when(&f.key, f.client.mark(None), true, gate);
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(4);
+}
+
+#[tokio::test]
 async fn shared_notice_entries_and_setup_window_need_no_background_runner_read() {
     let f = Fixture::new(501);
     let mut conn = Connection::open(&f.path).unwrap();

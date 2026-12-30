@@ -97,7 +97,11 @@ impl Session {
     }
 
     pub(crate) fn summary_way(&self) -> crate::personal::Way {
-        crate::personal::way(self.personal(), crate::personal::Work::Summary)
+        use crate::personal::{way, Work};
+        self.personal_background.as_ref().map_or_else(
+            || way(self.personal(), Work::Summary),
+            |background| background.way(self.personal(), &self.key.harness, Work::Summary),
+        )
     }
 
     /// A summarizer run to start now, if one is due: the session has a
@@ -1887,7 +1891,7 @@ impl Session {
         let root = self.workdir.clone();
         let live = self.live_pack_authority.clone();
         let keep = settings.keep_subagents;
-        let app = self.summary_way() == crate::personal::Way::OwnApp;
+        let app = self.personal();
         let saved = tokio::task::spawn_blocking(move || {
             saved_reply_or_payer(
                 &db, &owner, &project, root, &live, prompts, keep, payer_wake, app,

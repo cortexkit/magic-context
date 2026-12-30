@@ -143,8 +143,8 @@ fn move_folders(path: &Path, id: &str) -> Result<Vec<(String, String)>, Refusal>
     let mut conn = state::read(path).map_err(super::database)?;
     let tx = conn.transaction().map_err(super::database)?;
     let record = state::require(&tx, id)?;
-    if record.state != "switched" {
-        ready(&record.state)?;
+    if !matches!(record.state(), "switched" | "went_back") {
+        ready(record.state())?;
     }
     // Both project copies and chat-only copies can have a project receipt.
     // Take one snapshot so a concurrent second look cannot change its folders.

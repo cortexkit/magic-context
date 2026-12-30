@@ -183,6 +183,33 @@ fn personal_stamp_decodes_only_true_and_rejects_malformed_binds() {
 }
 
 #[tokio::test]
+async fn only_personal_setup_resumes_the_disconnected_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    Background::default().test_pause(&db, "opencode2");
+    let module = Module::new(
+        Runner::default(),
+        crate::pass::Settings::default(),
+        Some(db),
+        None,
+    );
+    let pause = module.personal_background();
+    let managed = route(dir.path(), "managed", false, ScopeKind::Head);
+    module.setup(managed, setup("head")).unwrap();
+    assert_eq!(
+        pause.way(true, "opencode2", Work::Summary),
+        Way::Unavailable
+    );
+    let mut pi = route(dir.path(), "pi-chat", true, ScopeKind::Head);
+    pi.session.harness = "pi".into();
+    module.setup(pi, setup("head")).unwrap();
+    assert!(pause.paused("opencode2"));
+    let personal = route(dir.path(), "personal", true, ScopeKind::Head);
+    module.setup(personal, setup("head")).unwrap();
+    assert_eq!(pause.way(true, "opencode2", Work::Summary), Way::OwnApp);
+}
+
+#[tokio::test]
 async fn personal_setup_mark_survives_restart_but_the_next_stamp_wins() {
     let dir = tempfile::tempdir().unwrap();
     let personal = route(dir.path(), "head", true, ScopeKind::Head);

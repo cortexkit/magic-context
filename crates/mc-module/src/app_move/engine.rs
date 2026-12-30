@@ -95,6 +95,7 @@ impl Unmanaged for Production {
 
 pub(crate) struct Engine {
     pub(super) db: Arc<ContextDb>,
+    pub(super) background: Arc<crate::personal::Background>,
     pub(super) old: PathBuf,
     pub(super) store: Arc<Store>,
     #[cfg(test)]
@@ -141,12 +142,10 @@ impl Engine {
         })
         .map_err(super::database)
         .ok()?;
-        Some(Arc::new(Self::new(
-            db,
-            store,
-            old,
-            Arc::new(Production(module)),
-        )))
+        let background = module.personal_background();
+        let mut engine = Self::new(db, store, old, Arc::new(Production(module)));
+        engine.background = background;
+        Some(Arc::new(engine))
     }
 
     pub(super) fn new(
@@ -155,8 +154,11 @@ impl Engine {
         old: PathBuf,
         backend: Arc<dyn Backend>,
     ) -> Self {
+        let background =
+            Arc::new(db.with_connection(|conn| crate::personal::Background::load(conn)));
         Self {
             db,
+            background,
             store,
             old,
             #[cfg(test)]
@@ -194,7 +196,7 @@ impl Engine {
                     let Some(id) = state::open_id(&conn)? else {
                         return Ok(None);
                     };
-                    Ok(state::load(&conn, &id)?.filter(|m| m.state == "running"))
+                    Ok(state::load(&conn, &id)?.filter(|m| m.state() == "running"))
                 })
             })
             .await;
@@ -462,7 +464,7 @@ impl Engine {
         let (path, id, step) = (self.db.path.clone(), record.id.clone(), record.step.clone());
         blocking(move || {
             Ok(state::load(&state::read(&path)?, &id)?
-                .is_some_and(|record| record.state == "running" && record.step == step))
+                .is_some_and(|record| record.state() == "running" && record.step == step))
         })
         .await
     }
