@@ -11,6 +11,7 @@ use std::time::Duration;
 mod reminder_followup_tests;
 
 const T0: u64 = 1_795_042_320_000;
+const FIRST_SEND_NUMBER: u64 = T0 + 1;
 const DEADLINE: u64 = T0 + 1_800_000;
 
 #[derive(Clone)]
@@ -136,6 +137,8 @@ impl Drop for Clock {
 }
 
 fn session_on(kind: Kind, status: bool) -> (Session, Client, Settings, Clock) {
+    let clock = Clock;
+    clock.set(T0);
     let (mut session, mut client, _, _, mut settings) = fixture();
     settings.clock_note = None;
     settings.keep_min_recovery_percentage = 1.0;
@@ -153,8 +156,6 @@ fn session_on(kind: Kind, status: bool) -> (Session, Client, Settings, Clock) {
         .lock()
         .unwrap()
         .push_back(Ok(json!({"capabilities": caps})));
-    let clock = Clock;
-    clock.set(T0);
     (session, client, settings, clock)
 }
 
@@ -214,14 +215,57 @@ async fn first_send(
     kind.pass(session, client, settings, true).await;
     let all = client.sent.lock().unwrap();
     assert_eq!(all.len(), 1, "first {kind:?} send: {all:?}");
-    let id = format!("{}:counter:1", kind.key());
+    let id = format!("{}:counter:{FIRST_SEND_NUMBER}", kind.key());
     assert_eq!(all[0].send_id, id);
     id
 }
 
 #[tokio::test]
+async fn successive_chats_of_one_fonso_send_distinct_reminder_ids() {
+    let (sample, _, mut route, mut request, settings) = fixture();
+    request.preset = crate::catalog::Preset::Head.as_str().into();
+    route.agent_id = Some("same-fonso".into());
+    let clock = Clock;
+    let mut sent = Vec::new();
+    for (chat, now) in [("first-chat", T0), ("second-chat", T0 + 20)] {
+        clock.set(now);
+        route.session.session = chat.into();
+        let client = Client::default();
+        let mut session = Session::new(&route, &request, sample.features, None);
+        Kind::Keep
+            .pass(&mut session, &client, &settings, true)
+            .await;
+        sent.push(Kind::Keep.sent(&client).remove(0).send_id);
+    }
+    assert_eq!(
+        sent,
+        [
+            "mc.ctx_keep:counter:1795042320001",
+            "mc.ctx_keep:counter:1795042320021"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_existing_chat_uses_the_next_saved_reminder_counter() {
+    let (mut session, client, settings, _clock) = session_on(Kind::Keep, true);
+    session.restore(crate::store::Durable {
+        reminder_counter: 41,
+        ..session.durable()
+    });
+    Kind::Keep
+        .pass(&mut session, &client, &settings, true)
+        .await;
+    assert_eq!(
+        Kind::Keep.sent(&client)[0].send_id,
+        "mc.ctx_keep:counter:42"
+    );
+}
+
+#[tokio::test]
 async fn reminder_expiry_on_each_kind() {
-    // Captured by running the same first-send inputs on the unmodified sender.
+    // The recorded request predates expiry. Its ID uses the same fixed
+    // starting clock as the test; none of the other captured fields change.
     let base = include_str!("../testdata/reminder-expiry-base-requests.jsonl");
     assert_eq!(base.lines().count(), Kind::ALL.len());
     for (kind, before_expiry) in Kind::ALL.into_iter().zip(base.lines()) {
@@ -600,6 +644,31 @@ async fn reminder_expiry_fallback_records_the_accepted_id_only() {
 }
 
 #[tokio::test]
+async fn a_terminal_send_refusal_does_not_repeat_the_keep_reminder() {
+    let kind = Kind::Keep;
+    let (mut session, client, settings, clock) = session_on(kind, true);
+    let refusal =
+        include_bytes!("../testdata/broca-replaced-outcome-v1-preview/session.send.error.json");
+    client
+        .send_refusals
+        .lock()
+        .unwrap()
+        .push_back(crate::transport::send_refusal_from_wire_for_test(refusal));
+
+    kind.pass(&mut session, &client, &settings, true).await;
+    assert!(
+        session.keep_requested,
+        "the reminder may already have arrived"
+    );
+    assert_eq!(kind.record(&session)["fate"], "delivered");
+
+    clock.set(DEADLINE + 1);
+    kind.pass(&mut session, &client, &settings, true).await;
+    assert_eq!(kind.sent(&client).len(), 1);
+    assert!(client.status_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn reminder_expiry_keep_hundred_waits_for_a_new_stay() {
     let kind = Kind::Keep;
     let (mut session, client, mut settings, clock) = session_on(kind, true);
@@ -705,7 +774,7 @@ async fn reminder_expiry_all_status_calls_share_one_budget() {
     let calls = client.status_calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
     for kind in Kind::ALL {
-        assert!(calls.contains(&format!("{}:counter:1", kind.key())));
+        assert!(calls.contains(&format!("{}:counter:{FIRST_SEND_NUMBER}", kind.key())));
         assert_eq!(kind.record(&session)["fate"], "unknown");
     }
 }

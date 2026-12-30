@@ -35,11 +35,17 @@ impl Session {
                 );
                 self.clock_note.refused = true;
             }
-            Err(error) => tracing::warn!(
-                session = %self.key.session,
-                ?error,
-                "ck-mc: session: session.send of the clock note failed"
-            ),
+            Err(error) => {
+                if error.code.as_deref() == Some(crate::client::OUTCOME_UNKNOWN) {
+                    // This note may already have arrived; wait for the next regular note.
+                    self.clock_note.last_sent_ms = Some(now_ms);
+                }
+                tracing::warn!(
+                    session = %self.key.session,
+                    ?error,
+                    "ck-mc: session: session.send of the clock note failed"
+                );
+            }
         }
     }
 

@@ -186,6 +186,8 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+const SETUP_CLOCK: u64 = 1_795_042_320_000;
+
 impl Fixture {
     async fn new(preset: &str, hold: bool) -> Self {
         Self::configured(preset, hold, None).await
@@ -232,8 +234,11 @@ impl Fixture {
         setup.statement_seq = Some(1);
         *module.inner.client.entries.lock().unwrap() = entries;
         let hold = hold.then(|| module.inner.runs.start(&route.session));
+        // Give sessions that compare saved state the same starting counter.
+        crate::wall_clock::set_test_now(Some(SETUP_CLOCK));
         module.setup(route.clone(), setup.clone()).unwrap();
         module.idle_foreground(&route.session).await.unwrap();
+        crate::wall_clock::set_test_now(None);
         let mut conditions = Conditions::new(model, 100_000, 1000, rules);
         conditions.statement_epoch = Some("epoch".into());
         Self {

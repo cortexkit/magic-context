@@ -89,7 +89,9 @@ fn clock_notes(client: &Client) -> Vec<cortexkit_role_llm_runner::delivery_order
 /// A session on a runner described by `describe`, its person's first
 /// message already in the index.
 fn session_on(describe: Value) -> (Session, Client, Route, SetupRequest, Settings) {
+    crate::clock_note::set_test_now(Some(T0));
     let (mut session, client, route, request, settings) = fixture();
+    crate::clock_note::set_test_now(None);
     client.descriptions.lock().unwrap().push_back(Ok(describe));
     let first = text(1, "m1");
     client.entries.lock().unwrap().push(first.clone());
@@ -124,7 +126,7 @@ async fn the_first_tool_turn_gets_a_clock_note_as_a_datetime_template() {
     let sent = client.sent.lock().unwrap();
     // The frozen request captured before notes had a deadline.
     let before_expiry = concat!(
-        r#"{"send_id":"mc.clock_note:counter:1","delivery":["turn_system","tool_result"],"#,
+        r#"{"send_id":"mc.clock_note:counter:1795042320001","delivery":["turn_system","tool_result"],"#,
         r#""dedupe_key":"mc.clock_note","template":{"digest":"448f2e8833f3eae08f113aff7dffb55edc15752aeba2afb7c75c0bc9c8e769c4","#,
         r#""id":"mc.clock_note.v1","slots":{"now":1795042379}}}"#,
     );
@@ -401,6 +403,34 @@ async fn a_plan_without_the_template_stops_notes_until_the_next_setup() {
     let notes = clock_notes(&client);
     assert_eq!(notes.len(), 2, "the next due turn sends again");
     assert_eq!(session.clock_note.last_sent_ms, Some(T0 + 61 * MINUTE));
+}
+
+#[tokio::test]
+async fn a_terminal_send_refusal_does_not_repeat_the_clock_note() {
+    let (mut session, client, _, _, settings) = session_on(datetime_runner());
+    let refusal =
+        include_bytes!("../../testdata/broca-replaced-outcome-v1-preview/session.send.error.json");
+    client
+        .send_refusals
+        .lock()
+        .unwrap()
+        .push_back(crate::transport::send_refusal_from_wire_for_test(refusal));
+
+    notice_of(&mut session, &client, &settings, tool_call(2), T0).await;
+    assert_eq!(session.clock_note.last_sent_ms, Some(T0));
+    assert!(session.reminder_records.is_empty());
+    notice_of(&mut session, &client, &settings, tool_call(3), T0 + MINUTE).await;
+    assert_eq!(clock_notes(&client).len(), 1);
+
+    notice_of(
+        &mut session,
+        &client,
+        &settings,
+        tool_call(4),
+        T0 + 30 * MINUTE,
+    )
+    .await;
+    assert_eq!(clock_notes(&client).len(), 2);
 }
 
 #[tokio::test]
