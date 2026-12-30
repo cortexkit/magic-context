@@ -5,7 +5,7 @@ use crate::replica::sharing::State;
 use sha2::{Digest, Sha256};
 use subc_control::{ClientControlRequest, ClientControlResponse, SupervisorHealthStatus};
 
-fn reasons_by_priority() -> [Reason; 11] {
+fn reasons_by_priority() -> [Reason; 14] {
     [
         Reason::ContextDb,
         Reason::SessionsDb,
@@ -14,6 +14,7 @@ fn reasons_by_priority() -> [Reason; 11] {
         Reason::BusUnreachable,
         Reason::EpochHold(73),
         Reason::HubHold,
+        Reason::HubSpaceFull,
         Reason::ReplicaFailure {
             kind: "round",
             error: "{operator detail}".to_owned(),
@@ -22,6 +23,8 @@ fn reasons_by_priority() -> [Reason; 11] {
         Reason::DefaultSettings,
         Reason::SnapshotStale,
         Reason::SnapshotUnavailable("replica health snapshot unavailable"),
+        Reason::HubSpaceNearLimit(96),
+        Reason::HubSpaceWarning(78),
     ]
 }
 
@@ -63,11 +66,11 @@ fn degraded_health_reports_pick_the_highest_priority_reason() {
     for (i, reason) in reasons.iter().enumerate() {
         let (status, _, summary) = outcome(std::slice::from_ref(reason));
         assert_eq!(status, HealthStatus::Degraded);
-        assert_eq!(summary.as_deref(), Some(reason.summary()));
+        assert_eq!(summary.as_deref(), Some(reason.summary().as_ref()));
         for lower in &reasons[i + 1..] {
             let (status, detail, summary) = outcome(&[lower.clone(), reason.clone()]);
             assert_eq!(status, HealthStatus::Degraded);
-            assert_eq!(summary.as_deref(), Some(reason.summary()));
+            assert_eq!(summary.as_deref(), Some(reason.summary().as_ref()));
             assert_eq!(detail, Some(format!("{lower}; {reason}")));
         }
     }

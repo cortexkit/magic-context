@@ -10,8 +10,8 @@ use tokio::time::Instant;
 
 use super::hub::{Ack, Hub, HubError, HubMessage, StreamInfo};
 use super::nats::{
-    full, next_delivery, request_fault, Delivered, Delivery, Fault, Following, HubStream, NatsHub,
-    NEXT_WAIT, PENDING_WAIT, QUIET_WAIT, SILENCE, STREAM_FULL,
+    full, next_delivery, publish_refusal, request_fault, Delivered, Delivery, Fault, Following,
+    HubStream, NatsHub, NEXT_WAIT, PENDING_WAIT, QUIET_WAIT, SILENCE, STREAM_FULL,
 };
 
 #[tokio::test]
@@ -155,6 +155,7 @@ impl HubStream for Script {
             .map(|last_seq| StreamInfo {
                 created: "2025-11-18 09:00:00.0 +00:00:00".into(),
                 last_seq,
+                space: Default::default(),
             })
     }
 
@@ -299,7 +300,7 @@ async fn a_publish_carries_the_engines_message_id_and_a_duplicate_acknowledgemen
 #[tokio::test(start_paused = true)]
 async fn a_full_stream_refuses_with_one_unchanging_error_and_other_failures_say_what_failed() {
     let script = Script::new();
-    script.answer_publish(Err(Fault::Full(
+    script.answer_publish(Err(Fault::BytesFull(
         "maximum bytes exceeded (code 503, error code 10077)".into(),
     )));
     script.answer_publish(Err(Fault::Full(
@@ -341,6 +342,22 @@ fn a_full_stream_is_known_by_the_servers_error_code() {
     // The same store error for a disk that failed is not a full stream.
     assert!(!full(&refusal(10077, "error writing to file")));
     assert!(!full(&refusal(10071, "wrong last sequence: 3")));
+
+    for (code, description, is_bytes_full) in [
+        (10077, "maximum bytes exceeded", true),
+        (10077, "maximum messages exceeded", false),
+        (10077, "error writing to file", false),
+        (10023, "insufficient resources", false),
+        (10002, "resource limits exceeded for account", false),
+        (10071, "maximum bytes exceeded", false),
+    ] {
+        let fault = publish_refusal(&refusal(code, description));
+        assert_eq!(
+            matches!(fault, Fault::BytesFull(_)),
+            is_bytes_full,
+            "{fault}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -519,10 +536,8 @@ async fn a_failed_consumer_or_a_failed_lookup_fails_the_read() {
         Err(HubError("making the memory consumer: no responders".into()))
     );
     assert_eq!(
-        hub.info().await,
-        Err(HubError(
-            "reading HUB_MEMORY's information: no responders".into()
-        ))
+        hub.info().await.unwrap_err(),
+        HubError("reading HUB_MEMORY's information: no responders".into())
     );
 }
 
@@ -639,7 +654,7 @@ async fn a_full_stream_keeps_the_outbox_row_waiting_until_it_has_room() {
         .unwrap()
     });
     let script = Script::new();
-    script.answer_publish(Err(Fault::Full("maximum bytes exceeded".into())));
+    script.answer_publish(Err(Fault::BytesFull("maximum bytes exceeded".into())));
     script.answer_publish(Ok(Ack {
         seq: 1,
         duplicate: false,

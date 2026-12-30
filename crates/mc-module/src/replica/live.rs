@@ -436,7 +436,10 @@ struct Reporter {
 impl Reporter {
     fn new(#[cfg(feature = "memory-replica")] health: Arc<super::health::Health>) -> Self {
         #[cfg(feature = "memory-replica")]
-        health.set_failure(None);
+        {
+            health.set_failure(None);
+            health.set_space_full(false);
+        }
         Self {
             phase: Phase::Starting,
             failing: None,
@@ -578,6 +581,7 @@ impl Drop for Reporter {
         // The module keeps health after the task exits, but a failure
         // belongs only to the run that observed it.
         self.health.set_failure(None);
+        self.health.set_space_full(false);
     }
 }
 
@@ -729,7 +733,10 @@ impl Live {
                 Err(refusal) => return Some(refusal),
             };
             report.connected();
-            let hub = Arc::new(NatsHub::new(stream.stream));
+            let hub = NatsHub::new(stream.stream);
+            #[cfg(feature = "memory-replica")]
+            let hub = hub.with_health(Arc::clone(&self.health));
+            let hub = Arc::new(hub);
             let replica = Replica::new(
                 Arc::clone(&self.db),
                 Arc::clone(&hub) as Arc<dyn Hub>,
@@ -737,16 +744,24 @@ impl Live {
                 box_id.to_owned(),
             )
             .with_epochs(Arc::clone(&self.epochs));
-            let ended = self
-                .rounds(
-                    &replica,
-                    (&hub, stream.hub_id.as_deref()),
-                    report,
-                    upkeep,
-                    &mut changes,
-                    stop,
-                )
-                .await;
+            let rounds = self.rounds(
+                &replica,
+                (&hub, stream.hub_id.as_deref()),
+                report,
+                upkeep,
+                &mut changes,
+                stop,
+            );
+            // Never wait on an optional sample to finish a round or leave
+            // this connection. The sampler has no timer of its own.
+            #[cfg(feature = "memory-replica")]
+            let ended = tokio::select! {
+                biased;
+                ended = rounds => ended,
+                never = hub.sample_space() => match never {},
+            };
+            #[cfg(not(feature = "memory-replica"))]
+            let ended = rounds.await;
             hub.close().await;
             match ended {
                 Ended::Stopped => return None,

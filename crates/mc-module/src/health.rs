@@ -1,6 +1,6 @@
 //! The daemon's health report reads only state already held by this process.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde_json::json;
 use subc_client_rs::{HealthReport, HealthStatus};
@@ -20,6 +20,13 @@ pub(crate) mod summaries {
     pub(crate) const HUB_HOLD: &str = include_str!("health-summary/hub-hold.txt");
     #[cfg(any(feature = "memory-replica", test))]
     pub(crate) const REPLICA_FAILURE: &str = include_str!("health-summary/replica-failure.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const HUB_SPACE_FULL: &str = include_str!("health-summary/hub-space-full.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const HUB_SPACE_NEAR_LIMIT: &str =
+        include_str!("health-summary/hub-space-near-limit.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const HUB_SPACE_WARNING: &str = include_str!("health-summary/hub-space-warning.txt");
     #[cfg(any(feature = "managed-settings", test))]
     pub(crate) const DEFAULT_SETTINGS: &str = include_str!("health-summary/default-settings.txt");
     #[cfg(any(feature = "memory-replica", test))]
@@ -42,6 +49,8 @@ enum Reason {
     #[cfg(any(feature = "memory-replica", test))]
     HubHold,
     #[cfg(any(feature = "memory-replica", test))]
+    HubSpaceFull,
+    #[cfg(any(feature = "memory-replica", test))]
     ReplicaFailure {
         kind: &'static str,
         error: String,
@@ -53,10 +62,14 @@ enum Reason {
     SnapshotStale,
     #[cfg(any(feature = "memory-replica", test))]
     SnapshotUnavailable(&'static str),
+    #[cfg(any(feature = "memory-replica", test))]
+    HubSpaceNearLimit(u128),
+    #[cfg(any(feature = "memory-replica", test))]
+    HubSpaceWarning(u128),
 }
 
 impl Reason {
-    fn summary(&self) -> &'static str {
+    fn summary(&self) -> Cow<'static, str> {
         let text = match self {
             Self::ContextDb => summaries::CONTEXT_DB,
             Self::SessionsDb => summaries::SESSIONS_DB,
@@ -69,13 +82,27 @@ impl Reason {
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubHold => summaries::HUB_HOLD,
             #[cfg(any(feature = "memory-replica", test))]
+            Self::HubSpaceFull => summaries::HUB_SPACE_FULL,
+            #[cfg(any(feature = "memory-replica", test))]
             Self::ReplicaFailure { .. } => summaries::REPLICA_FAILURE,
             #[cfg(any(feature = "managed-settings", test))]
             Self::DefaultSettings => summaries::DEFAULT_SETTINGS,
             #[cfg(any(feature = "memory-replica", test))]
             Self::SnapshotStale | Self::SnapshotUnavailable(_) => summaries::SNAPSHOT,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::HubSpaceNearLimit(percent) | Self::HubSpaceWarning(percent) => {
+                let template = if matches!(self, Self::HubSpaceNearLimit(_)) {
+                    summaries::HUB_SPACE_NEAR_LIMIT
+                } else {
+                    summaries::HUB_SPACE_WARNING
+                };
+                return template
+                    .trim_end()
+                    .replace("{percent}", &percent.to_string())
+                    .into();
+            }
         };
-        text.strip_suffix('\n').unwrap_or(text)
+        text.strip_suffix('\n').unwrap_or(text).into()
     }
 }
 
@@ -98,6 +125,12 @@ impl fmt::Display for Reason {
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubHold => {
                 out.write_str("replica memory sharing held for the hub state for over an hour")
+            }
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::HubSpaceFull => out.write_str("the hub refused a change at the memory stream's byte limit"),
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::HubSpaceNearLimit(percent) | Self::HubSpaceWarning(percent) => {
+                write!(out, "the hub's memory stream is at {percent}% of its byte limit")
             }
             #[cfg(any(feature = "memory-replica", test))]
             Self::ReplicaFailure {
@@ -200,6 +233,7 @@ impl Health {
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
             metrics["replica_failing_seconds"] =
                 json!(replica_failing_seconds(health, &mut reasons));
+            replica_hub_space(health, self.sharing, &mut metrics, &mut reasons);
             metrics["replica_epoch_holds"] = metrics["replica"]["epoch_holds"]["count"].clone();
             let auth_rejects = metrics["replica"]["auth_reject_count"].clone();
             let show_auth_rejects = auth_rejects.as_u64().unwrap_or_default() > 0;
@@ -311,7 +345,7 @@ fn outcome(reasons: &[Reason]) -> (HealthStatus, Option<String>, Option<String>)
     (
         HealthStatus::Degraded,
         Some(detail.join("; ")),
-        Some(first.summary().to_owned()),
+        Some(first.summary().into_owned()),
     )
 }
 
@@ -333,6 +367,42 @@ fn replica_failing_seconds(
         });
     }
     age.as_secs()
+}
+
+#[cfg(feature = "memory-replica")]
+fn replica_hub_space(
+    health: Option<&crate::replica::health::Health>,
+    sharing: crate::replica::sharing::State,
+    metrics: &mut serde_json::Value,
+    reasons: &mut Vec<Reason>,
+) {
+    use crate::replica::sharing::State;
+
+    let health = health.filter(|_| sharing != State::Disabled);
+    let sample = health.and_then(crate::replica::health::Health::space);
+    metrics["replica_hub_used_bytes"] = json!(sample.map(|sample| sample.space.used_bytes));
+    metrics["replica_hub_limit_bytes"] = json!(sample.and_then(|sample| sample.space.limit_bytes));
+    metrics["replica_hub_space_sample_age_seconds"] =
+        json!(sample.map(|sample| sample.at.elapsed().as_secs()));
+
+    let Some(health) = health.filter(|health| {
+        sharing == State::On && health.hub_hold_age().is_none() && health.join_hold_count() == 0
+    }) else {
+        return;
+    };
+    if health.space_full() {
+        reasons.push(Reason::HubSpaceFull);
+    } else if let Some(space) = sample.map(|sample| sample.space) {
+        if let Some(limit) = space.limit_bytes {
+            // Use integer division to round down without overflowing large byte counts.
+            let percent = u128::from(space.used_bytes) * 100 / u128::from(limit.get());
+            match percent {
+                95.. => reasons.push(Reason::HubSpaceNearLimit(percent)),
+                75.. => reasons.push(Reason::HubSpaceWarning(percent)),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(feature = "memory-replica")]

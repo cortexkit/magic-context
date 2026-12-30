@@ -169,6 +169,7 @@ A project's or a workspace's settings cover only part of the keys, and cannot wi
 
 - Summaries are written by a model and can be wrong or incomplete. The original messages are kept, and the agent can read them again.
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
+- `ck health` warns when shared memories have used three quarters of the hub's space and again at 95%. If the hub fills up, changes to memories no longer reach your other computers.
 - Deleting a memory in the Alfonso app is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
 

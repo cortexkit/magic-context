@@ -1,5 +1,6 @@
 //! Replica state for the daemon's memory-only health hook.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use tokio::time::Instant;
 
 use crate::context_db::ContextDb;
 
+use super::hub::StreamSpace;
 use super::hub_gate::HubGate;
 
 /// The replica loop samples the store at its existing wakeups. Only one
@@ -17,7 +19,15 @@ pub(crate) struct Health {
     pub(crate) started: Instant,
     sample: Mutex<Option<Sample>>,
     failure: Mutex<Option<Failure>>,
+    space: Mutex<Option<SpaceSample>>,
+    space_full: AtomicBool,
     gate: Arc<HubGate>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SpaceSample {
+    pub(crate) at: Instant,
+    pub(crate) space: StreamSpace,
 }
 
 #[derive(Clone)]
@@ -60,8 +70,29 @@ impl Health {
             started: Instant::now(),
             sample: Mutex::new(None),
             failure: Mutex::new(None),
+            space: Mutex::new(None),
+            space_full: AtomicBool::new(false),
             gate,
         }
+    }
+
+    pub(super) fn record_space(&self, space: StreamSpace) {
+        *self.space.lock().unwrap_or_else(PoisonError::into_inner) = Some(SpaceSample {
+            at: Instant::now(),
+            space,
+        });
+    }
+
+    pub(crate) fn space(&self) -> Option<SpaceSample> {
+        *self.space.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn set_space_full(&self, full: bool) {
+        self.space_full.store(full, Ordering::Relaxed);
+    }
+
+    pub(crate) fn space_full(&self) -> bool {
+        self.space_full.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_failure(&self, failure: Option<Failure>) {

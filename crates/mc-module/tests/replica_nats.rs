@@ -385,8 +385,12 @@ async fn a_full_stream_is_read_as_full_and_a_message_it_holds_is_still_acknowled
         }
     };
     assert!(stored > 0);
-    assert!(matches!(refusal, Fault::Full(_)), "{refusal:?}");
+    assert!(matches!(refusal, Fault::BytesFull(_)), "{refusal:?}");
     let hub = NatsHub::new(Arc::new(stream));
+    let info = hub.info().await.unwrap();
+    assert_eq!(info.last_seq, stored);
+    assert_eq!(info.space.limit_bytes.map(|limit| limit.get()), Some(4096));
+    assert!((stored * 512..=4096).contains(&info.space.used_bytes));
     assert_eq!(
         hub.publish(subject, "s.o999@1", vec![b'x'; 512]).await,
         Err(HubError(STREAM_FULL.into()))

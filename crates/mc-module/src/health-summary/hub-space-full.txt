@@ -1,0 +1,1 @@
+Changes to memories no longer reach your other computers, because the hub's space for shared memories is full.
