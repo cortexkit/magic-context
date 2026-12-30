@@ -16,6 +16,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+async-nats = { version = "0.50", default-features = false, features = ["nkeys"] }
 base64 = "0.22"
 mc-share = { workspace = true, features = ["test-support"] }
 nkeys = "0.4"
