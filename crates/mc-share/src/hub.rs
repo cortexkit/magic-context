@@ -10,7 +10,9 @@ use std::future::Future;
 pub enum Unavailable {
     /// The request had no usable answer and may have taken effect already.
     NoAnswer,
-    /// The session ended. This request did not take effect after it ended.
+    /// The session is over: its connection ended, or the hub was restarted or
+    /// put back. A request that hadn't left will not be sent on another
+    /// connection; one that had left may have taken effect before.
     SessionOver,
 }
 
