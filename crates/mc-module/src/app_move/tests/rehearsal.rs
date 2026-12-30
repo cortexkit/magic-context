@@ -299,12 +299,18 @@ impl Drop for Printed {
 /// What a person changes in the old plugin after going back to it, written to
 /// the private copy: a new note, a reworded memory, and nothing else.
 fn use_the_old_plugin(old: &Path) -> rusqlite::Result<()> {
+    // The old store's triggers refuse writes to projects that its experimental
+    // Rust mode manages, unless the writer says so, as that mode does.
     Connection::open(old)?.execute_batch(
-        "INSERT INTO notes(session_id,harness,type,content,created_at,updated_at,status)
+        "BEGIN IMMEDIATE;
+         UPDATE context_privilege_state SET enabled=1 WHERE id=1;
+         INSERT INTO notes(session_id,harness,type,content,created_at,updated_at,status)
             SELECT session_id,harness,'session','Written after the way back',created_at+1,created_at+1,'active'
             FROM notes WHERE type='session' ORDER BY id DESC LIMIT 1;
          UPDATE memories SET content=content||' (reworded after the way back)',updated_at=updated_at+1
-            WHERE id=(SELECT max(id) FROM memories WHERE status='active');",
+            WHERE id=(SELECT max(id) FROM memories WHERE status='active');
+         UPDATE context_privilege_state SET enabled=0 WHERE id=1;
+         COMMIT;",
     )
 }
 
