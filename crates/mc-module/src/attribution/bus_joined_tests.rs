@@ -102,6 +102,7 @@ async fn a_fact_goes_on_the_bus_with_its_body_right_after_its_commit() {
     let attribution = Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     };
     attribution.record(&child("a"));
     let (subject, headers, body) = handled_fact(&bus, &mut attempts).await;

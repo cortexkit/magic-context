@@ -187,6 +187,31 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
     }
 }
 
+#[test]
+fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
+    use mc_db::startup_error::{StartupError, StoreFile};
+
+    for store in [StoreFile::Context, StoreFile::Sessions] {
+        let f = Fixture::new();
+        fs::write(f.dir().join(store.name()), b"not SQLite").unwrap();
+        let entry = FolderEntry::new("magic-context/store", "store");
+        Restored::write(f.dir(), &Handoff::new(MODULE, vec![entry]), 1).unwrap();
+        let result = super::startup::finish_at(
+            Restored::take(f.dir()).unwrap().unwrap(),
+            &f.context(),
+            || Ok(f.sessions()),
+            || NOW,
+            |_| panic!("a damaged restore was opened for writing"),
+            || false,
+            &Default::default(),
+        );
+        assert!(
+            matches!(result, Err(StartupError::Damaged(damage, _)) if damage.store == store && damage.code == rusqlite::ffi::SQLITE_NOTADB)
+        );
+        f.refused(STORE_UNREADABLE);
+    }
+}
+
 fn seed_night(conn: &Connection) {
     conn.execute_batch(
         r#"INSERT INTO dream_schedules (level, owner_id, task, schedule, next_due_at) VALUES

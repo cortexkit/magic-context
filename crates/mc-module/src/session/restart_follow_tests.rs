@@ -1365,7 +1365,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             failed_parts, keep_requested, pending_keep, pending_keep_after, handled_keep_call,
             seq, summaries, summaries_unread, damaged_summaries_from, reverted_summaries, revert_delete_failed, baseline, summarizing, open_refusal,
             refusal_unjudged, refusal_summary_due,
-            following_restart, saved_turn_two_asked, stretch_check_pending, pending_publication, account_wait,
+            following_restart, saved_turn_two_asked, stretch_check_pending, pending_publication, summary_input_deleted, account_wait,
             routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,
             agent_id, setup_scope, chat_scope, chat_unscoped, scope_was_saved, next_baseline, next_flush, caveman, next_caveman, next_covered,
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,

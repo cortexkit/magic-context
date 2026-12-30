@@ -2496,7 +2496,9 @@ fn thalamus_length_refusal_v1_rides_get_a_view() {
 /// up under a statement epoch, whose runner applies the view a notice built
 /// and handed over: a session with nothing in flight.
 async fn settled(dir: &mut ScratchDir) -> (Session, Client, crate::app_read::AppRead, Settings) {
+    crate::wall_clock::set_test_now(Some(1_795_042_320_000));
     let (mut session, client, route, mut setup, settings) = fixture();
+    crate::wall_clock::set_test_now(None);
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(

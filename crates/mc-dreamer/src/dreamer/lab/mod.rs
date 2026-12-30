@@ -605,6 +605,7 @@ impl Lab {
             attribution: Some(Attribution {
                 db: attribution_db,
                 purpose: &purpose,
+                deletion_fence: None,
             }),
         };
         observed.worker_scope = worker_scope.clone().map(WorkerScopeGuard);

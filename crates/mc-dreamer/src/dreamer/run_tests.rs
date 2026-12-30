@@ -1239,6 +1239,7 @@ async fn every_dreamer_child_is_attributed_to_its_task_and_project() {
     job.attribution = Some(crate::attribution::Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     });
     let client = Client::new(
         &["p/a", "p/b"],
@@ -1282,6 +1283,7 @@ async fn workspace_task_has_no_named_payer_even_in_a_project_folder() {
     job.attribution = Some(crate::attribution::Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     });
     let client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
     run(&client, &job, &Task { fits: true }).await.unwrap();

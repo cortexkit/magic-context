@@ -32,6 +32,7 @@ pub struct Request<'a> {
     pub stretch: &'a HistoryStretch,
     /// Exact writer input for this row's fingerprint.
     pub input: &'a str,
+    pub deletion_fence: Option<&'a mc_db::side_chats::Fence>,
 }
 
 #[derive(Debug)]
@@ -39,6 +40,7 @@ pub struct Text {
     pub forms: Forms,
     pub form_tokens: [Option<u64>; 4],
     pub model: String,
+    pub child: Option<Box<SessionRef>>,
 }
 
 #[derive(Debug)]
@@ -131,6 +133,18 @@ async fn write<C: RunnerClient + Router>(
     telemetry: Option<&Record>,
 ) -> WriteOutcome {
     let deadline = Instant::now() + RUN_TIMEOUT;
+    let captured;
+    let deletion_fence = match job.deletion_fence {
+        Some(fence) => fence,
+        None => {
+            let Ok(fence) = crate::summary::run::summary_deletion_fence(db, job.owner, job.project)
+            else {
+                return WriteOutcome::NotAnAttempt;
+            };
+            captured = fence;
+            &captured
+        }
+    };
     if let Some(record) = telemetry {
         record.chunk(
             job.stretch.first_message as u64,
@@ -241,6 +255,7 @@ async fn write<C: RunnerClient + Router>(
                 attribution: Some(Attribution {
                     db,
                     purpose: &purpose,
+                    deletion_fence: Some(deletion_fence),
                 }),
             },
         };
@@ -263,6 +278,19 @@ async fn write<C: RunnerClient + Router>(
         };
         let (raw, child) = match initial {
             Ok(reply) => reply,
+            Err(Failure::Stopped(error))
+                if matches!(*error, crate::summary::run::SummaryError::InputDeleted) =>
+            {
+                settle_route(
+                    client,
+                    &answer.decision_id,
+                    deadline,
+                    Outcome::Cancelled,
+                    &usage,
+                )
+                .await;
+                return WriteOutcome::NotAnAttempt;
+            }
             Err(Failure::Payer(exit)) => return payer_outcome(job, &exit, false),
             Err(failure) => {
                 let placement_hold = if app.is_none() {
@@ -401,6 +429,22 @@ async fn write<C: RunnerClient + Router>(
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .map(String::as_str);
+                if matches!(
+                    &rewritten,
+                    Some(Err(CallError::Summary(
+                        crate::summary::run::SummaryError::InputDeleted
+                    )))
+                ) {
+                    settle_route(
+                        client,
+                        &answer.decision_id,
+                        deadline,
+                        Outcome::Cancelled,
+                        &usage,
+                    )
+                    .await;
+                    return WriteOutcome::NotAnAttempt;
+                }
                 let forms = initial.finish(text).map_err(|_| {
                     if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
                         Ending::Stopped
@@ -466,6 +510,7 @@ async fn write<C: RunnerClient + Router>(
                     forms,
                     form_tokens,
                     model: route,
+                    child: Some(Box::new(child.session.clone())),
                 });
             }
             Err(end) => {
@@ -527,7 +572,6 @@ async fn shorten<C: RunnerClient>(
     let how = Model {
         continuation: true,
         creates_child: false,
-        attribution: None,
         send: SendKind::StretchShorten,
         ..*first
     };

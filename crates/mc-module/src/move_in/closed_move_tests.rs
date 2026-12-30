@@ -762,8 +762,16 @@ fn closed_move_refuses_a_destination_with_no_live_entry() {
 #[test]
 fn closed_move_keeps_stored_messages_and_moves_back_under_a_fresh_name() {
     let fixture = ClosedFixture::new(6, 2, 3, 2);
+    let source = SessionRef::new(RUNNER, FROM, SOURCE);
+    let mut source_state = fixture.store.load(&source).unwrap();
+    let last_source_send = 1_795_042_320_100;
+    source_state.reminder_counter = last_source_send;
+    fixture.store.save(&source, &source_state).unwrap();
     let before = fixture.payloads(SOURCE, SOURCE, 2);
-    let list = parse(&list_json(6, 2, 2));
+    let switched_at = 1_795_042_320_000_u64;
+    let mut list = list_json(6, 2, 2);
+    list["now"] = json!(switched_at);
+    let list = parse(&list);
     let checked = fixture.check(&list, RUNNER);
     assert!(checked.details.is_empty(), "{:?}", checked.details);
     let moved = fixture.run(&list, RUNNER).unwrap();
@@ -775,10 +783,15 @@ fn closed_move_keeps_stored_messages_and_moves_back_under_a_fresh_name() {
     // At the second freeze the destination runner has reported applying its
     // first view. Until it reports that version the mover cannot accept it.
     let mut state = fixture.store.load(&list.session).unwrap();
+    assert_eq!(state.reminder_counter, last_source_send + 1);
+    // The destination has sent a reminder since the move to it.
+    let last_target_send = state.reminder_counter + 1;
+    state.reminder_counter = last_target_send;
     state.newest_applied = moved.view.version;
     fixture.store.save(&list.session, &state).unwrap();
 
     let mut back = list_json(6, 2, 3);
+    back["now"] = json!(switched_at + 1);
     back["view"] = json!(moved.view);
     back["source_harness"] = json!(TO);
     back["source_session"] = json!(TARGET);
@@ -788,9 +801,14 @@ fn closed_move_keeps_stored_messages_and_moves_back_under_a_fresh_name() {
         .unwrap_err();
     assert!(refused.starts_with("session_already_moved:"), "{refused}");
     back["session"]["session"] = json!("fresh-source");
-    let back = fixture.run(&parse(&back), &list.session.runner).unwrap();
-    assert_eq!(back.tag_checkpoint, moved.tag_checkpoint);
-    assert_eq!(back.view.edits, moved.view.edits);
+    let back = parse(&back);
+    let joined = fixture.run(&back, &list.session.runner).unwrap();
+    assert_eq!(joined.tag_checkpoint, moved.tag_checkpoint);
+    assert_eq!(joined.view.edits, moved.view.edits);
+    assert_eq!(
+        fixture.store.load(&back.session).unwrap().reminder_counter,
+        last_target_send + 1
+    );
     assert_eq!(fixture.payloads(SOURCE, "fresh-source", 2), before);
 }
 

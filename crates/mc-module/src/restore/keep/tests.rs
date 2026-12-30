@@ -978,7 +978,10 @@ async fn a_backup_of_another_computer_than_the_confirmed_one_is_refused() {
             continue;
         }
         let error = opened.err().unwrap();
-        assert!(error.contains("folder_unreadable"), "{case}: {error}");
+        assert!(
+            error.to_string().contains("folder_unreadable"),
+            "{case}: {error}"
+        );
         assert!(
             matches!(
                 Restored::status(&f.backup).unwrap(),
@@ -1213,7 +1216,10 @@ fn a_stopped_restore_is_not_refused_and_goes_on_at_the_next_start() {
                 assert_eq!(chats, BTreeSet::from([0, 1, 2]));
                 return;
             }
-            Err(error) => assert!(error.contains("the next start can continue"), "{error}"),
+            Err(error) => assert!(
+                error.to_string().contains("the next start can continue"),
+                "{error}"
+            ),
         }
         assert!(matches!(
             Restored::status(&f.backup).unwrap(),

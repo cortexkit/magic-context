@@ -10,7 +10,7 @@
 //!   stores a message id once (a retry of an unconfirmed publish is
 //!   recognised as the same message);
 //! - the stored messages after a sequence, in stream order;
-//! - the stream's last sequence and its creation time ([`StreamInfo`]): the
+//! - the stream's last sequence, creation time and size ([`StreamInfo`]): the
 //!   last sequence tells a joining computer when it has read everyone else's
 //!   history, and the creation time which stream a stored position belongs
 //!   to, since a stream made anew starts at sequence 1 again;
@@ -21,6 +21,8 @@
 //!   acknowledgement);
 //! - whether a read starts a new consumer, so the engine checks first that
 //!   its position still belongs to the stream ([`Hub::starts_consumer`]).
+
+use std::num::NonZeroU64;
 
 use async_trait::async_trait;
 
@@ -41,13 +43,19 @@ pub struct Ack {
     pub duplicate: bool,
 }
 
-/// What the stream says of itself: the sequence of its newest message (0
-/// when it is empty), and when it was made, in a form compared only for
-/// equality. A stream made again has another creation time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the stream says of itself. A stream made again has another creation
+/// time. Its newest sequence (0 when empty) and space can change in place.
+#[derive(Clone, Debug)]
 pub struct StreamInfo {
     pub created: String,
     pub last_seq: u64,
+    pub space: StreamSpace,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamSpace {
+    pub used_bytes: u64,
+    pub limit_bytes: Option<NonZeroU64>,
 }
 
 /// The hub could not be reached, or refused. A publish that ends this way
@@ -74,7 +82,7 @@ pub trait Hub: Send + Sync {
     /// Up to `max` stored messages with a sequence above `after`, in order.
     async fn fetch(&self, after: u64, max: usize) -> Result<Vec<HubMessage>, HubError>;
 
-    /// The newest stored sequence and when the stream was made.
+    /// The newest stored sequence, when the stream was made, and its size.
     async fn info(&self) -> Result<StreamInfo, HubError>;
 
     /// The message stored at `seq`; `None` when the stream holds none
@@ -289,6 +297,7 @@ impl Hub for InMemoryHub {
         Ok(StreamInfo {
             created: self.created.clone(),
             last_seq: self.state().last,
+            space: StreamSpace::default(),
         })
     }
 

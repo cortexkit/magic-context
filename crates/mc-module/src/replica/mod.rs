@@ -6,7 +6,8 @@
 //! through one stream on the user's hub, `HUB_MEMORY` ([`hub`]):
 //! - **Capture** happens in the store ([`schema`]): triggers on each
 //!   replicated table write an outbox row for each changed row and raise
-//!   its revision once per change, whichever of the many writers changed it.
+//!   its revision when needed. A person's write reserves a bigger step so it
+//!   beats concurrent ordinary writes without a different comparison.
 //! - **Publish** ([`publish`]) drains the outbox in batches. Each message is
 //!   a full snapshot of the row ([`snapshot`]), sealed by the vault under
 //!   the fleet epoch key ([`seal`]), and sent with the message id

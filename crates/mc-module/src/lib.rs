@@ -85,6 +85,7 @@ pub use mc_ports::client;
 pub use mc_ports::clock_note;
 pub use mc_ports::config;
 pub mod context_read;
+pub mod damaged_store;
 pub use mc_base::count;
 pub use mc_db::context_store_startup;
 mod diagnostics_findings;

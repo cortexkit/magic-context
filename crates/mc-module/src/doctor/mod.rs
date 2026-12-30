@@ -149,6 +149,18 @@ fn check_at(home: &Path, budget: &Budget, unix_ms: i64) -> Vec<Finding> {
     };
     let mut findings = Vec::new();
     let store_scan = stores::check(&data, unix_ms, budget, &mut findings);
+    if stores::old_database_is_unreadable(&data) {
+        findings.push(finding(
+            "old_database.unreadable",
+            Severity::Warning,
+            "The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. Magic Context works without it.",
+            vec![path_evidence(
+                "path",
+                &data,
+                Path::new(crate::storage_paths::PREVIOUS_CONTEXT_DB),
+            )],
+        ));
+    }
     let mut incomplete = store_scan.evidence();
     scan_walks(&data, budget, &mut findings, &mut incomplete);
     if !incomplete.is_empty() {

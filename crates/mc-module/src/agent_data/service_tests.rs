@@ -622,7 +622,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
     ]);
     let written = format!(
         "mc-agent-data-session/1+context.db/{}",
-        crate::context_db::SCHEMA_VERSION
+        super::formats::WIRE_SCHEMA_VERSION
     );
     // Earlier archive formats still install: neither the word indexes nor
     // the replica outbox and its triggers travel with a chat.

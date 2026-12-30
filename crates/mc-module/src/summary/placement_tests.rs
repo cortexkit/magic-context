@@ -886,6 +886,7 @@ async fn super_summary_replays_stop_charge_no_attempt_and_hold_next_write() {
                 keep_subagents: false,
                 stretch: &sent,
                 input: "summary forms input",
+                deletion_fence: None,
             };
             let finished = stretch_child::run(&client, &db, &request, None).await;
             let stretch_child::FinishedWrite { outcome, .. } = finished;

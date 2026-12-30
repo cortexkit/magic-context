@@ -126,6 +126,7 @@ pub fn check_rollback_on_a_copy(path: &Path) -> Result<(), String> {
         .unwrap()
         .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
         .unwrap();
+    super::rewind_126_for_tests(&copy);
     super::app_move_125::rollback_context_125(&copy)?;
     super::attempt_indexes_124::rollback_context_124(&copy)?;
     super::summary_search_123::rollback_context_123(&copy)?;
@@ -146,8 +147,8 @@ mod tests {
     fn migration_120_refuses_every_in_flight_state_and_reupgrade_expires_completed_reviews() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
-        let db = ContextDb::create(&path).unwrap();
-        db.with_connection(|conn| conn.execute_batch(
+        let db = super::super::app_move_125::create_125_for_tests(&path);
+        db.execute_batch(
             "INSERT INTO project_removal_chats VALUES ('chat','issuer','session','started');
              INSERT INTO project_removal_groups (removal_id,computer,group_id,scope,state) VALUES
                 ('working','issuer','local','this_computer','deleting'),
@@ -156,7 +157,7 @@ mod tests {
                 VALUES ('send','issuer','global','primer','digest','subject','pending');
              INSERT INTO project_removal_reviews (review_digest,project_id,expires_at_ms,groups_json,computer)
                 VALUES ('digest','pj-test',1234,'[]','issuer');",
-        )).unwrap();
+        ).unwrap();
         drop(db);
         crate::context_db::rollback_context_125(&path).unwrap();
         crate::context_db::rollback_context_124(&path).unwrap();
@@ -181,6 +182,7 @@ mod tests {
         })
         .unwrap();
         drop(db);
+        crate::context_migrations::rewind_126_for_tests(&path);
         crate::context_db::rollback_context_125(&path).unwrap();
         crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();

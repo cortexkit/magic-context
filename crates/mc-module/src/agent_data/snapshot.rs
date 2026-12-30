@@ -373,7 +373,11 @@ pub(super) fn read_checked(
     let numbers = (version >= moved_numbers::SINCE).then_some(owners);
     let rows = checked_rows(&tx, &session.harness, &session.session, numbers)?;
     tx.finish().map_err(|error| error.to_string())?;
-    Ok(encode(session, version, &rows))
+    Ok(encode(
+        session,
+        super::formats::wire_version_for_store(version),
+        &rows,
+    ))
 }
 
 /// Encode rows read for `session` at schema `version`, without the tables

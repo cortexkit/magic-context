@@ -157,6 +157,14 @@ async fn a_wrapup_waiting_on_its_retry_timer_does_nothing_once_its_agent_is_reti
     assert!(stored_state(&f).is_none());
     assert!(f.store.load(f.key()).is_none());
     assert_eq!(rows_naming(&sessions_path, &session), []);
-    assert_eq!(rows_naming(&f.db, &session), []);
+    // What stays has to outlive the chat: its side chat still waits to be
+    // deleted at the runner, and the mark stops a result that comes late.
+    assert_eq!(
+        rows_naming(&f.db, &session),
+        [
+            ("side_chat_releases".to_owned(), 1),
+            ("side_chat_deletion_generations".to_owned(), 1)
+        ]
+    );
     assert!(!contains(&file_bytes(&sessions_path), window));
 }

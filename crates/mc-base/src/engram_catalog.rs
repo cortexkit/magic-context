@@ -55,7 +55,6 @@ enum Class {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Mechanism {
-    WholeDb,
     PageDb,
     Filetree,
 }
@@ -63,9 +62,6 @@ enum Mechanism {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum WriterInteraction {
-    /// Engram copies the database through SQLite's backup API while ck-mc keeps
-    /// writing; this never takes the writer lock.
-    BackupApiLive,
     /// Engram holds a read transaction while it reads pages; the host keeps
     /// writing under WAL, and checkpoints wait until the read ends.
     ReadTransactionLive,
@@ -134,21 +130,26 @@ const CONTEXT_DB_EXCLUDED_TABLES: &[&str] = &["lkg_slots", "lkg_slot_chunks"];
 const ENTRIES: &[Entry] = &[
     // ── Portable: what a user would lose on a new machine ──────────────────
     Entry {
+        entry_id: "magic-context/sessions-store",
+        class: Class::Portable,
+        // Engram copies databases in the order of this list. A chat's state
+        // names the summaries it shows, and those are in mc.db, so mc.db has
+        // to be copied after this one.
+        // Only changed pages go up. Capturing the whole file sent nearly all
+        // of it again every day, because a day's writes are spread over it.
+        mechanism: Mechanism::PageDb,
+        path: "sessions.db",
+        writer_interaction: Some(WriterInteraction::ReadTransactionLive),
+        exclude_tables: None,
+        reason: None,
+    },
+    Entry {
         entry_id: "magic-context/context-db",
         class: Class::Portable,
         mechanism: Mechanism::PageDb,
         path: crate::storage_paths::CONTEXT_DB,
         writer_interaction: Some(WriterInteraction::ReadTransactionLive),
         exclude_tables: Some(CONTEXT_DB_EXCLUDED_TABLES),
-        reason: None,
-    },
-    Entry {
-        entry_id: "magic-context/sessions-store",
-        class: Class::Portable,
-        mechanism: Mechanism::WholeDb,
-        path: "sessions.db",
-        writer_interaction: Some(WriterInteraction::BackupApiLive),
-        exclude_tables: None,
         reason: None,
     },
     file(
@@ -420,8 +421,8 @@ mod tests {
             .expect("sessions.db must be declared");
         assert_eq!(sessions["entry_id"], "magic-context/sessions-store");
         assert_eq!(sessions["class"], "portable");
-        assert_eq!(sessions["mechanism"], "whole-db");
-        assert_eq!(sessions["writer_interaction"], "backup-api-live");
+        assert_eq!(sessions["mechanism"], "page-db");
+        assert_eq!(sessions["writer_interaction"], "read-transaction-live");
         let identities = entries
             .iter()
             .find(|entry| entry["path"] == PROJECT_IDENTITIES_DIR)
@@ -429,6 +430,18 @@ mod tests {
         assert_eq!(identities["entry_id"], "magic-context/project-identities");
         assert_eq!(identities["class"], "portable");
         assert_eq!(identities["mechanism"], "filetree");
+    }
+
+    #[test]
+    fn the_chats_state_is_captured_before_the_summaries_it_names() {
+        let entries = entries();
+        let at = |path: &str| {
+            entries
+                .iter()
+                .position(|entry| entry["path"] == path)
+                .unwrap()
+        };
+        assert!(at("sessions.db") < at(crate::storage_paths::CONTEXT_DB));
     }
 
     /// A local mirror of the rules Engram's descriptor parser enforces, so a bad
@@ -463,7 +476,7 @@ mod tests {
             );
             let mechanism = entry["mechanism"].as_str().expect("mechanism");
             assert!(
-                ["filetree", "whole-db", "page-db"].contains(&mechanism),
+                ["filetree", "page-db"].contains(&mechanism),
                 "{id}: {mechanism}"
             );
             if class == "excluded" {

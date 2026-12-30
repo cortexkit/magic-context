@@ -95,6 +95,7 @@ async fn recording_a_child_twice_keeps_one_fact_and_wakes_its_publisher_once() {
     let attribution = Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     };
     attribution.record(&child("a"));
     assert!(
@@ -120,6 +121,7 @@ fn a_store_that_cant_take_the_fact_leaves_the_run_going() {
     Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     }
     .record(&child("a"));
     assert!(wake.notified().now_or_never().is_none());

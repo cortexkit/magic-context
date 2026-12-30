@@ -143,24 +143,21 @@ struct LegacyMessage {
     row: Value,
 }
 
-pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare("SELECT runner,harness,session,snapshot FROM app_read_snapshots")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                SessionRef::new(
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ),
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
+pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt =
+        conn.prepare("SELECT runner,harness,session,snapshot FROM app_read_snapshots")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            SessionRef::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ),
+            row.get::<_, String>(3)?,
+        ))
+    })?;
     for row in rows {
-        let (key, text) = row.map_err(|e| e.to_string())?;
+        let (key, text) = row?;
         match serde_json::from_str::<LegacySnapshot>(&text) {
             Ok(legacy) => {
                 let messages: Vec<(String, Message)> = legacy
@@ -191,10 +188,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
                     std::iter::empty(),
                     true,
                 )
-                .write(conn, &key)
-                .map_err(|e| e.to_string())?;
+                .write(conn, &key)?;
                 // A separately saved decision list is newer than the checkpoint.
-                conn.execute("INSERT INTO app_read_decisions VALUES(?1,?2,?3,?4) ON CONFLICT(runner,harness,session) DO NOTHING", params![key.runner,key.harness,key.session,serde_json::to_string(&legacy.decisions).expect("decision JSON")]).map_err(|e|e.to_string())?;
+                conn.execute("INSERT INTO app_read_decisions VALUES(?1,?2,?3,?4) ON CONFLICT(runner,harness,session) DO NOTHING", params![key.runner,key.harness,key.session,serde_json::to_string(&legacy.decisions).expect("decision JSON")])?;
             }
             Err(error) => tracing::warn!(
                 runner = %key.runner,
@@ -207,7 +203,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
     }
     drop(stmt);
     conn.execute_batch("DROP TABLE app_read_snapshots;")
-        .map_err(|e| e.to_string())
 }
 
 /// Version 8: save every message row in its compact form, and drop the
@@ -224,8 +219,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
 /// a crash part way through leaves the version-7 tables as they were and the
 /// next open starts again. A table left from an earlier attempt is dropped
 /// first.
-pub(crate) fn migrate_compact_rows(conn: &Connection) -> Result<(), String> {
-    let step = |error: rusqlite::Error| format!("compacting app rows: {error}");
+pub(crate) fn migrate_compact_rows(
+    conn: &Connection,
+) -> Result<(), mc_db::startup_error::StartupError> {
+    let step = |error| {
+        mc_db::startup_error::StoreFile::Sessions
+            .sqlite(error, |error| format!("compacting app rows: {error}"))
+    };
     conn.execute_batch(
         "DROP TABLE IF EXISTS app_read_messages_compact;
          CREATE TABLE app_read_messages_compact (

@@ -59,7 +59,8 @@ impl Session {
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
                 .unwrap_or(crate::catalog::Preset::Head),
-            reminder_counter: 0,
+            // A Fonso's next chat must not start again at the old chat's IDs.
+            reminder_counter: crate::wall_clock::now_ms(),
             reminder_records: Default::default(),
             reminder_status_log: Default::default(),
             undeliverable_reminders: Default::default(),
@@ -148,6 +149,7 @@ impl Session {
             saved_turn_two_asked: false,
             stretch_check_pending: false,
             pending_publication: None,
+            summary_input_deleted: false,
             account_wait: None,
             routing_not_ready_streak: 0,
             run_start: None,

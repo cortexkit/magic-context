@@ -375,6 +375,7 @@ fn texts_file_replaces_copied_texts_only_when_given() {
                 forms: [1, 2, 3, 4].map(|form| Some(format!("Copied original text P{form}"))),
                 form_tokens: [Some(3); 4],
                 model: "original/model".into(),
+                child: None,
             }),
             1
         )

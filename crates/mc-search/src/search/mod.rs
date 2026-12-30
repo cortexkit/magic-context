@@ -629,7 +629,7 @@ fn format_results(
                 } else {
                     format!("\n\n{remarks}")
                 };
-                format!("No hidden results found for \"{query}\".{details}{notices}{history}")
+                format!("No hidden results found for \"{query}\".{history}{details}{notices}")
             };
             let page = render(query);
             let page = if (unreadable.is_some() || !history.is_empty())
@@ -672,12 +672,14 @@ fn format_results(
         if remaining > 0 {
             parts.push(&continuation);
         }
+        // Only a stretch among the three best matches is named here, so it may
+        // well be the answer. At the end, weaker results would be read first.
         format!(
-            "Found {} result{} for \"{query}\":\n\n{}{notices}{}",
+            "Found {} result{} for \"{query}\":{}\n\n{}{notices}",
             hits.len(),
             if hits.len() == 1 { "" } else { "s" },
-            parts.join("\n\n"),
             history(shown),
+            parts.join("\n\n"),
         )
     };
     for count in (1..=hits.len()).rev() {

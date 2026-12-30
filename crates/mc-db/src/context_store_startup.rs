@@ -11,17 +11,21 @@ use crate::context_db::{
     live_schema_version, read_version, sidecar, ContextDb, CONTEXT_BUSY_TIMEOUT,
 };
 use crate::context_migrations::FIRST_MODULE_VERSION;
+use crate::startup_error::StartupError;
 use crate::storage_paths::{store_file_exists, PREVIOUS_CONTEXT_DB};
 
 /// Open or create the resolved module store. The caller holds its serving lock.
-pub fn open(path: &Path) -> Result<ContextDb, String> {
+pub fn open(path: &Path) -> Result<ContextDb, StartupError> {
     open_reporting(path, &|_| ())
 }
 
-pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, String> {
+pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, StartupError> {
+    let db = open_with_boundary_reporting(path, |_| Ok(()), progress)?;
+    // A bad header should leave the data folder as it was, including any
+    // scratch files an earlier import left behind.
     crate::snapshot_paths::remove_leftovers(path)
         .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
-    open_with_boundary_reporting(path, |_| Ok(()), progress)
+    Ok(db)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,14 +39,14 @@ fn open_with_boundary(
     path: &Path,
     boundary: impl Fn(Boundary) -> io::Result<()>,
 ) -> Result<ContextDb, String> {
-    open_with_boundary_reporting(path, boundary, &|_| ())
+    open_with_boundary_reporting(path, boundary, &|_| ()).map_err(|error| error.to_string())
 }
 
 fn open_with_boundary_reporting(
     path: &Path,
     boundary: impl Fn(Boundary) -> io::Result<()>,
     progress: &dyn Fn(u32),
-) -> Result<ContextDb, String> {
+) -> Result<ContextDb, StartupError> {
     let previous = path.with_file_name(PREVIOUS_CONTEXT_DB);
     if store_file_exists(path)? {
         if crate::storage_paths::same_store_file(&previous, path).map_err(|error| {
@@ -53,7 +57,7 @@ fn open_with_boundary_reporting(
                     .into(),
             );
         }
-        return ContextDb::open_reporting(path, progress);
+        return ContextDb::open_reporting_typed(path, progress);
     }
 
     if store_file_exists(&previous)? {
@@ -61,10 +65,7 @@ fn open_with_boundary_reporting(
             Ok(version) => version,
             // Another program is writing. The next start can read it.
             Err(error) if is_busy(&error) => {
-                return Err(format!(
-                    "ck-mc: cannot read {}: {error}",
-                    previous.display()
-                ))
+                return Err(format!("ck-mc: cannot read {}: {error}", previous.display()).into())
             }
             // A damaged plugin database must not keep somebody from using
             // CortexKit. The file stays as it is, and the import reads it
@@ -83,12 +84,12 @@ fn open_with_boundary_reporting(
                 )
             })?;
             tracing::info!(from = %previous.display(), path = %path.display(), "ck-mc: adopted the previous module store as mc.db");
-            return ContextDb::open_reporting(path, progress);
+            return ContextDb::open_reporting_typed(path, progress);
         }
     }
 
     tracing::info!(path = %path.display(), "ck-mc: creating mc.db");
-    ContextDb::create(path)
+    ContextDb::create_typed(path)
 }
 
 fn is_busy(error: &io::Error) -> bool {
@@ -251,7 +252,10 @@ mod tests {
         let before = fs::read(&old).unwrap();
 
         let error = open(&new).err().expect("an alias is not a split store");
-        assert!(error.contains("resolve to the same file"), "{error}");
+        assert!(
+            error.to_string().contains("resolve to the same file"),
+            "{error}"
+        );
         assert_eq!(fs::read(&old).unwrap(), before);
         assert!(!sidecar(&new, "-wal").exists());
     }

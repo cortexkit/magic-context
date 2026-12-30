@@ -149,7 +149,7 @@ fn load(
         folder: folder.into(),
         shown: serde_json::from_str(&shown).map_err(display)?,
     };
-    if !(policy.listed)(&logical.project) {
+    if input_deleted(conn, key, policy.now)? || !(policy.listed)(&logical.project) {
         close_disabled(conn, key)?;
         return Ok(None);
     }
@@ -216,6 +216,12 @@ fn load(
         );
     }
     Ok(Some(StoredSession { logical, saved }))
+}
+
+fn input_deleted(tx: &Transaction<'_>, key: &Key, now: i64) -> Result<bool, String> {
+    let run = crate::dreamer::store::runner_name(tx, &key.run).map_err(display)?;
+    let name = format!("keeper-{run}-{}", key.index);
+    mc_db::side_chats::keeper_input_deleted(tx, &name, now).map_err(display)
 }
 
 fn parse_column<T: serde::de::DeserializeOwned>(
@@ -286,7 +292,7 @@ impl Batch<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(display)?;
-            if !(self.policy.listed)(&self.logical.project) {
+            if input_deleted(&tx, self.key, self.policy.now)? || !(self.policy.listed)(&self.logical.project) {
                 close_disabled(&tx, self.key)?;
                 tx.commit().map_err(display)?;
                 return Ok(Outcome::Disabled);

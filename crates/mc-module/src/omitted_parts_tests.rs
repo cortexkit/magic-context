@@ -104,7 +104,7 @@ fn omitted_guard_02_superseded_edits() {
         vec![omit(call("fake-edit", 23, "edit", ToolStatus::Error))],
     ));
     on_both(&entries, |entries| {
-        select(entries, |ctx| lanes::superseded_edits(ctx, None, 1))
+        select(entries, |ctx| lanes::superseded_edits(ctx, 1))
     });
 }
 

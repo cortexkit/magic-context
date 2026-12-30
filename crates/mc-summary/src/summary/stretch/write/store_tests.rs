@@ -34,6 +34,7 @@ fn written() -> WriteOutcome {
         ],
         form_tokens: [Some(4), Some(3), Some(2), Some(1)],
         model: "provider/model".into(),
+        child: None,
     })
 }
 

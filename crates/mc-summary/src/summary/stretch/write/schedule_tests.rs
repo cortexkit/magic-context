@@ -57,6 +57,7 @@ fn a_fold_can_print_later_stretches_after_a_lost_first_write() {
                 ],
                 form_tokens: [Some(10), None, None, Some(4)],
                 model: "test/model".into(),
+                child: None,
             })
         };
         assert!(commit(&db, &owner.harness, &owner.session, &stretch, &outcome, 1).unwrap());

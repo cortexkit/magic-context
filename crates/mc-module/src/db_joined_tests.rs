@@ -1059,6 +1059,7 @@ mod migration_117 {
             .contains(&2))
         });
         drop(migrated);
+        crate::context_db::rewind_126_for_tests(&copy);
         crate::context_db::rollback_context_125(&copy).unwrap();
         crate::context_db::rollback_context_124(&copy).unwrap();
         crate::context_db::rollback_context_123(&copy).unwrap();
@@ -1256,6 +1257,7 @@ mod migration_117 {
         drop(db);
         later_writes(&pristine, false);
 
+        crate::context_db::rewind_126_for_tests(&path);
         crate::context_db::rollback_context_125(&path).unwrap();
         crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();
@@ -1556,7 +1558,13 @@ mod keeper {
                 .collect::<Vec<_>>(),
             vec![source, survivor, ends]
         );
+        // All three memories have been shared and have no outgoing changes
+        // yet. Removing the source's successor link also captures the survivor.
+        crate::replica::test_support::mark_sent(&conn);
         person::undo_run(&mut conn, &owner(), KEEPER_RUN, &plan).unwrap();
+        for (before, _) in &plan.restore {
+            assert_eq!(target(&conn, before.id).revision, before.revision + 65_537);
+        }
 
         let check = |conn: &Connection| {
             let restored = get_memory(conn, source).unwrap().unwrap();
@@ -1971,6 +1979,7 @@ mod migration_121 {
                     && sql.contains("chat_storage_names")));
         });
         drop(db);
+        crate::context_db::rewind_126_for_tests(&path);
         crate::context_db::rollback_context_125(&path).unwrap();
         crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();
@@ -2038,6 +2047,7 @@ mod migration_122 {
             damaged_summaries: 1,
             discards: 1,
         };
+        crate::context_db::rewind_126_for_tests(&path);
         crate::context_db::rollback_context_125(&path).unwrap();
         crate::context_db::rollback_context_124(&path).unwrap();
         crate::context_db::rollback_context_123(&path).unwrap();

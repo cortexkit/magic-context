@@ -3,7 +3,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mc_db::startup_error::{StartupError, StoreFile};
 use rusqlite::Connection;
+
+pub(super) fn identify(
+    store: StoreFile,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    match error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|error| store.damage(error))
+    {
+        Some(damage) => StartupError::Damaged(damage, error.to_string()).into(),
+        None => error,
+    }
+}
 
 pub(super) fn read<T>(
     path: &Path,

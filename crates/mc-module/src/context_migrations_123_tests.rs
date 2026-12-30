@@ -16,6 +16,7 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(ContextDb::create(&path).unwrap());
+    crate::context_db::rewind_126_for_tests(&path);
     crate::context_db::rollback_context_125(&path).unwrap();
     rollback_context_124(&path).unwrap();
     rollback_context_123(&path).unwrap();
@@ -81,6 +82,7 @@ fn migration_123_uses_bounded_restartable_backfill_and_live_triggers() {
         );
     });
     drop(db);
+    crate::context_db::rewind_126_for_tests(&path);
     crate::context_db::rollback_context_125(&path).unwrap();
     rollback_context_124(&path).unwrap();
     check_rollback_context_123(&path).unwrap();

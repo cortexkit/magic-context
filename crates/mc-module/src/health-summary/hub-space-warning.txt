@@ -1,0 +1,1 @@
+The hub has used {percent}% of the space for shared memories. When it is full, changes to memories no longer reach your other computers.

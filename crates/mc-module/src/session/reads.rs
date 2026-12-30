@@ -104,6 +104,9 @@ impl Session {
                 // old call. Read from the oldest selected entry so the range
                 // can also account for changes to any other selected ones.
                 Ok(_) => from = Some(*oldest),
+                // The runner answered, but knows nothing about a name. Asking
+                // for it again with every notice would hold the chat for good.
+                Err(error) if error.message == crate::reads::UNANSWERED => from = Some(*oldest),
                 Err(error) => {
                     if !reader.wait_logged() && !error.message.starts_with("runner fault:") {
                         self.runner_call_failed("session.entries", &error);

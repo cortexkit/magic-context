@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mc_db::startup_error::{StartupError, StoreFile};
 use rusqlite::Connection;
 
 use crate::agent_data::Journal;
@@ -47,6 +48,15 @@ pub fn start<C: RunnerClient + Router + Send + Sync + 'static>(
     start_with_busy_limit(db, context_path, agent_data, build, START_BUSY_LIMIT)
 }
 
+pub fn start_for_serve<C: RunnerClient + Router + Send + Sync + 'static>(
+    db: ContextDb,
+    context_path: &Path,
+    agent_data: bool,
+    build: impl FnOnce(ContextDb, Arc<Journal>) -> Result<Module<C>, StartupError>,
+) -> Result<Module<C>, StartupError> {
+    start_inner(db, context_path, agent_data, build, START_BUSY_LIMIT)
+}
+
 /// Same startup as [`start`], with a shorter busy budget for tests of refusal.
 #[doc(hidden)]
 pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
@@ -56,6 +66,30 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     build: impl FnOnce(ContextDb, Arc<Journal>) -> Module<C>,
     busy_limit: Duration,
 ) -> Result<Module<C>, String> {
+    start_inner(
+        db,
+        context_path,
+        agent_data,
+        |db, journal| {
+            let module = build(db, journal);
+            if let Err(error) = module.hold_closed_chats_for_start() {
+                tracing::error!(%error, "ck-mc: retire: the module does not serve");
+                return Err(error);
+            }
+            Ok(module)
+        },
+        busy_limit,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn start_inner<C: RunnerClient + Router + Send + Sync + 'static>(
+    db: ContextDb,
+    context_path: &Path,
+    agent_data: bool,
+    build: impl FnOnce(ContextDb, Arc<Journal>) -> Result<Module<C>, StartupError>,
+    busy_limit: Duration,
+) -> Result<Module<C>, StartupError> {
     let deadline = Instant::now() + busy_limit;
     let wait = |conn: &mut Connection| {
         conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -66,10 +100,13 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
     }) {
         Ok(fence) => tracing::debug!(?fence, "ck-mc: retire: fence settled at start"),
         Err(error) => {
+            if let Some(damage) = StoreFile::Context.damage(&error) {
+                return Err(damage.into());
+            }
             tracing::error!(%error, "ck-mc: retire: the fence could not be settled at start; the module does not serve");
             return Err(format!(
                 "the retire's fence could not be settled at start; the module does not serve: {error}"
-            ));
+            ).into());
         }
     }
     db.with_connection(|conn| {
@@ -83,22 +120,18 @@ pub fn start_with_busy_limit<C: RunnerClient + Router + Send + Sync + 'static>(
         );
         conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
     })
-    .map_err(|error| format!("earlier-process turn-two stages could not be released at start; the module does not serve: {error}"))?;
+    .map_err(|error| StoreFile::Context.sqlite(error, |error| format!("earlier-process turn-two stages could not be released at start; the module does not serve: {error}")))?;
     let journal = Arc::new(Journal::load(crate::agent_data::journal::path(
         context_path,
     )));
     if let Some(contents) = journal.contents() {
-        db.with_connection(|conn| crate::agent_data::outgoing::reconcile(conn, &contents))?;
+        db.with_connection(|conn| crate::agent_data::outgoing::reconcile(conn, &contents))
+            .map_err(|error| StoreFile::Context.sqlite(error, |error| error.to_string()))?;
     }
     journal.log_held(agent_data);
     crate::agent_data::source::sweep(context_path, &journal);
     crate::context_db::damaged_summaries::sweep(context_path, damaged_chat_gone);
-    let module = build(db, journal);
-    if let Err(error) = module.hold_closed_chats() {
-        tracing::error!(%error, "ck-mc: retire: the module does not serve");
-        return Err(error);
-    }
-    Ok(module)
+    build(db, journal)
 }
 
 /// Whether nothing is left of the chat here, under the name it had when the

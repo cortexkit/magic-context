@@ -54,7 +54,7 @@ use tokio::time::Instant;
 
 use crate::bus_subject::SubjectDrops;
 
-use super::hub::{Ack, Hub, HubError, HubMessage, StreamInfo};
+use super::hub::{Ack, Hub, HubError, HubMessage, StreamInfo, StreamSpace};
 
 /// The hub's memory stream.
 pub const STREAM: &str = cortexkit_bus_naming::federation::HUB_MEMORY_STREAM;
@@ -90,8 +90,9 @@ pub const STREAM_FULL: &str =
 /// Why a JetStream call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// The stream refused to store a message because it is full; the
-    /// server's words.
+    /// The stream refused a message at its byte limit; the server's words.
+    BytesFull(String),
+    /// The stream refused a message at another stream, account or server limit.
     Full(String),
     /// Anything else: the connection, a timeout, a refusal.
     Failed(String),
@@ -100,7 +101,7 @@ pub enum Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Full(why) | Self::Failed(why) => f.write_str(why),
+            Self::BytesFull(why) | Self::Full(why) | Self::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -147,8 +148,8 @@ pub trait HubStream: Send + Sync {
         payload: Vec<u8>,
     ) -> Result<Ack, Fault>;
 
-    /// `HUB_MEMORY`'s last stored sequence and creation time, from
-    /// `STREAM.INFO`.
+    /// `HUB_MEMORY`'s last stored sequence, creation time and size, from
+    /// the same `STREAM.INFO` response.
     async fn info(&self) -> Result<StreamInfo, Fault>;
 
     /// The message stored at `seq`, by a direct get; `None` when the stream
@@ -286,6 +287,31 @@ impl Follower {
 pub struct NatsHub {
     stream: std::sync::Arc<dyn HubStream>,
     follower: Mutex<Option<Follower>>,
+    #[cfg(feature = "memory-replica")]
+    space: Option<SpaceProbe>,
+}
+
+#[cfg(feature = "memory-replica")]
+struct SpaceProbe {
+    health: std::sync::Arc<super::health::Health>,
+    request: tokio::sync::watch::Sender<SpaceRequest>,
+}
+
+#[cfg(feature = "memory-replica")]
+#[derive(Clone, Copy)]
+struct SpaceRequest {
+    last_attempt: Instant,
+    queued: bool,
+}
+
+#[cfg(feature = "memory-replica")]
+impl SpaceProbe {
+    fn starting_request(&self) {
+        self.request.send_replace(SpaceRequest {
+            last_attempt: Instant::now(),
+            queued: false,
+        });
+    }
 }
 
 impl NatsHub {
@@ -293,7 +319,48 @@ impl NatsHub {
         Self {
             stream,
             follower: Mutex::new(None),
+            #[cfg(feature = "memory-replica")]
+            space: None,
         }
+    }
+
+    #[cfg(feature = "memory-replica")]
+    pub(super) fn with_health(mut self, health: std::sync::Arc<super::health::Health>) -> Self {
+        self.space = Some(SpaceProbe {
+            health,
+            request: tokio::sync::watch::Sender::new(SpaceRequest {
+                last_attempt: Instant::now(),
+                queued: false,
+            }),
+        });
+        self
+    }
+
+    /// Run beside the connection's rounds. A new request supersedes a pending
+    /// one, including when a consumer restart reads the stream info itself.
+    #[cfg(feature = "memory-replica")]
+    pub(super) async fn sample_space(&self) -> std::convert::Infallible {
+        if let Some(space) = &self.space {
+            let mut request = space.request.subscribe();
+            loop {
+                let queued = request.borrow_and_update().queued;
+                if queued {
+                    space.starting_request();
+                    drop(request.borrow_and_update());
+                    tokio::select! {
+                        biased;
+                        _ = request.changed() => continue,
+                        result = self.stream.info() => {
+                            if let Ok(info) = result {
+                                space.health.record_space(info.space);
+                            }
+                        }
+                    }
+                }
+                let _ = request.changed().await;
+            }
+        }
+        std::future::pending().await
     }
 
     /// Wait until the consumer delivers a message, keeping it for the next
@@ -350,25 +417,45 @@ impl Hub for NatsHub {
         message_id: &str,
         payload: Vec<u8>,
     ) -> Result<Ack, HubError> {
-        self.stream
-            .publish(subject, message_id, payload)
-            .await
-            .map_err(|fault| match fault {
-                Fault::Full(why) => {
-                    tracing::debug!(
-                        %message_id,
-                        reason = %why,
-                        "ck-mc: replica: the hub refused a message"
-                    );
-                    HubError(STREAM_FULL.to_owned())
-                }
-                Fault::Failed(why) => HubError(why),
-            })
+        let result = self.stream.publish(subject, message_id, payload).await;
+        #[cfg(feature = "memory-replica")]
+        if let Some(space) = &self.space {
+            match &result {
+                Err(Fault::BytesFull(_)) => space.health.set_space_full(true),
+                Ok(ack) if !ack.duplicate => space.health.set_space_full(false),
+                // A duplicate acknowledgement, a timeout or another refusal
+                // doesn't show that a new change fits.
+                _ => {}
+            }
+        }
+        result.map_err(|fault| match fault {
+            Fault::BytesFull(why) | Fault::Full(why) => {
+                tracing::debug!(
+                    %message_id,
+                    reason = %why,
+                    "ck-mc: replica: the hub refused a message"
+                );
+                HubError(STREAM_FULL.to_owned())
+            }
+            Fault::Failed(why) => HubError(why),
+        })
     }
 
     async fn fetch(&self, after: u64, max: usize) -> Result<Vec<HubMessage>, HubError> {
         if max == 0 {
             return Ok(Vec::new());
+        }
+        #[cfg(feature = "memory-replica")]
+        if let Some(space) = &self.space {
+            // Only schedule a probe while an admitted round is reading the
+            // hub. Track attempts, not successes, to rate-limit missing replies.
+            space.request.send_if_modified(|request| {
+                if request.queued || request.last_attempt.elapsed() < Duration::from_secs(60 * 60) {
+                    return false;
+                }
+                request.queued = true;
+                true
+            });
         }
         let mut slot = self.follower.lock().await;
         if slot
@@ -413,10 +500,20 @@ impl Hub for NatsHub {
     }
 
     async fn info(&self) -> Result<StreamInfo, HubError> {
-        self.stream
+        #[cfg(feature = "memory-replica")]
+        if let Some(space) = &self.space {
+            space.starting_request();
+        }
+        let info = self
+            .stream
             .info()
             .await
-            .map_err(|fault| HubError(format!("reading {STREAM}'s information: {fault}")))
+            .map_err(|fault| HubError(format!("reading {STREAM}'s information: {fault}")))?;
+        #[cfg(feature = "memory-replica")]
+        if let Some(space) = &self.space {
+            space.health.record_space(info.space);
+        }
+        Ok(info)
     }
 
     async fn get(&self, seq: u64) -> Result<Option<HubMessage>, HubError> {
@@ -472,12 +569,21 @@ pub(super) fn request_fault(error: impl std::fmt::Display) -> Fault {
 
 fn publish_fault(error: jetstream::context::PublishError) -> Fault {
     let refusal = std::error::Error::source(&error)
-        .and_then(|source| source.downcast_ref::<jetstream::Error>())
-        .cloned();
+        .and_then(|source| source.downcast_ref::<jetstream::Error>());
     match refusal {
-        Some(refusal) if full(&refusal) => Fault::Full(refusal.to_string()),
-        Some(refusal) => Fault::Failed(format!("the hub refused the message: {refusal}")),
+        Some(refusal) => publish_refusal(refusal),
         None => Fault::Failed(format!("publishing to the hub: {error}")),
+    }
+}
+
+pub(super) fn publish_refusal(refusal: &jetstream::Error) -> Fault {
+    let text = refusal.to_string();
+    if refusal.error_code().0 == STORE_FAILED && text.starts_with("maximum bytes exceeded") {
+        Fault::BytesFull(text)
+    } else if full(refusal) {
+        Fault::Full(text)
+    } else {
+        Fault::Failed(format!("the hub refused the message: {text}"))
     }
 }
 
@@ -527,6 +633,12 @@ impl HubStream for JetStream {
         Ok(StreamInfo {
             created: info.created.to_string(),
             last_seq: info.state.last_sequence,
+            space: StreamSpace {
+                used_bytes: info.state.bytes,
+                limit_bytes: u64::try_from(info.config.max_bytes)
+                    .ok()
+                    .and_then(std::num::NonZeroU64::new),
+            },
         })
     }
 

@@ -56,6 +56,8 @@ pub use crate::context_migrations::removal_120::{
     check_rollback_context_120, rollback_context_120,
 };
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::context_migrations::rewind_126_for_tests;
 pub use crate::context_migrations::storage_names_121::{
     check_rollback_context_121, rollback_context_121,
 };
@@ -720,23 +722,31 @@ impl ContextDb {
     /// Open an existing module store, applying any pending module migrations.
     /// Refuses a missing file or a schema this version cannot serve.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, true, false, &|_| ())
+        Self::open_reporting(path, &|_| ())
     }
 
     pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<Self, String> {
+        Self::open_reporting_typed(path, progress).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn open_reporting_typed(
+        path: &Path,
+        progress: &dyn Fn(u32),
+    ) -> Result<Self, crate::startup_error::StartupError> {
         Self::open_writable(path, true, false, progress)
     }
 
     /// Open the exact schema the translated mover expects without migrating
     /// or changing the database's journal mode.
     pub fn open_for_move(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, false, true, &|_| ())
+        Self::open_writable(path, false, true, &|_| ()).map_err(|error| error.to_string())
     }
 
     /// The background indexer must never change the shared store's mode. Its
     /// foreground owner establishes WAL first; a legacy mode stays retryable.
     pub fn open_background(path: &Path) -> Result<Self, String> {
-        let db = Self::open_writable(path, false, false, &|_| ())?;
+        let db =
+            Self::open_writable(path, false, false, &|_| ()).map_err(|error| error.to_string())?;
         db.with_connection(|conn| {
             conn.busy_timeout(BACKGROUND_BUSY_TIMEOUT)
                 .map_err(|error| error.to_string())
@@ -749,47 +759,59 @@ impl ContextDb {
         establish_wal: bool,
         offline_move: bool,
         progress: &dyn Fn(u32),
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::startup_error::StartupError> {
+        use crate::startup_error::StoreFile;
+        let with_path = |error| {
+            StoreFile::Context.sqlite(error, |error| format!("mc.db {}: {error}", path.display()))
+        };
+        let sqlite = |error| StoreFile::Context.sqlite(error, |error| error.to_string());
         let connection = crate::sqlite_checkpoint::open_context(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+        .map_err(with_path)?;
         // Wait briefly for an ordinary write lock so a collision doesn't fail
         // a summary or memory save, without holding the shared executor thread
         // for longer than that if a writer is stuck.
         connection
             .busy_timeout(CONTEXT_BUSY_TIMEOUT)
-            .map_err(|error| error.to_string())?;
+            .map_err(sqlite)?;
         let mut connection = connection;
         #[cfg(any(test, feature = "test-support"))]
         if establish_wal {
             connection = test_open_hooks::attach_on_open(connection, path);
         }
-        let mut found = live_schema_version(&connection)
-            .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+        let mut found = live_schema_version(&connection).map_err(with_path)?;
         let ahead_usable = !offline_move
-            && schema_compat::compare(&connection, schema_compat::CONTEXT, found, SCHEMA_VERSION)
+            && schema_compat::compare_for_start(
+                &connection,
+                schema_compat::CONTEXT,
+                found,
+                SCHEMA_VERSION,
+            )
+            .map_err(with_path)?
                 == Compatibility::AheadUsable;
         // Only the foreground owner migrates; the background indexer waits
         // for it and retries.
         if establish_wal && !ahead_usable && found != i64::from(SCHEMA_VERSION) {
             found = crate::context_migrations::upgrade_reporting(&mut connection, found, progress)
-                .map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+                .map_err(|error| {
+                    error.describe(|message| format!("mc.db {}: {message}", path.display()))
+                })?;
         }
         if !ahead_usable && found != i64::from(SCHEMA_VERSION) {
             if offline_move && found < i64::from(SCHEMA_VERSION) {
-                return Err(format!("move_store_version_mismatch: mc.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
+                return Err(format!("move_store_version_mismatch: mc.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()).into());
             }
             return Err(format!(
                 "mc.db {} is at schema version {found}; this ck-mc reads version {SCHEMA_VERSION}",
                 path.display()
-            ));
+            )
+            .into());
         }
         let current_mode =
             || connection.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
-        let mut mode =
-            current_mode().map_err(|error| format!("mc.db {}: {error}", path.display()))?;
+        let mut mode = current_mode().map_err(with_path)?;
         if establish_wal && !mode.eq_ignore_ascii_case("wal") {
             let switch = || {
                 connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
@@ -806,11 +828,11 @@ impl ContextDb {
                 // switch lock, but must not prevent ck-mc from starting.
                 connection
                     .busy_timeout(Duration::from_secs(2))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(sqlite)?;
                 let retry = switch();
                 connection
                     .busy_timeout(CONTEXT_BUSY_TIMEOUT)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(sqlite)?;
                 retry
             };
             match outcome {
@@ -833,10 +855,9 @@ impl ContextDb {
             }
         }
         if !mode.eq_ignore_ascii_case("wal") && !establish_wal && !offline_move {
-            return Err(format!(
-                "context_wal_required: {} is in {mode} mode",
-                path.display()
-            ));
+            return Err(
+                format!("context_wal_required: {} is in {mode} mode", path.display()).into(),
+            );
         }
         // Match the standalone plugin: WAL remains crash-consistent without
         // syncing each commit; a power failure may lose the latest commits.
@@ -844,9 +865,9 @@ impl ContextDb {
         if mode.eq_ignore_ascii_case("wal") {
             connection
                 .execute_batch("PRAGMA synchronous=NORMAL;")
-                .map_err(|error| error.to_string())?;
+                .map_err(sqlite)?;
         }
-        let db = Self::from_connection(path, connection, found)?;
+        let db = Self::from_connection(path, connection, found).map_err(sqlite)?;
         if establish_wal && ahead_usable {
             schema_compat::log_ahead("mc.db", SCHEMA_VERSION, found);
         }
@@ -857,14 +878,12 @@ impl ContextDb {
         path: &Path,
         connection: Connection,
         found_schema_version: i64,
-    ) -> Result<Self, String> {
-        crate::memory_profile::visibility::install_sql(&connection)
-            .map_err(|error| error.to_string())?;
+    ) -> rusqlite::Result<Self> {
+        crate::memory_profile::visibility::install_sql(&connection)?;
         #[cfg(feature = "context-db-timing")]
         let (connection, timing) = {
             let mut connection = connection;
-            let timing =
-                timing::Timing::install(&mut connection).map_err(|error| error.to_string())?;
+            let timing = timing::Timing::install(&mut connection)?;
             (connection, timing)
         };
         #[cfg(any(test, feature = "test-support"))]
@@ -917,6 +936,7 @@ impl ContextDb {
             Self::in_memory_connection()?,
             i64::from(SCHEMA_VERSION),
         )
+        .map_err(|error| error.to_string())
     }
 
     /// Create the store on a machine that has none, then open it. The schema
@@ -924,6 +944,10 @@ impl ContextDb {
     /// only when complete, so a crash never leaves a half-made store, and a
     /// store another process created meanwhile is never replaced.
     pub fn create(path: &Path) -> Result<Self, String> {
+        Self::create_typed(path).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn create_typed(path: &Path) -> Result<Self, crate::startup_error::StartupError> {
         let dir = path
             .parent()
             .ok_or_else(|| format!("{} has no folder", path.display()))?;
@@ -951,10 +975,10 @@ impl ContextDb {
         // A store another process created first is opened as found.
         if let Err(error) = linked {
             if !path.exists() {
-                return Err(error);
+                return Err(error.into());
             }
         }
-        Self::open(path)
+        Self::open_reporting_typed(path, &|_| ())
     }
 
     /// Create a store with the fresh schema, for tests and throwaway runs.
@@ -1235,6 +1259,7 @@ impl ContextDb {
             publication,
             recall,
             Obsolete::default(),
+            None,
             now_ms,
         )
         .map(|stored| stored.candidates)
@@ -1255,10 +1280,26 @@ impl ContextDb {
         publication: Option<&first_turn::Publication>,
         recall: &Recall,
         obsolete: Obsolete,
+        child: Option<(&cortexkit_role_compaction::read::SessionRef, &str)>,
         now_ms: i64,
     ) -> Result<PublishedSummaries, PublishFailed> {
         let mut connection = self.lock();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((child, fact)) = child {
+            if let Some(fence) = crate::side_chats::Fence::stored(&transaction, fact)? {
+                if !fence.permits(&transaction, false)? {
+                    crate::side_chats::requeue(&transaction, child, now_ms)?;
+                    if let Some(publication) = publication {
+                        first_turn::supersede(&transaction, &publication.send.stage_key)?;
+                    }
+                    transaction.commit()?;
+                    return Err(PublishFailed {
+                        error: "summary input was deleted".into(),
+                        fault: PublishFault::InputDeleted,
+                    });
+                }
+            }
+        }
         let mut delete_from = obsolete.reverted_from;
         let mut not_copied = None;
         // A revert that reaches further back took the messages of the damaged
@@ -2431,6 +2472,8 @@ pub struct PublishFailed {
 /// What a failed store of a run's summaries says about the next try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishFault {
+    /// The person deleted something covered by the input after it was selected.
+    InputDeleted,
     /// The next try may succeed: the disk was full, or the store busy.
     Passing,
     /// Rows with their numbers are there already. After a commit that took

@@ -62,6 +62,16 @@ pub(in crate::restore) fn opening<T>(result: Result<T, String>) -> super::Result
     })
 }
 
+pub(in crate::restore) fn opening_typed<T>(
+    result: Result<T, mc_db::startup_error::StartupError>,
+) -> super::Result<T> {
+    match result {
+        Ok(opened) => Ok(opened),
+        Err(mc_db::startup_error::StartupError::Other(error)) => opening(Err(error)),
+        Err(damage) => Err(damage.into()),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// What a test says is free on the disk.

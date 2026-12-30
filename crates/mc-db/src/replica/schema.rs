@@ -443,7 +443,7 @@ fn any_changed(columns: &[&str]) -> String {
 /// `value` without the metadata keys that stay on this computer, in SQL.
 /// Text that isn't valid JSON is compared as it is, since `json_remove`
 /// would fail the writer's statement on it.
-fn shared_metadata(value: &str) -> String {
+pub(crate) fn shared_metadata(value: &str) -> String {
     let paths = LOCAL_METADATA_KEYS
         .iter()
         .map(|key| format!("'$.{key}'"))

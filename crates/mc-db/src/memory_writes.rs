@@ -699,15 +699,22 @@ pub fn insert_memory(
     crate::memory_levels::require_fact_scope(&new_row.owner_id)?;
     let now = now_ms();
     let profile = new_row.origin_profile.as_ref();
+    // Capture sees the initial revision on INSERT, including when a person
+    // creates the memory by promoting an observation.
+    let revision = if source_type == person::WRITER {
+        person::next_person(0)
+    } else {
+        1
+    };
     tx.execute(
         "INSERT INTO memories (level, owner_id, category, origin_category, origin_profile,
                                origin_profile_version, origin_profile_digest, source_project_id,
                                source_ordinals_json, content, normalized_hash, importance,
                                source_session_id, source_type, seen_count, retrieval_count,
                                first_seen_at, created_at, updated_at, last_seen_at, status,
-                               verification_status, expires_at)
+                                verification_status, expires_at, revision)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 0, ?15, ?15, ?15, ?15,
-                 'active', 'unverified', ?16)",
+                  'active', 'unverified', ?16, ?17)",
         params![
             new_row.level,
             new_row.owner_id,
@@ -724,7 +731,8 @@ pub fn insert_memory(
             session,
             source_type,
             now,
-            new_row.expiry.at(now)
+            new_row.expiry.at(now),
+            revision
         ],
     )?;
     let id = tx.last_insert_rowid();

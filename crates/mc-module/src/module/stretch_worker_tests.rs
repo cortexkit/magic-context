@@ -2082,6 +2082,7 @@ fn text() -> crate::summary::stretch::write::child::WriteOutcome {
         forms: ["Longest", "Lighter", "Short", "Line"].map(|form| Some(form.to_owned())),
         form_tokens: [Some(4), Some(3), Some(2), Some(1)],
         model: "test/model".into(),
+        child: None,
     })
 }
 
@@ -2089,6 +2090,13 @@ fn due(module: &Module<MockRunner>, owner: &SessionRef) -> Result<schedule::Chec
     Ok(schedule::Checked::Due {
         stretch: Box::new(rows(module, owner).remove(0)),
         input: "## 1-10 · importance 10 · Earlier changes\nWork.".into(),
+        deletion_fence: module
+            .inner
+            .db
+            .as_ref()
+            .unwrap()
+            .with_connection(|conn| mc_db::side_chats::Fence::capture(conn, &[]))
+            .unwrap(),
     })
 }
 

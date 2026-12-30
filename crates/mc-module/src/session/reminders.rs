@@ -681,6 +681,15 @@ impl Session {
                 }
                 Ok(())
             }
+            Err(error) if error.code.as_deref() == Some(OUTCOME_UNKNOWN) => {
+                // The reminder may already have been delivered. Keep its cadence and
+                // latch, but stop asking the runner for a receipt it can no longer give.
+                let record = self.reminder_records.slot(kind).as_mut().unwrap();
+                record.fate = Fate::Delivered;
+                record.ride_only = None;
+                self.save_reminder_state();
+                Err(error)
+            }
             Err(error) => {
                 if !error.outcome_unknown {
                     // This send could not have replaced the runner's previous reminder.
@@ -893,6 +902,9 @@ impl Session {
                 }
             }
             Ok(_) => self.reminder_records.clock = None,
+            Err(error) if error.code.as_deref() == Some(OUTCOME_UNKNOWN) => {
+                self.reminder_records.clock = None;
+            }
             Err(error) if !error.outcome_unknown => self.reminder_records.clock = previous,
             Err(_) => {}
         }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use cortexkit_restore::answer::codes;
 use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
 use cortexkit_restore::What;
+use mc_db::startup_error::{Damage, StartupError, StoreFile};
 
 use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
@@ -28,7 +29,7 @@ impl Pending {
         context: &Path,
         confirmed: keep::run::Confirmed,
         stopping: impl Fn() -> bool,
-    ) -> Result<Stores, String> {
+    ) -> Result<Stores, StartupError> {
         let lost = confirmed.map_err(|error| {
             let code = codes::FOLDER_UNREADABLE;
             refusal(code, &error, self.0.refuse(code))
@@ -77,16 +78,17 @@ pub(super) fn open_at_with_lost(
     reached: impl Fn(Boundary),
     lost: &BTreeSet<String>,
 ) -> Result<Stores, String> {
-    match pending(context, module)? {
+    let result = match pending(context, module)? {
         Some(Pending(restored)) => {
             finish_at(restored, context, sessions, now, reached, || false, lost)
         }
         None => open_at_paths(context, &sessions()?, now),
-    }
+    };
+    result.map_err(|error| error.to_string())
 }
 
 /// The ordinary open, under the serving lock and after checking for a restore.
-pub fn open(context: &Path) -> Result<Stores, String> {
+pub fn open(context: &Path) -> Result<Stores, StartupError> {
     open_at_paths(
         context,
         &storage_paths::store_path(context)?,
@@ -106,9 +108,10 @@ fn open_at_paths(
     context: &Path,
     sessions: &Path,
     now: impl FnOnce() -> i64,
-) -> Result<Stores, String> {
+) -> Result<Stores, StartupError> {
+    let prepared = store::SessionsOpen::existing(sessions)?;
     let db = context_store_startup::open(context)?;
-    let sessions = store::Store::open(sessions)?;
+    let sessions = store::Store::open_for_start(sessions, prepared)?;
     undone::settle(&db, now);
     Ok((db, sessions))
 }
@@ -197,7 +200,7 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-fn finish_at(
+pub(super) fn finish_at(
     restored: Restored,
     context: &Path,
     sessions: impl FnOnce() -> Result<PathBuf, String>,
@@ -205,7 +208,7 @@ fn finish_at(
     reached: impl Fn(Boundary),
     stopping: impl Fn() -> bool,
     lost: &BTreeSet<String>,
-) -> Result<Stores, String> {
+) -> Result<Stores, StartupError> {
     let check_stop = || if stopping() { Err(Stopped) } else { Ok(()) };
     let mut code = STORE_UNREADABLE;
     let progress = keep::Progress::new(&restored);
@@ -243,8 +246,12 @@ fn finish_at(
             code = codes::UPDATE_REQUIRED;
             return Err("one of the stores needs a newer version".into());
         }
-        let context_version = context_version?.ok_or("the context store is missing")?;
-        let sessions_version = sessions_version?.ok_or("the session store is missing")?;
+        let context_version = context_version
+            .map_err(|error| read_only::identify(StoreFile::Context, error))?
+            .ok_or("the context store is missing")?;
+        let sessions_version = sessions_version
+            .map_err(|error| read_only::identify(StoreFile::Sessions, error))?
+            .ok_or("the session store is missing")?;
         if context_version < i64::from(context_db::PLUGIN_SCHEMA_VERSION) {
             return Err("one of the store versions cannot be opened".into());
         }
@@ -283,15 +290,18 @@ fn finish_at(
             code = FONSO_NOT_MADE_HERE;
             return Err(local_fonso.into());
         }
-        let db =
-            keep::space::opening(context_store_startup::open_reporting(context, &|version| {
+        let db = keep::space::opening_typed(context_store_startup::open_reporting(
+            context,
+            &|version| {
                 // Progress is advisory; the durable commits and the final reply
                 // still decide the outcome if this write cannot be made.
                 progress.worked(u64::from(version), None, What::RECORDS);
-            }))?;
+            },
+        ))?;
         reached(Boundary::ContextOpened);
         check_stop()?;
-        let store = keep::space::opening(store::Store::open_for_restore(&sessions_path))?;
+        let store =
+            keep::space::opening_typed(store::Store::open_for_restore_typed(&sessions_path))?;
         if sessions_version < store::SCHEMA_VERSION {
             progress.worked(u64::from(store::SCHEMA_VERSION), None, What::CHATS);
         }
@@ -310,13 +320,16 @@ fn finish_at(
         let now = now();
         let (taken_over, reminder_floor) = dreams::take_over(&db, &key, now, || {
             undo.and_then(|undo| keep::previous_reminders(undo, scratch, &progress))
-        })?;
+        })
+        .map_err(|error| read_only::identify(StoreFile::Context, error.into()))?;
         if taken_over {
             progress.worked(1, Some(2), What::RECORDS);
         }
         reached(Boundary::ContextTakenOver);
         check_stop()?;
-        let stopped = store.stop_restored_wrapups(now, reminder_floor)?;
+        let stopped = store
+            .stop_restored_wrapups(now, reminder_floor)
+            .map_err(|error| read_only::identify(StoreFile::Sessions, error.into()))?;
         if stopped > 0 {
             progress.worked(2, Some(2), What::CHATS);
         }
@@ -325,6 +338,7 @@ fn finish_at(
         // A partly installed chat can have no context rows until its next
         // batch. Finish the backup's moves before deciding which chats came
         // only from undo.
+        // The bulk move replay reports ordinary restore errors, not typed store damage.
         let omitted = keep::settle_backup_moves(&db, &store, &key, &releases, check_stop)?;
         reached(Boundary::BackupMovesSettled);
         check_stop()?;
@@ -347,9 +361,11 @@ fn finish_at(
         )?;
         #[cfg(target_os = "macos")]
         if sessions_version < store::SCHEMA_VERSION {
-            store.with_connection_for_restore(|conn| {
-                crate::sqlite_checkpoint::flush_restored_session_upgrade(conn)
-            })?;
+            store
+                .with_connection_for_restore(|conn| {
+                    crate::sqlite_checkpoint::flush_restored_session_upgrade(conn)
+                })
+                .map_err(|error| read_only::identify(StoreFile::Sessions, error.into()))?;
         }
         let reset = keep::record_baselines(
             &db,
@@ -369,14 +385,28 @@ fn finish_at(
     };
     work().map_err(|error| {
         if error.is::<Stopped>() {
-            error.to_string()
+            error.to_string().into()
+        } else if let Some(damage) = error
+            .downcast_ref::<StartupError>()
+            .and_then(StartupError::damage)
+        {
+            refuse_damage(&restored, code, damage)
         } else if keep::space::is_full(error.as_ref()) {
             tracing::warn!(%error, "ck-mc: there is not enough room to bring back the backup");
-            refusal(codes::NO_ROOM, &error, restored.refuse(codes::NO_ROOM))
+            refusal(codes::NO_ROOM, &error, restored.refuse(codes::NO_ROOM)).into()
         } else {
-            refusal(code, &error, restored.refuse(code))
+            refusal(code, &error, restored.refuse(code)).into()
         }
     })
+}
+
+fn refuse_damage(restored: &Restored, code: &str, damage: Damage) -> StartupError {
+    // The refusal marker is needed to roll back the restore even when the
+    // installed database is damaged. Do not write to the stores.
+    if let Err(error) = restored.refuse(code) {
+        tracing::warn!(%error, "ck-mc: could not write the restore refusal for a damaged store");
+    }
+    damage.into()
 }
 
 fn refusal(

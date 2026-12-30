@@ -1174,6 +1174,23 @@ pub(super) async fn run<C: RunnerClient + Router>(
         project_root: job.project_root.clone(),
         payer: shape.payer.clone(),
     };
+    let current = db
+        .with_connection(|conn| -> rusqlite::Result<_> {
+            if crate::attribution::child_may_publish(conn, &child.session, false)? {
+                return Ok(true);
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            mc_db::side_chats::requeue(&tx, &child.session, crate::memory_writes::now_ms())?;
+            turn_one::supersede(&tx, stage)?;
+            tx.commit()?;
+            Ok(false)
+        })
+        .map_err(|error| {
+            SummaryError::Failed(format!("checking the saved summary's input: {error}"))
+        })?;
+    if !current {
+        return Err(SummaryError::InputDeleted);
+    }
     let send_id = record.send_id.clone().unwrap_or_else(|| {
         if sent.tools_removed {
             format!("{}:not-delivered:1", record.child)

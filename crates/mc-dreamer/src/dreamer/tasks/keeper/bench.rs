@@ -245,6 +245,7 @@ impl Start {
             workspace_rules: None,
             embedding: None,
             authorize: None,
+            deletion_fence: None,
         };
         let reader = crate::memory_profile::visibility::Reader::for_profile(&options.profile);
         db.with_connection(|conn| {

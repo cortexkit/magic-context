@@ -349,6 +349,84 @@ fn unreadable_stores_are_reported_in_one_finding_without_file_content() {
 }
 
 #[test]
+fn a_damaged_database_of_the_plugin_is_one_warning_beside_healthy_stores() {
+    let f = Fixture::healthy();
+    let old = f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);
+    for rubbish in [vec![b'x'; 4096], b"PRIVATE_STORE_CANARY".to_vec()] {
+        fs::write(&old, rubbish).unwrap();
+        chmod(&old, 0o600);
+        let findings = f.findings();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let evidence = expect(&findings, "old_database.unreadable", Severity::Warning);
+        assert!(evidence["path"].to_string().contains("context.db"));
+        assert!(!serde_json::to_string(&findings)
+            .unwrap()
+            .contains("PRIVATE_STORE_CANARY"));
+        CheckOutput::new(findings).unwrap();
+    }
+}
+
+#[test]
+fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
+    let f = Fixture::healthy();
+    let old = f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);
+    assert!(f.findings().is_empty());
+    fs::write(&old, b"").unwrap();
+    chmod(&old, 0o600);
+    assert!(f.findings().is_empty());
+    Connection::open(&old)
+        .unwrap()
+        .execute_batch("CREATE TABLE made_up(id INTEGER)")
+        .unwrap();
+    assert!(f.findings().is_empty());
+}
+
+// The check doesn't follow a link, so it can't know what the file behind it
+// holds.
+#[test]
+fn a_link_in_place_of_the_plugins_database_is_not_called_damaged() {
+    let f = Fixture::healthy();
+    let elsewhere = f.home.path().join("elsewhere.db");
+    fs::write(&elsewhere, vec![b'x'; 4096]).unwrap();
+    symlink(
+        &elsewhere,
+        f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB),
+    )
+    .unwrap();
+    let findings = f.findings();
+    assert!(
+        !serde_json::to_string(&findings)
+            .unwrap()
+            .contains("old_database.unreadable"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
+    let f = Fixture::new();
+    for db in [CONTEXT_DB, SESSION_DB] {
+        fs::write(f.data.join(db), b"not SQLite").unwrap();
+        fs::write(f.data.join(files::sidecar(db, "wal")), b"a leftover log").unwrap();
+    }
+    let findings = f.findings();
+    let evidence = expect(&findings, "store.unreadable", Severity::Error);
+    assert_eq!(evidence["context_store"], "context");
+    assert_eq!(evidence["sessions_store"], "sessions");
+    assert!(evidence["context_path"].to_string().contains(CONTEXT_DB));
+    assert!(evidence["sessions_path"].to_string().contains(SESSION_DB));
+    let summary = findings
+        .iter()
+        .find(|f| f.id().as_str() == "store.unreadable")
+        .unwrap()
+        .summary();
+    assert!(summary.contains("mc.db and sessions.db"));
+    assert!(summary.contains("left the contents unchanged"));
+    assert!(summary.contains("do not delete"));
+    CheckOutput::new(findings).unwrap();
+}
+
+#[test]
 fn either_sidecar_skips_context_sql_and_two_busy_stores_share_one_id() {
     for suffix in files::SIDECARS {
         let f = Fixture::healthy();

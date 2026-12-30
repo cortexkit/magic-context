@@ -333,6 +333,7 @@ pub struct Session {
     stretch_check_pending: bool,
     /// A validated answer waiting for the context store to accept it.
     pending_publication: Option<Box<summarizer::PendingPublication>>,
+    summary_input_deleted: bool,
     /// The runner held a summarizer send back until an account has room:
     /// no summary run starts before the time it named. Kept in memory only.
     account_wait: Option<crate::summary::account_wait::Waiting>,

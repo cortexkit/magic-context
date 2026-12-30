@@ -726,6 +726,7 @@ async fn run_inner<C: RunnerClient + Router>(
                             follow,
                             &mut recovered_usage,
                             fence.as_ref(),
+                            job.attribution.as_ref(),
                         )
                         .await
                     {
@@ -753,7 +754,10 @@ async fn run_inner<C: RunnerClient + Router>(
                     .is_some_and(|usage| usage.steps == 0 && usage.unreported_steps == 0);
             let refused_before_model = never_ran
                 || (!observed.accepted && observed.never_delivered)
-                || matches!(&sent, Ok(Err(SummaryError::PackChanged)))
+                || matches!(
+                    &sent,
+                    Ok(Err(SummaryError::PackChanged | SummaryError::InputDeleted))
+                )
                 || (matches!(&sent, Ok(Err(SummaryError::AccountWait(_))))
                     && (!observed.accepted || no_step))
                 || (matches!(&sent, Ok(Err(_))) && no_step);
@@ -783,7 +787,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 ));
             }
             match sent {
-                Ok(Err(SummaryError::PackChanged)) => {
+                Ok(Err(SummaryError::PackChanged | SummaryError::InputDeleted)) => {
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::PackChanged(total));
                 }
@@ -1291,7 +1295,9 @@ async fn run_inner<C: RunnerClient + Router>(
                                         ) => {
                                             break Err(AttemptError::Wait(wait));
                                         }
-                                        Err(SummaryError::PackChanged) => {
+                                        Err(
+                                            SummaryError::PackChanged | SummaryError::InputDeleted,
+                                        ) => {
                                             report(Outcome::Cancelled, &reports).await;
                                             return Err(TaskError::PackChanged(batch_usage(usage)));
                                         }
@@ -1363,7 +1369,7 @@ async fn run_inner<C: RunnerClient + Router>(
                                             reply.text = text;
                                         }
                                     }
-                                    Err(SummaryError::PackChanged) => {
+                                    Err(SummaryError::PackChanged | SummaryError::InputDeleted) => {
                                         report(Outcome::Cancelled, &reports).await;
                                         return Err(TaskError::PackChanged(batch_usage(usage)));
                                     }
@@ -1417,7 +1423,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         &code, floor,
                     )));
                 }
-                Err(SummaryError::PackChanged) => {
+                Err(SummaryError::PackChanged | SummaryError::InputDeleted) => {
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::PackChanged(batch_usage(usage)));
                 }
@@ -1682,7 +1688,7 @@ async fn finalize<C: RunnerClient>(
             | SummaryError::NeverRan(wait)
             | SummaryError::PaidThenWait { wait, .. },
         ) => Err(AttemptError::Wait(wait)),
-        Err(SummaryError::PackChanged) => Err(AttemptError::Failed {
+        Err(SummaryError::PackChanged | SummaryError::InputDeleted) => Err(AttemptError::Failed {
             error: "pack changed".into(),
             request_specific: false,
         }),

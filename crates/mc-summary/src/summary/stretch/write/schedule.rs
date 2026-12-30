@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::context_db::{ContextDb, StoredCompartment, CONTEXT_BUSY_TIMEOUT};
 use crate::count::Counter;
@@ -65,11 +65,24 @@ pub enum Checked {
     Due {
         stretch: Box<HistoryStretch>,
         input: String,
+        deletion_fence: mc_db::side_chats::Fence,
     },
 }
 
 pub fn check(db: &ContextDb, owner: &SessionRef, plan: &Plan, now: i64) -> Result<Checked, String> {
     let (harness, session) = (&owner.harness, &owner.session);
+    let project = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT project_path FROM session_projects WHERE harness = ?1 AND session_id = ?2",
+                params![harness, session],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let deletion_fence = crate::summary::run::summary_deletion_fence(db, owner, project.as_deref())
+        .map_err(|error| error.to_string())?;
     crate::summary::stretch::guard_history_stretch_fingerprints(db, harness, session)?;
     cut_history_stretches(db, harness, session, now)?;
     let stretches = crate::summary::stretch::history_stretches(db, harness, session)?;
@@ -100,6 +113,7 @@ pub fn check(db: &ContextDb, owner: &SessionRef, plan: &Plan, now: i64) -> Resul
             Some(input) => Checked::Due {
                 stretch: Box::new(stretch.clone()),
                 input,
+                deletion_fence,
             },
             // History changed between the guard and this read. Never send
             // text that no longer describes the cut we selected.

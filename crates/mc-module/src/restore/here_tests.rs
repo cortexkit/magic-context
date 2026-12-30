@@ -156,6 +156,39 @@ fn here_counts_an_empty_folder_and_names_an_unreadable_store_without_ids() {
 }
 
 #[test]
+fn here_counts_the_healthy_store_when_the_other_is_damaged() {
+    for damaged in ["mc.db", "sessions.db"] {
+        let folder = tempfile::tempdir().unwrap();
+        let context = folder.path().join("mc.db");
+        let sessions = folder.path().join("sessions.db");
+        let unreadable = json!({"what":"unreadable"});
+        let expected = if damaged == "mc.db" {
+            fs::write(&context, b"not SQLite").unwrap();
+            drop(crate::store::Store::open(&sessions).unwrap());
+            Connection::open(&sessions)
+                .unwrap()
+                .execute_batch("INSERT INTO sessions VALUES ('runner','pi','one','{}');")
+                .unwrap();
+            vec![unreadable, json!({"what":"chats","count":1})]
+        } else {
+            fs::write(&sessions, b"not SQLite").unwrap();
+            context_writer(&context)
+                .execute(INSERT_MEMORY, ["one"])
+                .unwrap();
+            vec![
+                json!({"what":"memories","count":1}),
+                json!({"what":"notes","count":0}),
+                unreadable,
+            ]
+        };
+        let paths = [&context, &sessions];
+        let before = paths.map(|path| fs::read(path).unwrap());
+        assert_eq!(cli_at(folder.path()), expected);
+        assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
+    }
+}
+
+#[test]
 fn command_refuses_placement_undo_and_invalid_run_flags_on_stderr_only() {
     for args in [
         vec!["folder"],

@@ -57,7 +57,11 @@ pub(super) fn execute(session: &Session, sql: &str) {
 /// A head session with a project, three memories, a profile line, three
 /// summaries and sixty messages.
 pub(super) fn head(dir: &std::path::Path) -> (Session, Settings) {
+    // The recorded fixture starts with a zero reminder counter. Freeze its
+    // construction clock; the history head does not depend on reminder IDs.
+    crate::wall_clock::set_test_now(Some(0));
     let (mut session, _, _, _, settings) = fixture();
+    crate::wall_clock::set_test_now(None);
     let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
     session.db = Some(Arc::new(db));
     session.features.summarizer = true;

@@ -50,11 +50,11 @@ chrono = { workspace = true }
 # The machine's IANA time zone name, which dreamer schedules run in.
 iana-time-zone = "0.1.65"
 cortexkit-log = { workspace = true }
-cortexkit-cli-output = "0.1.0"
-cortexkit-doctor = "=0.7.8"
+cortexkit-cli-output = "0.1.1"
+cortexkit-doctor = "=0.7.9"
 cortexkit-paths = { workspace = true }
 cortexkit-persona = { workspace = true }
-cortexkit-restore = "0.1.13"
+cortexkit-restore = "0.1.18"
 tracing = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
@@ -87,7 +87,7 @@ cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-role-routing = { workspace = true }
 cortexkit-role-budget = { workspace = true }
 # A session moves between machines through the agent-data/v1 contract.
-cortexkit-role-agent-data = "=0.5.5"
+cortexkit-role-agent-data = "=0.5.6"
 cortexkit-role-user-commands = "=0.1.8"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 cortexkit-agent-identity = { workspace = true }
@@ -142,11 +142,11 @@ mc-search = { workspace = true, features = ["test-support"] }
 mc-summary = { workspace = true, features = ["test-support"] }
 mc-view = { workspace = true, features = ["test-support"] }
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-role-tool-provider-conformance = "=0.15.51"
+cortexkit-role-tool-provider-conformance = "=0.15.54"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
-cortexkit-role-agent-data = { version = "=0.5.5", features = ["test-vectors"] }
+cortexkit-role-agent-data = { version = "=0.5.6", features = ["test-vectors"] }
 mc-mock-runner = { workspace = true }
 filetime = { workspace = true }
 # The vault's fleet epoch cipher, so the replica tests seal and open as the
@@ -161,7 +161,7 @@ subc-daemon = { workspace = true }
 subc-config = { workspace = true }
 subc-jsonc = { workspace = true }
 subc-transport = { workspace = true }
-cortexkit-test-support = "=0.1.20"
+cortexkit-test-support = "=0.1.21"
 # The SDK's in-process stand-in daemon (`ModuleHarness`), so a test can send a
 # request through the module's real request handler.
 subc-client-rs = { workspace = true, features = ["test-support"] }
@@ -173,7 +173,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 cortexkit-windows-program-info = "=0.1.1"
 
 [target.'cfg(unix)'.dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.8"
+cortexkit-doctor-conformance = "=0.7.9"
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-windows-program-info = "=0.1.1"

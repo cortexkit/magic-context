@@ -1180,6 +1180,67 @@ mod tests {
         assert_eq!(summaries, 0);
     }
 
+    /// A runner can come back from a restart with another id for a message it
+    /// already had. The stored rows have to take over that id at the chat's
+    /// next start, also when that start lets the message go at once.
+    #[tokio::test]
+    async fn a_message_that_the_runner_names_otherwise_after_a_restart_is_saved_under_that_name() {
+        for cut_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.db");
+            let store = Arc::new(crate::store::Store::open(&path).unwrap());
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let saved = |ordinal: u64| {
+                conn.prepare("SELECT message_id FROM app_read_message_index WHERE ordinal=?1")
+                    .unwrap()
+                    .query_map([ordinal as i64], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            let start = || {
+                let mut session = session();
+                session.index_ready = true;
+                session.set_store(Some(store.clone()));
+                session
+            };
+            let publish = |session: &mut Session| {
+                let app = crate::app_read::AppRead::new(Some(path.clone()), None);
+                session.publish_app(&app, true);
+            };
+
+            let mut before = start();
+            let mut entries = before.index.entries().to_vec();
+            entries[4].mid = "live".into();
+            before.index = crate::index::Index::default();
+            before.index.extend(entries);
+            publish(&mut before);
+            assert_eq!(saved(5), ["live"]);
+            drop(before);
+
+            let mut after = start();
+            if !cut_first {
+                publish(&mut after);
+                assert_eq!(saved(5), ["m5"]);
+            }
+            after.cut = Some(100);
+            let gone = after.index.prune_before(100);
+            after.app_persist_cut(&gone);
+            publish(&mut after);
+            for (ordinal, mid) in after
+                .store
+                .as_ref()
+                .unwrap()
+                .message_numbers_after(&after.key, 0)
+                .unwrap()
+            {
+                assert_eq!(mid, format!("m{ordinal}"));
+            }
+            assert_eq!(saved(5), ["m5"]);
+            assert_eq!(saved(200), ["m200"]);
+        }
+    }
+
     #[tokio::test]
     async fn app_read_cut_and_revert_delete_checkpoint_rows_before_restart() {
         let dir = tempfile::tempdir().unwrap();

@@ -841,7 +841,7 @@ impl Session {
             .filter(|key| !wanted.iter().any(|(earlier, _)| earlier == key))
             .collect();
         wanted.extend(injected);
-        wanted.extend(lanes::spent_control_plane(&context, cutoff));
+        wanted.extend(lanes::spent_control_plane(&context));
         let pressure_pass = !self.swept_this_stay
             && (over_limit.is_some() || pass::at_execute(&self.pressure(), settings));
         if pressure_pass {
@@ -958,7 +958,7 @@ impl Session {
             ..context
         };
         let replacements = lanes::lookup_replacements(&cleanup_context, cutoff);
-        let mut cleanup = lanes::superseded_edits(&cleanup_context, cutoff, self.reclaim_bookmark);
+        let mut cleanup = lanes::superseded_edits(&cleanup_context, self.reclaim_bookmark);
         cleanup.extend(
             replacements
                 .iter()

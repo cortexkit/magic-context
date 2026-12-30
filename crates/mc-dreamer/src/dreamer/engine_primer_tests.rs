@@ -386,7 +386,17 @@ async fn a_night_on_which_every_primer_failed_counts_as_failed() {
 
     // A child that looked and found nothing did its work.
     let fixture = Fixture::new(2);
+    let log = crate::test_log::capture();
     let (_, run) = fixture.night(&[Child::Refused, Child::Empty]).await;
+    let log = log.text();
+    let ended = log
+        .lines()
+        .find(|line| line.contains("a task run ended"))
+        .unwrap();
+    assert!(
+        ended.contains("the answers held nothing to save"),
+        "{ended}"
+    );
     assert_eq!(
         (run.outcome.as_str(), run.error.as_deref()),
         ("nothing_to_do", None)

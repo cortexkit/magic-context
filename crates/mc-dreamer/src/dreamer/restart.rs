@@ -546,6 +546,30 @@ pub fn recover(
                 recover_own_app(&tx, id, &owner, &task, &run, dispatch, writer, now)?;
             continue;
         }
+        // A send may have reached the runner after an earlier release saw it
+        // as absent. Ask again for the interrupted run's attributed children
+        // and leave a new run to the next regular schedule, not a resume.
+        let name = store::runner_name(&tx, &id.to_string())?;
+        let deleted = (closed || writer != Liveness::Alive)
+            && mc_db::side_chats::nightly_input_deleted(&tx, &name, now)?;
+        if deleted {
+            let next = cron::next_due(&run.schedule, now.max(run.due_at));
+            tx.execute(
+                "UPDATE dream_schedules SET next_due_at = ?6
+                  WHERE level = ?1 AND owner_id = ?2 AND task = ?3 AND schedule != ''
+                    AND schedule = ?4 AND next_due_at = ?5",
+                params![
+                    owner.level,
+                    owner.owner_id,
+                    task,
+                    run.schedule,
+                    run.due_at,
+                    next
+                ],
+            )?;
+            mark(&tx, id, Disposition::NotResumable, None)?;
+            continue;
+        }
         if !eligible(&kind) || superseded {
             if !closed {
                 let disposition = if superseded {

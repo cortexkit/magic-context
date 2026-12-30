@@ -1,3 +1,4 @@
+use mc_db::startup_error::StoreFile;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -18,10 +19,11 @@ pub(in crate::restore) fn closed_after(
         return Ok(releases);
     }
     let mut backup = BTreeSet::new();
-    db.with_connection(|conn| plan::context_chats(conn, &mut backup, Inventory::Backup))?;
-    store.with_connection_for_restore(|conn| {
-        sessions::collect(conn, &mut backup, Inventory::Backup)
-    })?;
+    db.with_connection(|conn| plan::context_chats(conn, &mut backup, Inventory::Backup))
+        .map_err(|error| read_only::identify(StoreFile::Context, error.into()))?;
+    store
+        .with_connection_for_restore(|conn| sessions::collect(conn, &mut backup, Inventory::Backup))
+        .map_err(|error| read_only::identify(StoreFile::Sessions, error.into()))?;
     Ok(releases
         .into_iter()
         .filter(|one| {
@@ -54,13 +56,15 @@ pub(in crate::restore) fn owned_overlap(
         let mut backup = BTreeSet::new();
         plan::context_chats(conn, &mut backup, Inventory::Backup)?;
         Ok(Some(backup))
-    })?
+    })
+    .map_err(|error| read_only::identify(StoreFile::Context, error))?
     else {
         return Ok(false);
     };
     read_only::read(sessions_path, |store| {
         sessions::collect(store, &mut backup, Inventory::Backup)
-    })?
+    })
+    .map_err(|error| read_only::identify(StoreFile::Sessions, error))?
     .ok_or("the session store is missing")?;
     if backup.is_empty() {
         return Ok(false);

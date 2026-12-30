@@ -10,6 +10,7 @@
     "causes": "rest",
     "causes_tests": "rest",
     "context_read": "rest",
+    "damaged_store": "rest",
     "db_joined_tests": "rest",
     "diagnostics_findings": "rest",
     "doctor": "rest",

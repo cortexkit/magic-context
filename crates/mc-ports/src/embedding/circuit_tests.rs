@@ -116,6 +116,13 @@ impl Endpoint {
             .with_timeouts_for_test(Duration::from_millis(100), Duration::from_millis(100))
     }
 
+    /// For an endpoint that answers at once: on a busy computer even that can
+    /// take longer than the short limit of [`Self::provider`].
+    pub fn patient_provider(&self) -> Provider {
+        let limit = Duration::from_secs(60);
+        Provider::for_test(&self.url, "test-model").with_timeouts_for_test(limit, limit)
+    }
+
     pub async fn request_seen(&mut self) {
         tokio::time::timeout(Duration::from_secs(2), self.accepted.recv())
             .await
@@ -352,7 +359,7 @@ async fn a_failed_request_is_logged_with_the_status_the_endpoint_gave() {
         let logs = crate::test_log::capture();
         let server = Endpoint::hanging().await;
         server.respond(status, "the endpoint's own words", false);
-        let provider = server.provider();
+        let provider = server.patient_provider();
         let _ = provider.try_embed_documents(&["text".into()]).await;
         let text = logs.text();
         assert_eq!(
@@ -377,7 +384,7 @@ async fn a_refusal_is_logged_with_its_status_once_an_hour() {
     let logs = crate::test_log::capture();
     let server = Endpoint::hanging().await;
     server.respond(422, "too long", false);
-    let provider = server.provider();
+    let provider = server.patient_provider();
     for _ in 0..3 {
         let _ = provider.try_embed_documents(&["text".into()]).await;
     }

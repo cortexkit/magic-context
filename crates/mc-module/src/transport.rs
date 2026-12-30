@@ -2440,7 +2440,7 @@ enum AppAnswer {
 /// admission rather than judged as an app route.
 /// A harness switch refusal as the route answers it: an error frame with
 /// its code, message and detail.
-fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
+pub(crate) fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
     match refusal.detail {
         Some(detail) => HandlerOutcome::ErrorWithDetail {
             code: refusal.code,

@@ -1336,6 +1336,13 @@ impl Session {
             through: self.summarized_through(),
         });
         let summarized = match result {
+            Err(run::SummaryError::InputDeleted) => {
+                if let Some(reservation) = reservation {
+                    self.drain.release(reservation);
+                }
+                self.restore_floor_lift(lift);
+                return None;
+            }
             Ok(Some(summarized)) => {
                 // The runner served the summarizer, so whatever account wait
                 // an earlier send met is over, and an older one that arrives
@@ -1524,6 +1531,10 @@ impl Session {
         self.pending_publication.is_some()
     }
 
+    pub(crate) fn take_deleted_summary_input(&mut self) -> bool {
+        std::mem::take(&mut self.summary_input_deleted)
+    }
+
     /// Retry before the next view or summary decision. A failed transcript
     /// read is not evidence that the words changed, so keep the result held.
     pub(crate) async fn retry_summary_publication<C: RunnerClient>(
@@ -1623,6 +1634,10 @@ impl Session {
         fault: PublishFault,
         now_ms: i64,
     ) -> Option<PendingPublication> {
+        if fault == PublishFault::InputDeleted {
+            self.summary_input_deleted = true;
+            return None;
+        }
         // When an earlier try was stored after all, the rows are there and
         // the session doesn't know them: the next summary would then collide
         // with them as this one did.
@@ -1744,6 +1759,8 @@ impl Session {
                 reverted_from: self.reverted_summaries.map(|reverted| reverted.sequence()),
                 damaged_from: self.damaged_summaries_from,
             };
+            let child = publication.result.source.child();
+            let fact = child.map(crate::attribution::fact_id);
             let stored = db.publish_summaries_with_receipt(
                 &self.key.harness,
                 &self.key.session,
@@ -1751,6 +1768,7 @@ impl Session {
                 publication.result.publication.as_ref(),
                 &publication.recall,
                 obsolete,
+                child.zip(fact.as_deref()),
                 now_ms,
             )?;
             if let Some(telemetry) = &publication.result.telemetry {

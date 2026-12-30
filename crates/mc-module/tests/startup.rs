@@ -191,7 +191,6 @@ fn probes_need_no_connection_and_create_no_files() {
 #[tokio::test]
 async fn manifest_probe_matches_the_registration_hello() {
     use std::time::Duration;
-    use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
 
     // This peer stops at HELLO, before any daemon settings or routes are
     // available. Capture the full manifest so the offline probe can be
@@ -244,26 +243,7 @@ async fn manifest_probe_matches_the_registration_hello() {
             moves_on
         );
 
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let connection = ConnectionInfo {
-            schema: connection_file::SCHEMA_VERSION,
-            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
-            endpoints: vec![Endpoint {
-                host: "127.0.0.1".into(),
-                port: listener.local_addr().unwrap().port(),
-            }],
-            key: vec![0x42; connection_file::KEY_LEN],
-            daemon_id: [0x61; connection_file::DAEMON_ID_LEN],
-            pid: std::process::id(),
-            daemon_ver: "0.0.0".into(),
-        };
-        // With a group-writable umask the writer of the connection file would
-        // refuse this folder.
-        mc_module::private_permissions::tighten_tree(root.path());
-        let path = root.path().join("connection.json");
-        connection_file::write_atomic(&path, &connection).unwrap();
+        let (listener, connection, path) = test_listener(root.path()).await;
         let mut serve = command(root.path());
         serve
             .current_dir(root.path())
@@ -324,6 +304,119 @@ async fn manifest_probe_matches_the_registration_hello() {
         }
         assert_eq!(actual, expected, "MAGIC_CONTEXT_AGENT_DATA={enabled}");
     }
+}
+
+async fn test_listener(
+    root: &Path,
+) -> (
+    tokio::net::TcpListener,
+    subc_transport::connection_file::ConnectionInfo,
+    std::path::PathBuf,
+) {
+    use subc_transport::connection_file::{self, ConnectionInfo, Endpoint};
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let connection = ConnectionInfo {
+        schema: connection_file::SCHEMA_VERSION,
+        wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+        endpoints: vec![Endpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        }],
+        key: vec![0x42; connection_file::KEY_LEN],
+        daemon_id: [0x61; connection_file::DAEMON_ID_LEN],
+        pid: std::process::id(),
+        daemon_ver: "0.0.0".into(),
+    };
+    // With a group-writable umask the writer would refuse this folder.
+    mc_module::private_permissions::tighten_tree(root);
+    let path = root.join("connection.json");
+    connection_file::write_atomic(&path, &connection).unwrap();
+    (listener, connection, path)
+}
+
+#[tokio::test]
+async fn startup_drains_damaged_store_cleanly() {
+    use std::time::{Duration, SystemTime};
+    use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
+    use subc_transport::{authenticate_server, read_frame, write_frame};
+
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    std::fs::write(&context, b"not SQLite").unwrap();
+    let (listener, connection, path) = test_listener(root.path()).await;
+    let mut serve = command(root.path());
+    serve
+        .env("MAGIC_CONTEXT_DB", context)
+        .arg("--subc")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let child = tokio::process::Command::from(serve)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child_wait = Box::pin(child.wait_with_output());
+    let deadline = Duration::from_secs(60);
+    let (mut peer, hello) = tokio::select! {
+        result = tokio::time::timeout(deadline, async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            authenticate_server(&mut peer, &connection.key, &connection.daemon_id, &connection.daemon_ver, deadline).await.unwrap();
+            let hello = read_frame(&mut peer).await.unwrap().expect("module sends HELLO");
+            (peer, hello)
+        }) => result.expect("the damaged module still reaches HELLO"),
+        output = &mut child_wait => panic!("the damaged module exited before registration: {:?}", output.unwrap()),
+    };
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let body: serde_json::Value = serde_json::from_slice(&hello.body).unwrap();
+    // It takes calls at once: `ck restore` asks it what a backup would replace.
+    // A manifest names `ready` only to say no.
+    assert_ne!(body["manifest"]["ready"], false);
+
+    let frame = |ty, corr, body| {
+        Frame::build(
+            ty,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            corr,
+            body,
+        )
+        .unwrap()
+    };
+    let ack = serde_json::json!({"negotiated_ver": PROTOCOL_VERSION, "subc_ops": [], "subc_capabilities": []});
+    write_frame(
+        &mut peer,
+        &frame(
+            FrameType::HelloAck,
+            hello.header.corr,
+            serde_json::to_vec(&ack).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let deadline_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 2000;
+    let push = serde_json::json!({"op":"module.draining", "reason":"daemon_shutdown", "deadline_ms": deadline_ms});
+    write_frame(
+        &mut peer,
+        &frame(FrameType::Push, 0, serde_json::to_vec(&push).unwrap()),
+    )
+    .await
+    .unwrap();
+    write_frame(&mut peer, &frame(FrameType::Goodbye, 0, vec![]))
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(deadline, child_wait)
+        .await
+        .expect("the module ends after the drain")
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]
@@ -425,6 +518,69 @@ fn start_through_store_open(root: &Path) {
         "{}",
         stderr(&output)
     );
+}
+
+fn assert_startup_refused(root: &Path, context: &Path, needle: &str) {
+    let output = command(root)
+        .env("MAGIC_CONTEXT_DB", context)
+        .arg("--subc")
+        .arg(root.join("missing-connection.json"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains(needle), "{error}");
+    assert!(
+        !error.contains("ConnectionFile"),
+        "registration was attempted: {error}"
+    );
+}
+
+#[test]
+fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
+    use mc_module::context_db::{ContextDb, SCHEMA_VERSION};
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(ContextDb::create(&context).unwrap());
+    let conn = rusqlite::Connection::open(&context).unwrap();
+    conn.execute(
+        "UPDATE schema_migrations SET version = ?1 WHERE version = ?2",
+        [SCHEMA_VERSION + 1, SCHEMA_VERSION],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE cortexkit_schema_needed SET version = ?1",
+        [SCHEMA_VERSION + 1],
+    )
+    .unwrap();
+    drop(conn);
+    assert_startup_refused(root.path(), &context, "this ck-mc reads version");
+
+    // Promise SQLite that the newest migration has not run, but leave its
+    // tables in place. The ordinary duplicate-table error is not corruption.
+    let conn = rusqlite::Connection::open(&context).unwrap();
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE version > ?1",
+        [SCHEMA_VERSION - 1],
+    )
+    .unwrap();
+    drop(conn);
+    assert_startup_refused(root.path(), &context, "already exists");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_refuses_a_store_without_read_access_before_registration() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&context).unwrap());
+    std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&context).is_err() {
+        assert_startup_refused(root.path(), &context, "unable to open database file");
+    }
+    // A privileged test process may be able to read a mode-zero file.
+    std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]
@@ -536,7 +692,8 @@ fn a_released_pre_mark_binary_creates_stores_and_refuses_them_after_migration() 
             before
         );
     };
-    unchanged("schema version 125; this ck-mc reads version 123");
+    unchanged("schema version 126; this ck-mc reads version 123");
+    mc_module::context_db::rewind_126_for_tests(&context);
     mc_module::context_db::rollback_context_125(&context).unwrap();
     mc_module::context_db::rollback_context_124(&context).unwrap();
     unchanged("has schema version 9; this ck-mc supports 8");

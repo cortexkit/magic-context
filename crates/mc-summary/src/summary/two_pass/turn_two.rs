@@ -514,6 +514,15 @@ impl Carrier {
         )
     }
 
+    fn input_deleted(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        let carrier = self.child(&self.child).session;
+        if crate::attribution::child_may_publish(conn, &carrier, false)? {
+            return Ok(false);
+        }
+        mc_db::side_chats::requeue(conn, &carrier, crate::memory_writes::now_ms())?;
+        Ok(true)
+    }
+
     /// Send `prompt` in `child` under `send_id` with `system`, and wait. A
     /// send that creates a check child records its attribution fact in `db`
     /// first.
@@ -544,6 +553,26 @@ impl Carrier {
     ) -> Result<run::Reply, SummaryError> {
         use cortexkit_role_routing::report::Outcome as RouteOutcome;
         let prompt = prompt.into();
+        let deletion_fence = db
+            .with_connection(|conn| {
+                let first = self.child(&self.child).session;
+                mc_db::side_chats::Fence::stored(conn, &crate::attribution::fact_id(&first))
+            })
+            .map_err(|error| {
+                SummaryError::Failed(format!("reading the summary input fence: {error}"))
+            })?;
+        if db
+            .with_connection(|conn| self.input_deleted(conn))
+            .map_err(|error| {
+                SummaryError::Failed(format!("checking the summary input fence: {error}"))
+            })?
+        {
+            return Err(SummaryError::InputDeleted);
+        }
+        let deletion_fence = match deletion_fence {
+            Some(fence) => fence,
+            None => run::summary_deletion_fence(db, &self.owner_key(), self.project.as_deref())?,
+        };
         let purpose = self.purpose();
         let how = Model {
             model: &self.model,
@@ -567,6 +596,7 @@ impl Carrier {
             attribution: Some(crate::attribution::Attribution {
                 db,
                 purpose: &purpose,
+                deletion_fence: Some(&deletion_fence),
             }),
         };
         let mut usage: Option<StepUsage> = None;
@@ -1615,6 +1645,10 @@ impl<C: RunnerClient> Resolver<'_, C> {
         // A pack update can also land while a decision is waiting on a check.
         // Fence the decision write itself, not just receipt of the main reply.
         let (result, released) = write(self.db, |tx, current| -> Result<_, E> {
+            if self.carrier.input_deleted(tx)? {
+                revoke_in(tx, stage, None)?;
+                return Ok((None, None));
+            }
             let stamp: Option<(Option<String>, Option<i64>)> = tx
                 .query_row(
                     "SELECT json_extract(request_json, '$.memoryReaderDigest'),
@@ -2448,9 +2482,14 @@ impl<C: RunnerClient> Resolver<'_, C> {
                             "verdicts": if reply.length_capped { Vec::new() } else { gates::parse_verdicts(&reply.text) },
                             "lengthCapped": reply.length_capped,
                         });
-                        self.db
+                        let recorded = self.db
                             .with_connection(|conn| {
-                                let tx = conn.transaction()?;
+                                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                                if self.carrier.input_deleted(&tx)? {
+                                    revoke_in(&tx, &reservation.stage_key, None)?;
+                                    tx.commit()?;
+                                    return Ok(false);
+                                }
                                 tx.execute(
                                     &format!(
                                         "UPDATE memory_check_attempts
@@ -2463,17 +2502,26 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 // A retired chat's fact it decided is gone:
                                 // its copies of that chat's text go too.
                                 closed_material::check_closed(&tx, &key)?;
-                                tx.commit()
+                                tx.commit()?;
+                                Ok(true)
                             })
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error: rusqlite::Error| error.to_string())?;
                         self.client.child_done(&child).await;
+                        if !recorded {
+                            return Ok(Err(Stopped::Session));
+                        }
                         reply
                     }
                     Err((
                         SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_),
                         by_stop,
                     )) => return Ok(Err(Stopped::Unknown { by_stop })),
-                    Err((SummaryError::StoppedBeforeSend | SummaryError::PackChanged, _)) => {
+                    Err((
+                        SummaryError::StoppedBeforeSend
+                        | SummaryError::PackChanged
+                        | SummaryError::InputDeleted,
+                        _,
+                    )) => {
                         return Ok(Err(Stopped::Session));
                     }
                     Err((error, _)) if error.own_app_cancelled() => {
@@ -2588,6 +2636,10 @@ pub fn reserve(
 ) -> rusqlite::Result<Option<Reserved>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let publication = &job.continuation.publication_id;
+    if carrier.input_deleted(&tx)? {
+        tx.commit()?;
+        return Ok(None);
+    }
     let summary_only = crate::memory_levels::SUMMARY_ONLY_STAGE_KEY;
     if job.project == summary_only || tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM memory_publications WHERE publication_id = ?1 AND project_path = ?2)",
@@ -2759,6 +2811,9 @@ pub fn record_reply(
     carrier: &Carrier,
     reply: &run::Reply,
 ) -> rusqlite::Result<()> {
+    if carrier.input_deleted(conn)? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE memory_stage_attempts SET reply_json = ?2, reported_profile_json = ?3, state = 'replied'
          WHERE stage_key = ?1 AND state IN ('reserved', 'sending')",
@@ -2783,6 +2838,10 @@ fn accept_reply(
     generation: u64,
 ) -> Result<Option<&'static str>, String> {
     let refusal = write(db, |tx, current| -> rusqlite::Result<_> {
+        if carrier.input_deleted(tx)? {
+            revoke_in(tx, stage, Some("$.itemsHeldForDeletion"))?;
+            return Ok(Some(("input_deleted", None)));
+        }
         if let Some(reason) = stamp_refusal(current, expected, reader_digest, generation) {
             return Ok(Some((reason, release_changed_pack(tx, stage)?)));
         }
@@ -3847,6 +3906,17 @@ async fn recover_one<C: RunnerClient>(
         return Ok(None);
     };
     carrier.attribute_for(job);
+    if write(db, |tx, _| -> rusqlite::Result<_> {
+        if !carrier.input_deleted(tx)? {
+            return Ok(false);
+        }
+        revoke_in(tx, stage, Some("$.itemsHeldForDeletion"))?;
+        Ok(true)
+    })
+    .map_err(|error| error.to_string())?
+    {
+        return Ok(None);
+    }
     track_stage(
         db,
         &carrier,
@@ -4143,6 +4213,13 @@ async fn reattach<C: RunnerClient>(
             Err((error, _)) if error.own_app_cancelled() => {
                 revoke_for_account(db, stage)?;
                 client.child_done(&carrier.child(&carrier.child)).await;
+                return Ok(None);
+            }
+            Err((SummaryError::InputDeleted, _)) => {
+                write(db, |tx, _| {
+                    revoke_in(tx, stage, Some("$.itemsHeldForDeletion"))
+                })
+                .map_err(|error| error.to_string())?;
                 return Ok(None);
             }
             Err((SummaryError::PackChanged, _)) => {
@@ -4833,6 +4910,13 @@ async fn send_claimed<C: RunnerClient>(
         .map_err(SummaryError::split_stop)
     {
         Ok(reply) => reply,
+        Err((SummaryError::InputDeleted, _)) => {
+            write(db, |tx, _| {
+                revoke_in(tx, &reserved.stage, Some("$.itemsHeldForDeletion"))
+            })
+            .map_err(|error| error.to_string())?;
+            return Ok(Outcome::Skipped("input_deleted"));
+        }
         Err((SummaryError::PackChanged, _)) => {
             // The input authority changed before the prompt was dispatched,
             // so nothing reached a model: its items spend no send.

@@ -215,6 +215,7 @@ async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
         attribution: Some(crate::attribution::Attribution {
             db: &db,
             purpose: &purpose,
+            deletion_fence: None,
         }),
         keep_child: false,
         cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,

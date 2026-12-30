@@ -58,6 +58,18 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     entry!("src/health-summary/epoch-hold.txt", summaries::EPOCH_HOLD);
     entry!("src/health-summary/hub-hold.txt", summaries::HUB_HOLD);
     entry!(
+        "src/health-summary/hub-space-full.txt",
+        summaries::HUB_SPACE_FULL
+    );
+    entry!(
+        "src/health-summary/hub-space-near-limit.txt",
+        summaries::HUB_SPACE_NEAR_LIMIT
+    );
+    entry!(
+        "src/health-summary/hub-space-warning.txt",
+        summaries::HUB_SPACE_WARNING
+    );
+    entry!(
         "src/health-summary/replica-failure.txt",
         summaries::REPLICA_FAILURE
     );

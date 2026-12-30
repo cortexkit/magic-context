@@ -54,6 +54,17 @@ fn revision(conn: &Connection, id: i64) -> i64 {
     .unwrap()
 }
 
+fn assert_person_capture(conn: &Connection, id: i64, change: &str, base: i64, after: i64) {
+    assert_eq!(queued(conn), [format!("memory:{id} {change}")]);
+    assert_eq!(revision(conn, id), after);
+    let captured = conn.query_row(
+        "SELECT base_revision, revision FROM replica_outbox WHERE kind = 'memory' AND local_id = ?1 AND state = 'pending'",
+        [id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    ).unwrap();
+    assert_eq!(captured, (base, after));
+}
+
 #[test]
 fn the_memory_tool_queues_one_row_per_memory_it_writes() {
     let (_dir, db) = store();
@@ -115,7 +126,12 @@ async fn the_persons_commands_and_undo_queue_one_row_per_memory() {
         };
 
         mark_sent(conn);
-        let before = revisions(conn);
+        assert_eq!(revision(conn, id), 1);
+        conn.execute(
+            "INSERT INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
+             VALUES (?1, 1, 0, 'old', '[]')",
+            [id],
+        ).unwrap();
         person::edit(
             conn,
             &owner,
@@ -127,25 +143,29 @@ async fn the_persons_commands_and_undo_queue_one_row_per_memory() {
             },
         )
         .unwrap();
-        assert_captured(conn, &before, &[&format!("memory:{id} update")]);
+        assert_person_capture(conn, id, "update", 1, 65_538);
 
         mark_sent(conn);
-        let before = revisions(conn);
         let entry = person::entry(conn, id, revision(conn, id))
             .unwrap()
             .unwrap();
         person::undo(conn, &owner, target(conn), &entry).unwrap();
-        assert_captured(conn, &before, &[&format!("memory:{id} update")]);
+        assert_eq!(entry.before.unwrap()["revision"], 1);
+        assert_person_capture(conn, id, "update", 65_538, 131_075);
 
         mark_sent(conn);
-        let before = revisions(conn);
         person::set_status(conn, &owner, &[target(conn)], Status::Archive).unwrap();
-        assert_captured(conn, &before, &[&format!("memory:{id} archive")]);
+        assert_person_capture(conn, id, "archive", 131_075, 196_612);
 
         mark_sent(conn);
-        let before = revisions(conn);
         person::set_status(conn, &owner, &[target(conn)], Status::Restore).unwrap();
-        assert_captured(conn, &before, &[&format!("memory:{id} restore")]);
+        assert_person_capture(conn, id, "restore", 196_612, 262_149);
+        let carried: String = conn.query_row(
+            "SELECT text_hash FROM memory_clause_evidence WHERE memory_id = ?1 AND revision = 262149",
+            [id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(carried, "old");
 
         let row = crate::memory_writes::get_memory(conn, id).unwrap().unwrap();
         (owner, id, person::DeleteTarget::from(&row))
@@ -177,6 +197,7 @@ fn promoting_or_dismissing_an_observation_queues_the_memory_and_the_observation(
         mark_sent(conn);
         let before = revisions(conn);
         let memory = person::promote(conn, 1, ("mc:user-unsorted", "USER_MEMORY")).unwrap();
+        assert_eq!(revision(conn, memory), 65_537);
         assert_captured(
             conn,
             &before,
@@ -186,6 +207,210 @@ fn promoting_or_dismissing_an_observation_queues_the_memory_and_the_observation(
         let before = revisions(conn);
         assert_eq!(person::dismiss_observations(conn, &[2]).unwrap(), 1);
         assert_captured(conn, &before, &["observation:2 metadata"]);
+        mark_sent(conn);
+        let before = revisions(conn);
+        assert!(matches!(person::promote(conn, 1, ("mc:user-unsorted", "USER_MEMORY")), Err(person::PersonError::Stale)));
+        assert_eq!(person::dismiss_observations(conn, &[2]).unwrap(), 0);
+        assert_eq!(revisions(conn), before);
+        let pending: i64 = conn.query_row("SELECT count(*) FROM replica_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0);
+    });
+}
+
+#[test]
+fn a_persons_metadata_edit_keeps_its_exact_revision_and_evidence_in_every_outbox_state() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        for state in ["unshared", "pending", "sending", "published", "settled"] {
+            let id = global_memory(conn, state);
+            conn.execute("UPDATE memories SET revision = 6 WHERE id = ?1", [id]).unwrap();
+            if state != "unshared" {
+                mark_sent(conn);
+            }
+            conn.execute(
+                "UPDATE memories SET revision = 7, importance = 65 WHERE id = ?1",
+                [id],
+            ).unwrap();
+            match state {
+                "settled" => mark_sent(conn),
+                "sending" | "published" => {
+                    conn.execute("UPDATE replica_outbox SET state = ?1, frozen = '{}' WHERE local_id = ?2", rusqlite::params![state, id]).unwrap();
+                }
+                _ => {}
+            }
+            conn.execute(
+                "INSERT INTO memory_clause_evidence(memory_id, revision, clause_ordinal, text_hash, evidence_json)
+                 VALUES (?1, 7, 0, 'old', '[]')",
+                [id],
+            ).unwrap();
+            person::edit(conn, &person::global(), Target { id, revision: 7 }, &Edit {
+                category: Some(("swe:constraints".into(), "CONSTRAINTS".into())),
+                importance: Some(98),
+                ..Edit::default()
+            }).unwrap();
+            assert_eq!(revision(conn, id), 65_544, "{state}");
+            let captured = conn.query_row(
+                "SELECT base_revision, revision FROM replica_outbox WHERE local_id = ?1 AND state = 'pending'",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap();
+            assert_eq!(captured, (match state { "unshared" => 0, "pending" => 6, _ => 7 }, 65_544), "{state}");
+            let evidence: String = conn.query_row(
+                "SELECT text_hash FROM memory_clause_evidence WHERE memory_id = ?1 AND revision = 65544",
+                [id],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(evidence, "old");
+            mark_sent(conn);
+        }
+    });
+}
+
+#[test]
+fn a_person_command_that_changes_nothing_leaves_no_revision_for_the_nightly_writer_to_inherit() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let owner = person::global();
+        for case in ["text", "category", "importance", "clamped importance", "archive", "restore", "undo", "undo a creation", "undo run"] {
+            let id = global_memory(conn, case);
+            conn.execute(
+                "UPDATE memories SET revision = 7, importance = ?2, safety_critical = 1, metadata_json = '{}',
+                        status = CASE WHEN ?3 IN ('archive', 'undo a creation') THEN 'archived' ELSE 'active' END
+                  WHERE id = ?1",
+                rusqlite::params![id, crate::memory_writes::SAFETY_CRITICAL_MIN_IMPORTANCE, case],
+            ).unwrap();
+            mark_sent(conn);
+            let target = Target { id, revision: 7 };
+            let result = match case {
+                "archive" | "restore" => {
+                    let status = if case == "archive" { Status::Archive } else { Status::Restore };
+                    assert!(matches!(person::set_status(conn, &owner, &[target], status), Err(person::PersonError::Stale)));
+                    serde_json::Value::Null
+                }
+                "undo" | "undo a creation" | "undo run" => {
+                    let mut before = crate::memory_writes::history_snapshot(conn, id).unwrap().unwrap();
+                    // The ID from this computer's old user-memory table stays local.
+                    before["metadataJson"] = json!(r#"{"user_memory_id":51}"#);
+                    if case == "undo run" {
+                        person::undo_run(conn, &owner, 12, &person::RunUndo {
+                            restore: vec![(target, Some(before))],
+                            mappings: vec![person::MappingUndo { id, from: vec![], to: vec![] }],
+                            ..Default::default()
+                        }).unwrap()
+                    } else {
+                        person::undo(conn, &owner, target, &person::Entry {
+                            before: (case != "undo a creation").then_some(before),
+                            after: json!({"revision": 4}),
+                            key: "old-decision".into(),
+                        }).unwrap()
+                    }
+                }
+                _ => {
+                    let edit = match case {
+                        "text" => Edit { content: Some(case.to_owned()), ..Edit::default() },
+                        "category" => Edit { category: Some(("mc:user-unsorted".into(), "USER_MEMORY".into())), ..Edit::default() },
+                        "importance" => Edit { importance: Some(crate::memory_writes::SAFETY_CRITICAL_MIN_IMPORTANCE), ..Edit::default() },
+                        _ => Edit { importance: Some(1), ..Edit::default() },
+                    };
+                    person::edit(conn, &owner, target, &edit).unwrap()
+                }
+            };
+            assert!(result.is_null(), "{case}");
+            assert_eq!(revision(conn, id), 7, "{case}");
+            let count = |table| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("replica_outbox"), 0, "{case} left a pending or raised row");
+            assert_eq!(count("memory_history"), 0, "{case} left history");
+
+            let tx = conn.transaction().unwrap();
+            super::name_writer(&tx, "dreamer", Some(1), &[("dreamer.global".to_owned(), 1)]).unwrap();
+            tx.execute("UPDATE memories SET verified_at = 99 WHERE id = ?1", [id]).unwrap();
+            super::unname_writer(&tx).unwrap();
+            tx.commit().unwrap();
+            assert_person_capture(conn, id, "metadata", 7, 8);
+        }
+    });
+}
+
+#[test]
+fn undo_leaves_a_memory_alone_when_only_its_local_source_session_differs() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let id = global_memory(conn, "Keep the source session here.");
+        conn.execute(
+            "UPDATE memories SET source_session_id = 'local-session', revision = 7 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        mark_sent(conn);
+        let mut before = crate::memory_writes::history_snapshot(conn, id)
+            .unwrap()
+            .unwrap();
+        before["sourceSessionId"] = json!("older-local-session");
+        before["revision"] = json!(6);
+        let entry = person::Entry {
+            before: Some(before),
+            after: crate::memory_writes::history_snapshot(conn, id)
+                .unwrap()
+                .unwrap(),
+            key: "old-decision".into(),
+        };
+
+        let decision =
+            person::undo(conn, &person::global(), Target { id, revision: 7 }, &entry).unwrap();
+
+        assert!(decision.is_null());
+        assert_eq!(
+            crate::memory_writes::history_snapshot(conn, id).unwrap(),
+            Some(entry.after)
+        );
+        let writes: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM replica_outbox),
+                    (SELECT count(*) FROM memory_history),
+                    (SELECT count(*) FROM memory_journal)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(writes, (0, 0, 0));
+    });
+}
+
+#[test]
+fn run_undo_refuses_a_mapping_that_changed_after_the_plan_was_read() {
+    use crate::memory_writes::mapping::{mapping_rows, put_mapping, MappingRow};
+
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let id = global_memory(conn, "Map this to the file that owns it.");
+        let mapping = |path: &str| MappingRow {
+            file_path: path.into(),
+            mapping_origin: "mapper".into(),
+            verified_at: 0,
+            mapped_at: 20,
+        };
+        put_mapping(conn, id, &[mapping("src/nightly.rs")]).unwrap();
+        let plan = person::RunUndo {
+            mappings: vec![person::MappingUndo {
+                id,
+                from: mapping_rows(conn, id).unwrap(),
+                to: vec![mapping("src/before.rs")],
+            }],
+            ..Default::default()
+        };
+        let later = [mapping("src/later.rs")];
+        put_mapping(conn, id, &later).unwrap();
+        mark_sent(conn);
+        let before = revisions(conn);
+
+        let result = person::undo_run(conn, &person::global(), 12, &plan);
+
+        assert!(
+            matches!(result, Err(person::PersonError::Stale)),
+            "{result:?}"
+        );
+        assert_eq!(mapping_rows(conn, id).unwrap(), later);
+        assert_captured(conn, &before, &[]);
     });
 }
 

@@ -108,8 +108,9 @@ fn schema_118_backfills_agent_memories_without_rejoining_or_requeuing_other_owne
 fn rollback_118_drops_only_queued_agent_sends_and_restores_the_117_capture_rules() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
-    let db = ContextDb::create_for_tests(&path).unwrap();
-    let (agent, project) = db.with_connection(|conn| {
+    let db = crate::context_migrations::app_move_125::create_125_for_tests(&path);
+    let (agent, project) = {
+        let conn = &db;
         let agent = insert(conn, "agent", "agent_0000000000000002");
         let retired = insert(conn, "agent", "agent_0000000000000003");
         let project = insert(conn, "project", "pj-one");
@@ -127,7 +128,7 @@ fn rollback_118_drops_only_queued_agent_sends_and_restores_the_117_capture_rules
             ]
         );
         (agent, project)
-    });
+    };
     drop(db);
     crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();

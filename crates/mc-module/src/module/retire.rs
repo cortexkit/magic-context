@@ -25,13 +25,32 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// served; `Err` when the list can't be read, and then the module must
     /// not serve, since an unread list may name any chat.
     pub fn hold_closed_chats(&self) -> Result<usize, String> {
+        self.hold_closed_chats_for_start()
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn hold_closed_chats_for_start(
+        &self,
+    ) -> Result<usize, mc_db::startup_error::StartupError> {
         let Some(db) = self.inner.db.as_deref() else {
             return Ok(0);
         };
+        Self::load_closed_chats(db, &self.inner.journal)
+    }
+
+    pub(super) fn load_closed_chats(
+        db: &ContextDb,
+        journal: &crate::agent_data::Journal,
+    ) -> Result<usize, mc_db::startup_error::StartupError> {
+        use mc_db::startup_error::StoreFile;
         let closed = db
             .with_connection(|conn| crate::retire::rows::closed(conn))
-            .map_err(|error| format!("the chats a retire closed could not be read: {error}"))?;
-        let gate = self.inner.journal.gate();
+            .map_err(|error| {
+                StoreFile::Context.sqlite(error, |error| {
+                    format!("the chats a retire closed could not be read: {error}")
+                })
+            })?;
+        let gate = journal.gate();
         for (session, state) in &closed {
             let state = if state == "deleting" {
                 crate::agent_data::gate::Retired::Deleting
@@ -47,7 +66,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| {
-                format!("the project removal's started chats could not be read: {error}")
+                StoreFile::Context.sqlite(error, |error| {
+                    format!("the project removal's started chats could not be read: {error}")
+                })
             })?;
         for session in &project_started {
             if !gate.try_hold_erasing(session) {

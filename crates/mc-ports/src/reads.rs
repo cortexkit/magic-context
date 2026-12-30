@@ -104,6 +104,10 @@ pub fn check_page(
     Ok(())
 }
 
+/// The message of a named read whose runner answered twice without saying
+/// what became of a name.
+pub const UNANSWERED: &str = "runner fault: named read left names unanswered after their retry";
+
 /// Read any number of names in full, sequentially, retaining reply order.
 /// A failed request fails the whole read rather than returning partial entries.
 pub async fn named<C: EntryReader, N: Clone>(
@@ -166,9 +170,7 @@ pub async fn named_detail_pages<C: EntryReader, N: Clone>(
                     session = %session.session,
                     "ck-mc: session: runner fault: named read left names unanswered after their retry"
                 );
-                return Err(ClientError::new(
-                    "runner fault: named read left names unanswered after their retry",
-                ));
+                return Err(ClientError::new(UNANSWERED));
             }
             let next = match &selection {
                 Select::Mids { .. } => Select::Mids {

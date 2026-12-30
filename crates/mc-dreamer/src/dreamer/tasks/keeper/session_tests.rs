@@ -90,6 +90,7 @@ fn options() -> SessionOptions {
         workspace_rules: Some("Only local rules.".into()),
         embedding: None,
         authorize: None,
+        deletion_fence: None,
     }
 }
 

@@ -211,6 +211,71 @@ fn fixture_bytes(name: &str, body: Value, response: &Value) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn chat_erase_succeeds_without_the_runner_and_queues_only_its_copies() {
+    use crate::attribution::{Attribution, Purpose};
+    use crate::module::side_chat_releases::drain;
+    use mc_db::side_chats;
+
+    let f = Fixture::new();
+    f.bind(1, "prefrontal").await;
+    let db = f.handler.module.store_db().unwrap();
+    for (chat, project) in [(QUICK, "first"), (HEAD, "second")] {
+        let parent = key(chat);
+        let purpose = Purpose::summary(&parent, None, Some(project));
+        let child = key(&format!("{chat}:mc-summary:turn"));
+        assert!(Attribution {
+            db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+        let purpose = Purpose::dream("task", Some(project));
+        let child = key(&format!("mc-dream:{project}:0.0"));
+        assert!(Attribution {
+            db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+        db.with_connection(|conn| conn.execute(
+            "INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,?3,1)",
+            params![chat,HARNESS,project],
+        ).unwrap());
+    }
+    assert_eq!(
+        f.call(1, &request(QUICK)).await,
+        json!({"result":{"erased":true}})
+    );
+    let now = crate::memory_writes::now_ms();
+    let names = |at| {
+        db.with_connection(|conn| {
+            let mut names: Vec<_> = side_chats::due(conn, at, 20)
+                .unwrap()
+                .into_iter()
+                .map(|release| release.chat.session)
+                .collect();
+            names.sort_unstable();
+            names
+        })
+    };
+    assert_eq!(
+        names(now),
+        ["mc-dream:first:0.0", "quick-chat:mc-summary:turn"]
+    );
+    let client = SubcRunnerClient::new(
+        f._dir.path().join("missing.sock"),
+        Arc::new(ChildScopes::new("test")),
+    );
+    drain(db, &client, || now).await.unwrap();
+    assert!(names(now).is_empty());
+    assert_eq!(
+        names(now + 5_000),
+        ["mc-dream:first:0.0", "quick-chat:mc-summary:turn"]
+    );
+    assert!(f.rows(HEAD).0.iter().all(Option::is_some));
+}
+
+#[tokio::test]
 async fn chat_erase_records_real_handler_samples_and_leaves_the_head_untouched() {
     let f = Fixture::new();
     f.bind(1, "prefrontal").await;

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use mc_db::startup_error::{StartupError, StoreFile};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use subc_protocol::scope::{ScopeKind, ScopeRecord};
 
@@ -30,32 +31,36 @@ impl OrdinaryStore {
     }
 
     fn connect(&self) -> Result<Connection, ScopeError> {
+        self.connect_db().map_err(store_error)
+    }
+
+    fn connect_db(&self) -> rusqlite::Result<Connection> {
         let conn = crate::context_db::open_connection(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(store_error)?;
-        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)
-            .map_err(store_error)?;
+        )?;
+        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)?;
         Ok(conn)
     }
 
-    fn read(&self, key: &str) -> Result<Option<String>, ScopeError> {
-        self.connect()?
+    fn read(&self, key: &str) -> Result<Option<String>, StartupError> {
+        let sqlite = |error| StoreFile::Context.sqlite(error, |error| error.to_string());
+        self.connect_db()
+            .map_err(sqlite)?
             .query_row(
                 "SELECT value FROM schema_migrations_meta WHERE key = ?1",
                 [key],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(store_error)
+            .map_err(sqlite)
     }
 
-    pub(super) fn load_folders(&self) -> Result<BTreeMap<ScopeKey, Record>, ScopeError> {
+    pub(super) fn load_folders(&self) -> Result<BTreeMap<ScopeKey, Record>, StartupError> {
         let Some(saved) = self.read(&self.key)? else {
             return Ok(BTreeMap::new());
         };
-        let saved: Vec<ScopeRecord> = serde_json::from_str(&saved).map_err(store_error)?;
+        let saved: Vec<ScopeRecord> = serde_json::from_str(&saved).map_err(load_error)?;
         let mut refs = BTreeSet::new();
         let mut records = BTreeMap::new();
         for wire in saved {
@@ -63,7 +68,7 @@ impl OrdinaryStore {
                 .workdir
                 .as_ref()
                 .filter(|folder| Path::new(folder).is_absolute())
-                .ok_or_else(|| store_error("an ordinary record has no absolute workdir"))?;
+                .ok_or_else(|| load_error("an ordinary record has no absolute workdir"))?;
             if wire.kind != ScopeKind::Ephemeral
                 || wire.billed_to_parent
                 || wire.scope_epoch == 0
@@ -71,7 +76,7 @@ impl OrdinaryStore {
                 || !refs.insert(wire.scope_ref.clone())
                 || records.contains_key(&(folder.clone(), Kind::Folder))
             {
-                return Err(store_error("invalid or duplicate ordinary scope record"));
+                return Err(load_error("invalid or duplicate ordinary scope record"));
             }
             records.insert(
                 (folder.clone(), Kind::Folder),
@@ -84,12 +89,12 @@ impl OrdinaryStore {
     pub(super) fn load_bindings(
         &self,
         records: &mut BTreeMap<ScopeKey, Record>,
-    ) -> Result<Vec<SavedScope>, ScopeError> {
+    ) -> Result<Vec<SavedScope>, StartupError> {
         let Some(saved) = self.read(&self.bindings)? else {
             return Ok(Vec::new());
         };
         let (projects, chats): (Vec<ScopeRecord>, Vec<SavedScope>) =
-            serde_json::from_str(&saved).map_err(store_error)?;
+            serde_json::from_str(&saved).map_err(load_error)?;
         let mut refs: BTreeSet<_> = records
             .values()
             .map(|record| record.wire.scope_ref.clone())
@@ -100,7 +105,7 @@ impl OrdinaryStore {
                 .as_ref()
                 .filter(|folder| Path::new(folder).is_absolute());
             let (Some(folder), Some(project)) = (folder, wire.project_id.as_ref()) else {
-                return Err(store_error("a named scope has no workdir or project"));
+                return Err(load_error("a named scope has no workdir or project"));
             };
             let key = (folder.clone(), Kind::Project(project.clone()));
             if wire.kind != ScopeKind::Ephemeral
@@ -110,7 +115,7 @@ impl OrdinaryStore {
                 || !refs.insert(wire.scope_ref.clone())
                 || records.contains_key(&key)
             {
-                return Err(store_error("invalid or duplicate named scope"));
+                return Err(load_error("invalid or duplicate named scope"));
             }
             records.insert(key, Record { wire, worker: None });
         }
@@ -122,7 +127,7 @@ impl OrdinaryStore {
                 &chat.session.session,
             );
             if !refs.contains(&chat.scope_ref) || !names.insert(name) {
-                return Err(store_error("unknown scope or duplicate side chat"));
+                return Err(load_error("unknown scope or duplicate side chat"));
             }
         }
         Ok(chats)
@@ -181,19 +186,19 @@ impl OrdinaryStore {
         &self,
         records: &mut BTreeMap<ScopeKey, Record>,
         chats: &mut Vec<SavedScope>,
-    ) -> Result<(), ScopeError> {
+    ) -> Result<(), StartupError> {
         let Some(saved) = self.read(&self.links)? else {
             return Ok(());
         };
         let linked: Vec<(ScopeRecord, SavedScope)> =
-            serde_json::from_str(&saved).map_err(store_error)?;
+            serde_json::from_str(&saved).map_err(load_error)?;
         for (wire, chat) in linked {
             let folder = wire
                 .workdir
                 .clone()
                 .filter(|folder| Path::new(folder).is_absolute());
             let Some(folder) = folder else {
-                return Err(store_error("a linked record has no absolute workdir"));
+                return Err(load_error("a linked record has no absolute workdir"));
             };
             if wire.kind != ScopeKind::Ephemeral
                 || !wire.billed_to_parent
@@ -207,13 +212,13 @@ impl OrdinaryStore {
                     .values()
                     .any(|record| record.wire.scope_ref == wire.scope_ref)
             {
-                return Err(store_error("invalid or duplicate linked side chat"));
+                return Err(load_error("invalid or duplicate linked side chat"));
             }
             if chats
                 .iter()
                 .any(|other| other.session == chat.session && other.link.is_some())
             {
-                return Err(store_error("duplicate linked side chat"));
+                return Err(load_error("duplicate linked side chat"));
             }
             // Older ck-mc can save an ordinary binding while the linked row
             // is invisible to it. Prefer the original link on a later upgrade.
@@ -247,4 +252,8 @@ fn store_error(error: impl std::fmt::Display) -> ScopeError {
         code: "child_scope_store".into(),
         message: error.to_string(),
     }
+}
+
+fn load_error(error: impl std::fmt::Display) -> StartupError {
+    error.to_string().into()
 }

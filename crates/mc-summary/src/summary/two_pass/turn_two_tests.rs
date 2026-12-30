@@ -743,7 +743,8 @@ fn turn_two_child_harness_does_not_change_check_keys_or_reported_profiles() {
     );
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE memory_stage_attempts (
+        "CREATE TABLE attribution_facts (fact_id TEXT, deletion_fence TEXT);
+         CREATE TABLE memory_stage_attempts (
              stage_key TEXT, reply_json TEXT, reported_profile_json TEXT, state TEXT);
          INSERT INTO memory_stage_attempts(stage_key, state) VALUES ('same', 'sending'), ('other', 'sending');",
     )
@@ -1761,6 +1762,7 @@ async fn each_paid_summary_request_has_one_distinct_usage_id() {
             summary.publication.as_ref(),
             &crate::context_db::Recall::default(),
             crate::context_db::Obsolete::default(),
+            None,
             10,
         )
         .unwrap();

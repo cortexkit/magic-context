@@ -22,7 +22,7 @@ warm-commands = [
 cortexkit-log = { version = "=0.3.11", features = ["store-paths"] }
 cortexkit-tokens = "0.2.2"
 cortexkit-paths = "=0.1.3"
-cortexkit-bus-naming = "=0.5.38"
+cortexkit-bus-naming = "=0.5.40"
 cortexkit-bus-trait = "=0.3.2"
 cortexkit-causes = "=0.1.3"
 cortexkit-persona = "=0.3.1"
@@ -39,31 +39,31 @@ cortexkit-persona = "=0.3.1"
 # uncommitted, and never in a commit.
 # The vault client takes our SDK's SubcConsumer; the managed settings
 # loader uses the SDK's project-scoped config delivery.
-subc-protocol = "=0.40.25"
-subc-control = "=0.52.34"
-subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.43"
-subc-config = "=0.2.19"
+subc-protocol = "=0.40.29"
+subc-control = "=0.52.38"
+subc-transport = "=0.20.6"
+subc-client-rs = "=0.52.46"
+subc-config = "=0.2.20"
 subc-jsonc = "=0.1.8"
-subc-os = "=0.1.100"
+subc-os = "=0.1.103"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
 # It shares the SDK's config, control, protocol and transport crates.
-subc-daemon = { version = "=0.82.0", features = ["test-support"] }
+subc-daemon = { version = "=0.83.0", features = ["test-support"] }
 subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "2eb3cdbe70a4182ff5daee2358c02c8d808f43e8" }
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).
-cortexkit-role-compaction = "=0.5.10"
+cortexkit-role-compaction = "=0.5.11"
 # Applies views and checks them against the provider rules; runners use the
 # same library, so both sides render a view the same way.
-cortexkit-compaction-view = "=0.7.1"
+cortexkit-compaction-view = "=0.8.0"
 # session.send and run.result, which the compaction contract reuses.
-cortexkit-role-llm-runner = "=0.10.108"
-cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-llm-runner = "=0.10.117"
+cortexkit-role-tool-provider = "=0.15.49"
 cortexkit-role-step-transform-provider = "=0.6.4"
 cortexkit-role-budget = "=0.1.29"
-cortexkit-role-routing = "=0.10.28"
+cortexkit-role-routing = "=0.10.36"
 
 # Internal crates.
 mc-base = { path = "crates/mc-base" }

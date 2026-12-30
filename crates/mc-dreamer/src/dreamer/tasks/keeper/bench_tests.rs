@@ -224,6 +224,7 @@ fn make_pin(path: &Path) {
         Ok(())
     }).unwrap();
     drop(db);
+    crate::context_db::rewind_126_for_tests(&staging);
     crate::context_db::rollback_context_125(&staging).unwrap();
     crate::context_db::rollback_context_124(&staging).unwrap();
     crate::context_db::rollback_context_123(&staging).unwrap();

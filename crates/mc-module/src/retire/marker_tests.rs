@@ -136,6 +136,11 @@ fn mark(conn: &Connection) -> usize {
                     continue;
                 }
             }
+            // Deleting the chat records that its project lost one, under the
+            // project's name, so that name isn't the chat's own text.
+            if (table.name, column.as_str()) == ("session_projects", "project_path") {
+                continue;
+            }
             // Smart notes stay as project property; only the chat's own
             // session notes are marked.
             let extra = if table.name == "notes" {

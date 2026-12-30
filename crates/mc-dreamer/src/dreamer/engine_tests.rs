@@ -1683,6 +1683,7 @@ async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
 
 #[tokio::test]
 async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
+    let capture = crate::test_log::capture();
     let (_dir, db) = store();
     let engine = engine(1);
     let mut client = Client::new(&["p/a"], &[]);
@@ -1700,6 +1701,15 @@ async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
         .settled(&engine)
         .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("waiting"));
+    // The log names the reason, but not the other program's sentence.
+    let log = capture.text();
+    let ended = log
+        .lines()
+        .find(|line| line.contains("a task run ended"))
+        .unwrap();
+    assert!(ended.contains("outcome=waiting"), "{ended}");
+    assert!(ended.contains("reason=no_route"), "{ended}");
+    assert!(!ended.contains("every account is out"), "{ended}");
     let (_, status, _, due) = schedule(&db);
     assert_eq!(status.as_deref(), Some("waiting"));
     // Due when the wait ends, unless the next slot comes first.
@@ -2325,6 +2335,7 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         run_id: 1,
         gens: &[],
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     assert!(matches!(
         engine.commit(&db, &gate, |tx| FakeBatch(0).apply(tx, &reply, 1)),
@@ -2763,6 +2774,7 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         run_id: 9,
         gens: &gens,
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     let applied = engine.commit(&db, &gate, |tx| RememberingBatch.apply(tx, &reply, 9));
     assert!(matches!(applied, Gated::Written(_)));
