@@ -105,14 +105,14 @@ pub struct Head {
     pub at_id: Option<String>,
     /// Up to 64 predecessor ids on the same line, newest first.
     pub chain: Vec<String>,
-    /// Part count; bound into every part's seal.
+    /// Number of part subjects that the authenticated head commits to.
     pub parts: u32,
     /// Count of versions written in its parts.
     pub rows: u64,
     /// The preceding file, kept for repair when a current part is damaged.
     pub previous: Option<FileRef>,
-    /// Recent opaque-message ids that were opened or found broken with their
-    /// key present. Without a receipt here, omission is not proof of settlement.
+    /// Recent sealed content digests for messages opened or found broken with
+    /// their key present. Omission alone does not prove settlement.
     #[serde(default)]
     pub settled: Vec<String>,
     /// The writer's clock when it made the file.
@@ -291,7 +291,6 @@ enum Binding<'a> {
     Part {
         file: &'a str,
         index: u32,
-        parts: u32,
     },
     Head {
         file: &'a str,
@@ -422,26 +421,19 @@ pub async fn open_message(sealer: &impl Seal, bytes: &[u8]) -> Result<Vec<Versio
     Ok(versions)
 }
 
-/// Encode one part, binding its ordinal and total count to prevent using a
-/// part from a different file or position in its place.
+/// Encode one part, binding its file and ordinal. The total is not known
+/// until the writer finishes reading the snapshot.
 pub async fn encode_part(
     sealer: &impl Seal,
     epoch: u64,
-    file: &FileRef,
+    file: &str,
     index: u32,
     part: &Part,
 ) -> Result<Vec<u8>, Error> {
-    if index >= file.parts {
-        return Err(Error::Broken);
-    }
     encode(
         sealer,
         epoch,
-        Binding::Part {
-            file: &file.file,
-            index,
-            parts: file.parts,
-        },
+        Binding::Part { file, index },
         &compress(part)?,
         MAX_PART,
     )
@@ -463,7 +455,6 @@ pub async fn open_part(
         Binding::Part {
             file: &file.file,
             index,
-            parts: file.parts,
         },
         bytes,
         MAX_PART,

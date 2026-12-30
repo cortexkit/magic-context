@@ -41,13 +41,8 @@ pub struct Mailbox {
     pub last: u64,
     /// Stream admission limit in bytes.
     pub capacity: usize,
-    /// Bytes in messages after the queried covered number.
-    pub suffix_bytes: usize,
-    /// Oldest recognized key epoch after that covered number, if any.
-    pub suffix_key: Option<u64>,
-    /// Last covered message that can be removed while retaining the
-    /// requested number of covered bytes, or zero when none can be removed.
-    pub trim_through: u64,
+    /// Current bytes in the stream as reported by the server.
+    pub bytes: usize,
 }
 
 /// A numbered mailbox record, still in its original envelope.
@@ -134,13 +129,8 @@ pub trait Session {
         number: u64,
     ) -> impl Future<Output = Result<Option<Message>, Unavailable>> + Send;
 
-    /// Observe the stream and compute a suffix and a retained covered prefix
-    /// relative to an authenticated head's coverage boundary.
-    fn mailbox(
-        &mut self,
-        covered: u64,
-        retain_bytes: usize,
-    ) -> impl Future<Output = Result<Mailbox, Unavailable>> + Send;
+    /// Observe the stream using only the server's aggregate counters.
+    fn mailbox(&mut self) -> impl Future<Output = Result<Mailbox, Unavailable>> + Send;
 
     /// Purge messages through the supplied inclusive coverage boundary.
     fn purge_mailbox(

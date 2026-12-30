@@ -65,23 +65,21 @@ pub struct Health {
 /// Compute the health counters from durable local observations.
 pub fn health(store: &mut impl Store, now_ms: i64) -> Result<Health, crate::store::Unavailable> {
     let state = store.state()?;
-    let opaque = store.carried()?;
-    let mut health = Health {
+    let opaque = store.carried_totals()?;
+    Ok(Health {
         private_rows: store.private_count()?,
+        carried: opaque.count,
+        carried_bytes: opaque.bytes,
+        old_carried: opaque
+            .oldest
+            .is_some_and(|since| now_ms.saturating_sub(since) >= DAY),
+        carry_limit: opaque.bytes > CARRIED_LIMIT,
         old_inaccessible_head: state
             .inaccessible
             .is_some_and(|(_, since)| now_ms.saturating_sub(since) >= DAY),
         broken_message: state.broken_message,
         full_file_stream: state.file_full,
-        ..Health::default()
-    };
-    for entry in opaque.iter().filter(|entry| !entry.opened) {
-        health.carried += 1;
-        health.carried_bytes += entry.message.bytes.len();
-        health.old_carried |= now_ms.saturating_sub(entry.message.since) >= DAY;
-    }
-    health.carry_limit = health.carried_bytes > CARRIED_LIMIT;
-    Ok(health)
+    })
 }
 
 #[derive(Clone)]
@@ -111,8 +109,6 @@ struct Flight {
     id: String,
     bytes: Vec<u8>,
     number: Option<u64>,
-    rows: Vec<Version>,
-    carried: Option<String>,
 }
 
 /// Volatile scheduler for one replica. Dropping it at an await point cannot
@@ -232,40 +228,24 @@ impl Engine {
         }) {
             self.flight = None;
         }
-        let pending = store.pending(wire::MESSAGE_ROWS)?;
-        let carried = store.carried()?;
-        let forward = carried
-            .iter()
-            .find(|message| !message.opened && message.source.is_none());
-        if self
-            .flight
-            .as_ref()
-            .is_some_and(|flight| match &flight.carried {
-                Some(digest) => !carried.iter().any(|message| {
-                    !message.opened
-                        && message.source.is_none()
-                        && message.message.digest() == *digest
-                }),
-                None => !flight.rows.iter().any(|row| pending.contains(row)),
-            })
-        {
-            self.flight = None;
-        }
-
         let covered = view.current.as_ref().map_or(0, |current| current.head.at);
-        let mailbox = hub.mailbox(covered, RETAIN).await?;
+        let mailbox = hub.mailbox().await?;
+        let log = store.mailbox_log(mailbox.first, covered, RETAIN)?;
         let newest = seal.newest_key();
         let urgent = self.refused || view.token.is_none();
         let recovering = state.recovery.is_some();
-        let carry_reason = carried.iter().any(|message| message.opened && matches!(&message.source,
-            Some(crate::store::Credit::File(file)) if view.current.as_ref().is_some_and(|current| &current.file.file == file)));
+        let carry_reason = if let Some(current) = &view.current {
+            store.file_has_opened(&current.file.file)?
+        } else {
+            false
+        };
         let should_write = !view.blocked()
             && (urgent
                 || recovering
                 || state.damaged_file
-                || mailbox.suffix_bytes > mailbox.capacity / 2
+                || log.suffix_bytes > mailbox.capacity / 2
                 || newest
-                    .zip(mailbox.suffix_key)
+                    .zip(log.suffix_key)
                     .is_some_and(|(new, old)| new > old)
                 || newest
                     .zip(view.current.as_ref())
@@ -317,21 +297,25 @@ impl Engine {
             }
         }
 
-        if !self.refused && (!pending.is_empty() || forward.is_some()) {
+        if !self.refused {
             if self.flight.is_none() {
-                self.flight = Some(if let Some(message) = forward {
-                    Flight {
+                self.flight = if let Some(message) = store.next_carried()? {
+                    Some(Flight {
                         id: id(rt),
-                        bytes: message.message.bytes.clone(),
+                        bytes: message.message.bytes,
                         number: None,
-                        rows: Vec::new(),
-                        carried: Some(message.message.digest()),
-                    }
-                } else if let Some(epoch) = newest {
-                    make_flight(seal, epoch, id(rt), pending).await?
+                    })
+                } else if store.has_pending()? {
+                    let Some(epoch) = newest else {
+                        return Ok(Activity::Blocked);
+                    };
+                    Some(
+                        make_flight(seal, epoch, id(rt), store.pending(wire::MESSAGE_ROWS)?)
+                            .await?,
+                    )
                 } else {
-                    return Ok(Activity::Blocked);
-                });
+                    None
+                };
             }
             if self
                 .flight
@@ -400,8 +384,6 @@ async fn make_flight(
                     id,
                     bytes,
                     number: None,
-                    rows,
-                    carried: None,
                 })
             }
             Err(wire::Error::TooLarge) if rows.len() > 1 => rows.truncate(rows.len() / 2),

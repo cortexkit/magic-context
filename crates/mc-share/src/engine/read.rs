@@ -55,7 +55,7 @@ impl Engine {
             None
         };
         let at = numbers.as_ref().map_or(0, |numbers| numbers.at);
-        let mailbox = hub.mailbox(at, RETAIN).await?;
+        let mailbox = hub.mailbox().await?;
         let view = View {
             current,
             token,
@@ -72,6 +72,20 @@ impl Engine {
             line: numbers.line.clone(),
             file,
         });
+        let changed_ancestry =
+            observed
+                .as_ref()
+                .zip(numbers.as_ref())
+                .is_some_and(|(new, numbers)| {
+                    let contains =
+                        |file: &str| new.file == file || numbers.chain.iter().any(|id| id == file);
+                    state.head_seen.as_ref().is_some_and(|old| {
+                        old.line != new.line || old.created != new.created || !contains(&old.file)
+                    }) || state
+                        .merging
+                        .as_ref()
+                        .is_some_and(|old| !contains(&old.file))
+                });
         let (head_fits, position_fits) = if let Some(head) = &numbers {
             let head_fits =
                 head.created == mailbox.created && fits(hub, &mailbox, &head.position()).await?;
@@ -89,16 +103,6 @@ impl Engine {
         if view.blocked() {
             // An opaque file is not merged. Its clear coordinates and ancestry
             // are enough to avoid trusting credits from a different branch.
-            let changed_ancestry = state
-                .head_seen
-                .as_ref()
-                .zip(observed.as_ref())
-                .zip(numbers.as_ref())
-                .is_some_and(|((old, new), numbers)| {
-                    old.line != new.line
-                        || old.created != new.created
-                        || (old.file != new.file && !numbers.chain.contains(&old.file))
-                });
             let changed_mailbox = state
                 .created
                 .is_some_and(|created| created != mailbox.created);
@@ -109,7 +113,6 @@ impl Engine {
                 || (state.opaque_rewind.as_ref() != Some(&recovery) && !head_fits);
             if rewind {
                 reconcile(store, "", 0, true)?;
-                state.settled = store.state()?.settled;
                 state.line = numbers.as_ref().map(|head| head.line.clone());
                 state.merged = None;
                 state.merging = None;
@@ -126,7 +129,7 @@ impl Engine {
             }
             state.created = Some(mailbox.created);
             state.head_seen = observed;
-            store.apply(Update::State(state))?;
+            save_cursor(store, state, rewind, mailbox.first)?;
             retry_carried(store, seal).await?;
             return Ok(view);
         }
@@ -136,6 +139,7 @@ impl Engine {
             .current
             .as_ref()
             .is_some_and(|current| state.line.as_deref() != Some(&current.head.line));
+        let mut reread_suffix = false;
         if let Some(current) = &view.current {
             let remerged = state.merged.as_ref() != Some(&current.file)
                 || state.merging.is_some()
@@ -149,8 +153,6 @@ impl Engine {
                 store.apply(Update::State(state.clone()))?;
                 state.damaged_file =
                     merge_file(hub, store, seal, current, reset || changed_line).await?;
-                // Batches also add settlement receipts; retain those when saving the cursor.
-                state.settled = store.state()?.settled;
                 state.merged = Some(current.file.clone());
                 state.merging = None;
             }
@@ -168,12 +170,26 @@ impl Engine {
             {
                 state.position = current.head.position();
                 self.restart_reader = true;
+            } else if !reset && !state.damaged_file && state.position.number > at {
+                // A position inherited from a later file need not have a
+                // reader log. Even a complete byte log on another branch
+                // cannot restore receipts learned only from the lost file.
+                let expected = state
+                    .position
+                    .number
+                    .saturating_sub(at.max(mailbox.first.saturating_sub(1)));
+                if changed_ancestry
+                    || store.mailbox_log(mailbox.first, at, RETAIN)?.suffix_read < expected
+                {
+                    state.position = current.head.position();
+                    self.restart_reader = true;
+                    reread_suffix = true;
+                }
             }
             state.line = Some(current.head.line.clone());
             state.inaccessible = None;
         } else if reset {
             reconcile(store, "", 0, true)?;
-            state.settled = store.state()?.settled;
             state.merged = None;
             state.merging = None;
             state.line = None;
@@ -195,7 +211,11 @@ impl Engine {
         state.created = Some(mailbox.created);
         state.head_seen = observed;
         state.opaque_rewind = None;
-        store.apply(Update::State(state))?;
+        let forget = reset
+            || reread_suffix
+            || changed_line
+            || (state.damaged_file && state.position.number < mailbox.first);
+        save_cursor(store, state, forget, mailbox.first)?;
         retry_carried(store, seal).await?;
         Ok(view)
     }
@@ -216,7 +236,7 @@ impl Engine {
             self.restart_reader = true;
             message
         } else {
-            let mailbox = hub.mailbox(0, 0).await?;
+            let mailbox = hub.mailbox().await?;
             if mailbox.last >= expected || mailbox.last.saturating_add(1) < expected {
                 self.check_now();
                 return Ok(true);
@@ -226,6 +246,21 @@ impl Engine {
         apply_message(store, seal, message, now).await?;
         Ok(true)
     }
+}
+
+fn save_cursor(
+    store: &mut impl Store,
+    state: State,
+    forget: bool,
+    first: u64,
+) -> Result<(), Interrupted> {
+    store.apply(if forget {
+        Update::Rewind(state)
+    } else {
+        Update::State(state)
+    })?;
+    store.apply(Update::PruneLog(first))?;
+    Ok(())
 }
 
 async fn all_parts_present(hub: &mut impl Session, file: &FileRef) -> Result<bool, Interrupted> {
@@ -266,27 +301,14 @@ async fn apply_message(
         id: Some(message.id.clone()),
     };
     let digest = wire::digest(&message.bytes);
-    let remembered = store
-        .carried()?
-        .iter()
-        .any(|entry| entry.message.digest() == digest)
-        .then(|| Carried {
-            number: message.number,
-            id: message.id.clone(),
-            since: now,
-            bytes: message.bytes.clone(),
-            extra: Default::default(),
-        });
+    let entry = crate::store::ReadEntry {
+        bytes: message.bytes.len(),
+        key_epoch: wire::header(&message.bytes)
+            .ok()
+            .map(|header| header.key_epoch),
+    };
     let (versions, carried, broken) = match wire::open_message(seal, &message.bytes).await {
-        Ok(versions) => (
-            versions,
-            remembered.map(|message| RememberedMessage {
-                message,
-                source: Some(Credit::Message(position.number)),
-                opened: true,
-            }),
-            false,
-        ),
+        Ok(versions) => (versions, None, false),
         Err(wire::Error::MissingKey | wire::Error::Unsupported) => (
             Vec::new(),
             Some(RememberedMessage {
@@ -307,6 +329,7 @@ async fn apply_message(
     };
     store.apply(Update::Read {
         position,
+        entry,
         digest,
         versions,
         carried,
@@ -317,10 +340,12 @@ async fn apply_message(
 
 async fn load_file(
     hub: &mut impl Session,
+    store: &mut impl Store,
     seal: &impl Seal,
     file: &FileRef,
-) -> Result<(Vec<Version>, Vec<Carried>, bool), Interrupted> {
-    let mut result = (Vec::new(), Vec::new(), false);
+    source: Option<Credit>,
+) -> Result<bool, Interrupted> {
+    let mut damaged = false;
     for index in 0..file.parts {
         let Some(bytes) = hub
             .part(&PartName {
@@ -329,21 +354,42 @@ async fn load_file(
             })
             .await?
         else {
-            result.2 = true;
+            damaged = true;
             continue;
         };
         match wire::open_part(seal, file, index, &bytes).await {
             Ok(part) => {
-                result.0.extend(part.versions);
-                result.1.extend(part.carried);
+                for batch in part.versions.chunks(BATCH) {
+                    store.apply(Update::Merge {
+                        source: source.clone(),
+                        versions: batch.to_vec(),
+                        carried: Vec::new(),
+                    })?;
+                }
+                for message in part.carried {
+                    merge_carried(
+                        store,
+                        seal,
+                        RememberedMessage {
+                            message,
+                            source: source.clone(),
+                            opened: false,
+                        },
+                        source.clone(),
+                    )
+                    .await?;
+                }
+            }
+            Err(wire::Error::MissingKey | wire::Error::Unsupported) if source.is_none() => {
+                damaged = true;
             }
             Err(wire::Error::Unavailable | wire::Error::MissingKey | wire::Error::Unsupported) => {
                 return Err(Interrupted::Retry)
             }
-            Err(_) => result.2 = true,
+            Err(_) => damaged = true,
         }
     }
-    Ok(result)
+    Ok(damaged)
 }
 
 async fn merge_file(
@@ -353,43 +399,18 @@ async fn merge_file(
     current: &Current,
     reset: bool,
 ) -> Result<bool, Interrupted> {
-    let (mut versions, mut carried, damaged) = load_file(hub, seal, &current.file).await?;
+    let source = Some(Credit::File(current.file.file.clone()));
+    let damaged = load_file(hub, store, seal, &current.file, source).await?;
     if damaged {
         if hub.head().await?.as_ref() != Some(&current.stored) {
             return Err(Interrupted::Retry);
         }
         if let Some(previous) = &current.head.previous {
-            if let Ok((old_versions, old_carried, _)) = load_file(hub, seal, previous).await {
-                versions.extend(old_versions);
-                carried.extend(old_carried);
-            }
+            load_file(hub, store, seal, previous, None).await?;
         }
     }
-    let source = Credit::File(current.file.file.clone());
-    for batch in versions.chunks(BATCH) {
-        store.apply(Update::Merge {
-            source: Some(source.clone()),
-            versions: batch.to_vec(),
-            carried: Vec::new(),
-        })?;
-    }
     if !damaged {
-        // Inherited receipts precede any newly opened carried messages, so
-        // filling the bounded list cannot evict the receipt we just learned.
         store.apply(Update::ConfirmSettled(current.head.settled.clone()))?;
-    }
-    for message in carried {
-        merge_carried(
-            store,
-            seal,
-            RememberedMessage {
-                message,
-                source: Some(source.clone()),
-                opened: false,
-            },
-            Some(source.clone()),
-        )
-        .await?;
     }
     reconcile(store, &current.file.file, current.head.at, reset)?;
     Ok(damaged)
@@ -414,15 +435,14 @@ pub(super) fn reconcile(
             new_line,
         })?;
     }
-    let digests: Vec<_> = store
-        .carried()?
-        .iter()
-        .map(|message| message.message.digest())
-        .collect();
-    for batch in digests.chunks(BATCH) {
+    last = None;
+    loop {
+        let digests = store.carried_ids(last.as_deref(), BATCH)?;
+        let Some(end) = digests.last() else { break };
+        last = Some(end.clone());
         store.apply(Update::Reconcile {
             ids: Vec::new(),
-            carried: batch.to_vec(),
+            carried: digests,
             file: file.into(),
             at,
             new_line,
@@ -432,12 +452,16 @@ pub(super) fn reconcile(
 }
 
 async fn retry_carried(store: &mut impl Store, seal: &impl Seal) -> Result<(), Interrupted> {
-    let remembered = store.carried()?;
-    for message in remembered.into_iter().filter(|message| !message.opened) {
-        // Check already revoked unsupported credits before attempting keys.
-        // Opening a local envelope does not itself create hub evidence.
-        let credit = message.source.clone();
-        merge_carried(store, seal, message, credit).await?;
+    let mut after = None;
+    loop {
+        let batch = store.unopened(after.as_deref(), 8)?;
+        let Some((end, _)) = batch.last() else { break };
+        after = Some(end.clone());
+        for (_, message) in batch {
+            // Opening a local envelope does not itself record a hub observation.
+            let credit = message.source.clone();
+            merge_carried(store, seal, message, credit).await?;
+        }
     }
     Ok(())
 }
@@ -454,7 +478,10 @@ async fn merge_carried(
             versions
         }
         Err(wire::Error::Unavailable) => return Err(Interrupted::Retry),
-        Err(wire::Error::MissingKey | wire::Error::Unsupported) => Vec::new(),
+        Err(wire::Error::MissingKey | wire::Error::Unsupported) => {
+            entry.opened |= store.opened(&entry.message.digest())?;
+            Vec::new()
+        }
         Err(_) => {
             let mut state: State = store.state()?;
             state.broken_message = true;

@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    task::Poll,
+};
 
 use crate::{
     hub::{
@@ -18,9 +22,9 @@ pub(super) struct MailboxImage {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct FileImage {
+pub(crate) struct FileImage {
     pub(super) parts: BTreeMap<PartName, (u64, Vec<u8>)>,
-    pub(super) head: Option<StoredHead>,
+    pub(crate) head: Option<StoredHead>,
     last: u64,
 }
 
@@ -37,9 +41,9 @@ pub(super) enum Accepted {
 }
 
 #[derive(Clone)]
-pub(super) struct MemoryHub {
+pub(crate) struct MemoryHub {
     pub(super) mailbox: MailboxImage,
-    pub(super) files: FileImage,
+    pub(crate) files: FileImage,
     pub(super) box_capacity: usize,
     pub(super) file_capacity: usize,
     pub(super) now: u64,
@@ -51,7 +55,10 @@ pub(super) struct MemoryHub {
     pub(super) pause_after: Option<u64>,
     pub(super) after_head: Option<fn(&mut Self)>,
     pub(super) before_publish: Option<fn(&mut Self)>,
+    pub(super) before_replace: Option<fn(&mut Self)>,
     pub(super) after_file_space: Option<fn(&mut Self)>,
+    pub(crate) uploads: usize,
+    pub(super) mailbox_purges: Vec<u64>,
     incarnation: u64,
 }
 
@@ -77,7 +84,10 @@ impl MemoryHub {
             pause_after: None,
             after_head: None,
             before_publish: None,
+            before_replace: None,
             after_file_space: None,
+            uploads: 0,
+            mailbox_purges: Vec::new(),
             incarnation: 0,
         }
     }
@@ -199,17 +209,7 @@ impl Session for MemoryHub {
             .await
     }
 
-    async fn mailbox(&mut self, covered: u64, retain_bytes: usize) -> Result<Mailbox, Unavailable> {
-        let mut retained = 0;
-        let mut trim_through = 0;
-        for (&number, message) in self.mailbox.messages.range(..=covered).rev() {
-            if retained >= retain_bytes {
-                trim_through = number;
-                break;
-            }
-            retained += message.bytes.len();
-        }
-        let suffix = self.mailbox.messages.range(covered.saturating_add(1)..);
+    async fn mailbox(&mut self) -> Result<Mailbox, Unavailable> {
         self.result(
             Mailbox {
                 created: self.mailbox.created,
@@ -222,13 +222,7 @@ impl Session for MemoryHub {
                     .unwrap_or(self.mailbox.last + 1),
                 last: self.mailbox.last,
                 capacity: self.box_capacity,
-                suffix_bytes: suffix.clone().map(|(_, msg)| msg.bytes.len()).sum(),
-                suffix_key: suffix
-                    .filter_map(|(_, msg)| {
-                        wire::header(&msg.bytes).ok().map(|header| header.key_epoch)
-                    })
-                    .min(),
-                trim_through,
+                bytes: self.box_bytes(),
             },
             None,
         )
@@ -236,6 +230,7 @@ impl Session for MemoryHub {
     }
 
     async fn purge_mailbox(&mut self, through: u64) -> Result<(), Unavailable> {
+        self.mailbox_purges.push(through);
         self.mailbox.messages.retain(|number, _| *number > through);
         self.result((), None).await
     }
@@ -250,6 +245,9 @@ impl Session for MemoryHub {
         bytes: &[u8],
     ) -> Result<Published, Unavailable> {
         let answer = self.cas_answers.pop_front();
+        if let Some(before_replace) = self.before_replace.take() {
+            before_replace(self);
+        }
         if matches!(answer, Some(Answer::RefuseToAnswer)) {
             return self.result(Published::Conflict, answer).await;
         }
@@ -277,6 +275,7 @@ impl Session for MemoryHub {
     }
 
     async fn upload(&mut self, name: &PartName, bytes: &[u8]) -> Result<Published, Unavailable> {
+        self.uploads += 1;
         if let Some((number, previous)) = self.files.parts.get(name) {
             let result = if previous == bytes {
                 Published::Accepted(*number)
@@ -326,7 +325,7 @@ impl Session for MemoryHub {
     }
 }
 
-pub(super) struct Bound<'a> {
+pub(crate) struct Bound<'a> {
     hub: &'a mut MemoryHub,
     id: SessionId,
 }
@@ -358,7 +357,7 @@ impl Session for Bound<'_> {
     request!(publish(box_id: &str, id: &str, bytes: &[u8]) -> Published);
     request!(next(box_id: &str, from: u64, restart: bool) -> Option<Message>);
     request!(message(number: u64) -> Option<Message>);
-    request!(mailbox(covered: u64, retain_bytes: usize) -> Mailbox);
+    request!(mailbox() -> Mailbox);
     request!(purge_mailbox(through: u64) -> ());
     request!(head() -> Option<StoredHead>);
     request!(replace_head(expected: Option<u64>, bytes: &[u8]) -> Published);
@@ -367,4 +366,73 @@ impl Session for Bound<'_> {
     request!(part(name: &PartName) -> Option<Vec<u8>>);
     request!(list_parts() -> Vec<PartName>);
     request!(purge_part(name: &PartName) -> ());
+}
+
+/// A separate handle per generated replica, sharing only the server state.
+/// The real effect runs entirely between two independently scheduled polls.
+#[derive(Clone)]
+pub(super) struct ScheduledHub(pub(super) Arc<Mutex<MemoryHub>>);
+
+pub(super) struct ScheduledSession {
+    hub: ScheduledHub,
+    id: SessionId,
+}
+
+async fn pause() {
+    let mut resumed = false;
+    std::future::poll_fn(|_| {
+        if std::mem::replace(&mut resumed, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+impl Hub for ScheduledHub {
+    type Connection<'a> = ScheduledSession;
+
+    async fn connect(&mut self) -> Result<SessionId, Unavailable> {
+        pause().await;
+        let response = super::run(self.0.lock().unwrap().connect());
+        pause().await;
+        response
+    }
+
+    fn session(&mut self, id: SessionId) -> Self::Connection<'_> {
+        ScheduledSession {
+            hub: self.clone(),
+            id,
+        }
+    }
+}
+
+macro_rules! scheduled_request {
+    ($method:ident($($arg:ident: $arg_type:ty),*) -> $result:ty) => {
+        async fn $method(&mut self, $($arg: $arg_type),*) -> Result<$result, Unavailable> {
+            pause().await;
+            let response = super::run(self.hub.0.lock().unwrap().session(self.id).$method($($arg),*));
+            pause().await;
+            if self.id != SessionId(self.hub.0.lock().unwrap().incarnation) {
+                return Err(Unavailable::SessionOver);
+            }
+            response
+        }
+    };
+}
+
+impl Session for ScheduledSession {
+    scheduled_request!(publish(box_id: &str, id: &str, bytes: &[u8]) -> Published);
+    scheduled_request!(next(box_id: &str, from: u64, restart: bool) -> Option<Message>);
+    scheduled_request!(message(number: u64) -> Option<Message>);
+    scheduled_request!(mailbox() -> Mailbox);
+    scheduled_request!(purge_mailbox(through: u64) -> ());
+    scheduled_request!(head() -> Option<StoredHead>);
+    scheduled_request!(replace_head(expected: Option<u64>, bytes: &[u8]) -> Published);
+    scheduled_request!(upload(name: &PartName, bytes: &[u8]) -> Published);
+    scheduled_request!(file_space() -> FileSpace);
+    scheduled_request!(part(name: &PartName) -> Option<Vec<u8>>);
+    scheduled_request!(list_parts() -> Vec<PartName>);
+    scheduled_request!(purge_part(name: &PartName) -> ());
 }

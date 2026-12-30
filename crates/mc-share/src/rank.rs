@@ -94,6 +94,8 @@ pub struct Entropy {
 
 /// The priority of an immutable row version. Field order is merge order;
 /// receipt time, sequence numbers and writer identity are not tie-breakers.
+/// SQLite has no unsigned integer column: retain a rank as a sortable blob
+/// (see [`Rank::to_sortable`]) or text that preserves unsigned lexical order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Rank {
     /// The last person's edit.
@@ -115,6 +117,40 @@ pub struct Rank {
 }
 
 impl Rank {
+    /// Encode every component as an unsigned big-endian word so a bytewise
+    /// database comparison (including `DELETED`) agrees with [`Ord`].
+    pub fn to_sortable(self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        for (out, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
+            self.person.0,
+            self.agent.0,
+            self.removal.0,
+            self.moves,
+            self.lease_created,
+            self.lease_number,
+            self.last.0,
+            self.tie,
+        ]) {
+            out.copy_from_slice(&word.to_be_bytes());
+        }
+        bytes
+    }
+
+    /// Decode the fixed-width blob produced by [`Rank::to_sortable`].
+    pub fn from_sortable(bytes: [u8; 64]) -> Self {
+        let word = |index: usize| u64::from_be_bytes(bytes.as_chunks::<8>().0[index]);
+        Self {
+            person: Stamp(word(0)),
+            agent: Stamp(word(1)),
+            removal: Stamp(word(2)),
+            moves: word(3),
+            lease_created: word(4),
+            lease_number: word(5),
+            last: Stamp(word(6)),
+            tie: word(7),
+        }
+    }
+
     /// The one rank for all deletes, above every ordinary change.
     pub const DELETED: Self = Self {
         person: Stamp(u64::MAX),
@@ -141,9 +177,8 @@ impl Rank {
         if change == Change::Delete {
             return Some(Self::DELETED);
         }
-        if self == Self::DELETED {
-            return None;
-        }
+        // The maximal last stamp cannot advance, including for a delete.
+        let last = self.last.advance(clock_ms, entropy.last)?;
         match change {
             Change::Person => self.person = self.person.advance(clock_ms, entropy.actor)?,
             Change::Agent => self.agent = self.agent.advance(clock_ms, entropy.actor)?,
@@ -168,7 +203,7 @@ impl Rank {
             }
             Change::Automatic | Change::Delete => {}
         }
-        self.last = self.last.advance(clock_ms, entropy.last)?;
+        self.last = last;
         self.tie = entropy.tie & RANDOM_MASK;
         Some(self)
     }

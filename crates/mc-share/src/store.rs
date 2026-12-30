@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    wire::{Carried, FileRef, Position},
+    wire::{Carried, FileRef, Part, Position, TARGET_PART},
     Version,
 };
 
@@ -27,6 +27,8 @@ pub struct Row {
     pub credit: Option<Credit>,
     /// The best local-only version, if it is above the shared version.
     pub private: Option<Version>,
+    /// Local counter value at the last change of the shared version.
+    pub changed_at: u64,
 }
 
 impl Row {
@@ -138,8 +140,6 @@ pub struct State {
     pub damaged_file: bool,
     /// Upload and fenced cleanup could not make space for the next file.
     pub file_full: bool,
-    /// Newest settlement receipts, bounded independently of the mailbox size.
-    pub settled: Vec<String>,
 }
 
 /// A clear head witness retained while waiting for an unavailable key.
@@ -167,10 +167,53 @@ pub struct Recovery {
 pub struct Snapshot {
     /// Cursor and exact base file, obtained in the same transaction as the rows.
     pub state: State,
-    /// All versions that may leave, not built from the visible row projection.
-    pub versions: Vec<Version>,
-    /// Messages that are still opaque here.
-    pub carried: Vec<Carried>,
+    /// High-water mark of the store's shared changes in this transaction.
+    pub change: u64,
+    /// Most recent settlement receipts at the same read cut.
+    pub settled: Vec<String>,
+}
+
+/// A read transaction that keeps one stable replica snapshot while yielding
+/// one owned part at a time. Dropping it releases the read transaction.
+pub trait SnapshotReader {
+    /// Read once before consuming the portions.
+    fn metadata(&self) -> Snapshot;
+    /// Read the next portion, approximately `wire::TARGET_PART` uncompressed.
+    fn next_part(&mut self) -> Result<Option<Part>, Unavailable>;
+}
+
+/// Small index entry written with the message and its cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadEntry {
+    /// Encoded message bytes as counted against the mailbox quota.
+    pub bytes: usize,
+    /// Key epoch from the envelope, if it was recognizable.
+    pub key_epoch: Option<u64>,
+}
+
+/// Aggregate derived from only the locally read, contiguous mailbox prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailboxLog {
+    /// Number of surviving messages actually read after the coverage cut.
+    pub suffix_read: u64,
+    /// Bytes read after the current checkpoint's coverage cut.
+    pub suffix_bytes: usize,
+    /// Oldest recognized key epoch after that cut.
+    pub suffix_key: Option<u64>,
+    /// Largest covered number that can be discarded while retaining the
+    /// requested number of bytes; zero when the known prefix is too short.
+    pub trim_through: u64,
+}
+
+/// Amount of storage and age of envelopes still unread by this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CarriedTotals {
+    /// Number of opaque envelopes.
+    pub count: usize,
+    /// Total encoded bytes of these envelopes.
+    pub bytes: usize,
+    /// Earliest local receipt time, if any.
+    pub oldest: Option<i64>,
 }
 
 /// A transaction marrying cursor progress or file credit to the data it covers.
@@ -178,10 +221,16 @@ pub struct Snapshot {
 pub enum Update {
     /// Update only replication metadata, without touching any rows.
     State(State),
+    /// Save a new cursor and discard witnesses whose numbering is no longer trusted.
+    Rewind(State),
+    /// Forget log entries below the first message still in the stream.
+    PruneLog(u64),
     /// Merge a single message and advance its cursor together.
     Read {
         /// Position after the message.
         position: Position,
+        /// Local byte/key witness for this exact position.
+        entry: ReadEntry,
         /// The name of these sealed bytes, not of this publication attempt.
         digest: String,
         /// Rows decoded from the mailbox envelope.
@@ -215,6 +264,22 @@ pub enum Update {
     },
     /// A successfully merged file confirms these envelopes are settled.
     ConfirmSettled(Vec<String>),
+    /// Credit only snapshot rows at or below the captured high-water mark.
+    CreditSnapshot {
+        /// Stable ordered slice of ids, not their version bodies.
+        ids: Vec<String>,
+        /// Snapshot high-water mark.
+        change: u64,
+        /// The installed file.
+        file: String,
+    },
+    /// Credit carried envelopes included in the installed file by exact digest.
+    CreditCarried {
+        /// Digests actually sealed in one batch of the snapshot.
+        digests: Vec<String>,
+        /// The installed file.
+        file: String,
+    },
 }
 
 /// Store error; a failed write must leave either the old or the complete new
@@ -225,6 +290,10 @@ pub struct Unavailable;
 /// Durable store operations. Applications can edit rows between steps, but
 /// at most one replica engine drives a particular physical store at a time.
 pub trait Store {
+    /// Borrowed transaction used to pull a file's portions from one read cut.
+    type ReadSnapshot<'a>: SnapshotReader
+    where
+        Self: 'a;
     /// Freeze a local edit only if its author's read still names the visible
     /// version. In particular a leased run must not stamp edits based on a
     /// different row version. None expects that no row exists yet.
@@ -241,8 +310,36 @@ pub trait Store {
     /// Read a bounded number of uncredited, exportable versions to send.
     fn pending(&mut self, limit: usize) -> Result<Vec<Version>, Unavailable>;
 
-    /// Read the currently remembered messages, including which ones opened.
-    fn carried(&mut self) -> Result<Vec<RememberedMessage>, Unavailable>;
+    /// Whether there is an uncredited shared version, without loading its body.
+    fn has_pending(&mut self) -> Result<bool, Unavailable>;
+    /// Select one opaque message that must be sent again.
+    fn next_carried(&mut self) -> Result<Option<RememberedMessage>, Unavailable>;
+    /// Whether this digest is already opened or settled locally.
+    fn opened(&mut self, digest: &str) -> Result<bool, Unavailable>;
+    /// Whether this file carries a locally opened message that it can shed.
+    fn file_has_opened(&mut self, file: &str) -> Result<bool, Unavailable>;
+    /// Read a bounded number of unopened messages in digest order.
+    fn unopened(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, RememberedMessage)>, Unavailable>;
+    /// Read only digests for reconciling carried credits.
+    fn carried_ids(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, Unavailable>;
+    /// Small counters for health and the file-writing limit.
+    fn carried_totals(&mut self) -> Result<CarriedTotals, Unavailable>;
+    /// Aggregate the valid reader log; entries below the stream's first number
+    /// or above our durable position do not contribute.
+    fn mailbox_log(
+        &mut self,
+        first: u64,
+        at: u64,
+        retain: usize,
+    ) -> Result<MailboxLog, Unavailable>;
 
     /// Count locally retained private overlays for the health report.
     fn private_count(&mut self) -> Result<usize, Unavailable>;
@@ -251,7 +348,7 @@ pub trait Store {
     fn row_ids(&mut self, after: Option<&str>, limit: usize) -> Result<Vec<String>, Unavailable>;
 
     /// Read rows, carried messages, base file and position in one transaction.
-    fn snapshot(&mut self) -> Result<Snapshot, Unavailable>;
+    fn snapshot(&mut self) -> Result<Self::ReadSnapshot<'_>, Unavailable>;
 
     /// Apply one atomic state change. Never derive version content from local
     /// table columns while applying a message or synthesizing a file.
@@ -266,13 +363,16 @@ pub struct MemoryStore {
     pub rows: BTreeMap<String, Row>,
     state: State,
     carried: BTreeMap<String, RememberedMessage>,
+    settled: Vec<String>,
+    change: u64,
+    read_log: BTreeMap<u64, ReadEntry>,
     #[cfg(test)]
     pub(crate) interrupt_after: Option<usize>,
 }
 
 impl MemoryStore {
     fn settle(&mut self, id: String) {
-        remember(&mut self.state.settled, id);
+        remember(&mut self.settled, id);
     }
 
     fn merge(
@@ -282,18 +382,24 @@ impl MemoryStore {
         carried: Vec<RememberedMessage>,
     ) {
         for version in versions {
-            self.rows
-                .entry(version.id().to_owned())
-                .or_default()
-                .merge(version, source.clone());
+            let row = self.rows.entry(version.id().to_owned()).or_default();
+            let old = row.shared.as_ref().map(Version::rank);
+            row.merge(version, source.clone());
+            if old != row.shared.as_ref().map(Version::rank) {
+                self.change += 1;
+                row.changed_at = self.change;
+            }
         }
         for mut entry in carried {
             let digest = entry.message.digest();
             if let Some(old) = self.carried.get(&digest) {
                 entry.opened |= old.opened;
                 entry.message.since = entry.message.since.min(old.message.since);
+                if entry.source.is_none() {
+                    entry.source = old.source.clone();
+                }
             }
-            entry.opened |= self.state.settled.contains(&digest);
+            entry.opened |= self.settled.contains(&digest);
             if entry.opened {
                 self.settle(digest.clone());
             }
@@ -303,6 +409,7 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    type ReadSnapshot<'a> = MemorySnapshot<'a>;
     fn commit_local(
         &mut self,
         expected: Option<crate::Rank>,
@@ -317,10 +424,14 @@ impl Store for MemoryStore {
         if current != expected {
             return Ok(false);
         }
-        self.rows
-            .entry(version.id().to_owned())
-            .or_default()
-            .local(version, may_leave);
+        if may_leave {
+            self.merge(None, vec![version], Vec::new());
+        } else {
+            self.rows
+                .entry(version.id().to_owned())
+                .or_default()
+                .local(version, false);
+        }
         Ok(true)
     }
 
@@ -338,8 +449,102 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn carried(&mut self) -> Result<Vec<RememberedMessage>, Unavailable> {
-        Ok(self.carried.values().cloned().collect())
+    fn has_pending(&mut self) -> Result<bool, Unavailable> {
+        Ok(self
+            .rows
+            .values()
+            .any(|row| row.credit.is_none() && row.shared.is_some()))
+    }
+
+    fn next_carried(&mut self) -> Result<Option<RememberedMessage>, Unavailable> {
+        Ok(self
+            .carried
+            .values()
+            .find(|message| !message.opened && message.source.is_none())
+            .cloned())
+    }
+
+    fn opened(&mut self, digest: &str) -> Result<bool, Unavailable> {
+        Ok(self.settled.iter().any(|old| old == digest)
+            || self.carried.get(digest).is_some_and(|entry| entry.opened))
+    }
+
+    fn file_has_opened(&mut self, file: &str) -> Result<bool, Unavailable> {
+        Ok(self.carried.values().any(|message| {
+            message.opened
+                && matches!(&message.source, Some(Credit::File(source)) if source == file)
+        }))
+    }
+
+    fn unopened(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, RememberedMessage)>, Unavailable> {
+        Ok(self
+            .carried
+            .range::<str, _>(after_id(after))
+            .filter(|(_, entry)| !entry.opened)
+            .take(limit)
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect())
+    }
+
+    fn carried_ids(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, Unavailable> {
+        Ok(self
+            .carried
+            .range::<str, _>(after_id(after))
+            .take(limit)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    fn carried_totals(&mut self) -> Result<CarriedTotals, Unavailable> {
+        let mut totals = CarriedTotals::default();
+        for entry in self.carried.values().filter(|entry| !entry.opened) {
+            totals.count += 1;
+            totals.bytes += entry.message.bytes.len();
+            totals.oldest = Some(
+                totals
+                    .oldest
+                    .map_or(entry.message.since, |old| old.min(entry.message.since)),
+            );
+        }
+        Ok(totals)
+    }
+
+    fn mailbox_log(
+        &mut self,
+        first: u64,
+        at: u64,
+        retain: usize,
+    ) -> Result<MailboxLog, Unavailable> {
+        let mut log = MailboxLog::default();
+        for (_, entry) in self.read_log.range(first.max(at.saturating_add(1))..) {
+            log.suffix_read += 1;
+            log.suffix_bytes += entry.bytes;
+            log.suffix_key = log.suffix_key.into_iter().chain(entry.key_epoch).min();
+        }
+        if first <= at {
+            let mut retained = 0;
+            let mut next = at;
+            for (&number, entry) in self.read_log.range(first..=at).rev() {
+                if number != next {
+                    break;
+                }
+                if retained >= retain {
+                    log.trim_through = number;
+                    break;
+                }
+                retained += entry.bytes;
+                next = number.saturating_sub(1);
+            }
+        }
+        Ok(log)
     }
 
     fn private_count(&mut self) -> Result<usize, Unavailable> {
@@ -360,28 +565,27 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn snapshot(&mut self) -> Result<Snapshot, Unavailable> {
-        Ok(Snapshot {
-            state: self.state.clone(),
-            versions: self
-                .rows
-                .values()
-                .filter_map(|row| row.shared.clone())
-                .collect(),
-            carried: self
-                .carried
-                .values()
-                .filter(|entry| !entry.opened)
-                .map(|entry| entry.message.clone())
-                .collect(),
+    fn snapshot(&mut self) -> Result<Self::ReadSnapshot<'_>, Unavailable> {
+        Ok(MemorySnapshot {
+            state: &self.state,
+            change: self.change,
+            settled: &self.settled,
+            rows: self.rows.values().peekable(),
+            carried: self.carried.values(),
         })
     }
 
     fn apply(&mut self, update: Update) -> Result<(), Unavailable> {
         match update {
             Update::State(state) => self.state = state,
+            Update::Rewind(state) => {
+                self.read_log.clear();
+                self.state = state;
+            }
+            Update::PruneLog(first) => self.read_log = self.read_log.split_off(&first),
             Update::Read {
                 position,
+                entry,
                 digest,
                 versions,
                 carried,
@@ -390,6 +594,9 @@ impl Store for MemoryStore {
                 if carried.is_none() {
                     if let Some(known) = self.carried.get_mut(&digest) {
                         known.opened = true;
+                        if !matches!(known.source, Some(Credit::File(_))) {
+                            known.source = Some(Credit::Message(position.number));
+                        }
                     }
                     self.settle(digest);
                 }
@@ -398,6 +605,7 @@ impl Store for MemoryStore {
                     versions,
                     carried.into_iter().collect(),
                 );
+                self.read_log.insert(position.number, entry);
                 self.state.position = position;
                 self.state.broken_message |= broken;
             }
@@ -431,7 +639,24 @@ impl Store for MemoryStore {
             Update::ConfirmSettled(ids) => {
                 for id in ids {
                     self.carried.remove(&id);
-                    self.settle(id);
+                }
+            }
+            Update::CreditSnapshot { ids, change, file } => {
+                for id in ids {
+                    if let Some(row) = self
+                        .rows
+                        .get_mut(&id)
+                        .filter(|row| row.changed_at <= change && row.shared.is_some())
+                    {
+                        row.credit = Some(Credit::File(file.clone()));
+                    }
+                }
+            }
+            Update::CreditCarried { digests, file } => {
+                for digest in digests {
+                    if let Some(entry) = self.carried.get_mut(&digest) {
+                        entry.source = Some(Credit::File(file.clone()));
+                    }
                 }
             }
         }
@@ -444,6 +669,61 @@ impl Store for MemoryStore {
             }
         }
         Ok(())
+    }
+}
+
+fn after_id(after: Option<&str>) -> (std::ops::Bound<&str>, std::ops::Bound<&str>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    (after.map_or(Unbounded, Excluded), Unbounded)
+}
+
+/// Borrowed iterator over an in-memory read cut. Unlike a database adapter it
+/// needs no transaction handle because the immutable borrow holds the cut.
+pub struct MemorySnapshot<'a> {
+    state: &'a State,
+    change: u64,
+    settled: &'a [String],
+    rows: std::iter::Peekable<std::collections::btree_map::Values<'a, String, Row>>,
+    carried: std::collections::btree_map::Values<'a, String, RememberedMessage>,
+}
+
+impl SnapshotReader for MemorySnapshot<'_> {
+    fn metadata(&self) -> Snapshot {
+        Snapshot {
+            state: self.state.clone(),
+            change: self.change,
+            settled: self.settled.to_vec(),
+        }
+    }
+
+    fn next_part(&mut self) -> Result<Option<Part>, Unavailable> {
+        let mut part = Part::default();
+        let mut len = 0;
+        while let Some(row) = self.rows.peek() {
+            if let Some(version) = &row.shared {
+                let size = serde_json::to_vec(version).map_err(|_| Unavailable)?.len();
+                if !part.versions.is_empty() && len + size > TARGET_PART {
+                    break;
+                }
+                part.versions.push(version.clone());
+                len += size;
+            }
+            self.rows.next();
+        }
+        if part.versions.is_empty() {
+            let Some(entry) = self.carried.find(|entry| !entry.opened) else {
+                return Ok(None);
+            };
+            part.carried.push(entry.message.clone());
+        }
+        Ok(Some(part))
+    }
+}
+
+#[cfg(test)]
+impl MemoryStore {
+    pub(crate) fn carried(&self) -> Result<Vec<RememberedMessage>, Unavailable> {
+        Ok(self.carried.values().cloned().collect())
     }
 }
 

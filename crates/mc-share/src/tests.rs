@@ -1,6 +1,8 @@
-mod courses;
+mod contracts;
+pub(crate) mod courses;
 mod memory_hub;
 mod model;
+mod scheduler;
 
 use std::{
     collections::BTreeSet,
@@ -16,7 +18,7 @@ use crate::{
 
 /// No runtime is necessary for the in-memory traits. Panicking on Pending
 /// prevents a test from accidentally spinning on an unimplemented adapter.
-fn run<T>(future: impl Future<Output = T>) -> T {
+pub(crate) fn run<T>(future: impl Future<Output = T>) -> T {
     try_run(future).expect("in-memory I/O must complete on the first poll")
 }
 
@@ -32,10 +34,10 @@ fn try_run<T>(future: impl Future<Output = T>) -> Option<T> {
 }
 
 #[derive(Clone, Debug)]
-struct Keys(BTreeSet<u64>);
+pub(crate) struct Keys(BTreeSet<u64>);
 
 impl Keys {
-    fn new(keys: impl IntoIterator<Item = u64>) -> Self {
+    pub(crate) fn new(keys: impl IntoIterator<Item = u64>) -> Self {
         Self(keys.into_iter().collect())
     }
 }
@@ -75,13 +77,13 @@ impl Seal for Keys {
     }
 }
 
-struct SimTime {
+pub(crate) struct SimTime {
     clock: i64,
     rng: u64,
 }
 
 impl SimTime {
-    fn seed(seed: u64) -> Self {
+    pub(crate) fn seed(seed: u64) -> Self {
         Self {
             clock: 1_798_000_000_000,
             rng: seed,

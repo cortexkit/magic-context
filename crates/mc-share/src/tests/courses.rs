@@ -11,15 +11,15 @@ use crate::{
     *,
 };
 
-pub(super) struct Node {
-    pub(super) engine: Engine,
-    pub(super) store: MemoryStore,
-    pub(super) keys: Keys,
+pub(crate) struct Node {
+    pub(crate) engine: Engine,
+    pub(crate) store: MemoryStore,
+    pub(crate) keys: Keys,
     pub(super) name: String,
 }
 
 impl Node {
-    pub(super) fn new(name: &str, keys: Keys) -> Self {
+    pub(crate) fn new(name: &str, keys: Keys) -> Self {
         Self {
             engine: Engine::new(name.to_owned()),
             store: MemoryStore::default(),
@@ -44,7 +44,7 @@ impl Node {
         }
     }
 
-    pub(super) fn put(&mut self, row: Version, export: bool) {
+    pub(crate) fn put(&mut self, row: Version, export: bool) {
         let expected = self
             .store
             .rows
@@ -71,7 +71,7 @@ pub(super) fn entropy(random: u128) -> Entropy {
     }
 }
 
-pub(super) fn body(id: &str, rank: Rank, text: &str, links: &[&str]) -> Version {
+pub(crate) fn body(id: &str, rank: Rank, text: &str, links: &[&str]) -> Version {
     let fields = json!({"text": text, "links": links})
         .as_object()
         .unwrap()
@@ -83,11 +83,11 @@ fn rank(old: Rank, change: Change, clock_ms: i64, random: u128) -> Rank {
     old.advance(change, clock_ms, entropy(random)).unwrap()
 }
 
-fn hub() -> MemoryHub {
+pub(crate) fn hub() -> MemoryHub {
     MemoryHub::new(1, 80_000, 512 * 1024)
 }
 
-fn drain(hub: &mut MemoryHub, time: &mut SimTime, nodes: &mut [&mut Node]) {
+pub(crate) fn drain(hub: &mut MemoryHub, time: &mut SimTime, nodes: &mut [&mut Node]) {
     for node in &mut *nodes {
         node.engine.check_now();
     }
@@ -121,7 +121,7 @@ fn drain(hub: &mut MemoryHub, time: &mut SimTime, nodes: &mut [&mut Node]) {
     );
 }
 
-fn message(hub: &mut MemoryHub, keys: &Keys, id: &str, version: &Version) -> u64 {
+pub(crate) fn message(hub: &mut MemoryHub, keys: &Keys, id: &str, version: &Version) -> u64 {
     let bytes = run(wire::encode_message(
         keys,
         keys.newest_key().unwrap(),
@@ -134,7 +134,7 @@ fn message(hub: &mut MemoryHub, keys: &Keys, id: &str, version: &Version) -> u64
     }
 }
 
-fn open_head(hub: &MemoryHub, keys: &Keys) -> (String, wire::Head) {
+pub(super) fn open_head(hub: &MemoryHub, keys: &Keys) -> (String, wire::Head) {
     run(wire::open_head(
         keys,
         &hub.files.head.as_ref().unwrap().bytes,
@@ -283,7 +283,7 @@ fn two_streams_are_bounded_by_bytes_and_sequence_never_resets_on_purge() {
     assert_eq!(send(&mut hub, "id"), Published::Accepted(1));
     assert_eq!(send(&mut hub, "new"), Published::Full);
     run(hub.purge_mailbox(1)).unwrap();
-    let empty = run(hub.mailbox(0, 0)).unwrap();
+    let empty = run(hub.mailbox()).unwrap();
     assert_eq!((empty.first, empty.last), (2, 1));
     hub.now += 120_000;
     assert_eq!(send(&mut hub, "id"), Published::Accepted(2));
@@ -307,7 +307,7 @@ fn unknown_members_and_unresolved_links_pass_through_a_file() {
     let part = run(wire::encode_part(
         &keys,
         1,
-        &file,
+        &file.file,
         0,
         &Part {
             versions,
@@ -358,7 +358,7 @@ fn largest_mailbox_envelope_fits_opaque_in_one_part() {
         parts: 1,
     };
     let keys = Keys::new([1]);
-    let bytes = run(wire::encode_part(&keys, 1, &file, 0, &part)).unwrap();
+    let bytes = run(wire::encode_part(&keys, 1, &file.file, 0, &part)).unwrap();
     assert!(bytes.len() + wire::MAX_SEAL_GROWTH < wire::MAX_PART);
     assert_eq!(run(wire::open_part(&keys, &file, 0, &bytes)).unwrap(), part);
 }
@@ -376,6 +376,10 @@ fn lost_head_ack_keeps_parts_and_sets_credit_without_echo() {
     assert!(hub.mailbox.messages.is_empty());
     let (file, head) = open_head(&hub, &a.keys);
     assert!(hub.files.parts.contains_key(&PartName { file, index: 0 }));
+    assert_eq!(
+        hub.uploads, 1,
+        "an unclear CAS must resolve before reupload"
+    );
     assert_eq!(head.rows, 1);
     let mut b = Node::new("b", Keys::new([1]));
     drain(&mut hub, &mut time, &mut [&mut b]);
@@ -693,7 +697,7 @@ fn three_interrupted_first_uploads_can_be_fenced_without_a_head() {
             versions: vec![row.clone()],
             carried: Vec::new(),
         };
-        let bytes = run(wire::encode_part(&a.keys, 1, &file, 0, &part)).unwrap();
+        let bytes = run(wire::encode_part(&a.keys, 1, &file.file, 0, &part)).unwrap();
         assert!(matches!(
             run(hub.upload(
                 &PartName {
@@ -866,7 +870,7 @@ fn expired_session_cas_cannot_reuse_a_restored_head_number() {
     let part = run(wire::encode_part(
         &keys,
         1,
-        &file,
+        &file.file,
         0,
         &Part {
             versions: vec![y],
@@ -1017,7 +1021,7 @@ fn missing_a_settlement_receipt_can_recarry_once_and_then_rest() {
         versions: vec![r.clone()],
         carried: Vec::new(),
     };
-    let bytes = run(wire::encode_part(&c.keys, 3, &file, 0, &part)).unwrap();
+    let bytes = run(wire::encode_part(&c.keys, 3, &file.file, 0, &part)).unwrap();
     run(hub.upload(
         &PartName {
             file: file.file.clone(),
@@ -1040,7 +1044,7 @@ fn missing_a_settlement_receipt_can_recarry_once_and_then_rest() {
     c.engine.check_now();
     c.step(&mut hub, &mut time);
     c.step(&mut hub, &mut time);
-    assert!(c.store.state().unwrap().settled.contains(&digest));
+    assert!(c.store.opened(&digest).unwrap());
     // The ordinary mailbox can now carry it for as long as needed. A writer
     // sealing under a newer key checkpoints the decoded body and receipt.
     let spare = body(
@@ -1110,7 +1114,7 @@ fn fixture_successor(hub: &mut MemoryHub, file: &str, epoch: u64, versions: Vec<
             versions,
             carried: Vec::new(),
         };
-        let bytes = run(wire::encode_part(&keys, epoch, &file_ref, 0, &part)).unwrap();
+        let bytes = run(wire::encode_part(&keys, epoch, &file_ref.file, 0, &part)).unwrap();
         assert!(matches!(
             run(hub.upload(
                 &PartName {

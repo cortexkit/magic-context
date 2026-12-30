@@ -1,13 +1,17 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    task::Poll,
     time::Instant,
 };
 
 use super::{
-    courses::{body, entropy, Node},
-    memory_hub::{Accepted, Answer, MemoryHub},
-    run, Keys, SimTime,
+    courses::{body, entropy},
+    memory_hub::{Accepted, Answer, MemoryHub, ScheduledHub},
+    run,
+    scheduler::Replica,
+    Keys, SimTime,
 };
 use crate::{
     hub::PartName,
@@ -206,18 +210,18 @@ impl Oracle {
         }
     }
 
-    fn rebase(&mut self, hub: &MemoryHub, nodes: &mut [Node], hub_changed: bool) {
+    fn rebase(&mut self, hub: &MemoryHub, nodes: &[Replica], hub_changed: bool) {
         let raw = self.raw(hub, true);
         self.accepted = raw.clone();
         self.survivors = raw;
         self.signature = None;
         self.recovering |= hub_changed;
         for node in nodes {
-            self.include_store(&mut node.store);
+            self.include_store(&node.store.0.borrow());
         }
     }
 
-    fn include_store(&mut self, store: &mut MemoryStore) {
+    fn include_store(&mut self, store: &MemoryStore) {
         for version in store.rows.values().filter_map(|row| row.shared.clone()) {
             merge(&mut self.survivors, version, self.seed);
         }
@@ -243,9 +247,9 @@ impl Oracle {
         }
     }
 
-    fn finish(&mut self, hub: &MemoryHub, nodes: &mut [Node]) {
-        for node in nodes.iter_mut() {
-            self.include_store(&mut node.store);
+    fn finish(&mut self, hub: &MemoryHub, nodes: &mut [Replica]) {
+        for node in nodes.iter() {
+            self.include_store(&node.store.0.borrow());
         }
         for version in self.accepted.values() {
             merge(&mut self.survivors, version.clone(), self.seed);
@@ -256,6 +260,8 @@ impl Oracle {
                 let state = node.store.state().unwrap();
                 let credits = node
                     .store
+                    .0
+                    .borrow()
                     .rows
                     .iter()
                     .map(|(id, row)| (id.clone(), row.credit.clone()))
@@ -301,6 +307,8 @@ impl Oracle {
         for node in nodes {
             for entry in node
                 .store
+                .0
+                .borrow()
                 .carried()
                 .unwrap()
                 .into_iter()
@@ -328,14 +336,20 @@ impl Oracle {
                             .as_ref()
                             .is_some_and(|(head, carried)| carried.contains(&digest)
                                 || head.settled.contains(&digest)),
-                    "seed {}: local opaque bytes did not settle or return to the hub; {:?}",
+                    "seed {}: {} has opaque {digest} credited to {:?}, original {}; live mailbox {:?}; head {visible:?}; cursors {all_cursors:?}; {:?}",
                     self.seed,
+                    node.name,
+                    entry.source,
+                    entry.message.number,
+                    hub.mailbox.messages.values().map(|message| (message.number, wire::digest(&message.bytes))).collect::<Vec<_>>(),
                     self.trace
                 );
             }
             if in_use.is_subset(&node.keys.0) {
                 let actual = node
                     .store
+                    .0
+                    .borrow()
                     .rows
                     .iter()
                     .filter_map(|(id, row)| row.shared.clone().map(|version| (id.clone(), version)))
@@ -351,7 +365,7 @@ impl Oracle {
                     self.seed,
                     node.name
                 );
-                for (id, row) in &node.store.rows {
+                for (id, row) in &node.store.0.borrow().rows {
                     if self
                         .survivors
                         .get(id)
@@ -402,14 +416,15 @@ fn one(seed: u64) {
         2_000_000,
     );
     hub.observe = Some(observed);
-    let mut nodes: Vec<_> = (0..2 + time.draw(4))
-        .map(|index| Node::new(&format!("n{index}"), Keys::new([1])))
-        .collect();
     let mut previous_box = hub.mailbox.clone();
     let mut previous_files = hub.files.clone();
+    let shared = ScheduledHub(Arc::new(Mutex::new(hub)));
+    let mut nodes: Vec<_> = (0..2 + time.draw(4))
+        .map(|index| Replica::new(&format!("n{index}"), Keys::new([1])))
+        .collect();
     let mut backups = nodes
         .iter()
-        .map(|node| node.store.clone())
+        .map(|node| node.store.0.borrow().clone())
         .collect::<Vec<_>>();
     let mut newest = 1;
     let mut offline_until = vec![0; nodes.len()];
@@ -418,6 +433,7 @@ fn one(seed: u64) {
         let node_count = nodes.len();
         let choose = time.draw(node_count as u64) as usize;
         let node = &mut nodes[choose];
+        let mut hub = shared.0.lock().unwrap();
         match time.draw(30) {
             0 => {
                 action(format!("{step}: save mailbox"));
@@ -430,33 +446,36 @@ fn one(seed: u64) {
             2 => {
                 action(format!("{step}: restore mailbox"));
                 hub.restore_mailbox(previous_box.clone());
-                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, true));
+                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, true));
             }
             3 => {
                 action(format!("{step}: restore files"));
                 hub.restore_files(previous_files.clone());
-                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, true));
+                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, true));
             }
             4 => {
                 action(format!("{step}: restore local {choose}"));
-                node.store = backups[choose].clone();
                 node.stop();
-                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, false));
+                *node.store.0.borrow_mut() = backups[choose].clone();
+                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, false));
             }
             5 => {
                 action(format!("{step}: save local {choose}"));
-                backups[choose] = node.store.clone();
+                backups[choose] = node.store.0.borrow().clone();
             }
             6 => {
-                action(format!("{step}: stop local {choose}"));
+                action(format!(
+                    "{step}: stop local {choose}, in flight={}",
+                    node.in_flight()
+                ));
                 node.stop();
-                node.store.interrupt_after = Some(1 + time.draw(6) as usize);
+                node.store.0.borrow_mut().interrupt_after = Some(1 + time.draw(6) as usize);
             }
             7 => {
                 action(format!("{step}: give key 2 to {choose}"));
                 newest = 2;
                 node.keys.0.insert(2);
-                node.engine.check_now();
+                node.check_now();
             }
             8 => {
                 action(format!("{step}: recreate both streams"));
@@ -468,7 +487,7 @@ fn one(seed: u64) {
                 );
                 std::mem::swap(&mut new.mailbox, &mut hub.mailbox);
                 std::mem::swap(&mut new.files, &mut hub.files);
-                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, true));
+                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, true));
             }
             9 => {
                 hub.publish_answers.push_back(Answer::Lost);
@@ -478,9 +497,9 @@ fn one(seed: u64) {
             11 => {
                 action(format!("{step}: copy store {choose}"));
                 if node_count < 5 {
-                    let mut copy = Node::new(&node.name, node.keys.clone());
-                    copy.store = node.store.clone();
-                    backups.push(copy.store.clone());
+                    let copy = Replica::new(&node.name, node.keys.clone());
+                    *copy.store.0.borrow_mut() = node.store.0.borrow().clone();
+                    backups.push(copy.store.0.borrow().clone());
                     offline_until.push(0);
                     nodes.push(copy);
                 }
@@ -497,7 +516,7 @@ fn one(seed: u64) {
                 nodes.swap_remove(choose);
                 backups.swap_remove(choose);
                 offline_until.swap_remove(choose);
-                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, false));
+                OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, false));
             }
             14 => {
                 if let Some((file, head)) =
@@ -509,9 +528,9 @@ fn one(seed: u64) {
                     };
                     if hub.files.parts.remove(&name).is_some() {
                         action(format!("{step}: damage current part at {}", head.at));
-                        OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &mut nodes, true));
+                        OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, true));
                         for node in &mut nodes {
-                            node.engine.check_now();
+                            node.check_now();
                         }
                     }
                 }
@@ -524,6 +543,8 @@ fn one(seed: u64) {
                 let row = format!("r{}", time.draw(7));
                 let base = node
                     .store
+                    .0
+                    .borrow()
                     .rows
                     .get(&row)
                     .and_then(|row| row.winner())
@@ -583,13 +604,15 @@ fn one(seed: u64) {
             }
         }
         time.clock += time.draw(600_000) as i64;
-        if time.draw(5) == 0 {
-            hub.pause_after = Some(hub.operations + 1 + time.draw(12));
-        }
-        let choose = time.draw(nodes.len() as u64) as usize;
-        if step >= offline_until[choose] {
-            let activity = nodes[choose].step(&mut hub, &mut time);
-            action(format!("{step}: tick {choose} {activity:?}"));
+        hub.now = time.clock.unsigned_abs();
+        drop(hub);
+        for _ in 0..(8 + time.draw(24)) {
+            let choose = time.draw(nodes.len() as u64) as usize;
+            if step >= offline_until[choose] {
+                if let Poll::Ready(activity) = nodes[choose].poll(&shared, &mut time) {
+                    action(format!("{step}: tick {choose} {activity:?}"));
+                }
+            }
         }
     }
 
@@ -598,22 +621,31 @@ fn one(seed: u64) {
         nodes[1].keys.0.insert(2);
     }
     for node in &mut nodes {
-        node.engine.check_now();
+        node.check_now();
     }
     let mut verified_cut = None;
     for _ in 0..250 {
         let mut rest = true;
-        for node in &mut nodes {
-            match node.step(&mut hub, &mut time) {
+        let mut unfinished: Vec<_> = (0..nodes.len()).collect();
+        while !unfinished.is_empty() {
+            let slot = time.draw(unfinished.len() as u64) as usize;
+            let index = unfinished[slot];
+            let Poll::Ready(activity) = nodes[index].poll(&shared, &mut time) else {
+                continue;
+            };
+            unfinished.swap_remove(slot);
+            match activity {
                 Activity::Progress | Activity::Retry => rest = false,
                 Activity::WaitUntil(after) => {
                     time.clock = time.clock.max(after);
+                    shared.0.lock().unwrap().now = time.clock.unsigned_abs();
                     rest = false;
                 }
                 Activity::Idle | Activity::Blocked => {}
             }
         }
         if rest {
+            let hub = shared.0.lock().unwrap();
             let cut = hub.accepted.len();
             if verified_cut == Some(cut)
                 && nodes
@@ -628,7 +660,7 @@ fn one(seed: u64) {
             // check is progress toward a retry, not evidence of rest.
             if verified_cut != Some(cut) {
                 for node in &mut nodes {
-                    node.engine.check_now();
+                    node.check_now();
                 }
                 verified_cut = Some(cut);
             }
