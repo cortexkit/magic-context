@@ -810,6 +810,17 @@ fn restore_columns(before: &Value, to: &Value) -> RestoreColumns {
     if let Some(classified) = to.get("classifiedAt") {
         columns.push(("classified_at", number(classified.as_i64())));
     }
+    // What was found out about a text comes back with that text. If the text
+    // stays the same, a check made since the change still holds.
+    if to["content"].is_string() && to["content"] != before["content"] {
+        if let Some(shareable) = to["shareable"].as_i64() {
+            columns.push(("shareable", Sql::Integer(shareable)));
+        }
+        if to["verificationStatus"].is_string() {
+            columns.push(("verification_status", text(&to["verificationStatus"])));
+            columns.push(("verified_at", number(to["verifiedAt"].as_i64())));
+        }
+    }
     columns
 }
 
