@@ -82,6 +82,32 @@ export interface SessionProjectIdentityChange {
     projectPath: string;
 }
 
+function isRecordableProject(projectPath: string | undefined): projectPath is string {
+    // The host can return a raw home directory instead of a project identity.
+    return (
+        !!projectPath &&
+        (projectPath.startsWith("git:") ||
+            projectPath.startsWith("dir:") ||
+            !isUserHomeDirectory(projectPath))
+    );
+}
+
+function repairSessionChunks(
+    db: Database,
+    sessionId: string,
+    harness: string,
+    projectPath: string,
+): void {
+    // Repeated observations resume the repair without an unbounded update.
+    getRepairSessionChunkProjectStatement(db).run(
+        projectPath,
+        sessionId,
+        harness,
+        projectPath,
+        SESSION_CHUNK_REPAIR_BATCH_SIZE,
+    );
+}
+
 /**
  * Persist the host session's current project binding. A host session can move
  * between projects, so a later observation deliberately replaces its earlier
@@ -95,16 +121,7 @@ export function recordSessionProjectIdentity(
     sessionId: string,
     projectPath: string | undefined,
 ): SessionProjectIdentityChange | undefined {
-    if (!sessionId || !projectPath) return undefined;
-    // A session started exactly at the user's home directory is not a project.
-    // The guard is repeated here because background backfills can call this
-    // function without passing through the transform resolver.
-    if (
-        !projectPath.startsWith("git:") &&
-        !projectPath.startsWith("dir:") &&
-        isUserHomeDirectory(projectPath)
-    )
-        return;
+    if (!sessionId || !isRecordableProject(projectPath)) return undefined;
     const harness = getHarness();
     const now = Date.now();
     let previousProjectPath: string | undefined;
@@ -116,18 +133,33 @@ export function recordSessionProjectIdentity(
             .get(sessionId, harness) as { project_path: string } | null;
         previousProjectPath = existing?.project_path;
         getUpsertSessionProjectStatement(db).run(sessionId, harness, projectPath, now);
-        // Repair a bounded slice of chunks stamped with a project other than the
-        // session's recorded owner. Repeated observations resume the repair
-        // without making transform wait on an unbounded update.
-        getRepairSessionChunkProjectStatement(db).run(
-            projectPath,
-            sessionId,
-            harness,
-            projectPath,
-            SESSION_CHUNK_REPAIR_BATCH_SIZE,
-        );
+        repairSessionChunks(db, sessionId, harness, projectPath);
     }).immediate();
     return previousProjectPath === projectPath ? undefined : { previousProjectPath, projectPath };
+}
+
+// Discovery can finish after the host has already recorded a newer binding.
+export function backfillSessionProjectIdentity(
+    db: Database,
+    sessionId: string,
+    projectPath: string | undefined,
+): "inserted" | "mapped" | "skipped" {
+    if (!sessionId || !isRecordableProject(projectPath)) return "skipped";
+    const harness = getHarness();
+    return db
+        .transaction(() => {
+            const result = db
+                .prepare(
+                    `INSERT INTO session_projects (session_id, harness, project_path, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(session_id, harness) DO NOTHING`,
+                )
+                .run(sessionId, harness, projectPath, Date.now());
+            if (!result.changes) return "mapped" as const;
+            repairSessionChunks(db, sessionId, harness, projectPath);
+            return "inserted" as const;
+        })
+        .immediate();
 }
 
 /**
