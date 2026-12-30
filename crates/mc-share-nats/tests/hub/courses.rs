@@ -13,7 +13,7 @@ use mc_share::{
 };
 use mc_share_nats::NatsHub;
 
-use crate::support::{box_id, executable, hub, proxy::Proxy, Server};
+use crate::support::{box_id, executable, proxy::Proxy, Server};
 
 struct Node {
     engine: Engine,
@@ -23,12 +23,12 @@ struct Node {
 }
 
 impl Node {
-    fn new(index: usize, port: u16) -> Self {
+    fn new(server: &Server, index: usize, port: u16) -> Self {
         Self {
             engine: Engine::new(box_id(index).as_str().into()),
             store: MemoryStore::default(),
             keys: Keys::new([1]),
-            hub: hub(port, index),
+            hub: server.hub_at(port, index),
         }
     }
 
@@ -195,7 +195,9 @@ async fn course(seed: u64, binary: PathBuf) {
     server.provision(Some(6_000), None).await;
     let proxy = Proxy::new(server.port).await;
     let mut time = Clock::new(seed);
-    let mut nodes: Vec<_> = (0..3).map(|index| Node::new(index, proxy.port)).collect();
+    let mut nodes: Vec<_> = (0..3)
+        .map(|index| Node::new(&server, index, proxy.port))
+        .collect();
     let mut oracle = BTreeMap::new();
     for step in 0..15 {
         let node = time.random() as usize % nodes.len();
@@ -243,7 +245,7 @@ async fn course(seed: u64, binary: PathBuf) {
     }
     // This replica cannot republish any pre-fault local state. Its result
     // comes entirely from the newest file and surviving mailbox.
-    let mut fresh = Node::new(4, server.port);
+    let mut fresh = Node::new(&server, 4, server.port);
     fresh.keys = Keys::new([1, 2]);
     drain(seed, std::slice::from_mut(&mut fresh), &mut time).await;
     assert_eq!(fresh.shared(), oracle, "seed {seed}, fresh replica");
@@ -284,7 +286,7 @@ async fn measure_engine_traffic_and_rss() {
     server.provision(None, None).await;
     let proxy = Proxy::new(server.port).await;
     let mut time = Clock::new(9876);
-    let mut node = Node::new(0, proxy.port);
+    let mut node = Node::new(&server, 0, proxy.port);
     drain(9876, std::slice::from_mut(&mut node), &mut time).await;
 
     let idle = proxy.traffic();
@@ -324,7 +326,7 @@ async fn measure_engine_traffic_and_rss() {
         .create_stream(crate::support::stream_config(spec))
         .await
         .unwrap();
-    let mut writer = Node::new(1, proxy.port);
+    let mut writer = Node::new(&server, 1, proxy.port);
     for index in 0..260 {
         writer.put(
             body(
@@ -355,7 +357,7 @@ async fn measure_engine_traffic_and_rss() {
     assert!((19_000_000..22_000_000).contains(&bytes));
     drop(writer);
 
-    let mut reader = Node::new(4, proxy.port);
+    let mut reader = Node::new(&server, 4, proxy.port);
     let merging = proxy.traffic();
     let peak = Rss::start();
     drain(9876, std::slice::from_mut(&mut reader), &mut time).await;

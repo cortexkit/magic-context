@@ -2374,12 +2374,15 @@ name = "mc-share-nats"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "base64 0.22.1",
  "cortexkit-bus-naming",
  "futures-util",
  "mc-share",
+ "nkeys",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

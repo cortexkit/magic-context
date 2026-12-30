@@ -19,8 +19,10 @@ use cortexkit_bus_naming::{
 };
 use mc_share::hub::{Hub, Unavailable};
 use mc_share_nats::{Dial, NatsHub};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod auth;
 pub mod proxy;
 
 pub const PROBE: Duration = Duration::from_secs(5);
@@ -51,6 +53,7 @@ pub struct Server {
     _local_server: Broker,
     pub leaf: proxy::Proxy,
     monitor: u16,
+    modules: Vec<ConnectOptions>,
     pub port: u16,
 }
 
@@ -61,7 +64,7 @@ struct Broker {
     root: tempfile::TempDir,
     child: Option<Child>,
     port: u16,
-    ready_as: &'static str,
+    ready_as: ConnectOptions,
 }
 
 impl Server {
@@ -69,8 +72,13 @@ impl Server {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let leaf_port = free_port();
         let monitor = free_port();
+        let hub_operator = auth::Operator::new();
+        let hub_account = auth::Account::new("hub", true);
+        let administrator = hub_account.credential("admin", json!({}), json!({}));
+        let local_operator = auth::Operator::new();
+        let mut local_accounts = Vec::new();
+        let mut modules = Vec::new();
         let mut leaf_users = Vec::new();
-        let mut accounts = Vec::new();
         let hub_name = HubName::parse("0123456789abcdef").unwrap();
         for index in 0..BOXES {
             let grant = hub_module_grant(&box_id(index), MODULE).unwrap();
@@ -87,39 +95,52 @@ impl Server {
                     .or_default()
                     .push(entry.subject);
             }
-            let account = format!("fed_{}", box_id(index));
-            accounts.push(format!(
-                "{account}: {{ jetstream: enabled, users: [{{ user: box{index}, password: box{index}, permissions: {{ publish: {{ allow: {}, deny: {} }}, subscribe: {{ allow: {}, deny: {} }} }} }}] }}",
-                serde_json::to_string(&allow).unwrap(),
-                serde_json::to_string(&denies[Operation::Publish.as_str()]).unwrap(),
-                serde_json::to_string(&grant.subscribe).unwrap(),
-                serde_json::to_string(&denies[Operation::Subscribe.as_str()]).unwrap(),
-            ));
+            let account = auth::Account::new(&format!("fed_{}", box_id(index)), true);
+            let login = account.credential(
+                MODULE,
+                json!({"allow":allow,"deny":denies[Operation::Publish.as_str()]}),
+                json!({"allow":grant.subscribe,"deny":denies[Operation::Subscribe.as_str()]}),
+            );
+            modules.push(ConnectOptions::with_credentials(&login).unwrap());
+            local_accounts.push(account);
             let leaf = leaf_user_grant(&box_id(index), &hub_name);
-            leaf_users.push(format!(
-                "{{ user: leaf{index}, password: leaf{index}, account: HUB, permissions: {{ publish: {}, subscribe: {} }} }}",
-                serde_json::to_string(&leaf.publish).unwrap(),
-                serde_json::to_string(&leaf.subscribe).unwrap(),
+            leaf_users.push(hub_account.credential(
+                &format!("leaf{index}"),
+                json!({"allow":leaf.publish}),
+                json!({"allow":leaf.subscribe}),
             ));
         }
-        let mut hub_server = Broker::new(binary.clone(), HUB_DOMAIN, "admin", format!(
-            "http: \"127.0.0.1:{monitor}\"\naccounts {{ HUB: {{ jetstream: enabled, users: [{{user: admin, password: admin}}] }} }}\nleafnodes {{ listen: \"127.0.0.1:{leaf_port}\", no_advertise: true, authorization: {{ users: [{}] }} }}",
-            leaf_users.join(",\n"),
-        ));
+        let mut hub_server = Broker::new(
+            binary.clone(),
+            HUB_DOMAIN,
+            ConnectOptions::with_credentials(&administrator).unwrap(),
+            |root| {
+                let authentication = hub_operator.config(root, &[hub_account]);
+                format!("{authentication}\nhttp: \"127.0.0.1:{monitor}\"\nleafnodes {{ listen: \"127.0.0.1:{leaf_port}\", no_advertise: true }}")
+            },
+        );
         hub_server.start().await;
         let leaf = proxy::Proxy::new(leaf_port).await;
-        let remotes = (0..BOXES).map(|index| format!(
-            "{{ url: \"nats-leaf://leaf{index}:leaf{index}@127.0.0.1:{}\", account: fed_{} }}", leaf.port, box_id(index),
-        )).collect::<Vec<_>>().join(",\n");
-        let mut local_server = Broker::new(
-            binary,
-            "local",
-            "box0",
-            format!(
-                "accounts {{ {} }}\nleafnodes {{ remotes: [{remotes}] }}",
-                accounts.join("\n"),
-            ),
-        );
+        let mut local_server = Broker::new(binary, "local", modules[0].clone(), |root| {
+            let remotes = local_accounts
+                .iter()
+                .zip(leaf_users)
+                .enumerate()
+                .map(|(index, (account, login))| {
+                    let path = root.join(format!("leaf{index}.creds"));
+                    std::fs::write(&path, login).unwrap();
+                    format!(
+                        "{{ url: \"nats-leaf://127.0.0.1:{}\", credentials: {:?}, account: {} }}",
+                        leaf.port,
+                        path,
+                        account.public_key()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            let authentication = local_operator.config(root, &local_accounts);
+            format!("{authentication}\nleafnodes {{ remotes: [{remotes}] }}")
+        });
         local_server.start().await;
         let server = Self {
             port: local_server.port,
@@ -127,6 +148,7 @@ impl Server {
             _local_server: local_server,
             leaf,
             monitor,
+            modules,
         };
         server.wait_leaves().await;
         server
@@ -190,7 +212,7 @@ impl Server {
     }
 
     pub async fn admin(&self) -> jetstream::Context {
-        let client = login("admin", self.hub_server.port).await.unwrap();
+        let client = self.hub_server.client().await.unwrap();
         jetstream::with_prefix(client, HUB_API_PREFIX)
     }
 
@@ -209,7 +231,21 @@ impl Server {
     }
 
     pub fn hub(&self, index: usize) -> NatsHub {
-        hub(self.port, index)
+        self.hub_at(self.port, index)
+    }
+
+    pub fn hub_at(&self, port: u16, index: usize) -> NatsHub {
+        let options = self.module_options(index);
+        NatsHub::new(box_id(index), move || {
+            Ok(Dial {
+                address: address(port),
+                options: options.clone(),
+            })
+        })
+    }
+
+    pub fn module_options(&self, index: usize) -> ConnectOptions {
+        self.modules[index].clone()
     }
 }
 
@@ -221,15 +257,15 @@ fn free_port() -> u16 {
         .port()
 }
 
-pub async fn login(user: &str, port: u16) -> Result<async_nats::Client, async_nats::ConnectError> {
-    ConnectOptions::with_user_and_password(user.into(), user.into())
-        .connect(address(port))
-        .await
-}
-
 impl Broker {
-    fn new(binary: PathBuf, domain: &str, ready_as: &'static str, extra: String) -> Self {
+    fn new(
+        binary: PathBuf,
+        domain: &str,
+        ready_as: ConnectOptions,
+        config: impl FnOnce(&Path) -> String,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
+        let extra = config(root.path());
         let port = free_port();
         std::fs::write(root.path().join("server.conf"), format!(
             "listen: \"127.0.0.1:{port}\"\nmax_control_line: 65536\njetstream {{ store_dir: {:?}, domain: {domain} }}\n{extra}\n",
@@ -242,6 +278,10 @@ impl Broker {
             port,
             ready_as,
         }
+    }
+
+    async fn client(&self) -> Result<async_nats::Client, async_nats::ConnectError> {
+        self.ready_as.clone().connect(address(self.port)).await
     }
 
     async fn start(&mut self) {
@@ -264,7 +304,7 @@ impl Broker {
                         std::fs::read_to_string(self.root.path().join("server.log")).unwrap()
                     );
                 }
-                if let Ok(client) = login(self.ready_as, self.port).await {
+                if let Ok(client) = self.client().await {
                     if client.flush().await.is_ok() {
                         break;
                     }
@@ -335,18 +375,6 @@ pub fn stream_config(spec: HubStreamSpec) -> stream::Config {
 
 pub fn address(port: u16) -> async_nats::ServerAddr {
     format!("nats://127.0.0.1:{port}").parse().unwrap()
-}
-
-pub fn hub(port: u16, index: usize) -> NatsHub {
-    NatsHub::new(box_id(index), move || {
-        Ok(Dial {
-            address: address(port),
-            options: ConnectOptions::with_user_and_password(
-                format!("box{index}"),
-                format!("box{index}"),
-            ),
-        })
-    })
 }
 
 pub async fn connect(hub: &mut impl Hub) -> mc_share::hub::SessionId {

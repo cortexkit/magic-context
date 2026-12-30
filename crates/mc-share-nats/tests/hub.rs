@@ -13,7 +13,7 @@ use mc_share::{
     test_support::FakeHub,
 };
 use support::{
-    box_id, connect, executable, hub,
+    box_id, connect, executable,
     proxy::{Gate, Proxy},
     Server, PROBE,
 };
@@ -55,7 +55,7 @@ async fn held_request_cannot_cross_a_restore() {
     server.start().await;
 
     let proxy = Proxy::new(server.port).await;
-    let mut old = hub(proxy.port, 0);
+    let mut old = server.hub_at(proxy.port, 0);
     let old_id = connect(&mut old).await;
     proxy.hold_upstream_subject(format!(
         "{HUB_API_PREFIX}.STREAM.PURGE.{HUB_MEMORY_BOX_STREAM}"
@@ -100,7 +100,7 @@ async fn lost_publish_answer_reuses_the_number_in_this_session() {
     let server = Server::new(binary, None).await;
     server.provision(None, None).await;
     let proxy = Proxy::new(server.port).await;
-    let mut hub = hub(proxy.port, 0);
+    let mut hub = server.hub_at(proxy.port, 0);
     let id = connect(&mut hub).await;
     let host = box_id(0);
     let mut session = hub.session(id);
@@ -125,7 +125,7 @@ async fn lost_publish_answer_with_a_new_id_in_a_new_session_adds_a_record() {
     let server = Server::new(binary, None).await;
     server.provision(None, None).await;
     let proxy = Proxy::new(server.port).await;
-    let mut hub = hub(proxy.port, 0);
+    let mut hub = server.hub_at(proxy.port, 0);
     let id = connect(&mut hub).await;
     let host = box_id(0);
     let mut session = hub.session(id);
@@ -408,7 +408,7 @@ async fn hub_restart_ends_a_session_whose_local_socket_stays_open() {
     let mut server = Server::new(binary, None).await;
     server.provision(None, None).await;
     let proxy = Proxy::new(server.port).await;
-    let mut hub = hub(proxy.port, 0);
+    let mut hub = server.hub_at(proxy.port, 0);
     let id = connect(&mut hub).await;
     server.stop();
     server.start().await;
@@ -468,7 +468,8 @@ async fn a_request_to_a_cut_leaf_is_not_replayed_when_the_leaf_returns() {
             .await,
         Ok(Published::Accepted(1))
     );
-    let client = async_nats::ConnectOptions::with_user_and_password("box0".into(), "box0".into())
+    let client = server
+        .module_options(0)
         .custom_inbox_prefix(module_deliver_prefix(&host, "magic-context").unwrap())
         .request_timeout(Some(PROBE))
         .connect(support::address(server.port))

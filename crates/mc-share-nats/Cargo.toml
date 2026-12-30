@@ -16,6 +16,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+base64 = "0.22"
 mc-share = { workspace = true, features = ["test-support"] }
+nkeys = "0.4"
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 rustls = { workspace = true }
