@@ -116,6 +116,9 @@ pub(super) fn carry(
         None
     };
     (work.check_stop)()?;
+    // During the copy, a statement can read the attached undo store and
+    // write the installed store. SQLite's error code does not identify which
+    // file failed, so leave those errors to the ordinary restore refusal.
     db.with_connection(|db| {
         store.with_connection_for_restore(|store| {
             let old_context = context.as_ref().map(source::Old::connection);

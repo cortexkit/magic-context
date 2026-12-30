@@ -20,6 +20,7 @@ use cortexkit_cli_output::{errln, out, outln};
 use mc_module::child_scopes::ChildScopes;
 use mc_module::config::{Config, Loader};
 use mc_module::context_db::ContextDb;
+use mc_module::damaged_store::StartupError;
 use mc_module::module::{build_dreamer_runtime, stop_dreamer_runtime, Module};
 use mc_module::storage_paths::{context_db_path, store_path};
 use mc_module::store::Store;
@@ -885,7 +886,7 @@ async fn serve(
         })?;
     let consumer = mc_module::transport::SharedConsumer::to(connection_file.clone());
     let pending = mc_module::restore::pending(&context_path, &module_id).map_err(CliPathRefusal)?;
-    let ((db, store), settings, agent_data, early) = if let Some(pending) = pending {
+    let (stores, settings, agent_data, early) = if let Some(pending) = pending {
         #[cfg(feature = "managed-settings")]
         let settings = managed_settings(
             &context_path,
@@ -919,8 +920,7 @@ async fn serve(
                 stop.stopping() || connection.is_closed()
             })
         })
-        .await?
-        .map_err(CliPathRefusal)?;
+        .await?;
         #[cfg(feature = "managed-settings")]
         let settings = Some(settings);
         (
@@ -930,72 +930,114 @@ async fn serve(
             Some((stand_in, handle, serve)),
         )
     } else {
-        let stores = mc_module::restore::open(&context_path).map_err(CliPathRefusal)?;
-        #[cfg(feature = "managed-settings")]
-        let settings = Some(managed_settings(
-            &context_path,
-            stores.0.with_connection(|conn| {
-                mc_module::memory_profile::task_kinds::checked_installed_kinds(conn)
-            }),
-        ));
-        #[cfg(not(feature = "managed-settings"))]
-        let settings = None;
         (
-            stores,
-            settings,
+            mc_module::restore::open(&context_path),
+            None,
             mc_module::agent_data::switch_from_environment(),
             None,
         )
     };
-    // Moves are enforced in every build: the journal is read before any
-    // session is served, so a session a move holds is refused from the
-    // first request on. Serving new moves is a separate switch.
-    let child_scopes = Arc::new(
-        ChildScopes::open(module_id.clone(), &context_path)
-            .map_err(|error| CliPathRefusal(error.to_string()))?,
-    );
-    let client = SubcRunnerClient::over(consumer, Arc::clone(&child_scopes)).on_current_runtime();
-    let run_end_waits = client.run_end_waits();
-    // The replica task reaches ck-bus and the vault over the same
-    // connection to the daemon.
-    let replica_consumer = client.shared_consumer();
-    // API keys the user's file names as `{vault:<credential id>}` are read
-    // from the vault over the client's own connection to the daemon.
-    let vault = mc_module::vault::Vault::new(Arc::new(mc_module::transport::Claustrum::over(
-        client.shared_consumer(),
-    )));
-    let spend = mc_module::spend::Reporter::default();
-    let settings = settings.unwrap_or_else(Loader::from_environment);
-    // Settle the write guard for chats being deleted, return facts held by
-    // interrupted second turns to the backlog, read the move journal,
-    // sweep ended cuts and hold closed chats. Restart tests use the same
-    // order; any startup error stops the module before it serves.
-    let module = mc_module::start::start(db, &context_path, agent_data, |db, journal| {
-        if let Err(error) = mc_module::summary::mark_stretch_rewrites(
-            &db,
-            mc_module::summary::account_wait::now_ms(),
-        ) {
-            tracing::error!(
-                %error,
-                "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
-            );
-        }
-        if let Some(data_dir) = context_path.parent() {
-            let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
-        }
-        Module::with_journal(
-            client,
-            Config::Files(
-                settings
-                    .with_vault(Arc::clone(&vault))
-                    .with_spend_reporter(spend.clone()),
-            ),
-            Some(db),
-            Some(store),
-            journal,
+    let startup = || {
+        let (db, store) = stores?;
+        #[cfg(feature = "managed-settings")]
+        let settings = match settings {
+            Some(settings) => Some(settings),
+            None => Some(managed_settings(
+                &context_path,
+                db.with_connection(|conn| {
+                    mc_module::memory_profile::task_kinds::checked_installed_kinds(conn)
+                }),
+            )),
+        };
+        // Moves are enforced in every build: the journal is read before any
+        // session is served, so a session a move holds is refused from the
+        // first request on. Serving new moves is a separate switch.
+        let child_scopes = Arc::new(ChildScopes::open_for_start(
+            module_id.clone(),
+            &context_path,
+        )?);
+        let client =
+            SubcRunnerClient::over(consumer, Arc::clone(&child_scopes)).on_current_runtime();
+        let run_end_waits = client.run_end_waits();
+        // The replica task reaches ck-bus and the vault over the same
+        // connection to the daemon.
+        let replica_consumer = client.shared_consumer();
+        // API keys the user's file names as `{vault:<credential id>}` are read
+        // from the vault over the client's own connection to the daemon.
+        let vault = mc_module::vault::Vault::new(Arc::new(mc_module::transport::Claustrum::over(
+            client.shared_consumer(),
+        )));
+        let spend = mc_module::spend::Reporter::default();
+        let settings = settings.unwrap_or_else(Loader::from_environment);
+        // Settle the write guard for chats being deleted, return facts held by
+        // interrupted second turns to the backlog, read the move journal,
+        // remove expired move snapshots and hold closed chats. Restart tests use the same
+        // order; any startup error stops the module before it serves.
+        let module = mc_module::start::start_for_serve(
+            db,
+            &context_path,
             agent_data,
-        )
-    })?;
+            |db, journal| {
+                if let Err(error) = mc_module::summary::mark_stretch_rewrites(
+                    &db,
+                    mc_module::summary::account_wait::now_ms(),
+                ) {
+                    tracing::error!(
+                        %error,
+                        "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
+                    );
+                }
+                if let Some(data_dir) = context_path.parent() {
+                    let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
+                }
+                Module::with_journal_for_start(
+                    client,
+                    Config::Files(
+                        settings
+                            .with_vault(Arc::clone(&vault))
+                            .with_spend_reporter(spend.clone()),
+                    ),
+                    db,
+                    store,
+                    journal,
+                    agent_data,
+                )
+            },
+        )?;
+        Ok((
+            module,
+            child_scopes,
+            vault,
+            spend,
+            replica_consumer,
+            run_end_waits,
+        ))
+    };
+    let (module, child_scopes, vault, spend, replica_consumer, run_end_waits) = match startup() {
+        Ok(started) => started,
+        Err(StartupError::Other(error)) => return Err(CliPathRefusal(error).into()),
+        Err(StartupError::Damaged(damage, _)) => {
+            tracing::error!(
+                file = damage.store.name(),
+                sqlite_code = damage.code,
+                "ck-mc: the database is damaged; the module is not ready"
+            );
+            if let Some((stand_in, _, serve)) = early {
+                stand_in.report_damage(damage);
+                serve.await??;
+            } else {
+                serve_damaged(
+                    &connection_file,
+                    &context_path,
+                    &module_id,
+                    agent_data,
+                    damage,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    };
     // Share one bus connection: ck-bus revokes the module's old credential
     // whenever it issues a new credential. The dreamer announces docs proposals,
     // memory changes wake other modules, Entorhinal sends change markers, and
@@ -1096,6 +1138,28 @@ async fn serve(
         module.flush_app_snapshots().await;
     });
     result?;
+    Ok(())
+}
+
+async fn serve_damaged(
+    connection_file: &std::path::Path,
+    _context: &std::path::Path,
+    module_id: &str,
+    agent_data: bool,
+    damage: mc_module::damaged_store::Damage,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    #[cfg(feature = "managed-settings")]
+    let stand_in = mc_module::restore::StandIn::declaring(
+        managed_settings(_context, None).config_declaration(),
+    );
+    #[cfg(not(feature = "managed-settings"))]
+    let stand_in = mc_module::restore::StandIn::default();
+    stand_in.report_damage(damage);
+    let mut manifest = manifest_for(module_id, agent_data);
+    manifest.ready = Some(false);
+    let (_handle, serve) =
+        subc_client_rs::serve_with_handle(connection_file, manifest, stand_in).await?;
+    serve.await?;
     Ok(())
 }
 
@@ -1578,7 +1642,7 @@ mod tests {
             "pending.finish(",
             "} else {",
             "restore::open(",
-            "start::start(",
+            "start::start_for_serve(",
             "match early",
             "stand_in.install(handler)",
             "None => {",

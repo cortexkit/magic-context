@@ -448,11 +448,22 @@ async fn read_nonce(directory: &Path, id: &str) -> String {
 
 impl Fixture {
     async fn start(registration_channel: bool, scope_owner: Option<&str>) -> Self {
+        let fixture = Self::boot(registration_channel, scope_owner, |_| ()).await;
+        fixture.await_registration(registration_channel).await;
+        fixture
+    }
+
+    async fn boot(
+        registration_channel: bool,
+        scope_owner: Option<&str>,
+        seed: impl FnOnce(&Path),
+    ) -> Self {
         let directory = ScratchDir::new("mc-registration-live");
         // With a group-writable umask the writer of the connection file would
         // refuse this folder.
         mc_module::private_permissions::tighten_tree(directory.path());
         let module_env = fenced_module_env(directory.path());
+        seed(&module_env["MAGIC_CONTEXT_STORAGE_DIR"]);
         let data = fenced_subc_env_dir(directory.path(), "XDG_DATA_HOME");
         let run = data.join("cortexkit/run");
         let connection_path = directory.join("subc-connection.json");
@@ -537,15 +548,13 @@ impl Fixture {
             runner_manifest()
         };
         let runner = Registered::register(&connection, &runner_nonce, manifest).await;
-        let fixture = Self {
+        Self {
             directory,
             daemon,
             connection,
             runner_nonce,
             runner,
-        };
-        fixture.await_registration(registration_channel).await;
-        fixture
+        }
     }
 
     /// Wait for a ready registration, then check which path it used. A
@@ -747,6 +756,9 @@ impl Fixture {
         out
     }
 }
+
+#[path = "support/damaged_registration.rs"]
+mod damaged_registration;
 
 /// Binds, health, a catalog read and an outbound route, all answered promptly.
 async fn serves_binds_health_and_outbound_routes(registration_channel: bool) {

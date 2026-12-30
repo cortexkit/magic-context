@@ -635,14 +635,14 @@ fn check_rollback_113(conn: &Connection) -> Result<(), String> {
 /// the store is at afterwards. A store below the fresh schema or
 /// above [`SCHEMA_VERSION`] is refused untouched.
 pub fn upgrade(connection: &mut Connection, found: i64) -> Result<i64, String> {
-    upgrade_reporting(connection, found, &|_| ())
+    upgrade_reporting(connection, found, &|_| ()).map_err(|error| error.to_string())
 }
 
 pub(crate) fn upgrade_reporting(
     connection: &mut Connection,
     found: i64,
     progress: &dyn Fn(u32),
-) -> Result<i64, String> {
+) -> Result<i64, crate::startup_error::StartupError> {
     upgrade_through_reporting(connection, found, SCHEMA_VERSION, progress)
 }
 
@@ -656,7 +656,8 @@ pub fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, 
         catch_up::catch_up(connection, found, now_ms())?;
         from = i64::from(PLUGIN_SCHEMA_VERSION);
     }
-    let version = migrate(connection, from, SCHEMA_VERSION, |_| ())?;
+    let version =
+        migrate(connection, from, SCHEMA_VERSION, |_| ()).map_err(|error| error.to_string())?;
     tracing::info!(
         from = found,
         to = version,
@@ -670,7 +671,7 @@ pub fn upgrade_snapshot(connection: &mut Connection, found: i64) -> Result<i64, 
 /// then applies the next migration to rows as they really were.
 #[cfg(any(test, feature = "test-support"))]
 pub fn upgrade_through(connection: &mut Connection, found: i64, last: u32) -> Result<i64, String> {
-    upgrade_through_reporting(connection, found, last, &|_| ())
+    upgrade_through_reporting(connection, found, last, &|_| ()).map_err(|error| error.to_string())
 }
 
 fn upgrade_through_reporting(
@@ -678,7 +679,7 @@ fn upgrade_through_reporting(
     found: i64,
     last: u32,
     progress: &dyn Fn(u32),
-) -> Result<i64, String> {
+) -> Result<i64, crate::startup_error::StartupError> {
     migrate(connection, found, last, |migration| {
         tracing::info!(
             version = %migration.step.version,
@@ -696,26 +697,29 @@ fn migrate(
     found: i64,
     last: u32,
     applied: impl Fn(&Migration),
-) -> Result<i64, String> {
+) -> Result<i64, crate::startup_error::StartupError> {
     if found == i64::from(SCHEMA_VERSION) {
         return Ok(found);
     }
     if found < i64::from(PLUGIN_SCHEMA_VERSION) {
         return Err(format!(
             "schema version {found} is older than the base schema ({PLUGIN_SCHEMA_VERSION}) of mc.db"
-        ));
+        ).into());
     }
     if found > i64::from(SCHEMA_VERSION) {
-        return Err(format!(
-            "schema version {found}; this ck-mc reads version {SCHEMA_VERSION}"
-        ));
+        return Err(
+            format!("schema version {found}; this ck-mc reads version {SCHEMA_VERSION}").into(),
+        );
     }
     let mut at = found;
     for migration in MIGRATIONS.iter().filter(|migration| {
         i64::from(migration.step.version) > found && migration.step.version <= last
     }) {
-        apply(connection, migration)
-            .map_err(|error| format!("migration {}: {error}", migration.step.version))?;
+        apply(connection, migration).map_err(|error| {
+            crate::startup_error::StoreFile::Context.sqlite(error, |error| {
+                format!("migration {}: {error}", migration.step.version)
+            })
+        })?;
         applied(migration);
         at = i64::from(migration.step.version);
     }
@@ -752,10 +756,12 @@ fn apply(connection: &mut Connection, migration: &Migration) -> rusqlite::Result
         }
         tx.commit()
     })();
-    if migration.rebuilds_referenced_table && foreign_keys {
-        connection.execute_batch("PRAGMA foreign_keys=ON")?;
-    }
-    outcome
+    let reset = if migration.rebuilds_referenced_table && foreign_keys {
+        connection.execute_batch("PRAGMA foreign_keys=ON")
+    } else {
+        Ok(())
+    };
+    outcome.and(reset)
 }
 
 fn keeper_116(tx: &Transaction) -> rusqlite::Result<()> {

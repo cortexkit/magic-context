@@ -295,11 +295,13 @@ pub fn transform(
     Ok(())
 }
 
-pub fn migrate(connection: &Connection) -> Result<(), String> {
+pub fn migrate(connection: &Connection) -> Result<(), crate::startup_error::StartupError> {
+    let sqlite =
+        |error| crate::startup_error::StoreFile::Sessions.sqlite(error, |error| error.to_string());
     let rows = {
         let mut statement = connection
             .prepare("SELECT runner,harness,session,state FROM sessions")
-            .map_err(|e| e.to_string())?;
+            .map_err(sqlite)?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -309,9 +311,8 @@ pub fn migrate(connection: &Connection) -> Result<(), String> {
                     row.get::<_, String>(3)?,
                 ))
             })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+            .map_err(sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite)?
     };
     for (runner, harness, session, text) in rows {
         let mut value: Value = match serde_json::from_str(&text) {
@@ -328,7 +329,10 @@ pub fn migrate(connection: &Connection) -> Result<(), String> {
                 continue;
             }
         };
-        transform(&mut value, connection, true).map_err(|error| error.to_string())?;
+        transform(&mut value, connection, true).map_err(|error| match error {
+            TextError::Unread(error) => sqlite(error),
+            TextError::Gone(message) => message.into(),
+        })?;
         let mut used = BTreeSet::new();
         fn reference(value: &Value, used: &mut BTreeSet<String>) {
             if let Some(id) = value.get("mode3_text").and_then(Value::as_str) {
@@ -355,14 +359,14 @@ pub fn migrate(connection: &Connection) -> Result<(), String> {
             }
         }
         for id in used {
-            connection.execute("INSERT OR IGNORE INTO state_text_refs (runner,harness,session,id) VALUES (?1,?2,?3,?4)",params![runner,harness,session,id]).map_err(|e|e.to_string())?;
+            connection.execute("INSERT OR IGNORE INTO state_text_refs (runner,harness,session,id) VALUES (?1,?2,?3,?4)",params![runner,harness,session,id]).map_err(sqlite)?;
         }
         connection
             .execute(
                 "UPDATE sessions SET state=?4 WHERE runner=?1 AND harness=?2 AND session=?3",
                 params![runner, harness, session, value.to_string()],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(sqlite)?;
     }
     Ok(())
 }

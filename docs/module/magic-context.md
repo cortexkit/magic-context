@@ -115,6 +115,10 @@ Some features depend on the chat, not the platform:
 - **Model.** The memory mural is sent only to models that read images. Some models refuse their own recent reasoning when anything before it has changed; there, Magic Context holds such a change back for a while, so that the reasoning stays usable, but never so long that the chat runs out of room.
 - **Provider limits on attachments.** When a provider states a limit on the number or size of images and documents in one request, Magic Context removes the oldest answered ones in one planned step before the limit is reached.
 
+## When a database is damaged
+
+If Magic Context can't open a damaged database, it pauses and asks you to run `ck doctor` to see which file can't be read. The check doesn't change the file; keep it and don't delete it, because its contents may still be recoverable.
+
 ## Bring back a backup
 
 A CortexKit backup brings back the Magic Context memories, notes, and chat history it saved, along with the links to your projects. A chat stays quiet until you write in it again. A wrap-up that was waiting is stopped; start it again if you still want it. A nightly task that was under way is done again the next night. Missed nightly tasks wait for their next normal time, too, and notices from the backup don't go out before then. If you take a restore back, the nights since then aren't worked a second time. A deletion you already approved can still finish.

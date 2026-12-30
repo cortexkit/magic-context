@@ -21,7 +21,16 @@ impl Compatibility {
 }
 
 pub fn compare(conn: &Connection, namespace: &str, found: i64, current: u32) -> Compatibility {
-    match found.cmp(&i64::from(current)) {
+    compare_for_start(conn, namespace, found, current).unwrap_or(Compatibility::TooNew)
+}
+
+pub fn compare_for_start(
+    conn: &Connection,
+    namespace: &str,
+    found: i64,
+    current: u32,
+) -> rusqlite::Result<Compatibility> {
+    Ok(match found.cmp(&i64::from(current)) {
         std::cmp::Ordering::Equal => Compatibility::Current,
         std::cmp::Ordering::Less => Compatibility::Older,
         std::cmp::Ordering::Greater => {
@@ -30,14 +39,16 @@ pub fn compare(conn: &Connection, namespace: &str, found: i64, current: u32) -> 
                 [namespace],
                 |row| row.get::<_, u32>(0),
             );
-            if needed.is_ok_and(|needed| needed <= current) {
-                Compatibility::AheadUsable
-            } else {
+            match needed {
+                Ok(needed) if needed <= current => Compatibility::AheadUsable,
+                Err(error) if crate::startup_error::sqlite_damage_code(&error).is_some() => {
+                    return Err(error);
+                }
                 // Without a readable mark the store is too new to serve.
-                Compatibility::TooNew
+                _ => Compatibility::TooNew,
             }
         }
-    }
+    })
 }
 
 /// A versioned step. Harmless is opt-in: old statements must still work and

@@ -82,7 +82,8 @@ pub(super) fn check_with_open(
     if scan.expired(budget) {
         return scan;
     }
-    let mut unreadable = Vec::new();
+    let mut sessions_unreadable = false;
+    let mut context_unreadable = false;
     let mut in_use = Vec::new();
     let mut sessions_damage = StoreDamage::default();
     let mut context_damage = StoreDamage::default();
@@ -94,7 +95,7 @@ pub(super) fn check_with_open(
     match sessions_header {
         #[cfg(windows)]
         Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
-        Err(_) => record_unreadable(data, &mut unreadable, "sessions", SESSION_DB),
+        Err(_) => sessions_unreadable = true,
         _ => (),
     }
     let mut sessions_unknown = Vec::new();
@@ -138,7 +139,7 @@ pub(super) fn check_with_open(
                 },
             )
         {
-            record_unreadable(data, &mut unreadable, "sessions", SESSION_DB);
+            sessions_unreadable = true;
         }
         sidecar_evidence(
             data,
@@ -155,28 +156,45 @@ pub(super) fn check_with_open(
             ));
         }
         if !scan.expired(budget) {
+            // A write-ahead log can prevent safe SQL inspection, but the file
+            // header can still be checked without opening a SQLite connection.
+            let context_header = header(data, CONTEXT_DB);
+            let inspect_context = match context_header {
+                #[cfg(windows)]
+                Err(error) if super::files::is_reparse_error(&error) => {
+                    scan.lookup_failed += 1;
+                    false
+                }
+                Err(_) => {
+                    context_unreadable = true;
+                    false
+                }
+                Ok(_) => true,
+            };
             let mut context = data.sidecars(CONTEXT_DB);
-            if !read_closed_store(
-                data,
-                CONTEXT_DB,
-                &mut context,
-                budget,
-                &mut scan,
-                open,
-                |mut conn| {
-                    let normal = read_context(
-                        &mut conn,
-                        budget,
-                        unix_ms,
-                        sessions.clear(),
-                        &sessions_unknown,
-                        findings,
-                    )
-                    .map(|plans| missing_plans = plans);
-                    context_damage.after_read(&mut conn, budget, normal)
-                },
-            ) {
-                record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
+            if inspect_context
+                && !read_closed_store(
+                    data,
+                    CONTEXT_DB,
+                    &mut context,
+                    budget,
+                    &mut scan,
+                    open,
+                    |mut conn| {
+                        let normal = read_context(
+                            &mut conn,
+                            budget,
+                            unix_ms,
+                            sessions.clear(),
+                            &sessions_unknown,
+                            findings,
+                        )
+                        .map(|plans| missing_plans = plans);
+                        context_damage.after_read(&mut conn, budget, normal)
+                    },
+                )
+            {
+                context_unreadable = true;
             }
             sidecar_evidence(
                 data,
@@ -188,11 +206,22 @@ pub(super) fn check_with_open(
             );
         }
     }
-    if !unreadable.is_empty() {
+    if sessions_unreadable || context_unreadable {
+        let mut unreadable = Vec::new();
+        if sessions_unreadable {
+            record_unreadable(data, &mut unreadable, "sessions", SESSION_DB);
+        }
+        if context_unreadable {
+            record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
+        }
         findings.push(finding(
             "store.unreadable",
             Severity::Error,
-            "Magic Context could not read a store as SQLite.",
+            &damage::keep_files(
+                "Unreadable database",
+                context_unreadable,
+                sessions_unreadable,
+            ),
             unreadable,
         ));
     }

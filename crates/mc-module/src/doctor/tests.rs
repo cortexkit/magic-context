@@ -349,6 +349,30 @@ fn unreadable_stores_are_reported_in_one_finding_without_file_content() {
 }
 
 #[test]
+fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
+    let f = Fixture::new();
+    for db in [CONTEXT_DB, SESSION_DB] {
+        fs::write(f.data.join(db), b"not SQLite").unwrap();
+        fs::write(f.data.join(files::sidecar(db, "wal")), b"a leftover log").unwrap();
+    }
+    let findings = f.findings();
+    let evidence = expect(&findings, "store.unreadable", Severity::Error);
+    assert_eq!(evidence["context_store"], "context");
+    assert_eq!(evidence["sessions_store"], "sessions");
+    assert!(evidence["context_path"].to_string().contains(CONTEXT_DB));
+    assert!(evidence["sessions_path"].to_string().contains(SESSION_DB));
+    let summary = findings
+        .iter()
+        .find(|f| f.id().as_str() == "store.unreadable")
+        .unwrap()
+        .summary();
+    assert!(summary.contains("mc.db and sessions.db"));
+    assert!(summary.contains("left the contents unchanged"));
+    assert!(summary.contains("do not delete"));
+    CheckOutput::new(findings).unwrap();
+}
+
+#[test]
 fn either_sidecar_skips_context_sql_and_two_busy_stores_share_one_id() {
     for suffix in files::SIDECARS {
         let f = Fixture::healthy();

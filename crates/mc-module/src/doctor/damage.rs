@@ -126,7 +126,11 @@ pub(super) fn report(
         findings.push(finding(
             "store.damaged",
             Severity::Error,
-            "A part of Magic Context's stores on this disk is damaged.",
+            &keep_files(
+                "Damaged database",
+                context.damaged > 0,
+                sessions.damaged > 0,
+            ),
             details,
         ));
     }
@@ -148,6 +152,16 @@ pub(super) fn report(
         ));
     }
     incomplete
+}
+
+pub(super) fn keep_files(problem: &str, context: bool, sessions: bool) -> String {
+    let files = match (context, sessions) {
+        (true, true) => "mc.db and sessions.db",
+        (true, false) => CONTEXT_DB,
+        (false, true) => SESSION_DB,
+        (false, false) => unreachable!("a store finding names an affected file"),
+    };
+    format!("{problem}: {files}. This check left the contents unchanged. Keep the affected files and do not delete them; their contents may still be recoverable.")
 }
 
 fn table_names(conn: &Connection) -> rusqlite::Result<Vec<String>> {
@@ -176,14 +190,7 @@ fn check_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
 fn is_damaged(answer: rusqlite::Result<String>) -> rusqlite::Result<bool> {
     match answer {
         Ok(answer) => Ok(answer != "ok"),
-        Err(error)
-            if matches!(
-                error.sqlite_error_code(),
-                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-            ) =>
-        {
-            Ok(true)
-        }
+        Err(error) if mc_db::startup_error::sqlite_damage_code(&error).is_some() => Ok(true),
         Err(error) => Err(error),
     }
 }

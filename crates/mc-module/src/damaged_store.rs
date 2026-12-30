@@ -1,0 +1,24 @@
+//! The health and refusal reported while an own store cannot be opened.
+
+pub use mc_db::startup_error::{Damage, StartupError, StoreFile};
+use subc_client_rs::{HealthReport, HealthStatus};
+
+pub const REFUSAL: &str = "store_unavailable";
+const CONTEXT_SUMMARY: &str = "Magic Context can't go on with any chat, because the database with its memories, notes and summaries is damaged. Run `ck doctor`.";
+const SESSIONS_SUMMARY: &str = "Magic Context can't go on with any chat, because one of its databases is damaged. Run `ck doctor`.";
+
+pub(crate) fn summary(damage: Damage) -> &'static str {
+    match damage.store {
+        StoreFile::Context => CONTEXT_SUMMARY,
+        StoreFile::Sessions => SESSIONS_SUMMARY,
+    }
+}
+
+pub(crate) fn health(damage: Damage) -> HealthReport {
+    HealthReport {
+        status: HealthStatus::Failing,
+        detail: Some(damage.to_string()),
+        summary: Some(summary(damage).into()),
+        ..HealthReport::ok()
+    }
+}

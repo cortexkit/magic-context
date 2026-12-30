@@ -432,6 +432,7 @@ fn clear_rows(connection: &mut Connection, key: &SessionRef) -> Result<u64, Stri
 pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].step.version;
 
 use mc_db::schema_compat::{self, Compatibility, Step};
+use mc_db::startup_error::{StartupError, StoreFile};
 
 struct Migration {
     step: Step,
@@ -557,6 +558,12 @@ pub(crate) struct OwnerRequest<'a> {
 }
 
 pub(crate) fn lock_store(path: &Path, exclusive: bool) -> Result<std::fs::File, String> {
+    let name = store_lock_path(path)?;
+    open_store_lock(path, &name, exclusive, true)?
+        .ok_or_else(|| format!("store_lock: {}: lock file is missing", path.display()))
+}
+
+fn store_lock_path(path: &Path) -> Result<PathBuf, String> {
     let canonical = if path.exists() {
         path.canonicalize()
     } else {
@@ -569,23 +576,38 @@ pub(crate) fn lock_store(path: &Path, exclusive: bool) -> Result<std::fs::File, 
     .map_err(|error| format!("store_lock: {}: {error}", path.display()))?;
     let mut name = canonical.into_os_string();
     name.push(".lock");
+    Ok(PathBuf::from(name))
+}
+
+fn open_store_lock(
+    path: &Path,
+    name: &Path,
+    exclusive: bool,
+    create: bool,
+) -> Result<Option<std::fs::File>, String> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options
-        .open(PathBuf::from(name))
-        .map_err(|error| format!("store_lock: {}: {error}", path.display()))?;
+    let file = match options.open(name) {
+        Ok(file) => file,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("store_lock: {}: {error}", path.display())),
+    };
     let result = if exclusive {
         file.try_lock()
     } else {
         file.try_lock_shared()
     };
     result.map_err(|error| format!("store_in_use: {}: {error}", path.display()))?;
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// A session's newest view decisions, oldest first: the
@@ -747,7 +769,7 @@ fn write_view_decisions(
 /// list that is not JSON, and a record with no view version to key it by,
 /// is skipped with a warning: no read could find it by version anyway. When
 /// a list names a version twice, its later record, the newer one, is kept.
-fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
+fn migrate_view_decisions(connection: &Connection) -> rusqlite::Result<()> {
     let lists: Vec<(SessionRef, String)> = connection
         .prepare("SELECT runner, harness, session, decisions FROM app_read_decisions")
         .and_then(|mut statement| {
@@ -763,16 +785,13 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
                     ))
                 })?
                 .collect()
-        })
-        .map_err(|error| error.to_string())?;
-    let mut insert = connection
-        .prepare(
-            "INSERT INTO view_decisions (runner, harness, session, view_version, at_ms, record)
+        })?;
+    let mut insert = connection.prepare(
+        "INSERT INTO view_decisions (runner, harness, session, view_version, at_ms, record)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (runner, harness, session, view_version)
              DO UPDATE SET at_ms = excluded.at_ms, record = excluded.record",
-        )
-        .map_err(|error| error.to_string())?;
+    )?;
     for (key, text) in lists {
         let records: Vec<serde_json::Value> = match serde_json::from_str(&text) {
             Ok(records) => records,
@@ -791,19 +810,16 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
                 unkeyed += 1;
                 continue;
             };
-            let version = bind_unsigned(version).map_err(|error| error.to_string())?;
-            let at_ms = bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))
-                .map_err(|error| error.to_string())?;
-            insert
-                .execute(params![
-                    key.runner,
-                    key.harness,
-                    key.session,
-                    version,
-                    at_ms,
-                    record.to_string()
-                ])
-                .map_err(|error| error.to_string())?;
+            let version = bind_unsigned(version)?;
+            let at_ms = bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))?;
+            insert.execute(params![
+                key.runner,
+                key.harness,
+                key.session,
+                version,
+                at_ms,
+                record.to_string()
+            ])?;
         }
         if unkeyed > 0 {
             tracing::warn!(
@@ -814,45 +830,126 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
         }
     }
     drop(insert);
-    connection
-        .execute_batch("DROP TABLE app_read_decisions;")
-        .map_err(|error| error.to_string())
+    connection.execute_batch("DROP TABLE app_read_decisions;")
 }
 
 fn open_sessions_file(path: &Path) -> rusqlite::Result<Connection> {
     crate::sqlite_checkpoint::open_sessions(path, rusqlite::OpenFlags::default())
 }
 
+pub(crate) struct SessionsOpen {
+    lease: Option<std::fs::File>,
+    connection: Connection,
+    version: u32,
+}
+
+fn sessions_error(path: &Path) -> impl Fn(rusqlite::Error) -> StartupError + '_ {
+    move |error| {
+        StoreFile::Sessions.sqlite(error, |error| format!("store {}: {error}", path.display()))
+    }
+}
+
+impl SessionsOpen {
+    /// Validate an existing file before migrations or routine writes to either store.
+    pub(crate) fn existing(path: &Path) -> Result<Option<Self>, StartupError> {
+        if !path
+            .try_exists()
+            .map_err(|error| format!("store {}: {error}", path.display()))?
+        {
+            return Ok(None);
+        }
+        Self::read(path, false).map(Some)
+    }
+
+    fn read(path: &Path, create: bool) -> Result<Self, StartupError> {
+        let lease = open_store_lock(path, &store_lock_path(path)?, false, create)?;
+        let connection = if create {
+            open_sessions_file(path)
+        } else {
+            crate::sqlite_checkpoint::open_sessions(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+        }
+        .map_err(sessions_error(path))?;
+        #[cfg(test)]
+        let connection =
+            crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
+        let version = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sessions_error(path))?;
+        // The version reads the header. Also read the schema before switching
+        // journal modes, so a bad schema page does not leave new sidecars.
+        connection
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+            .map_err(sessions_error(path))?;
+        Ok(Self {
+            lease,
+            connection,
+            version,
+        })
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_with_maintenance(path, true)
+        Self::open_for_start(
+            path,
+            SessionsOpen::existing(path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn open_for_start(
+        path: &Path,
+        prepared: Option<SessionsOpen>,
+    ) -> Result<Self, StartupError> {
+        Self::open_with_maintenance(path, true, prepared)
     }
 
     pub(crate) fn open_for_restore(path: &Path) -> Result<Self, String> {
         // A retry can open a destination that already holds kept chats, and
         // an old store may be opened in its private migration copy. Preserve
         // the runner's decisions in both; ordinary starts still prune them.
-        Self::open_with_maintenance(path, false)
+        Self::open_for_restore_typed(path).map_err(|error| error.to_string())
     }
 
-    fn open_with_maintenance(path: &Path, serving: bool) -> Result<Self, String> {
-        let lease = lock_store(path, false)?;
-        let connection = open_sessions_file(path)
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
-        #[cfg(test)]
-        let connection =
-            crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
-        let mut connection = connection;
-        let version: u32 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
-        let ahead_usable =
-            serving && serving_compatibility(&connection, version) == Compatibility::AheadUsable;
+    pub(crate) fn open_for_restore_typed(path: &Path) -> Result<Self, StartupError> {
+        Self::open_with_maintenance(path, false, SessionsOpen::existing(path)?)
+    }
+
+    fn open_with_maintenance(
+        path: &Path,
+        serving: bool,
+        prepared: Option<SessionsOpen>,
+    ) -> Result<Self, StartupError> {
+        let SessionsOpen {
+            mut lease,
+            mut connection,
+            version,
+        } = match prepared {
+            Some(prepared) => prepared,
+            None => SessionsOpen::read(path, true)?,
+        };
+        let with_path = sessions_error(path);
+        let sqlite = |error| StoreFile::Sessions.sqlite(error, |error| error.to_string());
+        let ahead_usable = serving
+            && schema_compat::compare_for_start(
+                &connection,
+                schema_compat::SESSIONS,
+                i64::from(version),
+                SCHEMA_VERSION,
+            )
+            .map_err(&with_path)?
+                == Compatibility::AheadUsable;
         if version > SCHEMA_VERSION && !ahead_usable {
             return Err(format!(
                 "store_too_new: {} has schema version {version}; this ck-mc supports {SCHEMA_VERSION}",
                 path.display()
-            ));
+            ).into());
+        }
+        if lease.is_none() {
+            lease = Some(lock_store(path, false)?);
         }
         // `synchronous` stays at SQLite's default, FULL, which syncs the disk
         // at every commit. `mc.db` uses NORMAL, where a power cut may take
@@ -863,21 +960,23 @@ impl Store {
         //
         // Let the next job retry a busy write instead of blocking an executor
         // thread shared by other sessions.
-        connection
-            .busy_timeout(Duration::ZERO)
-            .map_err(|error| error.to_string())?;
+        connection.busy_timeout(Duration::ZERO).map_err(sqlite)?;
         connection
             .execute_batch("PRAGMA journal_mode = WAL;")
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
+            .map_err(&with_path)?;
         if ahead_usable {
-            prune_view_decisions(&connection, crate::app_read::now_ms())
-                .map_err(|error| format!("store {}: {error}", path.display()))?;
+            prune_view_decisions(&connection, crate::app_read::now_ms()).map_err(&with_path)?;
             schema_compat::log_ahead("sessions.db", SCHEMA_VERSION, i64::from(version));
-            return Ok(Self::from_connection(path, connection, lease, version));
+            return Ok(Self::from_connection(
+                path,
+                connection,
+                lease.expect("store is locked"),
+                version,
+            ));
         }
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
+            .map_err(&with_path)?;
         tx
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
@@ -913,41 +1012,37 @@ impl Store {
                      PRIMARY KEY (runner, harness, session)
                  );",
             )
-            .map_err(|error| format!("store {}: {error}", path.display()))?;
+            .map_err(&with_path)?;
         tx
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS state_texts (id TEXT PRIMARY KEY, text TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS state_text_refs (runner TEXT,harness TEXT,session TEXT,id TEXT,PRIMARY KEY(runner,harness,session,id));
                  CREATE INDEX IF NOT EXISTS state_text_refs_id ON state_text_refs(id);",
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(sqlite)?;
         if version < 4 {
             crate::store_text::migrate(&tx)?;
         }
         tx.execute_batch(crate::app_read::persistence::SCHEMA)
-            .map_err(|error| error.to_string())?;
+            .map_err(sqlite)?;
         if version < 7 {
-            tx.execute_batch(LEGACY_DECISIONS_SCHEMA)
-                .map_err(|error| error.to_string())?;
+            tx.execute_batch(LEGACY_DECISIONS_SCHEMA).map_err(sqlite)?;
         }
-        tx.execute_batch(VIEW_DECISIONS_SCHEMA)
-            .map_err(|error| error.to_string())?;
+        tx.execute_batch(VIEW_DECISIONS_SCHEMA).map_err(sqlite)?;
         if version < 5 {
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS app_read_snapshots (runner TEXT NOT NULL,harness TEXT NOT NULL,session TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(runner,harness,session));").map_err(|error|error.to_string())?;
-            crate::app_read::persistence::migrate(&tx)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS app_read_snapshots (runner TEXT NOT NULL,harness TEXT NOT NULL,session TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(runner,harness,session));").map_err(sqlite)?;
+            crate::app_read::persistence::migrate(&tx).map_err(sqlite)?;
         }
         if version < 7 {
-            migrate_view_decisions(&tx)?;
+            migrate_view_decisions(&tx).map_err(sqlite)?;
         }
         if version < 8 {
             crate::app_read::persistence::migrate_compact_rows(&tx)?;
         }
         if serving {
-            prune_view_decisions(&tx, crate::app_read::now_ms())
-                .map_err(|error| format!("store {}: {error}", path.display()))?;
+            prune_view_decisions(&tx, crate::app_read::now_ms()).map_err(&with_path)?;
         }
-        tx.execute_batch(OWNER_ANSWERS_SCHEMA)
-            .map_err(|error| error.to_string())?;
+        tx.execute_batch(OWNER_ANSWERS_SCHEMA).map_err(sqlite)?;
         let migrate = || -> rusqlite::Result<()> {
             for migration in MIGRATIONS.iter().filter(|m| m.step.version > version) {
                 tx.execute_batch(migration.sql)?;
@@ -962,11 +1057,11 @@ impl Store {
             }
             tx.commit()
         };
-        migrate().map_err(|error| format!("store {}: {error}", path.display()))?;
+        migrate().map_err(with_path)?;
         Ok(Self::from_connection(
             path,
             connection,
-            lease,
+            lease.expect("store is locked"),
             SCHEMA_VERSION,
         ))
     }

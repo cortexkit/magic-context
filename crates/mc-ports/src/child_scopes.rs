@@ -618,6 +618,28 @@ impl ChildScopes {
 
     /// Restore the owner's whole ordinary set before any sync can replace it.
     pub fn open(module_id: impl Into<String>, context_path: &Path) -> Result<Self, ScopeError> {
+        Self::open_typed(module_id, context_path).map_err(|error| ScopeError {
+            code: "child_scope_store".into(),
+            message: error.to_string(),
+        })
+    }
+
+    pub fn open_for_start(
+        module_id: impl Into<String>,
+        context_path: &Path,
+    ) -> Result<Self, mc_db::startup_error::StartupError> {
+        Self::open_typed(module_id, context_path).map_err(|error| match error {
+            mc_db::startup_error::StartupError::Other(message) => {
+                format!("child_scope_store: {message}").into()
+            }
+            damage => damage,
+        })
+    }
+
+    fn open_typed(
+        module_id: impl Into<String>,
+        context_path: &Path,
+    ) -> Result<Self, mc_db::startup_error::StartupError> {
         let mut scopes = Self::new(module_id);
         let store = durable::OrdinaryStore::new(context_path, &scopes.module_id);
         let state = Arc::get_mut(&mut scopes.serial.state)

@@ -141,12 +141,9 @@ fn unreadable(path: &Path, error: impl std::fmt::Display) -> Option<Old> {
 }
 
 fn damaged(error: &rusqlite::Error) -> bool {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
     // `Unknown` is SQLite's general error, such as a missing table.
-    matches!(
-        error.sqlite_error_code(),
-        Some(DatabaseCorrupt | NotADatabase | Unknown)
-    )
+    mc_db::startup_error::sqlite_damage_code(error).is_some()
+        || error.sqlite_error_code() == Some(rusqlite::ErrorCode::Unknown)
 }
 
 pub(super) fn old(

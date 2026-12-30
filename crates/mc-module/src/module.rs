@@ -488,10 +488,43 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         client: C,
         config: impl Into<Config>,
         db: Option<ContextDb>,
-        mut store: Option<Store>,
+        store: Option<Store>,
         journal: Arc<crate::agent_data::Journal>,
         agent_data: bool,
     ) -> Self {
+        Self::build_with_journal(client, config, db, store, journal, agent_data, false)
+            .expect("non-serving construction does not refuse startup")
+    }
+
+    pub fn with_journal_for_start(
+        client: C,
+        config: impl Into<Config>,
+        db: ContextDb,
+        store: Store,
+        journal: Arc<crate::agent_data::Journal>,
+        agent_data: bool,
+    ) -> Result<Self, mc_db::startup_error::StartupError> {
+        Self::build_with_journal(
+            client,
+            config,
+            Some(db),
+            Some(store),
+            journal,
+            agent_data,
+            true,
+        )
+    }
+
+    fn build_with_journal(
+        client: C,
+        config: impl Into<Config>,
+        db: Option<ContextDb>,
+        mut store: Option<Store>,
+        journal: Arc<crate::agent_data::Journal>,
+        agent_data: bool,
+        starting: bool,
+    ) -> Result<Self, mc_db::startup_error::StartupError> {
+        use mc_db::startup_error::StartupError;
         if let Some(db) = &db {
             if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
@@ -512,6 +545,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // flight for, read once before any session is set up, so a
             // Setup only looks its own chat up.
             crate::summary::follow::read_at_start(db);
+            if starting {
+                // Load the last startup holds before the app reader opens
+                // its background connections to the stores.
+                if let Err(error) = Self::load_closed_chats(db, &journal) {
+                    if matches!(error, StartupError::Other(_)) {
+                        tracing::error!(%error, "ck-mc: retire: the module does not serve");
+                    }
+                    return Err(error);
+                }
+            }
         }
         // A worker that was running when a move took its chat must not save
         // over what the mover wrote: every session save asks the gate.
@@ -697,7 +740,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     let _ = worker.send(Job::AppCheckpoint { flush: None });
                 }
             }));
-        module
+        Ok(module)
     }
 
     pub(crate) fn health(&self, bus: Option<&crate::bus::Bus>) -> subc_client_rs::HealthReport {

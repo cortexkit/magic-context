@@ -12,14 +12,23 @@ pub struct StoreFault {
 
 impl From<rusqlite::Error> for StoreFault {
     fn from(error: rusqlite::Error) -> Self {
-        use rusqlite::ErrorCode;
         Self {
-            damaged: matches!(
-                error.sqlite_error_code(),
-                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-            ),
+            damaged: sqlite_damage_code(&error).is_some(),
             why: error.to_string(),
         }
+    }
+}
+
+/// SQLite's extended code, only when SQLite reports damage to the database.
+pub fn sqlite_damage_code(error: &rusqlite::Error) -> Option<i32> {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(code.code, DatabaseCorrupt | NotADatabase) =>
+        {
+            Some(code.extended_code)
+        }
+        _ => None,
     }
 }
 

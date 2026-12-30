@@ -163,25 +163,22 @@ pub(super) fn lift(
 /// On startup the journal file is authoritative. Read only the outgoing hold
 /// records from `mc.db` (not the whole metadata table) and repair the
 /// differences in small transactions before the module serves.
-pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> Result<usize, String> {
+pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> rusqlite::Result<usize> {
     let held = active(contents);
     // A retired chat stays closed even if its old journal tombstone is kept.
     // Do not recreate an owner that the retire already deleted.
     let mut open = BTreeMap::new();
     for (key, (session, cut)) in held {
-        if !crate::retire::rows::closed_chat(conn, session).map_err(|error| error.to_string())? {
+        if !crate::retire::rows::closed_chat(conn, session)? {
             open.insert(key, value(cut));
         }
     }
-    let rows = conn
-        .prepare(REPAIR_QUERY)
-        .and_then(|mut stmt| {
-            stmt.query_map(params![PREFIX, END], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-        })
-        .map_err(|error| error.to_string())?;
+    let rows = conn.prepare(REPAIR_QUERY).and_then(|mut stmt| {
+        stmt.query_map(params![PREFIX, END], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+    })?;
     let mut edits = Vec::new();
     for key in rows.keys() {
         if !open.contains_key(key) {
@@ -194,9 +191,7 @@ pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> Result<us
         }
     }
     for group in edits.chunks(GROUP) {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (key, value) in group {
             match value {
                 Some(value) => tx.execute(
@@ -204,10 +199,9 @@ pub(crate) fn reconcile(conn: &mut Connection, contents: &Contents) -> Result<us
                     params![key, value],
                 ),
                 None => tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key]),
-            }
-            .map_err(|error| error.to_string())?;
+            }?;
         }
-        tx.commit().map_err(|error| error.to_string())?;
+        tx.commit()?;
     }
     Ok(edits.len())
 }

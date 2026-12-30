@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
 use cortexkit_restore::What;
+use mc_db::startup_error::StoreFile;
 use rusqlite::TransactionBehavior;
 
 use crate::agent_data::journal::SessionEntry;
 use crate::agent_data::restored_baseline;
 use crate::agent_data::snapshot::{self, BaselineForm};
+use crate::restore::read_only;
 use crate::sqlite_checkpoint::durable_commits;
 
 use super::{plan, records::Inventory, sessions, ContextDb, Progress, Result, Stopped, Store};
@@ -37,6 +39,7 @@ pub(in crate::restore) fn settle_backup_moves(
             Ok(omitted)
         })
     })
+    .map_err(|error| read_only::identify(StoreFile::Context, error))
 }
 
 pub(in crate::restore) fn record_baselines(
@@ -61,7 +64,7 @@ pub(in crate::restore) fn record_baselines(
             plan::context_chats(&tx, &mut chats, Inventory::Backup)?;
             store.with_connection_for_restore(|conn| {
                 sessions::collect(conn, &mut chats, Inventory::Backup)
-            })?;
+            }).map_err(|error| read_only::identify(StoreFile::Sessions, error.into()))?;
             if restored.undo.is_some() {
                 if let Some(kept) = plan::read::<plan::Plan>(&tx, &kept)? {
                     for chat in kept.chats {
@@ -111,7 +114,7 @@ pub(in crate::restore) fn record_baselines(
             tx.commit()?;
             Ok(reset)
         })
-    })?;
+    }).map_err(|error| read_only::identify(StoreFile::Context, error))?;
     Ok(move |one: &SessionEntry| {
         reset.contains(&Chat {
             harness: one.harness.clone(),
