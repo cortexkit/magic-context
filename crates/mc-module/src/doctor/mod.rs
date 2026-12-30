@@ -149,7 +149,7 @@ fn check_at(home: &Path, budget: &Budget, unix_ms: i64) -> Vec<Finding> {
     };
     let mut findings = Vec::new();
     let store_scan = stores::check(&data, unix_ms, budget, &mut findings);
-    if stores::old_database_is_unreadable(&data) {
+    if store_scan.old_database_unreadable {
         findings.push(finding(
             "old_database.unreadable",
             Severity::Warning,

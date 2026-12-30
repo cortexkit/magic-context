@@ -28,6 +28,7 @@ pub(super) struct StoreScan {
     lookup_failed: u64,
     journal_bytes: Option<u64>,
     damage_incomplete: Vec<Evidence>,
+    pub(super) old_database_unreadable: bool,
 }
 
 impl StoreScan {
@@ -78,7 +79,10 @@ pub(super) fn check_with_open(
     findings: &mut Vec<Finding>,
     open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
 ) -> StoreScan {
-    let mut scan = StoreScan::default();
+    let mut scan = StoreScan {
+        old_database_unreadable: old_header_is_unreadable(data),
+        ..StoreScan::default()
+    };
     if scan.expired(budget) {
         return scan;
     }
@@ -235,7 +239,16 @@ pub(super) fn check_with_open(
             unreadable,
         ));
     }
-    scan.damage_incomplete = damage::report(data, &sessions_damage, &context_damage, findings);
+    // Last, so that a big database of the plugin takes no time from the two
+    // that the module needs.
+    let old_damage = check_old_database(data, budget, &mut scan);
+    scan.damage_incomplete = damage::report(
+        data,
+        &sessions_damage,
+        &context_damage,
+        &old_damage,
+        findings,
+    );
     if !in_use.is_empty() {
         findings.push(finding(
             "store.in_use",
@@ -277,6 +290,27 @@ pub(super) fn check_with_open(
     report_missing_plans(&missing_plans, move_journal.as_ref(), findings);
     scan.expired(budget);
     scan
+}
+
+/// The import reads the plugin's tables, so damage behind a good header stops
+/// it too. Only the full check has the time to look for that.
+fn check_old_database(data: &DataDir, budget: &Budget, scan: &mut StoreScan) -> StoreDamage {
+    const OLD: &str = crate::storage_paths::PREVIOUS_CONTEXT_DB;
+    let mut damage = StoreDamage::default();
+    if budget.is_full() && matches!(header(data, OLD), Ok(Some(_))) {
+        let mut sidecars = data.sidecars(OLD);
+        read_closed_store(
+            data,
+            OLD,
+            &mut sidecars,
+            budget,
+            scan,
+            immutable,
+            |mut conn| damage.after_read(&mut conn, budget, Ok(())),
+        );
+        scan.old_database_unreadable |= damage.found();
+    }
+    damage
 }
 
 /// Return false only for an unreadable store, not for a live or absent one.
@@ -837,11 +871,11 @@ fn is_empty_file(data: &DataDir, db: &str) -> bool {
         .is_some_and(|file| file.len() == 0)
 }
 
-/// Whether the plugin's database is there but isn't one SQLite can read. The
+/// Whether the plugin's database is there but doesn't begin like one. The
 /// health report names it too, but nobody looks there while the module runs
 /// normally. A link, or a file that can't be opened, says nothing about the
 /// contents.
-pub(super) fn old_database_is_unreadable(data: &DataDir) -> bool {
+fn old_header_is_unreadable(data: &DataDir) -> bool {
     header(data, crate::storage_paths::PREVIOUS_CONTEXT_DB).is_err_and(|error| {
         matches!(
             error.kind(),

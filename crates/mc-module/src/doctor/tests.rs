@@ -366,6 +366,48 @@ fn a_damaged_database_of_the_plugin_is_one_warning_beside_healthy_stores() {
     }
 }
 
+/// Overwrite the first page of a table or an index.
+fn destroy_page(path: &Path, object: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let conn = Connection::open(path).unwrap();
+    let offset: i64 = conn
+        .query_row(
+            "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name = ?1",
+            [object],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(offset > 0, "the header and the schema stay whole");
+    drop(conn);
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(offset as u64)).unwrap();
+    file.write_all(&[0; 8]).unwrap();
+}
+
+#[test]
+fn the_full_check_finds_damage_behind_the_header_of_the_plugins_database() {
+    let f = Fixture::healthy();
+    let old = f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);
+    Connection::open(&old)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE session_state (session_id TEXT, message TEXT);
+             INSERT INTO session_state VALUES ('chat', 'PRIVATE_STORE_CANARY');",
+        )
+        .unwrap();
+    chmod(&old, 0o600);
+    let check = |mode| check_at(f.home.path(), &Budget::new(mode, Instant::now), NOW);
+    assert!(check(Mode::Full).is_empty());
+    destroy_page(&old, "session_state");
+    assert!(check(Mode::Quick).is_empty());
+    let findings = check(Mode::Full);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    expect(&findings, "old_database.unreadable", Severity::Warning);
+    assert!(!serde_json::to_string(&findings)
+        .unwrap()
+        .contains("PRIVATE_STORE_CANARY"));
+}
+
 #[test]
 fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
     let f = Fixture::healthy();
