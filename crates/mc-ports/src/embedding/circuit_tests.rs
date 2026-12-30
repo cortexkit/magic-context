@@ -12,7 +12,9 @@ pub async fn without_auto_advance<T>(what: &str, work: impl std::future::Future<
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (expired, watchdog) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        if held.recv_timeout(Duration::from_secs(60))
+        // Only a guard against a hang: thousands of rows take minutes on a
+        // busy Intel Mac.
+        if held.recv_timeout(Duration::from_secs(300))
             == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         {
             let _ = expired.send(());
