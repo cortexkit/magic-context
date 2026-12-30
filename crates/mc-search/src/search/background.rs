@@ -533,11 +533,11 @@ impl Background {
     }
 
     pub fn mark(&self, key: &SessionRef, mark: Mark) {
-        self.enqueue(key, mark, false, None);
+        self.enqueue(key, mark, None);
     }
 
     pub fn mark_setup(&self, key: &SessionRef, mark: Mark) {
-        self.enqueue(key, mark, true, None);
+        self.enqueue(key, mark, Some(setup_second()));
     }
 
     pub fn mark_when(
@@ -547,14 +547,18 @@ impl Background {
         setup: bool,
         admit: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
-        self.enqueue(key, mark, setup, Some(admit));
+        self.enqueue_when(key, mark, setup.then(setup_second), Some(admit));
     }
 
-    fn enqueue(
+    fn enqueue(&self, key: &SessionRef, mark: Mark, setup: Option<u64>) {
+        self.enqueue_when(key, mark, setup, None);
+    }
+
+    fn enqueue_when(
         &self,
         key: &SessionRef,
         mark: Mark,
-        setup: bool,
+        setup: Option<u64>,
         admit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) {
         let mut state = self.shared.state.lock().unwrap();
@@ -570,13 +574,8 @@ impl Background {
             );
         }
         let p = state.sessions.get_mut(key).unwrap();
-        if setup {
-            p.after_setup = Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
+        if setup.is_some() {
+            p.after_setup = setup;
         }
         p.admit = admit;
         merge(&mut p.mark, mark);
@@ -653,6 +652,13 @@ impl Background {
         state.paused = paused;
         self.shared.resumed.notify_all();
     }
+}
+
+fn setup_second() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn merge(held: &mut Option<Mark>, next: Mark) {
