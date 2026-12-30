@@ -105,6 +105,32 @@ fn snapshot(session: &Session) -> serde_json::Value {
 }
 
 #[test]
+fn personal_stretch_permission_requires_new_compartments() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = crate::personal::tests::route(
+        dir.path(),
+        "published",
+        true,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    let mut session = Session::new(
+        &route,
+        &crate::personal::tests::setup("head"),
+        crate::preset::features("head").unwrap(),
+        Some(db),
+    );
+    session.remember_chat_scope(&route);
+    assert!(session.personal());
+    assert!(session.supports_stretch_writes());
+
+    session.note_stretch_publication(false);
+    assert!(!session.take_stretch_check());
+    session.note_stretch_publication(true);
+    assert!(session.take_stretch_check());
+}
+
+#[test]
 fn an_own_app_hold_blocks_emergency_summaries_until_setup_releases_it() {
     let mut session = fixture(96_000, true);
     let now = account_wait::now_ms();

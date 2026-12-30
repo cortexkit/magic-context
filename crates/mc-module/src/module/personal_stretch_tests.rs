@@ -6,6 +6,7 @@ enum Reply {
     #[default]
     Text,
     Refused,
+    Overloaded,
     Closed,
     Invalid,
 }
@@ -13,9 +14,16 @@ enum Reply {
 #[derive(Default)]
 pub(super) struct App {
     calls: Mutex<Vec<(String, Value)>>,
-    tasks: Mutex<HashMap<String, (Turn, String)>>,
+    tasks: Mutex<HashMap<String, AppTask>>,
     changed: Notify,
     reply: Mutex<Reply>,
+}
+
+#[derive(Clone)]
+struct AppTask {
+    turn: Turn,
+    text: String,
+    model: String,
 }
 
 impl App {
@@ -38,7 +46,12 @@ impl App {
                 if matches!(reply, Reply::Closed) {
                     return Err(ClientError::refused("app_closed", "the app is closed"));
                 }
-                json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"own-app-test",
+                let model = if matches!(reply, Reply::Refused) && self.count(method) > 1 {
+                    "fallback"
+                } else {
+                    "model"
+                };
+                json!({"result":{"choice":{"provider":"test","model":model,"sign_in":"own-app-test",
                     "context":400_000,"output":32_000}}})
             }
             "personal.task_run" => {
@@ -47,6 +60,7 @@ impl App {
                 let prompt = params["messages"].as_array().unwrap().last().unwrap()["text"]
                     .as_str()
                     .unwrap();
+                let model = params["entry"]["model"].as_str().unwrap().to_owned();
                 let (turn, text) = if params["system"]
                     == crate::summary::prompts::StretchPrompts::bundled().system
                 {
@@ -71,21 +85,28 @@ impl App {
                     .tasks
                     .lock()
                     .unwrap()
-                    .insert(task().into(), (turn, text))
+                    .insert(task().into(), AppTask { turn, text, model })
                     .is_none());
                 json!({"result":{"task_id":task(),"state":"running"}})
             }
             "personal.task_result" => {
-                let (turn, text) = self.tasks.lock().unwrap()[task()].clone();
+                let AppTask { turn, text, model } = self.tasks.lock().unwrap()[task()].clone();
                 let hold = *runner.0.hold.lock().unwrap() == Some(turn);
                 if hold {
                     runner.0.release.acquire().await.unwrap().forget();
                 }
-                if turn == Turn::Stretch && matches!(reply, Reply::Refused) {
-                    json!({"result":{"task_id":task(),"state":"failed","started":"no",
-                        "code":"refused","message":"the app refused the question"}})
-                } else {
-                    json!({"result":{"task_id":task(),"state":"done","text":text,"cut":false}})
+                match (turn, reply, model.as_str()) {
+                    (Turn::Stretch, Reply::Refused, "model") => {
+                        json!({"result":{"task_id":task(),"state":"failed","started":"no",
+                            "code":"refused","message":"the app refused the question"}})
+                    }
+                    (Turn::Stretch, Reply::Overloaded, _) => {
+                        json!({"result":{"task_id":task(),"state":"failed","started":"maybe",
+                            "code":"overloaded","message":"the model is overloaded"}})
+                    }
+                    _ => {
+                        json!({"result":{"task_id":task(),"state":"done","text":text,"cut":false}})
+                    }
                 }
             }
             "personal.task_end" => json!({"result":{"ended":true}}),
@@ -346,24 +367,44 @@ async fn personal_stretch_waits_and_read_failures_use_up_the_round_without_a_tim
     let module = f.module();
     let mut session = direct_session_with_history(&module, &personal_route(&f, "waits"), true, 2);
     let mut worker = stretch_worker::Worker::default();
-    for result in [
-        Ok(schedule::Checked::Wait(i64::MAX)),
-        Err("input unavailable".into()),
+    for (ending, result) in [
+        ("stored wait", Ok(schedule::Checked::Wait(i64::MAX))),
+        ("read failure", Err("input unavailable".into())),
     ] {
         worker.published();
         let event = prepared(&module, &session, result);
         handle(&mut worker, &module, &mut session, event);
         assert_eq!(worker.phase_name(), "idle");
-        worker.go_quiet();
-        worker.wake();
         handle(
             &mut worker,
             &module,
             &mut session,
             stretch_worker::Event::Check(None),
         );
-        assert_eq!(worker.phase_name(), "idle");
+        assert_eq!(worker.phase_name(), "idle", "a check after {ending}");
     }
+    assert_eq!(f.runner.0.app.count("personal.task_model"), 0);
+}
+
+#[tokio::test]
+async fn personal_stretch_loses_an_unused_permission_when_the_chat_goes_quiet() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let mut session =
+        direct_session_with_history(&module, &personal_route(&f, "quiet-before-check"), true, 2);
+    let mut worker = stretch_worker::Worker::default();
+    worker.published();
+    assert_eq!(worker.phase_name(), "requested");
+
+    worker.go_quiet();
+    worker.wake();
+    handle(
+        &mut worker,
+        &module,
+        &mut session,
+        stretch_worker::Event::Check(None),
+    );
+    assert_eq!(worker.phase_name(), "idle");
     assert_eq!(f.runner.0.app.count("personal.task_model"), 0);
 }
 
@@ -398,11 +439,16 @@ async fn personal_stretch_refusal_closed_app_and_invalid_reply_do_not_retry() {
         send(&mut worker, &module, &mut session);
         settle(&mut worker, &module, &mut session).await;
         let ended = usize::from(!matches!(reply, Reply::Closed));
+        assert_eq!(
+            app.count("personal.task_model"),
+            1,
+            "never select the fallback model"
+        );
+        assert_eq!(app.count("personal.task_run"), ended);
         if ended != 0 {
             app.wait_for("personal.task_end", ended).await;
         }
         app.assert_ended(ended);
-        assert_eq!(app.count("personal.task_model"), 1);
         assert!(rows(&module, session.key()).iter().all(|r| !r.has_text()));
         assert!(rows(&module, session.key())[0].next_attempt_at.is_some());
         handle(
@@ -414,6 +460,32 @@ async fn personal_stretch_refusal_closed_app_and_invalid_reply_do_not_retry() {
         assert_eq!(worker.phase_name(), "idle");
         assert!(f.runner.sends().is_empty());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_stretch_does_not_retry_an_overloaded_model() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let mut session =
+        direct_session_with_history(&module, &personal_route(&f, "overloaded"), true, 2);
+    let app = &f.runner.0.app;
+    *app.reply.lock().unwrap() = Reply::Overloaded;
+    let mut worker = stretch_worker::Worker::default();
+    worker.published();
+    send(&mut worker, &module, &mut session);
+
+    let event = worker.next().await;
+    assert!(matches!(event, stretch_worker::Event::Completed(_)));
+    assert_eq!(
+        app.count("personal.task_run"),
+        1,
+        "an overload must not resend the question after backoff"
+    );
+    assert_eq!(app.count("personal.task_model"), 1);
+    handle(&mut worker, &module, &mut session, event);
+    app.wait_for("personal.task_end", 1).await;
+    app.assert_ended(1);
+    assert!(!rows(&module, session.key())[0].has_text());
 }
 
 #[tokio::test]

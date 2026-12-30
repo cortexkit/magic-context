@@ -305,7 +305,7 @@ async fn write<C: RunnerClient + Router>(
                     ending.reason()
                 };
                 ending = Ending::Failed(reason);
-                if app.is_some() || crate::stop_session::stopping() {
+                if crate::stop_session::stopping() {
                     break;
                 }
                 match failure {
@@ -478,7 +478,7 @@ async fn write<C: RunnerClient + Router>(
                 ending = end;
                 // If shortening was required, wait rather than send the
                 // day again to another route that is held for the same reason.
-                if app.is_some() || held {
+                if held {
                     break;
                 }
                 reselect.exclude(route);
