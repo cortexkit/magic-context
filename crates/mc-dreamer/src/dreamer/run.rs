@@ -753,7 +753,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 || (!observed.accepted && observed.never_delivered)
                 || matches!(
                     &sent,
-                    Ok(Err(SummaryError::PackChanged | SummaryError::InputDeleted))
+                    Ok(Err(error)) if matches!(error, SummaryError::PackChanged) || error.input_deleted()
                 )
                 || (matches!(&sent, Ok(Err(SummaryError::AccountWait(_))))
                     && (!observed.accepted || no_step))
@@ -784,7 +784,9 @@ async fn run_inner<C: RunnerClient + Router>(
                 ));
             }
             match sent {
-                Ok(Err(SummaryError::PackChanged | SummaryError::InputDeleted)) => {
+                Ok(Err(error))
+                    if matches!(error, SummaryError::PackChanged) || error.input_deleted() =>
+                {
                     report(Outcome::Cancelled, &reports).await;
                     return Err(TaskError::PackChanged(total));
                 }
@@ -1221,7 +1223,13 @@ async fn run_inner<C: RunnerClient + Router>(
                     continue;
                 }
             }
-            match sent {
+            match sent.map_err(|error| {
+                if error.input_deleted() {
+                    SummaryError::InputDeleted
+                } else {
+                    error
+                }
+            }) {
                 Ok((reply, _)) if reply.length_capped => {
                     unusable_reply = true;
                     break Err(AttemptError::Failed {
@@ -1292,9 +1300,10 @@ async fn run_inner<C: RunnerClient + Router>(
                                         ) => {
                                             break Err(AttemptError::Wait(wait));
                                         }
-                                        Err(
-                                            SummaryError::PackChanged | SummaryError::InputDeleted,
-                                        ) => {
+                                        Err(error)
+                                            if matches!(error, SummaryError::PackChanged)
+                                                || error.input_deleted() =>
+                                        {
                                             report(Outcome::Cancelled, &reports).await;
                                             return Err(TaskError::PackChanged(batch_usage(usage)));
                                         }
@@ -1366,7 +1375,10 @@ async fn run_inner<C: RunnerClient + Router>(
                                             reply.text = text;
                                         }
                                     }
-                                    Err(SummaryError::PackChanged | SummaryError::InputDeleted) => {
+                                    Err(error)
+                                        if matches!(error, SummaryError::PackChanged)
+                                            || error.input_deleted() =>
+                                    {
                                         report(Outcome::Cancelled, &reports).await;
                                         return Err(TaskError::PackChanged(batch_usage(usage)));
                                     }
@@ -1682,10 +1694,12 @@ async fn finalize<C: RunnerClient>(
             | SummaryError::NeverRan(wait)
             | SummaryError::PaidThenWait { wait, .. },
         ) => Err(AttemptError::Wait(wait)),
-        Err(SummaryError::PackChanged | SummaryError::InputDeleted) => Err(AttemptError::Failed {
-            error: "pack changed".into(),
-            request_specific: false,
-        }),
+        Err(error) if matches!(error, SummaryError::PackChanged) || error.input_deleted() => {
+            Err(AttemptError::Failed {
+                error: "pack changed".into(),
+                request_specific: false,
+            })
+        }
         Err(error) => Ok((
             Reply {
                 text: String::new(),

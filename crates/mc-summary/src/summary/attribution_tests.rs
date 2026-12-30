@@ -176,6 +176,24 @@ async fn a_child_whose_creation_fact_cannot_be_saved_is_not_sent() {
     assert!(client.seen.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_deletion_is_still_the_reason_after_a_wait_wraps_the_error() {
+    let refuted = SummaryError::InputDeleted
+        .interrupted_by_stop()
+        .interrupted_by_stop();
+    assert!(refuted.input_deleted());
+    assert_eq!(
+        crate::summary::telemetry::summary_error_class(&refuted),
+        "input_deleted"
+    );
+    let ordinary_stop = SummaryError::StoppedBeforeSend.interrupted_by_stop();
+    assert!(!ordinary_stop.input_deleted());
+    assert_eq!(
+        crate::summary::telemetry::summary_error_class(&ordinary_stop),
+        "stopped"
+    );
+}
+
 #[tokio::test]
 async fn deleted_summary_input_is_not_sent() {
     check_send_across_deletion(false).await;

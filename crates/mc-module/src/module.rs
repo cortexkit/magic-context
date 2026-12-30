@@ -2102,8 +2102,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::SummaryFinished(result, counted) => {
                         let progressed = matches!(&*result, Ok(Some(_)));
-                        let input_deleted =
-                            matches!(&*result, Err(run::SummaryError::InputDeleted));
+                        let input_deleted = (*result)
+                            .as_ref()
+                            .is_err_and(run::SummaryError::input_deleted);
                         if let Some(session) = &mut session {
                             let payer_override = matches!(
                                 &*result,

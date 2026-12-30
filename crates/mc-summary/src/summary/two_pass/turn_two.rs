@@ -2471,12 +2471,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_),
                         by_stop,
                     )) => return Ok(Err(Stopped::Unknown { by_stop })),
-                    Err((
-                        SummaryError::StoppedBeforeSend
-                        | SummaryError::PackChanged
-                        | SummaryError::InputDeleted,
-                        _,
-                    )) => {
+                    Err((error, _))
+                        if matches!(
+                            error,
+                            SummaryError::StoppedBeforeSend | SummaryError::PackChanged
+                        ) || error.input_deleted() =>
+                    {
                         return Ok(Err(Stopped::Session));
                     }
                     Err((error, _)) if error.own_app_cancelled() => {
@@ -4087,7 +4087,7 @@ async fn reattach<C: RunnerClient>(
                 client.child_done(&carrier.child(&carrier.child)).await;
                 return Ok(None);
             }
-            Err((SummaryError::InputDeleted, _)) => {
+            Err((error, _)) if error.input_deleted() => {
                 write(db, |tx, _| {
                     revoke_in(tx, stage, Some("$.itemsHeldForDeletion"))
                 })
@@ -4725,7 +4725,7 @@ async fn send_claimed<C: RunnerClient>(
         .map_err(SummaryError::split_stop)
     {
         Ok(reply) => reply,
-        Err((SummaryError::InputDeleted, _)) => {
+        Err((error, _)) if error.input_deleted() => {
             write(db, |tx, _| {
                 revoke_in(tx, &reserved.stage, Some("$.itemsHeldForDeletion"))
             })

@@ -276,9 +276,7 @@ async fn write<C: RunnerClient + Router>(
         };
         let (raw, child) = match initial {
             Ok(reply) => reply,
-            Err(Failure::Stopped(error))
-                if matches!(*error, crate::summary::run::SummaryError::InputDeleted) =>
-            {
+            Err(Failure::Stopped(error)) if error.input_deleted() => {
                 settle_route(
                     client,
                     &answer.decision_id,
@@ -425,9 +423,7 @@ async fn write<C: RunnerClient + Router>(
                     .map(String::as_str);
                 if matches!(
                     &rewritten,
-                    Some(Err(CallError::Summary(
-                        crate::summary::run::SummaryError::InputDeleted
-                    )))
+                    Some(Err(CallError::Summary(error))) if error.input_deleted()
                 ) {
                     settle_route(
                         client,
