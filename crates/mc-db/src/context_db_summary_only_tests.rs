@@ -132,6 +132,76 @@ fn compartment() -> ValidatedCompartment {
 }
 
 #[test]
+fn a_summary_that_returns_after_chat_deletion_cannot_publish() {
+    use crate::{
+        context_db::PublishFault,
+        side_chats::{self, Fence, Scope},
+    };
+    use cortexkit_role_compaction::read::SessionRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let child = SessionRef::new("runner", "pi", "chat:mc-summary:turn");
+    db.with_connection(|conn| {
+        conn.execute_batch("INSERT INTO memory_publications(publication_id,project_path,source_session_id)
+                 VALUES ('pub','pj-real','chat');
+             INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,
+                 stage,session_id,harness,carrier,state,request_json,started_at)
+                 VALUES ('send','pj-real','pub',1,'turn_one','chat','pi','ck-mc:test','dispatched','{}',1);")?;
+        let scope = Scope::Chat {harness:"pi",session:"chat"};
+        let fence = Fence::capture(conn, &[scope])?;
+        conn.execute("INSERT INTO attribution_facts(fact_id,body,recorded_at_ms,deletion_fence) VALUES ('fact',?1,1,?2)", params![
+            serde_json::json!({"subject":{"kind":"session","session":child.session,"runner":child.runner,"harness":child.harness},
+                "parent":{"session":"chat","harness":"pi"},"workload":"summary","project_id":"pj-real"}).to_string(),
+            serde_json::to_string(&fence).unwrap(),
+        ])?;
+        let tx = conn.transaction()?;
+        side_chats::deleted(&tx, &[scope], 2)?;
+        tx.commit()?;
+        let first = side_chats::due(conn, 2, 1)?.pop().unwrap();
+        assert!(side_chats::settled(conn, &first)?);
+        Ok::<_, rusqlite::Error>(())
+    }).unwrap();
+    let publication = Publication {
+        send: Send {
+            publication_id: "pub".into(),
+            run_attempt: 1,
+            stage_key: "send".into(),
+            chunk: (1, 3),
+        },
+        project: "pj-real".into(),
+        session: "chat".into(),
+        blocks: Vec::new(),
+        candidates: Vec::new(),
+    };
+    let result = db.publish_summaries_with_receipt(
+        "pi",
+        "chat",
+        &[compartment()],
+        Some(&publication),
+        &Recall::default(),
+        Obsolete::default(),
+        Some((&child, "fact")),
+        3,
+    );
+    assert!(matches!(result, Err(error) if error.fault == PublishFault::InputDeleted));
+    db.with_connection(|conn| {
+        let stored: (i64, String) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM compartments),
+            (SELECT state FROM memory_stage_attempts WHERE stage_key='send')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (0, "superseded".into()));
+        let due = side_chats::due(conn, 3, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].chat, child);
+    });
+}
+
+#[test]
 fn publishing_a_summary_only_send_does_not_count_as_project_activity() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
