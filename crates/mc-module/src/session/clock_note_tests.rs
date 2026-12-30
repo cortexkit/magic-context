@@ -431,6 +431,29 @@ async fn a_terminal_send_refusal_does_not_repeat_the_clock_note() {
     )
     .await;
     assert_eq!(clock_notes(&client).len(), 2);
+
+    // The refused send has replaced whatever note was still waiting before it,
+    // so that one's record must not come back either.
+    session.reminder_records = serde_json::from_value(json!({
+        "clock": {"send_id": "mc.clock_note:counter:1", "sent_at_ms": T0,
+            "expires_at_ms": T0 + 90 * MINUTE, "ride_only": {"submission_id": "queued"}},
+    }))
+    .unwrap();
+    client
+        .send_refusals
+        .lock()
+        .unwrap()
+        .push_back(crate::transport::send_refusal_from_wire_for_test(refusal));
+    notice_of(
+        &mut session,
+        &client,
+        &settings,
+        tool_call(5),
+        T0 + 60 * MINUTE,
+    )
+    .await;
+    assert_eq!(clock_notes(&client).len(), 3);
+    assert!(session.reminder_records.is_empty());
 }
 
 #[tokio::test]

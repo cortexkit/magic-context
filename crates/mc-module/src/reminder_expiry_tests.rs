@@ -668,6 +668,31 @@ async fn a_terminal_send_refusal_does_not_repeat_the_keep_reminder() {
     assert!(client.status_calls.lock().unwrap().is_empty());
 }
 
+/// Nothing is left to take back when the turn ends: the runner has said that
+/// it can't tell any more what became of the reminder.
+#[tokio::test]
+async fn a_terminal_send_refusal_leaves_no_reminder_to_take_back() {
+    for kind in [Kind::Ordinary, Kind::Ceiling] {
+        let (mut session, client, settings, _clock) = session_on(kind, true);
+        *client.descriptions.lock().unwrap() = [Ok(json!({
+            "capabilities": ["delivery_order", "send_status"],
+            "delivery_order_modes": ["turn_system_cleared", "tool_result", "steer"],
+        }))]
+        .into();
+        let refusal =
+            include_bytes!("../testdata/broca-replaced-outcome-v1-preview/session.send.error.json");
+        client
+            .send_refusals
+            .lock()
+            .unwrap()
+            .push_back(crate::transport::send_refusal_from_wire_for_test(refusal));
+        kind.pass(&mut session, &client, &settings, true).await;
+        assert_eq!(kind.sent(&client).len(), 1, "{kind:?}");
+        assert_eq!(kind.record(&session)["fate"], "delivered", "{kind:?}");
+        assert!(!session.reminder_records.has_ride_sends(), "{kind:?}");
+    }
+}
+
 #[tokio::test]
 async fn reminder_expiry_keep_hundred_waits_for_a_new_stay() {
     let kind = Kind::Keep;
