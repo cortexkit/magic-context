@@ -2,6 +2,7 @@
 
 pub mod change_over;
 mod display;
+mod health;
 mod incoming;
 mod log;
 mod projection;
@@ -28,6 +29,7 @@ use self::records::{
 };
 pub use self::snapshot::SqliteSnapshot;
 pub(crate) use display::{clear_undisplayed, is_undisplayed};
+pub use health::SharingCounts;
 pub(crate) use projection::hide_target;
 pub use projection::TableProjection;
 
@@ -408,6 +410,8 @@ const PENDING: &str = "shared_rank IS NOT NULL AND credit_number IS NULL AND cre
 // Otherwise SQLite can prefer the exportable index and scan every credited
 // version to prove that there is nothing to send.
 const PENDING_INDEX: &str = "shared_rows INDEXED BY shared_rows_pending";
+const PENDING_BODY: &str =
+    "SELECT shared_rank, shared_body, received_rank IS shared_rank FROM shared_rows WHERE id = ?1";
 const OPAQUE_PENDING: &str = "opened = 0 AND credit_number IS NULL AND credit_file IS NULL";
 const OPENED_FILE: &str =
     "SELECT EXISTS(SELECT 1 FROM shared_carried WHERE opened = 1 AND credit_file = ?1)";
@@ -577,7 +581,7 @@ impl SqliteStore {
             let sql = format!("SELECT id, shared_rank FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id");
             let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement.query([])?;
-            let mut body = tx.prepare_cached("SELECT shared_rank, shared_body, received_rank IS shared_rank FROM shared_rows WHERE id = ?1")?;
+            let mut body = tx.prepare_cached(PENDING_BODY)?;
             let mut ineligible = self.ineligible.borrow_mut();
             let mut versions = Vec::new();
             while versions.len() < count {
@@ -587,11 +591,7 @@ impl SqliteStore {
                 if ineligible.get(id) == Some(&rank) {
                     continue;
                 }
-                let (version, received) = body.query_row([id], |r| {
-                    let (version, _) = records::checked_version(r, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
-                    Ok((version, r.get(2)?))
-                })?;
-                if shared_changes::may_export(tx, &version, self.fleet.as_deref(), received) {
+                if let Some(version) = self.eligible_pending(tx, &mut body, id)? {
                     ineligible.remove(id);
                     versions.push(version);
                 } else {
@@ -600,6 +600,23 @@ impl SqliteStore {
             }
             Ok(versions)
         })
+    }
+
+    fn eligible_pending(
+        &self,
+        conn: &Connection,
+        body: &mut rusqlite::Statement<'_>,
+        id: &str,
+    ) -> rusqlite::Result<Option<Version>> {
+        let (version, received) = body.query_row([id], |r| {
+            let (version, _) =
+                records::checked_version(r, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            Ok((version, r.get(2)?))
+        })?;
+        Ok(
+            shared_changes::may_export(conn, &version, self.fleet.as_deref(), received)
+                .then_some(version),
+        )
     }
 }
 

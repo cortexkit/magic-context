@@ -45,6 +45,23 @@ pub(crate) fn export_audience(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    let named_project = match text("row_kind") {
+        Some("observation") => text("project_id"),
+        Some("primer") => text("project_path"),
+        Some("memory") if text("level") == Some("project") => text("owner_id"),
+        Some("memory") if matches!(text("level"), Some("agent" | "workspace" | "global")) => None,
+        _ if received => text("project_id")
+            .or_else(|| text("project_path"))
+            .or_else(|| {
+                (text("level") == Some("project"))
+                    .then(|| text("owner_id"))
+                    .flatten()
+            }),
+        _ => None,
+    };
+    if named_project.is_some_and(|id| super::project_held(conn, id).unwrap_or(true)) {
+        return false;
+    }
     let project = |key| {
         text(key)
             .filter(|id| !is_reserved_project_key(id))

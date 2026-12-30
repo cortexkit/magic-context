@@ -1029,6 +1029,12 @@ impl ContextDb {
         let _ = self.replica_wake.set(wake);
     }
 
+    /// Take over the existing replica's wake after that task has stopped.
+    /// The same database may already have registered it during startup.
+    pub fn replica_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(self.replica_wake.get_or_init(Default::default))
+    }
+
     /// A committed change can unblock a replica round without editing a memory.
     pub fn wake_replica(&self) {
         if let Some(wake) = self.replica_wake.get() {

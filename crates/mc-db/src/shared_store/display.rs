@@ -90,19 +90,23 @@ pub(super) fn project(
     }))
 }
 
-const TO_RETRY: &str = "undisplayed_rank IS NOT NULL AND undisplayed_build IS NOT ?1
-                         AND undisplayed_rank = COALESCE(private_rank, shared_rank)";
+pub(super) const HELD_WINNER: &str =
+    "undisplayed_rank IS NOT NULL AND undisplayed_rank = COALESCE(private_rank, shared_rank)";
+const FROM_HELD: &str = "shared_rows INDEXED BY shared_rows_undisplayed";
+
+pub(super) fn held_winners() -> String {
+    format!("{FROM_HELD} WHERE {HELD_WINNER}")
+}
 
 pub(super) fn retry(store: &SqliteStore, limit: usize) -> Result<usize, Unavailable> {
     let (Some(hook), Some(build)) = (store.hook.as_deref(), store.display_build.as_deref()) else {
         return Ok(0);
     };
+    let to_retry = format!("{} AND undisplayed_build IS NOT ?1", held_winners());
     if limit == 0
         || !store.read(|conn| {
-            conn.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM shared_rows WHERE {TO_RETRY})"
-            ))?
-            .query_row([build], |r| r.get(0))
+            conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM {to_retry})"))?
+                .query_row([build], |r| r.get(0))
         })?
     {
         return Ok(0);
@@ -114,7 +118,7 @@ pub(super) fn retry(store: &SqliteStore, limit: usize) -> Result<usize, Unavaila
             if settled.rows != 0 {
                 return Ok((0, Vec::new(), settled, shared_changes::has_notes(tx)?));
             }
-            let sql = format!("SELECT id FROM shared_rows WHERE {TO_RETRY} ORDER BY id LIMIT ?2");
+            let sql = format!("SELECT id FROM {to_retry} ORDER BY id LIMIT ?2");
             let ids = tx
                 .prepare_cached(&sql)?
                 .query_map(
