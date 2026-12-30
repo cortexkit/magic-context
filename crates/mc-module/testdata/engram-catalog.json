@@ -3,6 +3,13 @@
   "module_id": "magic-context",
   "entries": [
     {
+      "entry_id": "magic-context/sessions-store",
+      "class": "portable",
+      "mechanism": "page-db",
+      "path": "sessions.db",
+      "writer_interaction": "read-transaction-live"
+    },
+    {
       "entry_id": "magic-context/context-db",
       "class": "portable",
       "mechanism": "page-db",
@@ -12,13 +19,6 @@
         "lkg_slots",
         "lkg_slot_chunks"
       ]
-    },
-    {
-      "entry_id": "magic-context/sessions-store",
-      "class": "portable",
-      "mechanism": "whole-db",
-      "path": "sessions.db",
-      "writer_interaction": "backup-api-live"
     },
     {
       "entry_id": "magic-context/project-identities",
