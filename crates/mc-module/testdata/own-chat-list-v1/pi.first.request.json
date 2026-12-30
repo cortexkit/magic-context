@@ -1,12 +1,12 @@
 {
   "method": "personal.chat_list",
   "params": {
+    "parts_from": "00000005",
     "source": {
       "harness": "pi",
       "location": "/home/example/.pi/agent/sessions",
       "session": "00000000-0000-4000-8000-000000000001"
     },
-    "tag_floor": 4821,
-    "parts_from": "00000005"
+    "tag_floor": 4821
   }
 }

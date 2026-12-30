@@ -23,7 +23,7 @@ impl SealedList {
         serde_json::to_vec(&reply).unwrap()
     }
 
-    pub fn use_preview(&self, reply: &[u8], list: &[u8]) {
+    pub fn use_recorded(&self, reply: &[u8], list: &[u8]) {
         let reply: Value = serde_json::from_slice(reply).unwrap();
         *self.0.lock().unwrap() = Some((
             reply["result"]["list"]["id"].as_str().unwrap().into(),

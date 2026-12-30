@@ -1,0 +1,60 @@
+[
+  {
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "not_on_path",
+      "detail": {
+        "parts_from": "msg_outside_path"
+      },
+      "message": "the chat doesn't hold that message any more"
+    },
+    "when": "The requested message is not on the active path."
+  },
+  {
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "already_open",
+      "detail": {
+        "session_ref": "11111111111111111111111111111111"
+      },
+      "message": "the chat goes on in its app already"
+    },
+    "when": "The chat has already been opened in its app."
+  },
+  {
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "not_in_app",
+      "message": "the app doesn't have that chat any more"
+    },
+    "when": "The app no longer has the chat."
+  },
+  {
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "source_changed",
+      "message": "the chat changed while it was read; ask again"
+    },
+    "when": "The app wrote during each read attempt."
+  },
+  {
+    "method": "personal.chat_list",
+    "reply": {
+      "code": "unsupported",
+      "detail": {
+        "code": "unproven_version",
+        "entry": null
+      },
+      "message": "the chat can't be read"
+    },
+    "when": "The app version is not supported."
+  },
+  {
+    "method": "harness_move.list_page",
+    "reply": {
+      "code": "harness_move_list_gone",
+      "message": "that list isn't kept any more"
+    },
+    "when": "A new list replaced the old one."
+  }
+]
