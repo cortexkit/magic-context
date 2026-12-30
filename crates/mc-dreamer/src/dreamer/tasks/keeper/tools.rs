@@ -491,6 +491,11 @@ impl Attempt {
             // A cancellation can wait only for the short write, not the
             // evidence or search reads that precede it.
             let _current = self.admit()?;
+            if !crate::attribution::child_may_publish(&tx, &self.child.session, false)
+                .map_err(display)?
+            {
+                return Err("the keeper's input was deleted".into());
+            }
             let answer = work(&tx)?;
             if Instant::now() >= self.deadline {
                 return Err("this keeper child is no longer current".into());

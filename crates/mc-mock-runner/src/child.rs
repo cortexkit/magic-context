@@ -107,6 +107,7 @@ pub struct Runs {
     holding: bool,
     /// The runs read as `active` until [`Runs::release`].
     held: std::collections::BTreeSet<String>,
+    releasing: std::collections::BTreeSet<String>,
 }
 
 impl Runs {
@@ -204,6 +205,36 @@ impl Runs {
     pub fn release(&mut self) {
         self.holding = false;
         self.held.clear();
+        for child in std::mem::take(&mut self.releasing) {
+            self.remove_child(&child);
+        }
+    }
+
+    pub fn release_child(
+        &mut self,
+        child: &str,
+    ) -> cortexkit_role_llm_runner::session_retention::ReleaseState {
+        use cortexkit_role_llm_runner::session_retention::ReleaseState;
+        if self
+            .runs
+            .iter()
+            .any(|run| run.child == child && self.held.contains(&run.result.run_id))
+        {
+            self.releasing.insert(child.to_owned());
+            ReleaseState::Pending
+        } else if self.remove_child(child) {
+            ReleaseState::Deleted
+        } else {
+            ReleaseState::Absent
+        }
+    }
+
+    fn remove_child(&mut self, child: &str) -> bool {
+        let before = self.runs.len();
+        self.runs.retain(|run| run.child != child);
+        self.by_send_id
+            .retain(|_, id| self.runs.iter().any(|run| run.result.run_id == *id));
+        before != self.runs.len()
     }
 
     pub fn all(&self) -> &[ChildRun] {

@@ -27,6 +27,58 @@ fn content(db: &ContextDb) -> String {
     .unwrap()
 }
 
+#[test]
+fn a_nightly_answer_can_no_longer_write_derived_rows_after_input_is_deleted() {
+    use mc_db::side_chats::{self, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = OwnerKey::project("pj-delete");
+    let fence = nightly_deletion_fence(&db, &owner).unwrap();
+    let gate = Gate {
+        owner: &owner,
+        carrier: "pj-delete",
+        locks: &[],
+        run_id: 1,
+        gens: &[],
+        window: &|| Ok(()),
+        deletion_fence: Some((&fence, false)),
+    };
+    db.with_connection(|conn| {
+        conn.execute_batch("CREATE TABLE derived(content TEXT)")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(
+            &tx,
+            &[Scope::MemoryOwner {
+                level: "project",
+                id: "pj-delete",
+            }],
+            10,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+    let engine = Engine::new("this", Vec::new());
+    assert!(matches!(
+        engine.commit(&db, &gate, |tx| {
+            tx.execute("INSERT INTO derived VALUES ('quotes a removed memory')", [])
+                .map_err(|error| error.to_string())
+        }),
+        Gated::Refused(SkipReason {
+            kind: SkipKind::InputDeleted,
+            ..
+        })
+    ));
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM derived", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        )
+    });
+}
+
 pub fn a_run_whose_chat_was_deleted_since_it_started_has_its_whole_result_discarded(
     begin: fn(&rusqlite::Connection),
     finish: fn(&rusqlite::Connection),
@@ -53,6 +105,7 @@ pub fn a_run_whose_chat_was_deleted_since_it_started_has_its_whole_result_discar
         run_id,
         gens: &[],
         window: &window,
+        deletion_fence: None,
     };
     // Run 1 starts, then a retire starts deleting a chat, then run 1 writes.
     db.with_connection(|conn| mc_db::closed_chats::mark_run(conn, 1))

@@ -75,6 +75,7 @@ mod retire;
 mod routing_changes;
 mod saved_state;
 mod sharing;
+pub(crate) mod side_chat_releases;
 mod stretch_worker;
 #[cfg(test)]
 mod stretch_worker_tests;
@@ -2093,6 +2094,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::SummaryFinished(result, counted) => {
                         let progressed = matches!(&*result, Ok(Some(_)));
+                        let input_deleted =
+                            matches!(&*result, Err(run::SummaryError::InputDeleted));
                         if let Some(session) = &mut session {
                             let payer_override = matches!(
                                 &*result,
@@ -2132,7 +2135,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
                             // needs, not by the session's next notice.
-                            if payer_retry_now && !session.has_pending_publication() {
+                            let deleted_publication = session.take_deleted_summary_input();
+                            if (input_deleted || deleted_publication)
+                                && !session.has_pending_publication()
+                            {
+                                if let Some(request) = session.summary_due(settings) {
+                                    start_summary(&inner, own.clone(), request, &held_key);
+                                }
+                            } else if payer_retry_now && !session.has_pending_publication() {
                                 if let Some(mut request) = session.summary_due(settings) {
                                     request.payer_replacement = true;
                                     start_summary(&inner, own.clone(), request, &held_key);

@@ -427,6 +427,34 @@ pub fn recover(
         let Some(run) = header(Some(&batches)) else {
             continue;
         };
+        let writer = match (namespace, run.pid_namespace.as_deref(), run.pid) {
+            (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
+            _ => Liveness::Unknown,
+        };
+        // A send may have reached the runner after an earlier release saw it
+        // as absent. Ask again for the interrupted run's attributed children
+        // and leave a new run to the next regular schedule, not a resume.
+        let name = store::runner_name(&tx, &id.to_string())?;
+        let deleted = (closed || writer != Liveness::Alive)
+            && mc_db::side_chats::nightly_input_deleted(&tx, &name, now)?;
+        if deleted {
+            let next = cron::next_due(&run.schedule, now.max(run.due_at));
+            tx.execute(
+                "UPDATE dream_schedules SET next_due_at = ?6
+                  WHERE level = ?1 AND owner_id = ?2 AND task = ?3 AND schedule != ''
+                    AND schedule = ?4 AND next_due_at = ?5",
+                params![
+                    owner.level,
+                    owner.owner_id,
+                    task,
+                    run.schedule,
+                    run.due_at,
+                    next
+                ],
+            )?;
+            mark(&tx, id, Disposition::NotResumable, None)?;
+            continue;
+        }
         if !eligible(&kind) || superseded {
             if !closed {
                 let disposition = if superseded {
@@ -438,10 +466,6 @@ pub fn recover(
             }
             continue;
         }
-        let writer = match (namespace, run.pid_namespace.as_deref(), run.pid) {
-            (Some(here), Some(there), Some(pid)) if here == there => probe(pid),
-            _ => Liveness::Unknown,
-        };
         if !closed && writer == Liveness::Alive {
             // A visible writer can still finish and settle the slot it took.
             if store::schedule_of(&tx, &owner, &task)?.is_some_and(|due| {

@@ -146,6 +146,7 @@ impl Session {
             saved_turn_two_asked: false,
             stretch_check_pending: false,
             pending_publication: None,
+            summary_input_deleted: false,
             account_wait: None,
             routing_not_ready_streak: 0,
             run_start: None,

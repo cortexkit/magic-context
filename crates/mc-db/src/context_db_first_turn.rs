@@ -206,6 +206,20 @@ pub fn clear_stage(when: &str) -> String {
     )
 }
 
+/// Give up an open send record whose outcome need not block future sends.
+/// Returns whether it was still open.
+pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
+    conn.execute(
+        &format!(
+            "UPDATE memory_stage_attempts SET state = 'superseded', {}
+             WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
+            clear_stage("1")
+        ),
+        params![stage_key],
+    )
+    .map(|changed| changed > 0)
+}
+
 /// Send records whose answers were recovered after a restart and handed to
 /// the session for publication, so [`committed`] can log that recovery.
 pub fn validated() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {

@@ -304,7 +304,11 @@ impl Worker {
                             self.request();
                         }
                     }
-                    Ok(Checked::Due { stretch, input }) => {
+                    Ok(Checked::Due {
+                        stretch,
+                        input,
+                        deletion_fence,
+                    }) => {
                         let permit = match permit
                             .map_or_else(|| inner.stretch_queue.permit(), Admission::Ready)
                         {
@@ -335,6 +339,7 @@ impl Worker {
                                 keep_subagents: options.keep_subagents,
                                 stretch: &stretch,
                                 input: &input,
+                                deletion_fence: Some(&deletion_fence),
                             };
                             let child::FinishedWrite { outcome, record } = tokio::select! {
                                 biased;

@@ -15,6 +15,7 @@ struct RouteWire {
     scratch: tempfile::TempDir,
     listener: tokio::net::TcpListener,
     info: subc_transport::ConnectionInfo,
+    release_reply: Option<Value>,
 }
 
 impl RouteWire {
@@ -46,6 +47,7 @@ impl RouteWire {
             scratch,
             listener,
             info,
+            release_reply: None,
         }
     }
 
@@ -98,7 +100,15 @@ impl RouteWire {
                     }
                 } else {
                     let response = match body["method"].as_str() {
-                        Some("role.describe") => json!({"result":{"capabilities":["select_harness"]}}),
+                        Some("role.describe") => {
+                            let mut description = json!({"capabilities":["select_harness"], "majors":[], "implementation_version":"test"});
+                            if self.release_reply.is_some() {
+                                description["capabilities"] = json!(["session_retention"]);
+                                description["session_retention"] = json!({"max_days":7,"max_unreleased_hold_ms":24_000,"required":false});
+                            }
+                            json!({"result":description})
+                        }
+                        Some("session.release") => self.release_reply.clone().expect("an undeclared operation was sent"),
                         Some("route.select") => {
                             use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
                             let route = RouteRef::new("provider", "model");
@@ -116,6 +126,43 @@ impl RouteWire {
                 write_frame(&mut stream, &reply).await.unwrap();
             }
         }).await.expect("the consumer and loopback daemon should finish")
+    }
+}
+
+#[tokio::test]
+async fn side_chat_release_obeys_the_runner_capability_and_terminal_states() {
+    use crate::module::side_chat_releases::ReleaseClient;
+
+    let session = SessionRef::new("test-runner", "test-harness", "mc-dream:test:0.0");
+    let mut wire = RouteWire::start().await;
+    let client = wire.client();
+    let (result, _, calls) = wire.observe(client.release_side_chat(&session)).await;
+    result.unwrap();
+    assert_eq!(calls, [json!({"method":"role.describe","params":{}})]);
+    for (reply, accepted) in [
+        (json!({"result":{"state":"pending"}}), true),
+        (json!({"result":{"state":"deleted"}}), true),
+        (json!({"result":{"state":"absent"}}), true),
+        (
+            json!({"error":{"code":"method_not_found","message":"unknown operation"}}),
+            false,
+        ),
+        (
+            json!({"error":{"code":"not_authorized","message":"refused"}}),
+            false,
+        ),
+    ] {
+        wire.release_reply = Some(reply);
+        let client = wire.client();
+        let (result, _, calls) = wire.observe(client.release_side_chat(&session)).await;
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert_eq!(
+            calls,
+            [
+                json!({"method":"role.describe","params":{}}),
+                json!({"method":"session.release","params":{}})
+            ]
+        );
     }
 }
 

@@ -162,6 +162,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 - *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. A chat's memories start with a line that names the categories of its pack. Two packs come with Magic Context: one for software projects and one for everything else.
 - *Apps.* On your computer, only the Alfonso app can read from Magic Context: the CortexKit service checks who asks, and other programs are refused. Your phone reads through its paired connection.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
+  When you permanently delete a project, memory or chat, Magic Context asks the runner in the background to delete its own side chats that may contain the deleted data.
 
 A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent. While a project's settings file has a mistake in it, the project keeps the settings it had before, also after a restart.
 

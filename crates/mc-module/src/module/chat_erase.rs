@@ -456,6 +456,8 @@ impl<C: RunnerClient + Router> Module<C> {
             if ended > 0 {
                 forget_imports(&tx, Removal { id: &id, project: &project }, &computer)
                     .map_err(|error| error.to_string())?;
+                crate::app_read::project_removal::local::release_project_side_chats(&tx, &project)
+                    .map_err(|error| error.to_string())?;
             }
             tx.commit().map_err(|error| error.to_string())
         }).await.map_err(group_error)

@@ -676,6 +676,21 @@ impl Host {
         serde_json::json!({"capabilities": capabilities})
     }
 
+    pub(crate) fn release_child(
+        &self,
+        session: &str,
+    ) -> Result<cortexkit_role_llm_runner::session_retention::ReleaseState, Refusal> {
+        let mut state = self.lock();
+        if state.config.session.session == session {
+            return Err(Refusal::new(
+                "not_authorized",
+                "the provider did not open this session",
+                None,
+            ));
+        }
+        Ok(state.runs.release_child(session))
+    }
+
     /// Store an inbox notice as core would deliver it, outside a model reply.
     pub fn append_notice(&self, text: &str, keep: bool) {
         let mut state = self.lock();

@@ -56,7 +56,7 @@ fn label(group: &str) -> &'static str {
         "answers_shared" => "Shared stored answers",
         "chats" => "Chat summaries and search entries",
         "notes" => "Project notes",
-        "records" => "Nightly-task records and code index",
+        "records" => "Nightly-task records and commit index",
         _ => "Reviewed items",
     }
 }

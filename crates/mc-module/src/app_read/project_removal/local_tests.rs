@@ -62,6 +62,47 @@ impl Fixture {
 }
 
 #[test]
+fn approved_project_removal_queues_all_its_side_chats_even_for_one_group() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+
+    let f = Fixture::new();
+    f.execute("INSERT INTO primers(id, project_path, question, answer, created_at, updated_at, last_observed_at)
+        VALUES (1, 'pj-removal', 'What?', 'Remove this', 1, 1, 1);");
+    for (chat, project) in [("ours", PROJECT), ("other", "pj-other")] {
+        let parent = SessionRef::new("runner", "harness", chat);
+        let purpose = Purpose::summary(&parent, None, Some(project));
+        let child = SessionRef::new("runner", "harness", format!("{chat}:mc-summary:turn"));
+        assert!(Attribution {
+            db: &f.db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+        let purpose = Purpose::dream("task", Some(project));
+        let child = SessionRef::new("runner", "harness", format!("mc-dream:{chat}:0.0"));
+        assert!(Attribution {
+            db: &f.db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+    }
+    let receipt = f.receipt(&["answers_local"]);
+    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    assert!(f.answers().is_empty());
+    let mut names: Vec<_> = f
+        .db
+        .with_connection(|conn| mc_db::side_chats::due(conn, crate::memory_writes::now_ms(), 10))
+        .unwrap()
+        .into_iter()
+        .map(|release| release.chat.session)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["mc-dream:ours:0.0", "ours:mc-summary:turn"]);
+}
+
+#[test]
 fn local_project_removal_keeps_edited_shared_and_new_answers() {
     let f = Fixture::new();
     f.execute("INSERT INTO primers(id, project_path, question, answer, created_at, updated_at, last_observed_at)

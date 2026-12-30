@@ -41,6 +41,7 @@ pub mod replica_writer;
 pub mod restored_notices;
 pub mod schema_compat;
 pub mod search_gaps;
+pub mod side_chats;
 pub mod spend_restrictions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_work;

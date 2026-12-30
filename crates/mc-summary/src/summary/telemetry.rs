@@ -495,6 +495,7 @@ pub fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_) => "unconfirmed",
         SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
         SummaryError::PackChanged => "pack_changed",
+        SummaryError::InputDeleted => "input_deleted",
         SummaryError::NothingToShow { .. } => "nothing_to_show",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message)

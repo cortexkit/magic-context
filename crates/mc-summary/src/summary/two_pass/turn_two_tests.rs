@@ -1761,6 +1761,7 @@ async fn each_paid_summary_request_has_one_distinct_usage_id() {
             summary.publication.as_ref(),
             &crate::context_db::Recall::default(),
             crate::context_db::Obsolete::default(),
+            None,
             10,
         )
         .unwrap();

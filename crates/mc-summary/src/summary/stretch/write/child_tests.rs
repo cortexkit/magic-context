@@ -290,6 +290,7 @@ async fn write_on_db(
         keep_subagents: false,
         stretch: &stretch,
         input: "## 5000-6000 · importance 50 · Title\nText with a literal ⟦over⟧ marker.",
+        deletion_fence: None,
     };
     let FinishedWrite { outcome, record } = run(
         client.as_ref(),

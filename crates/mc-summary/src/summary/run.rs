@@ -201,6 +201,7 @@ pub struct PublicationSource {
     pub from: u64,
     pub until: u64,
     entries: Vec<cortexkit_role_compaction::read::Cursor>,
+    child: Option<SessionRef>,
 }
 
 impl PublicationSource {
@@ -208,6 +209,7 @@ impl PublicationSource {
         Self {
             from,
             until,
+            child: None,
             entries: entries
                 .iter()
                 .filter(|entry| (from..until).contains(&entry.ordinal))
@@ -220,6 +222,10 @@ impl PublicationSource {
                 })
                 .collect(),
         }
+    }
+
+    pub fn child(&self) -> Option<&SessionRef> {
+        self.child.as_ref()
     }
 
     pub fn matches(&self, entries: &[cortexkit_role_compaction::read::Entry]) -> bool {
@@ -349,6 +355,23 @@ pub async fn run_tracked<C: RunnerClient + Router>(
     result
 }
 
+pub(super) fn summary_deletion_fence(
+    db: &ContextDb,
+    chat: &SessionRef,
+    project: Option<&str>,
+) -> Result<mc_db::side_chats::Fence, SummaryError> {
+    use mc_db::side_chats::{Fence, Scope};
+    let mut scopes = vec![Scope::Chat {
+        harness: &chat.harness,
+        session: &chat.session,
+    }];
+    scopes.extend(project.map(Scope::Project));
+    db.with_connection(|conn| Fence::capture(conn, &scopes))
+        .map_err(|error| {
+            SummaryError::Failed(format!("reading summary deletion generations: {error}"))
+        })
+}
+
 #[derive(Default)]
 struct RunAccounting {
     recorded_usage: Vec<StepUsage>,
@@ -404,6 +427,9 @@ async fn run_inner<C: RunnerClient + Router>(
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
     let reader = job.read_wait.reader(client);
+    let deletion_fence = db
+        .map(|db| summary_deletion_fence(db, &job.session, job.project.as_deref()))
+        .transpose()?;
     let entries = tokio::time::timeout_at(deadline, read_range(&reader, job))
         .await
         .map_err(|_| TIMED_OUT)?
@@ -463,6 +489,7 @@ async fn run_inner<C: RunnerClient + Router>(
     let attribution = db.map(|db| crate::attribution::Attribution {
         db,
         purpose: &purpose,
+        deletion_fence: deletion_fence.as_ref(),
     });
     let mut reselect = Reselect::start(
         client,
@@ -912,6 +939,8 @@ pub enum SummaryError {
     StoppedBeforeSend,
     /// The input was built for a memory pack the recipient no longer runs.
     PackChanged,
+    /// A person permanently deleted material the side chat was working from.
+    InputDeleted,
     /// The stop ended this wait. The inner error carries deadline bookkeeping,
     /// not a failure read from the runner.
     SessionStopped(Box<SummaryError>),
@@ -984,6 +1013,7 @@ impl std::fmt::Display for SummaryError {
             Self::RunFailed(error) => error.fmt(f),
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
             Self::PackChanged => f.write_str("pack changed"),
+            Self::InputDeleted => f.write_str("summary input was deleted"),
             Self::SessionStopped(_) => f.write_str("the session stopped the summary"),
             Self::NothingToShow { .. } => {
                 f.write_str("the messages hold nothing for a summarizer to read")
@@ -1227,9 +1257,9 @@ impl From<SummaryError> for Failure {
             SummaryError::NothingToShow { .. } => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::OutcomeUnknown(error) => Self::OutcomeUnknown(error),
-            SummaryError::StoppedBeforeSend | SummaryError::PackChanged => {
-                Self::Stopped(Box::new(error))
-            }
+            SummaryError::StoppedBeforeSend
+            | SummaryError::PackChanged
+            | SummaryError::InputDeleted => Self::Stopped(Box::new(error)),
             SummaryError::SessionStopped(error) => Self::Stopped(error),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
         }
@@ -1849,6 +1879,7 @@ pub(super) fn use_reply(
                 Vec::new()
             },
         });
+    let child = asked.child.session.clone();
     let window = asked.window;
     let continuation = send.as_ref().filter(|_| anchored).map(|send| Continuation {
         telemetry: None,
@@ -1868,7 +1899,8 @@ pub(super) fn use_reply(
         prompts: asked.prompts.clone(),
         keep_child: asked.keep_child,
     });
-    let source = PublicationSource::new(job.from, validated.unprocessed_from, entries);
+    let mut source = PublicationSource::new(job.from, validated.unprocessed_from, entries);
+    source.child = Some(child);
     Ok(Summarized {
         telemetry: None,
         validated,
@@ -2746,7 +2778,9 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
     // first purpose whatever later sends to it say.
     if how.creates_child {
         if let Some(attribution) = &how.attribution {
-            attribution.record(&child.session);
+            if !attribution.record(&child.session) {
+                return Err(SummaryError::Failed("could not record the side chat".into()).into());
+            }
         }
     }
     let mut resent = false;
@@ -2773,6 +2807,12 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 );
             }
         }
+        if let Some(attribution) = &how.attribution {
+            if !attribution.permits_send(&child.session) {
+                attribution.release_after_deletion(&child.session);
+                return Err(SummaryError::InputDeleted.into());
+            }
+        }
         if fence.as_ref().is_some_and(|fence| !(fence.authorize)()) {
             if pending {
                 break Err(QueuedExit::PackChanged);
@@ -2797,6 +2837,14 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             }) => sent,
             _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
         };
+        if let Some(attribution) = &how.attribution {
+            if !attribution.permits_send(&child.session) {
+                attribution.release_after_deletion(&child.session);
+                if how.send != SendKind::Dream {
+                    return Err(SummaryError::InputDeleted.into());
+                }
+            }
+        }
         // The runner writes nothing for a plan it refuses, so the same send may
         // come again, once, with the tool tags that the runner got.
         if let (Ok(Err(error)), Some(plan), false) = (&sent, &request.plan, pending || retagged) {

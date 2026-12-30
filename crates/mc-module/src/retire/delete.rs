@@ -334,6 +334,46 @@ fn delete_overwriting(
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
+    // Capture the project before removing the chat's project binding. Queue
+    // releases and fence late results in the commit that removes that binding.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let mut projects = tx
+        .prepare("SELECT DISTINCT project_path FROM session_projects WHERE session_id = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_map([session], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    use mc_db::side_chats::{self, Scope as ReleaseScope};
+    let now = crate::memory_writes::now_ms();
+    if projects.is_empty() {
+        projects = side_chats::attributed_projects(&tx, session, now)
+            .map_err(|error| error.to_string())?;
+        projects.sort_unstable();
+        projects.dedup();
+    }
+    let mut scopes: Vec<_> = harnesses
+        .iter()
+        .map(|harness| ReleaseScope::Chat { harness, session })
+        .collect();
+    scopes.extend(projects.iter().map(|p| {
+        if matches!(purpose, Purpose::ProjectRemoval) {
+            ReleaseScope::Project(p)
+        } else {
+            ReleaseScope::ProjectNightly(p)
+        }
+    }));
+    side_chats::deleted(&tx, &scopes, now).map_err(|error| error.to_string())?;
+    removed.rows += tx
+        .execute(
+            "DELETE FROM session_projects WHERE session_id = ?1",
+            [session],
+        )
+        .map_err(|error| error.to_string())? as u64;
+    tx.commit().map_err(|error| error.to_string())?;
     let staging = super::move_records::remove_staging(conn, session, harnesses)?;
     removed.rows += staging.rows;
     removed.orphan_move_batches = staging.orphan_batches;
@@ -364,6 +404,9 @@ fn delete_overwriting(
     }
     let mut owned = Vec::new();
     for step in steps {
+        if step.table == "session_projects" {
+            continue;
+        }
         for owner in Owner::of(conn, &step, session)? {
             owned.push((step.clone(), owner));
         }

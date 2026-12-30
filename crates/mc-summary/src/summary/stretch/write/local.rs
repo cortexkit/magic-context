@@ -49,6 +49,7 @@ pub(super) fn text(rows: &[StoredCompartment]) -> Text {
         forms,
         form_tokens,
         model: SOURCE.into(),
+        child: None,
     }
 }
 

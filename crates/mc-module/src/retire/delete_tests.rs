@@ -401,6 +401,51 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
 
 /// A chat goes whole: its rows under every harness, keyed by the chat id.
 #[test]
+fn retire_queues_all_copies_of_its_chat_and_nightly_copies_of_its_project() {
+    use rusqlite::params;
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    for (chat, project) in [(GONE, "pj-old"), (OTHER, "pj-keep")] {
+        seed_session(&conn, chat, HARNESS, 1);
+        conn.execute("INSERT INTO session_projects(session_id,harness,project_path,updated_at) VALUES (?1,?2,?3,1)
+                      ON CONFLICT DO UPDATE SET project_path = excluded.project_path", params![chat,HARNESS,project]).unwrap();
+        for (session, workload, parent) in [
+            (
+                format!("{chat}:mc-summary:turn"),
+                "summary",
+                serde_json::json!({"session":chat,"harness":HARNESS}),
+            ),
+            (
+                format!("mc-dream:{project}:0.0"),
+                "dreamer",
+                serde_json::Value::Null,
+            ),
+        ] {
+            let fact = serde_json::json!({ "subject":{"kind":"session","session":session,"runner":"test","harness":HARNESS},
+                "parent":parent,"workload":workload,"project_id":project });
+            conn.execute(
+                "INSERT INTO attribution_facts(fact_id,body,recorded_at_ms) VALUES (?1,?2,?3)",
+                params![session, fact.to_string(), crate::memory_writes::now_ms()],
+            )
+            .unwrap();
+        }
+    }
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    let mut names: Vec<_> = mc_db::side_chats::due(&conn, crate::memory_writes::now_ms(), 20)
+        .unwrap()
+        .into_iter()
+        .map(|release| release.chat.session)
+        .collect();
+    names.sort_unstable();
+    let mut expected = [
+        format!("{GONE}:mc-summary:turn"),
+        "mc-dream:pj-old:0.0".into(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+}
+
+#[test]
 fn a_delete_removes_the_chat_under_every_harness() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());

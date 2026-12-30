@@ -639,6 +639,16 @@ pub fn delete(
     }
     let ids: Vec<_> = approval.rows.iter().map(|row| row.target.id).collect();
     purge_and_record(&tx, &owner.owner_id, &ids)?;
+    if !ids.is_empty() {
+        crate::side_chats::deleted(
+            &tx,
+            &[crate::side_chats::Scope::MemoryOwner {
+                level: &owner.level,
+                id: &owner.owner_id,
+            }],
+            super::now_ms(),
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

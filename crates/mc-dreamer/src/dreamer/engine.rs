@@ -707,6 +707,7 @@ impl Engine {
         leases: &[Lease],
         write: PlanningWrite,
         failure_class: Option<&'static str>,
+        deletion_fence: &mc_db::side_chats::Fence,
     ) -> Result<usize, PlanningStop> {
         if lease::ENABLED && leases.is_empty() {
             return Err(PlanningStop::Other(
@@ -727,6 +728,7 @@ impl Engine {
             run_id,
             gens: &gens,
             window: &window,
+            deletion_fence: Some((deletion_fence, false)),
         };
         match self.commit(db, &gate, write) {
             Gated::Written(recorded) => Ok(recorded),
@@ -771,6 +773,15 @@ impl Engine {
     ) -> Gated<T> {
         let stopped = std::cell::RefCell::new(None);
         let written = write_locked(db, gate.locks, &self.holder, |tx| {
+            if let Some((fence, independent_memories)) = gate.deletion_fence {
+                if !fence
+                    .permits(tx, independent_memories)
+                    .map_err(|error| error.to_string())?
+                {
+                    *stopped.borrow_mut() = Some(Gated::Refused(input_deleted()));
+                    return Err("the run's input was deleted".into());
+                }
+            }
             mc_db::replica_writer::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
                 .map_err(|error| error.to_string())?;
             let value = write(tx)?;
@@ -2536,6 +2547,14 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|enabled| enabled(root, &due.owner.owner_id));
         let visibility_generation = crate::memory_profile::visibility::generation();
+        let deletion_fence = match nightly_deletion_fence(db, &due.owner) {
+            Ok(fence) => fence,
+            Err(error) => {
+                end.outcome = "failed".into();
+                end.error = Some(format!("reading nightly deletion generations: {error}"));
+                return end;
+            }
+        };
         let planned = if mural_off {
             end.error = Some("mural is not enabled".into());
             Ok(RunPlan::default())
@@ -2562,6 +2581,7 @@ impl Engine {
                             leases,
                             write,
                             task.planning_write_failure_class(),
+                            &deletion_fence,
                         )
                         .await
                     {
@@ -2619,6 +2639,7 @@ impl Engine {
                     batches,
                     leases,
                     progress,
+                    &deletion_fence,
                     &mut end,
                 )
                 .await
@@ -2707,6 +2728,7 @@ impl Engine {
         mut batches: Vec<Box<dyn Batch>>,
         leases: &[Lease],
         progress: &RootProgress,
+        deletion_fence: &mc_db::side_chats::Fence,
         end: &mut RunEnd,
     ) {
         // The pack that built these inputs may no longer be the one checked
@@ -2782,6 +2804,13 @@ impl Engine {
         let mut order: Vec<(usize, bool)> = (0..batches.len()).map(|at| (at, false)).collect();
         let mut next = 0;
         while let Some(&(at, again)) = order.get(next) {
+            if !db
+                .with_connection(|conn| deletion_fence.permits(conn, false))
+                .unwrap_or(false)
+            {
+                end.skip(input_deleted());
+                return;
+            }
             let index = next;
             next += 1;
             let batch = &batches[at];
@@ -2849,6 +2878,7 @@ impl Engine {
                 attribution: Some(crate::attribution::Attribution {
                     db,
                     purpose: &purpose,
+                    deletion_fence: Some(deletion_fence),
                 }),
             };
             // A panic is a failure of this batch's own, like a request the
@@ -3013,7 +3043,16 @@ impl Engine {
                 run_id,
                 gens: &gens,
                 window: &window,
+                deletion_fence: Some((deletion_fence, independent_memory_writes(demand.kind))),
             };
+            if result.is_err()
+                && !db
+                    .with_connection(|conn| deletion_fence.permits(conn, false))
+                    .unwrap_or(false)
+            {
+                end.skip(input_deleted());
+                return;
+            }
             let write_panicked = std::sync::atomic::AtomicBool::new(false);
             let write = |reply: Option<&TaskReply>| {
                 // The transaction of a write that panics rolls back.
@@ -3407,6 +3446,38 @@ struct Gate<'a> {
     run_id: i64,
     gens: &'a [(String, i64)],
     window: &'a (dyn Fn() -> Result<(), String> + Sync),
+    deletion_fence: Option<(&'a mc_db::side_chats::Fence, bool)>,
+}
+
+fn nightly_deletion_fence(
+    db: &ContextDb,
+    owner: &OwnerKey,
+) -> rusqlite::Result<mc_db::side_chats::Fence> {
+    use mc_db::side_chats::{Fence, Scope};
+    let mut scopes = vec![Scope::MemoryOwner {
+        level: &owner.level,
+        id: &owner.owner_id,
+    }];
+    if owner.level == "project" {
+        scopes.extend([
+            Scope::Project(&owner.owner_id),
+            Scope::ProjectNightly(&owner.owner_id),
+        ]);
+    }
+    db.with_connection(|conn| Fence::capture(conn, &scopes))
+}
+
+fn input_deleted() -> SkipReason {
+    SkipReason::new(
+        SkipKind::InputDeleted,
+        "a deletion invalidated the run's input",
+    )
+}
+
+fn independent_memory_writes(kind: &str) -> bool {
+    // These tasks apply only to the same live revision of each input memory;
+    // they do not merge or republish text from other memories in the batch.
+    matches!(kind, tasks::map_memories::KIND | tasks::classify::KIND)
 }
 
 type RefusedSlots = std::collections::BTreeMap<(String, String), (SkipReason, Vec<store::Due>)>;

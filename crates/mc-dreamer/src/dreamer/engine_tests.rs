@@ -2153,6 +2153,7 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         run_id: 1,
         gens: &[],
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     assert!(matches!(
         engine.commit(&db, &gate, |tx| FakeBatch(0).apply(tx, &reply, 1)),
@@ -2591,6 +2592,7 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         run_id: 9,
         gens: &gens,
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     let applied = engine.commit(&db, &gate, |tx| RememberingBatch.apply(tx, &reply, 9));
     assert!(matches!(applied, Gated::Written(_)));

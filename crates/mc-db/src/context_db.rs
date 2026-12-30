@@ -1259,6 +1259,7 @@ impl ContextDb {
             publication,
             recall,
             Obsolete::default(),
+            None,
             now_ms,
         )
         .map(|stored| stored.candidates)
@@ -1279,10 +1280,26 @@ impl ContextDb {
         publication: Option<&first_turn::Publication>,
         recall: &Recall,
         obsolete: Obsolete,
+        child: Option<(&cortexkit_role_compaction::read::SessionRef, &str)>,
         now_ms: i64,
     ) -> Result<PublishedSummaries, PublishFailed> {
         let mut connection = self.lock();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((child, fact)) = child {
+            if let Some(fence) = crate::side_chats::Fence::stored(&transaction, fact)? {
+                if !fence.permits(&transaction, false)? {
+                    crate::side_chats::requeue(&transaction, child, now_ms)?;
+                    if let Some(publication) = publication {
+                        first_turn::supersede(&transaction, &publication.send.stage_key)?;
+                    }
+                    transaction.commit()?;
+                    return Err(PublishFailed {
+                        error: "summary input was deleted".into(),
+                        fault: PublishFault::InputDeleted,
+                    });
+                }
+            }
+        }
         let mut delete_from = obsolete.reverted_from;
         let mut not_copied = None;
         // A revert that reaches further back took the messages of the damaged
@@ -2455,6 +2472,8 @@ pub struct PublishFailed {
 /// What a failed store of a run's summaries says about the next try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishFault {
+    /// The person deleted something covered by the input after it was selected.
+    InputDeleted,
     /// The next try may succeed: the disk was full, or the store busy.
     Passing,
     /// Rows with their numbers are there already. After a commit that took

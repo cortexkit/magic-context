@@ -168,6 +168,7 @@ fn publishing_a_summary_only_send_does_not_count_as_project_activity() {
                 Some(&publication),
                 &Recall::default(),
                 Obsolete::default(),
+                None,
                 10,
             )
             .unwrap();
@@ -251,6 +252,7 @@ fn recall_cannot_register_a_summary_only_project_or_give_it_memory() {
             None,
             recall,
             Obsolete::default(),
+            None,
             10,
         )
     };

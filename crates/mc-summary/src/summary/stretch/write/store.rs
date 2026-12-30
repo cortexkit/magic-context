@@ -77,6 +77,7 @@ fn write_text(conn: &Connection, rowid: i64, text: &Text, now: i64) -> rusqlite:
         forms,
         form_tokens,
         model,
+        ..
     } = text;
     conn.execute(
         "UPDATE history_stretches SET p1 = :p1, p2 = :p2, p3 = :p3, p4 = :p4,
@@ -193,6 +194,13 @@ pub fn save(
     // write keeps no send or result to resume after the module restarts.
     let (saved, exhausted) = db.with_connection(|conn| -> rusqlite::Result<_> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let WriteOutcome::Written(Text { child: Some(child), .. }) = outcome {
+            if !crate::attribution::child_may_publish(&tx, child, false)? {
+                mc_db::side_chats::requeue(&tx, child, now)?;
+                tx.commit()?;
+                return Ok((Saved::Refused, None));
+            }
+        }
         let stored = tx
             .query_row(
                 "SELECT rowid, p1, p2, p3, p4, next_attempt_at, attempts FROM history_stretches

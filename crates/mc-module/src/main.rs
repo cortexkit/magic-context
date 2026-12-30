@@ -1103,6 +1103,7 @@ async fn serve(
     // Entorhinal's agent-identity marker.
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let project_removal = module.spawn_project_removal(Arc::clone(&bus));
+    let side_chat_releases = module.spawn_side_chat_releases();
     let result: Result<(), Box<dyn Error + Send + Sync>> = async {
         if let Some(bringing_back) = bringing_back {
             handle.set_ready(true).await?;
@@ -1124,6 +1125,10 @@ async fn serve(
     drop(registry_watch);
     drop(pack_activation);
     drop(retire_watch);
+    if let Some(task) = side_chat_releases {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some((watch, task)) = project_removal {
         drop(watch);
         task.abort();

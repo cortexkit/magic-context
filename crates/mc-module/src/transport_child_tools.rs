@@ -19,6 +19,39 @@ fn scope_refusal(method: &str, error: crate::child_scopes::ScopeError) -> Client
     )
 }
 
+impl crate::module::side_chat_releases::ReleaseClient for SubcRunnerClient {
+    async fn release_side_chat(&self, chat: &SessionRef) -> Result<(), ClientError> {
+        use cortexkit_role_llm_runner::{
+            capabilities::SESSION_RETENTION,
+            describe::RoleDescribe,
+            session_retention::{ReleaseReply, ReleaseRequest, ReleaseState},
+        };
+
+        // A previous describe cannot tell us whether the runner is still
+        // registered. Failure to reach it must not settle a pending release.
+        let describe: RoleDescribe = self
+            .call(chat, LLM_RUNNER_ROLE, ops::ROLE_DESCRIBE, &json!({}))
+            .await?;
+        if !describe.declares(SESSION_RETENTION) {
+            return Ok(());
+        }
+        // The daemon attests the same module principal that made the first
+        // send. The chat's billing scope can already have ended.
+        let reply: ReleaseReply = self
+            .call(
+                chat,
+                LLM_RUNNER_ROLE,
+                ops::SESSION_RELEASE,
+                &ReleaseRequest::new(),
+            )
+            .await?;
+        match reply.state {
+            ReleaseState::Pending | ReleaseState::Deleted | ReleaseState::Absent => Ok(()),
+            _ => Err(ClientError::new("runner returned an unknown release state")),
+        }
+    }
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn the_unscoped_observer_cannot_dispatch_a_send() {

@@ -3299,6 +3299,7 @@ async fn periodic_attribution_commit_wakes_obey_owner_backoff_during_an_outage()
     let attribution = Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     };
     let publisher = AttributionEvents::over(bus);
     tokio::time::pause();
