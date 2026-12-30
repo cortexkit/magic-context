@@ -723,6 +723,7 @@ async fn run_inner<C: RunnerClient + Router>(
                             follow,
                             &mut recovered_usage,
                             fence.as_ref(),
+                            job.attribution.as_ref(),
                         )
                         .await
                     {

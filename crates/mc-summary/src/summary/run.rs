@@ -2522,7 +2522,7 @@ impl ObservedSend {
         deadline: Instant,
         usage: &mut Option<StepUsage>,
     ) -> Option<Result<Ended, SummaryError>> {
-        self.withdraw_queued_guarded(client, child, deadline, usage, None)
+        self.withdraw_queued_guarded(client, child, deadline, usage, None, None)
             .await
     }
 
@@ -2533,6 +2533,7 @@ impl ObservedSend {
         deadline: Instant,
         usage: &mut Option<StepUsage>,
         fence: Option<&SendFence<'_>>,
+        attribution: Option<&crate::attribution::Attribution<'_>>,
     ) -> Option<Result<Ended, SummaryError>> {
         let request = self.queued_request.take()?;
         let submission = self.submission_id.as_deref()?;
@@ -2545,6 +2546,7 @@ impl ObservedSend {
             deadline,
             &mut self.replayed_after_retract,
             fence,
+            attribution,
         )
         .await
         {
@@ -2578,6 +2580,7 @@ impl ObservedSend {
                 .map_err(|error| error.into_summary(SendKind::Dream)),
             ),
             Retraction::OutcomeUnknown(error) => Some(Err(SummaryError::OutcomeUnknown(error))),
+            Retraction::InputDeleted => Some(Err(SummaryError::InputDeleted)),
             Retraction::StartedWithoutId | Retraction::Refused | Retraction::Unconfirmed => None,
         }
     }
@@ -3163,6 +3166,7 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                     QueuedExit::Refused(_) | QueuedExit::PlacementRefused(_)
                 ),
                 fence.as_ref(),
+                how.attribution.as_ref(),
             )
             .await;
             if let Some(observed) = reported.as_deref_mut() {
@@ -3597,6 +3601,7 @@ async fn queued_timeout<C: RunnerClient>(
     replayed: &mut bool,
     refused: bool,
     fence: Option<&SendFence<'_>>,
+    attribution: Option<&crate::attribution::Attribution<'_>>,
 ) -> Result<String, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
@@ -3619,6 +3624,7 @@ async fn queued_timeout<C: RunnerClient>(
             follow,
             replayed,
             fence,
+            attribution,
         )
         .await
         {
@@ -3656,6 +3662,7 @@ async fn queued_timeout<C: RunnerClient>(
             }
             Retraction::Refused => outcome = Outcome::Refused,
             Retraction::Unconfirmed => {}
+            Retraction::InputDeleted => return Err(SummaryError::InputDeleted),
         }
         if stop.is_none() && !refused {
             tracing::warn!(target: "mc_module::summary::run",
@@ -3680,6 +3687,7 @@ enum Retraction {
     OutcomeUnknown(String),
     Refused,
     Unconfirmed,
+    InputDeleted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3692,6 +3700,7 @@ async fn retract_queued<C: RunnerClient>(
     deadline: Instant,
     replayed: &mut bool,
     fence: Option<&SendFence<'_>>,
+    attribution: Option<&crate::attribution::Attribution<'_>>,
 ) -> Retraction {
     match timeout_at(
         retract_deadline,
@@ -3703,6 +3712,8 @@ async fn retract_queued<C: RunnerClient>(
         Ok(Ok(ChildRetract::NotPending)) => Retraction::Refused,
         Ok(Err(error)) if !error.outcome_unknown => Retraction::Refused,
         Ok(Ok(ChildRetract::AlreadyStarted)) => {
+            let input_deleted =
+                || attribution.filter(|attribution| !attribution.permits_send(&child.session));
             let reply = timeout_at(deadline, async {
                 if Instant::now() >= deadline {
                     return Err(ClientError::new(TIMED_OUT));
@@ -3715,6 +3726,9 @@ async fn retract_queued<C: RunnerClient>(
                     // This withdrawal proves the send already started. Replay
                     // its exact body once on older runners to discover the ID.
                     None if !*replayed && Instant::now() < deadline => {
+                        if input_deleted().is_some() {
+                            return Err(ClientError::new("side chat input was deleted"));
+                        }
                         *replayed = true;
                         if let Some(fence) = fence {
                             client
@@ -3728,6 +3742,10 @@ async fn retract_queued<C: RunnerClient>(
                 }
             })
             .await;
+            if let Some(attribution) = input_deleted() {
+                attribution.release_after_deletion(&child.session);
+                return Retraction::InputDeleted;
+            }
             match reply {
                 Ok(Ok(reply)) => {
                     if let Some(why) = NotDelivered::of(&reply) {

@@ -381,12 +381,71 @@ async fn a_withdrawal_race_does_not_replay_a_send_after_its_authority_ends() {
     assert!(parked.is_err());
     admitted.store(false, Ordering::SeqCst);
     let result = observed
-        .withdraw_queued_guarded(&runner, &child, how.deadline, &mut None, Some(&fence))
+        .withdraw_queued_guarded(&runner, &child, how.deadline, &mut None, Some(&fence), None)
         .await;
 
     assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
     assert_eq!(runner.sent_bodies.lock().unwrap().len(), 1);
     assert!(result.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_does_not_replay_a_send_with_deleted_input() {
+    use crate::attribution::{Attribution, Purpose};
+    use mc_db::side_chats::{self, Fence, Scope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let scope = Scope::Project("pj-deleted");
+    let deletion_fence = db
+        .with_connection(|conn| Fence::capture(conn, &[scope]))
+        .unwrap();
+    let purpose = Purpose::dream("task", Some("pj-deleted"));
+    let runner = withdrawal_race();
+    let model = ModelRef::new("test", "model");
+    let mut how = how(&model, Instant::now() + Duration::from_secs(5));
+    let attribution = Attribution {
+        db: &db,
+        purpose: &purpose,
+        deletion_fence: Some(&deletion_fence),
+    };
+    how.attribution = Some(attribution);
+    let mut child = child();
+    child.session.session = "mc-dream:deleted:0.0".into();
+    let mut observed = ObservedSend::for_keeper(None);
+    let parked = timeout_at(
+        Instant::now() + Duration::from_millis(100),
+        send_and_wait_recorded(
+            &runner,
+            &child,
+            "send",
+            "prompt",
+            &how,
+            &mut None,
+            &mut observed,
+        ),
+    )
+    .await;
+    assert!(parked.is_err());
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(&tx, &[scope], crate::memory_writes::now_ms()).unwrap();
+        tx.commit().unwrap();
+    });
+    let result = observed
+        .withdraw_queued_guarded(
+            &runner,
+            &child,
+            how.deadline,
+            &mut None,
+            None,
+            Some(&attribution),
+        )
+        .await;
+    assert!(matches!(result, Some(Err(SummaryError::InputDeleted))));
+    assert_eq!(*runner.withdrawn.lock().unwrap(), ["queued-1"]);
+    assert_eq!(runner.sent_bodies.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

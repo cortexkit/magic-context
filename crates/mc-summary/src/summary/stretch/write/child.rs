@@ -40,7 +40,7 @@ pub struct Text {
     pub forms: Forms,
     pub form_tokens: [Option<u64>; 4],
     pub model: String,
-    pub child: Option<SessionRef>,
+    pub child: Option<Box<SessionRef>>,
 }
 
 #[derive(Debug)]
@@ -502,7 +502,7 @@ async fn write<C: RunnerClient + Router>(
                     forms,
                     form_tokens,
                     model: route,
-                    child: Some(child.session.clone()),
+                    child: Some(Box::new(child.session.clone())),
                 });
             }
             Err(end) => {
