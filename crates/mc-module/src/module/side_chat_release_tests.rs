@@ -55,7 +55,10 @@ async fn refused_unreachable_and_unsupported_releases_retry_after_reopening_the_
         let (child, now) = queue(&db);
         let refused = Runner::new(Err(error));
         drain(&db, &refused, || now).await.unwrap();
-        assert_eq!(*refused.called.lock().unwrap(), [child.clone()]);
+        assert_eq!(
+            refused.called.lock().unwrap().as_slice(),
+            std::slice::from_ref(&child)
+        );
         assert!(db
             .with_connection(|conn| side_chats::due(conn, now, 10))
             .unwrap()
@@ -83,7 +86,10 @@ async fn retries_switch_to_daily_after_nine_days_and_stop_at_ninety() {
     drain(&db, &runner, || now + FAST_MS + DAY_MS - 1)
         .await
         .unwrap();
-    assert_eq!(runner.called.lock().unwrap().as_slice(), [child.clone()]);
+    assert_eq!(
+        runner.called.lock().unwrap().as_slice(),
+        std::slice::from_ref(&child)
+    );
     drain(&db, &runner, || now + FAST_MS + DAY_MS)
         .await
         .unwrap();

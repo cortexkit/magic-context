@@ -134,7 +134,7 @@ async fn side_chat_release_obeys_the_runner_capability_and_terminal_states() {
     use crate::module::side_chat_releases::ReleaseClient;
 
     let session = SessionRef::new("test-runner", "test-harness", "mc-dream:test:0.0");
-    let mut wire = RouteWire::start().await;
+    let wire = RouteWire::start().await;
     let client = wire.client();
     let (result, _, calls) = wire.observe(client.release_side_chat(&session)).await;
     result.unwrap();
@@ -152,6 +152,7 @@ async fn side_chat_release_obeys_the_runner_capability_and_terminal_states() {
             false,
         ),
     ] {
+        let mut wire = RouteWire::start().await;
         wire.release_reply = Some(reply);
         let client = wire.client();
         let (result, _, calls) = wire.observe(client.release_side_chat(&session)).await;
