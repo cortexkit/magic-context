@@ -428,6 +428,23 @@ fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
 }
 
 #[test]
+fn a_store_behind_a_link_is_not_checked_and_not_called_unreadable() {
+    let f = Fixture::healthy();
+    let other_disk = f.home.path().join("other-disk");
+    fs::create_dir(&other_disk).unwrap();
+    for db in [CONTEXT_DB, SESSION_DB] {
+        fs::rename(f.data.join(db), other_disk.join(db)).unwrap();
+        symlink(other_disk.join(db), f.data.join(db)).unwrap();
+    }
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = check_at(f.home.path(), &Budget::new(mode, Instant::now), NOW);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let evidence = expect(&findings, INCOMPLETE_ID, Severity::Info);
+        assert_eq!(evidence["stores_open_failed_count"], 2);
+    }
+}
+
+#[test]
 fn an_empty_context_store_is_unreadable_only_beside_saved_chats() {
     let f = Fixture::healthy();
     fs::write(f.data.join(CONTEXT_DB), b"").unwrap();

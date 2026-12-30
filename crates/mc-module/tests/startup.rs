@@ -568,6 +568,18 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     assert_startup_refused(root.path(), &context, "already exists");
 }
 
+#[test]
+fn startup_takes_a_store_that_another_program_holds_for_busy_not_for_damaged() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&context).unwrap());
+    let other = rusqlite::Connection::open(&context).unwrap();
+    other
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    assert_startup_refused(root.path(), &context, "database is locked");
+}
+
 /// A file size limit of zero stands in for a full disk: SQLite fails at the
 /// same write, and files can still be removed.
 #[cfg(unix)]

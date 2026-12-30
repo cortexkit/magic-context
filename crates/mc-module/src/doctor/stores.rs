@@ -93,8 +93,7 @@ pub(super) fn check_with_open(
     let inspect_sessions = matches!(&sessions_header, Ok(Some(found)) if *found >= supported)
         || (budget.is_full() && matches!(&sessions_header, Ok(Some(_))));
     match sessions_header {
-        #[cfg(windows)]
-        Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
+        Err(error) if super::files::is_link_error(&error) => scan.lookup_failed += 1,
         Err(_) => sessions_unreadable = true,
         _ => (),
     }
@@ -166,8 +165,7 @@ pub(super) fn check_with_open(
             // header can still be checked without opening a SQLite connection.
             let context_header = header(data, CONTEXT_DB);
             let inspect_context = match context_header {
-                #[cfg(windows)]
-                Err(error) if super::files::is_reparse_error(&error) => {
+                Err(error) if super::files::is_link_error(&error) => {
                     scan.lookup_failed += 1;
                     false
                 }
@@ -304,8 +302,7 @@ fn read_closed_store(
                     }
                 }
             }
-            #[cfg(windows)]
-            Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
+            Err(error) if super::files::is_link_error(&error) => scan.lookup_failed += 1,
             Err(_) => return false,
             _ => (),
         }
@@ -971,7 +968,7 @@ fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalErro
 #[cfg(windows)]
 fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalError> {
     data.journal_file(path).map_err(|error| {
-        if super::files::is_reparse_error(&error) {
+        if super::files::is_link_error(&error) {
             JournalError::ReparsePoint
         } else {
             JournalError::Unreadable
