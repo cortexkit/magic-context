@@ -444,6 +444,7 @@ fn the_input_follows_its_frame_line_for_line() {
     };
     let candidate = |id: i64, session: &str, proposed: Option<&str>, content: &str| Candidate {
         id,
+        revision: 1,
         content: content.into(),
         proposed: proposed.map(str::to_owned),
         session: session.into(),
@@ -739,6 +740,7 @@ fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_bu
     };
     let candidate = |id: i64, content: &str| Candidate {
         id,
+        revision: 1,
         content: content.into(),
         proposed: None,
         session: "s".into(),

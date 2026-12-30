@@ -188,6 +188,7 @@ pub(crate) fn live_memories(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub id: i64,
+    pub revision: i64,
     pub content: String,
     /// The user category tag the summarizer filed it under. Observations
     /// moved from the 0.49 plugin have none.
@@ -217,7 +218,7 @@ fn pending_candidates_as(
     let chain = reader.map(crate::memory_profile::visibility::Reader::sql_arg);
     let binds: [&dyn rusqlite::ToSql; 2] = [&cutoff, &chain];
     conn.prepare(&format!(
-        "SELECT id, content, proposed_category, session_id FROM memory_observations
+        "SELECT id, content, proposed_category, session_id, revision FROM memory_observations
           WHERE consumed_at IS NULL AND created_at >= ?1 AND NOT {} {visibility}
           ORDER BY created_at, id",
         mc_db::closed_chats::closed_sql("memory_observations.session_id")
@@ -228,6 +229,7 @@ fn pending_candidates_as(
             content: row.get(1)?,
             proposed: row.get(2)?,
             session: row.get(3)?,
+            revision: row.get(4)?,
         })
     })?
     .collect()
@@ -724,6 +726,10 @@ impl ReviewUserMemories {
                 .map(|memory| memory.id)
                 .collect(),
             candidates: candidates.iter().map(|candidate| candidate.id).collect(),
+            candidate_revisions: candidates
+                .iter()
+                .map(|candidate| (candidate.id, candidate.revision))
+                .collect(),
             categories: categories(profile, context.declaration),
             threshold,
             origin: Some(OriginProfile {
@@ -788,6 +794,7 @@ pub(crate) struct ReviewBatch {
     pub(crate) unsorted: Vec<i64>,
     /// Each observation the message shows.
     pub(crate) candidates: Vec<i64>,
+    candidate_revisions: HashMap<i64, i64>,
     /// The categories a change may file a memory under.
     categories: Vec<Category>,
     /// How many observations a promotion needs.
@@ -823,19 +830,21 @@ impl Batch for ReviewBatch {
 /// An observation as a batch finds it when it writes.
 struct Observed {
     pending: bool,
+    revision: i64,
     session: String,
     project: Option<String>,
 }
 
 fn observed(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Observed>> {
     tx.query_row(
-        "SELECT consumed_at IS NULL, session_id, project_id FROM memory_observations WHERE id = ?1",
+        "SELECT consumed_at IS NULL, session_id, project_id, revision FROM memory_observations WHERE id = ?1",
         params![id],
         |row| {
             Ok(Observed {
                 pending: row.get(0)?,
                 session: row.get(1)?,
                 project: row.get(2)?,
+                revision: row.get(3)?,
             })
         },
     )
@@ -965,8 +974,11 @@ impl ReviewBatch {
         // takes any out of review: one observation may back two promotions,
         // one per category.
         let mut observations = HashMap::new();
+        let shared = mc_db::shared_changes::installed(tx)?;
         for id in &self.candidates {
-            if let Some(found) = observed(tx, *id)? {
+            if let Some(found) = observed(tx, *id)?.filter(|found| {
+                !shared || self.candidate_revisions.get(id) == Some(&found.revision)
+            }) {
                 observations.insert(*id, found);
             }
         }

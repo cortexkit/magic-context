@@ -74,6 +74,7 @@ pub(crate) struct Primer {
     pub sources: Vec<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub revision: i64,
 }
 
 fn vector(blob: Option<Vec<u8>>) -> Option<Vec<f32>> {
@@ -111,7 +112,7 @@ fn ids_of(json: Option<String>) -> Vec<i64> {
 
 const PRIMER_COLUMNS: &str = "id, project_path, question, question_embedding,
     question_embedding_model_id, answer, total_support, last_observed_at, answer_refreshed_at,
-    source_candidate_ids, created_at, updated_at";
+    source_candidate_ids, created_at, updated_at, revision";
 
 fn primer(row: &rusqlite::Row<'_>) -> rusqlite::Result<Primer> {
     Ok(Primer {
@@ -127,6 +128,7 @@ fn primer(row: &rusqlite::Row<'_>) -> rusqlite::Result<Primer> {
         sources: ids_of(row.get(9)?),
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        revision: row.get(12)?,
     })
 }
 

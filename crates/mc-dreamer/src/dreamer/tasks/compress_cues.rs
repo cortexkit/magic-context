@@ -248,6 +248,7 @@ fn fallback_cue(memory: &Sent, last_try: &str, budget: Budget) -> Option<String>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Memory {
     pub id: i64,
+    pub revision: i64,
     /// The tag it was written under (`origin_category`).
     pub category: String,
     pub content: String,
@@ -293,7 +294,7 @@ fn pack_memories(
 ) -> rusqlite::Result<Vec<Memory>> {
     conn.prepare(&format!(
         "SELECT id, origin_category, content, importance, mural_cue, mural_cue_hash,
-                mural_cue_rejection_count
+                mural_cue_rejection_count, revision
            FROM memories
            WHERE level = 'project' AND owner_id = :project AND {LIVE_MEMORY}
               AND category IN (SELECT value FROM json_each(:categories))
@@ -311,6 +312,7 @@ fn pack_memories(
                 cue: row.get(4)?,
                 cue_hash: row.get(5)?,
                 rejections: row.get(6)?,
+                revision: row.get(7)?,
             })
         },
     )?
@@ -483,6 +485,7 @@ impl CompressCues {
                         .iter()
                         .map(|memory| Sent {
                             id: memory.id,
+                            revision: memory.revision,
                             importance: memory.importance,
                             hash: content_hash(&memory.content),
                             content: memory.content.clone(),
@@ -512,6 +515,7 @@ impl Task for CompressCues {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Sent {
     pub id: i64,
+    pub revision: i64,
     /// The importance the model was shown, which sets the cue's budget.
     pub importance: Option<i64>,
     pub content: String,
@@ -682,6 +686,7 @@ impl Batch for CompressCuesBatch {
 /// A memory row as a batch finds it when it writes.
 struct Current {
     live: bool,
+    revision: i64,
     content: String,
     cue: Option<String>,
     cue_hash: Option<String>,
@@ -697,7 +702,7 @@ fn current(
     tx.query_row(
         &format!(
             "SELECT level = 'project' AND owner_id = :project AND {LIVE_MEMORY},
-                    content, mural_cue, mural_cue_hash, mural_cue_rejection_count
+                    content, mural_cue, mural_cue_hash, mural_cue_rejection_count, revision
                FROM memories WHERE id = :id"
         ),
         named_params! {":id": id, ":project": project, ":now": now},
@@ -708,6 +713,7 @@ fn current(
                 cue: row.get(2)?,
                 cue_hash: row.get(3)?,
                 rejections: row.get(4)?,
+                revision: row.get(5)?,
             })
         },
     )
@@ -743,6 +749,7 @@ impl CompressCuesBatch {
         unanswered: &[i64],
     ) -> rusqlite::Result<(Applied, Vec<CueWrite>)> {
         let now = now_ms();
+        let shared = mc_db::shared_changes::installed(tx)?;
         let mut applied = Applied {
             proposed: proposals.len(),
             ..Applied::default()
@@ -762,7 +769,9 @@ impl CompressCuesBatch {
             };
             // A cue made from older text would describe a memory that no
             // longer says it.
-            if content_hash(&current.content) != sent.hash {
+            if (shared && current.revision != sent.revision)
+                || content_hash(&current.content) != sent.hash
+            {
                 applied.dropped.push(
                     Kind::Changed.reason(format!("memory {id} changed after the batch read it")),
                 );
@@ -823,7 +832,10 @@ impl CompressCuesBatch {
                 .as_deref()
                 .is_some_and(|cue| cue != LEGACY_PLACEHOLDER)
                 && current.cue_hash.as_deref() == Some(sent.hash.as_str());
-            if has_cue || content_hash(&current.content) != sent.hash {
+            if has_cue
+                || (shared && current.revision != sent.revision)
+                || content_hash(&current.content) != sent.hash
+            {
                 continue;
             }
             let (tries, written) = self.count_try(tx, sent, &current, "", now)?;

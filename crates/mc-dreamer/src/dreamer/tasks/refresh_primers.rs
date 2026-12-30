@@ -515,15 +515,19 @@ impl RefreshBatch {
             );
             return Ok(applied);
         }
+        let shared = mc_db::shared_changes::installed(tx)?;
         let changed = tx.execute(
             "UPDATE primers SET answer = ?2, answer_refreshed_at = ?3, updated_at = ?3
-              WHERE id = ?1 AND status = 'active' AND updated_at = ?4 AND answer = ?5",
+              WHERE id = ?1 AND status = 'active' AND updated_at = ?4 AND answer = ?5
+                AND (NOT ?7 OR revision = ?6)",
             params![
                 self.primer.id,
                 answer,
                 now,
                 self.primer.updated_at,
-                self.primer.answer
+                self.primer.answer,
+                self.primer.revision,
+                shared,
             ],
         )?;
         if changed == 1 {

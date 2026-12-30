@@ -42,6 +42,7 @@ fn primer(id: i64, sources: &[i64]) -> Primer {
         sources: sources.to_vec(),
         created_at: JAN_1,
         updated_at: JAN_1,
+        revision: 1,
     }
 }
 

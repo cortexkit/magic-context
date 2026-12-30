@@ -377,6 +377,7 @@ fn memories_go_in_batches_of_forty_by_tag_then_newest_first() {
 fn the_input_follows_its_frame_line_for_line() {
     let memory = Memory {
         id: 1,
+        revision: 1,
         category: "CONSTRAINTS".into(),
         content: "Releases need two reviewers.".into(),
         importance: Some(75),
@@ -642,6 +643,7 @@ fn the_cue_checks_match_the_archived_vectors() {
 fn sent(id: i64, importance: Option<i64>, content: &str) -> Sent {
     Sent {
         id,
+        revision: 1,
         importance,
         content: content.into(),
         hash: content_hash(content),

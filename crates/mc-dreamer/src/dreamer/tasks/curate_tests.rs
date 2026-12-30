@@ -12,6 +12,63 @@ use crate::memory_writes::person::{self, OwnerRef, Target};
 const PROJECT: &str = "pj-curate";
 const RUN: i64 = 7;
 
+fn apply_newer_nightly_winner(store: &Store, id: i64) {
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::replica_writer::test_support::mark_sent(&tx);
+        mc_db::shared_changes::install(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    let writer = std::sync::Arc::new(ContextDb::open(&store.db.path).unwrap());
+    mc_db::shared_changes::test_support::apply_nightly_winner(
+        writer,
+        id,
+        42,
+        (
+            "files",
+            json!([{"file_path": "src/lib.rs", "verified_at": 0, "mapped_at": 1, "mapping_origin": "mapper"}]),
+        ),
+    );
+}
+
+#[test]
+fn curate_keeps_its_fresh_decision_when_a_child_only_winner_makes_another_stale() {
+    let store = fixture();
+    let batch = store.rules();
+    let before = store.memory(5);
+    apply_newer_nightly_winner(&store, 5);
+    assert_eq!(store.memory(5).revision, before.revision + 1);
+    let result = store.apply(&batch, &list("<archive id=\"5\" reason=\"one-off\" why=\"only one release\"/>\n<archive id=\"11\" reason=\"lesson\" why=\"a story with no rule\"/>"), RUN);
+    assert_eq!(result.applied, 1, "{:?}", result.dropped);
+    assert_eq!(store.memory(5).status, "active");
+    assert_eq!(store.memory(11).status, "archived");
+}
+
+#[test]
+fn curate_drops_a_whole_merge_when_a_winner_changed_one_source() {
+    let store = fixture();
+    let batch = store.rules();
+    let first = store.memory(1);
+    let second = store.memory(2);
+    apply_newer_nightly_winner(&store, 2);
+    let result = store.apply(&batch, &list("<merge ids=\"1,2\">Run `cargo fmt --all` in crates/mc-module before every commit.</merge>"), RUN);
+    assert_eq!(result.applied, 0);
+    assert_eq!(store.memory(1).revision, first.revision);
+    assert_eq!(store.memory(2).revision, second.revision + 1);
+    assert_eq!(store.memory(1).status, "active");
+    assert_eq!(store.memory(2).status, "active");
+    store.db.with_connection(|conn| {
+        let count = conn
+            .query_row(
+                "SELECT count(*) FROM memory_journal WHERE operation = 'curate_merge'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    });
+}
+
 /// A temporary store at the module's schema, and a project folder.
 struct Store {
     dir: tempfile::TempDir,

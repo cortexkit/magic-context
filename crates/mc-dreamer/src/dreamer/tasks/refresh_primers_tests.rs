@@ -23,6 +23,7 @@ fn primer(id: i64) -> Primer {
         sources: Vec::new(),
         created_at: 50,
         updated_at: 200,
+        revision: 1,
     }
 }
 
