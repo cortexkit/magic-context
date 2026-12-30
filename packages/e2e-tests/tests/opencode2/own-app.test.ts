@@ -76,6 +76,12 @@ test.each([
         });
         if (state === "moving") {
             expect(idle.data.outcome).toBe("interrupted");
+            await expect(
+                client.session.generate(
+                    { sessionID: session.id, prompt: "A side question during the move" },
+                    { signal: AbortSignal.timeout(30_000) },
+                ),
+            ).rejects.toThrow();
             expect(host.mock.requests()).toEqual([]);
         } else {
             const wire = JSON.stringify(host.mock.requests());

@@ -85,6 +85,11 @@ export async function setup(context: V2Context) {
                 await refuse(draft);
                 throw new V2ContextRefusal(message);
             });
+            // A side question skips the context hook as well. It fails alone,
+            // without interrupting the session it asks about.
+            await context.session.hook("generate", async () => {
+                throw new V2ContextRefusal(message);
+            });
         }
         return async () => {};
     }

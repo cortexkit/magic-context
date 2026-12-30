@@ -136,7 +136,11 @@ test.each([
     expect(registry.has("magic-context")).toBe(false);
     expect(existsSync(join(process.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"))).toBe(false);
     if (state === "moving" && compaction) {
-        expect([...hooks.keys()]).toEqual(["context", "compaction"]);
+        expect([...hooks.keys()]).toEqual(["context", "compaction", "generate"]);
+        await expect(hooks.get("generate")?.({ sessionID: "conversation" })).rejects.toThrow(
+            "Setup is moving your data",
+        );
+        expect(interrupt).not.toHaveBeenCalled();
         await hooks.get("context")?.({ sessionID: "conversation" });
         expect(interrupt).toHaveBeenCalledWith({ sessionID: "conversation" });
         const manualCompact = { sessionID: "conversation" };
