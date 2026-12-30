@@ -79,10 +79,12 @@ fn conversion_63000_rows_with_a_contending_writer() {
         });
         let begin_time = LAST_TRANSACTION.get();
         let mut longest = Duration::ZERO;
+        let mut longest_commit = Duration::ZERO;
         let mut batches = 0;
         loop {
             let progress = retry_busy(&mut retries, || convert(&f.db, 200));
             longest = longest.max(LAST_TRANSACTION.get());
+            longest_commit = longest_commit.max(LAST_COMMIT.get());
             batches += 1;
             thread::sleep(progress.pause);
             if progress.finished {
@@ -90,6 +92,7 @@ fn conversion_63000_rows_with_a_contending_writer() {
             }
         }
         assert!(retry_busy(&mut retries, || finish(&f.db)).is_some());
+        eprintln!("conversion: longest page commit {longest_commit:?}");
         (
             begin_time,
             LAST_TRANSACTION.get(),

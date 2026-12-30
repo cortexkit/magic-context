@@ -16,7 +16,7 @@ use crate::{
     context_migrations::{replica_schema as schema, shared_memories_127},
     schema_compat, shared_changes,
 };
-use shared_changes::{BatchBudget, ProjectEligibility, BATCH_ROWS};
+use shared_changes::{ProjectEligibility, BATCH_ROWS};
 
 use super::records;
 
@@ -30,6 +30,8 @@ const VERSION_PHASE: i64 = 3;
 const PROOF_START: i64 = 4;
 const PROOF_IDS: i64 = 7;
 const PROVED: i64 = 8;
+// Leave room for SQLite to commit the work, including any WAL checkpoint.
+const PAGE_WORK: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
@@ -42,6 +44,7 @@ pub struct Progress {
 #[cfg(test)]
 thread_local! {
     static LAST_TRANSACTION: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    static LAST_COMMIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 /// Stop legacy capture and commit the fence before any versions are built.
@@ -137,7 +140,7 @@ pub fn convert_with_policy(
     }
     let start = Instant::now();
     let finished = write(db, |tx| {
-        let budget = BatchBudget::start();
+        let deadline = Instant::now() + PAGE_WORK;
         let limit = limit.min(BATCH_ROWS);
         let (phase, after, end, next_seq) = tx.query_row(
             "SELECT phase, global_after, global_end, last_seq + 1 FROM shared_change_over",
@@ -152,7 +155,7 @@ pub fn convert_with_policy(
             },
         )?;
         if phase < VERSION_PHASE || (PROOF_START..PROOF_IDS).contains(&phase) {
-            identify_page(tx, phase, limit, &budget)?;
+            identify_page(tx, phase, limit, deadline)?;
             return Ok(false);
         }
         if phase == PROVED {
@@ -163,7 +166,7 @@ pub fn convert_with_policy(
         let (_, initial) = records::state_and_change(tx)?;
         let mut counter = initial;
         let mut last = None;
-        for (index, row) in rows.iter().enumerate() {
+        for row in &rows {
             if phase == VERSION_PHASE || !proof::covered_id(tx, row)? {
                 if phase == PROOF_IDS {
                     tracing::warn!(
@@ -174,7 +177,7 @@ pub fn convert_with_policy(
                 counter = convert_row(tx, row, next_seq, counter, fleet)?;
             }
             last = Some(&row.id);
-            if budget.full(index + 1) {
+            if Instant::now() >= deadline {
                 break;
             }
         }
@@ -205,7 +208,7 @@ fn identify_page(
     tx: &Transaction<'_>,
     phase: i64,
     limit: usize,
-    budget: &BatchBudget,
+    deadline: Instant,
 ) -> rusqlite::Result<()> {
     let slot = if phase >= PROOF_START {
         phase - PROOF_START
@@ -243,7 +246,7 @@ fn identify_page(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut last = None;
-    for (index, (id, global, known)) in locals.into_iter().enumerate() {
+    for (id, global, known) in locals {
         if !known {
             let global = match global {
                 Some(global) => global,
@@ -258,7 +261,7 @@ fn identify_page(
             .execute(params![table.kind, global, id])?;
         }
         last = Some(id);
-        if budget.full(index + 1) {
+        if Instant::now() >= deadline {
             break;
         }
     }
@@ -321,9 +324,15 @@ fn write<T>(
         #[cfg(test)]
         let start = std::time::Instant::now();
         let result = f(&tx)?;
+        #[cfg(test)]
+        let committing = std::time::Instant::now();
         tx.commit()?;
         #[cfg(test)]
-        LAST_TRANSACTION.set(start.elapsed());
+        {
+            let end = std::time::Instant::now();
+            LAST_TRANSACTION.set(end.duration_since(start));
+            LAST_COMMIT.set(end.duration_since(committing));
+        }
         Ok(result)
     })
 }

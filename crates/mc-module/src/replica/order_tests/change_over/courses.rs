@@ -210,7 +210,18 @@ async fn generated_change_over_courses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "long conversion proof"]
 async fn two_thousand_change_over_courses() {
-    courses(100..2100).await;
+    let seeds = match std::env::var("MC_CHANGE_OVER_PROOF_SHARD") {
+        Ok(shard) => {
+            let shard: u64 = shard.parse().expect("proof shard must be 0 through 3");
+            assert!(shard < 4, "proof shard must be 0 through 3");
+            let start = 100 + 500 * shard;
+            start..start + 500
+        }
+        Err(std::env::VarError::NotPresent) => 100..2100,
+        Err(error) => panic!("invalid proof shard: {error}"),
+    };
+    eprintln!("change-over proof seeds: {seeds:?}");
+    courses(seeds).await;
 }
 
 async fn courses(seeds: std::ops::Range<u64>) {
