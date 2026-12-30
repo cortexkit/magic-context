@@ -142,14 +142,23 @@ pub(super) fn regular_file(parent: &OwnedFd, name: &OsStr) -> Result<Option<File
         Err(Errno::ENOENT) => return Ok(None),
         other => other?,
     };
-    if kind(&before) != SFlag::S_IFREG {
-        return Err(Errno::EINVAL);
+    match kind(&before) {
+        SFlag::S_IFREG => (),
+        // What the open below would say if the link came after the look.
+        SFlag::S_IFLNK => return Err(Errno::ELOOP),
+        _ => return Err(Errno::EINVAL),
     }
     let fd = openat(parent, name, CHILD_FLAGS, Mode::empty())?;
     if !same_entry(&before, &fstat(&fd)?) {
         return Err(Errno::EAGAIN);
     }
     Ok(Some(fd.into()))
+}
+
+/// The check doesn't follow links. An error about one says nothing about the
+/// file behind it, which the module may well be serving.
+pub(super) fn is_link_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(Errno::ELOOP as i32)
 }
 
 fn stat(parent: &OwnedFd, name: &OsStr) -> Result<FileStat, Errno> {

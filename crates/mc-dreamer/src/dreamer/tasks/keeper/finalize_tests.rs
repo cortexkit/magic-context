@@ -209,6 +209,103 @@ fn end(id: i64, confidence: u8, date: Option<NaiveDate>) -> Value {
 }
 
 #[test]
+fn saved_keeper_review_is_not_loaded_after_a_memory_it_saw_is_deleted() {
+    let f = Fixture::new();
+    let key = saved_review_with_deleted_evidence(&f);
+    delete_keeper_evidence(&f.db);
+    let f = f.reopen();
+    let loaded = atomic(&f.db, |tx| load(tx, &key, &policy(&|_| true))).unwrap();
+    assert!(
+        loaded.is_none(),
+        "do not load the saved verdict text on recovery"
+    );
+    assert_eq!(
+        f.scalar::<i64>("SELECT count(*) FROM keeper_verdicts", []),
+        0
+    );
+    assert_eq!(f.row(1).content, "A surviving architecture rule.");
+}
+
+const KEEPER_DELETED: &str = "The Zephyr pilot account is tied to the mint environment.";
+
+fn saved_review_with_deleted_evidence(f: &Fixture) -> Key {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_db::side_chats::{Fence, Scope};
+
+    f.memory(1, "swe:architecture", "A surviving architecture rule.");
+    f.memory(2, "swe:architecture", KEEPER_DELETED);
+    let key = f.start(87, &[text(1, "rewrite", 100, KEEPER_DELETED)]);
+    let scope = Scope::MemoryOwner {
+        level: "project",
+        id: PROJECT,
+    };
+    let fence =
+        f.db.with_connection(|conn| Fence::capture(conn, &[scope]))
+            .unwrap();
+    let purpose = Purpose::dream(crate::memory_categories::KEEPER_KIND, Some(PROJECT));
+    let child = SessionRef::new("runner", "mock", "mc-dream:keeper-87-0:0.0");
+    assert!(Attribution {
+        db: &f.db,
+        purpose: &purpose,
+        deletion_fence: Some(&fence)
+    }
+    .record(&child));
+    key
+}
+
+fn delete_keeper_evidence(db: &ContextDb) {
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            tx.execute("DELETE FROM memories WHERE content=?1", [KEEPER_DELETED])
+                .unwrap(),
+            1
+        );
+        mc_db::side_chats::deleted(
+            &tx,
+            &[mc_db::side_chats::Scope::MemoryOwner {
+                level: "project",
+                id: PROJECT,
+            }],
+            NOW,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+}
+
+#[test]
+fn an_already_loaded_keeper_verdict_cannot_copy_deleted_text_at_commit() {
+    let f = Fixture::new();
+    let key = saved_review_with_deleted_evidence(&f);
+    let policy = policy(&|_| true);
+    let StoredSession { logical, saved } = atomic(&f.db, |tx| load(tx, &key, &policy))
+        .unwrap()
+        .unwrap();
+    let verdicts = saved.iter().map(|(&id, row)| (id, &row.verdict)).collect();
+    let groups = merge::groups(&verdicts);
+    assert_eq!(groups.len(), 1);
+    delete_keeper_evidence(&f.db);
+    let current = Lines::discover(&logical.folder, policy.branches).unwrap();
+    let batch = Batch {
+        key: &key,
+        logical: &logical,
+        group: &groups[0],
+        saved: &saved,
+        current: Some(&current),
+        policy: &policy,
+    };
+    let outcome = batch.transaction(&f.db, &mut |_, _| Ok(()), None).unwrap();
+    assert!(matches!(outcome, Outcome::Disabled));
+    assert_eq!(f.row(1).content, "A surviving architecture rule.");
+    assert_eq!(
+        f.scalar::<i64>("SELECT count(*) FROM keeper_receipts", []),
+        0
+    );
+}
+
+#[test]
 fn confidence_boundary_records_every_verdict_and_only_changes_write_history() {
     let f = Fixture::new();
     let mut verdicts = Vec::new();

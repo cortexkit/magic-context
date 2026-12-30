@@ -461,8 +461,11 @@ pub fn store_needed_version() -> u32 {
         .map_or(8, |migration| migration.step.version)
 }
 
-pub(crate) fn serving_compatibility(conn: &Connection, found: u32) -> Compatibility {
-    schema_compat::compare(
+pub(crate) fn serving_compatibility(
+    conn: &Connection,
+    found: u32,
+) -> rusqlite::Result<Compatibility> {
+    schema_compat::compare_for_start(
         conn,
         schema_compat::SESSIONS,
         i64::from(found),
@@ -869,6 +872,22 @@ impl SessionsOpen {
         Self::read(path, false).map(Some)
     }
 
+    /// Whether the file holds a chat. A file from before its first start has
+    /// finished has no table of them yet.
+    pub(crate) fn has_chats(&self) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions')",
+            [],
+            |row| row.get(0),
+        ).and_then(|table: bool| {
+            if !table {
+                return Ok(false);
+            }
+            self.connection
+                .query_row("SELECT EXISTS (SELECT 1 FROM sessions)", [], |row| row.get(0))
+        })
+    }
+
     fn read(path: &Path, create: bool) -> Result<Self, StartupError> {
         let lease = open_store_lock(path, &store_lock_path(path)?, false, create)?;
         let connection = if create {
@@ -880,6 +899,7 @@ impl SessionsOpen {
             )
         }
         .map_err(sessions_error(path))?;
+        crate::sqlite_checkpoint::keep_found_log(&connection).map_err(sessions_error(path))?;
         #[cfg(test)]
         let connection =
             crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
@@ -901,13 +921,22 @@ impl SessionsOpen {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_for_start(
+        let store = Self::open_for_start(
             path,
             SessionsOpen::existing(path).map_err(|error| error.to_string())?,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
+    /// The store turned out to be usable. Until then a log that was there
+    /// before stays as it is, see [`crate::sqlite_checkpoint::keep_found_log`].
+    pub(crate) fn opened_for_good(&self) -> rusqlite::Result<()> {
+        crate::sqlite_checkpoint::merge_log_at_close(&self.lock())
+    }
+
+    /// The start calls [`Self::opened_for_good`] when it has read what it needs.
     pub(crate) fn open_for_start(
         path: &Path,
         prepared: Option<SessionsOpen>,
@@ -919,7 +948,9 @@ impl Store {
         // A retry can open a destination that already holds kept chats, and
         // an old store may be opened in its private migration copy. Preserve
         // the runner's decisions in both; ordinary starts still prune them.
-        Self::open_for_restore_typed(path).map_err(|error| error.to_string())
+        let store = Self::open_for_restore_typed(path).map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
     pub(crate) fn open_for_restore_typed(path: &Path) -> Result<Self, StartupError> {

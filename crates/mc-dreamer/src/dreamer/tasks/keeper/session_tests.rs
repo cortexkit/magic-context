@@ -114,6 +114,116 @@ fn retire(id: i64, kind: &str, reference: &str) -> Value {
 }
 
 #[tokio::test]
+async fn keeper_tools_cannot_save_a_verdict_that_quotes_deleted_input() {
+    use mc_db::side_chats::{self, Fence, Scope};
+    const DELETED: &str = "The Zephyr pilot account is tied to the mint environment.";
+    let scratch = tempfile::tempdir().unwrap();
+    let pass = pass(scratch.path(), false).await;
+    let db = store(scratch.path());
+    memory(
+        &db,
+        1,
+        "project",
+        &pass.project,
+        "Current architecture rule.",
+    );
+    memory(&db, 2, "project", &pass.project, DELETED);
+    let plan = reserve(
+        &db,
+        "delete-before-submit",
+        &pass.project,
+        &pass.folder,
+        day(10),
+        [1, 2],
+    )
+    .unwrap()
+    .remove(0);
+    let mut verdict = retire(1, "file", "main/same.txt");
+    verdict["note"] = json!(DELETED);
+    let mut client = client(
+        &["p/a"],
+        &[Ends::KeeperTools(
+            vec![submit(verdict)],
+            Box::new(Ends::Reply("done")),
+        )],
+    );
+    client.keeper_tool = Some(|bytes, target, route| {
+        Box::pin(async move {
+            let call: Value = serde_json::from_slice(bytes).unwrap();
+            let answer = target
+                .tool(
+                    &route.session,
+                    call["name"].as_str().unwrap(),
+                    call["arguments"].clone(),
+                    None,
+                )
+                .await;
+            Ok(serde_json::to_vec(&answer).unwrap())
+        })
+    });
+    let mut options = options();
+    let scope = Scope::MemoryOwner {
+        level: "project",
+        id: &pass.project,
+    };
+    options.deletion_fence = Some(
+        db.with_connection(|conn| Fence::capture(conn, &[scope]))
+            .unwrap(),
+    );
+    let project = pass.project.clone();
+    let deleting = Arc::clone(&db);
+    client.before_child_result = Some(Box::new(move |_| {
+        deleting.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                tx.execute("DELETE FROM memories WHERE content=?1", [DELETED])
+                    .unwrap(),
+                1
+            );
+            side_chats::deleted(
+                &tx,
+                &[Scope::MemoryOwner {
+                    level: "project",
+                    id: &project,
+                }],
+                crate::memory_writes::now_ms(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        })
+    }));
+    let end = run_session(&client, db.clone(), pass, plan.key, &AFT, options)
+        .await
+        .unwrap();
+    assert!(end.started, "{:?}", end.result);
+    assert!(client.sends.lock().unwrap()[0]
+        .1
+        .prompt
+        .as_deref()
+        .unwrap()
+        .contains(DELETED));
+    let replies = client.lab_tool_results.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(
+        replies[0]["Err"]
+            .as_str()
+            .is_some_and(|text| text.contains("Nothing was saved.")
+                && text.contains("the keeper's input was deleted")),
+        "{replies:?}"
+    );
+    db.with_connection(|conn| {
+        let saved: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM keeper_verdicts WHERE instr(verdict_json,?1) > 0",
+                [DELETED],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, 0);
+    });
+}
+
+#[tokio::test]
 async fn keeper_does_not_show_or_charge_a_newly_protected_planned_memory() {
     let scratch = tempfile::tempdir().unwrap();
     let root = canonicalize_for_git(scratch.path()).unwrap();

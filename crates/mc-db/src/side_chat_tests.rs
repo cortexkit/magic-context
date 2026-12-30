@@ -159,6 +159,77 @@ fn chat_own_session_cannot_be_requeued_as_its_side_chat() {
 }
 
 #[test]
+fn independent_memory_results_ignore_only_the_memory_owner_generation() {
+    let (_dir, db) = fixture();
+    db.with_connection(|conn| {
+        let owner = Scope::MemoryOwner {
+            level: "project",
+            id: "p1",
+        };
+        let project = Scope::Project("p1");
+        let selected = Fence::capture(conn, &[owner, project]).unwrap();
+        release_for(conn, &[owner]);
+        assert!(selected.permits(conn, true).unwrap());
+        assert!(!selected.permits(conn, false).unwrap());
+        release_for(conn, &[project]);
+        assert!(!selected.permits(conn, true).unwrap());
+    });
+}
+
+#[test]
+fn deletion_invalidates_a_legacy_send_even_after_its_release_has_settled() {
+    let (_dir, db) = fixture();
+    db.with_connection(|conn| {
+        let child = "a:mc-summary:turn";
+        assert!(Fence::stored(conn, child).unwrap().is_none());
+        assert_eq!(
+            release_for(
+                conn,
+                &[Scope::Chat {
+                    harness: "human",
+                    session: "a"
+                }]
+            ),
+            [child]
+        );
+        let release = due(conn, NOW, 1).unwrap().pop().unwrap();
+        assert!(settled(conn, &release).unwrap());
+        let recovered = Fence::stored(conn, child)
+            .unwrap()
+            .expect("the old send must be marked stale");
+        assert!(!recovered.permits(conn, false).unwrap());
+        assert!(Fence::stored(conn, "b:mc-check:fact").unwrap().is_none());
+    });
+}
+
+#[test]
+fn erasing_a_chat_does_not_release_the_children_of_same_named_chat_on_another_harness() {
+    let (_dir, db) = fixture();
+    db.with_connection(|conn| {
+        fact(
+            conn,
+            "a:mc-summary:other-harness",
+            Some("p1"),
+            Some(("other-harness", "a")),
+            NOW,
+        );
+        assert_eq!(
+            release_for(
+                conn,
+                &[Scope::Chat {
+                    harness: "human",
+                    session: "a"
+                }]
+            ),
+            ["a:mc-summary:turn"]
+        );
+        assert!(Fence::stored(conn, "a:mc-summary:other-harness")
+            .unwrap()
+            .is_none());
+    });
+}
+
+#[test]
 fn a_late_send_outlives_an_earlier_release_attempt() {
     let (_dir, db) = fixture();
     db.with_connection(|conn| {

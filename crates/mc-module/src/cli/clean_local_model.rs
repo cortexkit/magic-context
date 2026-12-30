@@ -97,13 +97,11 @@ impl Outcome {
 }
 
 pub fn run(args: &Args) -> Result<Outcome, String> {
-    let store = mc_module::storage_paths::old_context_db_path()?;
-    let folder = store
-        .parent()
-        .ok_or_else(|| "the old plugin's folder has no path".to_owned())?;
+    let folder = mc_module::storage_paths::old_plugin_dir()?;
     let failed = |error| format!("{}: {error}", folder.display());
-    let mut outcome = clean(folder, args.yes).map_err(failed)?;
-    outcome.database = database(&store).map_err(failed)?;
+    let mut outcome = clean(&folder, args.yes).map_err(failed)?;
+    outcome.database =
+        database(&folder.join(mc_module::storage_paths::PREVIOUS_CONTEXT_DB)).map_err(failed)?;
     Ok(outcome)
 }
 

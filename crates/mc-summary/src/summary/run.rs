@@ -1031,6 +1031,16 @@ impl SummaryError {
         matches!(self, Self::StoppedBeforeSend | Self::SessionStopped(_))
     }
 
+    /// A stopped wait can carry the real reason the summary ended. A
+    /// permanent deletion is not a request from the person to stop the chat.
+    pub fn input_deleted(&self) -> bool {
+        match self {
+            Self::InputDeleted => true,
+            Self::SessionStopped(error) => error.input_deleted(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn split_stop(self) -> (Self, bool) {
         match self {
             Self::SessionStopped(error) => (*error, true),

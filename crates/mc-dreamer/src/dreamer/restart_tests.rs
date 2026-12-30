@@ -214,6 +214,56 @@ fn restart_allows_only_tasks_with_a_durable_position() {
 }
 
 #[test]
+fn restart_leaves_an_interrupted_run_with_deleted_input_to_the_next_regular_slot() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_db::side_chats::{self, Fence, Scope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let owner = OwnerKey::project("pj-interrupted-delete");
+    let scope = Scope::MemoryOwner {
+        level: "project",
+        id: &owner.owner_id,
+    };
+    let (child, fence) = db.with_connection(|conn| {
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let run = claim(conn, &owner, CLASSIFY, CLASSIFY, START);
+        let name = store::runner_name(conn, &run.to_string()).unwrap();
+        (
+            SessionRef::new("runner", "mock", format!("mc-dream:{name}.0:0.0")),
+            Fence::capture(conn, &[scope]).unwrap(),
+        )
+    });
+    let purpose = Purpose::dream(CLASSIFY, Some(&owner.owner_id));
+    assert!(Attribution {
+        db: &db,
+        purpose: &purpose,
+        deletion_fence: Some(&fence)
+    }
+    .record(&child));
+    let now = crate::memory_writes::now_ms();
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(&tx, &[scope], now).unwrap();
+        tx.commit().unwrap();
+        let release = side_chats::due(conn, now, 1).unwrap().pop().unwrap();
+        assert!(side_chats::settled(conn, &release).unwrap());
+    });
+    drop(db);
+    let mut conn = Connection::open(path).unwrap();
+    let recovered = recover(&mut conn, now, dead).unwrap();
+    assert!(recovered.retries.is_empty());
+    assert_eq!(
+        slot(&conn, &owner, CLASSIFY),
+        cron::next_due(CRON, now.max(START)).unwrap()
+    );
+    assert_eq!(side_chats::due(&conn, now, 1).unwrap()[0].chat, child);
+}
+
+#[test]
 fn restart_two_retries_then_next_cron_starts_a_new_occurrence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");

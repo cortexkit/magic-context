@@ -1292,7 +1292,9 @@ impl Session {
             }
             _ => None,
         };
-        let session_stopped = result.as_ref().is_err_and(run::SummaryError::is_stopped);
+        let session_stopped = result
+            .as_ref()
+            .is_err_and(|error| error.is_stopped() && !error.input_deleted());
         if session_stopped && self.wrapup_attempt {
             self.stop_wrapup_retry();
         }
@@ -1336,7 +1338,7 @@ impl Session {
             through: self.summarized_through(),
         });
         let summarized = match result {
-            Err(run::SummaryError::InputDeleted) => {
+            Err(error) if error.input_deleted() => {
                 if let Some(reservation) = reservation {
                     self.drain.release(reservation);
                 }

@@ -392,7 +392,7 @@ mod tests {
             stand_in.report_damage(
                 Damage {
                     store,
-                    code: rusqlite::ffi::SQLITE_NOTADB,
+                    sign: damaged_store::Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB),
                 },
                 Default::default(),
             );
@@ -434,7 +434,7 @@ mod tests {
         stand_in.report_damage(
             Damage {
                 store: damaged_store::StoreFile::Context,
-                code: rusqlite::ffi::SQLITE_NOTADB,
+                sign: damaged_store::Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB),
             },
             (context, sessions),
         );
@@ -511,7 +511,7 @@ mod tests {
         stand_in.report_damage(
             Damage {
                 store: damaged_store::StoreFile::Context,
-                code: rusqlite::ffi::SQLITE_NOTADB,
+                sign: damaged_store::Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB),
             },
             Default::default(),
         );
@@ -525,7 +525,7 @@ mod tests {
             reply.refusals[0].reasons,
             [damaged_store::summary(Damage {
                 store: damaged_store::StoreFile::Context,
-                code: rusqlite::ffi::SQLITE_NOTADB
+                sign: damaged_store::Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB)
             })]
         );
         let mut applied = stand_in.config_apply(ConfigView::new(

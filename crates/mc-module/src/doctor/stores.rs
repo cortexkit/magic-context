@@ -28,6 +28,7 @@ pub(super) struct StoreScan {
     lookup_failed: u64,
     journal_bytes: Option<u64>,
     damage_incomplete: Vec<Evidence>,
+    pub(super) old_database_unreadable: bool,
 }
 
 impl StoreScan {
@@ -78,7 +79,10 @@ pub(super) fn check_with_open(
     findings: &mut Vec<Finding>,
     open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
 ) -> StoreScan {
-    let mut scan = StoreScan::default();
+    let mut scan = StoreScan {
+        old_database_unreadable: old_header_is_unreadable(data),
+        ..StoreScan::default()
+    };
     if scan.expired(budget) {
         return scan;
     }
@@ -93,12 +97,12 @@ pub(super) fn check_with_open(
     let inspect_sessions = matches!(&sessions_header, Ok(Some(found)) if *found >= supported)
         || (budget.is_full() && matches!(&sessions_header, Ok(Some(_))));
     match sessions_header {
-        #[cfg(windows)]
-        Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
+        Err(error) if super::files::is_link_error(&error) => scan.lookup_failed += 1,
         Err(_) => sessions_unreadable = true,
         _ => (),
     }
     let mut sessions_unknown = Vec::new();
+    let mut has_chats = false;
     if !scan.expired(budget) {
         let mut sessions = data.sidecars(SESSION_DB);
         if inspect_sessions
@@ -111,7 +115,7 @@ pub(super) fn check_with_open(
                 immutable,
                 |mut conn| {
                     let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-                    let status = crate::store::serving_compatibility(&conn, found);
+                    let status = crate::store::serving_compatibility(&conn, found)?;
                     match status {
                         Compatibility::AheadUsable => findings.push(ahead_usable(
                             "store.sessions.ahead_usable",
@@ -126,6 +130,11 @@ pub(super) fn check_with_open(
                         )),
                         _ => (),
                     }
+                    has_chats = conn
+                        .query_row("SELECT EXISTS (SELECT 1 FROM sessions)", [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap_or(false);
                     let normal = if status.can_serve() {
                         // Name unrecognized session tables that prevent cleanup of retired chats.
                         sessions_unknown =
@@ -160,12 +169,17 @@ pub(super) fn check_with_open(
             // header can still be checked without opening a SQLite connection.
             let context_header = header(data, CONTEXT_DB);
             let inspect_context = match context_header {
-                #[cfg(windows)]
-                Err(error) if super::files::is_reparse_error(&error) => {
+                Err(error) if super::files::is_link_error(&error) => {
                     scan.lookup_failed += 1;
                     false
                 }
                 Err(_) => {
+                    context_unreadable = true;
+                    false
+                }
+                // The start takes an empty `mc.db` for damaged when `sessions.db`
+                // holds a chat, and creates it again otherwise.
+                Ok(None) if has_chats && is_empty_file(data, CONTEXT_DB) => {
                     context_unreadable = true;
                     false
                 }
@@ -225,7 +239,16 @@ pub(super) fn check_with_open(
             unreadable,
         ));
     }
-    scan.damage_incomplete = damage::report(data, &sessions_damage, &context_damage, findings);
+    // Last, so that a big database of the plugin takes no time from the two
+    // that the module needs.
+    let old_damage = check_old_database(data, budget, &mut scan);
+    scan.damage_incomplete = damage::report(
+        data,
+        &sessions_damage,
+        &context_damage,
+        &old_damage,
+        findings,
+    );
     if !in_use.is_empty() {
         findings.push(finding(
             "store.in_use",
@@ -269,6 +292,27 @@ pub(super) fn check_with_open(
     scan
 }
 
+/// The import reads the plugin's tables, so damage behind a good header stops
+/// it too. Only the full check has the time to look for that.
+fn check_old_database(data: &DataDir, budget: &Budget, scan: &mut StoreScan) -> StoreDamage {
+    const OLD: &str = crate::storage_paths::PREVIOUS_CONTEXT_DB;
+    let mut damage = StoreDamage::default();
+    if budget.is_full() && matches!(header(data, OLD), Ok(Some(_))) {
+        let mut sidecars = data.sidecars(OLD);
+        read_closed_store(
+            data,
+            OLD,
+            &mut sidecars,
+            budget,
+            scan,
+            immutable,
+            |mut conn| damage.after_read(&mut conn, budget, Ok(())),
+        );
+        scan.old_database_unreadable |= damage.found();
+    }
+    damage
+}
+
 /// Return false only for an unreadable store, not for a live or absent one.
 fn read_closed_store(
     data: &DataDir,
@@ -292,8 +336,7 @@ fn read_closed_store(
                     }
                 }
             }
-            #[cfg(windows)]
-            Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
+            Err(error) if super::files::is_link_error(&error) => scan.lookup_failed += 1,
             Err(_) => return false,
             _ => (),
         }
@@ -820,11 +863,19 @@ pub(super) fn header(data: &DataDir, db: &str) -> io::Result<Option<u32>> {
     read_header(&mut file)
 }
 
-/// Whether the plugin's database is there but isn't one SQLite can read. The
+fn is_empty_file(data: &DataDir, db: &str) -> bool {
+    open_store(data, db)
+        .ok()
+        .flatten()
+        .and_then(|file| file.metadata().ok())
+        .is_some_and(|file| file.len() == 0)
+}
+
+/// Whether the plugin's database is there but doesn't begin like one. The
 /// health report names it too, but nobody looks there while the module runs
 /// normally. A link, or a file that can't be opened, says nothing about the
 /// contents.
-pub(super) fn old_database_is_unreadable(data: &DataDir) -> bool {
+fn old_header_is_unreadable(data: &DataDir) -> bool {
     header(data, crate::storage_paths::PREVIOUS_CONTEXT_DB).is_err_and(|error| {
         matches!(
             error.kind(),
@@ -951,7 +1002,7 @@ fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalErro
 #[cfg(windows)]
 fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalError> {
     data.journal_file(path).map_err(|error| {
-        if super::files::is_reparse_error(&error) {
+        if super::files::is_link_error(&error) {
             JournalError::ReparsePoint
         } else {
             JournalError::Unreadable

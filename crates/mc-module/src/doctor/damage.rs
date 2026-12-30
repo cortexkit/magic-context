@@ -37,6 +37,10 @@ impl StoreDamage {
         normal
     }
 
+    pub(super) fn found(&self) -> bool {
+        self.damaged > 0
+    }
+
     fn inspect(&mut self, conn: &mut Connection, budget: &Budget, deadline: Instant) {
         let deadline = Some(deadline);
         if budget.expired_at(deadline) {
@@ -98,6 +102,7 @@ pub(super) fn report(
     data: &DataDir,
     sessions: &StoreDamage,
     context: &StoreDamage,
+    old: &StoreDamage,
     findings: &mut Vec<Finding>,
 ) -> Vec<Evidence> {
     let stores = [
@@ -136,16 +141,20 @@ pub(super) fn report(
     }
 
     let mut incomplete = Vec::new();
-    let not_checked = sessions.not_checked + context.not_checked;
+    // Damage of the old plugin's database has a finding of its own.
+    let all = [sessions, context, old];
+    let not_checked: u64 = all.iter().map(|store| store.not_checked).sum();
     if not_checked > 0 {
         incomplete.push(count("damage_tables_not_checked", not_checked));
     }
-    let inventory_failed =
-        u64::from(sessions.inventory_failed) + u64::from(context.inventory_failed);
+    let inventory_failed: u64 = all
+        .iter()
+        .map(|store| u64::from(store.inventory_failed))
+        .sum();
     if inventory_failed > 0 {
         incomplete.push(count("damage_inventories_failed", inventory_failed));
     }
-    if sessions.timed_out || context.timed_out {
+    if all.iter().any(|store| store.timed_out) {
         incomplete.push(evidence(
             "damage_budget_ms",
             EvidenceValue::DurationMs(DAMAGE_CHECK_BUDGET.as_secs_f64() * 1000.0),
@@ -161,7 +170,8 @@ pub(super) fn keep_files(problem: &str, context: bool, sessions: bool) -> String
         (false, true) => SESSION_DB,
         (false, false) => unreachable!("a store finding names an affected file"),
     };
-    format!("{problem}: {files}. This check left the contents unchanged. Keep the affected files and do not delete them; their contents may still be recoverable.")
+    // A finding's summary holds at most 200 characters.
+    format!("{problem}: {files}. This check changed nothing. Run `ck restore` to choose a backup; it shows what would change first. Don't delete the files yourself.")
 }
 
 fn table_names(conn: &Connection) -> rusqlite::Result<Vec<String>> {

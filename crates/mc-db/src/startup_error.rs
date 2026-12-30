@@ -31,27 +31,49 @@ impl StoreFile {
     }
 
     pub fn damage(self, error: &rusqlite::Error) -> Option<Damage> {
-        Some(Damage {
-            store: self,
-            code: sqlite_damage_code(error)?,
-        })
+        let sign = match error {
+            // SQLite hands out the bytes of a text without looking at them.
+            // Every text here was written as UTF-8, so these bytes changed.
+            rusqlite::Error::Utf8Error(..) => Sign::Text,
+            error => Sign::Sqlite(sqlite_damage_code(error)?),
+        };
+        Some(Damage { store: self, sign })
     }
+}
+
+/// How a store shows that it is damaged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sign {
+    /// SQLite's extended code.
+    Sqlite(i32),
+    /// The file has no bytes, although it was in use. SQLite takes such a file
+    /// for a new database.
+    Empty,
+    /// SQLite reads the row, but a text in it can't be what was saved.
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Damage {
     pub store: StoreFile,
-    pub code: i32,
+    pub sign: Sign,
 }
 
 impl fmt::Display for Damage {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self.code & 0xff {
-            rusqlite::ffi::SQLITE_CORRUPT => "SQLITE_CORRUPT",
-            rusqlite::ffi::SQLITE_NOTADB => "SQLITE_NOTADB",
-            _ => "SQLite error",
-        };
-        write!(out, "{}: {name} ({})", self.store.name(), self.code)
+        write!(out, "{}: ", self.store.name())?;
+        match self.sign {
+            Sign::Sqlite(code) => {
+                let name = match code & 0xff {
+                    rusqlite::ffi::SQLITE_CORRUPT => "SQLITE_CORRUPT",
+                    rusqlite::ffi::SQLITE_NOTADB => "SQLITE_NOTADB",
+                    _ => "SQLite error",
+                };
+                write!(out, "{name} ({code})")
+            }
+            Sign::Empty => out.write_str("the file is empty"),
+            Sign::Text => out.write_str("a saved text is unreadable"),
+        }
     }
 }
 
@@ -106,3 +128,21 @@ impl fmt::Display for StartupError {
 }
 
 impl std::error::Error for StartupError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_that_is_not_utf8_is_damage_and_a_missing_table_is_not() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let text = |sql| {
+            conn.query_row(sql, [], |row| row.get::<_, String>(0))
+                .unwrap_err()
+        };
+        let changed = StoreFile::Context.damage(&text("SELECT CAST(x'61ff' AS TEXT)"));
+        assert_eq!(changed.unwrap().sign, Sign::Text);
+        assert_eq!(StoreFile::Context.damage(&text("SELECT a FROM b")), None);
+        assert_eq!(StoreFile::Context.damage(&text("SELECT 1")), None);
+    }
+}

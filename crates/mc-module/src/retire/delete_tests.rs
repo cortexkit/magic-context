@@ -455,6 +455,66 @@ fn retire_queues_all_copies_of_its_chat_and_nightly_copies_of_its_project() {
 }
 
 #[test]
+fn retire_uses_the_first_summarys_project_before_the_chat_has_a_project_binding() {
+    use rusqlite::params;
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    // The first summary has sent its prompt but has not written a binding.
+    for session in [GONE, OTHER] {
+        conn.execute(
+            "INSERT INTO session_agent(runner,harness,session,agent_id,role,first_seen_at)
+             VALUES ('runner',?1,?2,?3,'head',1)",
+            params![HARNESS, session, format!("agent-{session}")],
+        )
+        .unwrap();
+    }
+    for (name, project, parent) in [
+        (
+            format!("{GONE}:mc-summary:turn"),
+            Some("pj-first"),
+            Some(GONE),
+        ),
+        ("mc-dream:pj-first:0.0".into(), Some("pj-first"), None),
+        ("mc-dream:pj-other:0.0".into(), Some("pj-other"), None),
+        (format!("{OTHER}:mc-summary:turn"), None, Some(OTHER)),
+    ] {
+        let body = serde_json::json!({"subject":{"kind":"session","session":name,"runner":"runner","harness":HARNESS},
+            "workload":if parent.is_some(){"summary"} else {"dreamer"}, "project_id":project,
+            "parent":parent.map(|session|serde_json::json!({"session":session,"harness":HARNESS}))});
+        conn.execute(
+            "INSERT INTO attribution_facts(fact_id,body,recorded_at_ms) VALUES (?1,?2,?3)",
+            params![name, body.to_string(), crate::memory_writes::now_ms()],
+        )
+        .unwrap();
+    }
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    delete_session(&mut conn, everything(HARNESS, OTHER)).unwrap();
+    let mut actual: Vec<_> = mc_db::side_chats::due(&conn, crate::memory_writes::now_ms(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|release| release.chat.session)
+        .collect();
+    actual.sort_unstable();
+    let mut expected = [
+        format!("{GONE}:mc-summary:turn"),
+        format!("{OTHER}:mc-summary:turn"),
+        "mc-dream:pj-first:0.0".into(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        mc_db::side_chats::generation(&conn, mc_db::side_chats::Scope::ProjectNightly("pj-first"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        mc_db::side_chats::generation(&conn, mc_db::side_chats::Scope::ProjectNightly("pj-other"))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn a_delete_removes_the_chat_under_every_harness() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
