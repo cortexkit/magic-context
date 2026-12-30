@@ -18,7 +18,7 @@ use mc_share::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::context_db::{ContextDb, WriteBegin, WriteBeginError};
-use crate::shared_changes::{self, BatchBudget, ProjectEligibility};
+use crate::shared_changes::{self, BatchBudget, ProjectEligibility, Settled};
 
 use self::records::{
     carried, get_row, remember_carried, save_state, settle, state_and_change, write_row,
@@ -134,6 +134,7 @@ impl SqliteStore {
     /// Drain one short batch of transactionally captured local edits.
     pub fn settle_local(&self, count: usize) -> Result<usize, Unavailable> {
         self.write(|tx| self.settle_tx(tx, count, &self.batch_budget()))
+            .map(|settled| settled.committed(&self.db))
     }
 
     fn batch_budget(&self) -> BatchBudget {
@@ -158,7 +159,7 @@ impl SqliteStore {
         tx: &Transaction<'_>,
         count: usize,
         budget: &BatchBudget,
-    ) -> rusqlite::Result<usize> {
+    ) -> rusqlite::Result<Settled> {
         shared_changes::settle_with_policy(
             tx,
             crate::memory_writes::now_ms(),
@@ -487,16 +488,17 @@ impl Store for SqliteStore {
             self.open_reader()?;
             return incoming.run(self, self.hook.as_deref(), update);
         }
-        let applied = self.write(|tx| {
-            self.settle_tx(tx, 200, &self.batch_budget())?;
+        let (applied, settled) = self.write(|tx| {
+            let settled = self.settle_tx(tx, 200, &self.batch_budget())?;
             if shared_changes::has_notes(tx)? {
                 // Commit the bounded settling batch, but do not compare a
                 // remote version before all preceding local edits are known.
-                return Ok(false);
+                return Ok((false, settled));
             }
             apply(tx, self.hook.as_deref(), update)?;
-            Ok(true)
+            Ok((true, settled))
         })?;
+        settled.committed(&self.db);
         if !applied {
             return Err(Unavailable);
         }

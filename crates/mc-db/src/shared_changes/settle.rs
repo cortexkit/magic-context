@@ -4,12 +4,28 @@ use mc_share::{Change, Content, Entropy, Lease, Rank, Version};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::{
+    context_db::{Change as DbChange, ContextDb},
     replica_projection::{settle_fact, Fact},
     replica_writer,
     shared_store::records,
 };
 
 use super::{build_body, may_leave, BatchBudget, ProjectEligibility, BATCH_ROWS};
+
+#[derive(Default)]
+pub(crate) struct Settled {
+    pub(crate) rows: usize,
+    changed: Vec<DbChange>,
+}
+
+impl Settled {
+    pub(crate) fn committed(self, db: &ContextDb) -> usize {
+        for change in self.changed {
+            db.changed(change);
+        }
+        self.rows
+    }
+}
 
 struct Note {
     kind: String,
@@ -93,7 +109,7 @@ pub fn settle(
     entropy: impl FnMut() -> rusqlite::Result<Entropy>,
     limit: usize,
 ) -> rusqlite::Result<usize> {
-    settle_with_policy(tx, now, entropy, limit, None, &BatchBudget::start())
+    Ok(settle_with_policy(tx, now, entropy, limit, None, &BatchBudget::start())?.rows)
 }
 
 pub(crate) fn settle_with_policy(
@@ -103,7 +119,7 @@ pub(crate) fn settle_with_policy(
     limit: usize,
     fleet: Option<&ProjectEligibility>,
     budget: &BatchBudget,
-) -> rusqlite::Result<usize> {
+) -> rusqlite::Result<Settled> {
     // Visit each row in the order of its first pending note. The inner seek
     // hits the row index, so a large backlog does not require a full sort.
     let ids = tx
@@ -116,7 +132,7 @@ pub(crate) fn settle_with_policy(
         .query_map([limit.min(BATCH_ROWS) as i64], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Settled::default());
     }
     let (_, mut counter) = records::state_and_change(tx)?;
     let original_counter = counter;
@@ -217,14 +233,23 @@ pub(crate) fn settle_with_policy(
     if counter != original_counter {
         records::save_change(tx, counter)?;
     }
+    let mut changed = Vec::new();
     if !facts.is_empty() {
         tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;
         for fact in facts {
-            settle_fact(tx, &fact, true)?;
+            if settle_fact(tx, &fact, true)? {
+                let change = fact.change();
+                if !changed.contains(&change) {
+                    changed.push(change);
+                }
+            }
         }
         tx.execute("DELETE FROM replica_applying", [])?;
     }
-    Ok(processed)
+    Ok(Settled {
+        rows: processed,
+        changed,
+    })
 }
 
 fn reidentify(

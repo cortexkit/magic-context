@@ -14,8 +14,10 @@ pub(super) struct Incoming {
 }
 
 enum Chunk {
-    Retry,
-    Settled,
+    Settled {
+        drained: bool,
+        result: shared_changes::Settled,
+    },
     Projected(usize),
 }
 
@@ -78,13 +80,13 @@ impl Incoming {
             let next = store.write(|tx| {
                 let budget = store.batch_budget();
                 let settled = store.settle_tx(tx, shared_changes::BATCH_ROWS, &budget)?;
-                if shared_changes::has_notes(tx)? {
-                    return Ok(Chunk::Retry);
-                }
-                if settled != 0 {
+                if settled.rows != 0 {
                     // Settling and projecting both need room for work at
                     // their end. Give projection a fresh transaction.
-                    return Ok(Chunk::Settled);
+                    return Ok(Chunk::Settled {
+                        drained: !shared_changes::has_notes(tx)?,
+                        result: settled,
+                    });
                 }
 
                 if let Some(hook) = hook {
@@ -131,8 +133,12 @@ impl Incoming {
                 Ok(Chunk::Projected(end_at))
             })?;
             match next {
-                Chunk::Retry => return Err(Unavailable),
-                Chunk::Settled => continue,
+                Chunk::Settled { drained, result } => {
+                    result.committed(&store.db);
+                    if !drained {
+                        return Err(Unavailable);
+                    }
+                }
                 Chunk::Projected(end_at) => {
                     #[cfg(test)]
                     store.incoming_sizes.borrow_mut().push(end_at - offset);

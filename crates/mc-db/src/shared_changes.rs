@@ -18,7 +18,7 @@ mod tests;
 
 pub use body::{build_body, may_leave, ProjectEligibility};
 pub use settle::settle;
-pub(crate) use settle::{has_notes, settle_with_policy};
+pub(crate) use settle::{has_notes, settle_with_policy, Settled};
 
 pub(crate) const BATCH_ROWS: usize = 200;
 

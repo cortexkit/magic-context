@@ -249,6 +249,56 @@ fn editing_the_survivor_releases_the_old_fact() {
     );
 }
 
+#[test]
+fn settling_a_derived_status_wakes_apps_only_after_the_commit() {
+    for apply in [false, true] {
+        let author = Computer::new("author");
+        author.memory("a", "same fact");
+        author.memory("z", "another fact");
+        let winner = author.winner("a");
+        let aside = edited(&author.winner("z"), |fields| {
+            fields.insert("content".into(), json!("same fact"));
+            fields.insert(
+                "normalized_hash".into(),
+                json!(normalized_hash("same fact")),
+            );
+        });
+        let mut peer = Computer::new("peer");
+        peer.merge([winner.clone(), aside]);
+        assert_eq!(
+            peer.value::<String>("SELECT status FROM memories WHERE global_id = 'z'"),
+            "archived"
+        );
+        let wakes = Arc::new(AtomicU8::new(0));
+        let observed = wakes.clone();
+        let db = Arc::downgrade(&peer.db);
+        peer.db.wake_on_memory_changes(move |level, owner| {
+            assert_eq!((level, owner), ("project", "p"));
+            let db = db.upgrade().unwrap();
+            assert!(db.connection_available_for_tests());
+            let status: String = db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT status FROM memories WHERE global_id = 'z'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(status, "active");
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+
+        peer.sql("UPDATE memories SET content = 'edited fact', normalized_hash = 'edited' WHERE global_id = 'a'");
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        if apply {
+            peer.merge([winner]);
+        } else {
+            assert_eq!(peer.store.settle_local(200).unwrap(), 1);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+}
+
 fn person_importance(db: &Computer, value: i64) {
     db.sql(&format!("BEGIN IMMEDIATE;
         UPDATE memories SET revision = (((revision >> 16) + 1) << 16) | MIN((revision & 65535) + 1, 65535);
