@@ -7,6 +7,34 @@ use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
 use super::wire;
 
+#[tokio::test]
+async fn after_going_back_a_project_that_a_newer_version_keeps_here_is_not_shared() {
+    let hub = InMemoryHub::new();
+    let home = Computer::new(&hub, 1);
+    let other = Computer::new(&hub, 2);
+    home.sync().await;
+    home.execute(
+        "INSERT INTO context_store_meta (key, value)
+         VALUES ('ck_mc_local_project:pj-park', 'unmanaged')",
+    );
+    memory(&home, "pj-park", "The private gate opens at dawn.");
+    memory(&home, "pj-team", "The team meets on Tuesdays.");
+    home.sync().await;
+    other.sync().await;
+    assert_eq!(other.live(), ["The team meets on Tuesdays."]);
+
+    // The row waits for the newer version, and nobody is told that a memory
+    // is still on its way.
+    assert_eq!(
+        home.value::<i64>("SELECT count(*) FROM replica_outbox WHERE state = 'pending'"),
+        1
+    );
+    let backlog = home
+        .db
+        .with_connection(|conn| super::sharing::backlog(conn));
+    assert_eq!(backlog.unwrap(), (0, 0));
+}
+
 fn nightly_protection(c: &Computer) -> (bool, bool) {
     let check = |sql| c.value::<bool>(&format!("SELECT {sql} FROM memories m WHERE m.id=1"));
     (
