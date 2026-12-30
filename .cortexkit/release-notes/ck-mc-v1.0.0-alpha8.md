@@ -10,7 +10,7 @@
 
 ## Repaired
 
-- **A damaged database of Magic Context no longer stops the installation of CortexKit.** Magic Context starts, says that its database is damaged, and leaves the file as it is. Every call is refused at once with that reason, and `ck restore` brings your last backup back.
+- **A damaged database of Magic Context no longer stops the installation of CortexKit.** Magic Context starts, says that its database is damaged, and leaves the file as it is. Every call is refused at once with that reason. `ck restore` then lists your backups and shows what each would change.
 - **`ck doctor` names a damaged database of the old plugin,** so you learn why its old chats aren't offered. `ck doctor --full` also finds damage deeper in the file.
 - **A tool call whose answer got lost no longer slows a chat down.** Magic Context read everything after that call again with each message.
 - **A long Claude Code chat can switch programs again,** also when one of its replies had another name while it was being written. This needs Third-Party Harnesses 0.1.5.
