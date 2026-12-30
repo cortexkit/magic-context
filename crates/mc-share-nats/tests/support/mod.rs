@@ -120,7 +120,7 @@ impl Server {
             },
         );
         hub_server.start().await;
-        let leaf = proxy::Proxy::new(leaf_port).await;
+        let leaf = proxy::Proxy::leaf(leaf_port).await;
         let mut local_server = Broker::new(binary, "local", modules[0].clone(), |root| {
             let remotes = local_accounts
                 .iter()

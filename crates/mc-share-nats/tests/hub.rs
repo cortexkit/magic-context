@@ -245,28 +245,72 @@ async fn replace_head_compares_only_the_heads_number() {
 }
 
 #[tokio::test]
-async fn list_parts_reads_past_the_server_page_limit() {
-    // The pinned server caps a STREAM.INFO subjects page at 100,000.
-    const PARTS: u32 = 100_002;
+async fn list_parts_reads_ten_thousand_subjects_through_a_default_leaf() {
+    const PARTS: u32 = 10_000;
+    fn name(index: u32) -> PartName {
+        PartName {
+            file: format!("{index:032x}"),
+            index: 0,
+        }
+    }
+    let subject = |index| hub_memory_file_part_subject(&name(index).file, 0).unwrap();
     let Some(binary) = executable() else { return };
     let server = Server::new(binary, None).await;
     server.provision(None, None).await;
     let admin = server.admin().await;
-    for index in 0..PARTS {
-        let subject = hub_memory_file_part_subject("fixture", index).unwrap();
+    for index in 0..PARTS - 1 {
         admin
             .client()
-            .publish(subject, Default::default())
+            .publish(subject(index), Default::default())
             .await
             .unwrap();
     }
-    admin.client().flush().await.unwrap();
+    let last = admin
+        .publish(subject(PARTS - 1), Default::default())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(last.sequence, u64::from(PARTS));
+    assert_eq!(
+        admin
+            .get_stream(HUB_MEMORY_FILE_STREAM)
+            .await
+            .unwrap()
+            .cached_info()
+            .state
+            .messages,
+        u64::from(PARTS)
+    );
     let mut hub = server.hub(0);
     let id = connect(&mut hub).await;
     assert_eq!(
         hub.session(id).list_parts().await.unwrap(),
-        (0..PARTS).map(part).collect::<Vec<_>>()
+        (0..PARTS).map(name).collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn missing_list_reply_is_not_an_empty_list() {
+    let Some(binary) = executable() else { return };
+    let server = Server::new(binary, None).await;
+    server.provision(None, None).await;
+    let proxy = Proxy::new(server.port).await;
+    let mut hub = server.hub_at(proxy.port, 0);
+    let id = connect(&mut hub).await;
+    let mut session = hub.session(id);
+    assert_eq!(
+        session.upload(&part(0), b"listed").await,
+        Ok(Published::Accepted(1))
+    );
+    proxy.downstream(Gate::Hold);
+    let (answer, ()) = tokio::join!(session.list_parts(), async {
+        until(|| proxy.held_down() != 0).await;
+        proxy.downstream(Gate::Discard);
+    });
+    assert_eq!(answer, Err(Unavailable::NoAnswer));
+    proxy.downstream(Gate::Pass);
+    assert_eq!(session.list_parts().await, Ok(vec![part(0)]));
 }
 
 #[tokio::test]
@@ -499,7 +543,24 @@ async fn a_request_to_a_cut_leaf_is_not_replayed_when_the_leaf_returns() {
         .unwrap_err();
     assert_eq!(refused.kind(), async_nats::RequestErrorKind::NoResponders);
     server.leaf.downstream(Gate::Pass);
-    server.wait_leaves().await;
+    tokio::time::timeout(PROBE, async {
+        // A connected leaf may not have forwarded subject interest yet.
+        // This condition cannot match; a conflict proves both the witness
+        // and the head publication route answer through the old session.
+        loop {
+            match hub
+                .session(id)
+                .replace_head(Some(u64::MAX), b"leaf probe")
+                .await
+            {
+                Ok(Published::Conflict) => break,
+                Err(Unavailable::NoAnswer) => tokio::time::sleep(Duration::from_millis(10)).await,
+                result => panic!("the head probe should not change the hub: {result:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the leaf did not recover interest in the hub subjects");
     assert_eq!(
         hub.session(id).replace_head(None, b"same hub").await,
         Ok(Published::Accepted(1))

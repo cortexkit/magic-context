@@ -164,27 +164,26 @@ struct PageState {
     subjects: HashMap<String, usize>,
 }
 
-async fn parts(connection: &Connection) -> Result<Vec<PartName>, Unavailable> {
-    let mut offset = 0;
-    let mut seen = BTreeSet::new();
-    let mut snapshot = None;
-    loop {
+#[derive(Default)]
+struct PartPages {
+    offset: usize,
+    seen: BTreeSet<PartName>,
+    snapshot: Option<(u64, u64, usize)>,
+}
+
+impl PartPages {
+    fn add(&mut self, page: Page) -> Result<bool, Unavailable> {
         let Page {
             total,
             offset: returned_offset,
             state,
-        } = api(
-            connection,
-            format!("STREAM.INFO.{HUB_MEMORY_FILE_STREAM}"),
-            json!({"subjects_filter": HUB_MEMORY_FILE_SUBJECT, "offset": offset}),
-        )
-        .await?
-        .value()?;
+        } = page;
         let stamp = (state.last_seq, state.messages, total);
         // Insertions or purges can shift the offsets. Don't use a partial list
         // when two pages are from different versions of the stream.
-        if returned_offset != offset
-            || snapshot
+        if returned_offset != self.offset
+            || self
+                .snapshot
                 .replace(stamp)
                 .is_some_and(|earlier| earlier != stamp)
         {
@@ -193,17 +192,35 @@ async fn parts(connection: &Connection) -> Result<Vec<PartName>, Unavailable> {
         if state.subjects.is_empty() && state.messages != 0 {
             return Err(Unavailable::NoAnswer);
         }
-        offset += state.subjects.len();
+        self.offset += state.subjects.len();
         for subject in state.subjects.into_keys() {
-            if subject != HUB_MEMORY_FILE_HEAD_SUBJECT && !seen.insert(parse_part(&subject)?) {
+            if subject != HUB_MEMORY_FILE_HEAD_SUBJECT && !self.seen.insert(parse_part(&subject)?) {
                 return Err(Unavailable::NoAnswer);
             }
         }
-        if offset > total {
+        if self.offset > total {
             return Err(Unavailable::NoAnswer);
         }
-        if offset == total {
-            return Ok(seen.into_iter().collect());
+        Ok(self.offset == total)
+    }
+}
+
+async fn parts(connection: &Connection) -> Result<Vec<PartName>, Unavailable> {
+    // The 128 MiB file store holds about 1,500 normal parts. NATS won't
+    // let the caller set a page size, and a default 1 MiB broker reply
+    // fits about 15,000 subjects with 32-character file IDs. An oversized
+    // reply is treated like any other lost answer, never as an empty list.
+    let mut pages = PartPages::default();
+    loop {
+        let page = api(
+            connection,
+            format!("STREAM.INFO.{HUB_MEMORY_FILE_STREAM}"),
+            json!({"subjects_filter": HUB_MEMORY_FILE_SUBJECT, "offset": pages.offset}),
+        )
+        .await?
+        .value()?;
+        if pages.add(page)? {
+            return Ok(pages.seen.into_iter().collect());
         }
     }
 }
@@ -440,5 +457,49 @@ impl Session for NatsSession<'_> {
             json!({"filter": subject}),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(offset: usize, total: usize, subjects: &[u32]) -> Page {
+        Page {
+            offset,
+            total,
+            state: PageState {
+                last_seq: 4,
+                messages: total as u64,
+                subjects: subjects
+                    .iter()
+                    .map(|&index| (hub_memory_file_part_subject("fixture", index).unwrap(), 1))
+                    .collect(),
+            },
+        }
+    }
+
+    fn indices(pages: PartPages) -> Vec<u32> {
+        pages.seen.into_iter().map(|name| name.index).collect()
+    }
+
+    #[test]
+    fn parts_listing_joins_pages_at_the_returned_offsets() {
+        let mut pages = PartPages::default();
+        assert_eq!(pages.add(page(0, 4, &[0, 1])), Ok(false));
+        assert_eq!(pages.add(page(2, 4, &[2, 3])), Ok(true));
+        assert_eq!(indices(pages), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn parts_listing_retries_a_shrunken_snapshot_without_gaps_or_duplicates() {
+        let mut pages = PartPages::default();
+        assert_eq!(pages.add(page(0, 4, &[0, 1])), Ok(false));
+        // A purge of the first subject shifts part 2 before offset 2.
+        assert_eq!(pages.add(page(2, 3, &[3])), Err(Unavailable::NoAnswer));
+        let mut retry = PartPages::default();
+        assert_eq!(retry.add(page(0, 3, &[1, 2])), Ok(false));
+        assert_eq!(retry.add(page(2, 3, &[3])), Ok(true));
+        assert_eq!(indices(retry), [1, 2, 3]);
     }
 }

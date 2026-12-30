@@ -42,6 +42,16 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn new(server: u16) -> Self {
+        Self::start(server, true).await
+    }
+
+    pub async fn leaf(server: u16) -> Self {
+        // Leaf peers may negotiate compression; only client connections
+        // have clear-text NATS publish frames for the traffic counter.
+        Self::start(server, false).await
+    }
+
+    async fn start(server: u16, count_publishes: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (up, outbound) = watch::channel(Gate::Pass);
@@ -72,7 +82,7 @@ impl Proxy {
                             let (from_server, to_server) = backend.into_split();
                             tokio::select! {
                                 _ = epoch.changed() => {},
-                                _ = pass(from_client, to_server, outbound, &counts.sent, &counts.held_up, Some((&counts.requests, &target))) => {},
+                                _ = pass(from_client, to_server, outbound, &counts.sent, &counts.held_up, count_publishes.then_some((&counts.requests, &target))) => {},
                                 _ = pass(from_server, to_client, inbound, &counts.received, &counts.held_down, None) => {},
                             }
                         });
@@ -186,14 +196,10 @@ impl Frames {
             } else if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
                 self.line.extend_from_slice(&bytes[..end]);
                 bytes = &bytes[end + 1..];
-                if [b"PUB ".as_slice(), b"HPUB ", b"LMSG ", b"LHMSG "]
-                    .iter()
-                    .any(|prefix| self.line.starts_with(prefix))
-                {
+                if self.line.starts_with(b"PUB ") || self.line.starts_with(b"HPUB ") {
                     let line = std::str::from_utf8(&self.line).unwrap();
-                    matched |= target.is_none_or(|subject| {
-                        line.split_whitespace().any(|field| field == subject)
-                    });
+                    matched |= target
+                        .is_none_or(|subject| line.split_whitespace().nth(1) == Some(subject));
                     self.body = line
                         .split_whitespace()
                         .last()
