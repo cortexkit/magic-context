@@ -34,12 +34,24 @@ pub fn apply_nightly_winner(db: Arc<ContextDb>, id: i64, lease: u64, change: (&s
         )
         .unwrap()
     });
+    apply_versions(db, vec![version]);
+}
+
+/// Settle pending changes in the test database and return their versions.
+pub fn pending_versions(db: Arc<ContextDb>) -> Vec<Version> {
+    let mut store = SqliteStore::new(db).with_project_eligibility(|_, _| Ok(true));
+    store.settle_local(200).unwrap();
+    store.pending(200).unwrap()
+}
+
+/// Apply test versions through the same transaction hook as replication.
+pub fn apply_versions(db: Arc<ContextDb>, versions: Vec<Version>) {
     SqliteStore::new(db)
         .with_winner_hook(TableProjection::new("here".into()))
         .with_project_eligibility(|_, _| Ok(true))
         .apply(Update::Merge {
             source: None,
-            versions: vec![version],
+            versions,
             carried: vec![],
         })
         .unwrap();

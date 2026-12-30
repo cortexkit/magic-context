@@ -67,7 +67,7 @@ impl Computer {
         self.db.with_connection(|conn| {
             conn.execute("INSERT INTO memories(global_id, level, owner_id, category, origin_category, content,
                 normalized_hash, importance, first_seen_at, last_seen_at, created_at, updated_at, status)
-                VALUES (?1, 'project', 'p', 'architecture', 'ARCHITECTURE', ?2, ?3, 10, 1, 1, 1, 1, 'active')",
+                VALUES (?1, 'project', 'p', 'swe:architecture', 'ARCHITECTURE', ?2, ?3, 10, 1, 1, 1, 1, 'active')",
                 params![id, text, normalized_hash(text)]).unwrap();
             conn.last_insert_rowid()
         })
@@ -311,6 +311,98 @@ fn a_person_stamp_survives_a_named_nightly_write_before_settlement() {
 }
 
 #[test]
+fn archive_restore_and_undo_use_the_writers_actual_revision_reservations() {
+    use memory_writes::{
+        person::{self, Edit, OwnerRef, Target},
+        Change, Operation, Writer,
+    };
+    let a = Computer::new("a");
+    let local = a.memory("m", "fact");
+    let original = a.winner("m");
+    a.db.with_connection(|conn| {
+        let revision = conn
+            .query_row(
+                "SELECT revision FROM memories WHERE id = ?1",
+                [local],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let receipt = memory_writes::mutate(
+            conn,
+            &Writer {
+                harness: "oc2",
+                session: "session",
+                project: "p",
+                authority: None,
+                line: None,
+            },
+            &Change {
+                operation: Operation::Archive,
+                targets: &[(local, revision)],
+                content: None,
+                category: None,
+                reason: Some("not current"),
+            },
+        )
+        .unwrap();
+        assert!(receipt.applied);
+    });
+    let archived = a.winner("m");
+    assert_eq!(fields(&archived)["status"], "archived");
+    assert!(archived.rank().agent > original.rank().agent);
+    a.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        let reader = crate::memory_profile::visibility::Reader::for_session(None);
+        memory_writes::restore::restore(tx, "p", local, None, &reader).unwrap();
+    });
+    let restored = a.winner("m");
+    assert_eq!(fields(&restored)["status"], "active");
+    assert!(restored.rank().agent > archived.rank().agent);
+    let owner = OwnerRef {
+        level: "project".into(),
+        owner_id: "p".into(),
+    };
+    a.db.with_connection(|conn| {
+        let revision = |conn: &Connection| {
+            conn.query_row(
+                "SELECT revision FROM memories WHERE id = ?1",
+                [local],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        person::edit(
+            conn,
+            &owner,
+            Target {
+                id: local,
+                revision: revision(conn),
+            },
+            &Edit {
+                content: Some("amended fact".into()),
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        let rev = revision(conn);
+        let edit = person::entry(conn, local, rev).unwrap().unwrap();
+        person::undo(
+            conn,
+            &owner,
+            Target {
+                id: local,
+                revision: rev,
+            },
+            &edit,
+        )
+        .unwrap();
+    });
+    let undone = a.winner("m");
+    assert_eq!(fields(&undone)["content"], "fact");
+    assert!(undone.rank().person > restored.rank().person);
+}
+
+#[test]
 fn old_writer_sql_distinguishes_automatic_work_from_the_persons_reservation() {
     let a = Computer::new("a");
     a.memory("m", "fact");
@@ -481,6 +573,45 @@ fn projecting_an_incoming_winner_does_not_note_a_local_edit() {
     b.merge([version.clone()]);
     assert_eq!(b.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
     assert_eq!(b.winner("m"), version);
+}
+
+#[test]
+fn shared_capture_ignores_local_columns_and_can_be_removed() {
+    let a = Computer::new("a");
+    a.memory("m", "fact");
+    let version = a.winner("m");
+    let key = crate::context_migrations::replica_schema::LOCAL_METADATA_KEYS[0];
+    a.sql(&format!(
+        "UPDATE memories SET retrieval_count = 5, metadata_json = json_object('{key}', 12)"
+    ));
+    assert_eq!(a.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
+    a.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        remove(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    a.sql("UPDATE memories SET importance = 75");
+    assert_eq!(a.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
+    assert_eq!(a.winner("m"), version);
+}
+
+#[test]
+fn an_owner_move_resets_that_owners_nightly_lease_space() {
+    let a = Computer::new("a");
+    a.memory("m", "fact");
+    a.night("UPDATE memories SET importance = 67", 51);
+    let project = a.winner("m");
+    a.sql("UPDATE memories SET level = 'workspace', owner_id = 'workspace'");
+    let moved = a.winner("m");
+    assert_eq!(moved.rank().moves, 1);
+    assert_eq!(moved.rank().lease_number, 0);
+    assert!(moved.rank() > project.rank());
+    let mut b = Computer::new("b");
+    b.merge([project, moved]);
+    assert_eq!(
+        b.value::<String>("SELECT level || ':' || owner_id FROM memories"),
+        "workspace:workspace"
+    );
 }
 
 #[test]

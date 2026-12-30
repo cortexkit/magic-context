@@ -69,6 +69,50 @@ fn curate_drops_a_whole_merge_when_a_winner_changed_one_source() {
     });
 }
 
+#[test]
+fn curate_after_reading_the_winner_can_publish_under_a_lower_lease() {
+    use mc_db::shared_changes::test_support::{apply_versions, pending_versions};
+    let store = fixture();
+    apply_newer_nightly_winner(&store, 5);
+    let initial = store.memory(5);
+    let batch = store.rules();
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::replica_writer::name_writer(
+            &tx,
+            "dreamer",
+            Some(RUN),
+            &[(format!("dreamer.{PROJECT}"), 19)],
+        )
+        .unwrap();
+        let result = batch
+            .apply(
+                &tx,
+                &reply(&list(
+                    "<archive id=\"5\" reason=\"one-off\" why=\"only one release\"/>",
+                )),
+                RUN,
+            )
+            .unwrap();
+        assert_eq!(result.applied, 1);
+        mc_db::replica_writer::unname_writer(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    let versions = pending_versions(std::sync::Arc::new(
+        ContextDb::open(&store.db.path).unwrap(),
+    ));
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].rank().lease_number, 42);
+    let other = fixture();
+    apply_newer_nightly_winner(&other, 5);
+    assert_eq!(other.memory(5).revision, initial.revision);
+    apply_versions(
+        std::sync::Arc::new(ContextDb::open(&other.db.path).unwrap()),
+        versions,
+    );
+    assert_eq!(other.memory(5).status, "archived");
+}
+
 /// A temporary store at the module's schema, and a project folder.
 struct Store {
     dir: tempfile::TempDir,

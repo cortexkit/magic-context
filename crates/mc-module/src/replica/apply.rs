@@ -74,7 +74,7 @@ use serde_json::{json, Map, Value};
 
 use super::epochs::{unopened, EpochStatus, Unopened, INVALID_PARAMS};
 use super::hub::HubMessage;
-use super::schema::{Table, MEMORIES, OBSERVATIONS};
+use super::schema::{Table, MEMORIES};
 use super::seal::{OpenInput, Opened};
 use super::snapshot::LINK_COLUMNS;
 use super::wire::{self, Body, Envelope};

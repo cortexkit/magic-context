@@ -120,21 +120,21 @@ fn update(
         Option<String>,
         i64,
     ) = match table.kind {
-        "memory" => tx.query_row(
-            "SELECT content, metadata_json, revision FROM memories WHERE id = ?1",
-            [local],
-            |row| Ok(("content", row.get(0)?, None, row.get(1)?, row.get(2)?)),
-        )?,
-        "observation" => tx.query_row(
-            "SELECT content, revision FROM memory_observations WHERE id = ?1",
-            [local],
-            |row| Ok(("content", row.get(0)?, None, None, row.get(1)?)),
-        )?,
-        _ => tx.query_row(
-            "SELECT answer, question, revision FROM primers WHERE id = ?1",
-            [local],
-            |row| Ok(("answer", row.get(0)?, row.get(1)?, None, row.get(2)?)),
-        )?,
+        "memory" => tx
+            .prepare_cached("SELECT content, metadata_json, revision FROM memories WHERE id = ?1")?
+            .query_row([local], |row| {
+                Ok(("content", row.get(0)?, None, row.get(1)?, row.get(2)?))
+            })?,
+        "observation" => tx
+            .prepare_cached("SELECT content, revision FROM memory_observations WHERE id = ?1")?
+            .query_row([local], |row| {
+                Ok(("content", row.get(0)?, None, None, row.get(1)?))
+            })?,
+        _ => tx
+            .prepare_cached("SELECT answer, question, revision FROM primers WHERE id = ?1")?
+            .query_row([local], |row| {
+                Ok(("answer", row.get(0)?, row.get(1)?, None, row.get(2)?))
+            })?,
     };
     let status = rewrite_own_state
         .then(|| written_status(table, snapshot))
@@ -177,15 +177,13 @@ fn update(
         sets.push(format!("metadata_json = ?{}", values.len()));
     }
     values.push(Sql::Integer(local));
-    tx.execute(
-        &format!(
-            "UPDATE {} SET {} WHERE id = ?{}",
-            table.name,
-            sets.join(", "),
-            values.len()
-        ),
-        params_from_iter(values),
-    )?;
+    tx.prepare_cached(&format!(
+        "UPDATE {} SET {} WHERE id = ?{}",
+        table.name,
+        sets.join(", "),
+        values.len()
+    ))?
+    .execute(params_from_iter(values))?;
     let new_text = snapshot.get(text_column).and_then(Value::as_str);
     let text_changed = new_text.is_some() && new_text != old_text.as_deref();
     Ok(ColumnUpdate {
