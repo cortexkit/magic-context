@@ -540,6 +540,116 @@ fn a_workspace_verdict_moves_the_row_with_history_and_undoing_the_run_puts_it_ba
 }
 
 #[test]
+fn a_real_workspace_lift_and_run_undo_replicate_with_their_own_ranks() {
+    use mc_db::shared_changes::test_support::{apply_versions, pending_versions};
+    use std::sync::Arc;
+
+    let author = store(&[]);
+    let peer = store(&[]);
+    for db in [&author.db, &peer.db] {
+        db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            mc_db::shared_changes::install(&tx).unwrap();
+            tx.commit().unwrap();
+        });
+    }
+    let open = |store: &Store| Arc::new(ContextDb::open(&store.db.path).unwrap());
+    insert(&author.db, &[row(1), row(2)]);
+    author.execute("UPDATE memories SET overrides_memory_id = 2 WHERE id = 1");
+    let global: String = author.db.with_connection(|conn| {
+        conn.query_row("SELECT global_id FROM memories WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    });
+    let version = || {
+        pending_versions(open(&author))
+            .into_iter()
+            .find(|row| row.id() == global)
+            .unwrap()
+    };
+    let initial = version();
+    apply_versions(open(&peer), pending_versions(open(&author)));
+
+    let (_, batches) = author.plan(&three());
+    let text = manifest(&[
+        (
+            1,
+            "level=\"workspace\" reason=\"Every project uses the same pipeline.\"",
+        ),
+        (2, "level=\"project\""),
+    ]);
+    author.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::replica_writer::name_writer(
+            &tx,
+            "dreamer",
+            Some(7),
+            &[(format!("dreamer.{WORKSPACE}"), 19)],
+        )
+        .unwrap();
+        assert_eq!(batches[0].apply(&tx, &reply(&text), 7).unwrap().applied, 1);
+        mc_db::replica_writer::unname_writer(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    let lifted = version();
+    assert_eq!(lifted.rank().moves, initial.rank().moves + 1);
+    assert_eq!(lifted.rank().lease_number, 19);
+    let placed = |store: &Store| {
+        store.db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT m.level, m.owner_id, m.content, target.global_id FROM memories m
+         LEFT JOIN memories target ON target.id = m.overrides_memory_id WHERE m.global_id = ?1",
+                [&global],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+        })
+    };
+    let history = |store: &Store| {
+        store.db.with_connection(|conn| {
+            conn.query_row("SELECT count(*) FROM memory_history", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    apply_versions(open(&peer), vec![lifted.clone()]);
+    assert_eq!(placed(&author).0, "workspace");
+    assert_eq!(placed(&author), placed(&peer));
+    assert!(placed(&peer).3.is_some());
+    assert_eq!(history(&author), 1);
+    assert_eq!(history(&peer), 0);
+
+    let owner = OwnerRef {
+        level: "project".into(),
+        owner_id: PROJECT.into(),
+    };
+    author.db.with_connection(|conn| {
+        let plan = plan_run_undo(conn, &owner, 7).unwrap();
+        assert_eq!(plan.restore.len(), 1);
+        undo_run(conn, &owner, 7, &plan).unwrap();
+    });
+    let undone = version();
+    assert!(undone.rank().person > lifted.rank().person);
+    assert_eq!(undone.rank().moves, lifted.rank().moves + 1);
+    assert_eq!(undone.rank().lease_number, 0);
+    apply_versions(open(&peer), vec![undone.clone()]);
+    apply_versions(open(&peer), vec![lifted, undone]);
+    assert_eq!(placed(&author).0, "project");
+    assert_eq!(placed(&author), placed(&peer));
+    assert_eq!(history(&author), 2);
+    assert_eq!(history(&peer), 0);
+}
+
+#[test]
 fn undoing_the_run_leaves_a_moved_memory_that_moved_or_changed_again() {
     let store = store(&[row(1), row(2)]);
     let (_, batches) = store.plan(&three());
