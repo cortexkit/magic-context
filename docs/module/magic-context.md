@@ -834,7 +834,7 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | --- | --- |
 | The memory store could not be opened, so agents work without memory and history. | Run `ck doctor`. |
 | The session store could not be opened, so chats are not kept inside their context window. | Run `ck doctor`. |
-| Magic Context can't go on with any chat, because the database with its memories, notes and summaries (or one of its databases) is damaged. | To choose a backup and see first what it would change, run `ck restore`. If you have no backup, send a report with `ck doctor --issue`. |
+| Magic Context can't go on with any chat, because its database with memories, notes and summaries (or one of its databases) is damaged. | To choose a backup and see first what it would change, run `ck restore`. If you have no backup, send a report with `ck doctor --issue`. |
 | Memory sharing is paused: the joined computers recorded here don't match those in Fonsos and Projects. | Run `ck doctor`. |
 | The memory-sharing state could not be read from the memory store. | Run `ck doctor`. |
 | The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that the CortexKit service is running. Work resumes by itself when the bus is back. |
