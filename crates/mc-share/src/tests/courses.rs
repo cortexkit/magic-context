@@ -45,11 +45,13 @@ impl Node {
     }
 
     pub(super) fn put(&mut self, row: Version, export: bool) {
-        self.store
+        let expected = self
+            .store
             .rows
-            .entry(row.id().into())
-            .or_default()
-            .local(row, export);
+            .get(row.id())
+            .and_then(|row| row.winner())
+            .map(Version::rank);
+        assert!(self.store.commit_local(expected, row, export).unwrap());
     }
 
     pub(super) fn has(&self, row: &Version) -> bool {
@@ -204,6 +206,73 @@ fn actor_prefix_and_lease_win_before_ordinary_edits() {
     assert!(Rank::DELETED
         .advance(Change::Person, t, entropy(0))
         .is_none());
+}
+
+#[test]
+fn a_move_resets_the_lease_and_a_nightly_commit_checks_its_exact_read_rank() {
+    let time = SimTime::seed(33).clock;
+    let old = Lease {
+        created: 1,
+        number: 50,
+    };
+    let new = Lease {
+        created: 1,
+        number: 3,
+    };
+    let first = rank(
+        Rank::default(),
+        Change::Nightly {
+            at_move: 0,
+            lease: old,
+        },
+        time,
+        0,
+    );
+    let moved = rank(first, Change::Move, time, 0);
+    assert!(moved > first);
+    assert_eq!((moved.lease_created, moved.lease_number), (0, 0));
+    assert!(!moved.lease_too_old(moved.moves, new));
+    let late = rank(
+        moved,
+        Change::Nightly {
+            at_move: moved.moves,
+            lease: new,
+        },
+        time,
+        0,
+    );
+    assert!(late > moved);
+    assert!(moved
+        .advance(
+            Change::Nightly {
+                at_move: 0,
+                lease: old
+            },
+            time,
+            entropy(0)
+        )
+        .is_none());
+    let moved_by_run = rank(
+        first,
+        Change::NightlyMove {
+            at_move: first.moves,
+            lease: old,
+        },
+        time,
+        0,
+    );
+    assert_eq!((moved_by_run.moves, moved_by_run.lease_number), (1, 50));
+    let mut store = MemoryStore::default();
+    assert!(store
+        .commit_local(None, body("x", first, "read by run", &[]), true)
+        .unwrap());
+    assert!(store
+        .commit_local(Some(first), body("x", moved, "moved meanwhile", &[]), true)
+        .unwrap());
+    assert!(!store
+        .commit_local(Some(first), body("x", late, "wrong base", &[]), true)
+        .unwrap());
+    assert_eq!(store.rows["x"].winner().unwrap().rank(), moved);
 }
 
 #[test]
@@ -528,6 +597,47 @@ fn a_damaged_checkpoint_does_not_skip_its_surviving_mailbox_prefix() {
 }
 
 #[test]
+fn a_repair_that_cannot_read_the_whole_parent_changes_line() {
+    let mut hub = hub();
+    let mut time = SimTime::seed(35);
+    let mut a = Node::new("a", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    let r = body("x", Rank::default(), "only A retains this", &[]);
+    fixture_successor(&mut hub, "damaged", 1, vec![r.clone()]);
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    let old_line = open_head(&hub, &a.keys).1.line;
+    assert!(a.has(&r));
+    hub.files.parts.remove(&PartName {
+        file: "damaged".into(),
+        index: 0,
+    });
+    let mut b = Node::new("b", Keys::new([1, 2]));
+    drain(&mut hub, &mut time, &mut [&mut b]);
+    assert!(!b.has(&r));
+    assert_ne!(open_head(&hub, &b.keys).1.line, old_line);
+    drain(&mut hub, &mut time, &mut [&mut a, &mut b]);
+    assert!(b.has(&r));
+}
+
+#[test]
+fn hourly_check_detects_a_missing_part_even_if_the_file_was_already_merged() {
+    let mut hub = hub();
+    let mut time = SimTime::seed(36);
+    let mut a = Node::new("a", Keys::new([1]));
+    let r = body("x", Rank::default(), "merged", &[]);
+    a.put(r.clone(), true);
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    let (file, head) = open_head(&hub, &a.keys);
+    hub.files.parts.remove(&PartName { file, index: 0 });
+    time.clock += 60 * 60 * 1000;
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert_ne!(open_head(&hub, &a.keys).1.line, head.line);
+    let mut b = Node::new("b", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut b]);
+    assert!(b.has(&r));
+}
+
+#[test]
 fn quota_cleanup_fences_orphans_but_keeps_current_parts() {
     let mut hub = hub();
     let mut time = SimTime::seed(14);
@@ -629,6 +739,49 @@ fn three_interrupted_first_uploads_can_be_fenced_without_a_head() {
     let mut b = Node::new("b", Keys::new([1]));
     drain(&mut hub, &mut time, &mut [&mut b]);
     assert!(b.has(&row) && b.has(&mailbox_row));
+}
+
+#[test]
+fn six_racing_parts_can_land_after_a_space_read_and_leave_room_for_the_head() {
+    fn races(hub: &mut MemoryHub) {
+        for index in 0..6 {
+            let name = PartName {
+                file: format!("racing-{index}"),
+                index: 0,
+            };
+            assert!(matches!(
+                run(hub.upload(&name, &[0; 256])),
+                Ok(Published::Accepted(_))
+            ));
+        }
+    }
+
+    let mut hub = MemoryHub::new(1, 80_000, 64 * 1024);
+    let orphan = PartName {
+        file: "old-orphan".into(),
+        index: 0,
+    };
+    let reserve = hub.file_capacity / 32;
+    let bytes = vec![0; hub.file_capacity - reserve];
+    assert!(matches!(
+        run(hub.upload(&orphan, &bytes)),
+        Ok(Published::Accepted(_))
+    ));
+    hub.after_file_space = Some(races);
+    let mut time = SimTime::seed(34);
+    let mut a = Node::new("a", Keys::new([1]));
+    let row = body(
+        "x",
+        Rank::default(),
+        "part fits in the scaled reservation",
+        &[],
+    );
+    a.put(row.clone(), true);
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert_eq!(open_head(&hub, &a.keys).1.rows, 1);
+    assert_eq!(hub.files.parts.len(), 1);
+    assert!(hub.files.head.as_ref().unwrap().number > 7);
+    assert!(a.has(&row));
 }
 
 #[test]

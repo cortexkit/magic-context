@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     hub::{
-        Hub, Mailbox, Message, PartName, Published, Session, SessionId, StoredHead, Unavailable,
+        FileSpace, Hub, Mailbox, Message, PartName, Published, Session, SessionId, StoredHead,
+        Unavailable,
     },
     wire,
 };
@@ -50,6 +51,7 @@ pub(super) struct MemoryHub {
     pub(super) pause_after: Option<u64>,
     pub(super) after_head: Option<fn(&mut Self)>,
     pub(super) before_publish: Option<fn(&mut Self)>,
+    pub(super) after_file_space: Option<fn(&mut Self)>,
     incarnation: u64,
 }
 
@@ -75,6 +77,7 @@ impl MemoryHub {
             pause_after: None,
             after_head: None,
             before_publish: None,
+            after_file_space: None,
             incarnation: 0,
         }
     }
@@ -293,6 +296,17 @@ impl Session for MemoryHub {
             .await
     }
 
+    async fn file_space(&mut self) -> Result<FileSpace, Unavailable> {
+        let snapshot = FileSpace {
+            capacity: self.file_capacity,
+            used: self.file_bytes(),
+        };
+        if let Some(after_file_space) = self.after_file_space.take() {
+            after_file_space(self);
+        }
+        self.result(snapshot, None).await
+    }
+
     async fn part(&mut self, name: &PartName) -> Result<Option<Vec<u8>>, Unavailable> {
         self.result(
             self.files.parts.get(name).map(|(_, bytes)| bytes.clone()),
@@ -349,6 +363,7 @@ impl Session for Bound<'_> {
     request!(head() -> Option<StoredHead>);
     request!(replace_head(expected: Option<u64>, bytes: &[u8]) -> Published);
     request!(upload(name: &PartName, bytes: &[u8]) -> Published);
+    request!(file_space() -> FileSpace);
     request!(part(name: &PartName) -> Option<Vec<u8>>);
     request!(list_parts() -> Vec<PartName>);
     request!(purge_part(name: &PartName) -> ());

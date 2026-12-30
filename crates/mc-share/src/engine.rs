@@ -209,7 +209,7 @@ impl Engine {
             .checked_at
             .is_none_or(|last| now < last || now.saturating_sub(last) >= HOUR)
         {
-            let checked = self.check(hub, store, seal, now).await?;
+            let checked = self.check(hub, store, seal, now, false).await?;
             if self.view.as_ref().is_some_and(|old| {
                 old.token != checked.token || old.mailbox.first < checked.mailbox.first
             }) {
@@ -279,7 +279,7 @@ impl Engine {
             // Catch head changes when the reader drains its work instead of
             // leaving an otherwise idle replica waiting for the hourly check.
             self.check_at_idle = false;
-            let checked = self.check(hub, store, seal, now).await?;
+            let checked = self.check(hub, store, seal, now, false).await?;
             self.checked_at = Some(now);
             let changed = checked.token != view.token
                 || checked.mailbox.last != mailbox.last
@@ -300,7 +300,7 @@ impl Engine {
                 now.saturating_add((rt.random() % (u128::from(MAX_WAIT) + 1)) as i64)
             });
             if urgent || now >= after {
-                let checked = self.check(hub, store, seal, now).await?;
+                let checked = self.check(hub, store, seal, now, false).await?;
                 self.checked_at = Some(now);
                 self.view = Some(checked.clone());
                 if checked.token != view.token || checked.mailbox.last != mailbox.last {
@@ -348,8 +348,10 @@ impl Engine {
                         self.refused = true;
                         self.check_now();
                         // Recheck the head before relying on its mailbox coverage.
-                        let checked = self.check(hub, store, seal, now).await?;
-                        let valid = store.state()?.recovery.is_none() && !checked.blocked();
+                        let checked = self.check(hub, store, seal, now, true).await?;
+                        let state = store.state()?;
+                        let valid =
+                            state.recovery.is_none() && !state.damaged_file && !checked.blocked();
                         if let Some(position) = checked
                             .current
                             .as_ref()

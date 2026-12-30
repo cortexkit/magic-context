@@ -225,6 +225,16 @@ pub struct Unavailable;
 /// Durable store operations. Applications can edit rows between steps, but
 /// at most one replica engine drives a particular physical store at a time.
 pub trait Store {
+    /// Freeze a local edit only if its author's read still names the visible
+    /// version. In particular a leased run must not stamp edits based on a
+    /// different row version. None expects that no row exists yet.
+    fn commit_local(
+        &mut self,
+        expected: Option<crate::Rank>,
+        version: Version,
+        may_leave: bool,
+    ) -> Result<bool, Unavailable>;
+
     /// Read replication metadata without scanning the rows.
     fn state(&mut self) -> Result<State, Unavailable>;
 
@@ -293,6 +303,27 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    fn commit_local(
+        &mut self,
+        expected: Option<crate::Rank>,
+        version: Version,
+        may_leave: bool,
+    ) -> Result<bool, Unavailable> {
+        let current = self
+            .rows
+            .get(version.id())
+            .and_then(Row::winner)
+            .map(Version::rank);
+        if current != expected {
+            return Ok(false);
+        }
+        self.rows
+            .entry(version.id().to_owned())
+            .or_default()
+            .local(version, may_leave);
+        Ok(true)
+    }
+
     fn state(&mut self) -> Result<State, Unavailable> {
         Ok(self.state.clone())
     }

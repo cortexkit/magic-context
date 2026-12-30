@@ -14,6 +14,7 @@ impl Engine {
         store: &mut impl Store,
         seal: &impl Seal,
         now: i64,
+        verify_parts: bool,
     ) -> Result<View, Interrupted> {
         let token = hub.head().await?;
         let public = token
@@ -140,6 +141,9 @@ impl Engine {
                 || state.merging.is_some()
                 || reset
                 || changed_line;
+            let remerged = remerged
+                || (!state.damaged_file
+                    && (verify_parts || !all_parts_present(hub, &current.file).await?));
             if remerged {
                 state.merging = Some(current.file.clone());
                 store.apply(Update::State(state.clone()))?;
@@ -222,6 +226,18 @@ impl Engine {
         apply_message(store, seal, message, now).await?;
         Ok(true)
     }
+}
+
+async fn all_parts_present(hub: &mut impl Session, file: &FileRef) -> Result<bool, Interrupted> {
+    if file.parts == 0 {
+        return Ok(true);
+    }
+    let listed = hub.list_parts().await?;
+    Ok(listed
+        .iter()
+        .filter(|name| name.file == file.file && name.index < file.parts)
+        .count()
+        == file.parts as usize)
 }
 
 pub(super) async fn fits(

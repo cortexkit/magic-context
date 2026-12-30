@@ -17,6 +17,8 @@ pub const MAX_MESSAGE: usize = 192 * 1024;
 /// The largest complete full-set envelope. There is room for a mailbox
 /// envelope plus its base64 wrapper and a second seal.
 pub const MAX_PART: usize = 512 * 1024;
+/// Space reserved in the full-set stream so a replacement head always fits.
+pub const HEAD_RESERVE: usize = 64 * 1024;
 /// When batching several rows rather than sending one large row alone.
 pub const TARGET_MESSAGE: usize = 48_000;
 /// Bound the number of row updates in a mailbox message independently of size.
@@ -510,7 +512,7 @@ pub async fn encode_head(
             numbers: &numbers,
         },
         &compress(&body)?,
-        MAX_PART,
+        HEAD_RESERVE,
     )
     .await
 }
@@ -527,7 +529,7 @@ pub async fn open_head(sealer: &impl Seal, bytes: &[u8]) -> Result<(String, Head
             numbers: &numbers,
         },
         bytes,
-        MAX_PART,
+        HEAD_RESERVE,
     )
     .await?;
     let head = Head {

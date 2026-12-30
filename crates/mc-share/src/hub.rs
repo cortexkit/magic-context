@@ -81,6 +81,16 @@ pub struct PartName {
     pub index: u32,
 }
 
+/// Byte counts for the full-set stream. Other writers can act between this
+/// observation and a subsequent upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileSpace {
+    /// Stream admission limit, including the current head.
+    pub capacity: usize,
+    /// Bytes currently in the stream, including unfinished uploads.
+    pub used: usize,
+}
+
 /// The session factory. A restore or reconnection ends the old session and
 /// fences every request in it, including requests queued by the transport.
 pub trait Hub {
@@ -148,6 +158,9 @@ pub trait Session {
         expected: Option<u64>,
         bytes: &[u8],
     ) -> impl Future<Output = Result<Published, Unavailable>> + Send;
+
+    /// Inspect full-set byte use before uploading one more part.
+    fn file_space(&mut self) -> impl Future<Output = Result<FileSpace, Unavailable>> + Send;
 
     /// Upload immutable data at a unique part subject without evicting any
     /// previously uploaded bytes if the stream is full.

@@ -37,7 +37,7 @@ impl Engine {
         let Some(epoch) = seal.newest_key() else {
             return Ok(Activity::Blocked);
         };
-        let line = if state.recovery.is_some() || view.current.is_none() {
+        let line = if state.recovery.is_some() || state.damaged_file || view.current.is_none() {
             id(rt)
         } else {
             state.line.clone().ok_or(Interrupted::Retry)?
@@ -283,6 +283,13 @@ async fn upload(
         let bytes = wire::encode_part(seal, epoch, file, index, part)
             .await
             .map_err(|_| Interrupted::Retry)?;
+        // Leave head room without pretending the observation and upload are
+        // atomic. Each racing writer can cross the mark by only one part.
+        let space = hub.file_space().await?;
+        let reserve = 4_000_000.min(space.capacity / 32);
+        if space.capacity.saturating_sub(space.used) < reserve {
+            return Ok(Published::Full);
+        }
         match hub.upload(&name, &bytes).await? {
             Published::Full => return Ok(Published::Full),
             Published::Conflict => return Err(Interrupted::Retry),

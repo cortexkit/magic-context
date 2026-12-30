@@ -60,6 +60,13 @@ pub enum Change {
     Removal,
     /// A change of owner or level.
     Move,
+    /// A change of owner or level performed as part of a leased nightly run.
+    NightlyMove {
+        /// Identifies the move generation used when the run read the row.
+        at_move: u64,
+        /// Lease of the run making the move.
+        lease: Lease,
+    },
     /// A leased nightly change calculated for a specific move generation.
     Nightly {
         /// Identifies the move generation of the row used by the run.
@@ -141,9 +148,19 @@ impl Rank {
             Change::Person => self.person = self.person.advance(clock_ms, entropy.actor)?,
             Change::Agent => self.agent = self.agent.advance(clock_ms, entropy.actor)?,
             Change::Removal => self.removal = self.removal.advance(clock_ms, entropy.actor)?,
-            Change::Move => self.moves = self.moves.checked_add(1)?,
+            Change::Move => {
+                self.moves = self.moves.checked_add(1)?;
+                (self.lease_created, self.lease_number) = (0, 0);
+            }
+            Change::NightlyMove { at_move, lease } => {
+                if self.moves != at_move || self.lease_too_old(at_move, lease) {
+                    return None;
+                }
+                self.moves = self.moves.checked_add(1)?;
+                (self.lease_created, self.lease_number) = (lease.created, lease.number);
+            }
             Change::Nightly { at_move, lease } => {
-                if self.lease_too_old(at_move, lease) {
+                if self.moves != at_move || self.lease_too_old(at_move, lease) {
                     return None;
                 }
                 (self.lease_created, self.lease_number) =
