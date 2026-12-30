@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use mc_db::shared_store::change_over::{begin, OldStream};
 
 use super::hub::{Ack, Hub, HubError, HubMessage, InMemoryHub, StreamInfo};
 use super::hub_gate::{Admission, HubGate, HubStatus, MoveStatus, RoundError};
@@ -248,6 +249,21 @@ impl Fixture {
 
     fn status_at(&self, call: &'static str, reply: Reply, mark: bool) {
         self.calls.on(call, self.change_status(reply, mark));
+    }
+
+    fn begin_change_over(&self) -> impl FnOnce() + Send + 'static {
+        let db = self.computer.db.clone();
+        let last_seq = self.stream.messages().last().unwrap().seq;
+        move || {
+            begin(
+                &db,
+                OldStream {
+                    last_seq,
+                    gap: false,
+                },
+            )
+            .unwrap()
+        }
     }
 
     fn change_status(&self, reply: Reply, mark: bool) -> impl FnOnce() + Send + 'static {
@@ -930,6 +946,76 @@ async fn marker_during_open_stops_before_the_first_apply() {
     assert_eq!(fixture.computer.replica.position().unwrap(), 1);
     assert!(fixture.acked().is_empty());
     fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn change_over_blocks_an_old_round_before_any_stream_work() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.begin_change_over()();
+    let outbox = fixture.outbox();
+
+    assert!(fixture.round_result(Some(STREAM_ID)).await.is_err());
+    assert_eq!(fixture.calls.take(), ["status"]);
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn change_over_after_fetch_refuses_the_inflight_arrival() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    let visible = fixture.computer.live();
+    fixture.calls.on("open 2", fixture.begin_change_over());
+
+    let error = fixture.round_result(Some(STREAM_ID)).await.unwrap_err();
+    assert!(error.starts_with("applying 2:"), "{error}");
+    assert_eq!(
+        without_status(&fixture.calls.take()),
+        ["starts_consumer 1", "fetch 1", "open 2"]
+    );
+    assert_eq!(fixture.computer.live(), visible);
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn change_over_after_get_preserves_the_unread_record_and_body() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.computer.execute(
+        "UPDATE replica_state SET stream_seq = 3;
+         INSERT INTO replica_rejects (stream_seq, subject, reason, recorded_at)
+         VALUES (2, 'memory', 'unread by ck-mc 0.0.1: unknown level', 0);",
+    );
+    let visible = fixture.computer.live();
+    fixture.calls.on("open 1", fixture.begin_change_over());
+
+    assert_eq!(fixture.computer.replica.follow().await.unwrap(), 1);
+    assert_eq!(
+        fixture.calls.take(),
+        ["starts_consumer 3", "get 2", "open 1", "fetch 3"]
+    );
+    assert_eq!(fixture.computer.live(), visible);
+    assert_eq!(
+        fixture
+            .computer
+            .texts("SELECT reason FROM replica_rejects WHERE stream_seq = 2"),
+        ["unread by ck-mc 0.0.1: unknown level"]
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn change_over_after_publish_entry_refuses_the_outbox_claim() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    assert_eq!(outbox.len(), 1);
+    fixture.calls.on("status", fixture.begin_change_over());
+
+    let admission = Admission::new(&fixture.gate, Some(STREAM_ID));
+    let result = fixture.computer.replica.publish_admitted(&admission).await;
+    assert!(
+        matches!(result, Err(RoundError::Failed(error)) if error.starts_with("claiming the outbox:"))
+    );
+    assert_eq!(fixture.calls.take(), ["status"]);
+    assert_eq!(fixture.outbox(), outbox);
 }
 
 #[tokio::test]

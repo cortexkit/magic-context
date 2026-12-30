@@ -352,6 +352,50 @@ fn a_person_can_edit_again_while_a_restore_is_still_waiting() {
 }
 
 #[test]
+fn a_passed_body_ahead_of_the_visible_change_lowers_the_rank_and_marks_a_gap() {
+    let f = Fixture::new();
+    f.settled(1, "same", "This computer's visible change.");
+    f.sql("INSERT INTO replica_outbox(kind,local_id,revision,base_revision,created_at,change,state,actor)
+               VALUES ('memory',1,65543,65539,1800000000000,'update','pending','dreamer');
+           INSERT INTO replica_passed (global_id,seq,revision,body) VALUES ('same',17,65544,'{}');");
+    f.begin();
+    assert!(!f.value::<bool>("SELECT gap FROM shared_change_over"));
+
+    let old = f.complete();
+    let version = f.version("same");
+    let passed_last = (8 << 33) | (17 << 1);
+    assert_eq!(version.rank().last.packed(), passed_last - 1);
+    assert!(
+        old.gap,
+        "conversion itself must record the missing deciding body"
+    );
+    assert!(matches!(version.content(), Content::Body { fields }
+        if fields["content"] == "This computer's visible change."));
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_passed"), 1);
+}
+
+#[test]
+fn a_persons_new_memory_without_an_outbox_row_gets_a_person_stamp() {
+    let f = Fixture::new();
+    f.sql("INSERT INTO replica_applying VALUES (1)");
+    f.memory(1, None, "Remember this, please.");
+    f.sql(
+        "UPDATE memories SET source_type='person', created_at=1800000000004 WHERE id=1;
+           DELETE FROM replica_applying;",
+    );
+    assert!(f
+        .value::<Option<String>>("SELECT global_id FROM memories WHERE id=1")
+        .is_none());
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_outbox"), 0);
+
+    f.begin();
+    f.complete();
+    let id: String = f.value("SELECT global_id FROM memories WHERE id=1");
+    assert!(id.starts_with("r."));
+    assert_eq!(f.version(&id).rank().person.millis(), 1_800_000_000_004);
+}
+
+#[test]
 fn bodies_keep_links_and_derived_row_state_for_settled_and_waiting_changes() {
     for waiting in [false, true] {
         let f = Fixture::new();
@@ -494,4 +538,99 @@ fn the_coverage_certificate_cannot_survive_a_gap_in_capture() {
             matches!(f.version(&id).content(), Content::Body { fields } if fields["content"] == "Inserted while capture was missing.")
         );
     }
+}
+
+#[test]
+fn a_time_limited_page_checkpoints_the_last_row_it_converted() {
+    let f = Fixture::new();
+    for (local, id) in [(1, "a"), (2, "b"), (3, "c")] {
+        f.settled(local, id, id);
+    }
+    f.sql("UPDATE memories SET level='project', owner_id='pj-a'; DELETE FROM replica_outbox");
+    f.begin();
+    while f.value::<i64>("SELECT phase FROM shared_change_over") < VERSION_PHASE {
+        convert(&f.db, 3).unwrap();
+    }
+
+    let progress = convert_with_policy(
+        &f.db,
+        3,
+        Some(&|_, _| {
+            std::thread::sleep(PAGE_WORK + Duration::from_millis(5));
+            Ok(true)
+        }),
+    )
+    .unwrap();
+    assert!(!progress.finished);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 1);
+    assert_eq!(
+        f.value::<String>("SELECT global_after FROM shared_change_over"),
+        "a"
+    );
+
+    convert(&f.db, 3).unwrap();
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 3);
+    assert_eq!(
+        f.value::<i64>("SELECT phase FROM shared_change_over"),
+        VERSION_PHASE
+    );
+    f.complete();
+}
+
+#[test]
+fn finish_checks_the_capture_text_even_with_a_current_certificate() {
+    let f = Fixture::new();
+    f.settled(1, "old", "Known and converted.");
+    f.begin();
+    while !convert(&f.db, 1).unwrap().finished {}
+    write(&f.db, |tx| {
+        tx.execute_batch(
+            "DROP TRIGGER memories_shared_ai;
+            CREATE TRIGGER memories_shared_ai AFTER INSERT ON memories BEGIN SELECT 1; END;",
+        )?;
+        // Isolate the SQL check: give the certificate the current schema
+        // cookie even though the same-named trigger does not record inserts.
+        let cookie: i64 = tx.pragma_query_value(None, "schema_version", |r| r.get(0))?;
+        tx.execute("UPDATE shared_change_over SET proof_schema = ?1", [cookie])?;
+        assert!(proof::certified(tx)?);
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(finish(&f.db).unwrap().is_none());
+    assert_eq!(
+        f.value::<String>("SELECT stage FROM shared_change_over"),
+        "converting"
+    );
+    assert_eq!(
+        f.value::<i64>("SELECT phase FROM shared_change_over"),
+        PROOF_START
+    );
+    f.complete();
+}
+
+#[test]
+fn writer_naming_does_not_freeze_the_legacy_outbox_after_capture_switches() {
+    let f = Fixture::new();
+    f.settled(1, "old", "Waiting under an earlier lease.");
+    f.sql("INSERT INTO replica_outbox (kind,local_id,revision,base_revision,change,created_at,actor,epoch,state)
+           VALUES ('memory',1,65540,65539,'update',1,'dreamer',4,'pending')");
+    f.begin();
+
+    write(&f.db, |tx| {
+        crate::replica_writer::name_writer(
+            tx,
+            "dreamer",
+            Some(10),
+            &[("dreamer.global".into(), 5)],
+        )?;
+        assert!(
+            tx.query_row("SELECT frozen IS NULL FROM replica_outbox", [], |r| r
+                .get::<_, bool>(0))?
+        );
+        crate::replica_writer::unname_writer(tx)
+    })
+    .unwrap();
+    assert!(f.value::<bool>("SELECT frozen IS NULL FROM replica_outbox"));
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_writer"), 0);
 }

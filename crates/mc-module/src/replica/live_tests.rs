@@ -536,6 +536,36 @@ fn the_hub_is_asked_again_after_five_seconds_doubling_to_five_minutes() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn change_over_stops_the_old_live_task_before_it_asks_for_a_box() {
+    use mc_db::shared_store::change_over::{begin, OldStream};
+
+    let server = Server::new();
+    let fake = Fake::new(&server, vec![Refusal::NotGranted]);
+    let (db, _dir) = store();
+    begin(
+        &db,
+        OldStream {
+            last_seq: 0,
+            gap: false,
+        },
+    )
+    .unwrap();
+    let live = live_with_status(
+        &fake,
+        &db,
+        &Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(HubGate::new(TestMoveStatus::new(true))),
+    );
+    let (_stop, receiver) = watch::channel(false);
+
+    tokio::time::timeout(Duration::from_secs(1), live.run(receiver))
+        .await
+        .expect("the legacy task must exit without waiting for its stop signal");
+    assert_eq!(fake.asks(), 0);
+}
+
 /// After a restart the vault can stay closed for hours. The hub is asked
 /// within ten seconds of the bus being there, and then as after any start.
 #[tokio::test(start_paused = true)]
