@@ -61,7 +61,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION},
+        context_db::{FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION},
         context_migrations::{live_schema_version, upgrade_through},
         schema_compat::{self, Compatibility},
     };
@@ -79,20 +79,18 @@ mod tests {
             125
         );
         assert!(old.prepare("SELECT * FROM side_chat_releases").is_err());
-        drop(old);
-
-        let new = ContextDb::open(&path).unwrap();
-        new.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn)?, VERSION);
-            conn.execute(
-                "INSERT INTO side_chat_releases
-                     (runner, harness, session, enqueued_at_ms, next_attempt_at_ms)
-                 VALUES ('runner', 'harness', 'mc-dream:work', 1, 2)",
-                [],
-            )
-        })
+        assert_eq!(
+            upgrade_through(&mut old, 125, VERSION as u32).unwrap(),
+            VERSION
+        );
+        old.execute(
+            "INSERT INTO side_chat_releases
+                 (runner, harness, session, enqueued_at_ms, next_attempt_at_ms)
+             VALUES ('runner', 'harness', 'mc-dream:work', 1, 2)",
+            [],
+        )
         .unwrap();
-        drop(new);
+        drop(old);
 
         let old = Connection::open(&path).unwrap();
         assert_eq!(
