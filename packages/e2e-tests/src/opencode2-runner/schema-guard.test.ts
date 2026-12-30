@@ -69,3 +69,9 @@ test("an unpinned 2.6 host requires its exact external schema rather than the pi
 	expect(() => schemaGeneration("opencode v2.6.0")).toThrow("No e2e LLM schema bundle");
 	expect(() => schemaGeneration("opencode v2.6.0", "2.5.1")).toThrow("No e2e LLM schema bundle");
 });
+
+test("OpenCode 2.7 uses only the exact external schema", () => {
+	expect(schemaGeneration("opencode v2.7.0", "2.7.0")).toBe("2.7");
+	expect(() => schemaGeneration("opencode v2.7.0")).toThrow("No e2e LLM schema bundle");
+	expect(() => schemaGeneration("opencode v2.7.0", "2.6.7")).toThrow("No e2e LLM schema bundle");
+});

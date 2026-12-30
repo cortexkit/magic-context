@@ -20,7 +20,7 @@ export async function requireSchemaGuard(
 	);
 }
 
-export function schemaGeneration(version: string, externalVersion?: string): "2.0" | "2.1" | "2.2" | "2.3" | "2.4" | "2.5" | "2.6" {
+export function schemaGeneration(version: string, externalVersion?: string): "2.0" | "2.1" | "2.2" | "2.3" | "2.4" | "2.5" | "2.6" | "2.7" {
 	if (/^opencode v2\.0\.\d+$/.test(version)) return "2.0";
 	if (version === "opencode v2.1.0") return "2.1";
 	if (/^opencode v2\.2\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.2";
@@ -28,6 +28,7 @@ export function schemaGeneration(version: string, externalVersion?: string): "2.
 	if (/^opencode v2\.4\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.4";
 	if (/^opencode v2\.5\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.5";
 	if (/^opencode v2\.6\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.6";
+	if (/^opencode v2\.7\.\d+$/.test(version) && version === `opencode v${externalVersion}`) return "2.7";
 	throw new Error(`No e2e LLM schema bundle for ${version}`);
 }
 
