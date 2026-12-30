@@ -42,6 +42,29 @@ fn damage_page(path: &Path, conn: Connection, page: u32) {
     file.write_all(&[0; 8]).unwrap();
 }
 
+fn log_of(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}-wal",
+        path.file_name().unwrap().to_str().unwrap()
+    ))
+}
+
+/// Leave `path` as a power cut does after `change`: a closed file from before
+/// it, and the log that alone holds it.
+fn cut_power_after(path: &Path, change: &str) {
+    let live = path.with_file_name("live.db");
+    fs::copy(path, &live).unwrap();
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; {change}"
+    ))
+    .unwrap();
+    fs::copy(&live, path).unwrap();
+    fs::copy(log_of(&live), log_of(path)).unwrap();
+    drop(conn);
+    fs::remove_file(live).unwrap();
+}
+
 /// The question that `ck restore` asks every running module, from an ordinary
 /// program on this computer.
 async fn restore_here(fixture: &Fixture) -> Value {
@@ -87,7 +110,11 @@ async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, earl
             }
         }
         damage(&path);
-        before = Some((files(dir), fs::read(path).unwrap()));
+        before = Some((
+            files(dir),
+            fs::read(&path).unwrap(),
+            fs::read(log_of(&path)).ok(),
+        ));
     })
     .await;
 
@@ -136,18 +163,26 @@ async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, earl
         );
     }
 
-    let (names, bytes) = before.unwrap();
+    let (names, bytes, log) = before.unwrap();
     let (_, next) = fixture.health().await;
     assert_eq!(next, health, "the process keeps reporting the first damage");
     assert_eq!(fs::read(dir.join(file)).unwrap(), reported);
     assert_eq!(files(&dir), reported_names);
+    let mut reported_names = reported_names;
+    if let Some(log) = log {
+        // Whoever repairs the file later needs both as the power cut left
+        // them. The start may add to the log before it meets the damage.
+        assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+        assert!(fs::read(log_of(&dir.join(file))).unwrap().starts_with(&log));
+        // SQLite's index of the log is made anew at each start.
+        reported_names.remove(std::ffi::OsStr::new(&format!("{file}-shm")));
+    }
     if early {
         assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
         assert_eq!(reported_names, names);
     } else {
         // Ordinary startup may publish the catalog before the later read
         // reports damage. It still must not create another store or sidecar.
-        let mut reported_names = reported_names;
         reported_names.remove(std::ffi::OsStr::new("engram-catalog.json"));
         assert_eq!(reported_names, names);
     }
@@ -161,6 +196,54 @@ async fn damaged_headers_register_without_replacing_either_store() {
             |path| fs::write(path, b"this is not SQLite").unwrap(),
             "SQLITE_NOTADB",
             true,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_log_beside_a_damaged_store_stays_with_it() {
+    for (file, page, change) in [
+        (
+            "mc.db",
+            "project_removal_chats_started",
+            "INSERT INTO schema_migrations_meta (key, value) VALUES ('in the log', 'only')",
+        ),
+        (
+            "sessions.db",
+            "view_decisions_at",
+            "INSERT INTO sessions (runner, harness, session, state)
+             VALUES ('r', 'h', 'only in the log', '{}')",
+        ),
+    ] {
+        let healthy = |path: &Path| {
+            if file == "mc.db" {
+                drop(ContextDb::create(path).unwrap());
+            } else {
+                drop(Store::open(path).unwrap());
+            }
+        };
+        assert_damaged(
+            file,
+            |path| {
+                healthy(path);
+                destroy_page(path, page);
+                cut_power_after(path, change);
+            },
+            "SQLITE_CORRUPT",
+            false,
+        )
+        .await;
+        assert_damaged(
+            file,
+            |path| {
+                healthy(path);
+                cut_power_after(path, change);
+                let mut store = fs::OpenOptions::new().write(true).open(path).unwrap();
+                store.write_all(&[b'x'; 100]).unwrap();
+            },
+            "SQLITE_NOTADB",
+            false,
         )
         .await;
     }

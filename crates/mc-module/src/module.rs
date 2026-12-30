@@ -525,7 +525,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         agent_data: bool,
         starting: bool,
     ) -> Result<Self, mc_db::startup_error::StartupError> {
-        use mc_db::startup_error::StartupError;
+        use mc_db::startup_error::{StartupError, StoreFile};
         if let Some(db) = &db {
             if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
@@ -556,6 +556,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     return Err(error);
                 }
             }
+            // From here on nothing that the stores hold can end the start.
+            db.opened_for_good()
+                .map_err(|error| StoreFile::Context.sqlite(error, |error| error.to_string()))?;
+        }
+        if let Some(store) = &store {
+            store
+                .opened_for_good()
+                .map_err(|error| StoreFile::Sessions.sqlite(error, |error| error.to_string()))?;
         }
         // A worker that was running when a move took its chat must not save
         // over what the mover wrote: every session save asks the gate.

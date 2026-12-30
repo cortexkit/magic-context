@@ -212,6 +212,66 @@ fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
     }
 }
 
+#[tokio::test]
+async fn a_log_from_before_the_start_is_kept_until_the_start_has_succeeded() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as KEEPS;
+
+    for found in [false, true] {
+        let f = Fixture::new();
+        if found {
+            for (store, change) in [
+                (
+                    f.context(),
+                    "INSERT INTO schema_migrations_meta (key, value) VALUES ('k', 'v')",
+                ),
+                (
+                    f.sessions(),
+                    "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+                ),
+            ] {
+                let live = f.dir().join("live.db");
+                fs::copy(&store, &live).unwrap();
+                let conn = Connection::open(&live).unwrap();
+                conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {change}"))
+                    .unwrap();
+                fs::copy(&live, &store).unwrap();
+                fs::copy(
+                    f.dir().join("live.db-wal"),
+                    super::read_only::sidecar(&store, "-wal"),
+                )
+                .unwrap();
+            }
+        }
+        let (db, store) = f.start(NOW, |_| ()).unwrap();
+        let keeps = |db: &ContextDb, store: &Store| {
+            [
+                db.with_connection(|conn| conn.db_config(KEEPS)).unwrap(),
+                store
+                    .with_connection_for_restore(|conn| conn.db_config(KEEPS))
+                    .unwrap(),
+            ]
+        };
+        assert_eq!(keeps(&db, &store), [found; 2]);
+        let module = crate::module::Module::with_journal_for_start(
+            crate::transport::SubcRunnerClient::new(
+                f.dir().join("unused-connection.json"),
+                std::sync::Arc::new(crate::child_scopes::ChildScopes::new(MODULE)),
+            ),
+            crate::pass::Settings::default(),
+            db,
+            store,
+            std::sync::Arc::new(crate::agent_data::Journal::in_memory()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            keeps(module.store_db().unwrap(), &module.serving_store().unwrap()),
+            [false; 2],
+            "a module that serves must merge its log when it stops"
+        );
+    }
+}
+
 fn save_chat(f: &Fixture) {
     Connection::open(f.sessions())
         .unwrap()

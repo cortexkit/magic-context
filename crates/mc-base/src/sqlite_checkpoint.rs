@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 #[derive(Clone, Copy)]
 enum StoreFile {
@@ -81,6 +81,30 @@ fn restore_commits_request_full_sync_and_restore_the_serving_policy() {
     })
     .unwrap();
     assert_eq!(levels(&conn).unwrap(), before);
+}
+
+/// Call before the first statement on `conn`. When the last connection closes,
+/// SQLite writes the log into the database and deletes it. A log that lies
+/// there before the start is what a power cut or a kill left. If the start
+/// then finds the database damaged, both files have to stay as they are:
+/// somebody may still get data out of them. Without such a log the usual
+/// cleaning up is right, because it removes only the start's own files.
+pub fn keep_found_log(conn: &Connection) -> rusqlite::Result<()> {
+    // SQLite puts the log beside the file that a link points to, and its own
+    // name of the database has the links resolved.
+    let found = conn.path().is_some_and(|path| {
+        std::fs::metadata(format!("{path}-wal")).is_ok_and(|log| log.len() > 0)
+    });
+    if found {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    }
+    Ok(())
+}
+
+/// Clean up at the last close again: the database can be used.
+pub fn merge_log_at_close(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    Ok(())
 }
 
 /// Open a closed database without creating SQLite sidecars. The caller must

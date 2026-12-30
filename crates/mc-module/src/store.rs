@@ -888,6 +888,7 @@ impl SessionsOpen {
             )
         }
         .map_err(sessions_error(path))?;
+        crate::sqlite_checkpoint::keep_found_log(&connection).map_err(sessions_error(path))?;
         #[cfg(test)]
         let connection =
             crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
@@ -909,13 +910,22 @@ impl SessionsOpen {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_for_start(
+        let store = Self::open_for_start(
             path,
             SessionsOpen::existing(path).map_err(|error| error.to_string())?,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
+    /// The store turned out to be usable. Until then a log that was there
+    /// before stays as it is, see [`crate::sqlite_checkpoint::keep_found_log`].
+    pub(crate) fn opened_for_good(&self) -> rusqlite::Result<()> {
+        crate::sqlite_checkpoint::merge_log_at_close(&self.lock())
+    }
+
+    /// The start calls [`Self::opened_for_good`] when it has read what it needs.
     pub(crate) fn open_for_start(
         path: &Path,
         prepared: Option<SessionsOpen>,
@@ -927,7 +937,9 @@ impl Store {
         // A retry can open a destination that already holds kept chats, and
         // an old store may be opened in its private migration copy. Preserve
         // the runner's decisions in both; ordinary starts still prune them.
-        Self::open_for_restore_typed(path).map_err(|error| error.to_string())
+        let store = Self::open_for_restore_typed(path).map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
     pub(crate) fn open_for_restore_typed(path: &Path) -> Result<Self, StartupError> {
