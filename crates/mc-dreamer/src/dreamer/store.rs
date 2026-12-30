@@ -359,6 +359,23 @@ pub fn rearm_own_app_waits(
     )
 }
 
+/// A model that a person has just chosen, or allowed to run without a known
+/// price, counts for every app. A closed app stays held: a changed setting
+/// doesn't open it.
+pub fn rearm_settings_waits(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE dream_schedules AS s SET next_due_at = ?1
+          WHERE s.level = 'project' AND s.last_status = 'waiting'
+            AND s.next_due_at IS NULL AND trim(s.schedule) <> ''
+            AND (SELECT json_extract(r.batches_json, '$[#-1].own_app_setup') IS NOT NULL
+                        AND json_extract(r.batches_json, '$[#-1].code') IS NOT 'app_closed'
+                   FROM dream_task_runs r
+                  WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                  ORDER BY r.id DESC LIMIT 1)",
+        [now],
+    )
+}
+
 pub(super) fn closed_app_holds(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     conn.prepare(
         "SELECT DISTINCT (SELECT CASE WHEN json_extract(r.batches_json, '$[#-1].code') = 'app_closed'

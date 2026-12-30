@@ -1563,6 +1563,55 @@ async fn app_curate_waits(code: &'static str, expected: &[i64]) {
     }
 }
 
+#[test]
+fn a_changed_setting_releases_the_holds_that_wait_for_one_and_no_other() {
+    let (_dir, db) = store();
+    let held = [
+        ("model", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+        (
+            "tools",
+            r#"{"code":"tools_unsupported","own_app_setup":"opencode2"}"#,
+        ),
+        ("closed", r#"{"code":"app_closed","own_app_setup":"pi"}"#),
+        ("limit", r#"{"code":"account_limit"}"#),
+        ("off", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+        ("newer", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+    ];
+    db.with_connection(|conn| {
+        let run = |project: &str, batch: &str| {
+            conn.execute(
+                "INSERT INTO dream_task_runs(level, owner_id, task, kind, profile, started_at, outcome, batches_json)
+                 VALUES ('project', ?1, 'curate', 'curate', 'swe', 1, 'waiting', '[' || ?2 || ']')",
+                [project, batch],
+            )
+            .unwrap();
+        };
+        for (project, batch) in held {
+            conn.execute(
+                "INSERT INTO dream_schedules(level, owner_id, task, schedule, last_status, next_due_at)
+                 VALUES ('project', ?1, 'curate', ?2, 'waiting', NULL)",
+                [project, if project == "off" { "" } else { "0 3 * * *" }],
+            )
+            .unwrap();
+            run(project, batch);
+        }
+        run("newer", r#"{"code":"account_limit"}"#);
+    });
+    own_app_curate_fixture(&db).app_settings_changed(&db, 77);
+    let released: Vec<(String, i64)> = db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT owner_id, next_due_at FROM dream_schedules
+              WHERE next_due_at IS NOT NULL ORDER BY owner_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    });
+    assert_eq!(released, [("model".into(), 77), ("tools".into(), 77)]);
+}
+
 #[tokio::test]
 async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
     let (_dir, db) = store();

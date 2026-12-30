@@ -250,6 +250,14 @@ impl Engine {
         }
     }
 
+    /// Routing's settings changed. Its event isn't stored, so one that gets
+    /// lost leaves the hold to the app's next Setup.
+    pub fn app_settings_changed(&self, db: &ContextDb, now: i64) {
+        if let Err(error) = db.with_connection(|conn| store::rearm_settings_waits(conn, now)) {
+            tracing::warn!(%error, "ck-mc: dreamer: tasks that wait for a changed setting stay held");
+        }
+    }
+
     pub fn app_chat_deleted(&self, db: &ContextDb, chat: &SessionRef) -> bool {
         self.deleted_app_chats
             .lock()

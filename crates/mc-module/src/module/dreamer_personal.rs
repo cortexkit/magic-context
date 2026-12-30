@@ -435,4 +435,78 @@ mod tests {
             assert_eq!(runs as usize, expected.len());
         }
     }
+
+    #[tokio::test]
+    async fn a_model_chosen_in_the_settings_starts_the_held_nightly_task_again() {
+        use mc_ports::own_app::test_support::Owner;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let now = now_ms();
+        seed_nightly_chats(dir.path(), &db, &store, now);
+        let owner = Owner::new(|method, _| {
+            assert_eq!(method, "personal.task_model");
+            Ok(
+                json!({"result":{"none":{"code":"cost_unknown","message":"no price","retryable":false}}}),
+            )
+        });
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"dreamer":{"enabled":true,"tasks":{"curate":{"schedule":"0 5 * * *"}}}}"#,
+        )
+        .unwrap();
+        let module = Module::new(
+            owner,
+            Config::Files(crate::config::Loader::with_user_path(config_path)),
+            Some(db),
+            Some(store),
+        );
+        let db = module.inner.db.as_ref().unwrap();
+        let engine = module.inner.app_dreamer.as_ref().unwrap();
+        let next_due = || {
+            db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT next_due_at FROM dream_schedules WHERE task='swe:curate'",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap()
+            })
+        };
+        let round = || async {
+            module.personal_dreamer_round(db, now_ms()).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !engine.is_idle_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            module.inner.client.calls().len()
+        };
+        round().await;
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE dream_schedules SET next_due_at=?1 WHERE task='swe:curate'",
+                [now],
+            )
+            .unwrap()
+        });
+        assert_eq!(round().await, 1);
+        assert_eq!(next_due(), None);
+        assert_eq!(round().await, 1);
+
+        module.routing_changed(now_ms());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while next_due().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(round().await, 2);
+    }
 }
