@@ -1,6 +1,6 @@
 //! The health and refusal reported while an own store cannot be opened.
 
-pub use mc_db::startup_error::{Damage, StartupError, StoreFile};
+pub use mc_db::startup_error::{Damage, Sign, StartupError, StoreFile};
 use subc_client_rs::{HealthReport, HealthStatus};
 
 /// Answers every call. Not `store_unavailable`, which callers may repeat:

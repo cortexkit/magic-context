@@ -99,6 +99,7 @@ pub(super) fn check_with_open(
         _ => (),
     }
     let mut sessions_unknown = Vec::new();
+    let mut has_chats = false;
     if !scan.expired(budget) {
         let mut sessions = data.sidecars(SESSION_DB);
         if inspect_sessions
@@ -126,6 +127,11 @@ pub(super) fn check_with_open(
                         )),
                         _ => (),
                     }
+                    has_chats = conn
+                        .query_row("SELECT EXISTS (SELECT 1 FROM sessions)", [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap_or(false);
                     let normal = if status.can_serve() {
                         // Name unrecognized session tables that prevent cleanup of retired chats.
                         sessions_unknown =
@@ -166,6 +172,12 @@ pub(super) fn check_with_open(
                     false
                 }
                 Err(_) => {
+                    context_unreadable = true;
+                    false
+                }
+                // The start takes an empty `mc.db` for damaged when `sessions.db`
+                // holds a chat, and creates it again otherwise.
+                Ok(None) if has_chats && is_empty_file(data, CONTEXT_DB) => {
                     context_unreadable = true;
                     false
                 }
@@ -818,6 +830,14 @@ pub(super) fn header(data: &DataDir, db: &str) -> io::Result<Option<u32>> {
         return Ok(None);
     };
     read_header(&mut file)
+}
+
+fn is_empty_file(data: &DataDir, db: &str) -> bool {
+    open_store(data, db)
+        .ok()
+        .flatten()
+        .and_then(|file| file.metadata().ok())
+        .is_some_and(|file| file.len() == 0)
 }
 
 /// Whether the plugin's database is there but isn't one SQLite can read. The

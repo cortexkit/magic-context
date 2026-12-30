@@ -30,10 +30,10 @@ fn reasons_by_priority() -> [Reason; 14] {
 
 #[test]
 fn every_health_summary_follows_supervisor_rules() {
-    use crate::damaged_store::{summary, Damage, StoreFile};
+    use crate::damaged_store::{summary, Damage, Sign, StoreFile};
     let damaged = [StoreFile::Context, StoreFile::Sessions].map(|store| {
-        let code = rusqlite::ffi::SQLITE_NOTADB;
-        (format!("{store:?}"), summary(Damage { store, code }).into())
+        let sign = Sign::Empty;
+        (format!("{store:?}"), summary(Damage { store, sign }).into())
     });
     let texts = reasons_by_priority()
         .into_iter()

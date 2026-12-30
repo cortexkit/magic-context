@@ -53,6 +53,12 @@ fn open_with_boundary_reporting(
     progress: &dyn Fn(u32),
 ) -> Result<ContextDb, StartupError> {
     let previous = path.with_file_name(PREVIOUS_CONTEXT_DB);
+    remove_empty_store(path).map_err(|error| {
+        format!(
+            "ck-mc: cannot replace the empty {}: {error}",
+            path.display()
+        )
+    })?;
     if store_file_exists(path)? {
         if crate::storage_paths::same_store_file(&previous, path).map_err(|error| {
             format!("ck-mc: cannot verify the context.db and mc.db split: {error}")
@@ -95,6 +101,31 @@ fn open_with_boundary_reporting(
 
     tracing::info!(path = %path.display(), "ck-mc: creating mc.db");
     ContextDb::create_typed(path)
+}
+
+/// Whether there is a file at `path` that holds nothing.
+pub fn is_empty_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0)
+}
+
+/// A power cut soon after the first start can leave `mc.db` without a byte.
+/// SQLite reads that as a database without tables, so no start would get past
+/// it. A log beside it can't be read without the file it belongs to, and must
+/// not be taken for the log of the store that is created next. A link stays:
+/// somebody put it there.
+fn remove_empty_store(path: &Path) -> io::Result<()> {
+    if !is_empty_file(path) || fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(());
+    }
+    tracing::warn!(path = %path.display(), "ck-mc: mc.db is empty and is created again");
+    // The store goes last. While it is there, the next start does this again.
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        match fs::remove_file(sidecar(path, suffix)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 fn is_busy(error: &io::Error) -> bool {
@@ -358,6 +389,22 @@ mod tests {
         assert!(open(&store).err().unwrap().damage().is_some());
         assert!(!copy.exists());
         assert_eq!(fs::read(&store).unwrap(), b"not sqlite");
+    }
+
+    #[test]
+    fn an_empty_store_is_created_again_without_the_log_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(crate::storage_paths::CONTEXT_DB);
+        fs::write(&store, b"").unwrap();
+        fs::write(sidecar(&store, "-wal"), b"a log of the lost file").unwrap();
+        drop(open(&store).unwrap());
+        assert!(!sidecar(&store, "-wal").exists());
+        open(&store).unwrap().with_connection(|conn| {
+            let check: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(check, "ok");
+        });
     }
 
     #[test]

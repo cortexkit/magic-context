@@ -1019,7 +1019,7 @@ async fn serve(
         Err(StartupError::Damaged(damage, _)) => {
             tracing::error!(
                 file = damage.store.name(),
-                sqlite_code = damage.code,
+                sign = %damage,
                 "ck-mc: the database is damaged; the module refuses every call"
             );
             let sessions = store_path(&context_path).map_err(CliPathRefusal)?;

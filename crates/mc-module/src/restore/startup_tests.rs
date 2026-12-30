@@ -189,7 +189,7 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
 
 #[test]
 fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
-    use mc_db::startup_error::{StartupError, StoreFile};
+    use mc_db::startup_error::{Sign, StartupError, StoreFile};
 
     for store in [StoreFile::Context, StoreFile::Sessions] {
         let f = Fixture::new();
@@ -206,9 +206,76 @@ fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
             &Default::default(),
         );
         assert!(
-            matches!(result, Err(StartupError::Damaged(damage, _)) if damage.store == store && damage.code == rusqlite::ffi::SQLITE_NOTADB)
+            matches!(result, Err(StartupError::Damaged(damage, _)) if damage.store == store && damage.sign == Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB))
         );
         f.refused(STORE_UNREADABLE);
+    }
+}
+
+fn save_chat(f: &Fixture) {
+    Connection::open(f.sessions())
+        .unwrap()
+        .execute(
+            "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_empty_context_store_is_damage_once_a_chat_was_saved() {
+    let f = Fixture::new();
+    save_chat(&f);
+    fs::write(f.context(), b"").unwrap();
+    let sessions = fs::read(f.sessions()).unwrap();
+    for _ in 0..2 {
+        let error = f.start(NOW, |_| ()).err().unwrap();
+        assert_eq!(error, "mc.db: the file is empty");
+        assert!(fs::read(f.context()).unwrap().is_empty());
+        assert_eq!(fs::read(f.sessions()).unwrap(), sessions);
+    }
+}
+
+#[test]
+fn an_empty_context_store_without_a_chat_is_a_first_start_again() {
+    for sessions in [Some(&b""[..]), None] {
+        let f = Fixture::new();
+        fs::write(f.context(), b"").unwrap();
+        match sessions {
+            Some(bytes) => fs::write(f.sessions(), bytes).unwrap(),
+            None => fs::remove_file(f.sessions()).unwrap(),
+        }
+        let (db, _store) = f.start(NOW, |_| ()).unwrap();
+        db.with_connection(|conn| {
+            assert_eq!(
+                crate::context_db::live_schema_version(conn).unwrap(),
+                i64::from(crate::context_db::SCHEMA_VERSION)
+            );
+        });
+    }
+}
+
+#[test]
+fn an_empty_sessions_store_beside_summaries_is_named_in_the_log() {
+    for summaries in [false, true] {
+        let f = Fixture::new();
+        if summaries {
+            crate::retire::metadata::test_guard::open(f.context())
+                .unwrap()
+                .execute(
+                    "INSERT INTO compartments (session_id, sequence, start_message, end_message, title, content, created_at)
+                     VALUES ('s', 1, 1, 2, 'A title', 'A summary', 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        fs::write(f.sessions(), b"").unwrap();
+        let (started, log) = crate::test_log::logged(|| f.start(NOW, |_| ()));
+        started.unwrap();
+        assert_eq!(log.contains("sessions.db was empty"), summaries, "{log}");
+        let (again, log) = crate::test_log::logged(|| f.start(NOW, |_| ()));
+        again.unwrap();
+        assert!(!log.contains("sessions.db was empty"), "{log}");
     }
 }
 

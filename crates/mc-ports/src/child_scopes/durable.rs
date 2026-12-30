@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use mc_db::startup_error::{StartupError, StoreFile};
+use mc_db::startup_error::{Damage, Sign, StartupError, StoreFile};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use subc_protocol::scope::{ScopeKind, ScopeRecord};
 
@@ -60,7 +60,7 @@ impl OrdinaryStore {
         let Some(saved) = self.read(&self.key)? else {
             return Ok(BTreeMap::new());
         };
-        let saved: Vec<ScopeRecord> = serde_json::from_str(&saved).map_err(load_error)?;
+        let saved: Vec<ScopeRecord> = parse(&saved)?;
         let mut refs = BTreeSet::new();
         let mut records = BTreeMap::new();
         for wire in saved {
@@ -93,8 +93,7 @@ impl OrdinaryStore {
         let Some(saved) = self.read(&self.bindings)? else {
             return Ok(Vec::new());
         };
-        let (projects, chats): (Vec<ScopeRecord>, Vec<SavedScope>) =
-            serde_json::from_str(&saved).map_err(load_error)?;
+        let (projects, chats): (Vec<ScopeRecord>, Vec<SavedScope>) = parse(&saved)?;
         let mut refs: BTreeSet<_> = records
             .values()
             .map(|record| record.wire.scope_ref.clone())
@@ -190,8 +189,7 @@ impl OrdinaryStore {
         let Some(saved) = self.read(&self.links)? else {
             return Ok(());
         };
-        let linked: Vec<(ScopeRecord, SavedScope)> =
-            serde_json::from_str(&saved).map_err(load_error)?;
+        let linked: Vec<(ScopeRecord, SavedScope)> = parse(&saved)?;
         for (wire, chat) in linked {
             let folder = wire
                 .workdir
@@ -254,6 +252,45 @@ fn store_error(error: impl std::fmt::Display) -> ScopeError {
     }
 }
 
+fn parse<T: serde::de::DeserializeOwned>(saved: &str) -> Result<T, StartupError> {
+    serde_json::from_str(saved).map_err(|error| {
+        if serde_json::from_str::<serde::de::IgnoredAny>(saved).is_err() {
+            let damage = Damage {
+                store: StoreFile::Context,
+                sign: Sign::Text,
+            };
+            StartupError::Damaged(damage, error.to_string())
+        } else {
+            // JSON of another shape can come from a newer version. The file
+            // is whole, and a backup wouldn't help.
+            load_error(error)
+        }
+    })
+}
+
 fn load_error(error: impl std::fmt::Display) -> StartupError {
     error.to_string().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ChildScopes;
+
+    #[test]
+    fn a_text_that_is_not_json_is_damage_and_json_of_another_shape_is_not() {
+        for (text, damaged) in [("[{\"kind\":", true), ("[{\"kind\":\"later\"}]", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mc.db");
+            let db = crate::context_db::ContextDb::create(&path).unwrap();
+            db.with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
+                    [&format!("{}test", super::KEY_PREFIX), text],
+                )
+                .unwrap();
+            });
+            let error = ChildScopes::open_for_start("test", &path).err().unwrap();
+            assert_eq!(error.damage().is_some(), damaged, "{error}");
+        }
+    }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
 
 use mc_module::context_db::ContextDb;
-use mc_module::damaged_store::StoreFile;
+use mc_module::damaged_store::{Sign, StoreFile};
 use mc_module::store::Store;
 use rusqlite::Connection;
 
@@ -323,6 +323,54 @@ async fn damaged_child_scope_rows_refuse_every_call() {
 }
 
 #[tokio::test]
+async fn an_unreadable_text_that_the_start_needs_refuses_every_call() {
+    use mc_db::metadata_keys::child_scopes::{BINDINGS_PREFIX, KEY_PREFIX, LINKS_PREFIX};
+    for prefix in [KEY_PREFIX, BINDINGS_PREFIX, LINKS_PREFIX] {
+        // A byte that JSON doesn't allow, and one that isn't text at all.
+        for text in ["CAST(x'5b7b01' AS TEXT)", "CAST(x'5b22ff225d' AS TEXT)"] {
+            assert_damaged(
+                "mc.db",
+                |path| {
+                    ContextDb::create(path).unwrap().with_connection(|conn| {
+                        conn.execute(
+                            &format!("INSERT INTO schema_migrations_meta (key, value) VALUES (?1, {text})"),
+                            [format!("{prefix}{PROVIDER}")],
+                        )
+                        .unwrap();
+                    });
+                },
+                "a saved text is unreadable",
+                false,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_context_store_refuses_every_call() {
+    assert_damaged(
+        "mc.db",
+        |path| {
+            let sessions = path.with_file_name("sessions.db");
+            drop(Store::open(&sessions).unwrap());
+            Connection::open(&sessions)
+                .unwrap()
+                .execute(
+                    "INSERT INTO sessions (runner, harness, session, state)
+                     VALUES ('r', 'h', 's', '{}')",
+                    [],
+                )
+                .unwrap();
+            fs::write(path, b"").unwrap();
+        },
+        "the file is empty",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn damaged_closed_chats_refuse_module_start() {
     use mc_module::{
         agent_data::Journal, child_scopes::ChildScopes, module::Module, pass::Settings,
@@ -364,7 +412,7 @@ async fn damaged_closed_chats_refuse_module_start() {
         .damage()
         .unwrap_or_else(|| panic!("expected typed closed-chat damage: {error}"));
     assert_eq!(damage.store, StoreFile::Context);
-    assert_eq!(damage.code, rusqlite::ffi::SQLITE_CORRUPT);
+    assert_eq!(damage.sign, Sign::Sqlite(rusqlite::ffi::SQLITE_CORRUPT));
     assert!(
         error
             .to_string()

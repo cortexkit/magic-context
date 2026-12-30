@@ -861,6 +861,22 @@ impl SessionsOpen {
         Self::read(path, false).map(Some)
     }
 
+    /// Whether the file holds a chat. A file from before its first start has
+    /// finished has no table of them yet.
+    pub(crate) fn has_chats(&self) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions')",
+            [],
+            |row| row.get(0),
+        ).and_then(|table: bool| {
+            if !table {
+                return Ok(false);
+            }
+            self.connection
+                .query_row("SELECT EXISTS (SELECT 1 FROM sessions)", [], |row| row.get(0))
+        })
+    }
+
     fn read(path: &Path, create: bool) -> Result<Self, StartupError> {
         let lease = open_store_lock(path, &store_lock_path(path)?, false, create)?;
         let connection = if create {

@@ -428,6 +428,25 @@ fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
 }
 
 #[test]
+fn an_empty_context_store_is_unreadable_only_beside_saved_chats() {
+    let f = Fixture::healthy();
+    fs::write(f.data.join(CONTEXT_DB), b"").unwrap();
+    assert!(f.findings().is_empty());
+    let sessions = Connection::open(f.data.join(SESSION_DB)).unwrap();
+    sessions
+        .execute(
+            "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+            [],
+        )
+        .unwrap();
+    drop(sessions);
+    let findings = f.findings();
+    let evidence = expect(&findings, "store.unreadable", Severity::Error);
+    assert_eq!(evidence["context_store"], "context");
+    assert!(evidence.get("sessions_store").is_none());
+}
+
+#[test]
 fn either_sidecar_skips_context_sql_and_two_busy_stores_share_one_id() {
     for suffix in files::SIDECARS {
         let f = Fixture::healthy();
