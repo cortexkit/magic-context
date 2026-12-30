@@ -667,6 +667,40 @@ fn reconcile_batches(
     entries: &[Entry],
     byte_limit: usize,
 ) -> rusqlite::Result<WriteOutcome> {
+    reconcile_batches_with_policy(
+        conn, generation, harness, session, entries, byte_limit, false,
+    )
+}
+
+/// Refresh messages still at the same indexed coordinates. A named read
+/// does not prove which message belongs there after a transcript replacement.
+pub(super) fn reconcile_named(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+) -> rusqlite::Result<WriteOutcome> {
+    reconcile_batches_with_policy(
+        conn,
+        generation,
+        harness,
+        session,
+        entries,
+        INDEX_TEXT_BYTES,
+        true,
+    )
+}
+
+fn reconcile_batches_with_policy(
+    conn: &mut Connection,
+    generation: &IndexGeneration,
+    harness: &str,
+    session: &str,
+    entries: &[Entry],
+    byte_limit: usize,
+    existing_only: bool,
+) -> rusqlite::Result<WriteOutcome> {
     let Some(name) = storage_of(conn, harness, session)? else {
         return Ok(WriteOutcome::Stopped(LEFT_BEHIND));
     };
@@ -687,6 +721,9 @@ fn reconcile_batches(
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .optional()?;
+            if existing_only && stored.as_ref().is_none_or(|(mid, ..)| mid != &entry.mid) {
+                continue;
+            }
             if stored.as_ref().is_none_or(|(mid, digest, hash, role)| {
                 mid != &entry.mid
                     || digest != &entry.digest
@@ -728,7 +765,17 @@ fn reconcile_batches(
             let mut text_bytes = 0;
             while rows < count {
                 let prepared = prepared.pop_front().unwrap();
-                index_changed |= replace_reconciled(tx, &name, &prepared, legacy)?;
+                let entry = prepared.entry;
+                if !existing_only
+                    || tx
+                        .prepare_cached(
+                            "SELECT 1 FROM message_history_source
+                         WHERE session_id=?1 AND message_ordinal=?2 AND message_id=?3",
+                        )?
+                        .exists(params![name.id(), entry.ordinal as i64, entry.mid])?
+                {
+                    index_changed |= replace_reconciled(tx, &name, &prepared, legacy)?;
+                }
                 rows += 1;
                 text_bytes += prepared.indexed().len();
                 if reconcile_budget_used(started) {
@@ -747,7 +794,15 @@ fn reconcile_batches(
             Err(Some(hold)) => return Ok(WriteOutcome::Stopped(hold)),
             // The rows compared above are no longer this chat's.
             Err(None) => {
-                return reconcile_batches(conn, generation, harness, session, entries, byte_limit)
+                return reconcile_batches_with_policy(
+                    conn,
+                    generation,
+                    harness,
+                    session,
+                    entries,
+                    byte_limit,
+                    existing_only,
+                )
             }
         };
         if let Some(mut generation) = advance_generation {

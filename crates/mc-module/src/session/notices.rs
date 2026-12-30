@@ -10,6 +10,9 @@ use super::*;
 #[cfg(test)]
 #[path = "notice_clamp_tests.rs"]
 mod clamp_tests;
+#[cfg(test)]
+#[path = "omitted_notice_tests.rs"]
+mod omitted_notice_tests;
 
 fn shared_prefix(entries: &[Entry], held_before: &[(u64, String)]) -> usize {
     // The restart can begin at a different ordinal. Match both coordinates,
@@ -238,9 +241,11 @@ impl Session {
             self.notes.measured = previous_notes;
         }
         let mut replace_from = None;
+        let mut retry_named = std::mem::take(&mut self.retry_named_notice);
         for event in &notice.events {
             match event {
                 Event::TranscriptChanged { from_ordinal } => {
+                    retry_named = false;
                     self.forget_refusal();
                     if let Some(db) = &self.db {
                         drop(crate::summary::follow::lower_lost_gate(
@@ -313,6 +318,7 @@ impl Session {
                 // so the index is read again from the cut, the oldest message
                 // the model still sees (compaction contract W1.5).
                 other => {
+                    retry_named = false;
                     tracing::info!(
                         session = %self.key.session,
                         event = ?other,
@@ -324,27 +330,10 @@ impl Session {
                 }
             }
         }
-        // A notice leaves its entries out when they are too large (compaction contract W5.2), and
-        // then a change to an older message is not in it either: read from
-        // the oldest entry that may have changed.
+        // A notice can leave out entries that are too large to send inline,
+        // including changed tool results on messages the index already holds.
         let omitted = notice.entries.is_empty();
-        let changed_from = if omitted {
-            self.index.changeable_from()
-        } else {
-            notice
-                .entries
-                .first()
-                .filter(|e| self.index.cursor().is_some_and(|c| e.ordinal <= c.ordinal))
-                .map(|e| e.ordinal)
-        };
-        if let Some(from) = changed_from
-            .into_iter()
-            .chain(notice.entries.first().map(|entry| entry.ordinal))
-            .min()
-        {
-            self.search_reconcile_from =
-                Some(self.search_reconcile_from.map_or(from, |old| old.min(from)));
-        }
+        self.note_search_reconcile(notice.entries.first().map(|entry| entry.ordinal));
         // The runner shows another message, or none, where the cut message
         // is: the stand-in ends before anything else is read.
         self.note_cut_evidence(&notice.entries, notice.newest.as_ref());
@@ -354,18 +343,36 @@ impl Session {
             self.index_ready = false;
             return None;
         }
-        self.index
-            .note_sealed_through(notice.sealed_through.as_ref().map(|at| at.ordinal));
+        // With a held index and no explicit replacement to read, refresh the
+        // tail and check the older running calls by name.
+        let sparse = notice.newest.as_ref().filter(|_| {
+            omitted
+                && replace_from.is_none()
+                && (self.index_ready || retry_named)
+                && !self.index.entries().is_empty()
+        });
+        let sealed = notice.sealed_through.as_ref().map(|at| at.ordinal);
         // No newest entry: the transcript is empty, and the read empties the
         // index.
-        let extended = self
-            .index
-            .extend_counted(notice.entries, notice.token_family.as_deref());
+        let extended = if sparse.is_some() {
+            Extend::Continued
+        } else {
+            if omitted {
+                self.note_search_reconcile(self.index.changeable_from());
+            }
+            self.index.note_sealed_through(sealed);
+            self.index
+                .extend_counted(notice.entries, notice.token_family.as_deref())
+        };
         if extended == Extend::Diverged {
             self.forget_refusal();
             self.app_projection.revert(self.index.base());
         }
-        if extended == Extend::Diverged || !self.index_ready {
+        if let Some(newest) = sparse {
+            self.index_ready = self
+                .sync_from_changeable(client, newest, sealed, notice.token_family.as_deref())
+                .await;
+        } else if extended == Extend::Diverged || !self.index_ready {
             let held_before: Vec<(u64, String)> = self
                 .index
                 .entries()
@@ -389,8 +396,8 @@ impl Session {
             } else {
                 self.sync(client, notice.newest.as_ref()).await
             };
-        } else if let Some(newest) = notice.newest.as_ref().filter(|_| omitted) {
-            self.index_ready = self.sync_from_changeable(client, newest).await;
+        } else if omitted && notice.newest.is_some() && self.index.changeable_from().is_some() {
+            self.index_ready = self.read_until(client, notice.newest.as_ref(), true).await;
         }
         if !self.index_ready {
             if self.adoption_retry.is_some() {

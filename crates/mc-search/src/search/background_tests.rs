@@ -77,6 +77,7 @@ impl Fake {
             newest: self.cursor(),
             from,
             reconcile: None,
+            named_changes: Vec::new(),
             base: 1,
             entries: Arc::new(Vec::new()),
             is_subagent: false,
@@ -1059,6 +1060,134 @@ async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
     assert_eq!(mark.reconcile, None);
     f.assert_rows(251);
     assert_eq!(f.client.reads.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(test)]
+fn named_source_version(conn: &Connection, key: &SessionRef) -> String {
+    conn.query_row(
+        "SELECT source_version FROM message_history_source WHERE session_id=?1 AND message_ordinal=2",
+        [&key.session],
+        |row| row.get(0),
+    ).unwrap()
+}
+
+#[tokio::test]
+async fn named_reconcile_survives_three_coalesced_marks_unless_the_message_is_rewound() {
+    for rewind in [false, true] {
+        let f = Fixture::new(4);
+        let mut conn = Connection::open(&f.path).unwrap();
+        let mut transcript = f.client.entries.lock().unwrap().clone();
+        super::super::messages::index(&mut conn, &f.key.harness, &f.key.session, &transcript)
+            .unwrap();
+        let with_words = |words| {
+            Entry::new(
+                2,
+                "old-2",
+                Role::User,
+                2,
+                vec![Part::new("p2", PartBody::Text { text: words })],
+            )
+        };
+        let named = with_words("result seen by name".into());
+        let mut first = f.client.mark(None);
+        first.reconcile = Some(2);
+        first.named_changes = vec![named.clone()];
+        first.entries = Arc::new(transcript.clone());
+        Arc::make_mut(&mut first.entries)[1] = named;
+        let mut held = Some(first);
+
+        let newer = with_words("later words still held in the window".into());
+        let mut second = f.client.mark(None);
+        second.entries = Arc::new(transcript.clone());
+        Arc::make_mut(&mut second.entries)[1] = newer.clone();
+        merge(&mut held, second);
+
+        transcript[1] = if rewind {
+            entries(2, "replacement").pop().unwrap()
+        } else {
+            newer
+        };
+        *f.client.entries.lock().unwrap() = transcript.clone();
+        let mut third = f.client.mark(rewind.then_some(2));
+        third.base = 3;
+        third.entries = Arc::new(transcript[2..].to_vec());
+        merge(&mut held, third);
+        let mut mark = held.unwrap();
+        assert_eq!(mark.named_changes.len(), usize::from(!rewind));
+
+        assert!(!index_batch(
+            f.client.as_ref(),
+            &mut conn,
+            &super::super::messages::IndexGeneration::default(),
+            &f.key,
+            &mut mark,
+            &mut Activity::default(),
+        )
+        .await
+        .unwrap()
+        .indexed());
+        assert!(mark.named_changes.is_empty());
+        assert_eq!(named_source_version(&conn, &f.key), transcript[1].digest);
+        f.assert_rows(4);
+        assert_eq!(f.client.reads.load(Ordering::SeqCst), usize::from(rewind));
+    }
+}
+
+#[tokio::test]
+async fn named_reconcile_retries_a_failed_write_but_consumes_an_up_to_date_item_without_writing() {
+    let f = Fixture::new(4);
+    let mut conn = Connection::open(&f.path).unwrap();
+    let transcript = f.client.entries.lock().unwrap().clone();
+    super::super::messages::index(&mut conn, &f.key.harness, &f.key.session, &transcript).unwrap();
+    let forbid = "CREATE TEMP TRIGGER fail_named BEFORE UPDATE ON message_history_source
+                  BEGIN SELECT RAISE(ABORT, 'no source writes'); END;";
+    conn.execute_batch(forbid).unwrap();
+    let mut mark = f.client.mark(None);
+    let mut updated = transcript[1].clone();
+    updated.digest = "named-result-version".into();
+    mark.named_changes = vec![updated.clone()];
+    let generation = super::super::messages::IndexGeneration::default();
+    let mut activity = Activity::default();
+    let error = index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &generation,
+        &f.key,
+        &mut mark,
+        &mut activity,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("no source writes"));
+    assert_eq!(mark.named_changes.len(), 1);
+    conn.execute_batch("DROP TRIGGER fail_named").unwrap();
+    index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &generation,
+        &f.key,
+        &mut mark,
+        &mut activity,
+    )
+    .await
+    .unwrap();
+    assert_eq!(named_source_version(&conn, &f.key), updated.digest);
+    assert!(mark.named_changes.is_empty());
+
+    conn.execute_batch(forbid).unwrap();
+    mark.named_changes = vec![updated];
+    index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &generation,
+        &f.key,
+        &mut mark,
+        &mut activity,
+    )
+    .await
+    .unwrap();
+    assert!(mark.named_changes.is_empty());
+    f.assert_rows(4);
 }
 
 #[tokio::test]

@@ -2,6 +2,25 @@
 
 use super::*;
 use crate::reads::EntryReader;
+use cortexkit_role_compaction::read::{Entry, ReadPage};
+
+fn named_matches(index: &Index, wanted: &[(u64, String)], pages: &[ReadPage]) -> bool {
+    let mut entries: Vec<_> = pages.iter().flat_map(|page| &page.entries).collect();
+    entries.sort_unstable_by_key(|entry| entry.ordinal);
+    entries.len() == wanted.len()
+        && entries.iter().zip(wanted).all(|(entry, (ordinal, mid))| {
+            entry.ordinal == *ordinal && entry.mid == *mid && index.can_refresh_held(entry)
+        })
+}
+
+fn may_change_search(held: &Entry, read: &Entry) -> bool {
+    held.digest != read.digest
+        || (held.speaks_for.is_none() && read.speaks_for.is_some())
+        || (!read.host_parts.is_empty() && held.host_parts != read.host_parts)
+        || (crate::neutral::has_verified_host_frames(read)
+            && !crate::neutral::verified_host_frames(held)
+                .eq(crate::neutral::verified_host_frames(read)))
+}
 
 impl Session {
     /// Log a failed call to the runner's compaction ops. A
@@ -29,20 +48,112 @@ impl Session {
         }
     }
 
-    /// Bring the index up to `newest` with reads, from the index's own newest
-    /// entry on (which may have changed since). If the transcript diverged
-    /// from the index, read it all again.
-    /// Read from the oldest held entry that may still change, even though
-    /// the index already ends where the runner's transcript does.
+    /// Read the mutable tail and check older running calls without paging
+    /// through the entries between them and the tail.
     pub(super) async fn sync_from_changeable<C: RunnerClient>(
         &mut self,
         client: &C,
         newest: &Cursor,
+        sealed: Option<u64>,
+        family: Option<&str>,
     ) -> bool {
-        if self.index.changeable_from().is_some() {
-            return self.read_until(client, Some(newest), true).await;
+        let tail = self.index.newest_assistant().or_else(|| {
+            self.index
+                .cursor()
+                .filter(|held| held != newest || self.index.running_entries().next().is_some())
+                .map(|held| held.ordinal)
+        });
+        let limit = self.limits.named_limit();
+        let running: Vec<_> = self
+            .index
+            .running_entries()
+            .take_while(|entry| tail.is_none_or(|tail| entry.ordinal < tail))
+            .take(limit.saturating_add(1))
+            .map(|entry| (entry.ordinal, entry.mid.clone()))
+            .collect();
+        let mut from = tail;
+        let mut pages = Vec::new();
+        if running.len() > limit {
+            from = running.first().map(|(ordinal, _)| *ordinal);
+        } else if let Some((oldest, _)) = running.first() {
+            let mids = running.iter().map(|(_, mid)| mid.clone()).collect();
+            let reader = if self.reads_inside(oldest.checked_sub(1)) {
+                self.read_wait.inside_reader(client)
+            } else {
+                self.read_wait.reader(client)
+            };
+            let read = crate::reads::named_detail_pages(
+                &reader,
+                &self.key,
+                mids,
+                self.limits,
+                Detail::Compact,
+                |mids| Select::Mids { mids },
+            )
+            .await;
+            if !reader.skipped() {
+                self.count_read(
+                    read.as_ref()
+                        .ok()
+                        .map(|pages| pages.iter().map(|page| page.entries.len()).sum()),
+                );
+            }
+            match read {
+                Ok(read) if named_matches(&self.index, &running, &read) => pages = read,
+                // A missing or replaced entry is not a result arriving on an
+                // old call. Read from the oldest selected entry so the range
+                // can also account for changes to any other selected ones.
+                Ok(_) => from = Some(*oldest),
+                Err(error) => {
+                    if !reader.wait_logged() && !error.message.starts_with("runner fault:") {
+                        self.runner_call_failed("session.entries", &error);
+                    }
+                    self.retry_named_notice = !self.suspended;
+                    return false;
+                }
+            }
         }
-        true
+
+        self.index.note_sealed_through(sealed);
+        self.index.extend_counted([], family);
+        self.note_search_reconcile(from);
+        for page in pages {
+            let mut changed = Vec::new();
+            for entry in &page.entries {
+                if self
+                    .index
+                    .at(entry.ordinal)
+                    .is_some_and(|held| may_change_search(held, entry))
+                {
+                    changed.push(entry.ordinal);
+                    self.note_search_reconcile(Some(entry.ordinal));
+                    if lanes::media::in_tool_result(entry) {
+                        self.check_media_texts();
+                    }
+                }
+            }
+            let result = self
+                .index
+                .extend_counted(page.entries, page.token_family.as_deref());
+            debug_assert_eq!(result, Extend::Continued);
+            if self.db.is_some() {
+                for entry in changed
+                    .into_iter()
+                    .filter_map(|ordinal| self.index.at(ordinal))
+                {
+                    self.named_search_changes.retain(|old| old.mid != entry.mid);
+                    self.named_search_changes.push(entry.clone());
+                }
+            }
+        }
+        let Some(from) = from else { return true };
+        let after = from.checked_sub(1).filter(|after| *after > 0);
+        self.read_until_from(client, Some(newest), true, after)
+            .await
+    }
+
+    pub(super) fn note_search_reconcile(&mut self, from: Option<u64>) {
+        self.search_reconcile_from = self.search_reconcile_from.into_iter().chain(from).min();
     }
 
     pub(super) async fn sync<C: RunnerClient>(
@@ -295,6 +406,7 @@ impl Session {
             newest: self.index.cursor(),
             from: self.search_dirty_from.take(),
             reconcile: self.search_reconcile_from.take(),
+            named_changes: std::mem::take(&mut self.named_search_changes),
             base: self.index.base(),
             entries: self.index.snapshot(),
             is_subagent: if self.management == crate::management::Management::HeadOnly {

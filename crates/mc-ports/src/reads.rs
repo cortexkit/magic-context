@@ -77,6 +77,12 @@ impl Limits {
         )
         .with_max_bytes(self.page_bytes.unwrap_or(1 << 20).min(1 << 20))
     }
+
+    /// The runner states its own ceiling; 256 only bounds requests when it
+    /// states none, not when it explicitly permits a larger selection.
+    pub fn named_limit(&self) -> usize {
+        usize::try_from(self.select_max.unwrap_or(256)).unwrap_or(usize::MAX)
+    }
 }
 
 /// A continuing empty page cannot advance a transcript read.
@@ -118,10 +124,26 @@ pub async fn named_detail<C: EntryReader, N: Clone>(
     detail: Detail,
     select: impl Fn(Vec<N>) -> Select,
 ) -> Result<Vec<Entry>, ClientError> {
-    let mut entries = Vec::new();
-    // The runner states its own ceiling; 256 only bounds requests when it
-    // states none, not when it explicitly permits a larger selection.
-    let select_max = usize::try_from(limits.select_max.unwrap_or(256)).unwrap_or(usize::MAX);
+    Ok(
+        named_detail_pages(client, session, names, limits, detail, select)
+            .await?
+            .into_iter()
+            .flat_map(|page| page.entries)
+            .collect(),
+    )
+}
+
+/// A named read for callers that also need the family of each page's counts.
+pub async fn named_detail_pages<C: EntryReader, N: Clone>(
+    client: &C,
+    session: &SessionRef,
+    names: Vec<N>,
+    limits: Limits,
+    detail: Detail,
+    select: impl Fn(Vec<N>) -> Select,
+) -> Result<Vec<ReadPage>, ClientError> {
+    let mut pages = Vec::new();
+    let select_max = limits.named_limit();
     if select_max == 0 && !names.is_empty() {
         return Err(ClientError::new("runner permits no named reads"));
     }
@@ -130,12 +152,12 @@ pub async fn named_detail<C: EntryReader, N: Clone>(
         // Give every unanswered name one retry, but never let a runner keep
         // a session's read alive by repeatedly leaving names unanswered.
         for retry in [false, true] {
-            let page = client
+            let mut page = client
                 .read_entries(session, ReadRequest::new(selection.clone(), detail))
                 .await?;
-            let unanswered = page.unanswered.unwrap_or_default();
+            let unanswered = page.unanswered.take().unwrap_or_default();
+            pages.push(page);
             if unanswered.is_empty() {
-                entries.extend(page.entries);
                 break;
             }
             if retry {
@@ -169,11 +191,10 @@ pub async fn named_detail<C: EntryReader, N: Clone>(
                 },
                 _ => return Err(ClientError::new("named read requires mids or tags")),
             };
-            entries.extend(page.entries);
             selection = next;
         }
     }
-    Ok(entries)
+    Ok(pages)
 }
 
 /// What a range read is for, named in the log when it fails.

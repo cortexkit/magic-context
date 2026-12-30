@@ -139,12 +139,16 @@ pub struct Session {
     view_validation: crate::view_builder::ValidationCache,
     search_dirty_from: Option<u64>,
     search_reconcile_from: Option<u64>,
+    named_search_changes: Vec<cortexkit_role_compaction::read::Entry>,
     scan_counts: crate::summary::chunk::CountCache,
     due_window: crate::summary::due::Window,
     #[cfg(any(test, feature = "notice-cost-timing"))]
     legacy_summary_scan: bool,
     /// No view may use an index left partial by an unsuccessful catch-up.
     index_ready: bool,
+    /// A named read failed before changing the index. Retry the omitted
+    /// notice's refresh without discarding the held entries.
+    retry_named_notice: bool,
     /// Set while the session is held because its transcript does not hold
     /// the messages its summaries end on, and no revert was reported (see
     /// [`IMPLICIT_FORGET_LIMIT`]): how many checks have failed since the

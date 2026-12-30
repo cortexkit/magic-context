@@ -77,6 +77,8 @@ pub struct Mark {
     pub newest: Option<Cursor>,
     pub from: Option<u64>,
     pub reconcile: Option<u64>,
+    /// Updates read by name that may have left the held window at a cut.
+    pub named_changes: Vec<Entry>,
     pub base: u64,
     pub entries: Arc<Vec<Entry>>,
     pub is_subagent: bool,
@@ -623,10 +625,48 @@ impl Background {
     }
 }
 
-fn merge(held: &mut Option<Mark>, next: Mark) {
+fn merge(held: &mut Option<Mark>, mut next: Mark) {
+    if let Some(old) = held.as_mut().filter(|old| !old.named_changes.is_empty()) {
+        next.named_changes = std::mem::take(&mut old.named_changes)
+            .into_iter()
+            .chain(next.named_changes)
+            .map(|entry| (entry.mid.clone(), entry))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+    }
+    let from = held
+        .as_ref()
+        .and_then(|old| old.from)
+        .into_iter()
+        .chain(next.from)
+        .min();
+    let reconcile = held
+        .as_ref()
+        .and_then(|old| old.reconcile)
+        .into_iter()
+        .chain(next.reconcile)
+        .min();
+    next.named_changes.retain_mut(|entry| {
+        if from.is_some_and(|from| entry.ordinal >= from) {
+            return false;
+        }
+        // Even a snapshot that holds the row can be replaced before the
+        // worker wakes, so keep the pending update until the write runs.
+        if let Ok(at) = next
+            .entries
+            .binary_search_by_key(&entry.ordinal, |entry| entry.ordinal)
+        {
+            if next.entries[at].mid == entry.mid {
+                *entry = next.entries[at].clone();
+            }
+        }
+        true
+    });
     if let Some(old) = held {
-        old.from = old.from.into_iter().chain(next.from).min();
-        old.reconcile = old.reconcile.into_iter().chain(next.reconcile).min();
+        old.from = from;
+        old.reconcile = reconcile;
+        old.named_changes = next.named_changes;
         old.newest = next.newest;
         old.base = next.base;
         old.entries = next.entries;
@@ -711,6 +751,7 @@ async fn index_batch<C: EntryReader>(
         .chain((dirty > 0).then_some(dirty))
         .min()
     {
+        mark.named_changes.retain(|entry| entry.ordinal < from);
         for _ in 0..PAGES_PER_BATCH {
             match truncate_chunk(conn, index, key, from).map_err(BatchError::sqlite_write)? {
                 Progress::Indexed(true) => break,
@@ -750,6 +791,19 @@ async fn index_batch<C: EntryReader>(
                 mark.reconcile = Some(from);
                 return Err(BatchError::sqlite_write(error));
             }
+        }
+    }
+    if !mark.named_changes.is_empty() {
+        match super::messages::reconcile_named(
+            conn,
+            index,
+            &key.harness,
+            session,
+            &mark.named_changes,
+        ) {
+            Ok(WriteOutcome::Written) => mark.named_changes.clear(),
+            Ok(WriteOutcome::Stopped(hold)) => return Ok(Progress::Stopped(hold)),
+            Err(error) => return Err(BatchError::sqlite_write(error)),
         }
     }
     // The supplied tip may already be indexed, including a streamed reply
