@@ -2357,6 +2357,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-share"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "miniz_oxide 0.8.9",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "mc-summary"
 version = "0.1.0"
 dependencies = [

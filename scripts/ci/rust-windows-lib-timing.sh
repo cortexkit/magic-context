@@ -13,7 +13,7 @@ log=$logs/nextest.log
 
 start_windows_home x86_64-pc-windows-msvc
 
-command=("$nextest" nextest run --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib --no-fail-fast --color never
+command=("$nextest" nextest run --locked -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-share -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib --no-fail-fast --color never
     --show-progress none --status-level pass --final-status-level none --failure-output never)
 printf '\n+ %s\n' "${command[*]}" >> "$log"
 start=$SECONDS

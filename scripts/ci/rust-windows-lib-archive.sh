@@ -12,7 +12,7 @@ esac
 source scripts/ci/rust-windows-record.sh
 source scripts/ci/rust-windows-lib-common.sh
 windows_features "$mode"
-libraries=(-p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib)
+libraries=(-p mc-base -p mc-db -p mc-ports -p mc-search -p mc-share -p mc-view -p mc-summary -p mc-dreamer -p mc-module --lib)
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CRATES="$workspace/crates"
 

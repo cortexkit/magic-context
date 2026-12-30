@@ -10,6 +10,7 @@ crates/
   mc-db/          `mc.db`: opening and migrations, memories and their profiles, writes
   mc-module/      the subc module (ck-mc): compaction provider for llm-runners, summarizer, tools, app reads, move-in
   mc-mock-runner/ a scriptable llm-runner stand-in for ck-mc's scenario and wire tests
+  mc-share/       shared-memory ranks, wire records, and replication rules over store and hub traits
   mc-tokenizer/   fallback token estimator for models the shared tokenizer crate doesn't know
 packages/
   plugin/         OpenCode plugin and the shared TypeScript core (@cortexkit/opencode-magic-context)

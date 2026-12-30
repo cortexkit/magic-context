@@ -87,7 +87,7 @@ case "$#:${1:-build}" in
         # Building everything at once compiles the crate and its tests side by
         # side, which takes more memory than a hosted 16 GB machine has. So build
         # the tests of the library alone first.
-        test_args=("${args[@]}" -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-view -p mc-summary -p mc-dreamer --profile ci-test)
+        test_args=("${args[@]}" -p mc-base -p mc-db -p mc-ports -p mc-search -p mc-share -p mc-view -p mc-summary -p mc-dreamer --profile ci-test)
         cargo test "${test_args[@]}" --lib --no-run
         cargo test "${test_args[@]}" --no-fail-fast
         ;;
