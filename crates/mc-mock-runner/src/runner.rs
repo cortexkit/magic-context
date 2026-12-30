@@ -11,9 +11,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use cortexkit_compaction_view::clean::clean_reply;
+use cortexkit_compaction_view::clean::clean_reply_for_plan;
 use cortexkit_compaction_view::render::{self as view, edits_for_transcript, RenderedMessage};
 use cortexkit_compaction_view::tags::tag_prefix;
+use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::notice::{
     Conditions, Event, NoticeAnswer, NoticeRequest, ENTRIES_BUDGET_BYTES,
 };
@@ -961,6 +962,7 @@ pub struct Runner<P> {
     host: Host,
     model: MockModel,
     provider: P,
+    run_plan_version: u32,
     pub report: Report,
 }
 
@@ -1119,6 +1121,7 @@ impl<P: Provider> Runner<P> {
             },
             model,
             provider,
+            run_plan_version: PLAN_VERSION,
             report: Report::default(),
         };
         if runner.host.lock().config.view_in_setup {
@@ -1143,6 +1146,11 @@ impl<P: Provider> Runner<P> {
 
     pub fn provider(&self) -> &P {
         &self.provider
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_run_at(&mut self, plan_version: u32) {
+        self.run_plan_version = plan_version;
     }
 
     /// Setup, which restarts the notice count on both sides (compaction contract S3).
@@ -1451,6 +1459,7 @@ impl<P: Provider> Runner<P> {
     }
 
     async fn user(&mut self, text: &str, images: u64) {
+        self.run_plan_version = PLAN_VERSION;
         let now = self.host.lock().now;
         let edit = match self.provider.pre_user(text, now).await {
             Ok(edit) => edit,
@@ -1618,10 +1627,14 @@ impl<P: Provider> Runner<P> {
             SelfTag::Number(number) => format!("{}{text}", tag_prefix(number)),
         });
         if let Some(written) = &written {
+            // The run chooses the cleaner. Store its result once so later requests
+            // replay these bytes, even after a new run or a different view applies.
+            let cleaned = clean_reply_for_plan(self.run_plan_version, written)
+                .expect("the mock runner supports the run's plan version");
             bodies.push((
                 Seal::None,
                 PartBody::Text {
-                    text: clean_reply(written).text.into(),
+                    text: cleaned.text.into(),
                 },
             ));
         }
