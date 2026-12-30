@@ -2634,6 +2634,13 @@ impl Engine {
         // A failure's text can hold more and is logged where it happens.
         let nothing_done = match end.outcome.as_str() {
             "nothing_to_do" | "skipped" => end.recorded_error().unwrap_or_default(),
+            // The code before the colon; the rest can be another program's text.
+            "waiting" => end
+                .error
+                .as_deref()
+                .and_then(|reason| reason.split(':').next())
+                .unwrap_or_default()
+                .into(),
             _ => Default::default(),
         };
         tracing::info!(
