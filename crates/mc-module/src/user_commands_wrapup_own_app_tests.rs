@@ -1,7 +1,10 @@
 use super::*;
 use crate::context_db::ContextDb;
 use mc_ports::own_app::test_support::Owner;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[path = "user_commands_wrapup_worker_review_tests.rs"]
+mod review;
 
 #[tokio::test(start_paused = true)]
 async fn personal_wrapup_closes_after_publication_without_turn_two() {
@@ -15,12 +18,16 @@ async fn personal_wrapup_uses_one_conversation_for_both_turns_beside_a_managed_c
 
 #[tokio::test(start_paused = true)]
 async fn wrapup_history_saved_by_the_own_app_reaches_the_runner_without_a_notice() {
-    let views = personal_wrapup(false, false).await;
+    let (views, at_end) = personal_wrapup(false, false).await;
     assert_eq!(views.len(), 1);
     assert_eq!(move_floor::cut_of(&views[0]), Some("m22"));
+    assert_eq!(
+        at_end, 1,
+        "the runner can take the view without waiting for the app's task teardown"
+    );
 }
 
-async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
+async fn personal_wrapup(two_turns: bool, with_managed: bool) -> (Vec<View>, usize) {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&db_path).unwrap();
@@ -31,6 +38,10 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
     let saved = saved_at_end.clone();
     let diagnostics = Arc::new(Mutex::new(Vec::new()));
     let stage_at_end = diagnostics.clone();
+    let trace_at_end = Arc::new(Mutex::new(std::sync::Weak::<Trace>::new()));
+    let task_trace = trace_at_end.clone();
+    let offered_at_end = Arc::new(AtomicUsize::new(0));
+    let offered = offered_at_end.clone();
     let owner = Owner::new(move |method, params| {
         let task = || params["task_id"].as_str().unwrap();
         Ok(match method {
@@ -60,6 +71,11 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
                 "text":replies[task()],"cut":false,
                 "usage":{"input":100,"output":30,"cache_read":40,"cache_write":20}}}),
             "personal.task_end" => {
+                let trace = task_trace.lock().unwrap().upgrade().unwrap();
+                offered.store(
+                    trace.runner.offered.lock().unwrap().len(),
+                    Ordering::Relaxed,
+                );
                 let conn = rusqlite::Connection::open(&db_path).unwrap();
                 let summaries = conn
                     .query_row(
@@ -110,6 +126,7 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
         app: Some(owner),
         ..Trace::default()
     });
+    *trace_at_end.lock().unwrap() = Arc::downgrade(&trace);
     *trace.runner.entries.lock().unwrap() = session.index.entries().to_vec();
     let module = crate::module::Module::new(SummaryClient(trace.clone()), settings, Some(db), None);
     let setup_chat = |name, personal| {
@@ -172,7 +189,10 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
         assert!(!request.contains("Check the parser."));
     }
     let mut offered = trace.runner.offered.lock().unwrap();
-    std::mem::take(&mut *offered)
+    (
+        std::mem::take(&mut *offered),
+        offered_at_end.load(Ordering::Relaxed),
+    )
 }
 
 async fn run_wrapup(

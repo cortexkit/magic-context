@@ -1,6 +1,9 @@
 use super::*;
 use cortexkit_role_compaction::ride::RideCause;
 
+#[path = "user_commands_wrapup_history_review_tests.rs"]
+mod review;
+
 const BELOW: u64 = 20_000;
 const EXECUTE: u64 = 70_000;
 
