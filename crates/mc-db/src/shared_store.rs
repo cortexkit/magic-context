@@ -466,9 +466,7 @@ fn apply(
     }
     if let Some((hook, changes)) = hook.zip(winners) {
         for (_, (old, new)) in changes {
-            if old != new {
-                hook.changed(tx, old.as_ref(), new.as_ref())?;
-            }
+            hook.changed(tx, old.as_ref(), new.as_ref())?;
         }
         hook.finish(tx)?;
     }

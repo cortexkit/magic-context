@@ -119,17 +119,6 @@ pub(super) fn read(
     }
     if first <= at {
         let mut left = retain;
-        if retain == 0 {
-            result.retain_from = conn
-                .prepare_cached(
-                    "SELECT max(number) FROM shared_mailbox_log
-                WHERE kind = 0 AND number BETWEEN ?1 AND ?2",
-                )?
-                .query_row(params![ordered(first), ordered(at)], |r| {
-                    Ok(r.get::<_, Option<i64>>(0)?.map(unsigned))
-                })?;
-            return Ok(result);
-        }
         for range in spans(first, at).into_iter().flatten() {
             if let Some(number) = walk(conn, range, &mut left)? {
                 result.retain_from = Some(number);

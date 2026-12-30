@@ -42,6 +42,28 @@ pub(super) fn opaque(number: u64, bytes: Vec<u8>) -> RememberedMessage {
 }
 
 #[test]
+fn a_damaged_row_cannot_advance_the_cursor_or_save_earlier_rows() {
+    for sql in [
+        "UPDATE shared_rows SET shared_rank = ?1 WHERE id = 'damaged'",
+        "UPDATE shared_rows SET shared_body = CAST(?1 || substr(shared_body, 9) AS BLOB) WHERE id = 'damaged'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fresh(&database(&dir));
+        store.apply(mail(1, "first", vec![version("damaged", 1)], None)).unwrap();
+        store.db.with_connection(|conn| {
+            let bad_rank = version("damaged", 99).rank().to_sortable();
+            let bad_size = 1000_u64.to_be_bytes();
+            let value: &[u8] = if sql.contains("SET shared_rank") { &bad_rank } else { &bad_size };
+            assert_eq!(conn.execute(sql, [value]).unwrap(), 1);
+        });
+        assert_eq!(store.apply(mail(2, "second", vec![version("healthy", 2), version("damaged", 2)], None)), Err(Unavailable));
+        assert_eq!(store.state().unwrap().position.number, 1);
+        assert_eq!(store.row_ids(None, 10).unwrap(), ["damaged"]);
+        assert!(!store.opened("second").unwrap());
+    }
+}
+
+#[test]
 fn reconcile_revokes_only_unsupported_credit_below_the_cut() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = fresh(&database(&dir));

@@ -209,10 +209,15 @@ pub(super) fn remember_carried(
     mut entry: RememberedMessage,
 ) -> rusqlite::Result<()> {
     let digest = entry.message.digest();
-    if let Some((was_opened, since, source)) = conn.prepare_cached(
-        "SELECT opened, since, credit_number, credit_file FROM shared_carried WHERE digest = ?1",
-    )?.query_row([&digest], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?, read_credit(r, 2, 3)?))).optional()? {
-        entry.opened |= was_opened;
+    if let Some((since, source)) = conn
+        .prepare_cached(
+            "SELECT since, credit_number, credit_file FROM shared_carried WHERE digest = ?1",
+        )?
+        .query_row([&digest], |r| {
+            Ok((r.get::<_, i64>(0)?, read_credit(r, 1, 2)?))
+        })
+        .optional()?
+    {
         entry.message.since = entry.message.since.min(since);
         if entry.source.is_none() {
             entry.source = source;
