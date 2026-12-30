@@ -750,7 +750,7 @@ async fn read<H: Host>(
         ErrorBody::with_typed_detail(
             Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
                 "unreadable",
-                required(SCHEMA_VERSION.into()),
+                required(formats::WIRE_SCHEMA_VERSION),
             )),
             format!(
                 "Cut {cut} holds no snapshot of session {session_ref} this build can read: {why}."
@@ -762,7 +762,7 @@ async fn read<H: Host>(
         ErrorBody::with_typed_detail(
             Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
                 found_format(&bytes),
-                required(SCHEMA_VERSION.into()),
+                required(formats::WIRE_SCHEMA_VERSION),
             )),
             format!("The snapshot of session {session_ref} in cut {cut} cannot be installed by this build: {why}."),
         )
@@ -798,7 +798,8 @@ async fn read<H: Host>(
         crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
     })
     .await?;
-    let build = i64::from(SCHEMA_VERSION);
+    let build = formats::WIRE_SCHEMA_VERSION;
+    let live = formats::wire_version_for_store(live);
     // An older snapshot, such as one an archive file kept across a store
     // migration, installs while the tables a move carries still have this
     // build's shape ([`formats`]); a newer one never does.
@@ -924,7 +925,7 @@ fn incompatible_version(version: i64, message: String) -> ErrorBody {
     ErrorBody::with_typed_detail(
         Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
             required(version),
-            required(SCHEMA_VERSION.into()),
+            required(formats::WIRE_SCHEMA_VERSION),
         )),
         format!("{message}."),
     )

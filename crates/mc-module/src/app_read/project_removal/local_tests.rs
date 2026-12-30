@@ -178,6 +178,7 @@ fn local_project_removal_rollback_and_reupgrade_cannot_act_twice() {
     let Fixture { db, _dir } = f;
     let path = _dir.path().join("mc.db");
     drop(db);
+    crate::context_db::rewind_126_for_tests(&path);
     crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
     crate::context_db::rollback_context_123(&path).unwrap();

@@ -38,6 +38,10 @@ pub(crate) mod removal_119;
 pub mod removal_120;
 #[path = "replica/schema.rs"]
 pub mod replica_schema;
+#[path = "context_migrations_126.rs"]
+mod side_chat_releases_126;
+#[cfg(any(test, feature = "test-support"))]
+pub use side_chat_releases_126::rewind_126_for_tests;
 #[path = "context_migrations_121.rs"]
 pub mod storage_names_121;
 #[path = "context_migrations_123.rs"]
@@ -63,7 +67,7 @@ pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = app_move_125::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = side_chat_releases_126::VERSION as u32;
 
 use crate::schema_compat::{self, Step};
 
@@ -229,6 +233,16 @@ const MIGRATIONS: &[Migration] = &[
         description: "local offline app moves",
         rebuilds_referenced_table: false,
         up: app_move_125::upgrade,
+    },
+    Migration {
+        step: Step::harmless(
+            side_chat_releases_126::VERSION as u32,
+            "The release queue and nullable local attribution fence are ignored by older \
+             programs, which name their attribution columns and leave queued work in place.",
+        ),
+        description: "pending releases of Magic Context side chats",
+        rebuilds_referenced_table: false,
+        up: side_chat_releases_126::upgrade,
     },
 ];
 

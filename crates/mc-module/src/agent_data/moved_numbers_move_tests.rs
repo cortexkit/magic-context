@@ -540,7 +540,7 @@ fn a_snapshot_with_a_malformed_list_of_numbers_is_refused() {
     seed(&conn, "s1", PROJECT);
     let rows = snapshot::read_rows(&conn, HARNESS, "s1").unwrap();
     let last = rows.tables.len() - 1;
-    let version = i64::from(crate::context_db::SCHEMA_VERSION);
+    let version = crate::agent_data::formats::WIRE_SCHEMA_VERSION;
     let decode = |memories: &str, notes: &str| {
         let mut rows = rows.clone();
         rows.tables[last] =

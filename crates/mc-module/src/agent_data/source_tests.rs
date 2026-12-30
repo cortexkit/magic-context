@@ -712,7 +712,7 @@ async fn prepare_freezes_the_session_reserves_its_waiting_facts_and_replies_froz
     assert_eq!(item["digest"], sha256(&bytes));
     assert_eq!(
         item["format"],
-        format!("mc-agent-data-session/1+context.db/{SCHEMA_VERSION}")
+        crate::agent_data::formats::format(crate::agent_data::formats::WIRE_SCHEMA_VERSION)
     );
     assert_eq!(item["frozen"], true);
     assert_eq!(reply["external"], json!([]));

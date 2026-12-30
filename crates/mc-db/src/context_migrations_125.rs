@@ -112,75 +112,85 @@ pub fn rollback_context_125(path: &Path) -> Result<(), String> {
     tx.commit().map_err(|error| error.to_string())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_125_for_tests(path: &Path) -> Connection {
+    use crate::context_db::{FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION};
+    let mut conn = Connection::open(path).unwrap();
+    crate::cjk::register(&conn).unwrap();
+    conn.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
+        .unwrap();
+    super::upgrade_through(&mut conn, i64::from(PLUGIN_SCHEMA_VERSION), VERSION as u32).unwrap();
+    conn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_db::ContextDb;
 
-    fn schema(db: &ContextDb) -> Vec<(String, String)> {
-        db.with_connection(|conn| {
-            conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()
-        })
-        .unwrap()
+    fn schema(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 
     #[test]
     fn migration_125_upgraded_and_fresh_match_and_124_serves_until_a_move_starts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("upgraded.db");
-        drop(ContextDb::create(&path).unwrap());
+        drop(create_125_for_tests(&path));
         rollback_context_125(&path).unwrap();
         super::super::attempt_indexes_124::check_rollback_context_124(&path).unwrap();
-        let fresh = ContextDb::create(&dir.path().join("fresh.db")).unwrap();
-        let upgraded = ContextDb::create(&path).unwrap();
+        let fresh = create_125_for_tests(&dir.path().join("fresh.db"));
+        let mut upgraded = Connection::open(&path).unwrap();
+        super::super::upgrade_through(&mut upgraded, 124, VERSION as u32).unwrap();
         assert_eq!(schema(&fresh), schema(&upgraded));
-        upgraded
-            .with_connection(|conn| {
-                let version = live_schema_version(conn)?;
-                assert_eq!(version, VERSION);
-                let for_124 = |conn: &Connection| {
-                    schema_compat::compare(conn, schema_compat::CONTEXT, version, 124)
-                };
-                assert_eq!(for_124(conn), schema_compat::Compatibility::AheadUsable);
-                // Statements of a 124 program name their columns.
-                conn.execute(
-                    "INSERT INTO mc_import_origins
+        let check = |conn: &Connection| -> rusqlite::Result<()> {
+            let version = live_schema_version(conn)?;
+            assert_eq!(version, VERSION);
+            let for_124 = |conn: &Connection| {
+                schema_compat::compare(conn, schema_compat::CONTEXT, version, 124)
+            };
+            assert_eq!(for_124(conn), schema_compat::Compatibility::AheadUsable);
+            // Statements of a 124 program name their columns.
+            conn.execute(
+                "INSERT INTO mc_import_origins
                         (namespace, source_table, source_key, destination_key, import_id)
                      VALUES ('project', 'notes', '1', '5', 'import')",
-                    [],
-                )?;
-                let tx = conn.unchecked_transaction()?;
-                need_app_move_ledger(&tx)?;
-                tx.commit()?;
-                assert_eq!(for_124(conn), schema_compat::Compatibility::TooNew);
-                // A later step's higher mark is never lowered.
-                let tx = conn.unchecked_transaction()?;
-                schema_compat::record_needed(&tx, schema_compat::CONTEXT, 126)?;
-                need_app_move_ledger(&tx)?;
-                let marked: i64 = tx.query_row(
-                    "SELECT version FROM cortexkit_schema_needed WHERE namespace = 'context'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(marked, 126);
-                tx.rollback()
-            })
-            .unwrap();
+                [],
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            need_app_move_ledger(&tx)?;
+            tx.commit()?;
+            assert_eq!(for_124(conn), schema_compat::Compatibility::TooNew);
+            // A later step's higher mark is never lowered.
+            let tx = conn.unchecked_transaction()?;
+            schema_compat::record_needed(&tx, schema_compat::CONTEXT, 126)?;
+            need_app_move_ledger(&tx)?;
+            let marked: i64 = tx.query_row(
+                "SELECT version FROM cortexkit_schema_needed WHERE namespace = 'context'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(marked, 126);
+            tx.rollback()
+        };
+        check(&upgraded).unwrap();
     }
 
     #[test]
     fn migration_125_rollback_preserves_provenance_and_refuses_unfinished_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mc.db");
-        let db = ContextDb::create(&path).unwrap();
-        db.with_connection(|conn| conn.execute_batch(
+        let db = create_125_for_tests(&path);
+        db.execute_batch(
             "INSERT INTO app_moves VALUES ('move','ready','checking','[]',0,'{}',NULL,NULL,1,1);
              INSERT INTO mc_import_origins
                 (namespace,source_table,source_key,destination_key,import_id,app_move_id,app_move_copy)
                 VALUES ('project','notes','1','5','move','move','{}');",
-        ))
+        )
         .unwrap();
         drop(db);
         assert!(check_rollback_context_125(&path)

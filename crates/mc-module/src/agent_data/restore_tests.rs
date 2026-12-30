@@ -11,7 +11,6 @@ mod cross_tests;
 #[path = "retire_restore_tests.rs"]
 mod retire_restore;
 use crate::agent_data::formats::{self, TestShapes};
-use crate::context_db::SCHEMA_VERSION;
 
 /// The cut the archive file was sealed under.
 pub(super) const ARCHIVED: &str = "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15";
@@ -568,7 +567,7 @@ async fn import(machine: &Machine, cut: &str) -> Result<Value, ErrorBody> {
 /// table's floor, and listed only for the test.
 #[tokio::test]
 async fn an_older_store_version_installs_only_with_the_current_shape() {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let older = formats::SHAPES[0].0 - 1;
     let (a, _) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
@@ -632,7 +631,7 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 /// records the source build and how to reproduce the schema-116 witness.
 #[tokio::test]
 async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let older: Vec<i64> = formats::SHAPES
         .iter()
         .map(|(version, _)| *version)
@@ -844,6 +843,7 @@ fn record_context_snapshot(output: std::ffi::OsString, version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+    crate::context_db::rewind_126_for_tests(&path);
     crate::context_db::rollback_context_125(&path).unwrap();
     if version < 124 {
         crate::context_db::rollback_context_124(&path).unwrap();
@@ -1214,7 +1214,7 @@ async fn an_archive_written_at_store_113_installs_as_one_written_at_114() {
     let written = archived_bytes(&a, ARCHIVED, "s1");
     assert_eq!(
         snapshot::decode(&written).unwrap().header.schema_version,
-        i64::from(SCHEMA_VERSION)
+        formats::WIRE_SCHEMA_VERSION
     );
 
     let from_113 = install_into_new(&recorded).await;
@@ -1234,7 +1234,7 @@ async fn an_archive_written_at_store_113_installs_as_one_written_at_114() {
 /// updated again.
 #[tokio::test]
 async fn an_archive_of_a_newer_store_version_is_refused_before_anything_is_installed() {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let (a, c) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
     seal_snapshot(

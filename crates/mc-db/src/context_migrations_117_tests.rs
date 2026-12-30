@@ -3,8 +3,6 @@ use std::path::Path;
 #[cfg(test)]
 use super::cjk_117;
 use super::{upgrade_through, Connection, KEEPER_VERSION, PLUGIN_SCHEMA_VERSION};
-#[cfg(test)]
-use crate::context_db::ContextDb;
 use crate::context_db::FRESH_SCHEMA;
 use rusqlite::params;
 
@@ -232,10 +230,12 @@ fn review_cjk_117_rollback_leaves_no_planner_table_behind() {
     put(&conn, 1, "zebra café");
     let before = schema(&conn);
     drop(conn);
-    let migrated = ContextDb::open(&path).unwrap();
-    migrated.with_connection(|conn| {
-        assert!(schema(conn).iter().all(|(name, _)| name != "sqlite_stat4"));
-    });
+    let mut migrated = Connection::open(&path).unwrap();
+    crate::cjk::register(&migrated).unwrap();
+    super::upgrade_through(&mut migrated, KEEPER_VERSION, 125).unwrap();
+    assert!(schema(&migrated)
+        .iter()
+        .all(|(name, _)| name != "sqlite_stat4"));
     drop(migrated);
     crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
