@@ -421,10 +421,11 @@ impl Hub for NatsHub {
         #[cfg(feature = "memory-replica")]
         if let Some(space) = &self.space {
             match &result {
-                // A duplicate acknowledgement doesn't show that a new change fits.
-                Ok(ack) if ack.duplicate => {}
                 Err(Fault::BytesFull(_)) => space.health.set_space_full(true),
-                _ => space.health.set_space_full(false),
+                Ok(ack) if !ack.duplicate => space.health.set_space_full(false),
+                // A duplicate acknowledgement, a timeout or another refusal
+                // doesn't show that a new change fits.
+                _ => {}
             }
         }
         result.map_err(|fault| match fault {
