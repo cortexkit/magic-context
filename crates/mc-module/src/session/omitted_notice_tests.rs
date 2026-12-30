@@ -284,6 +284,40 @@ async fn omitted_notice_missing_or_edited_call_falls_back_to_the_transcript() {
     }
 }
 
+/// A runner that can't say what became of an old message doesn't stop the
+/// chat: the range from that message on is read instead.
+#[tokio::test]
+async fn omitted_notice_reads_the_range_when_a_name_stays_unanswered() {
+    let (mut session, runner, settings) = fixture("unanswered", 20, &[2], None);
+    let mut renamed = call(2, ToolStatus::Completed);
+    renamed.mid = "m2-after-a-restart".into();
+    runner.entries.lock().unwrap()[1] = renamed;
+    let unanswered = || {
+        let mut page = ReadPage::new(vec![], Head::new());
+        page.unanswered = Some(vec![ReadName::Mid("m2".into())]);
+        Ok(page)
+    };
+    runner
+        .replies
+        .lock()
+        .unwrap()
+        .extend([unanswered(), unanswered()]);
+    omitted(&mut session, &runner, &settings).await;
+    assert_eq!(
+        runner.take_reads()[..3],
+        [
+            (Detail::Compact, named(&[2]), 0),
+            (Detail::Compact, named(&[2]), 0),
+            (Detail::Compact, range(1), 19)
+        ]
+    );
+    assert!(session.index_ready);
+    assert_eq!(session.index.at(2).unwrap().mid, "m2-after-a-restart");
+    // Nothing runs on the old message any more, so its name isn't asked again.
+    omitted(&mut session, &runner, &settings).await;
+    assert_eq!(runner.take_reads(), [(Detail::Compact, range(17), 3)]);
+}
+
 #[tokio::test]
 async fn omitted_notice_failed_named_read_keeps_the_index_and_retries_by_name() {
     for error in [
