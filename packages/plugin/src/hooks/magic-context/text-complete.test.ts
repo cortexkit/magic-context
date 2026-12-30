@@ -100,14 +100,14 @@ describe("text-complete handler", () => {
             expect(output.text).toBe("Hello Oracle confirmed");
         });
 
-        it("#given stray § character anywhere #when handler runs #then removes it", async () => {
+        it("preserves a section sign that is not copied notation", async () => {
             const handler = createTextCompleteHandler();
 
             const output = { text: `See ${SECTION} marker for details` };
 
             await handler({ sessionID: "s1", messageID: "m1", partID: "p1" }, output);
 
-            expect(output.text).toBe("See  marker for details");
+            expect(output.text).toBe("See § marker for details");
         });
 
         it("#given leading prefix + mid-text cargo-cult #when handler runs #then cleans both", async () => {
@@ -136,14 +136,14 @@ describe("text-complete handler", () => {
     });
 
     describe("legitimate § usage", () => {
-        it("#given §-prefixed section reference (§5.1) #when handler runs #then strips § (cosmetic loss, by design)", async () => {
+        it("preserves a section reference in a reply", async () => {
             const handler = createTextCompleteHandler();
 
             const output = { text: `As described in ${SECTION}5.1 of the plan` };
 
             await handler({ sessionID: "s1", messageID: "m1", partID: "p1" }, output);
 
-            expect(output.text).toBe("As described in 5.1 of the plan");
+            expect(output.text).toBe("As described in §5.1 of the plan");
         });
     });
 

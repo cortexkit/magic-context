@@ -28,26 +28,9 @@ const TAG_PREFIX_REGEX = /^(?:§\d+§\s*)+/;
 // reinforces the pattern in-context.
 const MALFORMED_TAG_PREFIX_REGEX = /^(?:§\d+">§(?:\d+§)?\s*)+/;
 
-// Dangling-open tag: `§` + digits NOT closed by a second `§` — the model opened
-// our tag format and improvised the closer (or dropped it). Observed closers are
-// always punctuation/symbol/non-ASCII (`§103012$`, `§11865ҩ`, `§42">`-stubs),
-// never a letter, so we consume at most ONE non-word closer. Anchoring on our
-// own `§\d+` opener (not a homoglyph table — `§` has no meaningful confusable
-// set, and the next model would pick a different stray char anyway) is the
-// reliable signal: no legitimate content opens a token with `§` followed by
-// digits. Without this, the stray-`§` pass strips only the `§` and ORPHANS the
-// digits + closer (`§103012$` → `103012$`) on the wire.
-//
-// Runs AFTER the complete-pair and `">`-hybrid regexes (so well-formed `§N§` and
-// `§N">§` are already gone) and BEFORE the stray-`§` pass.
-//
-// Two precision guards so we don't mangle real content:
-//   - `(?!\d)(?!\.\d)` — the first guard makes the digit run whole (without it,
-//     the regex can backtrack from `§12.3` to `§1`); the second means a `§` +
-//     digits + DECIMAL (`§5.1` = a section citation) is NOT a dangling tag.
-//   - closer excludes `\w` AND `.` — never eats a following letter
-//     (`§42important` → `important`) or a sentence period; whitespace is excluded
-//     so content after a space survives (`§42 files` → ` files`).
+// Legacy reply cleanup consumed a whole number and at most one non-word
+// closer, then discarded remaining section signs. Keep that behavior for
+// prior replies and for decisions about whether a text slot is empty.
 const DANGLING_TAG_GLOBAL_REGEX = /\u00a7\d+(?!\d)(?!\.\d)[^\s\u00a7\w.]?/g;
 // The leading variant runs on text the host re-sends unchanged: OpenCode tool
 // outputs and Pi text parts and tool results are re-prefixed from the host's own
@@ -75,8 +58,14 @@ const COMPLETE_TAG_PAIR_GLOBAL_REGEX = /\u00a7\d+\u00a7/g;
 /** Malformed tag/XML hybrid shapes anywhere (persistence cargo-cult cleanup). */
 const MALFORMED_TAG_GLOBAL_REGEX = /\u00a7\d+">(?:\u00a7(?:\d+\u00a7)?)?/g;
 
-/** Lone section signs after pair/malformed removal (persistence only). */
+/** Lone section signs after pair/malformed removal in legacy cleanup. */
 const STRAY_SECTION_CHAR_REGEX = /\u00a7/g;
+
+// A reply can contain real section citations, so a dangling number needs an
+// explicit improvised closer. At the start only, whitespace is also evidence:
+// stripTagPrefix will interpret that form as a prefix on the next pass.
+const DANGLING_REPLY_TAG_GLOBAL_REGEX = /\u00a7\d+(?!\d)(?!\.\d)[$ҩ><^~={}#@\\]/g;
+const DANGLING_REPLY_TAG_PREFIX_REGEX = /^\u00a7\d+(?=\s)/;
 
 export function stripWellFormedLeadingTagPrefix(value: string): string {
     return value.replace(/^(\u00a7\d+\u00a7\s*)+/, "");
@@ -90,7 +79,7 @@ export function stripMalformedTagNotationGlobally(value: string): string {
     return value.replace(MALFORMED_TAG_GLOBAL_REGEX, "");
 }
 
-/** Dangling `§N<closer?>` shapes anywhere (cargo-cult cleanup). */
+/** Dangling `§N<closer?>` shapes anywhere under the legacy rule. */
 export function stripDanglingTagNotationGlobally(value: string): string {
     return value.replace(DANGLING_TAG_GLOBAL_REGEX, "");
 }
@@ -99,25 +88,36 @@ export function stripTagSectionCharacters(value: string): string {
     return value.replace(STRAY_SECTION_CHAR_REGEX, "");
 }
 
-/**
- * Strip MC tag notation from assistant text at the persistence boundary
- * (`experimental.text.complete`, Pi `message_end`). Removes whole `§N§` pairs
- * (never bare leading digits), then malformed hybrids and stray `§`.
- */
-export function stripPersistedAssistantText(value: string, acceptsEmpty = true): string {
+function cleanAssistantText(value: string, acceptsEmpty: boolean, legacy: boolean): string {
     // Model-authored blank framing is not copied notation and must keep its bytes.
     if (!acceptsEmpty && !value.includes("§") && !value.trim()) return value;
     let text = stripWellFormedLeadingTagPrefix(value);
     text = stripCompleteTagPairsGlobally(text);
     text = stripMalformedTagNotationGlobally(text);
-    // Catch dangling `§N$` / `§Nҩ` (improvised closer) BEFORE the stray-§ pass,
-    // so the digits + closer are removed as a unit instead of orphaned.
-    text = stripDanglingTagNotationGlobally(text);
-    text = stripTagSectionCharacters(text);
+    text = legacy
+        ? stripTagSectionCharacters(stripDanglingTagNotationGlobally(text))
+        : text
+              .replace(DANGLING_REPLY_TAG_PREFIX_REGEX, "")
+              .replace(DANGLING_REPLY_TAG_GLOBAL_REGEX, "");
     const stripped = text.trim();
     // Keeping the original is safe even for a text-only message, and preserves
     // part positions required by Oh My Pi's finished-message replacement hook.
     return !acceptsEmpty && value.trim().length > 0 && stripped.length === 0 ? value : stripped;
+}
+
+/** Strip copied Magic Context tags from a new assistant reply without removing section citations. */
+export function stripPersistedAssistantText(value: string, acceptsEmpty = true): string {
+    return cleanAssistantText(value, acceptsEmpty, false);
+}
+
+/** Reproduce the text produced by earlier versions when replaying past replies. */
+export function stripLegacyAssistantText(value: string, acceptsEmpty = true): string {
+    return cleanAssistantText(value, acceptsEmpty, true);
+}
+
+/** Use the legacy cleanup to keep the same assistant text slots classified as empty. */
+export function isAssistantTextEmptyAfterLegacyTagCleanup(value: string): boolean {
+    return stripLegacyAssistantText(value).length === 0;
 }
 
 export function byteSize(value: string): number {

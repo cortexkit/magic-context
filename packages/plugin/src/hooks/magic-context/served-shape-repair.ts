@@ -3,7 +3,7 @@ import {
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
 import type { Database } from "../../shared/sqlite";
-import { stripPersistedAssistantText } from "./tag-content-primitives";
+import { isAssistantTextEmptyAfterLegacyTagCleanup } from "./tag-content-primitives";
 import type { MessageLike } from "./tag-messages";
 
 type TextDecision = { index: number; text: string };
@@ -151,7 +151,7 @@ export function prepareServedShapeRepair(
                     // An intentional drop/compression wins over a text-slot repair.
                     if (
                         typeof part.text !== "string" ||
-                        stripPersistedAssistantText(part.text).trim()
+                        !isAssistantTextEmptyAfterLegacyTagCleanup(part.text)
                     )
                         continue;
                     if (part.text !== decision.text) {

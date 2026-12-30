@@ -43,9 +43,9 @@ import { estimateTokens } from "./read-session-formatting";
 import { neutralizeDroppedReasoningPart } from "./sentinel";
 import {
     byteSize,
+    isAssistantTextEmptyAfterLegacyTagCleanup,
     isThinkingPart,
     prependTag,
-    stripPersistedAssistantText,
 } from "./tag-content-primitives";
 import { createExistingTagResolver, type ExistingTagResolver } from "./tag-id-fallback";
 import { isFilePart, isTextPart, isToolPartWithOutput, stripTagPrefix } from "./tag-part-guards";
@@ -1063,7 +1063,7 @@ function tagMessagesWithResolver(
                     message.info.role === "assistant" &&
                     (stripTagPrefix(textPart.text).trim().length === 0 ||
                         (textPart.text.includes("§") &&
-                            stripPersistedAssistantText(textPart.text).length === 0));
+                            isAssistantTextEmptyAfterLegacyTagCleanup(textPart.text)));
                 // New whitespace-only assistant parts are provider framing, not reclaimable
                 // content. A pre-deploy row is different: replay its existing prefix forever
                 // so deployment never changes signed-adjacent bytes, but retire the row from

@@ -105,10 +105,34 @@ describe("stripCopiedTagNotation", () => {
         }
     });
 
-    it("removes copied tags at the start and in the middle, as OpenCode 1 persists them", () => {
+    it("removes complete copied tags at the start and in the middle", () => {
         expect(stripCopiedTagNotation("§12§ §12§ Done")).toBe("Done");
         expect(stripCopiedTagNotation("see §40827§ here")).toBe("see  here");
         expect(stripCopiedTagNotation("§169§ §169§ §169§")).toBe("");
+    });
+
+    it("keeps the previous saved-text projection for section citations and blanks", () => {
+        // OpenCode 2 stores raw replies and must preserve the prior text projection,
+        // including blank parts the legacy cleanup omits on Anthropic.
+        expect(stripCopiedTagNotation("See §5 and § 433 BGB.")).toBe("See  and  433 BGB.");
+        const context = draft([
+            {
+                id: "msg_a1",
+                role: "assistant",
+                content: [
+                    { type: "text", text: "§" },
+                    { type: "text", text: "§§" },
+                    { type: "text", text: "See § 433 BGB." },
+                ],
+            },
+        ]);
+        context.model.providerID = "anthropic";
+        const stored = JSON.stringify(context.messages);
+        const onRestart = { ...context, messages: JSON.parse(stored) } as SessionContext;
+        adaptPayload(context).commit();
+        adaptPayload(onRestart).commit();
+        expect(texts(context.messages)).toEqual(["assistant:text:See  433 BGB."]);
+        expect(JSON.stringify(onRestart.messages)).toBe(JSON.stringify(context.messages));
     });
 });
 

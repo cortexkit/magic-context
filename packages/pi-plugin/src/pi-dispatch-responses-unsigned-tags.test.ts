@@ -42,6 +42,37 @@ test("clean unsigned phased native text compares exactly, but the copied ordinal
 });
 
 test.each([
+	"See  433 BGB.",
+	"See § 433 BGB.",
+])("Oh My Pi admits native replay of a reply stored as %s", (stored) => {
+	const message = signedHistory("§42§ See § 433 BGB.");
+	message.content[0].text = stored;
+	Reflect.deleteProperty(message.content[0], "textSignature");
+	// Some host versions keep the raw native item instead of editing it
+	// when the save hook changes the typed block.
+	const restored = structuredClone(message);
+	expect(mismatch([restored])).toBeUndefined();
+	const synced = structuredClone(message);
+	synced.providerPayload.items[0].content[0].text = stored;
+	expect(mismatch([synced])).toBeUndefined();
+	restored.content[0].text += " Different text.";
+	expect(mismatch([restored])).toContain("comparison=assistant text");
+});
+
+test.each([
+	"See  433 BGB.",
+	"See § 433 BGB.",
+])("Pi admits an exact request for a reply stored as %s", (stored) => {
+	const { providerPayload, ...message } = signedHistory(stored);
+	expect(
+		piPreparedStructureMismatch(
+			{ input: providerPayload.items },
+			piPreparedStructure([message], responsesModel, "pi"),
+		),
+	).toBeUndefined();
+});
+
+test.each([
 	"block body",
 	"wire phase",
 	"wire text",

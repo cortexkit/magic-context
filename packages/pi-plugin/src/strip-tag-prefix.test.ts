@@ -85,13 +85,13 @@ describe("stripTagPrefixFromAssistantMessage", () => {
 				content: [
 					{
 						type: "text",
-						text: "§12.3 cites the specification; see §123.45.",
+						text: "§1§ §12.3 cites the specification; see §123.45.",
 					},
 				],
 			};
 			expect(stripTagPrefixFromAssistantMessage(msg)).toBe(true);
 			expect((msg.content[0] as { type: string; text: string }).text).toBe(
-				"12.3 cites the specification; see 123.45.",
+				"§12.3 cites the specification; see §123.45.",
 			);
 		});
 
@@ -122,14 +122,14 @@ describe("stripTagPrefixFromAssistantMessage", () => {
 			);
 		});
 
-		it("strips stray § character anywhere", () => {
+		it("preserves a section sign that is not copied notation", () => {
 			const msg = {
 				role: "assistant",
 				content: [{ type: "text", text: "See § marker for details" }],
 			};
-			expect(stripTagPrefixFromAssistantMessage(msg)).toBe(true);
+			expect(stripTagPrefixFromAssistantMessage(msg)).toBe(false);
 			expect((msg.content[0] as { type: string; text: string }).text).toBe(
-				"See  marker for details",
+				"See § marker for details",
 			);
 		});
 

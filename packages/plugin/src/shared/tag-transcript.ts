@@ -63,8 +63,8 @@ import { estimateImageTokensFromDataUrl } from "../hooks/magic-context/image-tok
 import { estimateTokens } from "../hooks/magic-context/read-session-formatting";
 import {
     byteSize,
+    isAssistantTextEmptyAfterLegacyTagCleanup,
     prependTag,
-    stripPersistedAssistantText,
     stripTagPrefix,
     stripWellFormedLeadingTagPrefix,
 } from "../hooks/magic-context/tag-content-primitives";
@@ -1192,7 +1192,7 @@ export function isUntaggedAssistantText(
         (stripWellFormedLeadingTagPrefix(text).trim().length === 0 ||
             (preserveTagOnlyAssistantText === true &&
                 text.includes("§") &&
-                stripPersistedAssistantText(text).length === 0))
+                isAssistantTextEmptyAfterLegacyTagCleanup(text)))
     );
 }
 

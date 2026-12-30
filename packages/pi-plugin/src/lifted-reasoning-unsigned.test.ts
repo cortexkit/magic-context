@@ -365,6 +365,29 @@ describe("one character changed anywhere in the stored text", () => {
 });
 
 describe("the reading uses the hook's own cleanup", () => {
+	test.each([
+		"See  433 BGB.",
+		"See § 433 BGB.",
+	])("accepts a lifted reply saved with either cleanup: %s", (saved) => {
+		const raw = storedText([
+			{ thinking: "Check the law." },
+			{ piece: "§12§ See § 433 BGB." },
+		]);
+		const content = [
+			{ type: "thinking", thinking: "Check the law." },
+			{ type: "text", text: saved },
+		];
+		expect(
+			matchLiftedMessage(content, storedItems(raw), PROVIDER)?.[0]?.pieces,
+		).toEqual([
+			{
+				contentIndex: 1,
+				span: [span("Check the law.").length, raw.length],
+				text: saved,
+			},
+		]);
+	});
+
 	// Generated stored pieces: with and without the notation, with each kind
 	// of white space the hook trims, notation inside the piece, and two
 	// notations. For each, the block is what the real hook makes of it; the

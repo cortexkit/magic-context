@@ -12,13 +12,9 @@ import { stripPersistedAssistantText } from "./tag-content-primitives";
  *
  * 3. **Global malformed hybrids** — `§N">§…` shapes from compartment/XML confusion.
  *
- * 4. **Stray `§`** — any remaining section signs after pair removal.
- *
- * Transform-layer `stripTagPrefix` intentionally does NOT strip bare leading digits;
- * only this persistence path performs global MC-notation cleanup.
- *
- * Cost: legitimate lone `§` (e.g. `§5.1` section refs) becomes `5.1` after step 4.
- * Models adapt to alternatives (`Section 5.1`, `[5.1]`).
+ * 4. **Dangling tags** — an improvised closer identifies a copied tag anywhere.
+ *    At the start, a space after the number also identifies a prefix on the
+ *    next transform pass. Other section signs and bare numbers are left alone.
  *
  * Does not affect user message text (hook is assistant-only) or transform-injected
  * sentinels like `[dropped §N§]`.
