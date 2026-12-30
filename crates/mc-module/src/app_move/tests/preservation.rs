@@ -114,6 +114,44 @@ async fn give_up_ignores_new_and_changed_vectors_in_a_managed_project() {
 }
 
 #[tokio::test]
+async fn a_second_move_after_give_up_brings_the_vectors_of_commits_again() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let key = f.seed_one(&old, "managed", 1);
+    old.execute(
+        "INSERT INTO git_commits(sha,project_path,short_sha,message,committed_at,indexed_at) VALUES ('c1',?1,'c1','Paint the lanterns',1,1)",
+        [&key],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO git_commit_embeddings(sha,embedding,model_id,created_at) VALUES ('c1',x'0000803f','model',1)",
+        [],
+    )
+    .unwrap();
+    drop(old);
+    let engine = f.engine();
+    let vectors = "SELECT count(*) FROM git_commit_embeddings";
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    let dest = f.dest();
+    assert_eq!(count(&dest, vectors), 1);
+    ask(&engine, "give_up").await;
+    assert_eq!(run(&engine).await["state"], "given_up");
+    assert_eq!(count(&dest, vectors), 0);
+    assert_eq!(count(&dest, "SELECT count(*) FROM mc_import_origins"), 0);
+
+    request(
+        &engine,
+        "start",
+        json!({"move_id":"mv_second","apps":["opencode2","pi"]}),
+    )
+    .await
+    .unwrap();
+    engine.resume().await;
+    assert_eq!(count(&dest, vectors), 1);
+}
+
+#[tokio::test]
 async fn an_initial_account_failure_reports_loss_once_and_never_resurrects_it() {
     let f = Fixture::new();
     let old = f.legacy();

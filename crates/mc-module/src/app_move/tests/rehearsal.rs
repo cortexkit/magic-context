@@ -15,21 +15,26 @@ struct Rehearsal {
 impl Personal for Rehearsal {
     async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
         self.lists.answer(method, params, |harness, session| {
-            let folder = self.chats[harness].iter().find(|chat| chat["session"] == session)
-                .and_then(|chat| chat["folder"].as_str()).unwrap_or_default().to_owned();
+            let folder = self.chats[harness]
+                .iter()
+                .find(|chat| chat["session"] == session)
+                .and_then(|chat| chat["folder"].as_str())
+                .unwrap_or_default()
+                .to_owned();
             let rows = crate::import::old_store::read_rehearsal(&self.old, |conn| {
-                conn.prepare("SELECT message_id,role FROM message_history_source WHERE session_id=?1
-                  AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) ORDER BY message_ordinal,message_id")?
-                    .query_map(params![session,harness], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-                    .enumerate().map(|(i, row)| {
-                        let (mid, role) = row?;
-                        let mut row = json!({"entry":i+1,"mid":mid});
-                        if harness == "pi" {
-                            row["pi"] = json!({"type":"message","role":role});
-                        }
-                        Ok(row)
-                    }).collect::<rusqlite::Result<Vec<_>>>()
-            }).unwrap();
+                app_order(conn, harness, session)
+            })
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mid, role))| {
+                let mut row = json!({"entry":i+1,"mid":mid});
+                if harness == "pi" {
+                    row["pi"] = json!({"type":"message","role":role});
+                }
+                row
+            })
+            .collect();
             (folder, rows)
         })
     }
@@ -87,6 +92,47 @@ impl Unmanaged for Rehearsal {
     }
 }
 
+/// A chat's messages as its app would list them, each with its role. The old
+/// plugin deletes its own rows of messages that a summary covers; a summary's
+/// borders still name some of them, and placeholders take the other places.
+fn app_order(
+    conn: &Connection,
+    app: &str,
+    session: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    const OWN: &str = "session_id=?1 AND (harness=?2 OR (?2='opencode2' AND harness='opencode'))";
+    let mut found = BTreeMap::<i64, (String, String)>::new();
+    let mut mids = std::collections::HashSet::new();
+    for sql in [
+        format!("SELECT message_ordinal,message_id,role FROM message_history_source WHERE {OWN} ORDER BY 1,2"),
+        format!(
+            "SELECT start_message,start_message_id,'user' FROM compartments WHERE {OWN}
+             UNION ALL SELECT end_message,end_message_id,'assistant' FROM compartments WHERE {OWN}"
+        ),
+    ] {
+        let mut query = conn.prepare(&sql)?;
+        let mut rows = query.query([session, app])?;
+        while let Some(row) = rows.next()? {
+            let (place, mid): (i64, Option<String>) = (row.get(0)?, row.get(1)?);
+            let Some(mid) = mid.filter(|mid| !mid.is_empty()) else {
+                continue;
+            };
+            if place > 0 && !found.contains_key(&place) && mids.insert(mid.clone()) {
+                found.insert(place, (mid, row.get(2)?));
+            }
+        }
+    }
+    let last = found.last_key_value().map_or(0, |(place, _)| *place);
+    Ok((1..=last)
+        .map(|place| {
+            found.remove(&place).unwrap_or_else(|| {
+                let role = if place % 2 == 1 { "user" } else { "assistant" };
+                (format!("placeholder-{place}"), role.to_owned())
+            })
+        })
+        .collect())
+}
+
 fn guarded_path(path: &Path, live: &Path) -> io::Result<PathBuf> {
     let forbid = || {
         io::Error::other("use a private copy and an output folder outside the live CortexKit store")
@@ -130,19 +176,6 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
         "CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
         CREATE INDEX message_order ON message(session_id,time_created,id);",
     )?;
-    {
-        let mut source = conn.prepare("SELECT message_id,session_id,message_ordinal FROM message_history_source WHERE harness='opencode'")?;
-        let mut put = tx.prepare("INSERT INTO message VALUES (?1,?2,?3,'{}')")?;
-        let mut rows = source.query([])?;
-        while let Some(row) = rows.next()? {
-            put.execute(params![
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?
-            ])?;
-        }
-    }
-    tx.commit()?;
     let mut chats: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut synthetic = BTreeMap::<String, PathBuf>::new();
     let mut query = conn.prepare(&format!(
@@ -152,8 +185,6 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
            (SELECT n.project_path FROM notes n WHERE n.session_id=s.session_id AND substr(n.project_path,1,1)='/' AND
              (CASE n.harness WHEN 'opencode' THEN 'opencode2' ELSE n.harness END)=s.app ORDER BY updated_at DESC LIMIT 1),
            (SELECT max(h.updated_at) FROM message_history_source h WHERE h.session_id=s.session_id AND
-             (CASE h.harness WHEN 'opencode' THEN 'opencode2' ELSE h.harness END)=s.app),
-           (SELECT count(*) FROM message_history_source h WHERE h.session_id=s.session_id AND
              (CASE h.harness WHEN 'opencode' THEN 'opencode2' ELSE h.harness END)=s.app)
          FROM ({}) s WHERE s.app IN ('opencode2','pi') ORDER BY s.app,s.session_id",
         super::super::listing::OLD_CHATS,
@@ -173,10 +204,16 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
             binding,
             hint,
             row.get::<_, Option<i64>>(4)?.unwrap_or(1),
-            row.get::<_, i64>(5)?,
         ));
     }
-    for (app, session, binding, hint, updated, messages) in descriptions {
+    for (app, session, binding, hint, updated) in descriptions {
+        let order = app_order(conn, &app, &session)?;
+        if app == "opencode2" {
+            let mut put = tx.prepare_cached("INSERT INTO message VALUES (?1,?2,?3,'{}')")?;
+            for (place, (mid, _)) in order.iter().enumerate() {
+                put.execute(params![mid, session, place as i64 + 1])?;
+            }
+        }
         let folder = if let Some(binding) = binding.filter(|key| !key.is_empty()) {
             if Path::new(&binding).is_absolute() {
                 binding
@@ -195,10 +232,11 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
         };
         chats.entry(app).or_default().push(json!({
             "session":session, "folder":folder,"created_at_ms":1,
-            "updated_at_ms":updated, "message_count":messages,
+            "updated_at_ms":updated, "message_count":order.len(),
             "subagent":"no","supported":true,
         }));
     }
+    tx.commit()?;
     Ok((
         Rehearsal {
             chats,
@@ -356,11 +394,37 @@ async fn real_store_move() {
     let old = PathBuf::from(std::env::var_os("MC_APP_MOVE_STORE").expect("set MC_APP_MOVE_STORE"));
     let out = PathBuf::from(std::env::var_os("MC_APP_MOVE_OUT").expect("set MC_APP_MOVE_OUT"));
     let home = std::env::home_dir().expect("home directory for the live store guard");
+    // Why a chat is left, or why the move stops, is only logged.
+    struct Printed(crate::test_log::Capture);
+    impl Drop for Printed {
+        fn drop(&mut self) {
+            for line in self.0.text().lines().filter(|line| line.contains(" move ")) {
+                eprintln!("{line}");
+            }
+        }
+    }
+    let _log = Printed(crate::test_log::capture());
     println!(
         "{}",
         serde_json::to_string(&rehearse(&old, &out, &home.join(".local/share/cortexkit")).await)
             .unwrap()
     );
+}
+
+#[test]
+fn the_rehearsals_order_fills_the_places_of_summarized_messages() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    old.execute_batch("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
+            VALUES ('s','pi',1,1,3,'first','third','t','c',1);
+        INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+            VALUES ('s','pi','fourth',4,'','','user',1);").unwrap();
+    let mids: Vec<_> = app_order(&old, "pi", "s")
+        .unwrap()
+        .into_iter()
+        .map(|(mid, _)| mid)
+        .collect();
+    assert_eq!(mids, ["first", "placeholder-2", "third", "fourth"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
