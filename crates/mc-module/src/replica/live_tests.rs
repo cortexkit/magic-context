@@ -921,7 +921,7 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
 }
 
 #[cfg(feature = "memory-replica")]
-fn health_report_with_sharing(
+pub(super) fn health_report_with_sharing(
     health: Arc<super::health::Health>,
     sharing: super::sharing::State,
 ) -> subc_client_rs::HealthReport {
@@ -939,6 +939,95 @@ fn health_report_with_sharing(
         replica: Some(health),
     }
     .report()
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn hub_space_warning_disappears_when_the_link_is_unreachable() {
+    use super::sharing::State;
+
+    let server = Server::new();
+    server.set_space(96, 100);
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    until(|| !server.follows().is_empty()).await;
+    let report = || health_report_with_sharing(task.health.clone(), task.sharing.get());
+    assert_eq!(task.sharing.get(), State::On);
+    assert!(report().summary.unwrap().contains("(96%)"));
+
+    fake.link(0)
+        .connection
+        .send_replace(ConnectionState::Reconnecting { since_unix_ms: 1 });
+    until(|| task.sharing.get() == State::Unreachable).await;
+    let unreachable = report();
+    assert_eq!(unreachable.metrics.unwrap()["replica_hub_used_bytes"], 96);
+    assert_eq!(unreachable.summary, None);
+    task.stop().await;
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn hub_space_warning_disappears_during_a_new_hub_hold() {
+    use super::sharing::State;
+
+    let server = Server::new();
+    server.set_space(96, 100);
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    let status = TestMoveStatus::new(true);
+    let gate = Arc::new(HubGate::new(status.clone()));
+    let registry_wake = Arc::new(Notify::new());
+    let task = start_with_status(
+        &fake,
+        &db,
+        &Arc::new(Notify::new()),
+        registry_wake.clone(),
+        gate.clone(),
+    );
+    until(|| !server.follows().is_empty()).await;
+    let report = || health_report_with_sharing(task.health.clone(), task.sharing.get());
+    assert!(report().summary.unwrap().contains("(96%)"));
+
+    status.installed.store(false, Ordering::SeqCst);
+    gate.registry_changed();
+    registry_wake.notify_one();
+    until(|| task.health.hub_hold_age().is_some()).await;
+    assert_eq!(task.sharing.get(), State::On);
+    let held = report();
+    let metrics = held.metrics.unwrap();
+    assert_eq!(metrics["replica_hub_used_bytes"], 96);
+    assert_eq!(metrics["replica_hub_state_holds"], 1);
+    assert_eq!(held.summary, None);
+    task.stop().await;
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn stopping_the_task_clears_the_reported_full_stream() {
+    use super::sharing::State;
+
+    let server = Server::new();
+    server.full.store(true, Ordering::SeqCst);
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    remember(&db, "A change the full hub refused.");
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    let health = task.health.clone();
+    let sharing = task.sharing.clone();
+    until(|| server.publishes.load(Ordering::SeqCst) != 0).await;
+    assert_eq!(sharing.get(), State::On);
+    assert!(health_report_with_sharing(health.clone(), sharing.get())
+        .summary
+        .unwrap()
+        .contains("space for shared memories is full"));
+
+    task.stop().await;
+    assert_eq!(sharing.get(), State::On);
+    assert_eq!(
+        health_report_with_sharing(health, sharing.get()).summary,
+        None
+    );
 }
 
 #[cfg(feature = "memory-replica")]

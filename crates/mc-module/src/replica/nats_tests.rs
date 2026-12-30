@@ -82,6 +82,7 @@ struct Calls {
     answered: Vec<String>,
     closed: usize,
     gets: Vec<u64>,
+    info_reads: usize,
 }
 
 /// JetStream as a script: the answers to publishes, the consumers made in
@@ -148,6 +149,7 @@ impl HubStream for Script {
     }
 
     async fn info(&self) -> Result<StreamInfo, Fault> {
+        self.calls.lock().unwrap().info_reads += 1;
         self.last
             .lock()
             .unwrap()
@@ -616,6 +618,91 @@ async fn a_consumer_failing_while_the_task_waits_is_dropped_and_made_again_on_th
     assert_eq!(script.closed(), 1);
     assert_eq!(hub.fetch(0, 10).await.unwrap(), Vec::new());
     assert_eq!(script.follows(), vec![1, 1]);
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn remaking_the_consumer_restarts_the_hour_between_space_reads() {
+    use super::test_support::{box_of, TestSealer, KEY};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+    );
+    let script = Script::new();
+    script.consumer(0, vec![]);
+    // Let the rebuilt consumer answer the first read after the clock jump.
+    script.consumer(0, vec![Step::After(QUIET_WAIT * 2, heartbeat(0, None))]);
+    let hub = Arc::new(script.hub().with_health(Arc::default()));
+    let replica = super::Replica::new(db, hub.clone(), TestSealer::new(KEY, 1), box_of(1));
+    let sampler = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.sample_space().await }
+    });
+    let info_reads = || script.calls.lock().unwrap().info_reads;
+    assert_eq!(replica.run_round().await, Ok(0));
+    assert_eq!(info_reads(), 2);
+
+    let hour = Duration::from_secs(60 * 60);
+    tokio::time::advance(hour).await;
+    hub.close().await;
+    assert_eq!(replica.run_round().await, Ok(0));
+    assert_eq!(script.follows(), [1, 1]);
+    assert_eq!(
+        info_reads(),
+        3,
+        "the new consumer's mandatory read is enough"
+    );
+
+    tokio::time::advance(hour).await;
+    assert_eq!(replica.run_round().await, Ok(0));
+    assert_eq!(
+        info_reads(),
+        4,
+        "the next admitted fetch can read after an hour"
+    );
+    assert_eq!(script.follows(), [1, 1]);
+    sampler.abort();
+    assert!(sampler.await.unwrap_err().is_cancelled());
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_publish_confirmation_does_not_clear_the_full_stream() {
+    let script = Script::new();
+    let health = Arc::new(super::health::Health::default());
+    let hub = script.hub().with_health(health.clone());
+    let subject = "ck.fleet.memory.global.all";
+    script.answer_publish(Err(Fault::BytesFull("maximum bytes exceeded".into())));
+    assert_eq!(
+        hub.publish(subject, "new", Vec::new()).await,
+        Err(HubError(STREAM_FULL.into()))
+    );
+    assert!(health.space_full());
+
+    script.answer_publish(Ok(Ack {
+        seq: 1,
+        duplicate: true,
+    }));
+    assert!(
+        hub.publish(subject, "old", Vec::new())
+            .await
+            .unwrap()
+            .duplicate
+    );
+    assert!(health.space_full(), "the hub did not store anything new");
+
+    script.answer_publish(Ok(Ack {
+        seq: 2,
+        duplicate: false,
+    }));
+    assert!(
+        !hub.publish(subject, "new", Vec::new())
+            .await
+            .unwrap()
+            .duplicate
+    );
+    assert!(!health.space_full());
 }
 
 #[tokio::test(start_paused = true)]
