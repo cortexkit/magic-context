@@ -35,17 +35,21 @@ impl Incoming {
         if versions.is_empty() {
             return None;
         }
-        let mut versions = std::mem::take(versions);
-        versions.sort_by(|a, b| a.id().cmp(b.id()));
+        let versions = std::mem::take(versions);
         Some(Self { versions, source })
     }
 
     pub(super) fn run(
-        self,
+        mut self,
         store: &SqliteStore,
         hook: Option<&dyn WinnerHook>,
         end: Update,
     ) -> Result<(), Unavailable> {
+        if hook.is_some() {
+            // The winner hook runs once per id. With no hook, keep mailbox
+            // order for row change counters, like the in-memory store.
+            self.versions.sort_by(|a, b| a.id().cmp(b.id()));
+        }
         // The wire layer has opened and validated the entire envelope. Read
         // existing records too, so corruption or a malformed body in its
         // last row does not let the first chunk through. Do not retain any
