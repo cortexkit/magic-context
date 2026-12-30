@@ -325,7 +325,7 @@ impl Session {
         self.flush_plan(settings).preview
     }
 
-    fn flush_reason(&self, settings: &Settings) -> Option<&'static str> {
+    pub(super) fn flush_reason(&self, settings: &Settings) -> Option<&'static str> {
         if self.signed_thinking_held(&self.pressure(), settings) {
             Some("thinking_hold")
         } else if self.summarizing {

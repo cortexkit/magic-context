@@ -13,7 +13,14 @@ async fn personal_wrapup_uses_one_conversation_for_both_turns_beside_a_managed_c
     personal_wrapup(true, true).await;
 }
 
-async fn personal_wrapup(two_turns: bool, with_managed: bool) {
+#[tokio::test(start_paused = true)]
+async fn wrapup_history_saved_by_the_own_app_reaches_the_runner_without_a_notice() {
+    let views = personal_wrapup(false, false).await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(move_floor::cut_of(&views[0]), Some("m22"));
+}
+
+async fn personal_wrapup(two_turns: bool, with_managed: bool) -> Vec<View> {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&db_path).unwrap();
@@ -164,6 +171,8 @@ async fn personal_wrapup(two_turns: bool, with_managed: bool) {
         assert!(!request.contains("[23]"));
         assert!(!request.contains("Check the parser."));
     }
+    let mut offered = trace.runner.offered.lock().unwrap();
+    std::mem::take(&mut *offered)
 }
 
 async fn run_wrapup(

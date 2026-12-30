@@ -149,10 +149,12 @@ impl Session {
             return Ok(());
         };
         target.switch = true;
+        let history = self.wrapup_history.take();
         if self.save().is_err() {
             if let Some(target) = &mut self.wrapup_target {
                 target.switch = false;
             }
+            self.wrapup_history = history;
             return Err(self.target_not_saved("unavailable"));
         }
         Ok(())

@@ -99,7 +99,11 @@ impl Session {
     /// the runner sends their parts once more.
     pub(super) fn distrust_state_ahead_of_summaries(&mut self) {
         let (cut, covered) = (self.cut, self.summarized_through());
-        if !self.adopt_stored_summaries() {
+        let changed = self.adopt_stored_summaries();
+        if changed || self.wrapup_history_ahead_of_store() {
+            self.release_changed_wrapup_history();
+        }
+        if !changed {
             return;
         }
         tracing::info!(
@@ -174,6 +178,7 @@ impl Session {
         match self.read_summaries() {
             Ok(()) => {
                 self.adopt_stored_summaries();
+                self.release_changed_wrapup_history();
             }
             Err(error) => tracing::warn!(
                 session = %self.key.session,
@@ -248,10 +253,18 @@ impl Session {
 
     /// Every summary's full row, oldest first: held ones copied from memory,
     /// the others read from `mc.db`.
+    #[cfg(test)]
     pub(crate) fn summary_rows(&self) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
+        self.summary_rows_through(self.summaries.len())
+    }
+
+    pub(super) fn summary_rows_through(
+        &self,
+        end: usize,
+    ) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
         let rows = self
             .summaries
-            .rows(0..self.summaries.len(), self.summary_store())
+            .rows(0..end, self.summary_store())
             .map_err(UnreadSummaries::Failed)?;
         if !rows.missing.is_empty() {
             return Err(UnreadSummaries::Missing(rows.missing));
@@ -777,6 +790,7 @@ impl Session {
     pub(super) fn invalidate_transcript_from(&mut self, ordinal: u64) {
         self.forget_refusal();
         self.forget_summaries_from(ordinal);
+        self.release_changed_wrapup_history();
         self.index.truncate(ordinal);
         self.app_projection.revert(ordinal);
         if self.cut.is_some_and(|cut| ordinal <= cut) {

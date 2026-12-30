@@ -32,6 +32,7 @@ impl Session {
             build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,
+            wrapup_history: None,
             host_compaction: None,
             prepared_view: None,
             management: crate::management::Management::Managed,
@@ -704,6 +705,7 @@ impl Session {
             move_reply: None,
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
+            wrapup_history: self.wrapup_history,
             host_compaction: self.host_compaction.clone(),
             prepared_view: self.prepared_view.clone(),
             management: self.management,
@@ -770,6 +772,7 @@ impl Session {
         }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
+        self.wrapup_history = durable.wrapup_history;
         self.host_compaction = durable.host_compaction;
         self.prepared_view = durable.prepared_view;
         self.management = durable.management;

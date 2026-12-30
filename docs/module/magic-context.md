@@ -766,7 +766,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 | --- | --- |
 | Context status (`/ctx-status`) | Shows context usage, queued drops and summary progress. |
 | Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. Flush also brings changed memories into the chat, and its preview tells you how many. |
-| Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable; summaries appear on the next rebuild. |
+| Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable. In your own OpenCode or Pi chat, the saved summaries land together as a flush when the wrap-up finishes, stops, or has to wait for more than a brief retry. A changed prompt, history change, context pressure, or an available explicit flush can bring them in sooner. In a Fonso’s chat, the summaries wait for the next rebuild or flush. |
 
 **On memories** (in the Alfonso app; the same five at each level: yours, a workspace's, a project's, an agent's):
 

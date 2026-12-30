@@ -2290,6 +2290,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 // The stop job can precede the in-flight summary's refusal.
                                 session.stop_summary_route_retry();
                             }
+                            session
+                                .offer_released_wrapup(inner.client.as_ref(), settings)
+                                .await;
                             if session.has_pending_publication() {
                                 if let (Some(id), Some(app)) = (id, app) {
                                     summary_work.hold_publication(id, app);
@@ -2690,7 +2693,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await;
                     }
                     session.settle_wrapup_status();
-                    session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
+                    let now = crate::summary::account_wait::now_ms();
+                    session.restore_wrapup_retry_schedule(now);
+                    session.wrapup_waiting_history(now);
+                    session
+                        .offer_released_wrapup(inner.client.as_ref(), settings)
+                        .await;
                     session.app_publish_update(&inner.app_read, app_checkpoint);
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {

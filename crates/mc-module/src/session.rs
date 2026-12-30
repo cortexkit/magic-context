@@ -92,6 +92,7 @@ pub struct Session {
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
+    wrapup_history: Option<wrapup::History>,
     host_compaction: Option<host_compaction::Boundary>,
     prepared_view: Option<PreparedView>,
     management: crate::management::Management,
@@ -963,6 +964,7 @@ struct HeadSummaries {
     from_days: Option<head::NewerDays>,
     through_sequence: i64,
     summaries_revision: u64,
+    visible_summaries: usize,
     /// The model whose tokenizer counted the newer summaries.
     model: String,
     newer: head::NewerSummaries,
@@ -977,7 +979,7 @@ impl HeadSummaries {
     fn for_base(
         cache: &mut Option<Self>,
         base: &Baseline,
-        summaries: &Summaries,
+        (summaries, visible): (&Summaries, usize),
         store: Option<(&ContextDb, &str, &str)>,
         model: &str,
         counter: crate::count::Counter,
@@ -989,13 +991,16 @@ impl HeadSummaries {
                     && kept.newer.days() == base.newer_days.as_ref()))
                 && kept.through_sequence == base.through_sequence
                 && kept.summaries_revision == summaries.revision()
+                && kept.visible_summaries == visible
                 && kept.model == model
         }) {
             return Ok(kept.newer.clone());
         }
         // Held in memory, unless no baseline the session keeps needed them.
+        let from =
+            summaries[..visible].partition_point(|row| row.sequence <= base.through_sequence);
         let newer_rows = summaries
-            .rows_after(base.through_sequence, store)
+            .rows(from..visible, store)
             .map_err(UnreadSummaries::Failed)?;
         if !newer_rows.missing.is_empty() {
             return Err(UnreadSummaries::Missing(newer_rows.missing));
@@ -1016,6 +1021,7 @@ impl HeadSummaries {
             from_days: base.newer_days.clone(),
             through_sequence: base.through_sequence,
             summaries_revision: summaries.revision(),
+            visible_summaries: visible,
             model: model.to_owned(),
             newer: newer.clone(),
         });

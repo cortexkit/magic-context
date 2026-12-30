@@ -15,6 +15,7 @@ enum Sealed {
 enum BuildCause<'a> {
     Ordinary,
     Ride(Option<&'a [MediaOver]>),
+    WrapupRelease,
 }
 
 /// The size an over-limit ride's emergency drop works from.
@@ -622,6 +623,34 @@ impl Session {
         (view, freed)
     }
 
+    /// A personal wrap-up's release uses the same builder and hold as a
+    /// flush. If the flush cannot land, the summaries remain eligible for
+    /// the next independently permitted view.
+    pub(crate) async fn offer_released_wrapup<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        settings: &Settings,
+    ) {
+        if !self.take_wrapup_flush() || self.flush_reason(settings).is_some() {
+            return;
+        }
+        let before = self.command_snapshot();
+        crate::build_timing::begin(&self.key);
+        let (view, _) = self.build_as(settings, None, false, None, true, BuildCause::WrapupRelease);
+        crate::build_timing::built("notice", view.as_ref());
+        if let Some(view) = view {
+            self.app_cause = "explicit_flush".into();
+            if self.publish(client, view).await {
+                return;
+            }
+        }
+        // A refused flush doesn't keep the edits it tried, or ask again for
+        // the same history. A later permitted view can still carry it.
+        let version = self.version;
+        self.install_command_snapshot(before);
+        self.version = self.version.max(version);
+    }
+
     fn build_as(
         &mut self,
         settings: &Settings,
@@ -677,6 +706,18 @@ impl Session {
             }
             return (None, 0);
         }
+        let mut visible = self.wrapup_visible_summaries();
+        if visible < self.summaries.len()
+            && (prefix_changes
+                || over_limit.is_some()
+                || matches!(cause, BuildCause::Ride(Some(_)))
+                // The runner can't serve its old view after this history change.
+                || self.numbers_view_due()
+                || pass::in_force_band(&self.pressure(), settings)
+                || (flush && !matches!(cause, BuildCause::WrapupRelease)))
+        {
+            visible = self.summaries.len();
+        }
         // A flush usually refreshes the delta. A first baseline with
         // something to show needs a full rebuild instead.
         let flush = flush && !self.flush_makes_first_baseline(settings);
@@ -704,7 +745,7 @@ impl Session {
         // A flush without a baseline keeps the head as shown; there was no
         // render to bracket or database input to check a second time.
         let renders_head = self.features.summarizer && (!flush || self.baseline.is_some());
-        let (mut history, cut) = self.history_ops(settings, flush);
+        let (mut history, cut) = self.history_ops_through(settings, flush, visible);
         if renders_head && !self.check_move_after_head() {
             return (None, 0);
         }
@@ -757,7 +798,7 @@ impl Session {
         cause: BuildCause<'_>,
     ) -> (Sealed, u64) {
         let media_ride = match cause {
-            BuildCause::Ordinary => None,
+            BuildCause::Ordinary | BuildCause::WrapupRelease => None,
             BuildCause::Ride(over) => over,
         };
         let keep = self.next_keep.as_ref().or(self.pending_keep.as_ref());

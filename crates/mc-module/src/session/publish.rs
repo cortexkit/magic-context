@@ -519,13 +519,13 @@ impl Session {
         } else if std::mem::take(&mut self.next_rearm) {
             self.emergency_latched = false;
         }
+        let rendered_head = self.next_baseline.is_some();
         if let Some(next) = self.next_baseline.take() {
             self.head_stale = false;
             self.baseline = Some(next);
             if !flush {
                 self.fold_due = false;
             }
-            self.summary_unshown = false;
         }
         if let Some(next) = self.next_caveman.take() {
             self.caveman = next;
@@ -533,6 +533,9 @@ impl Session {
         self.version = self.version.max(view.version);
         self.spend_reading(view.version);
         self.apply_cut(&view);
+        if rendered_head {
+            self.summary_unshown = self.wrapup_visible_summaries() < self.summaries.len();
+        }
         self.render_failed.recorded(&view);
         self.latest = Some(view);
     }

@@ -81,6 +81,8 @@ pub struct Durable {
     /// Anchored manual summary boundary, retained until summaries cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_target: Option<crate::session::wrapup::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_history: Option<crate::session::wrapup::History>,
     /// The cut the host requires even when a longer, independently owned
     /// wrap-up supplies the summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]

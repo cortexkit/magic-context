@@ -157,6 +157,17 @@ impl Retry {
             || self.expires_ms.is_none_or(|expires| now >= expires)
     }
 
+    /// A pause releases saved history. Only a pause of at least a minute or
+    /// one with no automatic retry asks for the personal flush as well.
+    pub(super) fn history_pause(&self, now: i64) -> Option<bool> {
+        if !self.open(now) || (self.spent() && self.next.is_none()) {
+            return Some(true);
+        }
+        self.next.filter(|next| next.at_ms > now).map(|next| {
+            matches!(next.cause, Cause::Waiting(_)) || next.at_ms.saturating_sub(now) >= 60_000
+        })
+    }
+
     pub(crate) fn pause_details(&self, now: i64) -> Option<PauseDetails> {
         self.paused(now).then(|| PauseDetails {
             tries: self.tries,
@@ -357,6 +368,7 @@ impl Session {
     pub(crate) fn stop_wrapup_retry(&mut self) {
         if self.wrapup_target.is_some() {
             self.wrapup_retry.get_or_insert_default().stop();
+            self.wrapup_waiting_history(crate::summary::account_wait::now_ms());
         }
     }
 
@@ -429,9 +441,10 @@ impl Session {
         } else if !payer_paused && (!retry.spent() || charged) {
             retry.arm_model(now, cause);
         }
+        self.wrapup_waiting_history(now);
     }
 
-    fn payer_pauses_wrapup(&self, now: i64) -> bool {
+    pub(super) fn payer_pauses_wrapup(&self, now: i64) -> bool {
         !self.wrapup_may_pass_lost_gate()
             && !matches!(
                 self.payer_gate(),

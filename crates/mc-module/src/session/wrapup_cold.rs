@@ -114,7 +114,7 @@ pub(crate) fn cold_wrapup_preview(
     );
     preview.reason = reason.map(str::to_owned);
     if reason.is_none() {
-        preview.effect = Some(super::wrapup::EFFECT.into());
+        preview.effect = Some(super::wrapup::effect(personal).into());
         let now = crate::summary::account_wait::now_ms();
         let waiting = saved
             .wrapup_retry

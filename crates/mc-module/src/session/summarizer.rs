@@ -1247,9 +1247,8 @@ impl Session {
         }
     }
 
-    /// A summarizer run ended. New summaries are stored, and when usage is at
-    /// the execute threshold the view that shows them is built now: the pass
-    /// that held its work for this summary is waiting on it.
+    /// A summarizer run ended. New summaries are stored. Outside a person's
+    /// ongoing wrap-up, a pass at the execute threshold can use them now.
     ///
     /// Returns the conversation the two-pass historian's second turn
     /// continues, once its first turn's summaries and candidates are stored.
@@ -1826,6 +1825,7 @@ impl Session {
         summarized: run::Summarized,
         now_ms: i64,
     ) -> Option<run::Continuation> {
+        let person_wrapup = self.person_wrapup();
         let continuation = self.accept_publication(summarized, now_ms);
         // The last summary of a harness switch's wrap-up: the worker hands
         // over a fully rebuilt view right after this, and a view built here
@@ -1833,15 +1833,25 @@ impl Session {
         if self.switch_view_pending() || self.host_handover_due() {
             return continuation;
         }
+        self.wrapup_waiting_history(now_ms);
         // The signed-thinking hold applies here as on a notice: the summary
         // lands on the next pass the hold lets through.
+        let must_fit = self.refused_request_over();
         let pressure = self.pressure();
+        if !must_fit
+            && !pass::in_force_band(&pressure, settings)
+            && !self.numbers_view_due()
+            && ((person_wrapup && self.wrapup_flush_pending())
+                || self.wrapup_visible_summaries() < self.summaries.len())
+        {
+            return continuation;
+        }
         let execute = pass::at_execute(&pressure, settings)
             && !self.signed_thinking_held(&pressure, settings);
         // A request that did not fit waits for this summary, but the last
         // reading is from before it. Nothing cached or signed is worth
         // keeping for a request that can't be sent.
-        if execute || self.refused_request_over() {
+        if execute || must_fit {
             let (view, _) = self.build_now(client, settings).await;
             if let Some(view) = view {
                 self.publish(client, view).await;

@@ -42,6 +42,15 @@ impl Session {
         settings: &Settings,
         flush: bool,
     ) -> (Vec<EditOp>, Option<u64>) {
+        self.history_ops_through(settings, flush, self.summaries.len())
+    }
+
+    pub(super) fn history_ops_through(
+        &mut self,
+        settings: &Settings,
+        flush: bool,
+        visible: usize,
+    ) -> (Vec<EditOp>, Option<u64>) {
         let _timing = crate::notice_cost_timing::span("build.history_ops");
         if !self.features.summarizer {
             return (Vec::new(), None);
@@ -49,10 +58,10 @@ impl Session {
         // Read before the render, so a memory saved while it runs is not
         // taken for one that was there.
         let sources = self
-            .shows_no_history()
+            .shows_no_history(visible)
             .then(|| self.head_sources(settings))
             .flatten();
-        let mut ops = self.render_head_for(settings, flush);
+        let mut ops = self.render_head_inner(settings, flush, None, true, visible);
         // A head kept as the latest view shows it (a read it needs failed,
         // see `head_as_shown`, which leaves no next baseline) carries no
         // newer summary. The cut then stays where that view has it: moving
@@ -66,10 +75,10 @@ impl Session {
                 })
             })
         } else {
-            self.summarized_cut_message()
+            self.summarized_cut_message(visible)
         };
         let cut = through.and_then(|through| self.cut_ending(through));
-        if cut.is_none() && self.shows_no_history() && head::is_empty_head(&ops) {
+        if cut.is_none() && self.shows_no_history(visible) && head::is_empty_head(&ops) {
             // Two empty messages in front of a conversation tell the model
             // nothing, yet the provider would cache the whole request again
             // and signed thinking after them would become invalid. The head
@@ -93,8 +102,8 @@ impl Session {
     /// latest view shows no history head either. A chat without a message
     /// doesn't count: the provider has cached nothing of it, so even an
     /// empty head costs nothing there.
-    fn shows_no_history(&self) -> bool {
-        self.summaries.is_empty()
+    fn shows_no_history(&self, visible: usize) -> bool {
+        visible == 0
             && self.cut.is_none()
             && !self.index.entries().is_empty()
             && !self.latest.as_ref().is_some_and(|view| {
@@ -106,18 +115,14 @@ impl Session {
 
     /// The message the next view's cut should end on: the newest summary's
     /// last one.
-    fn summarized_cut_message(&self) -> Option<String> {
-        let summarized = self
-            .summaries
-            .last()
-            .map(|last| last.end_message_id.clone());
+    fn summarized_cut_message(&self, visible: usize) -> Option<String> {
+        let last = self.summaries[..visible].last();
+        let summarized = last.map(|last| last.end_message_id.clone());
         // Entries through the numbers floor that render nothing a
         // summary would keep are cut past without one.
         match self.numbers_covered.as_ref().filter(|covered| {
             self.index.ordinal_of(&covered.mid) == Some(covered.ordinal)
-                && self
-                    .summarized_through()
-                    .is_none_or(|reach| reach < covered.ordinal)
+                && last.is_none_or(|last| (last.end_message as u64) < covered.ordinal)
         }) {
             Some(covered) => Some(covered.mid.clone()),
             None => summarized,
@@ -256,7 +261,7 @@ impl Session {
             && (self.summary_unshown
                 || self.latest.is_none()
                 || self
-                    .summarized_cut_message()
+                    .summarized_cut_message(self.summaries.len())
                     .and_then(|through| self.cut_ending(through))
                     .is_some_and(|(ordinal, _)| shown.is_none_or(|cut| cut < ordinal)))
     }
@@ -280,7 +285,7 @@ impl Session {
     }
 
     pub(super) fn render_head_for(&mut self, settings: &Settings, flush: bool) -> Vec<EditOp> {
-        self.render_head_inner(settings, flush, None, true)
+        self.render_head_inner(settings, flush, None, true, self.summaries.len())
     }
 
     pub(super) fn render_head_with_stretches(
@@ -291,7 +296,13 @@ impl Session {
     ) -> Vec<EditOp> {
         // Offline moves keep the old saved-state bytes. Only a rebuild
         // while serving the session records the fold time.
-        self.render_head_inner(settings, flush, prepared_stretches, false)
+        self.render_head_inner(
+            settings,
+            flush,
+            prepared_stretches,
+            false,
+            self.summaries.len(),
+        )
     }
 
     fn render_head_inner(
@@ -300,6 +311,7 @@ impl Session {
         flush: bool,
         prepared_stretches: Option<&[crate::summary::stretch::HistoryStretch]>,
         record_fold_time: bool,
+        visible: usize,
     ) -> Vec<EditOp> {
         let _timing = crate::build_timing::stage("head.render");
         self.release_summary_bodies();
@@ -513,7 +525,7 @@ impl Session {
                 fresh_fold = false;
                 baseline.as_ref().clone()
             }
-            _ => match self.folded_rows() {
+            _ => match self.folded_rows(visible) {
                 Ok(mut summaries) => match folded(&mut summaries) {
                     Ok(base) => base,
                     Err(error) => {
@@ -538,7 +550,7 @@ impl Session {
         let newer = match HeadSummaries::for_base(
             &mut head_summaries,
             &base,
-            &self.summaries,
+            (&self.summaries, visible),
             self.summary_store(),
             &model_key,
             fold_inputs.counter,
@@ -565,7 +577,7 @@ impl Session {
             && !self.fold_due
             && head::needs_refold(&base, pressure, history_budget_tokens, fold_inputs.counter)
         {
-            let mut summaries = match self.folded_rows() {
+            let mut summaries = match self.folded_rows(visible) {
                 Ok(summaries) => summaries,
                 Err(unread) => return self.head_as_shown_for(unread),
             };
@@ -580,7 +592,7 @@ impl Session {
             let newer = match HeadSummaries::for_base(
                 &mut head_summaries,
                 &base,
-                &self.summaries,
+                (&self.summaries, visible),
                 self.summary_store(),
                 &model_key,
                 fold_inputs.counter,
@@ -635,9 +647,9 @@ impl Session {
     }
 
     /// Every summary's row, for a fold.
-    fn folded_rows(&self) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
+    fn folded_rows(&self, visible: usize) -> Result<Vec<StoredCompartment>, UnreadSummaries> {
         let _timing = crate::build_timing::stage("head.summaries");
-        self.summary_rows()
+        self.summary_rows_through(visible)
     }
 
     /// Do not offer a view if a move landed between the renderer's input

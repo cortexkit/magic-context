@@ -301,6 +301,9 @@ impl Session {
                             ("index_cut_back", None)
                         }
                     };
+                    if outcome != "covered_by_summary" {
+                        self.release_changed_wrapup_history();
+                    }
                     tracing::info!(
                         session = %self.key.session,
                         from_ordinal = *from_ordinal,
@@ -611,6 +614,7 @@ impl Session {
     /// only, never on a ride.
     pub(super) fn decide_notice(&mut self, settings: &Settings) -> NoticePass {
         let _timing = crate::notice_cost_timing::span("notice.decision");
+        self.wrapup_waiting_history(crate::summary::account_wait::now_ms());
         let summary = self.summary_due(settings);
         let lost_view = self.lost_view_forced();
         NoticePass {

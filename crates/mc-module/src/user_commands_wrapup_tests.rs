@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "user_commands_wrapup_history_tests.rs"]
+mod history;
+
 pub(super) fn ready() -> (Session, Client, Settings) {
     let (mut session, client, settings) = super::ready();
     session.index = Default::default();
