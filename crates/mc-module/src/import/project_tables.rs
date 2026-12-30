@@ -321,6 +321,9 @@ fn copy_table(
                     key,
                 };
                 if let Some(old) = origin.find(tx)? {
+                    if let Some(owner) = owner.filter(|_| matches!(name, "notes" | "primers")) {
+                        super::reconcile::compare(tx, origin, owner, *rowid, &old)?;
+                    }
                     if old.import_id == request.import_id {
                         counts.copied += counted;
                     } else {
@@ -336,6 +339,9 @@ fn copy_table(
                         remap_journal(tx, &destination, &request.project_id)?;
                     }
                     origin.record_copy(tx, &destination, &request.import_id, owner)?;
+                    if let Some(owner) = owner.filter(|_| matches!(name, "notes" | "primers")) {
+                        super::reconcile::copied(tx, origin, owner, *rowid)?;
+                    }
                     counts.copied += counted;
                 } else {
                     counts.skipped += counted;

@@ -1,6 +1,7 @@
 //! Move a standalone plugin's old store while its apps are offline.
 
 mod account;
+mod chat_notes;
 mod chats;
 mod cleanup;
 mod engine;

@@ -34,6 +34,8 @@ struct Origin {
     project: String,
     owned: bool,
     present: bool,
+    inherited: bool,
+    comparison: Option<String>,
 }
 
 type Origins = HashMap<(String, String), Vec<Origin>>;
@@ -127,7 +129,10 @@ fn origins(conn: &Connection, id: &str) -> rusqlite::Result<Origins> {
     let mut found = HashMap::<_, Vec<_>>::new();
     let mut statement = conn.prepare(
         "SELECT namespace,source_table,source_key,app_move_id IS ?1,
-                coalesce(m.id,n.id,p.id) IS NOT NULL
+                coalesce(m.id,n.id,p.id) IS NOT NULL,
+                json_extract(app_move_copy,'$.previous_move') IS NOT NULL,
+                CASE WHEN json_extract(app_move_copy,'$.comparison[0]') IS ?1
+                     THEN json_extract(app_move_copy,'$.comparison[1]') END
            FROM mc_import_origins o
            LEFT JOIN memories m ON o.source_table IN ('memories','user_memories') AND m.id=CAST(o.destination_key AS INTEGER)
            LEFT JOIN notes n ON o.source_table='notes' AND n.id=CAST(o.destination_key AS INTEGER)
@@ -143,6 +148,8 @@ fn origins(conn: &Connection, id: &str) -> rusqlite::Result<Origins> {
                 project: row.get(0)?,
                 owned: row.get(3)?,
                 present: row.get(4)?,
+                inherited: row.get(5)?,
+                comparison: row.get(6)?,
             });
     }
     Ok(found)
@@ -163,7 +170,7 @@ fn chat_result(unit: Option<&Unit>) -> Result<bool, &str> {
 
 fn project_result<'a>(
     unit: Option<&'a Unit>,
-    origins: &[Origin],
+    origins: &'a [Origin],
     dest: &Connection,
     question: Option<&str>,
 ) -> rusqlite::Result<Result<bool, &'a str>> {
@@ -189,10 +196,26 @@ fn project_result<'a>(
         return Ok(Ok(false));
     }
     let mut brought = false;
+    let mut left = "already_there";
     for project in projects {
         match origins.iter().find(|origin| origin.project == project) {
-            Some(origin) if origin.owned && !origin.present => return Ok(Ok(false)),
-            Some(origin) => brought |= origin.owned,
+            Some(origin) if origin.owned && !origin.present && !origin.inherited => {
+                return Ok(Ok(false))
+            }
+            Some(origin) => {
+                brought |= origin.present
+                    && origin
+                        .comparison
+                        .as_deref()
+                        .map_or(origin.owned, |result| result == "brought");
+                if origin.comparison.as_deref() == Some("changed_in_both") {
+                    left = "changed_in_both";
+                } else if left != "changed_in_both"
+                    && (origin.inherited || origin.comparison.as_deref() == Some("moved_before"))
+                {
+                    left = "moved_before";
+                }
+            }
             None => {
                 let same_primer = if let Some(question) = question {
                     dest.prepare_cached(
@@ -210,11 +233,7 @@ fn project_result<'a>(
             }
         }
     }
-    Ok(if brought {
-        Ok(true)
-    } else {
-        Err("already_there")
-    })
+    Ok(if brought { Ok(true) } else { Err(left) })
 }
 
 fn chats(
@@ -235,6 +254,10 @@ fn chats(
             let old = row.get::<_, i64>(2)? as u64;
             match (kind, unit, chat_result(unit)) {
                 (0, _, result) | (_, _, result @ (Err(_) | Ok(false))) => account.row(kind, old, unit, result),
+                (_, Some(unit), Ok(true)) if unit.info.switched_target.is_some() => {
+                    // Used chats have a separate accounting read of what still
+                    // matches; unrelated newer rows are not imported rows.
+                }
                 (_, Some(unit), Ok(true)) => {
                     let sql = match kind {
                         1 => "SELECT count(*) FROM compartments WHERE session_id=?1 AND harness=?2",
@@ -242,26 +265,70 @@ fn chats(
                         6 => "SELECT count(*) FROM notes WHERE session_id=?1 AND harness=?2 AND type='session' AND status='dismissed'",
                         _ => unreachable!("only chat summaries and notes are counted here"),
                     };
-                    let switched = unit.info.switched_target.as_deref();
-                    let target = switched.or(unit.target.as_deref());
-                    let brought = dest.prepare_cached(sql)?.query_row(params![target, unit.key.app], |r| r.get::<_, i64>(0))? as u64;
-                    let (brought, left, reason) = if switched.is_some() {
-                        // This move does not own those rows. Count what the
-                        // destination still has against the old store, and
-                        // report old rows it cannot add to a switched chat.
-                        (brought.min(old), old.saturating_sub(brought), "moved_before")
-                    } else {
-                        let left = unit.receipt.as_ref().filter(|_| kind == 1).map_or(0, |r| r.summaries_left_out);
-                        (brought, left, "not_in_chat")
-                    };
+                    let brought = dest.prepare_cached(sql)?.query_row(params![unit.target, unit.key.app], |r| r.get::<_, i64>(0))? as u64;
+                    let left = unit.receipt.as_ref().filter(|_| kind == 1).map_or(0, |r| r.summaries_left_out);
                     if left > 0 {
-                        account.row(kind, left, Some(unit), Err(reason));
+                        account.row(kind, left, Some(unit), Err("not_in_chat"));
                     }
                     account.counts[kind].old = account.counts[kind].old - left + old;
                     account.counts[kind].brought += brought;
                 }
                 (_, None, Ok(true)) => unreachable!("brought chats have a unit"),
             }
+        }
+    }
+    for unit in units.values() {
+        if let Some(target) = &unit.info.switched_target {
+            kept_chat_rows(old, dest, account, unit, target)?;
+        }
+    }
+    Ok(())
+}
+
+fn kept_chat_rows(
+    old: &Connection,
+    dest: &Connection,
+    account: &mut Account,
+    unit: &Unit,
+    target: &str,
+) -> rusqlite::Result<()> {
+    for (table, data, filter, kind) in [
+        (
+            "compartments",
+            "json_array(created_at,title,content,p1,p2,p3,p4)",
+            "1",
+            "1",
+        ),
+        (
+            "notes",
+            "json_array(created_at,content)",
+            "type='session'",
+            "CASE WHEN status='dismissed' THEN 6 ELSE 3 END",
+        ),
+    ] {
+        let query =
+            format!("SELECT {data} FROM {table} WHERE session_id=?1 AND harness=?2 AND ({filter})");
+        let mut dest_read = dest.prepare_cached(&query)?;
+        let mut slots = HashMap::<String, u64>::new();
+        for row in dest_read.query_map(params![target, unit.key.app], |r| r.get::<_, String>(0))? {
+            *slots.entry(row?).or_default() += 1;
+        }
+        let mut source_read = old.prepare_cached(&format!(
+            "SELECT {data},{kind} FROM {table} WHERE session_id=?1 AND
+               (harness=?2 OR (?2='opencode2' AND harness='opencode')) AND ({filter}) ORDER BY id",
+        ))?;
+        let mut rows = source_read.query(params![unit.key.source, unit.key.app])?;
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(0)?;
+            let result = match slots.get_mut(&data) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    Ok(true)
+                }
+                Some(_) if table == "notes" => Err("already_there"),
+                _ => Err("moved_before"),
+            };
+            account.row(row.get::<_, i64>(1)? as usize, 1, Some(unit), result);
         }
     }
     Ok(())

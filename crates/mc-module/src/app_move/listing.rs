@@ -229,33 +229,16 @@ fn chat_mark(conn: &Connection, app: &str, session: &str) -> rusqlite::Result<St
 pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusqlite::Result<()> {
     let read = state::read(path)?;
     let mut prior = units::all(&read, &record.id)?;
-    let switched = if record.after_switch {
-        units::switched_chats(&read)?
-    } else {
-        Default::default()
-    };
+    let switched = units::switched_chats(&read)?;
     let mut changed = Vec::new();
     let mut replaced_projects = Vec::new();
     for mut unit in planned {
         let old = prior.remove(&unit.key);
         if let Some(previous) = switched.get(&unit.key) {
-            if old.as_ref().is_some_and(|old| {
-                old.mark == unit.mark
-                    && old.info.updated_ms == unit.info.updated_ms
-                    && old.info.switched_target.as_ref() == Some(&previous.target)
-            }) {
-                continue;
-            }
-            if previous.old_rows_mark != unit.mark
-                && old.as_ref().is_none_or(|old| old.mark != unit.mark)
-            {
-                tracing::info!(app=%unit.key.app, session=%unit.key.source, "ck-mc: old chat rows changed after the chat was moved and switched");
-            }
-            unit.state = "done".into();
-            unit.reason = Some("moved_before".into());
-            unit.info.switched_target = Some(previous.target.clone());
-            changed.push(unit);
-            continue;
+            unit.info.earlier_chat = Some(previous.clone());
+            // Even when the runner no longer lists it, an earlier copy may
+            // have been opened. The chat worker checks before clearing rows.
+            unit.state = "waiting".into();
         }
         if let Some(old) = old {
             if unit.key.kind == "chat" {

@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 pub(crate) struct Origin {
     pub destination_key: String,
     pub import_id: String,
+    pub app_move_id: Option<String>,
+    pub proof: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,18 +31,28 @@ pub(crate) struct CopyProof {
     pub kind: String,
     pub source: String,
     pub stamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_stamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_fields: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_move: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<(String, String)>,
 }
 
 impl SourceKey<'_> {
     pub(crate) fn find(self, tx: &Transaction<'_>) -> rusqlite::Result<Option<Origin>> {
         tx.prepare_cached(
-            "SELECT destination_key, import_id FROM mc_import_origins
+            "SELECT destination_key, import_id, app_move_id, app_move_copy FROM mc_import_origins
               WHERE namespace = ?1 AND source_table = ?2 AND source_key = ?3",
         )?
         .query_row(params![self.namespace, self.table, self.key], |row| {
             Ok(Origin {
                 destination_key: row.get(0)?,
                 import_id: row.get(1)?,
+                app_move_id: row.get(2)?,
+                proof: row.get(3)?,
             })
         })
         .optional()
@@ -86,27 +98,58 @@ impl SourceKey<'_> {
                         .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
                 )
             };
-            let proof =
-                serde_json::json!({"kind": owner.kind, "source": owner.source, "stamp": stamp});
-            tx.execute(
-                "UPDATE mc_import_origins SET app_move_id=?4,app_move_copy=?5
-                 WHERE namespace=?1 AND source_table=?2 AND source_key=?3",
-                params![
-                    self.namespace,
-                    self.table,
-                    self.key,
-                    owner.id,
-                    proof.to_string()
-                ],
-            )?;
+            let proof = CopyProof {
+                kind: owner.kind.into(),
+                source: owner.source.into(),
+                stamp,
+                source_stamp: None,
+                destination_fields: None,
+                previous_move: None,
+                comparison: None,
+            };
+            self.save_proof(tx, owner.id, &proof)?;
         }
         Ok(())
     }
+
+    pub(crate) fn save_proof(
+        self,
+        tx: &Transaction<'_>,
+        owner: &str,
+        proof: &CopyProof,
+    ) -> rusqlite::Result<()> {
+        tx.prepare_cached(
+            "UPDATE mc_import_origins SET app_move_id=?4,app_move_copy=?5
+             WHERE namespace=?1 AND source_table=?2 AND source_key=?3",
+        )?
+        .execute(params![
+            self.namespace,
+            self.table,
+            self.key,
+            owner,
+            encode_proof(proof)?
+        ])?;
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_proof(proof: &CopyProof) -> rusqlite::Result<String> {
+    serde_json::to_string(proof)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+pub(crate) fn decode_proof(proof: &str) -> rusqlite::Result<CopyProof> {
+    serde_json::from_str(proof).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
 }
 
 /// The destination table and a condition that finds the row of key `?1`.
 /// Only tables and destination-key expressions used by the project copier.
 fn destination_shape(source: &str) -> rusqlite::Result<(&str, String)> {
+    if source == "app_move_session_notes" {
+        return Ok(("notes", by_key("CAST(id AS TEXT)")));
+    }
     if matches!(source, "memories" | "user_memories") {
         return Ok(("memories", by_key("CAST(id AS TEXT)")));
     }
@@ -147,8 +190,31 @@ pub(crate) fn destination_stamp(
         "memory_verifications" => "memory_id,file_path,mapped_at,mapping_origin",
         _ => "*",
     };
-    let sql = format!("SELECT {cols} FROM main.{table} AS c WHERE {by}");
-    let mut statement = conn.prepare_cached(&sql)?;
+    stamp(
+        conn,
+        &format!("SELECT {cols} FROM main.{table} AS c WHERE {by}"),
+        key,
+    )
+}
+
+pub(crate) fn destination_fields(
+    conn: &Connection,
+    source: &str,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    match source {
+        "memories" | "user_memories" => stamp(
+            conn,
+            "SELECT revision,content,status,category,importance,expires_at,level,owner_id
+               FROM main.memories WHERE id=CAST(?1 AS INTEGER)",
+            key,
+        ),
+        _ => destination_stamp(conn, source, key),
+    }
+}
+
+pub(crate) fn stamp(conn: &Connection, sql: &str, key: &str) -> rusqlite::Result<Option<String>> {
+    let mut statement = conn.prepare_cached(sql)?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

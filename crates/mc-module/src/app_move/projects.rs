@@ -51,12 +51,13 @@ async fn save(
 }
 
 pub(super) async fn copy(
-    path: &Path,
+    db: &Arc<crate::context_db::ContextDb>,
     id: &str,
     mut unit: Unit,
     snapshot: Arc<PreparedCopy>,
     service: &dyn Backend,
 ) -> Result<(), Refusal> {
+    let path = db.path.as_path();
     let started = std::time::Instant::now();
     let key = unit.key.clone();
     let result = async {
@@ -147,6 +148,7 @@ pub(super) async fn copy(
             let path = path.to_owned();
             let id = id.to_owned();
             let key = key.clone();
+            let db = db.clone();
             blocking(move || {
                 let mut conn = state::work_writer(&path)?;
                 for target in targets {
@@ -165,6 +167,16 @@ pub(super) async fn copy(
                             source: &key.source,
                         },
                     )?;
+                    use crate::context_db::Change;
+                    if key.kind == "person" {
+                        db.changed(Change::global_memories());
+                    } else {
+                        db.changed(Change::project_memories(&target));
+                        db.changed(Change::Notes {
+                            project: target,
+                            session: None,
+                        });
+                    }
                 }
                 Ok(())
             })

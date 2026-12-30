@@ -295,7 +295,12 @@ fn copy_memories(
             };
             let counted = u64::from(row.in_use);
             match row.origin().find(tx)? {
-                Some(origin) if origin.import_id != params.import_id => *skipped += counted,
+                Some(origin) if origin.import_id != params.import_id => {
+                    if let Some(owner) = owner {
+                        super::reconcile::compare(tx, row.origin(), owner, row.id, &origin)?;
+                    }
+                    *skipped += counted;
+                }
                 Some(_) => *copied += counted,
                 None => {
                     let own = match own.entry((level, row.owner.clone())) {
@@ -307,6 +312,9 @@ fn copy_memories(
                     let copy = table.copy(tx, row.id, &row.owner, to, own, now)?;
                     row.origin()
                         .record_copy(tx, &copy.to_string(), &params.import_id, owner)?;
+                    if let Some(owner) = owner {
+                        super::reconcile::copied(tx, row.origin(), owner, row.id)?;
+                    }
                     *copied += counted;
                 }
             }
@@ -591,7 +599,7 @@ fn copy_children(
                    JOIN main.memories AS m ON m.id = CAST(destination_key AS INTEGER)
                    JOIN import_source.memories AS old ON old.id = s.id
                     LEFT JOIN main.memories AS survivor ON survivor.id = m.superseded_by_memory_id
-                   WHERE ?3 IS NULL OR app_move_id = ?3
+                    WHERE ?3 IS NULL OR (app_move_id = ?3 AND json_extract(app_move_copy,'$.previous_move') IS NULL)
              )
              SELECT c.rowid, l.namespace, {source_key}, {parent}, {other}
                FROM import_source.{table} AS c

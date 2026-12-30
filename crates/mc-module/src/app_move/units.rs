@@ -50,6 +50,8 @@ pub(super) struct Info {
     /// An accounting reference, never a target this move may clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switched_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_chat: Option<SwitchedChat>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +69,8 @@ pub(super) struct ChatReceipt {
     pub queued_drops_applied: u64,
     pub tags_left_out: u64,
     pub tags_unresolved: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_rows_mark: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -179,23 +183,26 @@ pub(super) fn chat_targets(conn: &Connection, id: &str) -> rusqlite::Result<Vec<
         .query_map([id], decode)?.collect()
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct SwitchedChat {
+    pub move_id: String,
     pub target: String,
     pub old_rows_mark: String,
 }
 
 pub(super) fn switched_chats(conn: &Connection) -> rusqlite::Result<BTreeMap<Key, SwitchedChat>> {
     conn.prepare(
-        "SELECT u.app,u.source_key,u.target,u.old_rows_mark
+        "SELECT u.app,u.source_key,u.target,u.old_rows_mark,m.move_id
         FROM app_move_units u JOIN app_moves m USING (move_id)
         WHERE m.state='switched' AND u.kind='chat' AND u.state='done'
           AND u.target IS NOT NULL AND u.saved_result IS NOT NULL
-        ORDER BY m.updated_at_ms, m.move_id",
+         ORDER BY m.rowid",
     )?
     .query_map([], |row| {
         Ok((
             Key::new("chat", row.get::<_, String>(0)?, row.get::<_, String>(1)?),
             SwitchedChat {
+                move_id: row.get(4)?,
                 target: row.get(2)?,
                 old_rows_mark: row.get(3)?,
             },

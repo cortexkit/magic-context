@@ -389,7 +389,7 @@ impl Engine {
                         // batches are still usable after a busy writer.
                         *self.copying.lock().expect("copying project") = Some(identity);
                         let result = super::projects::copy(
-                            path,
+                            &self.db,
                             &record.id,
                             unit,
                             snapshot.clone(),

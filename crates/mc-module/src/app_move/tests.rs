@@ -25,6 +25,7 @@ mod rehearsal;
 mod retries;
 mod rules;
 mod samples;
+mod second;
 mod settings;
 
 const ID: &str = "mv_synthetic";

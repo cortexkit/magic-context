@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::import::origins::{
-    delete_destination, destination_exists, destination_stamp, CopyProof,
+    delete_destination, destination_exists, destination_fields, destination_stamp, CopyProof,
 };
 use crate::legacy_projects::IMPORT_BATCH;
 
@@ -32,7 +32,8 @@ pub(super) fn remove_scope(path: &Path, id: &str, scope: Option<&Key>) -> rusqli
                 .prepare_cached(
                     "SELECT rowid,source_table,destination_key,app_move_copy FROM mc_import_origins
                   WHERE app_move_id=?1 AND (source_table IN ('memories','user_memories'))=?2
-                    AND (?3 IS NULL OR (json_extract(app_move_copy,'$.kind')=?3
+                    AND (?3 IS NULL OR (json_extract(app_move_copy,'$.previous_move') IS NULL
+                                         AND json_extract(app_move_copy,'$.kind')=?3
                                         AND json_extract(app_move_copy,'$.source')=?4))
                   ORDER BY rowid LIMIT ?5",
                 )?
@@ -59,6 +60,17 @@ pub(super) fn remove_scope(path: &Path, id: &str, scope: Option<&Key>) -> rusqli
             }
             let mut kept = Vec::new();
             for copy in &copies {
+                if let Some(earlier) = &copy.proof.previous_move {
+                    // This move amended the row but never owned its creation.
+                    // Keep the new baseline with the earlier owner.
+                    tx.execute(
+                        "UPDATE mc_import_origins SET app_move_id=?2,
+                           app_move_copy=json_remove(app_move_copy,'$.previous_move','$.comparison')
+                         WHERE rowid=?1",
+                        params![copy.row, earlier],
+                    )?;
+                    continue;
+                }
                 // Vectors are derived. Removing a commit takes its vectors along;
                 // their origins must still go, or a second move skips them.
                 if matches!(
@@ -74,7 +86,11 @@ pub(super) fn remove_scope(path: &Path, id: &str, scope: Option<&Key>) -> rusqli
                 } else {
                     None
                 };
+                let fields_changed = copy.proof.destination_fields.is_some()
+                    && destination_fields(&tx, &copy.table, &copy.target)?
+                        != copy.proof.destination_fields;
                 if current != copy.proof.stamp
+                    || fields_changed
                     || (parent && current.is_some() && has_authored_children(&tx, &copy.target)?)
                 {
                     if scope.is_none() && current.is_some() {
@@ -124,6 +140,7 @@ pub(super) fn release_missing(path: &Path, id: &str) -> rusqlite::Result<usize> 
         let rows: Vec<(i64, String, String)> = conn.prepare_cached(
             "SELECT rowid,source_table,destination_key FROM mc_import_origins
               WHERE app_move_id=?1 AND rowid>?2 AND json_extract(app_move_copy,'$.stamp') IS NOT NULL
+                AND json_extract(app_move_copy,'$.previous_move') IS NULL
               ORDER BY rowid LIMIT ?3",
         )?.query_map(params![id, cursor, IMPORT_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
