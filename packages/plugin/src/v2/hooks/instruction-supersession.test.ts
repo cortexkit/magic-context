@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { getPendingOps, queuePendingOp } from "../../features/magic-context/storage";
 import { getStrippedPlaceholderIds } from "../../features/magic-context/storage-meta-persisted";
 import * as replayDocument from "../../features/magic-context/storage-replay-document";
 import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
@@ -8,7 +9,10 @@ import {
     markTagDropped,
 } from "../../features/magic-context/storage-tags";
 import { setCtxReduceRegisteredGlobally } from "../../hooks/magic-context/ctx-reduce-availability";
+import { isLegacyForeignTextTag } from "../../hooks/magic-context/foreign-text-parts";
+import * as checkpointRide from "../../hooks/magic-context/host-checkpoint-ride";
 import * as lkgRecoveryPrefix from "../../hooks/magic-context/lkg-recovery-prefix";
+import { requestPendingMaterialization } from "../../hooks/magic-context/pending-materialization";
 import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
 import { HOST_SYSTEM_REPAIR } from "../../hooks/magic-context/served-shape-repair";
 import * as instructionSupersession from "../fold/instruction-supersession";
@@ -63,6 +67,7 @@ test("OpenCode 2.7 replays legacy instruction bytes, then cleans them on a model
         insertTag(f.db, f.session, `${firstID}:p0`, "message", 27, 901);
         insertTag(f.db, f.session, `${secondID}:p0`, "message", 28, 902);
         markTagDropped(f.db, f.session, 902);
+        queuePendingOp(f.db, f.session, 901, "drop", Date.now());
 
         const old = await pass();
         expect(instructionTexts(old)).toEqual([
@@ -70,6 +75,8 @@ test("OpenCode 2.7 replays legacy instruction bytes, then cleans them on a model
             "[dropped §902§]",
         ]);
         expect((await pass()).bytes).toBe(old.bytes);
+        expect(getPendingOps(f.db, f.session)).toEqual([]);
+        expect(isLegacyForeignTextTag(f.session, 901)).toBe(true);
         expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
 
         const lastGood = capturedLastGoodDigest(f);
@@ -101,6 +108,119 @@ test("OpenCode 2.7 replays legacy instruction bytes, then cleans them on a model
         ]);
         await f.restart();
         expect((await pass()).bytes).toBe(rebuilt.bytes);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("a late busy replay does not commit the staged host instruction cleanup", async () => {
+    const f = await oc2ContextFixture(29882, { ...options, appVersion: "2.7.0" });
+    const begin = checkpointRide.beginHostCheckpointPass;
+    let pending: Set<string> | undefined;
+    const rides = spyOn(checkpointRide, "beginHostCheckpointPass").mockImplementation(
+        (id, sessions) => {
+            pending = sessions;
+            begin(id, sessions);
+        },
+    );
+    const adaptCurrent = payload.adaptPayload;
+    let failCommit = false;
+    let reachedCleanCommit = false;
+    const projection = spyOn(payload, "adaptPayload").mockImplementation((...args) => {
+        const result = adaptCurrent(...args);
+        const commit = result.commit;
+        result.commit = () => {
+            if (
+                failCommit &&
+                result.messages.some(
+                    ({ info, parts }) =>
+                        info.hostSystemID &&
+                        JSON.stringify(parts).includes('"text":"Unnumbered instruction"'),
+                )
+            ) {
+                failCommit = false;
+                reachedCleanCommit = true;
+                throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+            commit();
+        };
+        return result;
+    });
+    try {
+        const prepare = (draft: SessionContext) => {
+            setCtxReduceRegisteredGlobally(true);
+            draft.tools.ctx_reduce = { description: "Reduce context", input: { type: "object" } };
+            const instruction = draft.messages.find(
+                (message) => message.content[0]?.text === "Unnumbered instruction",
+            );
+            if (instruction)
+                instruction.id = f.rows.find((row) => row.text === "Unnumbered instruction")?.id;
+        };
+        await f.pass(prepare);
+        f.instruction("Unnumbered instruction");
+        const id = f.rows.at(-1)!.id;
+        insertTag(f.db, f.session, `${id}:p0`, "message", 23, 903);
+        const served = await f.pass(prepare);
+        expect(instructionTexts(served)).toEqual(["§903§ Unnumbered instruction"]);
+        const lastGood = capturedLastGoodDigest(f);
+        requestPendingMaterialization(pending!, f.session, "user_flush");
+        failCommit = true;
+        const replay = await f.pass(prepare);
+        expect(reachedCleanCommit).toBe(true);
+        expect(replay.bytes).toBe(served.bytes);
+        expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
+        expect(capturedLastGoodDigest(f)).toEqual(lastGood);
+    } finally {
+        projection.mockRestore();
+        rides.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("a pressure rebuild clears thinking bound to the old numbered instruction", async () => {
+    const f = await oc2ContextFixture(29883, {
+        ...options,
+        appVersion: "2.7.0",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        configOverrides: { keep_reasoning_tokens: 10000 },
+    });
+    try {
+        const advertiseTool = (draft: SessionContext) => {
+            setCtxReduceRegisteredGlobally(true);
+            draft.tools.ctx_reduce = { description: "Reduce context", input: { type: "object" } };
+        };
+        await f.pass(advertiseTool);
+        f.instruction("Read the tool catalogue");
+        const id = f.rows.at(-1)!.id;
+        f.respond();
+        const signed = f.rows.at(-1)!.id;
+        f.user("The later question", 1000);
+        f.respond();
+        f.user("And another question", 1000);
+        insertTag(f.db, f.session, `${id}:p0`, "message", 23, 904);
+        const prepare = (draft: SessionContext) => {
+            advertiseTool(draft);
+            draft.messages.find(
+                (message) => message.content[0]?.text === "Read the tool catalogue",
+            )!.id = id;
+            draft.messages
+                .find((message) => message.id === signed)!
+                .content.unshift({
+                    type: "reasoning",
+                    text: "Reasoning over the numbered instruction",
+                    native: { anthropic: { signature: "signed-with-number" } },
+                });
+        };
+        const served = await f.pass(prepare);
+        expect(instructionTexts(served)).toEqual(["§904§ Read the tool catalogue"]);
+        expect(served.bytes).toContain("signed-with-number");
+        // The provider's high input-token count permits a rebuild without a flush or a head edit.
+        f.respond(1, 960000);
+        f.user("The provider reported a full window", 1000);
+        const rebuilt = await f.pass(prepare);
+        expect(instructionTexts(rebuilt)).toEqual(["Read the tool catalogue"]);
+        expect(rebuilt.bytes).not.toContain("signed-with-number");
     } finally {
         await f.cleanup();
     }

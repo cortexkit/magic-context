@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { nativeRowID } from "../fold/native-replay";
 import type { AdmissionV3 } from "../fold/native-replay-v3";
+import { V2StoreReader } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import type { SessionContext, V2Message } from "./types";
 
@@ -32,20 +33,55 @@ test("an ID-bearing effort change is not a row anchor and replays once after a f
         await f.nativeFold(3, 3, "", "manual");
         await f.restart();
         f.setModel("gpt-4.1-mini");
-        const keptAt = first.input.findIndex(({ id }) => id === anchor.id);
+        const keptAt = first.input.findIndex(({ id }) => id === effort.id);
         expect(keptAt).toBeGreaterThanOrEqual(0);
+        const tools = { role: "system", content: [{ type: "tools", add: [{ name: "search" }] }] };
+        const suffix = structuredClone(first.input.slice(keptAt));
+        suffix.splice(1, 0, tools);
         const replay = await f.pass((draft) => {
             // The fixture only includes the checkpoint itself by default.
-            draft.messages.push(...structuredClone(first.input.slice(keptAt)));
+            draft.messages.push(...suffix);
         });
         expect(
             replay.draft.messages.filter(({ content }) => content[0]?.type === "effort"),
         ).toEqual([effort]);
+        const at = replay.draft.messages.findIndex(({ id }) => id === effort.id);
+        expect(replay.draft.messages[at + 1]).toEqual(tools);
+        expect(replay.draft.messages[at + 2]?.id).toBe(suffix[2]?.id);
         expect(replay.logs.join("\n")).not.toContain("Native carrier has no source row coordinate");
     } finally {
         await f.cleanup();
     }
 });
+
+for (const temporal of [false, true]) {
+    test(`message times never read the host system ID (${temporal ? "temporal markers" : "anchors only"})`, async () => {
+        const f = await oc2ContextFixture(62980 + Number(temporal), {
+            area: "oc27-message-times",
+            appVersion: "2.7.0",
+            instructions: false,
+            temporal,
+        });
+        const times = spyOn(V2StoreReader.prototype, "messageTimes");
+        try {
+            f.instruction("Host catalogue update");
+            const catalog = f.rows.at(-1)!.id;
+            const incoming = f.rows.at(-2)!.id;
+            const request = await f.pass((draft) => {
+                draft.messages.find(
+                    (message) => message.content[0]?.text === "Host catalogue update",
+                )!.id = catalog;
+            });
+            const queried = times.mock.calls.flatMap(([, ids]) => ids);
+            expect(queried).toContain(incoming);
+            expect(queried).not.toContain(catalog);
+            expect(request.draft.messages.find(({ id }) => id === catalog)?.role).toBe("system");
+        } finally {
+            times.mockRestore();
+            await f.cleanup();
+        }
+    });
+}
 
 // A fix to native admission should turn this test red on purpose.
 test("known gap: a matching admission with a deleted effort-control row refuses before managed restoration", async () => {

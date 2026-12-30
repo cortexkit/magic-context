@@ -14,9 +14,14 @@ import {
     setStrippedPlaceholderIds,
 } from "../../features/magic-context/storage-meta-persisted";
 import {
+    readReplayEnvelope,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
+import {
     freezeTemporalDecisions,
     getTemporalDecisions,
 } from "../../features/magic-context/temporal-decisions";
+import { HOST_SYSTEM_REPAIR } from "../../hooks/magic-context/served-shape-repair";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import type { V2StoreReader } from "../store-reader";
@@ -125,6 +130,24 @@ test("the second open folder finds nothing to remove and takes no write lock", (
         writeTransactions: 0,
         fewRows: true,
     });
+});
+
+test("a committed undo removes only the repaired shapes belonging to removed system rows", () => {
+    const removed = `${HOST_SYSTEM_REPAIR}${REMOVED[0]}`;
+    const retained = `${HOST_SYSTEM_REPAIR}msg_19998`;
+    const kept = { [retained]: [{ index: 0, text: "live instructions" }] };
+    expect(
+        updateReplayDocument(db, SESSION, (doc) => {
+            doc.version = 2;
+            doc.servedShapeRepair = {
+                ...kept,
+                [removed]: [{ index: 0, text: "undone instructions" }],
+            };
+            return true;
+        }),
+    ).toBe(true);
+    openFolder().commit();
+    expect(readReplayEnvelope(db, SESSION).servedShapeRepair).toEqual(kept);
 });
 
 test("an undo keeps tags that only look like those of a removed message", () => {

@@ -20,7 +20,7 @@ import { Database } from "../../shared/sqlite";
 import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
 import { restoreRow } from "../fold/restore";
 import type { StoreRow } from "../store-reader";
-import { adaptPayload, unpassableAttachmentNote } from "./payload";
+import { adaptPayload, projectRequestSizingMessages, unpassableAttachmentNote } from "./payload";
 import { rawMessages } from "./store";
 import type { SessionContext, V2Message } from "./types";
 
@@ -103,7 +103,12 @@ describe("adaptPayload", () => {
             const tools = { type: "tools", add: [{ name: "other" }], remove: ["old"] };
             const messages: V2Message[] = [
                 { id: "user", role: "user", content: [{ type: "text", text: "Run the tools" }] },
-                { id: "catalog", role: "system", content: [{ type: "text", text: "New tools" }] },
+                {
+                    id: "catalog",
+                    role: "system",
+                    content: [{ type: "text", text: "New tools" }],
+                    metadata: { instructionSources: ["core/codemode"] },
+                },
                 { role: "system", content: [tools] },
                 { id: "reply", role: "assistant", content: [{ type: "text", text: "Done" }] },
             ];
@@ -137,6 +142,7 @@ describe("adaptPayload", () => {
                 mapped.commit();
                 expect(context.messages[1].id).toBe(withID ? "catalog" : undefined);
                 expect(context.messages[1].content).toEqual(messages[1].content);
+                if (withID) expect(context.messages[1].metadata).toEqual(messages[1].metadata);
                 expect(context.messages[2]).toEqual(messages[2]);
                 compare.push(context.messages.map(({ role, content }) => ({ role, content })));
             }
@@ -144,6 +150,27 @@ describe("adaptPayload", () => {
         } finally {
             db.close();
         }
+    });
+
+    it("restores a saved system carrier with its transport ID when no live original remains", () => {
+        const catalog = {
+            id: "catalog",
+            role: "system",
+            content: [{ type: "text", text: "New tools" }],
+        };
+        const saved = structuredClone(adaptPayload(draft([catalog])).messages);
+        const replay = adaptPayload(draft([]));
+        expect(replay.render(false, saved)).toEqual([catalog]);
+    });
+
+    it("counts catalog content for sizing without making it a conversation row", () => {
+        const messages = [
+            { id: "user", role: "user", content: [{ type: "text", text: "Start" }] },
+            { id: "catalog", role: "system", content: [{ type: "text", text: "Tools" }] },
+        ];
+        const sizing = projectRequestSizingMessages(draft(messages), messages);
+        expect(sizing.map(({ info }) => info.id)).toEqual(["user", undefined]);
+        expect(sizing[1]!.parts).toEqual(messages[1]!.content);
     });
 
     it("render review: 400 timestamp observations preserve exact provider-visible bytes", () => {

@@ -13,6 +13,7 @@ import {
     encodeAdmissionV3,
     floorFor,
     IMPORTED_MC_SUMMARY,
+    insertControls,
     validAdmissionV3,
 } from "./native-replay-v3";
 import { foldDigest } from "./owner";
@@ -512,6 +513,61 @@ test("v3 id-less effort and authored instruction carriers preserve bytes through
     const saved = JSON.stringify([...f.kv.values()]);
     expect(saved).not.toContain("authored rules");
     expect(saved).not.toContain("message 1");
+});
+
+test("v3 keeps one live effort carrier and adds only the missing occurrence", () => {
+    const user = message("u1");
+    const live: V2Message = {
+        id: "live-effort",
+        role: "system",
+        content: [{ type: "effort", effort: "low", previous: "high" }],
+    };
+    const remembered = { after: user.id, effort: "low", previous: "high" };
+    const coordinate = ({ role, id }: V2Message) => (role === "user" ? id : undefined);
+    expect(insertControls([user, live], [remembered], coordinate)).toEqual([user, live]);
+    expect(insertControls([user, live], [remembered, { ...remembered }], coordinate)).toEqual([
+        user,
+        { role: "system", content: live.content },
+        live,
+    ]);
+});
+
+test("v3 binds an effort after the id-less copy of repeated instructions to the second row", async () => {
+    const f = fixture(4);
+    for (const index of [1, 2])
+        f.rows[index] = { ...f.rows[index]!, type: "system", data: { text: "same instructions" } };
+    const rules = { role: "system", content: [{ type: "text", text: "same instructions" }] };
+    const native = [message("u1"), { ...rules, id: "u2" }, rules, message("u4")];
+    const served = context([message(HEAD_IDS[0], "head"), ...structuredClone(native)]);
+    served.messages.splice(4, 0, {
+        id: "live-effort",
+        role: "system",
+        content: [{ type: "effort", effort: "low", previous: "high" }],
+    });
+    await f.replay.capture(served, native, f.reader.hostIdentity());
+    expect(f.replay.tail("s")?.replay?.controls).toEqual([
+        { after: "u3", effort: "low", previous: "high" },
+    ]);
+});
+
+test("a tool catalogue carrier does not take a stored instruction's native row", async () => {
+    const f = fixture(3);
+    f.rows[1] = { ...f.rows[1]!, type: "system", data: { text: "the stored instructions" } };
+    const raw = [
+        message("u1"),
+        { role: "system", content: [{ type: "tools", add: [{ name: "search" }] }] },
+        { role: "system", content: [{ type: "text", text: "the stored instructions" }] },
+        message("u3"),
+    ];
+    const replay = f.make(2);
+    await replay.capture(
+        context([message(HEAD_IDS[0], "head"), ...raw]),
+        raw,
+        f.reader.hostIdentity(),
+    );
+    const rows = replay.storage.rows("s", -1, Infinity);
+    expect(rows.map((row) => row.id)).toEqual(["u1", "u2", "u3"]);
+    expect(JSON.parse(rows[1]!.data)).toEqual([raw[2]]);
 });
 
 test("v3 capture failures report one reason without interrupting the served draft", async () => {

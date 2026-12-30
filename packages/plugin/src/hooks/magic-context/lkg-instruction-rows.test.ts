@@ -31,6 +31,18 @@ const update =
     'The context under "k" changed and supersedes the previous value:\n<context key="k">\nv2\n</context>';
 const removal = 'The context under "k" no longer applies. Disregard it.';
 
+test("LKG accepts a numbered instruction only when its legacy shape and transport identity are known", () => {
+    const input = [user("u0"), system(update), user("u1")];
+    input[1]!.info.hostSystemID = "catalog";
+    const output = cloneWithHiddenInfo(input);
+    output[1]!.parts = [{ type: "text", text: `§11§ ${update}` }];
+    expect(buildLkgPrefix(input, output)).toBeNull();
+    Object.defineProperty(output[1]!.info, "hostSystemLegacyShape", { value: true });
+    expect(buildLkgPrefix(input, output)?.jsonPrefix).toContain(`§11§ `);
+    output[1]!.info.hostSystemID = "another-catalog";
+    expect(buildLkgPrefix(input, output)).toBeNull();
+});
+
 test("LKG instruction rows: a recorded retirement captures only its native row's exact empty shape", () => {
     const input = [user("u0"), system(update), user("u1")];
     markHostInstructionRow(input[1]!.info, { id: "retired-native-row" });
