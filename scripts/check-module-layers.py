@@ -11,7 +11,8 @@ from pathlib import Path
 from rust_source import tokens
 
 AREAS = ("ports", "rest")
-ROOT = Path(__file__).resolve().parents[1] / "crates" / "mc-module"
+ROOT = Path(__file__).resolve().parents[1] / "crates"
+CHECKED_CRATES = ("mc-module", "mc-share-nats")
 PAIRS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -243,16 +244,17 @@ def check(crate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--crate", type=Path, default=ROOT)
+    parser.add_argument("--crate", type=Path)
     args = parser.parse_args()
     try:
-        issues = check(args.crate)
+        crates = [args.crate] if args.crate else [ROOT / name for name in CHECKED_CRATES]
+        issues = [issue for crate in crates for issue in check(crate)]
     except (OSError, ValueError, KeyError, TypeError) as error:
         issues = [str(error)]
     if issues:
         print("\n".join(issues), file=sys.stderr)
         return 1
-    print("mc-module layers: module inventory and upward links match")
+    print("module layers: module inventories and upward links match")
     return 0
 
 

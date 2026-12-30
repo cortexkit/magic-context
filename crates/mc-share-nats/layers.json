@@ -1,0 +1,9 @@
+{
+  "modules": {
+    "connection": "ports",
+    "protocol": "ports",
+    "reader": "rest",
+    "streams": "rest",
+    "witness": "ports"
+  }
+}

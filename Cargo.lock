@@ -707,9 +707,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.38"
+version = "0.5.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "933a31bfb7686ad8f446258519a7a4ddff50795862e4ec9e00e3f23a79b2f983"
+checksum = "21be58d0849234f3eb2fb1412cab3bbb9bb11db35095c326d23b8bd551257f18"
 
 [[package]]
 name = "cortexkit-bus-nats"
@@ -2367,6 +2367,22 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "mc-share-nats"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "cortexkit-bus-naming",
+ "futures-util",
+ "mc-share",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

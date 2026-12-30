@@ -741,7 +741,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install NATS Server
+        run: bash scripts/ci/install-nats-server.sh
       - name: Test the remaining workspace crates
+        env:
+          MC_REQUIRE_NATS_SERVER: "1"
         run: bash scripts/ci/rust-workspace-crates-test-the-remaining-workspace-crates.sh
 
   rust-dashboard:
