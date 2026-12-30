@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 base64 = "0.22"
 miniz_oxide = "0.8"

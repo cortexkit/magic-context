@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     wire::{Carried, FileRef, Part, Position, TARGET_PART},
     Version,
@@ -111,7 +113,7 @@ pub struct RememberedMessage {
 
 /// The current store cursor and the small recovery markers needed alongside
 /// the retained rows. Written together with the affected rows in a transaction.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     /// Current head lineage, absent before a first checkpoint.
     pub line: Option<String>,
@@ -143,7 +145,7 @@ pub struct State {
 }
 
 /// A clear head witness retained while waiting for an unavailable key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadSeen {
     /// Mailbox creation time in this observation.
     pub created: u64,
@@ -154,7 +156,7 @@ pub struct HeadSeen {
 }
 
 /// Store's durable identity for a rewind through a forked or newly made mailbox.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recovery {
     /// Public file id of the head being repaired, if present.
     pub head: Option<String>,

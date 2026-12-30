@@ -9,8 +9,16 @@ pub mod store;
 mod version;
 pub mod wire;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod tests;
+
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::tests::{
+        model::{run_generated, ModelStore},
+        FakeHub, Keys, SimTime,
+    };
+}
 
 pub use engine::{health, may_leave, Activity, Engine, Health, Runtime};
 pub use rank::{Change, Entropy, Lease, Rank, Stamp};

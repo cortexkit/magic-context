@@ -7,18 +7,25 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use super::{memory_hub::ScheduledHub, Keys, SimTime};
+use super::{memory_hub::ScheduledHub, model::ModelStore, Keys, SimTime};
+#[cfg(test)]
+use crate::store::MemoryStore;
 use crate::{
     store::{
-        CarriedTotals, MailboxLog, MemoryStore, RememberedMessage, Snapshot, SnapshotReader, Store,
-        Unavailable, Update,
+        CarriedTotals, MailboxLog, RememberedMessage, Snapshot, SnapshotReader, Store, Unavailable,
+        Update,
     },
     wire::Part,
     Activity, Engine, Rank, Version,
 };
 
-#[derive(Clone, Default)]
-pub(super) struct Disk(pub(super) Rc<RefCell<MemoryStore>>);
+pub(super) struct Disk<S>(pub(super) Rc<RefCell<S>>);
+
+impl<S> Clone for Disk<S> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
 
 pub(super) struct ReadCut {
     metadata: Snapshot,
@@ -43,7 +50,7 @@ macro_rules! transaction {
     };
 }
 
-impl Store for Disk {
+impl<S: Store + 'static> Store for Disk<S> {
     type ReadSnapshot<'a> = ReadCut;
 
     transaction!(commit_local(expected: Option<Rank>, version: Version, may_leave: bool) -> bool);
@@ -78,21 +85,28 @@ impl Store for Disk {
 
 type Turn = Pin<Box<dyn Future<Output = (Engine, Activity)>>>;
 
-pub(super) struct Replica {
+pub(super) struct Replica<S> {
     pub(super) name: String,
     pub(super) keys: Keys,
-    pub(super) store: Disk,
+    pub(super) store: Disk<S>,
     engine: Option<Engine>,
     active: Option<Turn>,
     check: bool,
 }
 
-impl Replica {
+#[cfg(test)]
+impl Replica<MemoryStore> {
     pub(super) fn new(name: &str, keys: Keys) -> Self {
+        Self::with_store(name, keys, MemoryStore::default())
+    }
+}
+
+impl<S: ModelStore> Replica<S> {
+    pub(super) fn with_store(name: &str, keys: Keys, store: S) -> Self {
         Self {
             name: name.into(),
             keys,
-            store: Disk::default(),
+            store: Disk(Rc::new(RefCell::new(store))),
             engine: Some(Engine::new(name.into())),
             active: None,
             check: false,
@@ -109,14 +123,7 @@ impl Replica {
     }
 
     pub(super) fn put(&mut self, version: Version, export: bool) {
-        let expected = self
-            .store
-            .0
-            .borrow()
-            .rows
-            .get(version.id())
-            .and_then(|row| row.winner())
-            .map(Version::rank);
+        let expected = self.store.0.borrow().winner_rank(version.id());
         assert!(self.store.commit_local(expected, version, export).unwrap());
     }
 

@@ -1,8 +1,13 @@
+#[cfg(test)]
 mod contracts;
+#[cfg(test)]
 pub(crate) mod courses;
 mod memory_hub;
-mod model;
+pub(crate) mod model;
 mod scheduler;
+
+#[cfg(feature = "test-support")]
+pub use memory_hub::MemoryHub as FakeHub;
 
 use std::{
     collections::BTreeSet,
@@ -13,7 +18,7 @@ use std::{
 
 use crate::{
     wire::{Error, Seal},
-    Runtime,
+    Content, Entropy, Rank, Runtime, Version,
 };
 
 /// No runtime is necessary for the in-memory traits. Panicking on Pending
@@ -34,10 +39,10 @@ fn try_run<T>(future: impl Future<Output = T>) -> Option<T> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Keys(BTreeSet<u64>);
+pub struct Keys(BTreeSet<u64>);
 
 impl Keys {
-    pub(crate) fn new(keys: impl IntoIterator<Item = u64>) -> Self {
+    pub fn new(keys: impl IntoIterator<Item = u64>) -> Self {
         Self(keys.into_iter().collect())
     }
 }
@@ -77,13 +82,13 @@ impl Seal for Keys {
     }
 }
 
-pub(crate) struct SimTime {
+pub struct SimTime {
     clock: i64,
     rng: u64,
 }
 
 impl SimTime {
-    pub(crate) fn seed(seed: u64) -> Self {
+    pub fn seed(seed: u64) -> Self {
         Self {
             clock: 1_798_000_000_000,
             rng: seed,
@@ -97,6 +102,22 @@ impl SimTime {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         (z ^ (z >> 31)) % maximum
     }
+}
+
+fn entropy(random: u128) -> Entropy {
+    Entropy {
+        actor: random as u64,
+        last: (random >> 64) as u64,
+        tie: random.rotate_left(21) as u64,
+    }
+}
+
+pub(crate) fn body(id: &str, rank: Rank, text: &str, links: &[&str]) -> Version {
+    let fields = serde_json::json!({"text": text, "links": links})
+        .as_object()
+        .unwrap()
+        .clone();
+    Version::new(id.to_owned(), rank, Content::Body { fields }).unwrap()
 }
 
 impl Runtime for SimTime {

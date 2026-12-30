@@ -74,7 +74,7 @@ pub trait Seal {
 
 /// Mailbox number and identity used together so a restored stream cannot
 /// silently reuse a cursor for a different message.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     /// The last number read or covered; zero is the untouched origin.
     pub number: u64,

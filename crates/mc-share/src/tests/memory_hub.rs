@@ -41,7 +41,7 @@ pub(super) enum Accepted {
 }
 
 #[derive(Clone)]
-pub(crate) struct MemoryHub {
+pub struct MemoryHub {
     pub(super) mailbox: MailboxImage,
     pub(crate) files: FileImage,
     pub(super) box_capacity: usize,
@@ -63,7 +63,7 @@ pub(crate) struct MemoryHub {
 }
 
 impl MemoryHub {
-    pub(super) fn new(created: u64, box_capacity: usize, file_capacity: usize) -> Self {
+    pub fn new(created: u64, box_capacity: usize, file_capacity: usize) -> Self {
         Self {
             mailbox: MailboxImage {
                 messages: BTreeMap::new(),
@@ -325,7 +325,7 @@ impl Session for MemoryHub {
     }
 }
 
-pub(crate) struct Bound<'a> {
+pub struct Bound<'a> {
     hub: &'a mut MemoryHub,
     id: SessionId,
 }

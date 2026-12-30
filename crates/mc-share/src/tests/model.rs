@@ -7,20 +7,71 @@ use std::{
 };
 
 use super::{
-    courses::{body, entropy},
+    body, entropy,
     memory_hub::{Accepted, Answer, MemoryHub, ScheduledHub},
     run,
     scheduler::Replica,
     Keys, SimTime,
 };
+#[cfg(test)]
+use crate::store::MemoryStore;
 use crate::{
     hub::PartName,
-    store::{MemoryStore, Store},
+    store::{RememberedMessage, Row, Store},
     wire::{self, FileRef},
     Activity, Change, Lease, Rank, Runtime, Version,
 };
 
 type Versions = BTreeMap<String, Version>;
+
+/// A store and its test-only power, backup and inspection controls. Inspect
+/// retained entries directly so a mistake in the engine cannot hide itself.
+pub trait ModelStore: Store + 'static {
+    type Backup;
+
+    fn rows(&self) -> BTreeMap<String, Row>;
+    fn carried(&self) -> Vec<RememberedMessage>;
+    fn winner_rank(&self, id: &str) -> Option<Rank> {
+        self.rows().get(id).and_then(Row::winner).map(Version::rank)
+    }
+    fn backup(&self) -> Self::Backup;
+    fn restore(&mut self, backup: &Self::Backup);
+    fn fork(&self) -> Self;
+    fn cut_after(&mut self, updates: usize);
+}
+
+#[cfg(test)]
+impl ModelStore for MemoryStore {
+    type Backup = Self;
+
+    fn rows(&self) -> BTreeMap<String, Row> {
+        self.rows.clone()
+    }
+
+    fn carried(&self) -> Vec<RememberedMessage> {
+        self.carried().unwrap()
+    }
+
+    fn winner_rank(&self, id: &str) -> Option<Rank> {
+        self.rows.get(id).and_then(Row::winner).map(Version::rank)
+    }
+
+    fn backup(&self) -> Self {
+        self.clone()
+    }
+
+    fn restore(&mut self, backup: &Self) {
+        *self = backup.clone();
+    }
+
+    fn fork(&self) -> Self {
+        self.clone()
+    }
+
+    fn cut_after(&mut self, updates: usize) {
+        self.interrupt_after = Some(updates);
+    }
+}
 
 // The observer is separate from the store's credits and the engine's claims
 // about coverage. It reads raw mailbox and file bytes after each hub operation.
@@ -210,22 +261,22 @@ impl Oracle {
         }
     }
 
-    fn rebase(&mut self, hub: &MemoryHub, nodes: &[Replica], hub_changed: bool) {
+    fn rebase<S: ModelStore>(&mut self, hub: &MemoryHub, nodes: &[Replica<S>], hub_changed: bool) {
         let raw = self.raw(hub, true);
         self.accepted = raw.clone();
         self.survivors = raw;
         self.signature = None;
         self.recovering |= hub_changed;
         for node in nodes {
-            self.include_store(&node.store.0.borrow());
+            self.include_store(&*node.store.0.borrow());
         }
     }
 
-    fn include_store(&mut self, store: &MemoryStore) {
-        for version in store.rows.values().filter_map(|row| row.shared.clone()) {
+    fn include_store(&mut self, store: &impl ModelStore) {
+        for version in store.rows().into_values().filter_map(|row| row.shared) {
             merge(&mut self.survivors, version, self.seed);
         }
-        for carried in store.carried().unwrap() {
+        for carried in store.carried() {
             for version in
                 run(wire::open_message(&keys(), &carried.message.bytes)).unwrap_or_default()
             {
@@ -247,9 +298,9 @@ impl Oracle {
         }
     }
 
-    fn finish(&mut self, hub: &MemoryHub, nodes: &mut [Replica]) {
+    fn finish<S: ModelStore>(&mut self, hub: &MemoryHub, nodes: &mut [Replica<S>]) {
         for node in nodes.iter() {
-            self.include_store(&node.store.0.borrow());
+            self.include_store(&*node.store.0.borrow());
         }
         for version in self.accepted.values() {
             merge(&mut self.survivors, version.clone(), self.seed);
@@ -262,9 +313,9 @@ impl Oracle {
                     .store
                     .0
                     .borrow()
-                    .rows
-                    .iter()
-                    .map(|(id, row)| (id.clone(), row.credit.clone()))
+                    .rows()
+                    .into_iter()
+                    .map(|(id, row)| (id, row.credit))
                     .collect::<BTreeMap<_, _>>();
                 (
                     node.name.clone(),
@@ -310,7 +361,6 @@ impl Oracle {
                 .0
                 .borrow()
                 .carried()
-                .unwrap()
                 .into_iter()
                 .filter(|entry| !entry.opened)
             {
@@ -346,11 +396,8 @@ impl Oracle {
                 );
             }
             if in_use.is_subset(&node.keys.0) {
-                let actual = node
-                    .store
-                    .0
-                    .borrow()
-                    .rows
+                let rows = node.store.0.borrow().rows();
+                let actual = rows
                     .iter()
                     .filter_map(|(id, row)| row.shared.clone().map(|version| (id.clone(), version)))
                     .collect::<Versions>();
@@ -365,7 +412,7 @@ impl Oracle {
                     self.seed,
                     node.name
                 );
-                for (id, row) in &node.store.0.borrow().rows {
+                for (id, row) in &rows {
                     if self
                         .survivors
                         .get(id)
@@ -402,7 +449,7 @@ fn action(detail: String) {
     OBSERVER.with_borrow_mut(|oracle| oracle.trace.push(detail));
 }
 
-fn one(seed: u64) {
+fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S) {
     OBSERVER.with_borrow_mut(|oracle| {
         *oracle = Oracle {
             seed,
@@ -420,11 +467,11 @@ fn one(seed: u64) {
     let mut previous_files = hub.files.clone();
     let shared = ScheduledHub(Arc::new(Mutex::new(hub)));
     let mut nodes: Vec<_> = (0..2 + time.draw(4))
-        .map(|index| Replica::new(&format!("n{index}"), Keys::new([1])))
+        .map(|index| Replica::with_store(&format!("n{index}"), Keys::new([1]), new_store()))
         .collect();
     let mut backups = nodes
         .iter()
-        .map(|node| node.store.0.borrow().clone())
+        .map(|node| node.store.0.borrow().backup())
         .collect::<Vec<_>>();
     let mut newest = 1;
     let mut offline_until = vec![0; nodes.len()];
@@ -456,12 +503,12 @@ fn one(seed: u64) {
             4 => {
                 action(format!("{step}: restore local {choose}"));
                 node.stop();
-                *node.store.0.borrow_mut() = backups[choose].clone();
+                node.store.0.borrow_mut().restore(&backups[choose]);
                 OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, false));
             }
             5 => {
                 action(format!("{step}: save local {choose}"));
-                backups[choose] = node.store.0.borrow().clone();
+                backups[choose] = node.store.0.borrow().backup();
             }
             6 => {
                 action(format!(
@@ -469,7 +516,10 @@ fn one(seed: u64) {
                     node.in_flight()
                 ));
                 node.stop();
-                node.store.0.borrow_mut().interrupt_after = Some(1 + time.draw(6) as usize);
+                node.store
+                    .0
+                    .borrow_mut()
+                    .cut_after(1 + time.draw(6) as usize);
             }
             7 => {
                 action(format!("{step}: give key 2 to {choose}"));
@@ -497,9 +547,12 @@ fn one(seed: u64) {
             11 => {
                 action(format!("{step}: copy store {choose}"));
                 if node_count < 5 {
-                    let copy = Replica::new(&node.name, node.keys.clone());
-                    *copy.store.0.borrow_mut() = node.store.0.borrow().clone();
-                    backups.push(copy.store.0.borrow().clone());
+                    let copy = Replica::with_store(
+                        &node.name,
+                        node.keys.clone(),
+                        node.store.0.borrow().fork(),
+                    );
+                    backups.push(copy.store.0.borrow().backup());
                     offline_until.push(0);
                     nodes.push(copy);
                 }
@@ -541,14 +594,7 @@ fn one(seed: u64) {
             }
             _ => {
                 let row = format!("r{}", time.draw(7));
-                let base = node
-                    .store
-                    .0
-                    .borrow()
-                    .rows
-                    .get(&row)
-                    .and_then(|row| row.winner())
-                    .map_or_else(Default::default, Version::rank);
+                let base = node.store.0.borrow().winner_rank(&row).unwrap_or_default();
                 let change = match time.draw(10) {
                     0..=2 => Change::Person,
                     3..=4 => Change::Agent,
@@ -684,14 +730,22 @@ fn one(seed: u64) {
     });
 }
 
-fn schedule(first: u64, count: u64, workers: u64) {
+/// Run the same interleaving and reference checks over any durable store.
+pub fn run_generated<S: ModelStore>(
+    first: u64,
+    count: u64,
+    workers: u64,
+    new_store: impl Fn() -> S + Sync,
+) {
+    assert!(workers > 0);
     let started = Instant::now();
     eprintln!("mc-share generated runs: seed {first}, count {count}, workers {workers}");
     std::thread::scope(|scope| {
+        let new_store = &new_store;
         for worker in 0..workers {
             scope.spawn(move || {
                 for offset in (worker..count).step_by(workers as usize) {
-                    one(first.wrapping_add(offset));
+                    one(first.wrapping_add(offset), new_store);
                 }
             });
         }
@@ -704,7 +758,7 @@ fn schedule(first: u64, count: u64, workers: u64) {
 
 #[test]
 fn generated_courses() {
-    schedule(0, 512, 1);
+    run_generated(0, 512, 1, MemoryStore::default);
 }
 
 #[test]
@@ -713,12 +767,13 @@ fn long_generated_courses() {
     let param = |name, default| {
         std::env::var(name).map_or(default, |value| value.parse::<u64>().expect(name))
     };
-    schedule(
+    run_generated(
         param("MC_SHARE_SEED", 0),
         param("MC_SHARE_RUNS", 300_000),
         param(
             "MC_SHARE_WORKERS",
             std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
         ),
+        MemoryStore::default,
     );
 }

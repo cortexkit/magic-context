@@ -1,5 +1,8 @@
 use serde_json::{json, Map};
 
+pub(crate) use super::body;
+pub(super) use super::entropy;
+
 use super::{
     memory_hub::{Answer, MemoryHub},
     run, Keys, SimTime,
@@ -61,22 +64,6 @@ impl Node {
             .and_then(|row| row.shared.as_ref())
             == Some(row)
     }
-}
-
-pub(super) fn entropy(random: u128) -> Entropy {
-    Entropy {
-        actor: random as u64,
-        last: (random >> 64) as u64,
-        tie: random.rotate_left(21) as u64,
-    }
-}
-
-pub(crate) fn body(id: &str, rank: Rank, text: &str, links: &[&str]) -> Version {
-    let fields = json!({"text": text, "links": links})
-        .as_object()
-        .unwrap()
-        .clone();
-    Version::new(id.to_owned(), rank, Content::Body { fields }).unwrap()
 }
 
 fn rank(old: Rank, change: Change, clock_ms: i64, random: u128) -> Rank {
