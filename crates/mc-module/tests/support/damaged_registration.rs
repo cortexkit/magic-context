@@ -53,14 +53,14 @@ fn log_of(path: &Path) -> PathBuf {
 /// it, and the log that alone holds it.
 fn cut_power_after(path: &Path, change: &str) {
     let live = path.with_file_name("live.db");
-    fs::copy(path, &live).unwrap();
+    fs::write(&live, fs::read(path).unwrap()).unwrap();
     let conn = Connection::open(&live).unwrap();
     conn.execute_batch(&format!(
         "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; {change}"
     ))
     .unwrap();
-    fs::copy(&live, path).unwrap();
-    fs::copy(log_of(&live), log_of(path)).unwrap();
+    fs::write(path, fs::read(&live).unwrap()).unwrap();
+    fs::write(log_of(path), fs::read(log_of(&live)).unwrap()).unwrap();
     drop(conn);
     fs::remove_file(live).unwrap();
 }
