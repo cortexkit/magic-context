@@ -461,6 +461,15 @@ impl Session {
                     p.revert(newest + 1);
                 } else if self.index.at(*tip).is_some_and(|e| &e.mid != mid) {
                     p.revert(self.index.base());
+                } else if let Some(from) = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.app_index_renamed(&self.key, self.index.entries()))
+                {
+                    // A runner can name an older message otherwise after a
+                    // restart. The saved id would outlive the message here
+                    // and refuse the chat's next switch.
+                    p.revert(from);
                 }
             }
             p.live.clear();
@@ -1148,6 +1157,9 @@ impl Session {
         let p = &mut self.app_projection;
         if p.persisted.is_none() {
             p.persisted = Some(store.app_index_tip(&self.key).unwrap_or((0, String::new())));
+            if let Some(from) = store.app_index_renamed(&self.key, entries) {
+                p.revert(from);
+            }
         }
         let through = p
             .revert_from

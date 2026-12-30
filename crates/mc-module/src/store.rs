@@ -1832,6 +1832,43 @@ impl Store {
             .map_err(|error| format!("app checkpoint: {error}"))
     }
 
+    /// The lowest of these consecutive messages that the saved index knows
+    /// under another id. `None` when none is, or when the store can't say.
+    pub(crate) fn app_index_renamed(
+        &self,
+        key: &SessionRef,
+        entries: &[cortexkit_role_compaction::read::Entry],
+    ) -> Option<u64> {
+        let (first, last) = (entries.first()?.ordinal, entries.last()?.ordinal);
+        let connection = self.lock();
+        let read = || -> rusqlite::Result<_> {
+            let mut statement = connection.prepare_cached(
+                "SELECT ordinal,message_id FROM app_read_message_index
+                  WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal BETWEEN ?4 AND ?5
+                  ORDER BY ordinal",
+            )?;
+            let mut rows = statement.query(params![
+                key.runner,
+                key.harness,
+                key.session,
+                bind_unsigned(first)?,
+                bind_unsigned(last)?
+            ])?;
+            while let Some(row) = rows.next()? {
+                let ordinal = read_unsigned(row, 0)?;
+                let saved = row.get_ref(1)?.as_str()?;
+                if entries
+                    .get((ordinal - first) as usize)
+                    .is_some_and(|entry| entry.mid != saved)
+                {
+                    return Ok(Some(ordinal));
+                }
+            }
+            Ok(None)
+        };
+        read().unwrap_or_default()
+    }
+
     pub(crate) fn app_index_tip(&self, key: &SessionRef) -> Option<(u64, String)> {
         self.lock().query_row("SELECT ordinal,message_id FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 ORDER BY ordinal DESC LIMIT 1",params![key.runner,key.harness,key.session],|row|Ok((read_unsigned(row, 0)?,row.get(1)?))).optional().unwrap_or_default()
     }
