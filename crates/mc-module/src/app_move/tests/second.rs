@@ -71,12 +71,15 @@ async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
         (5, "Gone from legacy"),
         (6, "Active on both sides"),
         (7, "Local edit only"),
+        (8, "Locally deleted only"),
     ] {
         memory(&old, id, &project, name, "active");
     }
     old.execute("INSERT INTO notes(project_path,type,content,created_at,updated_at) VALUES (?1,'project','Old house note',1,1)", [&project]).unwrap();
     old.execute("INSERT INTO notes(project_path,type,content,created_at,updated_at) VALUES (?1,'project','Already dismissed locally',1,1)", [&project]).unwrap();
+    old.execute("INSERT INTO notes(project_path,type,content,created_at,updated_at) VALUES (?1,'project','Local note to improve',1,1)", [&project]).unwrap();
     old.execute("INSERT INTO primers(project_path,question,answer,created_at,updated_at) VALUES (?1,'Which door?','The blue door',1,1)", [&project]).unwrap();
+    old.execute("INSERT INTO primers(project_path,question,answer,created_at,updated_at) VALUES (?1,'Which room?','The kitchen',1,1)", [&project]).unwrap();
     old.execute("INSERT INTO user_memories(content,promoted_at,created_at,updated_at) VALUES ('My old preference',1,1,1)", []).unwrap();
     drop(old);
     let engine = f.engine();
@@ -90,13 +93,6 @@ async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
     .await
     .unwrap();
     let mut dest = f.dest();
-    dest.execute_batch(
-        "UPDATE mc_import_origins
-        SET app_move_copy=json_remove(app_move_copy,'$.source_stamp','$.destination_fields')
-        WHERE (source_table='notes' AND destination_key=(SELECT CAST(id AS TEXT) FROM notes WHERE content='Old house note'))
-           OR (source_table='memories' AND source_key='7');",
-    )
-    .unwrap();
     let memory_id = local_id(&dest, "managed");
     let personal_id = local_id(&dest, "My old preference");
     let note_id = count(&dest, "SELECT id FROM notes WHERE content='Old house note'");
@@ -138,8 +134,10 @@ async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
     }
     dest.execute_batch(
         "UPDATE memories SET status='archived' WHERE content='Archived locally';
-         DELETE FROM memories WHERE content='Gone locally';
-         UPDATE notes SET status='dismissed' WHERE content='Already dismissed locally';",
+         DELETE FROM memories WHERE content IN ('Gone locally','Locally deleted only');
+         UPDATE notes SET status='dismissed' WHERE content='Already dismissed locally';
+         UPDATE notes SET content='Better local note' WHERE content='Local note to improve';
+         UPDATE primers SET answer='The conservatory' WHERE question='Which room?';",
     )
     .unwrap();
     drop(dest);
@@ -208,6 +206,16 @@ async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
         "{status}"
     );
     assert_eq!(tally(&status, "dismissed_note"), (1, 1, 0));
+    assert_eq!(tally(&status, "memory"), (9, 4, 5));
+    assert_eq!(tally(&status, "note"), (2, 1, 1));
+    assert_eq!(tally(&status, "primer"), (2, 2, 0));
+    assert!(
+        status["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"memory","reason":"moved_before","count":1})),
+        "{status}"
+    );
     assert!(
         status["left"]
             .as_array()

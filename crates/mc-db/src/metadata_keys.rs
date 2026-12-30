@@ -47,6 +47,14 @@ pub mod stored_text {
     pub const CURSOR: &str = "ck_mc_stored_text:";
 }
 
+pub mod went_back {
+    pub const PREFIX: &str = "ck_mc_went_back:";
+
+    pub fn key(harness: &str) -> String {
+        format!("{PREFIX}{harness}")
+    }
+}
+
 pub mod search_gaps {
     pub const PREFIX: &str = "ck_mc_search_gaps:";
 
@@ -123,6 +131,7 @@ const FAMILIES: &[(&str, Class)] = &[
     (import::DELETED_CHAT_PREFIX, Retire),
     ("ck_mc_chunk_cursor:", Global),
     (stored_text::CURSOR, Global),
+    (went_back::PREFIX, Global),
     (spend_restrictions::PREFIX, Global),
     (project_leftovers::APPROVAL_PREFIX, Global),
     (child_scopes::KEY_PREFIX, Global),

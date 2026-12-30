@@ -29,7 +29,8 @@ only the anchor it cannot place.
 (`moved_before`) and brings over their new session notes without links to old
 messages. It can replace an unopened copy if the old chat changed. A memory,
 project note, or primer changed on both sides stays as it is in CortexKit and
-is reported as `changed_in_both`.
+is reported as `changed_in_both`. When only CortexKit edited a surviving copy,
+it is counted as brought, not left behind.
 
 A successful give-up can include `{"kind":"chat","reason":"opened","count":1}`
 in `move.left` for a chat that had its own Setup. The project service reports

@@ -17,7 +17,7 @@ pub(super) fn bring(
     target: &str,
 ) -> rusqlite::Result<()> {
     let mut read = old.prepare(
-        "SELECT id,content,created_at,updated_at,status FROM notes
+        "SELECT id,content,created_at,updated_at,status,json_array(id,content,created_at) FROM notes
          WHERE session_id=?1 AND (harness=?2 OR (?2='opencode2' AND harness='opencode'))
            AND type='session' AND id>?3 ORDER BY id LIMIT ?4",
     )?;
@@ -42,6 +42,7 @@ pub(super) fn bring(
                         r.get::<_, Value>(2)?,
                         r.get::<_, Value>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )?
@@ -51,8 +52,9 @@ pub(super) fn bring(
         };
         after = last.0;
         let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (row, content, created, updated, status) in notes {
-            let source = row.to_string();
+        for (_, content, created, updated, status, source) in notes {
+            // The old plugin can rewrite a note without giving it a new ID.
+            // A receipt prevents replaying the same text, not carrying a revision.
             let origin = SourceKey {
                 namespace: target,
                 table: TABLE,
@@ -82,5 +84,41 @@ pub(super) fn bring(
             }
         }
         tx.commit()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rewritten_session_note_with_the_same_id_can_join_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut dest = Connection::open(path).unwrap();
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, session_id TEXT, harness TEXT,
+              type TEXT, content TEXT, created_at INTEGER, updated_at INTEGER, status TEXT);
+            INSERT INTO notes VALUES(1,'old','pi','session','First wording',10,10,'active');",
+        )
+        .unwrap();
+        let key = Key::new("chat", "pi", "old");
+        for content in ["First wording", "Corrected wording"] {
+            old.execute("UPDATE notes SET content=?1 WHERE id=1", [content])
+                .unwrap();
+            for _ in 0..2 {
+                bring(&old, &mut dest, "move", &key, "new").unwrap();
+            }
+        }
+        let copies: String = dest
+            .query_row(
+                "SELECT group_concat(content, ',') FROM (SELECT content FROM notes ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(copies, "First wording,Corrected wording");
     }
 }

@@ -302,6 +302,8 @@ async fn chunk_scope_cache_revisions_stay_byte_identical_through_a_retire_round(
     };
     let before = stored(&conn);
     assert_eq!(before.len(), 3);
+    let pause = crate::metadata_keys::went_back::key("pi");
+    save(&conn, &pause, "1760000000000");
     assert!(super::unknown(&conn).unwrap().is_empty());
 
     let host = Arc::new(TestHost::new(conn, dir.path()));
@@ -321,6 +323,7 @@ async fn chunk_scope_cache_revisions_stay_byte_identical_through_a_retire_round(
         Some("deleted")
     );
     assert_eq!(stored(&conn), before);
+    assert_eq!(read(&conn, &pause).as_deref(), Some("1760000000000"));
     assert!(super::unknown(&conn).unwrap().is_empty());
     for (table, _) in session_tables(&conn) {
         // Tables where a deleted chat's rows may stay by design (smart

@@ -1424,6 +1424,99 @@ async fn unopened_chat_is_only_taken_again_when_its_old_rows_changed() {
     assert_eq!(count(&f.dest(), "SELECT count(*) FROM app_move_units WHERE move_id='mv_synthetic' AND kind='chat' AND target='own-opencode2-sample' AND json_extract(saved_result,'$.summaries')=2"), 1);
 }
 
+#[tokio::test]
+async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
+    let f = Fixture::new();
+    let (old, folder) = one_chat(&f);
+    summary(
+        &old,
+        "opencode2",
+        "sample",
+        1,
+        (1, "m1"),
+        (1, "m1"),
+        "Earlier work",
+    );
+    drop(old);
+    let released = Arc::new(Mutex::new(Vec::new()));
+    responder(&f, {
+        let released = released.clone();
+        move |lists, method, params| {
+            if method == personal::CHAT_LIST_DROP {
+                released.lock().unwrap().push(params["sessions"].clone());
+            }
+            lists.answer(method, params, |_, _| {
+                (folder.to_string_lossy().into(), numbered(3))
+            })
+        }
+    });
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    ask(&engine, "look_again").await;
+    assert!(run(&engine).await["checked_at_ms"].is_number());
+    ask(&engine, "switched").await;
+
+    let old = Connection::open(&f.old).unwrap();
+    summary(
+        &old,
+        "opencode2",
+        "sample",
+        2,
+        (2, "m2"),
+        (2, "m2"),
+        "More work in the old plugin",
+    );
+    drop(old);
+    let run_move = |id| {
+        let engine = &engine;
+        async move {
+            request(
+                engine,
+                "start",
+                json!({"move_id":id,"apps":["opencode2","pi"]}),
+            )
+            .await
+            .unwrap();
+            engine.resume().await;
+            request(engine, "status", json!({"move_id":id}))
+                .await
+                .unwrap()["move"]
+                .clone()
+        }
+    };
+    *f.fake.interrupted.lock().unwrap() = Some("before_checkpoint");
+    let second = run_move("interrupted").await;
+    assert_eq!(second["state"], "failed", "{second}");
+    let dest = f.dest();
+    assert_eq!(count(&dest, "SELECT count(*) FROM app_move_units WHERE move_id='interrupted' AND kind='chat' AND state='copying' AND saved_result IS NULL"), 1);
+    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 2);
+
+    request(&engine, "give_up", json!({"move_id":"interrupted"}))
+        .await
+        .unwrap();
+    engine.resume().await;
+    let gave_up = request(&engine, "status", json!({"move_id":"interrupted"}))
+        .await
+        .unwrap();
+    assert_eq!(gave_up["move"]["state"], "given_up", "{gave_up}");
+    assert_eq!(
+        *released.lock().unwrap(),
+        vec![json!(["own-opencode2-sample"])]
+    );
+    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 0);
+    let key = SessionRef::new(personal::RUNNER, "opencode2", "own-opencode2-sample");
+    assert!(f.store.read_state(&key).unwrap().is_none());
+    assert!(super::super::units::switched_chats(&dest)
+        .unwrap()
+        .is_empty());
+
+    let third = run_move("copy_whole_again").await;
+    assert_eq!(third["state"], "ready", "{third}");
+    assert_eq!(tally(&third, "summary"), (2, 2, 0));
+    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 2);
+}
+
 fn numbered(through: u64) -> Vec<Value> {
     (1..=through)
         .map(|i| json!({"mid":format!("m{i}"),"entry":i}))

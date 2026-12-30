@@ -7,6 +7,8 @@ use std::sync::{LazyLock, Mutex};
 
 use rusqlite::{Connection, Transaction};
 
+use crate::metadata_keys::went_back::key as pause_key;
+
 #[cfg(test)]
 mod guard_tests;
 pub(crate) mod projects;
@@ -73,16 +75,12 @@ fn bit(harness: &str) -> u8 {
         .map_or(0, |i| 1 << i)
 }
 
-fn pause_key(harness: &str) -> String {
-    format!("personal:went_back:{harness}")
-}
-
 impl Background {
     pub(crate) fn load(conn: &Connection) -> Self {
         let paused = APPS.into_iter().fold(0, |set, harness| {
             let paused = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key=?1)",
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key=?1)",
                     [pause_key(harness)],
                     |row| row.get::<_, bool>(0),
                 )
@@ -128,7 +126,7 @@ impl Background {
         if self.paused.load(Ordering::Acquire) & bit != 0 {
             db.with_connection(|conn| {
                 conn.execute(
-                    "DELETE FROM context_store_meta WHERE key=?1",
+                    "DELETE FROM schema_migrations_meta WHERE key=?1",
                     [pause_key(harness)],
                 )
             })?;
@@ -163,7 +161,7 @@ impl BackgroundEdit<'_> {
     ) -> rusqlite::Result<()> {
         for app in apps {
             tx.execute(
-                "INSERT OR IGNORE INTO context_store_meta (key,value) VALUES (?1,?2)",
+                "INSERT OR IGNORE INTO schema_migrations_meta (key,value) VALUES (?1,?2)",
                 rusqlite::params![pause_key(app), at.to_string()],
             )?;
         }

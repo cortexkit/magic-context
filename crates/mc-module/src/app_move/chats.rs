@@ -56,7 +56,7 @@ pub(super) async fn give_up(
     let mut pending = Vec::new();
     let mut opened_count = 0;
     for mut unit in units {
-        if let Some(earlier) = unit.info.earlier_chat.take() {
+        if let Some(earlier) = unit.info.earlier_chat.clone() {
             if let Some(receipt) = &unit.receipt {
                 let mark = receipt.old_rows_mark.as_ref().unwrap_or(&unit.mark).clone();
                 let receipt = state::encode(receipt).map_err(super::database)?;
@@ -81,12 +81,17 @@ pub(super) async fn give_up(
                     )?;
                     unit.target = None;
                     unit.receipt = None;
+                    unit.info.earlier_chat = None;
                     units::put(&tx, &id, &unit)?;
                     tx.commit()
                 })
                 .await?;
+                continue;
             }
-            continue;
+            if unit.state != "copying" {
+                // A kept chat never entered the copying path.
+                continue;
+            }
         }
         let Some(target) = recorded(&unit) else {
             continue;
@@ -110,15 +115,31 @@ pub(super) async fn give_up(
             save(path, id, unit.clone()).await?;
             guard.preserve = true;
             let (path_buf, store, copied) = (path.to_owned(), store.clone(), target.clone());
+            let interrupted = unit
+                .info
+                .earlier_chat
+                .clone()
+                .map(|earlier| (earlier, unit.key.clone()));
             let cleared = tokio::task::spawn_blocking(move || {
                 if opened(&store, &copied)? {
                     return Ok(false);
+                }
+                if let Some((earlier, key)) = interrupted {
+                    // This copy has no finished receipt. Forget the earlier
+                    // baseline before clearing it so a later move reads the
+                    // chat from the start rather than keeping a partial copy.
+                    state::work_writer(&path_buf).map_err(super::database)?.execute(
+                        "UPDATE app_move_units SET state='left',reason='moved_before',target=NULL,saved_result=NULL
+                         WHERE move_id=?1 AND kind='chat' AND app=?2 AND source_key=?3",
+                        params![earlier.move_id, key.app, key.source],
+                    ).map_err(super::database)?;
                 }
                 clear(&path_buf, &store, &copied)?;
                 Ok::<_, Refusal>(true)
             })
             .await
             .map_err(super::internal)??;
+            unit.info.earlier_chat = None;
             unit.reason = Some(if cleared { "give_up_list" } else { "opened" }.into());
             unit.state = "left".into();
             save(path, id, unit.clone()).await?;
