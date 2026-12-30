@@ -91,7 +91,7 @@ export type LiftedEntry =
 			 * (`ompHookCleanedText`). The block's piece of the item text is then
 			 * read as what the hook turned it into (see `matchLiftedMessage`).
 			 */
-			readonly clean?: (piece: string) => string;
+			readonly clean?: (piece: string, legacy: boolean) => string;
 	  }
 	| {
 			readonly kind: "thinking";
@@ -204,8 +204,15 @@ function readLiftedItem(
 	itemText: string,
 	entries: readonly LiftedEntry[],
 ): LiftedReading | undefined {
-	if (entries.some((entry) => entry.kind === "text" && entry.clean))
-		return readWithCleanedText(itemText, entries);
+	if (entries.some((entry) => entry.kind === "text" && entry.clean)) {
+		// Prefer the legacy reading so replies saved by that cleanup stay valid.
+		// Mixing rules within one search could make a previously unambiguous
+		// reply ambiguous, even though its save hook used just one rule.
+		return (
+			readWithCleanedText(itemText, entries, true) ??
+			readWithCleanedText(itemText, entries, false)
+		);
+	}
 	const spans = new Map<number, LiftedSpan[]>();
 	let position = 0;
 	let sawText = false;
@@ -255,6 +262,7 @@ const MAX_PIECE_TRIALS = 4096;
 function readWithCleanedText(
 	itemText: string,
 	entries: readonly LiftedEntry[],
+	legacy: boolean,
 ): LiftedReading | undefined {
 	const openings: number[] = [];
 	for (let at = 0; at < itemText.length; at++)
@@ -294,7 +302,7 @@ function readWithCleanedText(
 		for (const end of [...ends].sort((a, b) => a - b)) {
 			if (++trials > MAX_PIECE_TRIALS) return;
 			const piece = itemText.slice(position, end);
-			if (entry.clean(piece) !== entry.text) continue;
+			if (entry.clean(piece, legacy) !== entry.text) continue;
 			pieces.set(index, [position, end]);
 			visit(index + 1, end, true);
 			pieces.delete(index);
@@ -378,8 +386,8 @@ function signatureIdentity(
  * assistant's: every text block and every unsigned thinking block then
  * belongs to that item, a signed text block must name it by id and phase, and
  * each unsigned text block takes the piece of the item text that the hook's
- * own cleanup (`ompHookCleanedText`, with the message's `provider` as the hook
- * passes it) turns into exactly the block's text (see `readWithCleanedText`).
+ * current or legacy cleanup (`ompHookCleanedText`, with the message's `provider`)
+ * turns into exactly the block's text (see `readWithCleanedText`).
  */
 export function matchLiftedMessage(
 	content: readonly unknown[],
@@ -422,10 +430,10 @@ export function matchLiftedMessage(
 					// A drop placeholder is text Magic Context itself wrote into
 					// the stored item (`rewriteNativeAssistantTexts`); the hook never
 					// saw it, so it must equal its block as it stands.
-					clean: (piece) =>
+					clean: (piece, legacy) =>
 						isPiDropPlaceholder(piece)
 							? piece
-							: ompHookCleanedText(piece, provider),
+							: ompHookCleanedText(piece, provider, legacy),
 				},
 				contentIndex: index,
 			});

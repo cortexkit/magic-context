@@ -1,4 +1,5 @@
 import {
+	stripLegacyAssistantText,
 	stripPersistedAssistantText,
 	stripWellFormedLeadingTagPrefix,
 } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
@@ -51,9 +52,9 @@ export function nativeTextMatchesBlock(
  * Whether a native output text belongs to an unsigned text block that Oh My
  * Pi's assistant-message hook produced. Oh My Pi removes a block's
  * `textSignature` whenever that hook changes its text, and our hook changes
- * text only to remove tag notation the model copied. The hook's own cleanup of
- * the native text must then match the block. That covers both ways Oh My Pi
- * stores the result: up to 18.18 the native item keeps the model's original
+ * text only to remove tag notation the model copied. The native text cleaned
+ * by either the current or legacy hook must match the block. This covers both
+ * ways Oh My Pi stores the result: up to 18.18 the native item keeps the model's original
  * bytes, and from 18.19.0 Oh My Pi also copies the cleaned text into the
  * native item, so native and block hold the same bytes. Any other difference
  * (another edit, tag notation or surrounding whitespace left in the native
@@ -63,9 +64,11 @@ export function hookCleanedTextMatchesBlock(
 	nativeText: string,
 	blockText: string,
 ): boolean {
-	return nativeTextMatchesBlock(
-		stripPersistedAssistantText(nativeText),
-		blockText,
+	return (
+		nativeTextMatchesBlock(
+			stripPersistedAssistantText(nativeText),
+			blockText,
+		) || nativeTextMatchesBlock(stripLegacyAssistantText(nativeText), blockText)
 	);
 }
 

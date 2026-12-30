@@ -613,10 +613,10 @@ describe("unsigned replies the hook cannot explain stay refused", () => {
 			},
 		},
 		{
-			name: "a stray section sign on both sides",
+			name: "an improvised tag closer on both sides",
 			change: (m) => {
 				m.content[1].text = native(m).content[0].text =
-					"Checking § the proposal.";
+					"Checking §3$ the proposal.";
 			},
 		},
 		{

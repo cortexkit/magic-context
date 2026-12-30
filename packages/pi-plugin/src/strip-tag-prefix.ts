@@ -3,8 +3,8 @@
  * notation from assistant text before Pi persists the message.
  *
  * Mirrors OpenCode's `text-complete.ts` via {@link stripPersistedAssistantText}:
- * whole `§N§` pairs globally, malformed hybrids, then stray `§`. Does not strip
- * bare leading digits on the transform path.
+ * whole `§N§` pairs, broken forms such as `§N">§` and dangling tags such
+ * as `§N$`. Other section signs and bare numbers stay as written.
  *
  * Pi persists raw assistant text from `message_end`; this hook mutates text parts
  * before `agent-session.ts:appendMessage()` writes jsonl.
@@ -12,7 +12,10 @@
  * Only `assistant` messages are stripped. User/tool messages keep intentional tags.
  */
 
-import { stripPersistedAssistantText } from "@magic-context/core/hooks/magic-context/tag-content-primitives";
+import {
+	stripLegacyAssistantText,
+	stripPersistedAssistantText,
+} from "@magic-context/core/hooks/magic-context/tag-content-primitives";
 
 /**
  * Mutate the given assistant message's text parts in place to strip MC tag notation.
@@ -63,9 +66,9 @@ export function stripTagPrefixFromAssistantMessage(message: {
 /**
  * The text Oh My Pi's `assistant_message` hook (registered below) leaves in one
  * text part of a finished reply: the same rule as
- * {@link stripTagPrefixFromAssistantMessage}. The request check reads a text
- * block that lost its signature to this hook through this same function
- * (`matchLiftedMessage`), so the two cannot drift apart.
+ * {@link stripTagPrefixFromAssistantMessage}. The request check uses this
+ * function with the current or legacy rule to read text whose signature was
+ * removed by a save-time edit.
  *
  * A text part with no `§` in it is left exactly as the model wrote it. The
  * shared cleanup also trims surrounding whitespace, and Oh My Pi treats any
@@ -74,9 +77,14 @@ export function stripTagPrefixFromAssistantMessage(message: {
  * copies the trimmed text into the stored native item. A whitespace-only trim
  * removes no tag notation, so it is not worth losing that binding.
  */
-export function ompHookCleanedText(text: string, provider: string): string {
+export function ompHookCleanedText(
+	text: string,
+	provider: string,
+	legacy = false,
+): string {
 	if (!text.includes("§")) return text;
-	return stripPersistedAssistantText(text, provider === "anthropic");
+	const clean = legacy ? stripLegacyAssistantText : stripPersistedAssistantText;
+	return clean(text, provider === "anthropic");
 }
 
 /**

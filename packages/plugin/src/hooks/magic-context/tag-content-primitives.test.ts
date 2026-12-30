@@ -2,10 +2,12 @@ import { describe, expect, it } from "bun:test";
 
 import {
     byteSize,
+    isAssistantTextEmptyAfterLegacyTagCleanup,
     isThinkingPart,
     peelLeadingMcTagNotation,
     prependTag,
     stripDanglingTagNotationGlobally,
+    stripLegacyAssistantText,
     stripPersistedAssistantText,
     stripTagPrefix,
     stripTagSectionCharacters,
@@ -50,12 +52,10 @@ describe("dangling-open tag cleanup (§N + improvised closer, no closing §)", (
 
     it("preserves full decimal section references at leading and mid-text positions", () => {
         expect(
-            stripPersistedAssistantText(
-                `${SECTION}12.3 cites the specification; see ${SECTION}123.45 and ${SECTION}5.1.`,
-            ),
-        ).toBe("12.3 cites the specification; see 123.45 and 5.1.");
-        expect(stripPersistedAssistantText(`${SECTION}123.45 begins this citation`)).toBe(
-            "123.45 begins this citation",
+            stripPersistedAssistantText("§12.3 cites the specification; see §123.45 and §5.1."),
+        ).toBe("§12.3 cites the specification; see §123.45 and §5.1.");
+        expect(stripPersistedAssistantText("§123.45 begins this citation")).toBe(
+            "§123.45 begins this citation",
         );
 
         // This pass removes only dangling tag notation. A decimal citation is
@@ -74,12 +74,12 @@ describe("dangling-open tag cleanup (§N + improvised closer, no closing §)", (
         );
         expect(stripTagPrefix(`${SECTION}12${SECTION} after`)).toBe("after");
 
-        expect(stripPersistedAssistantText(`end ${SECTION}12`)).toBe("end");
+        expect(stripPersistedAssistantText(`end ${SECTION}12`)).toBe("end §12");
         expect(stripPersistedAssistantText(`${SECTION}12 before`)).toBe("before");
         expect(stripTagPrefix(`${SECTION}12 before`)).toBe("before");
 
         // A period without a following digit is still not part of a tag closer.
-        expect(stripPersistedAssistantText(`${SECTION}12.`)).toBe(".");
+        expect(stripPersistedAssistantText(`${SECTION}12.`)).toBe("§12.");
         expect(stripTagPrefix(`${SECTION}12.`)).toBe(".");
     });
 
@@ -87,6 +87,53 @@ describe("dangling-open tag cleanup (§N + improvised closer, no closing §)", (
         expect(stripDanglingTagNotationGlobally("99 files, 2024 roadmap")).toBe(
             "99 files, 2024 roadmap",
         );
+    });
+});
+
+describe("legacy and current reply cleanup", () => {
+    const cases = [
+        ["§ 433 BGB", "433 BGB", "§ 433 BGB"],
+        ["Nach §433 BGB und §§ 5–7", "Nach  BGB und  5–7", "Nach §433 BGB und §§ 5–7"],
+        ["§§ 5-7", "5-7", "§§ 5-7"],
+        ["See §5 of the contract", "See  of the contract", "See §5 of the contract"],
+        ["§5a", "a", "§5a"],
+        ["(§5)", "(", "(§5)"],
+        ["§5, §6", "", "§5, §6"],
+        ["**§5**", "***", "**§5**"],
+        ["§5.1", "5.1", "§5.1"],
+        ["the § sign", "the  sign", "the § sign"],
+        ["§42 files changed", "files changed", "files changed"],
+        [" \t§42 files changed  \n", "files changed", "§42 files changed"],
+        ["§42", "", "§42"],
+        ["§42°", "", "§42°"],
+        ["§", "", "§"],
+        ["§§", "", "§§"],
+        ["§5§", "", ""],
+        ["§5§ §6§ word", "word", "word"],
+        [" x §5§ y  ", "x  y", "x  y"],
+        ['§15298">§15298§ hello', "hello", "hello"],
+        ['§15298">§ hello', "hello", "hello"],
+        ['§15298">§ §15298§ hello', "hello", "hello"],
+        ['a §42"> b', "a  b", "a  b"],
+        ['a §42">§ b', "a  b", "a  b"],
+        ['a §42">§57§ b', "a  b", "a  b"],
+        ["a §103012$ b", "a  b", "a  b"],
+        ["a §11865ҩ b", "a  b", "a  b"],
+        ["a §123.45$ b", "a 123.45$ b", "a §123.45$ b"],
+        [" \tplain text\n ", "plain text", "plain text"],
+    ];
+    it.each(cases)("cleans %j under each rule", (raw, legacy, current) => {
+        expect(stripLegacyAssistantText(raw)).toBe(legacy);
+        expect(stripPersistedAssistantText(raw)).toBe(current);
+        expect(isAssistantTextEmptyAfterLegacyTagCleanup(raw)).toBe(legacy === "");
+        expect(stripLegacyAssistantText(raw, false)).toBe(legacy || raw);
+        expect(stripPersistedAssistantText(raw, false)).toBe(current || raw);
+    });
+
+    it.each([..."$ҩ><^~={}#@\\"])("removes the improvised closer %s with all digits", (closer) => {
+        const raw = `before §123${closer} after`;
+        expect(stripLegacyAssistantText(raw)).toBe("before  after");
+        expect(stripPersistedAssistantText(raw)).toBe("before  after");
     });
 });
 

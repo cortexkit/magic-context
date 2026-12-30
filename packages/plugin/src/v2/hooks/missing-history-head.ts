@@ -1,6 +1,6 @@
 import { hasCompleteCachedM0M1 } from "../../hooks/magic-context/inject-compartments";
 import { readPersistedLkgUntaggedInputIds } from "../../hooks/magic-context/lkg-recovery-prefix";
-import { stripPersistedAssistantText } from "../../hooks/magic-context/tag-content-primitives";
+import { isAssistantTextEmptyAfterLegacyTagCleanup } from "../../hooks/magic-context/tag-content-primitives";
 import { storedSubagentMode } from "../../plugin/subagent-tool-policy";
 import type { Database } from "../../shared/sqlite";
 import type { V2Message } from "./types";
@@ -13,7 +13,7 @@ import type { V2Message } from "./types";
 const taggable = (message: V2Message, finished: ReadonlySet<unknown>) =>
     message.content.some((part) =>
         part.type === "text"
-            ? typeof part.text === "string" && stripPersistedAssistantText(part.text) !== ""
+            ? typeof part.text === "string" && !isAssistantTextEmptyAfterLegacyTagCleanup(part.text)
             : part.type === "tool-call" && finished.has(part.id),
     );
 
