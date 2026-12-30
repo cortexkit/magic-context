@@ -41,7 +41,7 @@ impl crate::module::side_chat_releases::ReleaseClient for SubcRunnerClient {
             .call(
                 chat,
                 LLM_RUNNER_ROLE,
-                ops::SESSION_RELEASE,
+                cortexkit_role_llm_runner::ops::SESSION_RELEASE,
                 &ReleaseRequest::new(),
             )
             .await?;

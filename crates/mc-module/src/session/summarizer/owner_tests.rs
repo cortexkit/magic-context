@@ -285,6 +285,7 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
         ],
         form_tokens: [Some(3), None, None, Some(2)],
         model: "test/model".into(),
+        child: None,
     });
     assert!(store::commit(&db, &owner.harness, &owner.session, &stretch, &written, 2).unwrap());
     session.render_head(&settings);
@@ -311,6 +312,7 @@ fn marking_keeps_the_fold_byte_identical_and_writes_wait_for_a_later_fold() {
             forms: [Some(format!("{word} work")), None, None, Some(word.into())],
             form_tokens: [Some(3), None, None, Some(1)],
             model: "test/model".into(),
+            child: None,
         });
         assert!(store::commit(&db, &owner.harness, &owner.session, &row(), &text, time).unwrap());
     };
