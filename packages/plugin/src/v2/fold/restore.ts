@@ -21,13 +21,12 @@ interface Attachment {
     mention?: { text?: string };
 }
 /**
- * How restored attachments are rendered. Every supported OpenCode 2 host needs its own
- * `Media.Asset` instance in a media part (see host-media.ts). When no instance can be
- * produced the attachment is replaced by a short note, so the row's text still reaches
- * the model and the host does not reject the whole request: a lost image is
- * recoverable, a request the host cannot even prepare is not.
+ * How restored attachments are rendered. The context hook defers creating host
+ * assets until after it has replayed any saved image strips. Other callers can
+ * build the assets here. Missing payloads are replaced by a note in either case.
  */
 export interface RestoreMedia {
+    deferAssets?: boolean;
     /** The host's asset for a base64 payload, or why none could be built. */
     asset(data: string, mediaType: string): object | string;
     /** Called once per attachment replaced by the note. */
@@ -50,8 +49,10 @@ export const HOST_RESTORE_MEDIA: RestoreMedia = { asset: hostMediaAsset, unavail
 export function readerRestoreMedia(
     reader: Pick<V2StoreReader, "mediaBlob">,
     unavailable: RestoreMedia["unavailable"] = () => {},
+    options?: Pick<RestoreMedia, "deferAssets">,
 ): RestoreMedia {
     return {
+        ...options,
         asset: hostMediaAsset,
         unavailable,
         blob: (hash, sessionID) => reader.mediaBlob(hash, sessionID),
@@ -61,6 +62,15 @@ export function readerRestoreMedia(
 /** Depends only on the stored row, so a replay of the same row produces the same bytes. */
 export function unavailableAttachmentNote(name: string | undefined, mediaType: string): string {
     return `[Attachment ${name ? `"${name}" ` : ""}(${mediaType}) is not available in this restored history]`;
+}
+
+export function unavailableAttachmentLog({
+    rowID,
+    name,
+    mediaType,
+    reason,
+}: Parameters<RestoreMedia["unavailable"]>[0]): string {
+    return `v2 restore: attachment replaced by a note row=${rowID} name=${JSON.stringify(name ?? null)} mediaType=${mediaType} reason=${JSON.stringify(reason)}`;
 }
 
 /** The text OpenCode itself puts in place of a blob-backed attachment whose blob is gone. */
@@ -262,6 +272,18 @@ function attachmentParts(files: Attachment[], row: StoreRow, media: RestoreMedia
               ? savedMediaLabel(file, result.savedPath)
               : undefined;
         const located = label ? [{ type: "text", text: label }] : [];
+        if (media.deferAssets)
+            return [
+                ...located,
+                {
+                    type: "media",
+                    data: file.data,
+                    mediaType: file.mime,
+                    filename: file.name,
+                    metadata,
+                    restoredAttachment: true,
+                },
+            ];
         const asset = media.asset(file.data, file.mime);
         if (typeof asset === "string") {
             media.unavailable({
@@ -366,14 +388,16 @@ export function restoreRow(
             ...(data.text ? [{ type: "text", text: data.text }] : []),
             ...attachmentParts((data.files ?? []) as Attachment[], row, media),
         ];
-        return content.length
-            ? [
-                  make("user", content, {
-                      ...((data.metadata as Part) ?? {}),
-                      ...((data.agents as unknown[])?.length ? { agents: data.agents } : {}),
-                  }),
-              ]
-            : [];
+        const agents = (data.agents as unknown[])?.length ? { agents: data.agents } : undefined;
+        // A stored attachment does not need synthetic metadata unless it is handed back
+        // as a data URL. Keep that transport-only decision out of the replay record.
+        const metadata =
+            data.metadata === undefined &&
+            !agents &&
+            content.some((part) => part.restoredAttachment)
+                ? undefined
+                : { ...((data.metadata as Part) ?? {}), ...agents };
+        return content.length ? [make("user", content, metadata)] : [];
     }
     // The host renders an instruction-update row as a bare system message with
     // neither the row id nor its metadata. Restoring it the same way keeps a

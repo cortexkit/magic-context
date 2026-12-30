@@ -1,3 +1,4 @@
+import { flatInlineMedia } from "../../hooks/magic-context/image-token-estimate";
 import {
     isProviderSizeRefusal,
     type ProviderRefusalCounts,
@@ -170,6 +171,11 @@ export function readOpenCode2RefusalMessage(
                 values.push("tool-result", part.name, part.result);
                 break;
             case "media": {
+                const flat = flatInlineMedia(part);
+                if (flat) {
+                    values.push("media", "base64", flat.mediaType, flat.data, undefined);
+                    break;
+                }
                 const media = isRecord(part.media) ? part.media : {};
                 const source = isRecord(media.source) ? media.source : {};
                 values.push("media", source.type, source.mediaType, source.data, source.url);

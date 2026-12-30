@@ -2,6 +2,7 @@ import {
     estimateMessageTokens,
     estimatePartImageTokens,
 } from "../../hooks/magic-context/final-wire-token-estimate";
+import { flatInlineMedia } from "../../hooks/magic-context/image-token-estimate";
 import {
     type InlineImageCheck,
     type KnownTextFacts,
@@ -46,6 +47,8 @@ function isImageMime(mime: unknown): mime is string {
 }
 
 function assetBytes(part: Part): number | undefined {
+    const flat = flatInlineMedia(part);
+    if (flat && isImageMime(flat.mediaType)) return flat.data.length;
     if (part.type !== "media" || !isRecord(part.media) || !isImageMime(part.media.mediaType))
         return;
     const source = part.media.source;
@@ -244,6 +247,14 @@ function mapChanged<T>(items: T[], map: (item: T) => T): T[] {
 function validateImages(messages: V2Message[], model: ImageBudgetModel): V2Message[] {
     return mapChanged(messages, (message) => {
         const content = mapChanged(message.content, (part) => {
+            const flat = flatInlineMedia(part);
+            if (flat && isImageMime(flat.mediaType)) {
+                const update = imageUpdate(model, flat.mediaType, part.filename, flat.data);
+                if (!update) return part;
+                return "note" in update
+                    ? { type: "text", text: update.note }
+                    : { ...part, mediaType: update.mime };
+            }
             if (
                 part.type === "media" &&
                 isRecord(part.media) &&

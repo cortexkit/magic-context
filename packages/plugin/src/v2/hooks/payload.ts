@@ -7,6 +7,7 @@ import {
     markHostInstructionRow,
     markInstructionRowSource,
 } from "../../hooks/magic-context/host-served-rows";
+import { flatInlineMedia } from "../../hooks/magic-context/image-token-estimate";
 import { modelAcceptsEmptyContent } from "../../hooks/magic-context/sentinel";
 import { markServedShapeRepair } from "../../hooks/magic-context/served-shape-repair";
 import { getEmptyImageParts } from "../../hooks/magic-context/strip-content";
@@ -14,9 +15,14 @@ import type { MessageLike } from "../../hooks/magic-context/tag-messages";
 import { log, sessionLog } from "../../shared/logger";
 import { isRecord } from "../../shared/record-type-guard";
 import { type CutOffParts, markCutOffParts } from "../fold/cut-off-rows";
-import { hostMediaAsset, hostMediaFromEncoded } from "../fold/host-media";
+import {
+    hostMakesMediaAfterContext,
+    hostMediaAsset,
+    hostMediaFromEncoded,
+} from "../fold/host-media";
 import type { SupersessionRow } from "../fold/instruction-supersession";
 import { nativeRowID } from "../fold/native-replay";
+import { unavailableAttachmentLog, unavailableAttachmentNote } from "../fold/restore";
 import { isToolError, toolErrorText, toolStateContent } from "../tool-result";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { sessionOriginNoteOwner } from "./session-origin-note";
@@ -45,6 +51,56 @@ function rejectContentPart(message: MessageLike, part: Part, reason: string): vo
 
 /** Session, message and part positions whose media repair has been logged. */
 const mediaRepairLogged = new Set<string>();
+
+/** Resolve stored bytes only after image stripping, sizing and replay capture. */
+export function finishRestoredMedia(draft: SessionContext, hostVersion: string | undefined): void {
+    let canMakeMedia: boolean | undefined;
+    let messages: V2Message[] | undefined;
+    for (const [index, message] of draft.messages.entries()) {
+        if (!message.content.some(flatInlineMedia)) continue;
+        const mayUseDataURL =
+            (message.role === "user" || message.role === "assistant") &&
+            (message.metadata === undefined || isRecord(message.metadata)) &&
+            (canMakeMedia ??= hostMakesMediaAfterContext(hostVersion));
+        let needsMetadata = false;
+        const content = message.content.map((part, partIndex) => {
+            const inline = flatInlineMedia(part);
+            if (!inline) return part;
+            const {
+                data: _data,
+                mediaType: _mime,
+                restoredAttachment: _restored,
+                type: _type,
+                ...rest
+            } = part;
+            const { data, mediaType } = inline;
+            const asset = hostMediaAsset(data, mediaType);
+            if (typeof asset !== "string") return { type: "media", media: asset, ...rest };
+            if (mayUseDataURL) {
+                needsMetadata = true;
+                return { type: "media", media: `data:${mediaType};base64,${data}`, ...rest };
+            }
+            const name = typeof part.filename === "string" ? part.filename : undefined;
+            const rowID = message.id ?? "<unknown>";
+            const key = JSON.stringify([draft.sessionID, rowID, partIndex]);
+            if (!mediaRepairLogged.has(key)) {
+                mediaRepairLogged.add(key);
+                sessionLog(
+                    draft.sessionID,
+                    unavailableAttachmentLog({ rowID, name, mediaType, reason: asset }),
+                );
+            }
+            return { type: "text", text: unavailableAttachmentNote(name, mediaType) };
+        });
+        messages ??= draft.messages.slice();
+        messages[index] = {
+            ...message,
+            content,
+            ...(needsMetadata && message.metadata === undefined ? { metadata: {} } : {}),
+        };
+    }
+    if (messages) draft.messages = messages;
+}
 
 /**
  * The note sent in place of a media part for which no host asset can be built. The part
@@ -724,15 +780,13 @@ export function adaptPayload(
                                 ? hostParts.get(contentKey(clean))
                                 : undefined;
                         const projected = original ?? clean;
-                        // The last check before the host gets the request: every request,
-                        // from a managed pass or a replay of a saved one, passes here. A media
-                        // part must hold the host's own asset instance; one that does not
-                        // makes the host fail the request before any provider call, on every
-                        // later turn too. Such a part (the JSON form of an asset, as the Rust
-                        // module echoes it, or the flat `{ mediaType, data }` shape an older
-                        // build's restore produced) is rebuilt in the host's class, and only
-                        // becomes a note when that is impossible.
-                        if (projected.type === "media" && !isHostInstance(projected.media)) {
+                        // Repair old saved parts and echoed assets here. Restored inline
+                        // bytes stay flat until the hook has measured and saved the request.
+                        if (
+                            projected.type === "media" &&
+                            !isHostInstance(projected.media) &&
+                            !flatInlineMedia(projected)
+                        ) {
                             content.push(repairMediaPart(message, partIndex, projected, publish));
                             continue;
                         }

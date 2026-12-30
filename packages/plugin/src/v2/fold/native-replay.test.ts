@@ -98,6 +98,30 @@ test("native checkpoint recognition is structural and leaves literal user delimi
     ).toBe(false);
 });
 
+test("native replay reports an attachment it replaces with a note", async () => {
+    const f = fixture();
+    f.rows[0]!.data.files = [
+        { mime: "image/png", name: "missing.png", source: { type: "inline" } },
+    ];
+    const logs: string[] = [];
+    const replay = new NativeFoldReplay(f.storage, () => f.reader, undefined, {
+        log: (sessionID, line) => logs.push(`${sessionID}: ${line}`),
+    });
+    const messages = await replay.restoreRead(
+        "s",
+        f.cut,
+        context([]).model,
+        f.reader.hostIdentity(),
+    );
+    expect(messages[0]?.content[1]).toEqual({
+        type: "text",
+        text: '[Attachment "missing.png" (image/png) is not available in this restored history]',
+    });
+    expect(logs).toEqual([
+        's: v2 restore: attachment replaced by a note row=u name="missing.png" mediaType=image/png reason="attachment has no payload"',
+    ]);
+});
+
 test("cached native bytes and id-less carriers survive a cut with detached copies", async () => {
     const f = fixture();
     f.rows[1]!.seq = 3;

@@ -53,7 +53,7 @@ import {
 } from "./native-replay-v3";
 import { foldDigest, stripCheckpointRecentContext } from "./owner";
 import { restoreAfter } from "./partial-boundary";
-import { readerRestoreMedia, restoreRow } from "./restore";
+import { readerRestoreMedia, restoreRow, unavailableAttachmentLog } from "./restore";
 import { isCheckpointNote } from "./summary";
 
 interface NativeTail {
@@ -1651,7 +1651,16 @@ export class NativeFoldReplay {
         blobs: Pick<V2StoreReader, "mediaBlob">,
         cutOff: ReturnType<typeof cutOffRenderer>,
     ): V2Message[] {
-        return restoreRow(row, model, readerRestoreMedia(blobs), cutOff(row));
+        return restoreRow(
+            row,
+            model,
+            readerRestoreMedia(
+                blobs,
+                (detail) => this.options.log?.(row.session_id, unavailableAttachmentLog(detail)),
+                { deferAssets: true },
+            ),
+            cutOff(row),
+        );
     }
     private record(
         row: Pick<StoreRow, "id" | "seq" | "type">,

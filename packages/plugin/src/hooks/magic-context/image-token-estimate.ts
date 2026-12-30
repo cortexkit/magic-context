@@ -66,8 +66,23 @@ function estimateImageTokensFromHeader(
     return IMAGE_FALLBACK_TOKENS;
 }
 
-/** Read a live OpenCode 2 asset or the JSON form stored for replay. */
+/** Inline OpenCode 2 media held without a host asset until the request is handed back. */
+export function flatInlineMedia(part: Record<string, unknown> | undefined) {
+    if (
+        part?.type === "media" &&
+        part.restoredAttachment === true &&
+        part.media === undefined &&
+        typeof part.mediaType === "string" &&
+        typeof part.data === "string"
+    )
+        return { mediaType: part.mediaType, data: part.data };
+}
+
+/** Read a live OpenCode 2 asset, its replay codec, or a not-yet-built inline asset. */
 function nativeMediaImage(part: Record<string, unknown>) {
+    const flat = flatInlineMedia(part);
+    if (flat?.mediaType.startsWith("image/"))
+        return { mediaType: flat.mediaType, inline: flat.data || undefined };
     if (part.type !== "media" || !isRecord(part.media)) return undefined;
     const { mediaType: assetMediaType, source } = part.media;
     // Media.Asset.toJSON omits the derived MIME type and encodes bytes as base64.

@@ -1,38 +1,18 @@
 /**
- * Rebuilding attachment payloads in the host's own `Media.Asset` class.
+ * Rebuilding attachments in the host's `Media.Asset` class. A second copy of
+ * `@opencode/ai` has a different constructor and fails the host's instanceof check.
  *
- * From OpenCode 2.0.15 a media content part carries its bytes in a `Media.Asset` class
- * instance, and after the context hook the host rebuilds every message with
- * `Message.make`. Every OpenCode 2 host the plugin supports is at least that new (the
- * oldest one the e2e lane pins is 2.0.22), so a media part handed to the host must hold
- * a real host instance: on 2.0.x the schema's `instanceof Asset` check rejects anything
- * else, and on 2.3.x `Message.make` turns a part without one into an asset that has no
- * bytes, which fails the request before any provider call. Rows restored from the store
- * after a host checkpoint are built by Magic Context, not by the host, so their
- * attachments need a real host instance. The plugin cannot import that class: a second
- * copy of `@opencode/ai` has a different `Asset`, which fails the host's instanceof check.
+ * Prefer a constructor learned from any live media part, even in a plain message.
+ * Otherwise look for a media member in a message class's content schema. System and
+ * tool classes may lack that member; plain messages have no schema. The Effect
+ * decode getter has changed shape across releases, so check it before calling it.
  *
- * Two zero-loss ways to get one, in order:
- * 1. The constructor of any `Media.Asset` the host itself put into a draft during this
- *    process. `new Asset({ source: { type: "base64", data, mediaType } })` is exactly what
- *    the host's own `Media.base64(data, mediaType)` does when it renders a stored row.
- * 2. The host's own schema, reached from a draft message's class:
- *    `fields.content.value` (the content-part union) → the member whose `type` is the
- *    literal "media" → the schema tree (`Media.AssetSchema.ast`) → `encoding[0].transformation.decode`.
- *    OpenCode 2.0.22 (Effect 4.0.0-rc.112) exposes a getter whose
- *    `run(some(encoded), {})` returns `Success(some(asset))`. OpenCode 2.2.3 (Effect 4.0.6)
- *    uses a plain `{ _tag: "Transform", transform }` getter whose `transform(encoded)`
- *    returns the asset directly. Both invoke the host's `new Asset(encoded)`. Other getter
- *    tags are unavailable: they need optional/effectful evaluation rather than a direct
- *    synchronous transform. This depends on Effect Schema internals, so every step is
- *    checked and any mismatch counts as unavailable.
- *
- * OpenCode 2.0 and 2.1 have one message class for every role. From 2.3 each role has its
- * own class, and the system and tool classes have no media member at all; a draft can
- * start with a system message (a reasoning-effort change, for one). So the schema is
- * taken from the first message class whose content union has a media member, never from
- * whichever message happens to come first.
+ * If neither route works, OpenCode 2.3.0 and later can make the asset itself from a
+ * data URL. The hook adapter only uses that route at handoff: the message needs
+ * metadata to go through the host's `Message.make` step.
  */
+
+import { compareVersions } from "../../shared/semver";
 
 type Part = Record<string, unknown>;
 type AssetConstructor = new (input: Part & { source: Part }) => object;
@@ -60,7 +40,7 @@ export function resetHostMediaForTests(): void {
 
 function mediaAssetAST(member: unknown): Part | undefined {
     const schema = member as Part | undefined;
-    const fields = schema?.fields as Part | undefined;
+    const fields = (schema?.fields ?? (schema?.to as Part | undefined)?.fields) as Part | undefined;
     const typeAST = (fields?.type as Part | undefined)?.ast as Part | undefined;
     if (typeAST?.literal === "media") {
         const ast = (fields?.media as Part | undefined)?.ast;
@@ -100,10 +80,11 @@ function assetASTOf(messageClass: object): Part | undefined {
 export function rememberHostMedia(messages: ReadonlyArray<unknown>): void {
     for (const message of messages) {
         if (rememberedAssetClass && rememberedAssetAST) return;
-        if (!isClassInstance(message)) continue;
-        rememberedAssetAST ??= assetASTOf(Object.getPrototypeOf(message).constructor);
+        if (!isRecord(message)) continue;
+        if (isClassInstance(message))
+            rememberedAssetAST ??= assetASTOf(Object.getPrototypeOf(message).constructor);
         if (rememberedAssetClass) continue;
-        const content = (message as Part).content;
+        const content = message.content;
         if (!Array.isArray(content)) continue;
         for (const part of content) {
             if (!isRecord(part) || part.type !== "media") continue;
@@ -114,6 +95,10 @@ export function rememberHostMedia(messages: ReadonlyArray<unknown>): void {
             }
         }
     }
+}
+
+export function hostMakesMediaAfterContext(version: string | undefined): boolean {
+    return version !== undefined && (compareVersions(version, "2.3.0") ?? -1) >= 0;
 }
 
 function decodeThroughHostSchema(encoded: Part & { source: Part }): object | string {

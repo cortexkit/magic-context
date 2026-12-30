@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
+import { parseProcessedImageMarkers } from "../../../plugin/src/features/magic-context/storage-meta-persisted";
 import { estimateTokens } from "../../../plugin/src/hooks/magic-context/read-session-formatting";
 import { largePngBase64 } from "../../../plugin/src/v2/hooks/__tests__/large-png.fixture";
 import { IMAGE_REMOVED_NOTICE } from "../../../plugin/src/v2/hooks/image-budget";
@@ -19,6 +20,7 @@ import {
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { openTestDb } from "../../src/test-db";
 
 // A 1x1 PNG. Attached the way the TUI and the HTTP API attach images: as a
 // `files` entry on the prompt, once inline (a pasted image) and once by file URI.
@@ -360,17 +362,9 @@ for (const attach of ["inline", "file-uri"] as const) {
 
 // After the host folds the session into a compaction checkpoint, it no longer serves the
 // rows before the checkpoint; Magic Context restores them from the host's store itself.
-// A restored image must reach the host in the host's own Media.Asset shape, or the host
-// rejects every turn after the fold.
-//
-// same-process: the host already put a Media.Asset in an earlier draft, so the restore
-//   reuses that class.
-// after-restart: a fresh host process whose drafts never held an attachment, so the
-//   restore has to decode through the host's own message schema.
-//
-// In both arms the restored image must reach the provider byte-identical to the host's
-// own rendering of the same row before the fold, and must never fall back to the text
-// note that replaces an attachment the restore cannot rebuild.
+// Compare the provider's rendering before and after the restore. A fresh process
+// has not seen an asset; older hosts expose its schema, and newer hosts can make
+// the asset after the hook. Neither change may alter the image seen by the provider.
 type Body = { input?: unknown[] };
 const attachmentElements = (body: Body) => {
 	const item = (body.input ?? []).find((entry) => JSON.stringify(entry).includes("IMAGE-TURN")) as
@@ -381,8 +375,21 @@ const attachmentElements = (body: Body) => {
 	).replace(/§\d+§ /g, "");
 };
 
-for (const arm of ["same-process", "after-restart"] as const) {
-	test(`an image restored from before a host compaction checkpoint reaches the provider byte-identical (${arm})`, async () => {
+const prefixDigest = (input: unknown[]) =>
+	createHash("sha256").update(JSON.stringify(input)).digest("hex");
+
+const restoreCases = [
+	{ arm: "same-process", metadata: false },
+	{ arm: "same-process", metadata: true },
+	{ arm: "after-restart", metadata: false },
+	{ arm: "after-restart", metadata: true },
+	{ arm: "restart-and-learn", metadata: false },
+	{ arm: "restart-and-learn", metadata: false, stripped: true },
+] as const;
+for (const scenario of restoreCases) {
+	const { arm, metadata } = scenario;
+	const stripped = "stripped" in scenario;
+	test(`an image restored from before a host compaction checkpoint reaches the provider byte-identical (${arm}, ${metadata ? "metadata" : stripped ? "strip replay" : "plain prompts"})`, async () => {
 		const fixture = isolation();
 		const logPath = join(fixture.root, "magic-context.log");
 		fixture.env.MAGIC_CONTEXT_LOG_PATH = logPath;
@@ -401,6 +408,7 @@ for (const arm of ["same-process", "after-restart"] as const) {
 		let host = await spawnOpencode2({ ...options, existingIsolation: fixture });
 		const mock = host.mock;
 		const log = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+		const trace = () => readFileSync(join(host.root, "llm-schema-guard.jsonl"), "utf8");
 		const connect = () =>
 			OpenCode.make({
 				baseUrl: host.url,
@@ -413,9 +421,18 @@ for (const arm of ["same-process", "after-restart"] as const) {
 				model: { providerID: "openai", id: "mock-model" },
 			});
 			await waitForPluginActive(client, host.cwd);
-			const turn = async (text: string, files?: Array<{ uri: string; name: string }>) => {
+			const turn = async (
+				text: string,
+				files?: Array<{ uri: string; name: string }>,
+				withMetadata = metadata,
+			) => {
 				const before = mock.requests().length;
-				await client.session.prompt({ sessionID: session.id, text, ...(files ? { files } : {}) });
+				await client.session.prompt({
+					sessionID: session.id,
+					text,
+					...(files ? { files } : {}),
+					...(withMetadata ? { metadata: { source: "automation" } } : {}),
+				});
 				await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60_000) });
 				const listed = (await client.message.list({ sessionID: session.id })) as { data: Row[] };
 				const failure = host
@@ -440,18 +457,32 @@ for (const arm of ["same-process", "after-restart"] as const) {
 				return bodies;
 			};
 
-			await turn("IMAGE-TURN what is in this image?", [
-				{ uri: `data:image/png;base64,${PNG_BASE64}`, name: "pixel.png" },
+			const png = stripped ? largePngBase64(0, 8) : PNG_BASE64;
+			const first = await turn("IMAGE-TURN what is in this image?", [
+				{ uri: `data:image/png;base64,${png}`, name: "pixel.png" },
 			]);
+			expect(attachmentElements(first.at(-1)!)).toContain(png);
+			if (stripped) {
+				await turn("AGE-IMAGE");
+				const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"));
+				try {
+					const tag = db.prepare("SELECT MAX(tag_number) AS n FROM tags WHERE session_id = ? AND type = 'message'").get(session.id) as { n: number };
+					expect(tag.n).toBeGreaterThan(0);
+					db.prepare("UPDATE tags SET status = 'dropped' WHERE session_id = ? AND tag_number = ?").run(session.id, tag.n);
+					db.prepare("UPDATE session_meta SET cached_m0_system_hash = 'stale' WHERE session_id = ?").run(session.id);
+				} finally {
+					db.close();
+				}
+			}
 			mock.setDefault({ text: "pressure answer", usage: { input_tokens: 15_000, output_tokens: 10 } });
 			// The host's own rendering of the image row, before any checkpoint exists.
 			const hostRendered = attachmentElements((await turn("PRESSURE-TURN")).at(-1)!);
-			expect(hostRendered).toContain(PNG_BASE64);
+			expect(hostRendered).toContain(stripped ? "[image stripped]" : png);
 			if (Bun.semver.satisfies(host.version, ">=2.6.0"))
 				expect(hostRendered).toContain("is also saved, read-only, at");
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
-			const after = [await turn("AFTER-FOLD-1")];
-			if (arm === "after-restart") {
+			const after = [await turn("AFTER-FOLD-1", undefined, metadata || arm === "restart-and-learn")];
+			const restart = async () => {
 				await host.stopHost();
 				host = await spawnOpencode2({
 					...options,
@@ -460,8 +491,37 @@ for (const arm of ["same-process", "after-restart"] as const) {
 				});
 				client = connect();
 				await waitForPluginActive(client, host.cwd);
+			};
+			const warmTrace = trace();
+			expect(warmTrace).not.toContain(`URL ${session.id} `);
+			if (arm !== "same-process") await restart();
+			const beforeCold = trace().length;
+			after.push(await turn("AFTER-FOLD-2", undefined, metadata || arm === "restart-and-learn"));
+			const coldTrace = trace().slice(beforeCold);
+			const usedDataURL = coldTrace.includes(`URL ${session.id} `);
+			if (!stripped && arm !== "same-process" && (metadata || arm === "restart-and-learn") && Bun.semver.satisfies(host.version, ">=2.4.6")) {
+				expect(usedDataURL).toBe(true);
 			}
-			after.push(await turn("AFTER-FOLD-2"));
+			if (arm === "restart-and-learn") {
+				await restart();
+				const beforeLearn = trace().length;
+				after.push(await turn("TEACH-ASSET", [
+					{ uri: `data:image/png;base64,${PNG_BASE64}`, name: "teacher.png" },
+				], true));
+				expect(trace().slice(beforeLearn)).not.toContain(`URL ${session.id} `);
+				const steps = after.map((bodies) => bodies.at(-1)!.input!);
+				for (const [index, previous] of steps.slice(0, -1).entries()) {
+					const next = steps[index + 1];
+					expect(next.length).toBeGreaterThan(previous.length);
+					expect(JSON.stringify(next.slice(0, previous.length))).toBe(JSON.stringify(previous));
+					if (process.env.MC_E2E_IMAGE_REPLAY_EVIDENCE === "1") {
+						console.log("Image replay prefix", JSON.stringify({
+							version: host.version, stripped, index, entries: previous.length,
+							previous: prefixDigest(previous), next: prefixDigest(next.slice(0, previous.length)),
+						}));
+					}
+				}
+			}
 
 			// Precondition: the host really checkpointed after the image row, so the image
 			// row reaches the request only through Magic Context's restore.
@@ -473,6 +533,16 @@ for (const arm of ["same-process", "after-restart"] as const) {
 					.history(session.id)
 					.find((row) => row.type === "user" && JSON.stringify(row.data).includes("IMAGE-TURN"));
 				expect(reader.sequenceForId(session.id, imageRow!.id)!).toBeLessThan(cut!.seq);
+				if (stripped) {
+					const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), { readonly: true });
+					try {
+						const state = db.query("SELECT processed_image_stripped_ids AS markers FROM session_meta WHERE session_id = ?")
+							.get(session.id) as { markers: string } | null;
+						expect(parseProcessedImageMarkers(state?.markers).get(imageRow!.id)).toBe("[image stripped]");
+					} finally {
+						db.close();
+					}
+				}
 				if (Bun.semver.satisfies(host.version, ">=2.3.0")) {
 					const [file] = imageRow!.data.files as Array<{ uri?: string }>;
 					expect(file?.uri).toMatch(/^media:[0-9a-f]{64}$/);
@@ -482,6 +552,12 @@ for (const arm of ["same-process", "after-restart"] as const) {
 			}
 			for (const bodies of after)
 				for (const body of bodies) expect(attachmentElements(body)).toBe(hostRendered);
+			if (process.env.MC_E2E_IMAGE_REPLAY_EVIDENCE === "1") {
+				console.log("Image replay body", JSON.stringify({
+					version: host.version, arm, metadata, stripped, usedDataURL, original: hostRendered,
+					restored: after.map((bodies) => attachmentElements(bodies.at(-1)!)),
+				}));
+			}
 			expect(log()).not.toContain("attachment replaced by a note");
 		} catch (error) {
 			console.error(host.stderr().slice(-3000), log().slice(-6000));

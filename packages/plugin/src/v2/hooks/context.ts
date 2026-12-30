@@ -284,7 +284,7 @@ import {
 } from "../fold/owner";
 import { hasUnsummarizedBlocks } from "../fold/partial-boundary";
 import { HostFoldPolicy, type RunningLegacyRecovery } from "../fold/policy";
-import { readerRestoreMedia, restoreRow } from "../fold/restore";
+import { readerRestoreMedia, restoreRow, unavailableAttachmentLog } from "../fold/restore";
 import {
     CHECKPOINT_NOTE,
     hasFoldSummary,
@@ -356,7 +356,12 @@ import {
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
 import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
-import { adaptPayload, HEAD_IDS, projectRequestSizingMessages } from "./payload";
+import {
+    adaptPayload,
+    finishRestoredMedia,
+    HEAD_IDS,
+    projectRequestSizingMessages,
+} from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
 import { V2RevertMessageCleanup } from "./revert-message-state";
@@ -3711,11 +3716,11 @@ async function setupContext(
                     restoreRow(
                         row,
                         draft.model,
-                        readerRestoreMedia(reader, (detail) =>
-                            sessionLog(
-                                draft.sessionID,
-                                `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
-                            ),
+                        readerRestoreMedia(
+                            reader,
+                            (detail) =>
+                                sessionLog(draft.sessionID, unavailableAttachmentLog(detail)),
+                            { deferAssets: true },
                         ),
                         cutOff(row),
                     ).map((message) =>
@@ -5688,6 +5693,7 @@ async function setupContext(
                     ),
                 );
             }
+            finishRestoredMedia(draft, context.app?.version);
         }),
     );
     await context.session.hook("generate", async (draft) => {
@@ -5706,6 +5712,8 @@ async function setupContext(
         }
         if (managed)
             await refuseOversizedRequest(draft, { generate: true, generateReplay: replayed });
+        // The metadata-triggered conversion is known for the context hook only.
+        if (replayed) finishRestoredMedia(draft, undefined);
     });
     // Warm eagerly for cold sidebar/status reads; a failed startup warm releases
     // its latch and the context hook above retries after the host catalog settles.

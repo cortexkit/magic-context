@@ -3,6 +3,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { Media } from "@opencode/ai/media";
 import { Message } from "@opencode/ai/schema/messages";
+import { stripProcessedImages } from "../../hooks/magic-context/strip-content";
+import { adaptPayload, finishRestoredMedia } from "../hooks/payload";
+import type { SessionContext, V2Message } from "../hooks/types";
 import type { StoreRow } from "../store-reader";
 import {
     hostMediaAsset,
@@ -10,27 +13,27 @@ import {
     rememberHostMedia,
     resetHostMediaForTests,
 } from "./host-media";
+import { encodeNative, reviveNative } from "./native-codec";
 import { type RestoreMedia, restoreRow, unavailableAttachmentNote } from "./restore";
 
 const MODEL = { providerID: "openai", id: "mock-model" };
-const imageRow = (): StoreRow =>
-    ({
-        id: "msg-image",
-        session_id: "ses-1",
-        type: "user",
-        seq: 3,
-        data: {
-            text: "what is in this image?",
-            files: [
-                {
-                    mime: "image/png",
-                    data: "iVBORw0KGgo=",
-                    name: "pixel.png",
-                    source: { type: "inline" },
-                },
-            ],
-        },
-    }) as unknown as StoreRow;
+const imageRow = (): StoreRow<"user"> => ({
+    id: "msg-image",
+    session_id: "ses-1",
+    type: "user",
+    seq: 3,
+    data: {
+        text: "what is in this image?",
+        files: [
+            {
+                mime: "image/png",
+                data: "iVBORw0KGgo=",
+                name: "pixel.png",
+                source: { type: "inline" },
+            },
+        ],
+    },
+});
 
 // Stand-ins for the host's classes. The host's `Asset` takes `{ source }`.
 class HostAsset {
@@ -47,11 +50,29 @@ class HostMessage {
 
 afterEach(() => resetHostMediaForTests());
 
+const draftWith = (messages: V2Message[]): SessionContext => ({
+    sessionID: "ses-1",
+    model: MODEL,
+    agent: "build",
+    system: [],
+    tools: {},
+    options: {},
+    messages,
+});
+
+const restored = (row = imageRow()) =>
+    restoreRow(row, MODEL, {
+        deferAssets: true,
+        asset: () => {
+            throw new Error("a restored asset must not be built before image replay");
+        },
+        unavailable: ({ reason }) => {
+            throw new Error(reason);
+        },
+    });
+
 describe("restoreRow attachments", () => {
-    // Every supported OpenCode 2 host (2.0.22 and later) needs its own asset instance in a
-    // media part; the plain `{ mediaType, data }` part makes 2.3.x fail the whole request
-    // before any provider call. It must never be produced, with or without a builder.
-    it("never produces the plain media part: with nothing learned from the host, the attachment becomes the note", () => {
+    it("without deferred rendering or a host asset, the attachment becomes the note", () => {
         const [message] = restoreRow(imageRow(), MODEL);
         expect(message?.content).toEqual([
             { type: "text", text: "what is in this image?" },
@@ -463,6 +484,155 @@ describe("restoreRow attachments", () => {
     });
 });
 
+describe("restored media handoff", () => {
+    it("uses metadata to ask a capable host to make an asset only at handoff", () => {
+        const messages = restored();
+        const saved = encodeNative(messages);
+        expect(JSON.stringify(saved)).not.toContain("data:image/");
+        expect(saved[0]?.metadata).toBeUndefined();
+        const draft = draftWith(reviveNative(JSON.parse(JSON.stringify(saved))));
+        finishRestoredMedia(draft, "2.4.6");
+        expect(draft.messages[0]?.metadata).toEqual({});
+        expect(draft.messages[0]?.content[1]).toEqual({
+            type: "media",
+            media: "data:image/png;base64,iVBORw0KGgo=",
+            filename: "pixel.png",
+        });
+        expect(messages[0]?.content[1]?.media).toBeUndefined();
+    });
+
+    it("keeps metadata and supports assistant media without changing neighboring parts", () => {
+        const metadata = { source: "automation" };
+        const original = restored()[0]!;
+        const tool = {
+            type: "tool-result",
+            result: {
+                type: "content",
+                value: [{ type: "file", uri: "data:image/png;base64,Zg==" }],
+            },
+        };
+        const draft = draftWith([
+            { ...original, role: "assistant", metadata, content: [...original.content, tool] },
+        ]);
+        finishRestoredMedia(draft, "2.7.0");
+        expect(draft.messages[0]?.metadata).toBe(metadata);
+        expect(draft.messages[0]?.content[0]).toBe(original.content[0]!);
+        expect(draft.messages[0]?.content[1]?.media).toBe("data:image/png;base64,iVBORw0KGgo=");
+        expect(draft.messages[0]?.content[2]).toBe(tool);
+    });
+
+    it.each([
+        undefined,
+        "unparseable",
+        "0.0.0-dev-1602",
+        "2.0.22",
+        "2.2.0",
+        "2.3.0-beta.1",
+    ])("keeps the note when the host does not make an asset (%s)", (version) => {
+        const draft = draftWith(restored());
+        finishRestoredMedia(draft, version);
+        expect(draft.messages[0]?.content[1]).toEqual({
+            type: "text",
+            text: unavailableAttachmentNote("pixel.png", "image/png"),
+        });
+        expect(draft.messages[0]?.metadata).toBeUndefined();
+    });
+
+    it("does not ask the host to make media on a tool message", () => {
+        const draft = draftWith(restored().map((message) => ({ ...message, role: "tool" })));
+        finishRestoredMedia(draft, "2.7.0");
+        expect(draft.messages[0]?.content[1]?.type).toBe("text");
+    });
+
+    it("uses the schema instead of a data URL when no constructor was seen", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const draft = draftWith(restored());
+        finishRestoredMedia(draft, "2.7.0");
+        expect(draft.messages[0]?.content[1]?.media).toBeInstanceOf(Media.Asset);
+        expect(draft.messages[0]?.metadata).toBeUndefined();
+    });
+
+    it("prefers a constructor learned from a plain message to both schema and data URL", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        rememberHostMedia([
+            {
+                content: [
+                    { type: "media", media: new HostAsset({ source: { mediaType: "image/png" } }) },
+                ],
+            },
+        ]);
+        const draft = draftWith(restored());
+        finishRestoredMedia(draft, "2.7.0");
+        expect(draft.messages[0]?.content[1]?.media).toBeInstanceOf(HostAsset);
+    });
+
+    it.each([
+        "",
+        "[image stripped]",
+    ] as const)("replays a frozen image without constructing it (%j)", (marker) => {
+        const row = imageRow();
+        const { files } = row.data;
+        const [file] = files as Array<Record<string, unknown>>;
+        row.data.files = [
+            { ...file, data: "AAAA".repeat(60), name: "old.png" },
+            file,
+            { ...file, mime: "text/plain", data: "aGVsbG8=", name: "notes.txt" },
+        ];
+        const built: unknown[] = [];
+        class TrackedAsset extends HostAsset {
+            constructor(input: { source: { mediaType: string; data?: string } }) {
+                super(input);
+                built.push(input.source.data);
+            }
+        }
+        rememberHostMedia([
+            {
+                content: [
+                    {
+                        type: "media",
+                        media: new TrackedAsset({ source: { mediaType: "image/png" } }),
+                    },
+                ],
+            },
+        ]);
+        built.length = 0;
+        const draft = draftWith(restored(row));
+        const mapped = adaptPayload(draft);
+        stripProcessedImages(mapped.messages, new Set([row.id]), {
+            detect: false,
+            watermark: 0,
+            messageTagNumbers: new Map(),
+            frozenMarkers: new Map([[row.id, marker]]),
+        });
+        mapped.commit();
+        finishRestoredMedia(draft, "2.0.22");
+        expect(built).toEqual([file!.data]);
+        expect(draft.messages[0]?.content.map((part) => part.text ?? part.filename)).toEqual([
+            row.data.text,
+            ...(marker ? [marker] : []),
+            "pixel.png",
+            "\n\nAttached file: notes.txt\n\nhello",
+        ]);
+    });
+
+    it("still reads a replay record with the earlier native asset codec", () => {
+        const asset = Media.base64("iVBORw0KGgo=", "image/png");
+        const messages: V2Message[] = [
+            { role: "user", content: [{ type: "media", media: asset }] },
+        ];
+        rememberHostMedia(messages);
+        const draft = draftWith(reviveNative(JSON.parse(JSON.stringify(encodeNative(messages)))));
+        const original = draft.messages[0]?.content[0]?.media;
+        finishRestoredMedia(draft, "2.7.0");
+        expect(original).toBeInstanceOf(Media.Asset);
+        expect(draft.messages[0]?.content[0]?.media).toBe(original);
+    });
+});
+
 describe("host media classes", () => {
     // A saved request or replay record from an earlier build can hold an asset whose bytes
     // were never read (issue 1011); rebuilt, it would fail every later request.
@@ -481,11 +651,16 @@ describe("host media classes", () => {
         expect(hostMediaAsset("AAAA", "image/jpeg")).toBeInstanceOf(HostAsset);
     });
 
-    it("rebuilds an asset with the class of one the host put in a draft", () => {
+    it("learns an asset constructor from a plain message", () => {
         rememberHostMedia([
-            new HostMessage([
-                { type: "media", media: new HostAsset({ source: { mediaType: "image/jpeg" } }) },
-            ]),
+            {
+                content: [
+                    {
+                        type: "media",
+                        media: new HostAsset({ source: { mediaType: "image/jpeg" } }),
+                    },
+                ],
+            },
         ]);
         const asset = hostMediaAsset("AAAA", "image/png");
         expect(asset).toBeInstanceOf(HostAsset);

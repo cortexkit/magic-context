@@ -11,6 +11,7 @@ import {
     REASONING_IGNORED_PART_TYPES,
     sendsToolResultMessage,
 } from "./assistant-on-wire";
+import { flatInlineMedia } from "./image-token-estimate";
 import {
     isSentinel,
     makeSentinel,
@@ -1270,10 +1271,13 @@ export function stripProcessedImages(
 }
 
 function isProcessedImagePart(part: unknown): boolean {
+    if (!isRecord(part)) return false;
+    const flat = flatInlineMedia(part);
+    if (flat) return isLargeInlineImage(flat.mediaType, flat.data.length);
     // The OpenCode 2 host validates media using its own Media.Asset class.
     // Inspect inline bytes without cloning: unchanged assets must retain their
     // class identity, while stripped parts become ordinary text content.
-    if (isRecord(part) && part.type === "media" && isRecord(part.media)) {
+    if (part.type === "media" && isRecord(part.media)) {
         const { source, mediaType } = part.media;
         const inlineLength = isRecord(source)
             ? source.type === "base64" && typeof source.data === "string"
@@ -1282,20 +1286,23 @@ function isProcessedImagePart(part: unknown): boolean {
                   ? Math.ceil(source.data.byteLength / 3) * 4
                   : 0
             : 0;
-        return (
-            typeof mediaType === "string" &&
-            mediaType.startsWith("image/") &&
-            inlineLength > 0 &&
-            inlineLength + `data:${mediaType};base64,`.length > 200
-        );
+        return isLargeInlineImage(mediaType, inlineLength);
     }
     return (
-        isRecord(part) &&
         part.type === "file" &&
         typeof part.mime === "string" &&
         part.mime.startsWith("image/") &&
         typeof part.url === "string" &&
         part.url.startsWith("data:") &&
         part.url.length > 200
+    );
+}
+
+function isLargeInlineImage(mediaType: unknown, length: number): boolean {
+    return (
+        typeof mediaType === "string" &&
+        mediaType.startsWith("image/") &&
+        length > 0 &&
+        length + `data:${mediaType};base64,`.length > 200
     );
 }
