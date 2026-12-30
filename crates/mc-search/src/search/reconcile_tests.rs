@@ -226,6 +226,85 @@ fn reconcile_leaves_an_unchanged_window_read_only() {
 }
 
 #[test]
+fn named_reconcile_leaves_replaced_and_absent_rows_untouched() {
+    let mut transcript = entries(4, "current");
+    transcript[1].mid = "replacement-at-two".into();
+    let store = Store::new();
+    let mut conn = store.writer(&transcript);
+    // Both ordinals are below the watermark, but ordinal 2 now belongs to
+    // another message and ordinal 3 has no search row at all.
+    conn.execute_batch(
+        "DELETE FROM message_history_fts WHERE session_id='s' AND CAST(message_ordinal AS INTEGER)=3;
+         DELETE FROM message_fts_rowid_map WHERE session_id='s' AND message_ordinal=3;
+         DELETE FROM message_history_source WHERE session_id='s' AND message_ordinal=3;",
+    ).unwrap();
+    let old = entries(3, "late named result");
+    let before = stored_index(&conn);
+    let changes = conn.total_changes();
+    for (entry, why) in [(&old[1], "replacement"), (&old[2], "missing row")] {
+        let result = reconcile_named(
+            &mut conn,
+            &IndexGeneration::default(),
+            "mock",
+            "s",
+            std::slice::from_ref(entry),
+        )
+        .unwrap();
+        assert!(matches!(result, WriteOutcome::Written));
+        assert_eq!(conn.total_changes(), changes, "{why}");
+        assert_eq!(stored_index(&conn), before, "{why}");
+    }
+}
+
+#[test]
+fn named_reconcile_rechecks_the_message_id_after_a_competing_write() {
+    let store = Store::new();
+    let mut conn = store.writer(&entries(2, "current"));
+    let mut other = Some(store.connect());
+    other
+        .as_ref()
+        .unwrap()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+    let mut replacement = entries(1, "replacement");
+    replacement[0].mid = "other-at-one".into();
+    let after_replacement = Arc::new(std::sync::Mutex::new(None));
+    let observed = after_replacement.clone();
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |event: TraceEvent<'_>| {
+            if matches!(event, TraceEvent::Stmt(stmt, _) if stmt.sql() == "BEGIN IMMEDIATE") {
+                if let Some(mut other) = other.take() {
+                    // The initial lookup saw m1; the write lock is not yet
+                    // taken, so another writer can replace it before admission.
+                    single_transaction(&mut other, &replacement);
+                    *observed.lock().unwrap() = Some(stored_index(&other));
+                }
+            }
+        }),
+    )
+    .unwrap();
+
+    let changes = conn.total_changes();
+    let result = reconcile_named(
+        &mut conn,
+        &IndexGeneration::default(),
+        "mock",
+        "s",
+        &entries(1, "late named result"),
+    )
+    .unwrap();
+    assert!(matches!(result, WriteOutcome::Written));
+    let expected = after_replacement
+        .lock()
+        .unwrap()
+        .take()
+        .expect("competing writer committed before BEGIN IMMEDIATE");
+    assert_eq!(conn.total_changes(), changes);
+    assert_eq!(stored_index(&conn), expected);
+}
+
+#[test]
 fn reconcile_exposes_whole_search_rows_and_a_writer_slot_between_batches() {
     let original = entries(251, "original");
     let changed = entries(251, "replacement");

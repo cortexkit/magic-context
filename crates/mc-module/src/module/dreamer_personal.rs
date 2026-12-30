@@ -201,7 +201,7 @@ impl<C: RunnerClient + Router> Module<C> {
         }
         crate::memory_profile::prompt_profile(context.as_deref())
             .map(Arc::new)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| error.detail)
     }
 }
 

@@ -1085,6 +1085,43 @@ mod tests {
     }
 
     #[test]
+    fn pruning_a_running_call_keeps_the_read_inside_the_window() {
+        let mut index = Index::default();
+        index.extend([
+            entry(1, "a", "start"),
+            call(2, "b", false),
+            entry(3, "c", "meanwhile"),
+            entry(4, "d", "cut"),
+            entry(5, "e", "continue"),
+        ]);
+        assert_eq!(index.changeable_from(), Some(2));
+        assert_eq!(index.read_after(), Some(1));
+
+        index.prune_before(4);
+        assert_eq!(index.base(), 4);
+        assert_eq!(index.changeable_from(), None);
+        assert_eq!(index.read_after(), Some(4));
+    }
+
+    #[test]
+    fn undoing_a_running_call_leaves_only_the_user_tail_to_read() {
+        let mut index = Index::default();
+        index.extend([
+            entry(1, "a", "start"),
+            entry(2, "b", "details"),
+            entry(3, "c", "begin"),
+            call(4, "d", false),
+        ]);
+        assert_eq!(index.changeable_from(), Some(4));
+        assert_eq!(index.read_after(), Some(3));
+
+        index.truncate(4);
+        assert_eq!(index.cursor().unwrap().ordinal, 3);
+        assert_eq!(index.changeable_from(), None);
+        assert_eq!(index.read_after(), Some(2));
+    }
+
+    #[test]
     fn an_index_ends_at_an_earlier_message_only_if_it_holds_exactly_that_one() {
         let mut index = Index::default();
         index.extend((1..=5).map(|n| entry(n, &format!("m{n}"), "x")));

@@ -55,6 +55,10 @@ mod model_routing;
 mod module_manifest;
 #[path = "transport_project_removal.rs"]
 mod project_removal;
+#[path = "route_ledger.rs"]
+mod route_ledger;
+#[path = "transport_routes.rs"]
+mod routes;
 #[path = "transport_session_tool.rs"]
 mod session_tool;
 #[path = "transport_spend.rs"]
@@ -208,6 +212,7 @@ pub struct SharedConsumer {
     runtime: crate::dreamer::runtime::OnRuntime,
     /// The scopes of people's own chats, for the calls to their runner.
     personal_scopes: Arc<std::sync::Mutex<HashMap<SessionRef, ScopeSelector>>>,
+    chat_routes: Arc<route_ledger::Ledger>,
 }
 
 impl SharedConsumer {
@@ -221,6 +226,7 @@ impl SharedConsumer {
             cell: Arc::new(OnceCell::new()),
             runtime: Default::default(),
             personal_scopes: Arc::default(),
+            chat_routes: Arc::default(),
         }
     }
 
@@ -493,10 +499,13 @@ impl SubcRunnerClient {
         let identity = BindIdentity::new(session.harness.clone(), session.session.clone());
         let body = request_body(role.0, method, params);
         let reply = match scope {
-            None => consumer.call(target, identity, body, options).await,
+            None => consumer.call_chat(&self.consumer, target, identity, body, options).await,
             Some(scope) => {
+                let key = route_ledger::ChatRoute::new(
+                    target.clone(), identity.clone(), Some(scope.clone()), &options, None,
+                );
                 return consumer
-                    .on_wire(|consumer| async move {
+                    .on_chat_route(&self.consumer, key, |consumer| async move {
                         let route = consumer
                             .open_route_scoped(target, identity, scope, options.clone())
                             .await?;
@@ -675,7 +684,8 @@ impl SubcRunnerClient {
             .await
             .map_err(|_| "missing_synapse".to_owned())?;
         let reply = consumer
-            .call(
+            .call_chat(
+                &self.consumer,
                 RouteTarget::ManagementSurface {
                     module_id: module.to_owned(),
                 },
@@ -1426,7 +1436,8 @@ impl RunnerClient for SubcRunnerClient {
         }
         let consumer = self.consumer().await.ok()?;
         let reply = consumer
-            .call(
+            .call_chat(
+                &self.consumer,
                 RouteTarget::ManagementSurface {
                     module_id: "entorhinal".to_owned(),
                 },
@@ -1680,7 +1691,8 @@ const LEASE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Entorhinal admits for a `dreamer.*` role; a route of a session or a
 /// flow is never a candidate. Entorhinal takes a watch's acknowledgements
 /// and yields only on the route that opened the watch, so each watch keeps
-/// its route's handle and sends them on it.
+/// its route's handle and sends them on it. This fixed module route is never
+/// swept, including when a watch is quiet and has no unary calls in flight.
 struct EntorhinalLeases {
     consumer: SharedConsumer,
 }
@@ -3852,7 +3864,14 @@ impl ModuleHandler for Handler {
     }
 
     async fn health(&self) -> subc_client_rs::HealthReport {
-        self.module.health(self.bus.as_deref())
+        let mut report = self.module.health(self.bus.as_deref());
+        let routes = self
+            .module
+            .runner_client()
+            .shared_consumer()
+            .chat_route_counts();
+        crate::health::add_chat_route_counts(&mut report, routes);
+        report
     }
 
     /// With managed settings, ck-mc declares its user settings to the
