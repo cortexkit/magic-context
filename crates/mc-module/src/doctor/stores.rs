@@ -820,6 +820,19 @@ pub(super) fn header(data: &DataDir, db: &str) -> io::Result<Option<u32>> {
     read_header(&mut file)
 }
 
+/// Whether the plugin's database is there but isn't one SQLite can read. The
+/// health report names it too, but nobody looks there while the module runs
+/// normally. A link, or a file that can't be opened, says nothing about the
+/// contents.
+pub(super) fn old_database_is_unreadable(data: &DataDir) -> bool {
+    header(data, crate::storage_paths::PREVIOUS_CONTEXT_DB).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        )
+    })
+}
+
 #[cfg(unix)]
 fn open_store(data: &DataDir, db: &str) -> io::Result<Option<File>> {
     Ok(regular_file(&data.fd, OsStr::new(db))?)
