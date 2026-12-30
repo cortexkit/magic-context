@@ -2834,6 +2834,12 @@ impl Engine {
                 end.error = Some(reason);
             }
         }
+        // A run that did nothing says why; those texts are this program's own.
+        // A failure's text can hold more and is logged where it happens.
+        let nothing_done = match end.outcome.as_str() {
+            "nothing_to_do" | "skipped" => end.recorded_error().unwrap_or_default(),
+            _ => Default::default(),
+        };
         tracing::info!(
             target: "mc_module::dreamer::engine",
             %run_id,
@@ -2844,6 +2850,7 @@ impl Engine {
             proposed_count = %end.proposed,
             batch_count = %end.batches.len(),
             tokens = %end.input_tokens + end.output_tokens,
+            reason = %nothing_done,
             "ck-mc: dreamer: a task run ended"
         );
         end
