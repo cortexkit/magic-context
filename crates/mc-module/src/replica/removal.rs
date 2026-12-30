@@ -246,6 +246,7 @@ pub(crate) fn delete_reviewed(
             serde_json::to_string(&body).expect("a removal tombstone serializes")],
     )?;
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
+    mc_db::shared_changes::note_removal(tx, table, local, reviewed.shared_with)?;
     super::apply::purge_for_removal(tx, table, local, reviewed.global)?;
     tx.execute("DELETE FROM replica_applying", [])?;
     Ok(Some(true))

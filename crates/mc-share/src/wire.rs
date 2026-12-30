@@ -394,6 +394,68 @@ async fn decode<T: DeserializeOwned>(
     serde_json::from_slice(&json).map_err(|_| Error::Broken)
 }
 
+pub(crate) fn singleton_fits(version: &Version) -> Result<bool, Error> {
+    let header = Header {
+        v: FORMAT,
+        key_epoch: u64::MAX,
+        file: None,
+        line: None,
+        created: None,
+        at: None,
+        at_id: None,
+        chain: None,
+    };
+    let metadata = serde_json::to_vec(&header).map_err(|_| Error::Broken)?;
+    let compressed = compress(std::slice::from_ref(version))?;
+    Ok(bounded_message_fits(metadata.len(), compressed.len()))
+}
+
+fn bounded_message_fits(header: usize, compressed: usize) -> bool {
+    compressed <= MAX_MESSAGE.saturating_sub(4 + header + MAX_SEAL_GROWTH)
+}
+
+#[cfg(test)]
+mod message_bound_tests {
+    use super::*;
+
+    #[test]
+    fn a_single_message_includes_the_widest_epoch_and_accepts_the_exact_bound() {
+        let header = serde_json::to_vec(&Header {
+            v: FORMAT,
+            key_epoch: u64::MAX,
+            file: None,
+            line: None,
+            created: None,
+            at: None,
+            at_id: None,
+            chain: None,
+        })
+        .unwrap();
+        assert!(std::str::from_utf8(&header)
+            .unwrap()
+            .contains("18446744073709551615"));
+        let budget = MAX_MESSAGE - 4 - header.len() - MAX_SEAL_GROWTH;
+        assert!(bounded_message_fits(header.len(), budget));
+        assert!(!bounded_message_fits(header.len(), budget + 1));
+    }
+
+    #[test]
+    fn fit_uses_the_compressed_singleton_not_the_length_of_its_text() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let noise: String = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(33 + (state % 90) as u8)
+            })
+            .collect();
+        let version = |text: &str| crate::tests::body("a", crate::Rank::default(), text, &[]);
+        assert!(singleton_fits(&version(&"a".repeat(noise.len()))).unwrap());
+        assert!(!singleton_fits(&version(&noise)).unwrap());
+    }
+}
+
 /// Encode a mailbox envelope. The whole envelope, not just its JSON body,
 /// counts toward the limit that determines whether a row may leave.
 pub async fn encode_message(

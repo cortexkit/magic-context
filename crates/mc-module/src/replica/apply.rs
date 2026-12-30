@@ -64,17 +64,19 @@
 //!   wake goes out, and heads show it as an ordinary memory delta. It never
 //!   changes `project_memory_epoch`.
 
-use rusqlite::types::Value as Sql;
-use rusqlite::{
-    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+use mc_db::replica_projection::{
+    children, fact_of, insert_columns, keep_own_state, local_memory, owner_change, record_journal,
+    record_replacement, set_links, update_columns, write_pending_link, ColumnUpdate, Fact,
+    Replacement,
 };
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Map, Value};
 
 use super::epochs::{unopened, EpochStatus, Unopened, INVALID_PARAMS};
 use super::hub::HubMessage;
 use super::schema::{Table, MEMORIES, OBSERVATIONS};
 use super::seal::{OpenInput, Opened};
-use super::snapshot::{merged_metadata, to_sql, LINK_COLUMNS};
+use super::snapshot::LINK_COLUMNS;
 use super::wire::{self, Body, Envelope};
 use super::{table, Admission, Replica, RoundError, BATCH};
 use crate::app_read::Change;
@@ -1920,160 +1922,6 @@ pub(crate) fn reconcile_after_send(
     Ok(changes)
 }
 
-/// The change notice for row `local`'s owner, as a local write of its kind
-/// reports it.
-fn owner_change(tx: &Connection, table: &Table, local: i64) -> rusqlite::Result<Option<Change>> {
-    match table.kind {
-        "memory" => tx
-            .query_row(
-                "SELECT level, owner_id FROM memories WHERE id = ?1",
-                [local],
-                |row| {
-                    Ok(Change::Memories {
-                        level: row.get(0)?,
-                        owner: row.get(1)?,
-                    })
-                },
-            )
-            .optional(),
-        "observation" => Ok(Some(Change::global_memories())),
-        _ => tx
-            .query_row(
-                "SELECT project_path FROM primers WHERE id = ?1",
-                [local],
-                |row| Ok(Change::project_memories(&row.get::<_, String>(0)?)),
-            )
-            .optional(),
-    }
-}
-
-/// Columns a snapshot carries as plain values.
-fn plain(table: &Table) -> Vec<&'static str> {
-    table
-        .replicated
-        .iter()
-        .copied()
-        .filter(|column| {
-            !(table.kind == MEMORIES.kind
-                && (LINK_COLUMNS.contains(column)
-                    || matches!(*column, "merged_from" | "metadata_json")))
-        })
-        .collect()
-}
-
-/// The local id of memory `global`, if it is here.
-fn local_memory(tx: &Connection, global: &str) -> rusqlite::Result<Option<i64>> {
-    tx.query_row(
-        "SELECT r.local_id FROM replica_ids r JOIN memories m ON m.id = r.local_id
-          WHERE r.global_id = ?1 AND r.kind = 'memory' AND r.deleted_at IS NULL",
-        [global],
-        |row| row.get(0),
-    )
-    .optional()
-}
-
-fn pend(
-    tx: &Connection,
-    local: i64,
-    field: &str,
-    target: &str,
-    detail: Option<&str>,
-) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO replica_pending_links (kind, local_id, field, target_global_id, detail)
-         VALUES ('memory', ?1, ?2, ?3, ?4)",
-        params![local, field, target, detail],
-    )?;
-    Ok(())
-}
-
-/// A memory snapshot's links as local ids: the ones here now, with the
-/// rest recorded as pending for row `local`.
-struct Links {
-    superseded_by: Option<i64>,
-    overrides: Option<i64>,
-    merged_from: Option<String>,
-}
-
-fn links(tx: &Connection, local: i64, snapshot: &Map<String, Value>) -> rusqlite::Result<Links> {
-    tx.execute(
-        "DELETE FROM replica_pending_links WHERE kind = 'memory' AND local_id = ?1",
-        [local],
-    )?;
-    let single = |column: &str| -> rusqlite::Result<Option<i64>> {
-        let Some(target) = snapshot.get(column).and_then(Value::as_str) else {
-            return Ok(None);
-        };
-        let found = local_memory(tx, target)?;
-        if found.is_none() {
-            pend(tx, local, column, target, None)?;
-        }
-        Ok(found)
-    };
-    let superseded_by = single(LINK_COLUMNS[0])?;
-    let overrides = single(LINK_COLUMNS[1])?;
-    let merged_from = match snapshot.get("merged_from").and_then(Value::as_array) {
-        None => None,
-        Some(sources) => {
-            let mut ids = Vec::new();
-            for source in sources.iter().filter_map(Value::as_str) {
-                match local_memory(tx, source)? {
-                    Some(id) => ids.push(id),
-                    None => pend(tx, local, "merged_from", source, None)?,
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            Some(serde_json::to_string(&ids).expect("ids serialize"))
-        }
-    };
-    Ok(Links {
-        superseded_by,
-        overrides,
-        merged_from,
-    })
-}
-
-/// Whether a status keeps a memory live, as the store's unique key counts
-/// it ([`crate::context_migrations::LIVE`]).
-fn is_live(status: Option<&str>) -> bool {
-    matches!(status, None | Some("active" | "permanent"))
-}
-
-/// The status column's value a memory snapshot is written with. A live
-/// snapshot is written archived at first, so two live rows never hold one
-/// fact even for a moment, and [`settle_fact`] then decides which stays.
-fn written_status(table: &Table, snapshot: &Map<String, Value>) -> Option<Sql> {
-    if table.kind != MEMORIES.kind {
-        return None;
-    }
-    let status = snapshot.get("status").and_then(Value::as_str);
-    is_live(status).then(|| Sql::Text("archived".into()))
-}
-
-/// After a memory snapshot was written: its own status and successor, as
-/// the snapshot gave them, are kept aside while it is written archived
-/// ([`written_status`]), for [`settle_fact`] to put back or keep aside.
-fn keep_own_state(
-    tx: &Connection,
-    local: i64,
-    snapshot: &Map<String, Value>,
-) -> rusqlite::Result<()> {
-    let status = snapshot.get("status").and_then(Value::as_str);
-    if is_live(status) {
-        tx.execute(
-            "INSERT INTO replica_derived (local_id, survivor, status, superseded_by)
-             SELECT id, NULL, ?2, superseded_by_memory_id FROM memories WHERE id = ?1
-             ON CONFLICT (local_id) DO UPDATE SET
-                 survivor = NULL, status = excluded.status, superseded_by = excluded.superseded_by",
-            params![local, status],
-        )?;
-    } else {
-        tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [local])?;
-    }
-    Ok(())
-}
-
 /// A new row for an arrival, the message at `seq`. Read counters start as
 /// for a fresh row, and an observation's session is empty: both are this
 /// computer's own.
@@ -2084,58 +1932,7 @@ fn insert(
     snapshot: &Map<String, Value>,
     seq: u64,
 ) -> rusqlite::Result<i64> {
-    let now = now_ms();
-    let mut columns: Vec<String> = Vec::new();
-    let mut values: Vec<Sql> = Vec::new();
-    let status = written_status(table, snapshot);
-    for column in plain(table) {
-        if let Some(value) = snapshot.get(column) {
-            columns.push(column.to_owned());
-            values.push(match (&status, column) {
-                (Some(status), "status") => status.clone(),
-                _ => to_sql(value),
-            });
-        }
-    }
-    if status.is_some() && !snapshot.contains_key("status") {
-        columns.push("status".into());
-        values.push(Sql::Text("archived".into()));
-    }
-    let extra: &[(&str, Sql)] = match table.kind {
-        "memory" => &[
-            ("last_seen_at", Sql::Integer(now)),
-            ("updated_at", Sql::Integer(now)),
-        ],
-        "observation" => &[("session_id", Sql::Text(String::new()))],
-        _ => &[("updated_at", Sql::Integer(now))],
-    };
-    for (column, value) in extra {
-        columns.push((*column).to_owned());
-        values.push(value.clone());
-    }
-    columns.push("global_id".into());
-    values.push(Sql::Text(body.global_id.clone()));
-    columns.push("revision".into());
-    values.push(Sql::Integer(body.revision.max(1)));
-    if table.kind == MEMORIES.kind {
-        columns.push("metadata_json".into());
-        values.push(
-            match merged_metadata(snapshot.get("metadata_json").unwrap_or(&Value::Null), None) {
-                Some(text) => Sql::Text(text),
-                None => Sql::Null,
-            },
-        );
-    }
-    tx.execute(
-        &format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            table.name,
-            columns.join(", "),
-            vec!["?"; columns.len()].join(", ")
-        ),
-        params_from_iter(values),
-    )?;
-    let local = tx.last_insert_rowid();
+    let local = insert_columns(tx, table, &body.global_id, body.revision, snapshot)?;
     // With the sequence of the message it arrived in, so the fact it holds
     // is decided below as a memory read from the stream ([`settle_fact`]).
     tx.execute(
@@ -2157,16 +1954,6 @@ fn insert(
     Ok(local)
 }
 
-fn set_links(tx: &Connection, local: i64, snapshot: &Map<String, Value>) -> rusqlite::Result<()> {
-    let links = links(tx, local, snapshot)?;
-    tx.execute(
-        "UPDATE memories SET superseded_by_memory_id = ?2, overrides_memory_id = ?3, merged_from = ?4
-          WHERE id = ?1",
-        params![local, links.superseded_by, links.overrides, links.merged_from],
-    )?;
-    Ok(())
-}
-
 /// Replace row `local`'s replicated fields with an arrival's. Its revision
 /// rises past both its own and the message's, so a later change of this
 /// computer's own is never sent under a revision already in the stream;
@@ -2186,75 +1973,12 @@ fn update(
         None
     };
     let fact_before = if memory { fact_of(tx, local)? } else { None };
-    let (text_column, old_text, old_question, metadata, old_revision): (
-        &str,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-    ) = match table.kind {
-        "memory" => tx.query_row(
-            "SELECT content, metadata_json, revision FROM memories WHERE id = ?1",
-            [local],
-            |row| Ok(("content", row.get(0)?, None, row.get(1)?, row.get(2)?)),
-        )?,
-        "observation" => tx.query_row(
-            "SELECT content, revision FROM memory_observations WHERE id = ?1",
-            [local],
-            |row| Ok(("content", row.get(0)?, None, None, row.get(1)?)),
-        )?,
-        _ => tx.query_row(
-            "SELECT answer, question, revision FROM primers WHERE id = ?1",
-            [local],
-            |row| Ok(("answer", row.get(0)?, row.get(1)?, None, row.get(2)?)),
-        )?,
-    };
-    let status = written_status(table, snapshot);
-    let mut sets: Vec<String> = Vec::new();
-    let mut values: Vec<Sql> = Vec::new();
-    for column in plain(table) {
-        if let Some(value) = snapshot.get(column) {
-            values.push(match (&status, column) {
-                (Some(status), "status") => status.clone(),
-                _ => to_sql(value),
-            });
-            sets.push(format!("{column} = ?{}", values.len()));
-        }
-    }
-    if let (Some(status), false) = (&status, snapshot.contains_key("status")) {
-        values.push(status.clone());
-        sets.push(format!("status = ?{}", values.len()));
-    }
-    values.push(Sql::Integer(body.revision));
-    sets.push(format!("revision = MAX(revision + 1, ?{})", values.len()));
-    if table.kind != OBSERVATIONS.kind {
-        values.push(Sql::Integer(now_ms()));
-        sets.push(format!("updated_at = ?{}", values.len()));
-    }
-    if memory {
-        values.push(
-            match merged_metadata(
-                snapshot.get("metadata_json").unwrap_or(&Value::Null),
-                metadata.as_deref(),
-            ) {
-                Some(text) => Sql::Text(text),
-                None => Sql::Null,
-            },
-        );
-        sets.push(format!("metadata_json = ?{}", values.len()));
-    }
-    values.push(Sql::Integer(local));
-    tx.execute(
-        &format!(
-            "UPDATE {} SET {} WHERE id = ?{}",
-            table.name,
-            sets.join(", "),
-            values.len()
-        ),
-        params_from_iter(values),
-    )?;
-    let new_text = snapshot.get(text_column).and_then(Value::as_str);
-    let text_changed = new_text.is_some() && new_text != old_text.as_deref();
+    let ColumnUpdate {
+        old_text,
+        old_question,
+        old_revision,
+        text_changed,
+    } = update_columns(tx, table, local, body.revision, snapshot)?;
     match table.kind {
         "memory" => {
             if !text_changed {
@@ -2334,43 +2058,19 @@ fn superseded(
     previous: String,
     why: &str,
 ) -> rusqlite::Result<()> {
-    let revision = before
-        .as_ref()
-        .and_then(|before| before["revision"].as_i64())
-        .unwrap_or(0);
-    let after_text = after
-        .as_ref()
-        .and_then(|after| after["content"].as_str())
-        .unwrap_or_default()
-        .to_owned();
-    let mut after = json!({"version": 1, "snapshot": after});
-    if let Some(prior) =
-        status_before_archive(body).filter(|_| after["snapshot"]["status"] == "archived")
-    {
-        after["statusBeforeArchive"] = json!(prior);
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO memory_history(memory_id, revision, previous_text, after_text,
-             before_json, after_json, applied_at, reason, evidence_json, source_ids_json, decision_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?8, '[]', ?9)",
-        params![
+    record_replacement(
+        tx,
+        Replacement {
             local,
-            revision,
-            previous,
-            after_text,
-            crate::memory_writes::history_json(&json!({"version": 1, "snapshot": before})),
-            crate::memory_writes::history_json(&after),
-            now_ms(),
-            crate::memory_writes::history_json(&json!({
-                "globalId": body.global_id,
-                "revision": body.revision,
-                "boxId": body.writer.box_id,
-            })),
-            decision_key(body),
-            why,
-        ],
-    )?;
-    Ok(())
+            key: &decision_key(body),
+            before: before.as_ref(),
+            after: after.as_ref(),
+            previous_text: &previous,
+            status_before_archive: status_before_archive(body),
+            reason: why,
+            evidence: json!({ "globalId": body.global_id, "revision": body.revision, "boxId": body.writer.box_id }),
+        },
+    )
 }
 
 fn decision_key(body: &Body) -> String {
@@ -2445,104 +2145,16 @@ fn journal_for(
     seq: u64,
     operation: &str,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            owner,
-            format!("{}:{seq}", decision_key(body)),
-            operation,
-            json!({
-                "state": "applied",
-                "from": "another computer",
-                "boxId": body.writer.box_id,
-                "globalId": body.global_id,
-                "revision": body.revision,
-                "change": body.change,
-                "memoryId": local,
-            })
-            .to_string(),
-            now_ms(),
-        ],
-    )?;
-    Ok(())
-}
-
-/// A memory snapshot's child rows: its file mappings and the memories it
-/// replaced replace this computer's; its conflicts are added.
-fn children(tx: &Connection, local: i64, snapshot: &Map<String, Value>) -> rusqlite::Result<()> {
-    if let Some(files) = snapshot.get("files").and_then(Value::as_array) {
-        tx.execute(
-            "DELETE FROM memory_verifications WHERE memory_id = ?1",
-            [local],
-        )?;
-        for file in files {
-            tx.execute(
-                "INSERT OR REPLACE INTO memory_verifications
-                     (memory_id, file_path, verified_at, mapped_at, mapping_origin)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    local,
-                    file["file_path"].as_str().unwrap_or_default(),
-                    file["verified_at"].as_i64().unwrap_or(0),
-                    file["mapped_at"].as_i64().unwrap_or(0),
-                    file["mapping_origin"].as_str().unwrap_or("mapper"),
-                ],
-            )?;
-        }
-    }
-    if let Some(sources) = snapshot.get("supersedes").and_then(Value::as_array) {
-        tx.execute(
-            "DELETE FROM memory_successor_links WHERE successor_id = ?1",
-            [local],
-        )?;
-        for link in sources {
-            let (Some(source), key) = (link["source"].as_str(), link["decision_key"].as_str())
-            else {
-                continue;
-            };
-            let key = key.unwrap_or_default();
-            match local_memory(tx, source)? {
-                Some(source) => successor(tx, source, local, key)?,
-                None => pend(tx, local, "supersedes", source, Some(key))?,
-            }
-        }
-    }
-    if let Some(conflicts) = snapshot.get("conflicts").and_then(Value::as_array) {
-        for link in conflicts {
-            let (Some(other), key) = (link["other"].as_str(), link["decision_key"].as_str()) else {
-                continue;
-            };
-            let key = key.unwrap_or_default();
-            match local_memory(tx, other)? {
-                Some(other) => conflict(tx, local, other, key)?,
-                None => pend(tx, local, "conflicts", other, Some(key))?,
-            }
-        }
-    }
-    Ok(())
-}
-
-fn successor(tx: &Connection, source: i64, successor: i64, key: &str) -> rusqlite::Result<()> {
-    if source != successor {
-        tx.execute(
-            "INSERT OR IGNORE INTO memory_successor_links (source_id, successor_id, decision_key)
-             VALUES (?1, ?2, ?3)",
-            params![source, successor, key],
-        )?;
-    }
-    Ok(())
-}
-
-fn conflict(tx: &Connection, one: i64, other: i64, key: &str) -> rusqlite::Result<()> {
-    if one != other {
-        tx.execute(
-            "INSERT OR IGNORE INTO memory_conflict_links (left_id, right_id, decision_key)
-             VALUES (?1, ?2, ?3)",
-            params![one.min(other), one.max(other), key],
-        )?;
-    }
-    Ok(())
+    record_journal(
+        tx,
+        owner,
+        &format!("{}:{seq}", decision_key(body)),
+        operation,
+        json!({
+            "state": "applied", "from": "another computer", "boxId": body.writer.box_id,
+            "globalId": body.global_id, "revision": body.revision, "change": body.change, "memoryId": local,
+        }),
+    )
 }
 
 /// Make the links that waited for `global`, now that it names `target`. A
@@ -2574,51 +2186,7 @@ fn resolve_pending(tx: &Connection, global: &str, target: i64) -> rusqlite::Resu
         if !exists(tx, &MEMORIES, local)? || !exists(tx, &MEMORIES, target)? {
             continue;
         }
-        let key = detail.as_deref().unwrap_or_default();
-        match field.as_str() {
-            "superseded_by_memory_id" => {
-                let aside = tx.execute(
-                    "UPDATE replica_derived SET superseded_by = ?2 WHERE local_id = ?1",
-                    params![local, target],
-                )?;
-                if aside == 0 {
-                    tx.execute(
-                        "UPDATE memories SET superseded_by_memory_id = ?2 WHERE id = ?1",
-                        params![local, target],
-                    )?;
-                }
-            }
-            "overrides_memory_id" => {
-                tx.execute(
-                    "UPDATE memories SET overrides_memory_id = ?2 WHERE id = ?1",
-                    params![local, target],
-                )?;
-            }
-            "merged_from" => {
-                let merged: Option<String> = tx.query_row(
-                    "SELECT merged_from FROM memories WHERE id = ?1",
-                    [local],
-                    |row| row.get(0),
-                )?;
-                let mut ids: Vec<i64> = merged
-                    .as_deref()
-                    .and_then(|text| serde_json::from_str::<Vec<Value>>(text).ok())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(Value::as_i64)
-                    .collect();
-                ids.push(target);
-                ids.sort_unstable();
-                ids.dedup();
-                tx.execute(
-                    "UPDATE memories SET merged_from = ?2 WHERE id = ?1",
-                    params![local, serde_json::to_string(&ids).expect("ids serialize")],
-                )?;
-            }
-            "supersedes" => successor(tx, target, local, key)?,
-            "conflicts" => conflict(tx, local, target, key)?,
-            _ => {}
-        }
+        write_pending_link(tx, local, target, &field, detail.as_deref())?;
     }
     Ok(())
 }
@@ -2704,152 +2272,8 @@ fn tombstone(
     Ok(changes)
 }
 
-/// The fact a memory holds, as the store's unique key counts it: its
-/// level, owner, category and normalized text.
-#[derive(Debug, PartialEq, Eq)]
-struct Fact {
-    level: String,
-    owner: String,
-    category: String,
-    hash: String,
-}
-
-fn fact_of(tx: &Connection, local: i64) -> rusqlite::Result<Option<Fact>> {
-    tx.query_row(
-        "SELECT level, owner_id, category, normalized_hash FROM memories WHERE id = ?1",
-        [local],
-        |row| {
-            Ok(Fact {
-                level: row.get(0)?,
-                owner: row.get(1)?,
-                category: row.get(2)?,
-                hash: row.get(3)?,
-            })
-        },
-    )
-    .optional()
-}
-
-/// One memory holding a fact, live by its own state.
-struct Holder {
-    id: i64,
-    /// Its global id, once a message of it was read from the stream here:
-    /// `None` for a memory that only has an id given to it here, which no
-    /// other computer may ever hold (one too large to send, or one never
-    /// sent yet).
-    global: Option<String>,
-    /// Live as the row stands, not archived here for another row.
-    live_here: bool,
-    /// Archived here for another row, its own state kept aside.
-    aside: bool,
-}
-
-/// Leave one live memory for `fact`: of the memories whose own state holds
-/// it live, the one with the lowest global id; a memory never read from the
-/// stream here loses to any that was (once its own message comes back, it
-/// decides again, [`settled`]), as every other computer holds only those.
-/// The others are archived, superseded by it, with their own
-/// state kept aside to be sent and put back if the fact frees up. Every
-/// computer derives the same from the ids, so nothing of it is sent.
-/// Losers are archived before the survivor is made live, so the store's
-/// unique key never sees two. Returns whether anything changed.
 fn settle_fact(tx: &Connection, fact: &Fact) -> rusqlite::Result<bool> {
-    // Each memory holding the fact: its id, its global id when the stream
-    // decided its row here, its status, whether its own state is kept
-    // aside, and that own status.
-    type Row = (i64, Option<String>, Option<String>, bool, Option<String>);
-    let rows: Vec<Row> = tx
-        .prepare(
-            "SELECT m.id, CASE WHEN r.seq IS NOT NULL THEN m.global_id END, m.status,
-                    d.local_id IS NOT NULL, d.status
-               FROM memories m LEFT JOIN replica_derived d ON d.local_id = m.id
-                    LEFT JOIN replica_ids r ON r.global_id = m.global_id
-              WHERE m.level = ?1 AND m.owner_id = ?2 AND m.category = ?3 AND m.normalized_hash = ?4
-              ORDER BY m.id",
-        )?
-        .query_map(
-            params![fact.level, fact.owner, fact.category, fact.hash],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut changed = false;
-    let mut holders = Vec::new();
-    for (id, global, status, aside, own_status) in rows {
-        let own = if aside {
-            own_status.as_deref()
-        } else {
-            status.as_deref()
-        };
-        if is_live(own) {
-            holders.push(Holder {
-                id,
-                global,
-                live_here: !aside && is_live(status.as_deref()),
-                aside,
-            });
-        } else if aside {
-            // Its own state no longer holds the fact: nothing to keep aside.
-            changed |= put_back(tx, id)?;
-        }
-    }
-    let survivor = holders
-        .iter()
-        .filter(|holder| holder.global.is_some())
-        .min_by(|a, b| a.global.cmp(&b.global))
-        .or_else(|| holders.iter().find(|holder| holder.live_here))
-        .or_else(|| holders.first())
-        .map(|holder| holder.id);
-    let Some(survivor) = survivor else {
-        return Ok(changed);
-    };
-    for holder in holders.iter().filter(|holder| holder.id != survivor) {
-        changed |= set_aside(tx, holder.id, survivor)?;
-    }
-    if holders
-        .iter()
-        .any(|holder| holder.id == survivor && holder.aside)
-    {
-        changed |= put_back(tx, survivor)?;
-    }
-    Ok(changed)
-}
-
-/// Archive memory `id` for `survivor`, keeping its own state aside.
-fn set_aside(tx: &Connection, id: i64, survivor: i64) -> rusqlite::Result<bool> {
-    tx.execute(
-        "INSERT INTO replica_derived (local_id, survivor, status, superseded_by)
-         SELECT id, ?2, status, superseded_by_memory_id FROM memories WHERE id = ?1
-         ON CONFLICT (local_id) DO UPDATE SET survivor = excluded.survivor",
-        params![id, survivor],
-    )?;
-    let changed = tx.execute(
-        "UPDATE memories SET status = 'archived', superseded_by_memory_id = ?2
-          WHERE id = ?1 AND (status IS NOT 'archived' OR superseded_by_memory_id IS NOT ?2)",
-        params![id, survivor],
-    )?;
-    Ok(changed > 0)
-}
-
-/// Give memory `id` back its own status and successor.
-fn put_back(tx: &Connection, id: i64) -> rusqlite::Result<bool> {
-    let changed = tx.execute(
-        "UPDATE memories
-            SET status = (SELECT status FROM replica_derived WHERE local_id = ?1),
-                superseded_by_memory_id =
-                    (SELECT superseded_by FROM replica_derived WHERE local_id = ?1)
-          WHERE id = ?1 AND EXISTS (SELECT 1 FROM replica_derived WHERE local_id = ?1)",
-        [id],
-    )?;
-    tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [id])?;
-    Ok(changed > 0)
+    mc_db::replica_projection::settle_fact(tx, fact, false)
 }
 
 /// Memory `local` is gone or holds another fact now: the facts of the

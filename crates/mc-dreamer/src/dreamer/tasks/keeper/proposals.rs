@@ -409,6 +409,7 @@ pub fn keep(
     policy: &Policy<'_>,
     access: Access<'_>,
 ) -> Result<String, String> {
+    let agent_named = mc_db::shared_changes::name_agent(&tx).map_err(display)?;
     // Declining a proposal only takes it away, so it works also after a change
     // of the pack that left the memory's category out.
     let row = match number {
@@ -460,7 +461,7 @@ pub fn keep(
     )?;
     finalize::write_kept(&tx, &row, next, policy.now)?;
     merges.reopen(&tx, number).map_err(display)?;
-    tx.commit().map_err(display)?;
+    mc_db::shared_changes::commit_agent(tx, agent_named).map_err(display)?;
     Ok(match number {
         Some(number) => format!("Declined proposal {number}; kept memory [ID: {memory}]."),
         None => format!("Kept memory [ID: {memory}]."),
@@ -478,6 +479,7 @@ pub fn accept(
     policy: &Policy<'_>,
     access: Access<'_>,
 ) -> Result<String, String> {
+    let agent_named = mc_db::shared_changes::name_agent(&tx).map_err(display)?;
     // Ask for the memory first: a memory the keeper may not change is refused
     // as such, whatever proposal number the call names.
     eligible(&tx, project, memory, policy.now, access)?;
@@ -490,7 +492,7 @@ pub fn accept(
         .map_err(|blocked| blocked.error())?;
     if let Some(outdated) = checked.outdated(policy) {
         supersede(&tx, &p, outdated)?;
-        tx.commit().map_err(display)?;
+        mc_db::shared_changes::commit_agent(tx, agent_named).map_err(display)?;
         let reason = match outdated {
             Outdated::WatchedFile => "a watched file changed or is missing",
             Outdated::EndDate => "until_date has already passed",
@@ -587,7 +589,7 @@ pub fn accept(
     if let Some(siblings) = siblings {
         siblings.reopen(&tx, Some(number)).map_err(display)?;
     }
-    tx.commit().map_err(display)?;
+    mc_db::shared_changes::commit_agent(tx, agent_named).map_err(display)?;
     let edit = if edited { " with edited text" } else { "" };
     Ok(format!(
         "Accepted proposal {number}{edit} for memory [ID: {memory}]."

@@ -482,8 +482,9 @@ fn call_on(
                         );
                     }
                     let tx = begin.immediate(conn)?;
+                    let named = mc_db::shared_changes::name_agent(&tx)?;
                     memory_writes::observe(&tx, who, category, content, ordinal)?;
-                    tx.commit()?;
+                    mc_db::shared_changes::commit_agent(tx, named)?;
                     // The apps' global page counts the review's pending
                     // observations, so its reload hint covers this one.
                     Ok(Reply {

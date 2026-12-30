@@ -58,7 +58,7 @@ fn freeze(v: &Version) -> rusqlite::Result<Vec<u8>> {
     Ok(blob)
 }
 
-pub(super) fn state_and_change(conn: &Connection) -> rusqlite::Result<(State, u64)> {
+pub(crate) fn state_and_change(conn: &Connection) -> rusqlite::Result<(State, u64)> {
     Ok(conn
         .prepare_cached(STATE)?
         .query_row([], |r| {
@@ -80,7 +80,7 @@ pub(super) fn save_state(conn: &Connection, state: &State, change: u64) -> rusql
     Ok(())
 }
 
-pub(super) fn save_change(conn: &Connection, change: u64) -> rusqlite::Result<()> {
+pub(crate) fn save_change(conn: &Connection, change: u64) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO shared_state(singleton, change_counter) VALUES (1, ?1)
          ON CONFLICT(singleton) DO UPDATE SET change_counter = excluded.change_counter",
@@ -108,35 +108,35 @@ fn credit(credit: &Option<Credit>) -> (Option<i64>, Option<&str>) {
     }
 }
 
-fn get_version(
+pub(super) fn checked_version(
     r: &rusqlite::Row<'_>,
     key: usize,
     body: usize,
-) -> rusqlite::Result<Option<Version>> {
+) -> rusqlite::Result<Option<(Version, usize)>> {
     if let Some(rank) = r.get::<_, Option<[u8; 64]>>(key)? {
-        let (version, _) = version(blob(r, body)?)?;
+        let (version, size) = version(blob(r, body)?)?;
         if version.rank() != Rank::from_sortable(rank) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        Ok(Some(version))
+        Ok(Some((version, size)))
     } else {
         Ok(None)
     }
 }
 
-pub(super) fn get_row(conn: &Connection, id: &str) -> rusqlite::Result<Row> {
+pub(crate) fn get_row(conn: &Connection, id: &str) -> rusqlite::Result<Row> {
     Ok(conn.prepare_cached(
         "SELECT shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed
          FROM shared_rows WHERE id = ?1",
     )?.query_row([id], |r| Ok(Row {
-        shared: get_version(r, 0, 1)?,
+        shared: checked_version(r, 0, 1)?.map(|(version, _)| version),
         credit: read_credit(r, 2, 3)?,
-        private: get_version(r, 4, 5)?,
+        private: checked_version(r, 4, 5)?.map(|(version, _)| version),
         changed_at: unsigned(r.get(6)?),
     })).optional()?.unwrap_or_default())
 }
 
-pub(super) fn write_row(
+pub(crate) fn write_row(
     conn: &Connection,
     id: &str,
     before: &Row,

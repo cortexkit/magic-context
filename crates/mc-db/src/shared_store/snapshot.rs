@@ -4,7 +4,8 @@ use mc_share::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-use super::{records, seek, CARRIED_COLUMNS};
+use super::{records, seek, unavailable, CARRIED_COLUMNS};
+use crate::shared_changes::{self, ProjectEligibility};
 
 /// A pinned WAL read cut. Each call steps the indexed cursor only far enough
 /// to fill the next part; dropping this object drops the transaction.
@@ -15,22 +16,32 @@ pub struct SqliteSnapshot<'a> {
     carried_after: Option<String>,
     rows_done: bool,
     carried_done: bool,
+    active: bool,
+    fleet: Option<&'a ProjectEligibility>,
 }
 
 impl<'a> SqliteSnapshot<'a> {
-    pub(super) fn new(conn: &'a mut Connection) -> Result<Self, Unavailable> {
-        Self::begin(conn).map_err(|_| Unavailable)
-    }
-
-    fn begin(conn: &'a mut Connection) -> rusqlite::Result<Self> {
-        let tx = conn.transaction()?;
+    pub(super) fn new(
+        conn: &'a mut Connection,
+        fleet: Option<&'a ProjectEligibility>,
+    ) -> Result<Self, Unavailable> {
+        let tx = conn.transaction().map_err(unavailable)?;
         // BEGIN is deferred; the first SELECT pins the cut immediately,
         // even on an empty store and before anyone asks for the first part.
-        let (state, change) = records::state_and_change(&tx)?;
+        // A writer may have committed between draining the queue and opening
+        // this reader. Refuse that cut, rather than upload stale shared rows.
+        if shared_changes::has_notes(&tx).map_err(unavailable)? {
+            return Err(Unavailable);
+        }
+        let active = shared_changes::installed(&tx).map_err(unavailable)?;
+        let (state, change) = records::state_and_change(&tx).map_err(unavailable)?;
         let settled = tx
-            .prepare_cached("SELECT digest FROM shared_receipts ORDER BY sequence")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .prepare_cached("SELECT digest FROM shared_receipts ORDER BY sequence")
+            .map_err(unavailable)?
+            .query_map([], |r| r.get(0))
+            .map_err(unavailable)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(unavailable)?;
         Ok(Self {
             tx,
             metadata: Snapshot {
@@ -42,6 +53,8 @@ impl<'a> SqliteSnapshot<'a> {
             carried_after: None,
             rows_done: false,
             carried_done: false,
+            active,
+            fleet,
         })
     }
 
@@ -49,7 +62,7 @@ impl<'a> SqliteSnapshot<'a> {
         let mut part = Part::default();
         if !self.rows_done {
             let fence = seek("id", self.row_after.as_deref());
-            let sql = format!("SELECT id, shared_body FROM shared_rows WHERE shared_rank IS NOT NULL AND {fence} ORDER BY id");
+            let sql = format!("SELECT id, shared_rank, shared_body FROM shared_rows WHERE shared_rank IS NOT NULL AND {fence} ORDER BY id");
             let mut statement = self.tx.prepare_cached(&sql)?;
             let mut rows = statement.query([self.row_after.as_deref().unwrap_or("")])?;
             let mut len = 0;
@@ -58,7 +71,12 @@ impl<'a> SqliteSnapshot<'a> {
                     self.rows_done = true;
                     break;
                 };
-                let (version, size) = records::version(records::blob(row, 1)?)?;
+                let (version, size) =
+                    records::checked_version(row, 1, 2)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                if self.active && !shared_changes::may_leave(&self.tx, &version, self.fleet) {
+                    self.row_after = Some(row.get(0)?);
+                    continue;
+                }
                 if !part.versions.is_empty() && len + size > TARGET_PART {
                     break;
                 }
@@ -99,6 +117,6 @@ impl SnapshotReader for SqliteSnapshot<'_> {
     }
 
     fn next_part(&mut self) -> Result<Option<Part>, Unavailable> {
-        self.part().map_err(|_| Unavailable)
+        self.part().map_err(unavailable)
     }
 }

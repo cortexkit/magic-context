@@ -187,7 +187,12 @@ fn actor_prefix_and_lease_win_before_ordinary_edits() {
     let old = rank(base, night(older), t + 50_000, 0);
     let new = rank(base, night(newer), t, 0);
     assert!(old < new);
-    assert!(new.advance(night(older), t + 100_000, entropy(0)).is_none());
+    let built_on_new = rank(new, night(older), t + 100_000, 0);
+    assert!(built_on_new > new);
+    assert_eq!(
+        (built_on_new.lease_created, built_on_new.lease_number),
+        (newer.created, newer.number)
+    );
     assert!(rank(old, Change::Move, t, 0) > new);
     assert!(Rank::DELETED > human_b);
     assert!(Rank::DELETED
@@ -218,7 +223,6 @@ fn a_move_resets_the_lease_and_a_nightly_commit_checks_its_exact_read_rank() {
     let moved = rank(first, Change::Move, time, 0);
     assert!(moved > first);
     assert_eq!((moved.lease_created, moved.lease_number), (0, 0));
-    assert!(!moved.lease_too_old(moved.moves, new));
     let late = rank(
         moved,
         Change::Nightly {

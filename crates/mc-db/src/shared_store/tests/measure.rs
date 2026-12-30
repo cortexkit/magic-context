@@ -22,6 +22,104 @@ const ROWS: u64 = 63_000;
 const LOGGED: u64 = 40_000;
 const FILE: &str = "benchmark-file";
 
+#[test]
+#[ignore = "manual real-table write lock and capture measurement"]
+fn measure_shared_memory_projection() {
+    use crate::{memory_writes::now_ms, shared_changes};
+    use mc_share::{Change, Entropy};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = fresh(&database(&dir))
+        .with_project_eligibility(|_, _| Ok(true))
+        .with_winner_hook(super::super::TableProjection::new("measure".into()));
+    store.db.with_connection(|conn| {
+        conn.execute_batch("INSERT INTO replica_applying(applying) VALUES (1);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 63000)
+         INSERT INTO memories(id,global_id,level,owner_id,category,origin_category,content,normalized_hash,
+           first_seen_at,last_seen_at,created_at,updated_at,status)
+          SELECT i, 'r.' || printf('%032x', i), 'project', 'p', 'architecture','ARCHITECTURE',
+          'Project rule ' || i || ': ' || substr(hex(randomblob(700)),1,1400), 'h' || i, 1,1,1,1,'active' FROM n;
+         DELETE FROM replica_applying;").unwrap();
+        let mut time_capture = |enable| {
+            let tx = conn.transaction().unwrap();
+            if enable { shared_changes::install(&tx).unwrap(); }
+            let start = Instant::now();
+            assert_eq!(tx.execute("UPDATE memories SET importance = 65 WHERE id <= 10000", []).unwrap(), 10_000);
+            let work = start.elapsed();
+            tx.rollback().unwrap();
+            work
+        };
+        let (mut legacy, mut both) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            legacy.push(time_capture(false));
+            both.push(time_capture(true));
+        }
+        legacy.sort();
+        both.sort();
+        println!("10k capture median: legacy {:?}; legacy and shared {:?}; ratio {:.2}", legacy[2], both[2], both[2].as_secs_f64() / legacy[2].as_secs_f64());
+        let tx = conn.transaction().unwrap();
+        shared_changes::install(&tx).unwrap();
+        tx.execute("UPDATE memories SET importance = 62 WHERE id <= 200", []).unwrap();
+        tx.commit().unwrap();
+    });
+    store.maximum_write.set(Some(WriteSample::default()));
+    assert_eq!(store.settle_local(200).unwrap(), 200);
+    println!("settling 200: {}", max_write(&store));
+    let versions = store
+        .pending(200)
+        .unwrap()
+        .into_iter()
+        .map(|version| {
+            let mc_share::Content::Body { mut fields } = version.content().clone() else {
+                unreachable!()
+            };
+            fields.insert("importance".into(), json!(75));
+            let rank = version
+                .rank()
+                .advance(
+                    Change::Agent,
+                    now_ms(),
+                    Entropy {
+                        actor: 8,
+                        last: 9,
+                        tie: 10,
+                    },
+                )
+                .unwrap();
+            version.edit_body(rank, fields).unwrap()
+        })
+        .collect();
+    store.maximum_write.set(Some(WriteSample::default()));
+    store
+        .apply(Update::Merge {
+            source: None,
+            versions,
+            carried: vec![],
+        })
+        .unwrap();
+    println!("applying 200 winners: {}", max_write(&store));
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        crate::replica_writer::name_writer(&tx, "dreamer", Some(10), &[("dreamer.p".into(), 22)])
+            .unwrap();
+        tx.execute("UPDATE memories SET importance = 90 WHERE id <= 2000", [])
+            .unwrap();
+        crate::replica_writer::unname_writer(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    let start = Instant::now();
+    store.maximum_write.set(Some(WriteSample::default()));
+    for _ in 0..10 {
+        assert_eq!(store.settle_local(200).unwrap(), 200);
+    }
+    println!(
+        "first settlement after 2k nightly edits: ten transactions over {:?}; max lock {}",
+        start.elapsed(),
+        max_write(&store)
+    );
+}
+
 fn max_write(store: &SqliteStore) -> String {
     let sample = store.maximum_write.get().unwrap();
     format!(

@@ -480,6 +480,29 @@ fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
     for (key, old_id) in keys {
         purge_journal_text(tx, &key, id, old_id)?;
     }
+    let mut quiet = false;
+    if crate::shared_changes::installed(tx)?
+        && !tx
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM replica_applying)")?
+            .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        let global: Option<String> = tx
+            .prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if let Some(global) = global {
+            // The row's tombstone is a local change, but making its links
+            // invisible here must not mint versions of the other rows.
+            tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;
+            crate::shared_store::hide_target(tx, id, &global)?;
+            tx.prepare_cached(
+                "DELETE FROM replica_pending_links WHERE kind = 'memory' AND local_id = ?1",
+            )?
+            .execute([id])?;
+            quiet = true;
+        }
+    }
     for sql in [
         "DELETE FROM memory_history WHERE memory_id = ?1",
         "DELETE FROM memory_embeddings WHERE memory_id = ?1",
@@ -499,6 +522,9 @@ fn purge(tx: &Transaction, id: i64) -> rusqlite::Result<()> {
             "DELETE FROM memory_verifications WHERE memory_id = ?1",
             params![id],
         )?;
+    }
+    if quiet {
+        tx.execute("DELETE FROM replica_applying", [])?;
     }
     tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
     Ok(())
@@ -1372,9 +1398,12 @@ pub fn promote(
         WRITER,
         None,
     )?;
+    let shared = crate::shared_changes::installed(&tx)?;
     tx.execute(
-        "UPDATE memory_observations SET consumed_at = ?2 WHERE id = ?1",
-        params![observation.id, now_ms()],
+        "UPDATE memory_observations SET consumed_at = ?2,
+          revision = CASE WHEN ?3 THEN (((revision >> 16) + 1) << 16) | MIN((revision & 65535) + 1, 65535)
+                     ELSE revision END WHERE id = ?1",
+        params![observation.id, now_ms(), shared],
     )?;
     let after = snapshot(&tx, memory.id)?;
     record(
@@ -1396,11 +1425,14 @@ pub fn promote(
 pub fn dismiss_observations(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<usize> {
     let tx = immediate(conn)?;
     let now = now_ms();
+    let shared = crate::shared_changes::installed(&tx)?;
     let mut dismissed = 0;
     for id in ids {
         dismissed += tx.execute(
-            "UPDATE memory_observations SET consumed_at = ?2 WHERE id = ?1 AND consumed_at IS NULL",
-            params![id, now],
+            "UPDATE memory_observations SET consumed_at = ?2,
+              revision = CASE WHEN ?3 THEN (((revision >> 16) + 1) << 16) | MIN((revision & 65535) + 1, 65535)
+                         ELSE revision END WHERE id = ?1 AND consumed_at IS NULL",
+            params![id, now, shared],
         )?;
     }
     tx.commit()?;

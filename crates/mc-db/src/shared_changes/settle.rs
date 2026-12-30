@@ -1,0 +1,264 @@
+use std::collections::BTreeSet;
+
+use mc_share::{Change, Content, Entropy, Lease, Rank, Version};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+use crate::{
+    replica_projection::{settle_fact, Fact},
+    replica_writer,
+    shared_store::records,
+};
+
+use super::{build_body, may_leave, ProjectEligibility};
+
+struct Note {
+    kind: String,
+    local_id: i64,
+    revision: i64,
+    change: String,
+    actor: Option<String>,
+    lease: Option<Lease>,
+    noted_at: i64,
+    computers: Option<String>,
+}
+
+fn notes(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Note>> {
+    conn.prepare_cached(
+        "SELECT row_kind, local_id, revision, change, actor,
+                               lease_created, lease_number, noted_at, computers
+                          FROM shared_changes WHERE global_id = ?1 ORDER BY sequence",
+    )?
+    .query_map([id], |r| {
+        let created: Option<i64> = r.get(5)?;
+        let number: Option<i64> = r.get(6)?;
+        Ok(Note {
+            kind: r.get(0)?,
+            local_id: r.get(1)?,
+            revision: r.get(2)?,
+            change: r.get(3)?,
+            actor: r.get(4)?,
+            lease: created.zip(number).and_then(|(created, number)| {
+                Some(Lease {
+                    created: u64::try_from(created).ok()?,
+                    number: u64::try_from(number).ok()?,
+                })
+            }),
+            noted_at: r.get(7)?,
+            computers: r.get(8)?,
+        })
+    })?
+    .collect()
+}
+
+fn advance(rank: Rank, note: &Note, now: i64, entropy: Entropy) -> Option<Rank> {
+    let noted_at = if note.noted_at == 0 {
+        now
+    } else {
+        note.noted_at
+    };
+    let moved = note.change == "move";
+    let change = match (note.change.as_str(), note.actor.as_deref(), note.lease) {
+        ("delete", _, _) => Change::Delete,
+        ("remove", _, _) => Change::Removal,
+        (_, Some("person"), _) => Change::Person,
+        (_, Some("agent"), _) => Change::Agent,
+        (_, Some("dreamer"), Some(lease)) if moved => Change::NightlyMove {
+            at_move: rank.moves,
+            lease,
+        },
+        (_, Some("dreamer"), Some(lease)) => Change::Nightly {
+            at_move: rank.moves,
+            lease,
+        },
+        _ => Change::Automatic,
+    };
+    let mut next = rank.advance(change, noted_at, entropy)?;
+    if moved && !matches!(change, Change::NightlyMove { .. }) {
+        next.moves = next.moves.checked_add(1)?;
+        (next.lease_created, next.lease_number) = (0, 0);
+    }
+    Some(next)
+}
+
+pub(crate) fn has_notes(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM shared_changes)")?
+        .query_row([], |r| r.get(0))
+}
+
+/// Settle up to `limit` distinct rows, leaving the rest available to the next
+/// short transaction. Projects without an explicit fleet policy stay private.
+pub fn settle(
+    tx: &Transaction<'_>,
+    now: i64,
+    entropy: impl FnMut() -> rusqlite::Result<Entropy>,
+    limit: usize,
+) -> rusqlite::Result<usize> {
+    settle_with_policy(tx, now, entropy, limit, None)
+}
+
+pub(crate) fn settle_with_policy(
+    tx: &Transaction<'_>,
+    now: i64,
+    mut entropy: impl FnMut() -> rusqlite::Result<Entropy>,
+    limit: usize,
+    fleet: Option<&ProjectEligibility>,
+) -> rusqlite::Result<usize> {
+    // Visit each row in the order of its first pending note. The inner seek
+    // hits the row index, so a large backlog does not require a full sort.
+    let ids = tx
+        .prepare_cached(
+            "SELECT n.global_id FROM shared_changes n
+        WHERE n.sequence = (SELECT first.sequence FROM shared_changes first
+            WHERE first.global_id = n.global_id ORDER BY first.sequence LIMIT 1)
+        ORDER BY n.sequence LIMIT ?1",
+        )?
+        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let (_, mut counter) = records::state_and_change(tx)?;
+    let original_counter = counter;
+    let mut facts = BTreeSet::new();
+    for id in &ids {
+        let notes = notes(tx, id)?;
+        tx.prepare_cached("DELETE FROM shared_changes WHERE global_id = ?1")?
+            .execute([id])?;
+        let last = notes.last().ok_or(rusqlite::Error::InvalidQuery)?;
+        let before = records::get_row(tx, id)?;
+        let previous = before.winner();
+        if last.kind == "memory" {
+            if let Some(Content::Body { fields }) = previous.map(Version::content) {
+                facts.extend(Fact::from_body(fields));
+            }
+        }
+        let mut rank = previous.map(Version::rank).unwrap_or_default();
+        let mut person = None;
+        for note in &notes {
+            if rank == Rank::DELETED {
+                break;
+            }
+            if note.actor.is_none()
+                && person == Some(note.revision)
+                && !matches!(note.change.as_str(), "delete" | "remove")
+            {
+                if note.change == "move" {
+                    rank.moves = rank
+                        .moves
+                        .checked_add(1)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    (rank.lease_created, rank.lease_number) = (0, 0);
+                }
+                continue;
+            }
+            person = (note.actor.as_deref() == Some("person")).then_some(note.revision);
+            rank = advance(rank, note, now, entropy()?).ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+        if rank == Rank::DELETED {
+            let mut row = before.clone();
+            let exported = before
+                .shared
+                .as_ref()
+                .is_some_and(|version| may_leave(tx, version, fleet));
+            row.local(Version::deleted(id.clone()), exported);
+            counter = records::write_row(tx, id, &before, &mut row, counter)?;
+            if last.change != "delete" {
+                tracing::warn!(
+                    global_id = id,
+                    "ck-mc: shared memories: dropping an edit under a deleted row id"
+                );
+                counter = reidentify(tx, last, id, counter, now, entropy()?, fleet)?;
+            }
+        } else if last.change == "remove" {
+            let computers = serde_json::from_str(
+                last.computers
+                    .as_deref()
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let version = Version::new(
+                id.clone(),
+                rank,
+                Content::Removed {
+                    computers,
+                    extra: Default::default(),
+                },
+            )
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+            let mut row = before.clone();
+            let export = before
+                .shared
+                .as_ref()
+                .is_some_and(|prior| may_leave(tx, prior, fleet))
+                && may_leave(tx, &version, fleet);
+            row.local(version, export);
+            counter = records::write_row(tx, id, &before, &mut row, counter)?;
+        } else if let Some(fields) = build_body(tx, &last.kind, last.local_id, previous)? {
+            if last.kind == "memory" {
+                facts.extend(Fact::from_body(&fields));
+            }
+            let version = match previous {
+                Some(old) => old.edit_body(rank, fields),
+                None => Version::new(id.clone(), rank, Content::Body { fields }),
+            }
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+            let mut row = before.clone();
+            let export = may_leave(tx, &version, fleet);
+            row.local(version, export);
+            counter = records::write_row(tx, id, &before, &mut row, counter)?;
+        }
+    }
+    if counter != original_counter {
+        records::save_change(tx, counter)?;
+    }
+    if !facts.is_empty() {
+        tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;
+        for fact in facts {
+            settle_fact(tx, &fact, true)?;
+        }
+        tx.execute("DELETE FROM replica_applying", [])?;
+    }
+    Ok(ids.len())
+}
+
+fn reidentify(
+    tx: &Transaction<'_>,
+    note: &Note,
+    old_id: &str,
+    counter: u64,
+    now: i64,
+    entropy: Entropy,
+    fleet: Option<&ProjectEligibility>,
+) -> rusqlite::Result<u64> {
+    let table = replica_writer::table(&note.kind);
+    let sql = format!(
+        "UPDATE {} SET global_id = 'r.' || lower(hex(randomblob(16)))
+                     WHERE id = ?1 AND global_id = ?2 RETURNING global_id",
+        table.name
+    );
+    let Some(id) = tx
+        .prepare_cached(&sql)?
+        .query_row(params![note.local_id, old_id], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(counter);
+    };
+    tx.prepare_cached("UPDATE replica_ids SET local_id = NULL WHERE global_id = ?1")?
+        .execute([old_id])?;
+    tx.prepare_cached("INSERT INTO replica_ids(kind, global_id, local_id) VALUES (?1, ?2, ?3)")?
+        .execute(params![note.kind, id, note.local_id])?;
+    let fields =
+        build_body(tx, &note.kind, note.local_id, None)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let rank = Rank::default()
+        .advance(Change::Automatic, now, entropy)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let version = Version::new(id.clone(), rank, Content::Body { fields })
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let before = records::get_row(tx, &id)?;
+    let mut row = before.clone();
+    let export = may_leave(tx, &version, fleet);
+    row.local(version, export);
+    records::write_row(tx, &id, &before, &mut row, counter)
+}

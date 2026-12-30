@@ -177,11 +177,10 @@ fn health_is_counted_without_opening_and_over_limit_blocks_a_full_set() {
 
 #[test]
 fn only_owned_rows_in_the_fleet_may_leave() {
-    let keys = Keys::new([1]);
     let row = body("x", Rank::default(), "allowed only in fleet", &[]);
-    assert!(!run(crate::may_leave(&keys, &row, false, true)).unwrap());
-    assert!(!run(crate::may_leave(&keys, &row, true, false)).unwrap());
-    assert!(run(crate::may_leave(&keys, &row, true, true)).unwrap());
+    assert!(!crate::may_leave(&row, false, true).unwrap());
+    assert!(!crate::may_leave(&row, true, false).unwrap());
+    assert!(crate::may_leave(&row, true, true).unwrap());
 }
 
 #[test]

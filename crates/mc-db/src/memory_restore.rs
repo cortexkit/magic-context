@@ -104,6 +104,7 @@ pub fn restore(
     reader: &crate::memory_profile::visibility::Reader,
 ) -> Result<(), String> {
     let store = |error: rusqlite::Error| error.to_string();
+    let agent_named = crate::shared_changes::name_agent(&tx).map_err(store)?;
     let refuse = |reason: &str| format!("Error: Cannot restore memory [ID: {id}]: {reason}.");
     let memory = super::get_agent_memory(&tx, id, reader)
         .map_err(store)?
@@ -209,7 +210,7 @@ pub fn restore(
         params![key, history_json(&decision)],
     )
     .map_err(store)?;
-    tx.commit().map_err(store)
+    crate::shared_changes::commit_agent(tx, agent_named).map_err(store)
 }
 
 #[cfg(any(test, feature = "test-support"))]

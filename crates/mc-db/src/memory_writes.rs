@@ -911,6 +911,7 @@ pub fn save_in_as(
     content: &str,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> rusqlite::Result<Receipt> {
+    let named = crate::shared_changes::name_agent(&tx)?;
     let key = decision_key();
     let workspace = (level == SaveLevel::Workspace)
         .then(|| who.workspace())
@@ -959,7 +960,7 @@ pub fn save_in_as(
             },
             None => {
                 let receipt = pending(&tx, "no_workspace", None)?;
-                tx.commit()?;
+                crate::shared_changes::commit_agent(tx, named)?;
                 return Ok(receipt);
             }
         },
@@ -970,7 +971,7 @@ pub fn save_in_as(
         .is_some_and(|memory| memory.status == "archived")
     {
         let receipt = pending(&tx, "archived_match", matched.map(|memory| memory.id))?;
-        tx.commit()?;
+        crate::shared_changes::commit_agent(tx, named)?;
         return Ok(receipt);
     }
     if matched.is_none() {
@@ -978,7 +979,7 @@ pub fn save_in_as(
             cross_category_match(&tx, &owner, &category_id, &hash, content, reader)?
         {
             let receipt = pending(&tx, "cross_category_match", Some(cross))?;
-            tx.commit()?;
+            crate::shared_changes::commit_agent(tx, named)?;
             return Ok(receipt);
         }
     }
@@ -1063,7 +1064,7 @@ pub fn save_in_as(
             params![key, history_json(&decision)],
         )?;
     }
-    tx.commit()?;
+    crate::shared_changes::commit_agent(tx, named)?;
     Ok(Receipt {
         applied: true,
         reason: reason.to_owned(),
@@ -1180,6 +1181,7 @@ pub fn mutate_in(
     change: &Change,
     reader: Option<&crate::memory_profile::visibility::Reader>,
 ) -> Result<Receipt, MutationError> {
+    let agent_named = crate::shared_changes::name_agent(&tx)?;
     let Change {
         operation,
         targets,
@@ -1201,7 +1203,7 @@ pub fn mutate_in(
             ),
             false,
         )?;
-        tx.commit()?;
+        crate::shared_changes::commit_agent(tx, agent_named)?;
         Err(MutationError::Refused(Refused::Pending(reason.to_owned())))
     };
     let distinct: std::collections::HashSet<i64> = targets.iter().map(|(id, _)| *id).collect();
@@ -1468,7 +1470,7 @@ pub fn mutate_in(
         "UPDATE memory_journal SET before_json = ?2, after_json = ?2 WHERE decision_key = ?1",
         params![key, history],
     )?;
-    tx.commit()?;
+    crate::shared_changes::commit_agent(tx, agent_named)?;
     Ok(Receipt {
         applied: true,
         reason: operation.name().to_owned(),

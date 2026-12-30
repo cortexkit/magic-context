@@ -163,16 +163,10 @@ impl Rank {
         tie: u64::MAX,
     };
 
-    /// A run cannot borrow the newer lease already recorded at the same move
-    /// generation. This check is made before stamping its change.
-    pub fn lease_too_old(self, at_move: u64, lease: Lease) -> bool {
-        self.moves == at_move
-            && (lease.created, lease.number) < (self.lease_created, self.lease_number)
-    }
-
     /// Raise the event's fields while preserving the priority it built on.
-    /// None means no change may be made: a delete is final, an older lease is
-    /// fenced out, or the input rank has exhausted a numeric field.
+    /// A nightly edit that read this version may build on its lease, even
+    /// after a hub restore reuses lower lease numbers. None means the row was
+    /// deleted, moved since the read, or exhausted a numeric field.
     pub fn advance(mut self, change: Change, clock_ms: i64, entropy: Entropy) -> Option<Self> {
         if change == Change::Delete {
             return Some(Self::DELETED);
@@ -188,14 +182,14 @@ impl Rank {
                 (self.lease_created, self.lease_number) = (0, 0);
             }
             Change::NightlyMove { at_move, lease } => {
-                if self.moves != at_move || self.lease_too_old(at_move, lease) {
+                if self.moves != at_move {
                     return None;
                 }
                 self.moves = self.moves.checked_add(1)?;
                 (self.lease_created, self.lease_number) = (lease.created, lease.number);
             }
             Change::Nightly { at_move, lease } => {
-                if self.moves != at_move || self.lease_too_old(at_move, lease) {
+                if self.moves != at_move {
                     return None;
                 }
                 (self.lease_created, self.lease_number) =

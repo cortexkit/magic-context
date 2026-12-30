@@ -309,10 +309,16 @@ impl Engine {
                     let Some(epoch) = newest else {
                         return Ok(Activity::Blocked);
                     };
-                    Some(
-                        make_flight(seal, epoch, id(rt), store.pending(wire::MESSAGE_ROWS)?)
-                            .await?,
-                    )
+                    match make_flight(seal, epoch, id(rt), store.pending(wire::MESSAGE_ROWS)?)
+                        .await?
+                    {
+                        FlightAttempt::Ready(flight) => Some(flight),
+                        FlightAttempt::Oversize { id, rank } => {
+                            store.apply(Update::HoldOversize { id, rank })?;
+                            return Ok(Activity::Progress);
+                        }
+                        FlightAttempt::Empty => None,
+                    }
                 } else {
                     None
                 };
@@ -371,31 +377,45 @@ impl Engine {
     }
 }
 
+enum FlightAttempt {
+    Ready(Flight),
+    Oversize { id: String, rank: crate::Rank },
+    Empty,
+}
+
 async fn make_flight(
     seal: &impl Seal,
     epoch: u64,
     id: String,
     mut rows: Vec<Version>,
-) -> Result<Flight, Interrupted> {
+) -> Result<FlightAttempt, Interrupted> {
+    if rows.is_empty() {
+        return Ok(FlightAttempt::Empty);
+    }
     loop {
         match wire::encode_message(seal, epoch, &rows).await {
             Ok(bytes) => {
-                return Ok(Flight {
+                return Ok(FlightAttempt::Ready(Flight {
                     id,
                     bytes,
                     number: None,
-                })
+                }))
             }
             Err(wire::Error::TooLarge) if rows.len() > 1 => rows.truncate(rows.len() / 2),
+            Err(wire::Error::TooLarge) => {
+                return Ok(FlightAttempt::Oversize {
+                    id: rows[0].id().to_owned(),
+                    rank: rows[0].rank(),
+                })
+            }
             Err(_) => return Err(Interrupted::Retry),
         }
     }
 }
 
-/// Evaluate the export policy when freezing or changing the placement of a
-/// version. Both publishing paths subsequently use only the shared slots.
-pub async fn may_leave(
-    seal: &impl Seal,
+/// Evaluate export eligibility without asking a vault to seal a message. The
+/// bound includes the widest possible epoch and the contract's sealing growth.
+pub fn may_leave(
     version: &Version,
     has_owner: bool,
     project_in_fleet: bool,
@@ -403,12 +423,7 @@ pub async fn may_leave(
     if !has_owner || !project_in_fleet {
         return Ok(false);
     }
-    let epoch = seal.newest_key().ok_or(wire::Error::MissingKey)?;
-    match wire::encode_message(seal, epoch, std::slice::from_ref(version)).await {
-        Ok(_) => Ok(true),
-        Err(wire::Error::TooLarge) => Ok(false),
-        Err(error) => Err(error),
-    }
+    wire::singleton_fits(version)
 }
 
 fn id(rt: &mut impl Runtime) -> String {

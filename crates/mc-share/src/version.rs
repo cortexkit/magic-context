@@ -108,6 +108,18 @@ impl Version {
         &self.content
     }
 
+    /// Advance a locally edited body without discarding fields in the version
+    /// envelope or rank that this build does not interpret.
+    pub fn edit_body(&self, rank: Rank, fields: Map<String, Value>) -> Option<Self> {
+        if rank <= self.rank() || rank == Rank::DELETED {
+            return None;
+        }
+        let mut next = self.clone();
+        next.rank.value = rank;
+        next.content = Content::Body { fields };
+        Some(next)
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.content.is_deleted() == (self.rank() == Rank::DELETED)
     }

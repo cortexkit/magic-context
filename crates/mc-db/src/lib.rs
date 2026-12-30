@@ -37,10 +37,12 @@ pub mod memory_writes;
 pub mod metadata_keys;
 pub mod moved_numbers;
 pub mod preset;
+pub mod replica_projection;
 pub mod replica_writer;
 pub mod restored_notices;
 pub mod schema_compat;
 pub mod search_gaps;
+pub mod shared_changes;
 pub mod shared_store;
 pub mod spend_restrictions;
 #[cfg(any(test, feature = "test-support"))]

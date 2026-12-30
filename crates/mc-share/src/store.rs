@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     wire::{Carried, FileRef, Part, Position, TARGET_PART},
-    Version,
+    Rank, Version,
 };
 
 /// A durable observation of a shared version on the hub.
@@ -34,6 +34,20 @@ pub struct Row {
 }
 
 impl Row {
+    /// Keep a version locally when the sealer could not publish it. Do not
+    /// retract a different shared version or discard a newer private edit.
+    pub fn hold_oversize(&mut self, rank: Rank) -> bool {
+        if self.shared.as_ref().map(Version::rank) != Some(rank) {
+            return false;
+        }
+        let held = self.shared.take();
+        if self.private.as_ref().is_none_or(|v| v.rank() < rank) {
+            self.private = held;
+        }
+        self.credit = None;
+        true
+    }
+
     /// The version to project to the local tables, regardless of permission
     /// to share it. A reviewed removal hides only the listed computers' copies.
     pub fn winner(&self) -> Option<&Version> {
@@ -220,6 +234,9 @@ pub struct CarriedTotals {
 /// A transaction marrying cursor progress or file credit to the data it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
+    /// The sealer exceeded the byte limit for one version. Keep the matching
+    /// version local rather than blocking the rest of the pending queue.
+    HoldOversize { id: String, rank: Rank },
     /// Update only replication metadata, without touching any rows.
     State(State),
     /// Save a new cursor and discard witnesses whose numbering is no longer trusted.
@@ -653,6 +670,14 @@ impl Store for MemoryStore {
                         .filter(|row| row.changed_at <= change && row.shared.is_some())
                     {
                         row.credit = Some(Credit::File(file.clone()));
+                    }
+                }
+            }
+            Update::HoldOversize { id, rank } => {
+                if let Some(row) = self.rows.get_mut(&id) {
+                    if row.hold_oversize(rank) {
+                        self.change += 1;
+                        row.changed_at = self.change;
                     }
                 }
             }

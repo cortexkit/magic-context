@@ -32,14 +32,15 @@ pub fn columns(
         table.replicated.join(", "),
         table.name
     );
-    conn.query_row(&sql, [id], |row| {
-        let mut map = Map::new();
-        for (index, column) in table.replicated.iter().enumerate() {
-            map.insert((*column).to_owned(), to_json(row.get::<_, Sql>(index)?));
-        }
-        Ok(map)
-    })
-    .optional()
+    conn.prepare_cached(&sql)?
+        .query_row([id], |row| {
+            let mut map = Map::new();
+            for (index, column) in table.replicated.iter().enumerate() {
+                map.insert((*column).to_owned(), to_json(row.get::<_, Sql>(index)?));
+            }
+            Ok(map)
+        })
+        .optional()
 }
 
 fn to_json(value: Sql) -> Value {
@@ -170,7 +171,9 @@ pub fn read(
     store_id: &str,
     id: i64,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
-    let mut snapshot = read_with_links(conn, kind, id, |local| link_target(conn, store_id, local))?;
+    let mut snapshot = read_with_links(conn, kind, id, false, |local| {
+        link_target(conn, store_id, local)
+    })?;
     if let Some(fields) = snapshot.as_mut().filter(|_| kind == MEMORIES.kind) {
         if fields.get("status").and_then(Value::as_str) == Some("archived") {
             let status = crate::memory_writes::person::restored_status(conn, id)?;
@@ -197,7 +200,7 @@ pub fn read_for_removal(
     id: i64,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
     let mut unresolved = false;
-    let snapshot = read_with_links(conn, kind, id, |local| {
+    let snapshot = read_with_links(conn, kind, id, false, |local| {
         let global = conn
             .query_row(
                 "SELECT global_id FROM memories WHERE id = ?1",
@@ -212,10 +215,11 @@ pub fn read_for_removal(
     Ok(if unresolved { None } else { snapshot })
 }
 
-fn read_with_links(
+pub(crate) fn read_with_links(
     conn: &Connection,
     kind: &str,
     id: i64,
+    conflicts_by_global_id: bool,
     mut link: impl FnMut(i64) -> rusqlite::Result<Option<String>>,
 ) -> rusqlite::Result<Option<Map<String, Value>>> {
     let table = super::table(kind);
@@ -226,11 +230,8 @@ fn read_with_links(
         return Ok(Some(snapshot));
     }
     let own: Option<(Option<String>, Option<i64>)> = conn
-        .query_row(
-            "SELECT status, superseded_by FROM replica_derived WHERE local_id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT status, superseded_by FROM replica_derived WHERE local_id = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((status, superseded_by)) = own {
         snapshot.insert("status".into(), json!(status));
@@ -292,8 +293,13 @@ fn read_with_links(
         ),
         (
             "conflicts",
-            "SELECT left_id, decision_key FROM memory_conflict_links
-              WHERE right_id = ?1 ORDER BY left_id",
+            if conflicts_by_global_id {
+                "SELECT right_id, decision_key FROM memory_conflict_links WHERE left_id = ?1
+                 UNION ALL SELECT left_id, decision_key FROM memory_conflict_links WHERE right_id = ?1"
+            } else {
+                "SELECT left_id, decision_key FROM memory_conflict_links
+                   WHERE right_id = ?1 ORDER BY left_id"
+            },
             "other",
         ),
     ] {
@@ -302,8 +308,16 @@ fn read_with_links(
             .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut carried = Vec::new();
+        let own_global = if conflicts_by_global_id && key == "conflicts" {
+            link(id)?
+        } else {
+            None
+        };
         for (other, decision_key) in links {
             if let Some(global) = link(other)? {
+                if own_global.as_ref().is_some_and(|own| own >= &global) {
+                    continue;
+                }
                 carried.push(json!({end: global, "decision_key": decision_key}));
             }
         }

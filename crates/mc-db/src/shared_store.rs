@@ -1,7 +1,8 @@
 //! SQLite implementation of the small hub's local store.
 
 mod log;
-mod records;
+mod projection;
+pub(crate) mod records;
 mod snapshot;
 
 #[cfg(test)]
@@ -13,17 +14,20 @@ use mc_share::{
     store::{
         CarriedTotals, Credit, MailboxLog, RememberedMessage, State, Store, Unavailable, Update,
     },
-    Rank, Version,
+    Entropy, Rank, Version,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::context_db::{ContextDb, WriteBegin, WriteBeginError};
+use crate::shared_changes::{self, ProjectEligibility};
 
 use self::records::{
     carried, get_row, remember_carried, save_state, settle, state_and_change, write_row,
     CARRIED_COLUMNS,
 };
 pub use self::snapshot::SqliteSnapshot;
+pub(crate) use projection::hide_target;
+pub use projection::TableProjection;
 
 /// Projection of changed winners into local tables. Each id whose visible
 /// winner differs gets one call, from its pre-transaction winner to its final
@@ -31,6 +35,11 @@ pub use self::snapshot::SqliteSnapshot;
 /// have been written, followed by `finish`. A refusal rolls back the update
 /// and all changes the hook made through the supplied transaction.
 pub trait WinnerHook: Send + Sync {
+    /// Begin projection after all version and cursor writes in this batch.
+    fn begin(&self, _tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
     fn changed(
         &self,
         tx: &Transaction<'_>,
@@ -40,6 +49,14 @@ pub trait WinnerHook: Send + Sync {
 
     /// Finish work that needs the completed batch, before the commit.
     fn finish(&self, tx: &Transaction<'_>) -> rusqlite::Result<()>;
+
+    /// The winner's eligibility to share changed without changing its rank.
+    fn placement_changed(&self, _tx: &Transaction<'_>, _version: &Version) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    /// Dispatch reload hints only after projection and cursor progress commit.
+    fn committed(&self, _db: &ContextDb) {}
 }
 
 /// One replica's durable store. The writer is shared with the rest of mc.db;
@@ -48,6 +65,7 @@ pub struct SqliteStore {
     db: Arc<ContextDb>,
     reader: Option<Connection>,
     hook: Option<Box<dyn WinnerHook>>,
+    fleet: Option<Box<ProjectEligibility>>,
     #[cfg(test)]
     cut_before_commit: bool,
     #[cfg(test)]
@@ -69,6 +87,7 @@ impl SqliteStore {
             db,
             reader: None,
             hook: None,
+            fleet: None,
             #[cfg(test)]
             cut_before_commit: false,
             #[cfg(test)]
@@ -85,15 +104,95 @@ impl SqliteStore {
         self
     }
 
+    /// Install the project membership lookup used both when freezing a body
+    /// and immediately before offering a previously shared body to the hub.
+    pub fn with_project_eligibility(
+        mut self,
+        fleet: impl Fn(&Connection, &str) -> rusqlite::Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.fleet = Some(Box::new(fleet));
+        self
+    }
+
+    /// Drain one short batch of transactionally captured local edits.
+    pub fn settle_local(&self, count: usize) -> Result<usize, Unavailable> {
+        self.write(|tx| self.settle_tx(tx, count))
+    }
+
+    fn settle_tx(&self, tx: &Transaction<'_>, count: usize) -> rusqlite::Result<usize> {
+        shared_changes::settle_with_policy(
+            tx,
+            crate::memory_writes::now_ms(),
+            || {
+                tx.prepare_cached("SELECT random(), random(), random()")?
+                    .query_row([], |r| {
+                        Ok(Entropy {
+                            actor: r.get::<_, i64>(0)? as u64,
+                            last: r.get::<_, i64>(1)? as u64,
+                            tie: r.get::<_, i64>(2)? as u64,
+                        })
+                    })
+            },
+            count.min(200),
+            self.fleet.as_deref(),
+        )
+    }
+
+    /// Reconsider one page of private bodies without assigning new ranks.
+    /// Pass the returned id as `after` on the next call until it returns None.
+    pub fn reconsider_private(
+        &self,
+        after: Option<&str>,
+        count: usize,
+    ) -> Result<Option<String>, Unavailable> {
+        self.write(|tx| {
+            let fence = seek("id", after);
+            let sql = format!("SELECT id FROM shared_rows WHERE private_rank IS NOT NULL AND private_rank IS NOT oversize_rank AND {fence} ORDER BY id LIMIT ?2");
+            let ids = tx.prepare_cached(&sql)?
+                .query_map(params![after.unwrap_or(""), limit(count.min(200))], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let Some(last) = ids.last() else { return Ok(None) };
+            let (_, change) = state_and_change(tx)?;
+            let mut next = change;
+            if let Some(hook) = &self.hook { hook.begin(tx)?; }
+            for id in &ids {
+                let before = get_row(tx, id)?;
+                if let Some(version) = &before.private {
+                    // A delete or removal has no owner of its own to authorize. Its
+                    // previously shared body, if any, names its audience.
+                    let placed = match version.content() {
+                        mc_share::Content::Body { .. } => Some(version),
+                        _ => before.shared.as_ref(),
+                    };
+                    let allowed = placed.is_some_and(|body| shared_changes::may_leave(tx, body, self.fleet.as_deref()))
+                        && shared_changes::may_leave(tx, version, self.fleet.as_deref());
+                    if allowed {
+                        let mut row = before.clone();
+                        row.merge(version.clone(), None);
+                        next = write_row(tx, id, &before, &mut row, next)?;
+                        if let Some(hook) = &self.hook {
+                            hook.placement_changed(tx, version)?;
+                        }
+                    }
+                }
+            }
+            if let Some(hook) = &self.hook {
+                hook.finish(tx)?;
+            }
+            if next != change { records::save_change(tx, next)?; }
+            Ok(Some(last.clone()))
+        }).inspect(|last| {
+            if let Some(hook) = self.hook.as_ref().filter(|_| last.is_some()) { hook.committed(&self.db); }
+        })
+    }
+
     fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, Unavailable> {
         #[cfg(test)]
         let start = self.timed_reads.get().map(|_| std::time::Instant::now());
-        let result = self
-            .db
-            .with_connection(|conn| f(conn).map_err(|_| Unavailable));
+        let result = self.db.with_connection(|conn| f(conn).map_err(unavailable));
         #[cfg(test)]
         if let Some(start) = start {
             self.timed_reads
@@ -109,11 +208,11 @@ impl SqliteStore {
         self.db.with_connection(|conn| {
             #[allow(unused_mut)]
             let mut tx = WriteBegin::Try.immediate(conn).map_err(|err| match err {
-                WriteBeginError::Busy(_) | WriteBeginError::Other(_) => Unavailable,
+                WriteBeginError::Busy(err) | WriteBeginError::Other(err) => unavailable(err),
             })?;
             #[cfg(test)]
             let start = self.maximum_write.get().map(|_| std::time::Instant::now());
-            let value = f(&tx).map_err(|_| Unavailable)?;
+            let value = f(&tx).map_err(unavailable)?;
             #[cfg(test)]
             if self.cut_before_commit {
                 // Leave the transaction open for the test to close the actual
@@ -123,7 +222,7 @@ impl SqliteStore {
             }
             #[cfg(test)]
             let work = start.map(|start| start.elapsed());
-            tx.commit().map_err(|_| Unavailable)?;
+            tx.commit().map_err(unavailable)?;
             #[cfg(test)]
             if let Some((start, work)) = start.zip(work) {
                 let total = start.elapsed();
@@ -139,6 +238,39 @@ impl SqliteStore {
             Ok(value)
         })
     }
+}
+
+fn unavailable(error: rusqlite::Error) -> Unavailable {
+    // Error payloads can embed SQL or decoded column values. Only report
+    // the SQLite code or the type of adapter failure, never the payload.
+    use rusqlite::{Error, ErrorCode};
+    match error {
+        Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) =>
+        {
+            tracing::debug!(
+                code = code.extended_code,
+                "ck-mc: shared memories: the database is busy"
+            );
+        }
+        Error::SqliteFailure(code, _) => {
+            tracing::warn!(reason = %code, code = code.extended_code, "ck-mc: shared memories: SQLite refused a store operation");
+        }
+        other => {
+            let reason = match other {
+                Error::FromSqlConversionFailure(..) => "could not decode a value",
+                Error::ToSqlConversionFailure(_) => "could not encode a value",
+                Error::InvalidQuery => "invalid store record or query",
+                Error::QueryReturnedNoRows => "a required record was missing",
+                _ => "invalid SQLite adapter input or output",
+            };
+            tracing::warn!(reason, "ck-mc: shared memories: the store operation failed");
+        }
+    }
+    Unavailable
 }
 
 // SQLite INTEGER is signed. Flipping the sign bit preserves unsigned order
@@ -200,22 +332,20 @@ impl Store for SqliteStore {
     }
 
     fn pending(&mut self, count: usize) -> Result<Vec<Version>, Unavailable> {
-        self.read(|conn| {
-            let sql = format!(
-                "SELECT shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1"
-            );
-            conn.prepare_cached(&sql)?
-                .query_map([limit(count)], |r| {
-                    records::version(records::blob(r, 0)?).map(|v| v.0)
-                })?
-                .collect()
-        })
+        self.pending_versions(count)
     }
 
     fn has_pending(&mut self) -> Result<bool, Unavailable> {
         self.read(|conn| {
             let sql = format!("SELECT EXISTS(SELECT 1 FROM {PENDING_INDEX} WHERE {PENDING})");
             conn.prepare_cached(&sql)?.query_row([], |r| r.get(0))
+        })
+        .and_then(|pending| {
+            if pending {
+                self.pending_versions(1).map(|rows| !rows.is_empty())
+            } else {
+                Ok(false)
+            }
         })
     }
 
@@ -292,15 +422,60 @@ impl Store for SqliteStore {
     }
 
     fn snapshot(&mut self) -> Result<SqliteSnapshot<'_>, Unavailable> {
-        if self.reader.is_none() {
-            self.reader =
-                Some(ContextDb::diagnostics_reader(&self.db.path).map_err(|_| Unavailable)?);
+        if self.read(shared_changes::has_notes)? {
+            self.settle_local(200)?;
         }
-        SqliteSnapshot::new(self.reader.as_mut().expect("reader initialized"))
+        if self.reader.is_none() {
+            self.reader = Some(ContextDb::diagnostics_reader(&self.db.path).map_err(|reason| {
+                tracing::warn!(%reason, "ck-mc: shared memories: could not open the snapshot reader");
+                Unavailable
+            })?);
+        }
+        SqliteSnapshot::new(
+            self.reader.as_mut().expect("reader initialized"),
+            self.fleet.as_deref(),
+        )
     }
 
     fn apply(&mut self, update: Update) -> Result<(), Unavailable> {
-        self.write(|tx| apply(tx, self.hook.as_deref(), update))
+        let applied = self.write(|tx| {
+            self.settle_tx(tx, 200)?;
+            if shared_changes::has_notes(tx)? {
+                // Commit the bounded settling batch, but do not compare a
+                // remote version before all preceding local edits are known.
+                return Ok(false);
+            }
+            apply(tx, self.hook.as_deref(), update)?;
+            Ok(true)
+        })?;
+        if !applied {
+            return Err(Unavailable);
+        }
+        if let Some(hook) = &self.hook {
+            hook.committed(&self.db);
+        }
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    fn pending_versions(&self, count: usize) -> Result<Vec<Version>, Unavailable> {
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let active = shared_changes::installed(&tx)?;
+            let sql = format!("SELECT shared_rank, shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1");
+            let mut statement = tx.prepare_cached(&sql)?;
+            let mut rows = statement.query([if active { -1 } else { limit(count) }])?;
+            let mut versions = Vec::new();
+            while versions.len() < count {
+                let Some(row) = rows.next()? else { break };
+                let (version, _) = records::checked_version(row, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                if !active || shared_changes::may_leave(&tx, &version, self.fleet.as_deref()) {
+                    versions.push(version);
+                }
+            }
+            Ok(versions)
+        })
     }
 }
 
@@ -382,6 +557,7 @@ fn apply(
     update: Update,
 ) -> rusqlite::Result<()> {
     let mut winners = hook.map(|_| WinnerChanges::new());
+    let mut placement = None;
     match update {
         Update::State(state) => save_state(tx, &state, state_and_change(tx)?.1)?,
         Update::Rewind(state) => {
@@ -463,10 +639,27 @@ fn apply(
                 statement.execute(params![digest, file])?;
             }
         }
+        Update::HoldOversize { id, rank } => {
+            let before = get_row(tx, &id)?;
+            let mut row = before.clone();
+            if row.hold_oversize(rank) {
+                placement = row.winner().cloned();
+                let change = write_row(tx, &id, &before, &mut row, state_and_change(tx)?.1)?;
+                records::save_change(tx, change)?;
+                if tx.prepare_cached("UPDATE shared_rows SET oversize_rank = ?2 WHERE id = ?1 AND oversize_rank IS NOT ?2")?
+                    .execute(params![id, rank.to_sortable()])? != 0 {
+                    tracing::warn!(global_id = id, "ck-mc: shared memories: sealed version exceeds the message limit; keeping it private");
+                }
+            }
+        }
     }
     if let Some((hook, changes)) = hook.zip(winners) {
+        hook.begin(tx)?;
         for (_, (old, new)) in changes {
             hook.changed(tx, old.as_ref(), new.as_ref())?;
+        }
+        if let Some(version) = &placement {
+            hook.placement_changed(tx, version)?;
         }
         hook.finish(tx)?;
     }

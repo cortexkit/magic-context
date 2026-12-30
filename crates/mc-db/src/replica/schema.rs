@@ -242,7 +242,7 @@ const UNSENT: &str = "('pending', 'too_large', 'unaddressable', 'raised')";
 const COALESCING: &str = "state <> 'published' AND frozen IS NULL";
 
 /// Milliseconds since the epoch, in SQL any SQLite has.
-const NOW_MS: &str = "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)";
+pub(crate) const NOW_MS: &str = "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)";
 
 /// The capture triggers skip a change while an apply transaction is open on
 /// this connection. Apply inserts the row of `replica_applying` when its
@@ -252,7 +252,7 @@ const NOW_MS: &str = "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS I
 /// because SQLite refuses a main-schema trigger that names a TEMP table, and
 /// reading the TEMP schema through `pragma_table_list` would need
 /// `trusted_schema` on every connection that writes these tables.
-const CAPTURING: &str = "NOT EXISTS (SELECT 1 FROM replica_applying)";
+pub(crate) const CAPTURING: &str = "NOT EXISTS (SELECT 1 FROM replica_applying)";
 
 /// The writer a captured change names: the rows of `replica_writer` a
 /// writer put in its own transaction (the dreamer does), or `fallback`.
@@ -425,7 +425,7 @@ fn raise(table: &Table, id: &str, condition: &str, keeps_text: &str) -> String {
 /// value unchanged changes nothing to send. A memory's `metadata_json` is
 /// compared without the keys that stay on this computer, so a change to
 /// one of those alone sends nothing either.
-fn any_changed(columns: &[&str]) -> String {
+pub(crate) fn any_changed(columns: &[&str]) -> String {
     columns
         .iter()
         .map(|column| match *column {

@@ -14,6 +14,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             credit_file TEXT,
             private_rank BLOB,
             private_body BLOB,
+            oversize_rank BLOB,
             changed INTEGER NOT NULL,
             CHECK ((shared_rank IS NULL) = (shared_body IS NULL)),
             CHECK ((private_rank IS NULL) = (private_body IS NULL)),
@@ -56,7 +57,23 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             bytes INTEGER NOT NULL,
             key_epoch INTEGER,
             PRIMARY KEY (kind, number)
-         ) WITHOUT ROWID;",
+          ) WITHOUT ROWID;
+
+         CREATE TABLE shared_changes (
+            sequence INTEGER PRIMARY KEY,
+            global_id TEXT NOT NULL,
+            row_kind TEXT NOT NULL,
+            local_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            change TEXT NOT NULL,
+            actor TEXT,
+            run_id INTEGER,
+            lease_created INTEGER,
+            lease_number INTEGER,
+            computers TEXT,
+            noted_at INTEGER NOT NULL
+         );
+         CREATE INDEX shared_changes_row ON shared_changes(global_id, sequence);",
     )
 }
 
@@ -70,8 +87,10 @@ pub fn rewind_127_for_tests(path: &std::path::Path) {
         return;
     }
     assert_eq!(super::live_schema_version(&tx).unwrap(), VERSION);
+    crate::shared_changes::remove(&tx).unwrap();
     tx.execute_batch(
-        "DROP TABLE shared_mailbox_log;
+        "DROP TABLE shared_changes;
+         DROP TABLE shared_mailbox_log;
          DROP TABLE shared_carried;
          DROP TABLE shared_receipts;
          DROP TABLE shared_state;
@@ -131,6 +150,7 @@ mod tests {
             "shared_carried",
             "shared_receipts",
             "shared_mailbox_log",
+            "shared_changes",
         ] {
             assert_eq!(
                 conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
