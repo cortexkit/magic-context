@@ -2,6 +2,8 @@
 mod close;
 #[path = "hub/courses.rs"]
 mod courses;
+#[path = "hub/guards.rs"]
+mod guards;
 use mc_share_nats::test_support as support;
 
 use std::time::Duration;
@@ -99,7 +101,9 @@ async fn arrivals_wake_for_mail_and_session_end_across_connections() {
     let second = connect(&mut hub).await;
     assert_ne!(first, second);
     assert_eq!(
-        writer.publish(host.as_str(), "second", b"record").await,
+        hub.session(second)
+            .publish(box_id(0).as_str(), "second", b"record")
+            .await,
         Ok(Published::Accepted(2))
     );
     tokio::time::timeout(PROBE, wakeups.wait_for(|count| *count > ended))
@@ -139,7 +143,17 @@ async fn held_request_cannot_cross_a_restore() {
         server.stop();
         server.replace_data(true);
         server.start().await;
+        let admin = server.admin().await;
+        let mailbox = admin.get_stream(HUB_MEMORY_BOX_STREAM).await.unwrap();
+        let restored = mailbox
+            .get_raw_message(1)
+            .await
+            .expect("the backup must contain the record before the proxy is released");
+        assert_eq!(restored.payload, b"only backup copy".as_slice());
         proxy.cut();
+        // The proxy forwards to the local broker, which has a fresh leaf
+        // now. Keep the gate held until the old sockets are actually gone.
+        until(|| proxy.closes() == 1).await;
         proxy.upstream(Gate::Pass);
     });
     assert_eq!(result, Err(Unavailable::SessionOver));

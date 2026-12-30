@@ -21,7 +21,7 @@ use crate::{
 // JetStream push heartbeats must be at least 100 ms. Its inactivity limit
 // is separate and runs when delivery loses subscription interest; keeping
 // it longer than three beats lets a briefly cut leaf keep its witness.
-const HEARTBEAT: Duration = Duration::from_secs(60);
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(60);
 const INACTIVE_THRESHOLD: Duration = Duration::from_secs(10 * 60);
 const UNREACHABLE: Duration = Duration::from_secs(10 * 60);
 
@@ -100,11 +100,16 @@ pub(crate) async fn check(wire: &Wire, name: &str) -> Result<(), Unavailable> {
     }
 }
 
-pub(crate) async fn monitor(wire: &Wire, mut witness: Witness, arrivals: &watch::Sender<u64>) {
+pub(crate) async fn monitor(
+    wire: &Wire,
+    mut witness: Witness,
+    arrivals: &watch::Sender<u64>,
+    heartbeat: Duration,
+) {
     watch_witness(
         &mut witness.messages,
         arrivals,
-        HEARTBEAT,
+        heartbeat,
         UNREACHABLE,
         || check(wire, &witness.name),
     )
@@ -126,6 +131,7 @@ async fn watch_witness<F: Future<Output = Result<(), Unavailable>>>(
             Err(_) => {}
         }
         let recovering = async {
+            let mut backoff = Duration::from_secs(1);
             loop {
                 tokio::select! {
                     result = probe() => match result {
@@ -135,7 +141,11 @@ async fn watch_witness<F: Future<Output = Result<(), Unavailable>>>(
                     },
                     result = alive(messages, arrivals) => return result,
                 }
-                sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    result = alive(messages, arrivals) => return result,
+                    _ = sleep(backoff) => {},
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         };
         if !timeout(unreachable, recovering).await.unwrap_or(false) {
@@ -164,7 +174,7 @@ async fn alive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use tokio::time::Instant;
 
     #[tokio::test(start_paused = true)]
@@ -196,5 +206,37 @@ mod tests {
                 .contains(&started.elapsed())
         );
         assert_eq!(*arrivals.borrow(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn witness_retries_back_off_but_mail_wakes_the_session_without_waiting() {
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let mut messages = futures_util::stream::poll_fn(|cx| receive.poll_recv(cx));
+        let (arrivals, mut wakeup) = watch::channel(0);
+        let started = Instant::now();
+        let probes = RefCell::new(Vec::new());
+        let monitor = watch_witness(
+            &mut messages,
+            &arrivals,
+            Duration::from_secs(1),
+            UNREACHABLE,
+            || {
+                probes.borrow_mut().push(started.elapsed().as_secs());
+                std::future::ready(Err(Unavailable::NoAnswer))
+            },
+        );
+        tokio::select! {
+            _ = monitor => panic!("the witness ended during a recoverable gap"),
+            _ = async {
+                sleep(Duration::from_secs(96)).await;
+                assert_eq!(*probes.borrow(), [3, 4, 6, 10, 18, 34, 64, 94]);
+                send.send(Message {
+                    subject: "fixture".into(), reply: None, payload: Default::default(),
+                    headers: None, status: None, description: None, length: 0,
+                }).await.unwrap();
+                timeout(Duration::from_millis(100), wakeup.changed()).await.unwrap().unwrap();
+                assert_eq!(*wakeup.borrow(), 1);
+            } => {},
+        }
     }
 }

@@ -76,7 +76,8 @@ impl NatsHub {
 
     /// Subscribe once for wakeups when mail arrives or a session ends.
     /// A change means "look at the hub", not a message count or sequence.
-    /// Bursts may coalesce, and the subscription follows new sessions.
+    /// Your own messages count, too. Bursts may coalesce, and the
+    /// subscription follows new sessions.
     pub fn arrivals(&self) -> watch::Receiver<u64> {
         self.arrivals.subscribe()
     }
@@ -111,6 +112,7 @@ impl Hub for NatsHub {
             self.inbox.clone(),
             self.observer.clone(),
             self.arrivals.clone(),
+            crate::witness::HEARTBEAT,
         )?;
         // Store the stop and completion handles before waiting for the dial.
         // Dropping this connect future must not detach its session thread.
@@ -183,6 +185,7 @@ impl SessionThread {
         inbox: String,
         observer: Arc<dyn Fn(Event) + Send + Sync>,
         arrivals: watch::Sender<u64>,
+        witness_heartbeat: Duration,
     ) -> Result<(Self, oneshot::Receiver<Connection>), Unavailable> {
         let (stop, stopping) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
@@ -237,7 +240,7 @@ impl SessionThread {
                         announced = true;
                         tokio::select! {
                             _ = wire.closed() => {},
-                            _ = crate::witness::monitor(&wire, witness, &arrivals) => {},
+                            _ = crate::witness::monitor(&wire, witness, &arrivals, witness_heartbeat) => {},
                         }
                     };
                     tokio::select! { biased; _ = stopping => {}, _ = serve => {} }
@@ -514,3 +517,6 @@ mod tests {
         assert!(*request.borrow_and_update());
     }
 }
+
+#[cfg(test)]
+mod guards;
