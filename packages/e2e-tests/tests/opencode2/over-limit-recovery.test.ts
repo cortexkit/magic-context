@@ -205,6 +205,7 @@ hostTest("a converted session over its usable window gets a reducing pass and re
 		await turn("record the over-limit reading");
 		const usageDb = new Database(fixture.contextDbPath, { readonly: true });
 		try {
+			usageDb.exec("PRAGMA busy_timeout = 5000");
 			const reading = usageDb.prepare("SELECT last_input_tokens AS tokens FROM session_meta WHERE session_id = ?");
 			await waitForOpenCode2Observation(v2!, "the provider reading to be persisted before restart", () => {
 				const row = reading.get(sessionID) as { tokens: number } | null;
