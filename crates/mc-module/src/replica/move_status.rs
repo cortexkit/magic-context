@@ -13,10 +13,10 @@ use crate::transport::SharedConsumer;
 const OP: &str = "hub.move_status";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct EntorhinalStatus(SharedConsumer);
+pub(crate) struct EntorhinalStatus(SharedConsumer);
 
 impl EntorhinalStatus {
-    pub(super) fn new(consumer: SharedConsumer) -> Self {
+    pub(crate) fn new(consumer: SharedConsumer) -> Self {
         Self(consumer)
     }
 }

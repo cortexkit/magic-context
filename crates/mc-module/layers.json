@@ -46,6 +46,7 @@
     "search_joined_tests": "rest",
     "sealed_pairs_tests": "rest",
     "session": "rest",
+    "sharing_live": "rest",
     "start": "rest",
     "stopped_reply_tests": "rest",
     "store": "rest",

@@ -96,10 +96,10 @@ impl Sharing {
 /// doctor. Record it in the existing key/value table and clear it on the next
 /// different observation. A fresh process has not observed anything yet.
 #[derive(Default)]
-pub(super) struct Recorder(Option<bool>);
+pub(crate) struct Recorder(Option<bool>);
 
 impl Recorder {
-    pub(super) fn observe(&mut self, db: &ContextDb, state: State) {
+    pub(crate) fn observe(&mut self, db: &ContextDb, state: State) {
         let not_set_up = state == State::NotSetUp;
         if self.0 == Some(not_set_up) {
             return;

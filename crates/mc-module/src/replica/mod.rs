@@ -62,7 +62,7 @@ pub(crate) mod join_ids;
 pub(crate) mod join_outbox;
 pub(crate) mod join_status;
 pub mod live;
-mod move_status;
+pub(crate) mod move_status;
 pub mod nats;
 pub mod publish;
 pub(crate) mod removal;

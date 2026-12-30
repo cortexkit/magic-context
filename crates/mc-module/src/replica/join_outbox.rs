@@ -9,7 +9,7 @@ use super::{publish, wire};
 use crate::replica::{join_history::FinishedJoin, join_status::Kind};
 
 #[derive(Default)]
-pub(super) struct OldProjects {
+pub(crate) struct OldProjects {
     ids: BTreeSet<String>,
     json: String,
     /// The joins the ids were found in, so a later check can add the joins

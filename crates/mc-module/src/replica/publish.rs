@@ -125,8 +125,18 @@ fn claim_stands(
     match project {
         None => Ok(false),
         Some(None) => Ok(true),
-        Some(Some(project)) => Ok(!listed.with_recorded(conn)?.contains(&project)),
+        Some(Some(project)) => project_may_share(conn, listed, &project),
     }
+}
+
+/// A retired project address or one marked local never admits a new send.
+pub(crate) fn project_may_share(
+    conn: &Connection,
+    listed: &join_outbox::OldProjects,
+    project: &str,
+) -> rusqlite::Result<bool> {
+    Ok(!mc_db::shared_changes::project_held(conn, project)?
+        && !listed.with_recorded(conn)?.contains(project))
 }
 
 #[cfg(test)]
@@ -141,6 +151,28 @@ fn recheck_each_record() -> bool {
     return RECHECK_EACH_RECORD.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+#[cfg(test)]
+#[test]
+fn a_local_project_does_not_consume_the_legacy_claim_limit() {
+    use crate::replica::test_support::{box_of, memory, Computer};
+
+    let hub = crate::replica::hub::InMemoryHub::new();
+    let computer = Computer::new(&hub, 1);
+    memory(&computer, "pj-home", "This stays on the computer");
+    memory(&computer, "pj-shared", "This may leave the computer");
+    computer.execute(
+        "INSERT INTO context_store_meta(key,value) VALUES ('ck_mc_local_project:pj-home','')",
+    );
+    computer.db.with_connection(|conn| {
+        let projects = Default::default();
+        assert!(!project_may_share(conn, &projects, "pj-home").unwrap());
+        assert!(project_may_share(conn, &projects, "pj-shared").unwrap());
+        let (items, _, _) = claim(conn, &box_of(1), 1, &projects).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].subject.contains("pj-shared"));
+    });
 }
 
 #[cfg(test)]
@@ -410,7 +442,11 @@ fn claim(
     let limit = limit as i64;
     let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&limit];
     let old = old_projects.json();
-    if let Some(ref old) = old {
+    let local_prefix = mc_db::shared_changes::LOCAL_PROJECT_MARK;
+    let local_marks: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key GLOB ?1)")?
+        .query_row([format!("{local_prefix}*")], |row| row.get(0))?;
+    if old.is_some() || local_marks {
         // Exclude late writes before LIMIT so they cannot starve the rest
         // of the queue. Resolve current owners in the claim's one SQL read.
         statement = tx.prepare_cached(&format!(
@@ -424,9 +460,11 @@ fn claim(
                 AND COALESCE(p.project_path, '') NOT IN (SELECT id FROM old)
                 AND COALESCE(a.project_id, '') NOT IN (SELECT id FROM old)
                 AND COALESCE({}, '') NOT IN (SELECT id FROM old)
-              ORDER BY o.id LIMIT ?1", join_outbox::fixed_project(),
+                 AND NOT EXISTS (SELECT 1 FROM context_store_meta held WHERE held.key IN
+                     (?3 || m.owner_id, ?3 || p.project_path, ?3 || a.project_id, ?3 || ({})))
+               ORDER BY o.id LIMIT ?1", join_outbox::fixed_project(), join_outbox::fixed_project(),
         ))?;
-        bindings.push(old);
+        bindings.extend([&old as &dyn rusqlite::ToSql, &local_prefix]);
     } else {
         statement = tx.prepare_cached(&format!(
             "SELECT {columns} FROM replica_outbox o WHERE o.state IN ('pending', 'sending') ORDER BY o.id LIMIT ?1",

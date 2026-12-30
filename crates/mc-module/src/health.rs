@@ -46,10 +46,14 @@ enum Reason {
     BusUnreachable,
     #[cfg(any(feature = "memory-replica", test))]
     EpochHold(u64),
+    #[cfg(feature = "memory-replica")]
+    SharedEpochHold,
     #[cfg(any(feature = "memory-replica", test))]
     HubHold,
     #[cfg(any(feature = "memory-replica", test))]
     HubSpaceFull,
+    #[cfg(feature = "memory-replica")]
+    SharedUndisplayed(String),
     #[cfg(any(feature = "memory-replica", test))]
     ReplicaFailure {
         kind: &'static str,
@@ -79,10 +83,14 @@ impl Reason {
             Self::BusUnreachable => summaries::BUS,
             #[cfg(any(feature = "memory-replica", test))]
             Self::EpochHold(_) => summaries::EPOCH_HOLD,
+            #[cfg(feature = "memory-replica")]
+            Self::SharedEpochHold => summaries::EPOCH_HOLD,
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubHold => summaries::HUB_HOLD,
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubSpaceFull => summaries::HUB_SPACE_FULL,
+            #[cfg(feature = "memory-replica")]
+            Self::SharedUndisplayed(text) => return Cow::Owned(text.clone()),
             #[cfg(any(feature = "memory-replica", test))]
             Self::ReplicaFailure { .. } => summaries::REPLICA_FAILURE,
             #[cfg(any(feature = "managed-settings", test))]
@@ -122,12 +130,16 @@ impl fmt::Display for Reason {
                     "replica stream held for fleet epoch {epoch} for over an hour"
                 )
             }
+            #[cfg(feature = "memory-replica")]
+            Self::SharedEpochHold => out.write_str("shared memories are waiting for an earlier fleet key"),
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubHold => {
                 out.write_str("replica memory sharing held for the hub state for over an hour")
             }
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubSpaceFull => out.write_str("the hub refused a change at the memory stream's byte limit"),
+            #[cfg(feature = "memory-replica")]
+            Self::SharedUndisplayed(text) => out.write_str(text),
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubSpaceNearLimit(percent) | Self::HubSpaceWarning(percent) => {
                 write!(out, "the hub's memory stream is at {percent}% of its byte limit")
@@ -174,6 +186,27 @@ pub(crate) struct Health {
 
 impl Health {
     pub(crate) fn report(self) -> HealthReport {
+        self.report_inner(
+            #[cfg(feature = "memory-replica")]
+            None,
+        )
+    }
+
+    /// Once the change-over takes ownership, it supplies the new task's
+    /// snapshot in place of the old replica's counters and failure reasons.
+    #[cfg(feature = "memory-replica")]
+    #[allow(dead_code)]
+    pub(crate) fn report_shared(
+        self,
+        sharing: &crate::sharing_live::report::Snapshot,
+    ) -> HealthReport {
+        self.report_inner(Some(sharing))
+    }
+
+    fn report_inner(
+        self,
+        #[cfg(feature = "memory-replica")] shared: Option<&crate::sharing_live::report::Snapshot>,
+    ) -> HealthReport {
         let mut reasons = Vec::new();
         let context_open = self.context_found_version.is_some();
         let sessions_open = self.sessions_found_version.is_some();
@@ -227,7 +260,21 @@ impl Health {
             metrics["sessions_db_found_version"] = json!(found);
         }
         #[cfg(feature = "memory-replica")]
-        {
+        if let Some(shared) = shared {
+            shared.write_metrics(&mut metrics);
+            if shared.key_hold() {
+                reasons.push(Reason::SharedEpochHold);
+            }
+            if shared.space_full() {
+                reasons.push(Reason::HubSpaceFull);
+            }
+            if let Some(headline) = shared.undisplayed_headline() {
+                reasons.push(Reason::SharedUndisplayed(headline));
+            }
+            let headline = metrics["headline"].as_array_mut().expect("headline array");
+            headline.push(json!("replica_unsent_count"));
+            headline.push(json!("replica_epoch_holds"));
+        } else {
             let health = self.replica.as_deref();
             metrics["replica"] = replica(health, &mut reasons);
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
@@ -265,13 +312,15 @@ impl Health {
         let history_unreadable = false;
         // The link can be up while the join gate holds every send because
         // Entorhinal answers no history read; "on" would hide that.
-        metrics["memory_sharing"] = json!(if history_unreadable
-            && self.sharing == crate::replica::sharing::State::On
-        {
-            crate::replica::sharing::join_history_unreadable_headline(waiting)
-        } else {
-            self.sharing.headline(waiting)
-        });
+        if metrics["memory_sharing"].is_null() {
+            metrics["memory_sharing"] = json!(if history_unreadable
+                && self.sharing == crate::replica::sharing::State::On
+            {
+                crate::replica::sharing::join_history_unreadable_headline(waiting)
+            } else {
+                self.sharing.headline(waiting)
+            });
+        }
         metrics["headline"]
             .as_array_mut()
             .expect("headline array")

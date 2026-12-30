@@ -127,7 +127,7 @@ impl HubGate {
         }
     }
 
-    pub(super) fn with_join(
+    pub(crate) fn with_join(
         reader: Arc<dyn MoveStatus>,
         join: Arc<dyn JoinStatusReader>,
         history: Arc<dyn JoinHistoryReader>,
@@ -148,7 +148,7 @@ impl HubGate {
     }
 
     #[cfg(feature = "memory-replica")]
-    pub(super) fn join_held(&self) -> bool {
+    pub(crate) fn join_held(&self) -> bool {
         self.join
             .as_ref()
             .is_some_and(|join| join.held.load(Ordering::Acquire))
@@ -156,14 +156,14 @@ impl HubGate {
 
     /// Sharing is held because the join history read gave no answer.
     #[cfg(feature = "memory-replica")]
-    pub(super) fn join_history_unreadable(&self) -> bool {
+    pub(crate) fn join_history_unreadable(&self) -> bool {
         self.join.as_ref().is_some_and(|join| {
             join.held.load(Ordering::Acquire) && join.history_unreadable.load(Ordering::Acquire)
         })
     }
 
     #[cfg(feature = "memory-replica")]
-    pub(super) fn held_since(&self) -> Option<Instant> {
+    pub(crate) fn held_since(&self) -> Option<Instant> {
         *self
             .held_since
             .lock()
@@ -172,6 +172,15 @@ impl HubGate {
 
     pub(super) fn registry_changed(&self) {
         self.registry_changed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn old_projects(&self) -> Arc<OldProjects> {
+        static EMPTY: std::sync::LazyLock<Arc<OldProjects>> =
+            std::sync::LazyLock::new(Default::default);
+        self.join.as_ref().map_or_else(
+            || Arc::clone(&EMPTY),
+            |join| Arc::clone(&join.projects.lock().unwrap_or_else(PoisonError::into_inner)),
+        )
     }
 
     /// Read the installation state for the hub this round already uses.
@@ -219,12 +228,12 @@ impl HubGate {
 }
 
 /// A round rechecks only its original stream identity; it cannot switch hubs.
-pub(super) struct Admission<'a> {
+pub(crate) struct Admission<'a> {
     stream: Option<(&'a HubGate, Option<&'a str>)>,
 }
 
 #[derive(Debug)]
-pub(super) enum RoundError {
+pub(crate) enum RoundError {
     Held,
     Failed(String),
 }
@@ -246,7 +255,7 @@ impl RoundError {
 }
 
 impl<'a> Admission<'a> {
-    pub(super) fn new(gate: &'a HubGate, id: Option<&'a str>) -> Self {
+    pub(crate) fn new(gate: &'a HubGate, id: Option<&'a str>) -> Self {
         Self {
             stream: Some((gate, id)),
         }
@@ -258,17 +267,13 @@ impl<'a> Admission<'a> {
     }
 
     pub(super) fn old_projects(&self) -> Arc<OldProjects> {
-        static EMPTY: std::sync::LazyLock<Arc<OldProjects>> =
-            std::sync::LazyLock::new(Default::default);
-        self.stream
-            .and_then(|(gate, _)| gate.join.as_ref())
-            .map_or_else(
-                || Arc::clone(&EMPTY),
-                |join| Arc::clone(&join.projects.lock().unwrap_or_else(PoisonError::into_inner)),
-            )
+        self.stream.map_or_else(
+            || Arc::new(OldProjects::default()),
+            |(gate, _)| gate.old_projects(),
+        )
     }
 
-    pub(super) async fn boundary(&self) -> Result<(), RoundError> {
+    pub(crate) async fn boundary(&self) -> Result<(), RoundError> {
         if let Some((gate, id)) = self.stream {
             loop {
                 // Clear before reading so a revision that arrives while the

@@ -169,6 +169,8 @@ pub mod replica;
 pub mod restore;
 /// Deleting a retired agent's chat data.
 pub(crate) mod retire;
+#[cfg(feature = "memory-replica")]
+mod sharing_live;
 #[cfg(any(test, feature = "context-db-timing"))]
 pub use mc_base::search_write_timing;
 /// One module process serves a store pair at a time.

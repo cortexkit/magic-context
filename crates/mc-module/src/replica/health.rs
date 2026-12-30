@@ -65,7 +65,7 @@ impl Default for Health {
 }
 
 impl Health {
-    pub(super) fn new(gate: Arc<HubGate>) -> Self {
+    pub(crate) fn new(gate: Arc<HubGate>) -> Self {
         Self {
             started: Instant::now(),
             sample: Mutex::new(None),

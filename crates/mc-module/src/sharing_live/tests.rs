@@ -1,0 +1,192 @@
+use std::{sync::Arc, time::Duration};
+
+use mc_share::Activity;
+use tokio::{
+    sync::{watch, Notify},
+    time::{advance, Instant},
+};
+
+use super::{
+    schedule::{Backoff, Wait, HOUR, LOCAL_DELAY, MAX_DB_PAUSE},
+    wakes::{Wake, Wakes},
+};
+use crate::replica::live::Refusal;
+
+mod loop_test;
+
+fn seconds(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+fn millis(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[test]
+fn engine_activities_choose_only_their_own_deadlines() {
+    let mut backoff = Backoff::default();
+    assert_eq!(
+        backoff.next(Activity::Progress, 1000, millis(36)),
+        Wait::Continue(millis(36))
+    );
+    assert_eq!(
+        backoff.next(Activity::Progress, 1000, millis(72)),
+        Wait::Continue(MAX_DB_PAUSE)
+    );
+    assert_eq!(
+        backoff.next(Activity::Idle, 1000, millis(0)),
+        Wait::Ready(HOUR)
+    );
+    assert_eq!(
+        backoff.next(Activity::WaitUntil(1500), 1000, millis(0)),
+        Wait::Ready(millis(500))
+    );
+    assert_eq!(
+        backoff.next(Activity::WaitUntil(900), 1000, millis(0)),
+        Wait::Ready(millis(0))
+    );
+    for delay in [2, 4, 8, 16, 32, 60, 60] {
+        assert_eq!(
+            backoff.next(Activity::Retry, 1000, millis(0)),
+            Wait::Held(seconds(delay))
+        );
+    }
+    assert_eq!(
+        backoff.next(Activity::Blocked, 1000, millis(0)),
+        Wait::Held(seconds(600))
+    );
+    assert_eq!(
+        backoff.next(Activity::Retry, 1000, millis(0)),
+        Wait::Held(seconds(2))
+    );
+}
+
+#[test]
+fn jitter_only_extends_refusal_delays_by_up_to_half() {
+    let mut backoff = Backoff::default();
+    let failed = Refusal::Failed(String::new());
+    for base in [5, 10, 20, 40, 80, 160, 300, 300] {
+        let max_jitter_ms = base * 500;
+        let random = u128::from(max_jitter_ms);
+        assert_eq!(
+            backoff.refused(&failed, random),
+            seconds(base) + millis(max_jitter_ms)
+        );
+    }
+    backoff.connected();
+    assert_eq!(backoff.refused(&failed, 0), seconds(5));
+    for reason in [Refusal::NotGranted, Refusal::NoBox(String::new())] {
+        let base = if reason == Refusal::NotGranted {
+            300
+        } else {
+            10
+        };
+        for value in [0, 1, 5678, u128::MAX] {
+            let observed = backoff.refused(&reason, value);
+            assert!((seconds(base)..=millis(base * 1500)).contains(&observed));
+        }
+    }
+}
+
+fn wakes(stop: watch::Receiver<bool>, login: Option<watch::Receiver<u64>>) -> Wakes {
+    Wakes {
+        stop,
+        login,
+        registry: Arc::new(Notify::new()),
+        key: Arc::new(Notify::new()),
+        local: Arc::new(Notify::new()),
+        local_due: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_edit_waits_from_the_first_change_even_across_an_arrival() {
+    let (_stop, stopped) = watch::channel(false);
+    let (arrive, arrivals) = watch::channel(0);
+    let mut arrivals = Some(arrivals);
+    let mut wakes = wakes(stopped, None);
+    let local = wakes.local.clone();
+    let now = Instant::now();
+    let due = now + HOUR;
+    let work = async {
+        assert_eq!(
+            wakes.wait(due, &mut arrivals, true, true).await,
+            Wake::Arrival
+        );
+        assert_eq!(Instant::now() - now, millis(400));
+        assert_eq!(
+            wakes.wait(due, &mut arrivals, true, true).await,
+            Wake::Local
+        );
+        assert_eq!(Instant::now() - now, LOCAL_DELAY);
+    };
+    let events = async {
+        local.notify_one();
+        tokio::time::sleep(millis(400)).await;
+        arrive.send_replace(1);
+        local.notify_one();
+        tokio::time::sleep(millis(400)).await;
+        local.notify_one();
+    };
+    tokio::join!(work, events);
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_writes_never_shorten_backoff_but_external_changes_interrupt_a_hold() {
+    let (_stop, stopped) = watch::channel(false);
+    let (login, changes) = watch::channel(0);
+    let mut wakes = wakes(stopped, Some(changes));
+    let now = Instant::now();
+    wakes.local.notify_one();
+    assert_eq!(
+        wakes.wait(now + seconds(2), &mut None, false, true).await,
+        Wake::Timer
+    );
+    assert_eq!(now.elapsed(), seconds(2));
+    for (signal, cause) in [
+        (wakes.registry.clone(), Wake::Registry),
+        (wakes.key.clone(), Wake::Key),
+    ] {
+        signal.notify_one();
+        assert_eq!(
+            wakes
+                .wait(Instant::now() + seconds(600), &mut None, false, true)
+                .await,
+            cause
+        );
+    }
+    login.send_replace(1);
+    assert_eq!(
+        wakes
+            .wait(Instant::now() + seconds(300), &mut None, false, true)
+            .await,
+        Wake::Login
+    );
+    assert_eq!(now.elapsed(), seconds(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_kind_of_wait_gives_shutdown_priority() {
+    for (delay, local) in [
+        (HOUR, true),
+        (seconds(600), false),
+        (seconds(300), false),
+        (seconds(2), false),
+        (millis(50), true),
+    ] {
+        let (stop, stopped) = watch::channel(false);
+        let mut wakes = wakes(stopped, None);
+        let notify = wakes.local.clone();
+        let started = Instant::now();
+        let mut no_arrivals = None;
+        let (wake, ()) = tokio::join!(
+            wakes.wait(started + delay, &mut no_arrivals, local, true),
+            async {
+                advance(millis(1)).await;
+                notify.notify_one();
+                stop.send_replace(true);
+            }
+        );
+        assert_eq!(wake, Wake::Stop);
+        assert_eq!(started.elapsed(), millis(1));
+    }
+}

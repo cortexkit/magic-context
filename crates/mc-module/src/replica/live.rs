@@ -80,7 +80,7 @@ pub const ROUND_RETRY_FIRST: Duration = Duration::from_secs(2);
 pub const ROUND_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// How long stopping may wait for the task to end.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(5);
 
 const FIRST_FAILURE_REMINDER: Duration = Duration::from_secs(5 * 60);
 const FAILURE_REMINDER_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -129,7 +129,7 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    fn sharing_state(&self) -> State {
+    pub(crate) fn sharing_state(&self) -> State {
         match self {
             Self::Unavailable(HubUnavailableReason::NotSetUp) => State::NotSetUp,
             Self::Unavailable(HubUnavailableReason::Moving) => State::Moving,
@@ -358,7 +358,7 @@ pub(crate) fn start(
     Some(task)
 }
 
-pub(super) fn registry_marker(
+pub(crate) fn registry_marker(
     wake: Arc<Notify>,
     gate: Arc<HubGate>,
 ) -> (&'static str, Arc<WatchState>, impl Fn()) {
@@ -426,7 +426,7 @@ struct Streak {
 }
 
 /// Logs state changes and reminders for failures that continue across retries.
-struct Reporter {
+pub(crate) struct Reporter {
     phase: Phase,
     failing: Option<Streak>,
     #[cfg(feature = "memory-replica")]
@@ -434,7 +434,9 @@ struct Reporter {
 }
 
 impl Reporter {
-    fn new(#[cfg(feature = "memory-replica")] health: Arc<super::health::Health>) -> Self {
+    pub(crate) fn new(
+        #[cfg(feature = "memory-replica")] health: Arc<super::health::Health>,
+    ) -> Self {
         #[cfg(feature = "memory-replica")]
         health.set_failure(None);
         Self {
@@ -445,7 +447,7 @@ impl Reporter {
         }
     }
 
-    fn refused(&mut self, refusal: &Refusal) {
+    pub(crate) fn refused(&mut self, refusal: &Refusal) {
         let (kind, error) = match refusal {
             Refusal::NoBox(why) => (FailureKind::NoBox, why.as_str()),
             Refusal::Unavailable(_) => {
@@ -491,7 +493,7 @@ impl Reporter {
         }
     }
 
-    fn connected(&mut self) {
+    pub(crate) fn connected(&mut self) {
         if self.phase != Phase::Connected {
             self.phase = Phase::Connected;
             tracing::info!(
@@ -500,7 +502,7 @@ impl Reporter {
         }
     }
 
-    fn round(&mut self, outcome: &Result<Option<usize>, String>) {
+    pub(crate) fn round(&mut self, outcome: &Result<Option<usize>, String>) {
         match outcome {
             Ok(None) => {}
             Ok(Some(_)) => {
@@ -583,12 +585,12 @@ impl Drop for Reporter {
 }
 
 /// Wait until the task is told to stop, or its handle is gone.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }
 
 /// `work`'s output, or `None` if the task is told to stop first.
-async fn unless_stopped<T>(
+pub(crate) async fn unless_stopped<T>(
     stop: &mut watch::Receiver<bool>,
     work: impl std::future::Future<Output = T>,
 ) -> Option<T> {
