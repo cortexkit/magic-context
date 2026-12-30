@@ -20,6 +20,7 @@ import {
     _getSessionProjectBackfillState,
     runSessionProjectBackfill,
 } from "./session-project-backfill";
+import { recordSessionProjectIdentity } from "./session-project-storage";
 import { initializeDatabase } from "./storage-db";
 
 const tempDirs: string[] = [];
@@ -61,6 +62,22 @@ function getStoredProjectPath(db: Database, sessionId: string): string | null {
         )
         .get(sessionId) as { project_path: string } | null | undefined;
     return row?.project_path ?? null;
+}
+
+function seedSessionChunk(db: Database, sessionId: string, projectPath: string): void {
+    const compartment = db
+        .prepare(
+            `INSERT INTO compartments (
+                session_id, sequence, start_message, end_message, title, content, created_at
+            ) VALUES (?, 1, 1, 1, 'title', 'content', 1)`,
+        )
+        .run(sessionId);
+    db.prepare(
+        `INSERT INTO compartment_chunk_embeddings (
+            compartment_id, session_id, project_path, harness, window_index,
+            start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at
+        ) VALUES (?, ?, ?, 'opencode', 0, 1, 1, 'hash', 'model', 1, X'00', 1)`,
+    ).run(Number(compartment.lastInsertRowid), sessionId, projectPath);
 }
 
 function makeGitMetadataDirectory(prefix: string): string {
@@ -117,6 +134,70 @@ describe("runSessionProjectBackfill", () => {
             probe.restore();
         }
     });
+
+    for (const [kind, winner] of [
+        ["matching", "git:discovered"],
+        ["conflicting", "git:newer"],
+    ] as const) {
+        it(`preserves a ${kind} binding written during identity resolution`, async () => {
+            const db = createDb();
+            const directory = makeTempDir("session-project-race-");
+            const sessionId = "race";
+            const result = await runSessionProjectBackfill(db, [{ sessionId, directory }], {
+                resolveIdentity: async () => {
+                    recordSessionProjectIdentity(db, sessionId, winner);
+                    seedSessionChunk(db, sessionId, "git:old");
+                    return "git:discovered";
+                },
+            });
+
+            expect(getStoredProjectPath(db, sessionId)).toBe(winner);
+            expect(result).toMatchObject({
+                totalSessions: 1,
+                alreadyMappedSessions: 1,
+                unmappedSessions: 0,
+                backfilledSessions: 0,
+            });
+            expect(
+                db.prepare("SELECT project_path FROM compartment_chunk_embeddings").all(),
+            ).toEqual([{ project_path: "git:old" }]);
+        });
+    }
+
+    it("repairs chunks on insert and allows a later foreground rebind", async () => {
+        const db = createDb();
+        const directory = makeTempDir("session-project-rebind-");
+        const sessionId = "move";
+        seedSessionChunk(db, sessionId, "git:old");
+        const chunks = db.prepare("SELECT project_path FROM compartment_chunk_embeddings");
+        const result = await runSessionProjectBackfill(db, [{ sessionId, directory }], {
+            resolveIdentity: () => "git:discovered",
+        });
+        expect(result.backfilledSessions).toBe(1);
+        expect(chunks.all()).toEqual([{ project_path: "git:discovered" }]);
+
+        recordSessionProjectIdentity(db, sessionId, "git:newer");
+        expect(getStoredProjectPath(db, sessionId)).toBe("git:newer");
+        expect(chunks.all()).toEqual([{ project_path: "git:newer" }]);
+    });
+
+    it("does not count a resolved home path as a binding", async () => {
+        const db = createDb();
+        const directory = makeTempDir("session-project-resolved-");
+        const home = makeTempDir("session-project-home-");
+        __setProjectIdentityTestHooks({ homeDirectory: () => home });
+        const result = await runSessionProjectBackfill(db, [{ sessionId: "home", directory }], {
+            resolveIdentity: () => home,
+        });
+        expect(getStoredProjectPath(db, "home")).toBeNull();
+        expect(result).toMatchObject({
+            unmappedSessions: 1,
+            alreadyMappedSessions: 0,
+            backfilledSessions: 0,
+            skippedEmptyDirectories: 1,
+        });
+    });
+
     it("backfills unmapped sessions and leaves mapped ones untouched", async () => {
         const db = createDb();
         const directory = makeTempDir("session-project-backfill-live-");

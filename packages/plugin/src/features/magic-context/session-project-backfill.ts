@@ -6,7 +6,7 @@ import type { Database } from "../../shared/sqlite";
 import { withoutSqliteTransformPass, withSqliteBackgroundWriter } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { isUserHomeDirectory, resolveProjectIdentityForSession } from "./memory/project-identity";
-import { recordSessionProjectIdentity } from "./session-project-storage";
+import { backfillSessionProjectIdentity } from "./session-project-storage";
 
 const LEASE_TTL_MS = 10 * 60 * 1000;
 const DEAD_DIRECTORY_RECHECK_MS = 24 * 60 * 60 * 1000;
@@ -438,9 +438,16 @@ async function runSessionProjectBackfillPass(
                             }
                             if (identity) identityCache.set(session.directory, identity);
                         }
-                        if (identity) {
-                            recordSessionProjectIdentity(db, session.sessionId, identity);
+                        const outcome = backfillSessionProjectIdentity(
+                            db,
+                            session.sessionId,
+                            identity,
+                        );
+                        if (outcome === "inserted") {
                             result.backfilledSessions += 1;
+                        } else if (outcome === "mapped") {
+                            result.unmappedSessions -= 1;
+                            result.alreadyMappedSessions += 1;
                         } else {
                             result.skippedEmptyDirectories += 1;
                         }
