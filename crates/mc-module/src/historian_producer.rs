@@ -1821,6 +1821,20 @@ mod tests {
     use tempfile::TempDir;
     use tokio::{net::TcpListener, sync::Mutex};
 
+    // The transport rejects a group-writable connection file directory.
+    fn connection_file_tempdir() -> TempDir {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        }
+        #[cfg(not(unix))]
+        tempfile::tempdir().unwrap()
+    }
+
     #[cfg(unix)]
     #[test]
     fn pipe_only_launch_identity_reuses_sdk_nonce() {
@@ -2164,7 +2178,7 @@ mod tests {
         role_describe_response: Value,
         mut lose_first_reply: bool,
     ) -> FakeServer {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = connection_file_tempdir();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let key = generate_key().unwrap();
