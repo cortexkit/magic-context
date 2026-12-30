@@ -571,6 +571,8 @@ async fn the_rehearsal_of_a_second_move_adds_only_what_the_old_plugin_changed() 
         rows(&second["destination"], "memories"),
         rows(first, "memories")
     );
-    assert_eq!(rows(&second["destination_after_give_up"], "notes"), 1);
+    // An unopened chat was taken again whole, so its newer copy stays, notes
+    // included.
+    assert_eq!(rows(&second["destination_after_give_up"], "notes"), 2);
     assert_eq!(second["destination"]["integrity_check"], json!(["ok"]));
 }
