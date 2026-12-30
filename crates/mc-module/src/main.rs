@@ -25,6 +25,8 @@ use mc_module::storage_paths::{context_db_path, store_path};
 use mc_module::store::Store;
 use mc_module::transport::{manifest_for, offline_manifest_for, Handler, SubcRunnerClient};
 
+#[path = "cli/clean_local_model.rs"]
+mod clean_local_model;
 #[path = "cli/commands.rs"]
 mod commands;
 use commands::{Command, Kind};
@@ -505,6 +507,24 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 Err(error) => return Ok(usage_error(command, error)),
             };
             tag_floor(harness, session)?;
+        }
+        Command::CleanLocalModel => {
+            let options = match clean_local_model::args(args) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(usage_error(command, error)),
+            };
+            match clean_local_model::run(&options) {
+                Ok(outcome) => {
+                    write_result(&outcome.text(&options))?;
+                    if outcome.failed {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+                Err(error) => {
+                    errln!("ck-mc clean-local-model: {error}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
         }
         Command::PrintTemplates => {
             for line in mc_module::nudges::template_report() {
@@ -1468,6 +1488,7 @@ mod tests {
             "rekey-runner",
             "move-in",
             "restore",
+            "clean-local-model",
         ];
         let found: std::collections::BTreeSet<String> = super::commands::COMMANDS
             .iter()
