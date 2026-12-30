@@ -81,7 +81,7 @@ pub(crate) struct Memory {
 
 /// How many second-turn sends carried a classification item, counted as the
 /// summarizer's second turn counts them (`ITEM_SENDS` in
-/// `summary/two_pass/turn_two.rs`, which says why a request that isn't JSON
+/// `summary/two_pass/turn_two/release.rs`, which says why a request that isn't JSON
 /// text counts as carrying no item). An item sent its limit of times is
 /// given up, and no longer holds its memory back.
 const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
