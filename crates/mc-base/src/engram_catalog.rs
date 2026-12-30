@@ -132,8 +132,9 @@ const ENTRIES: &[Entry] = &[
     Entry {
         entry_id: "magic-context/sessions-store",
         class: Class::Portable,
-        // Before mc.db: a chat's state names the summaries it shows, and those
-        // are in mc.db, so the copy of mc.db has to be the newer one.
+        // Engram copies databases in the order of this list. A chat's state
+        // names the summaries it shows, and those are in mc.db, so mc.db has
+        // to be copied after this one.
         // Only changed pages go up. Capturing the whole file sent nearly all
         // of it again every day, because a day's writes are spread over it.
         mechanism: Mechanism::PageDb,

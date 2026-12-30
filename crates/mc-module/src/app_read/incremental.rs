@@ -466,9 +466,10 @@ impl Session {
                     .as_ref()
                     .and_then(|store| store.app_index_renamed(&self.key, self.index.entries()))
                 {
-                    // A runner can name an older message otherwise after a
-                    // restart. The saved id would outlive the message here
-                    // and refuse the chat's next switch.
+                    // The runner gave an older message another id since the
+                    // last save. Rows under the old id would stay in the
+                    // store, and moving the chat to another harness is
+                    // refused when a stored id isn't in the runner's list.
                     p.revert(from);
                 }
             }

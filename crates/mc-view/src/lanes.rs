@@ -1949,7 +1949,8 @@ mod tests {
             ]
             .into_iter()
             .chain((4..=22).map(|n| match n {
-                // Replaced as well, but still among the newest twenty.
+                // The later edit replaces the earlier one, but both are still
+                // among the newest twenty messages.
                 10 | 21 => call(n, "edit", newer.clone()),
                 _ => call(n, "bash", json!({"command":format!("echo {n}")})),
             }))

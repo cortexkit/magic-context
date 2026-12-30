@@ -1180,9 +1180,9 @@ mod tests {
         assert_eq!(summaries, 0);
     }
 
-    /// Third-Party Harnesses named an older message like a newer one with the
-    /// same words until it was repaired. A chat's saved names have to follow
-    /// at its next start, also when that start lets the message go at once.
+    /// A runner can come back from a restart with another id for a message it
+    /// already had. The stored rows have to take over that id at the chat's
+    /// next start, also when that start lets the message go at once.
     #[tokio::test]
     async fn a_message_that_the_runner_names_otherwise_after_a_restart_is_saved_under_that_name() {
         for cut_first in [false, true] {
