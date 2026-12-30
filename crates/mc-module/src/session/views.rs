@@ -710,6 +710,9 @@ impl Session {
         if visible < self.summaries.len()
             && (prefix_changes
                 || over_limit.is_some()
+                // A summary can finish while a refused request waits for a
+                // view, even before a reading requires emergency cleanup.
+                || self.refused_request_over()
                 || matches!(cause, BuildCause::Ride(Some(_)))
                 // The runner can't serve its old view after this history change.
                 || self.numbers_view_due()
