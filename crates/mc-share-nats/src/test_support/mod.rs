@@ -1,11 +1,19 @@
+//! Isolated hub and local NATS brokers using the deployed scoped grants.
+//! Credentials and JetStream files live in disposable test directories.
+
 use std::{
     collections::HashMap,
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 
+use crate::{Dial, NatsHub};
 use async_nats::{
     jetstream::{self, stream},
     ConnectOptions,
@@ -18,7 +26,6 @@ use cortexkit_bus_naming::{
     DiscardPolicy, Operation,
 };
 use mc_share::hub::{Hub, Unavailable};
-use mc_share_nats::{Dial, NatsHub};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -54,6 +61,7 @@ pub struct Server {
     pub leaf: proxy::Proxy,
     monitor: u16,
     modules: Vec<ConnectOptions>,
+    refused: Vec<Arc<AtomicBool>>,
     pub port: u16,
 }
 
@@ -149,6 +157,9 @@ impl Server {
             leaf,
             monitor,
             modules,
+            refused: (0..BOXES)
+                .map(|_| Arc::new(AtomicBool::new(false)))
+                .collect(),
         };
         server.wait_leaves().await;
         server
@@ -236,12 +247,24 @@ impl Server {
 
     pub fn hub_at(&self, port: u16, index: usize) -> NatsHub {
         let options = self.module_options(index);
+        let refused = self.refused[index].clone();
+        let invalid = ConnectOptions::with_user_and_password("refused".into(), "refused".into());
         NatsHub::new(box_id(index), move || {
             Ok(Dial {
                 address: address(port),
-                options: options.clone(),
+                options: if refused.load(Relaxed) {
+                    invalid.clone()
+                } else {
+                    options.clone()
+                },
             })
         })
+    }
+
+    /// Make this box's next adapter dials use invalid credentials, or restore
+    /// its scoped login. Already established sessions are not affected.
+    pub fn refuse_login(&self, index: usize, refuse: bool) {
+        self.refused[index].store(refuse, Relaxed);
     }
 
     pub fn module_options(&self, index: usize) -> ConnectOptions {

@@ -4,6 +4,7 @@
     "protocol": "ports",
     "reader": "rest",
     "streams": "rest",
+    "test_support": "rest",
     "witness": "ports"
   }
 }

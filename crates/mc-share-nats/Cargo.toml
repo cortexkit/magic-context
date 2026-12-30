@@ -5,22 +5,28 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[features]
+test-support = ["async-nats/nkeys", "dep:base64", "dep:nkeys", "dep:rustls", "dep:sha2", "dep:tempfile"]
+
 [dependencies]
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
+base64 = { version = "0.22", optional = true }
 cortexkit-bus-naming = { workspace = true }
 futures-util = { workspace = true }
 mc-share = { workspace = true }
+nkeys = { version = "0.4", optional = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-async-nats = { version = "0.50", default-features = false, features = ["nkeys"] }
-base64 = "0.22"
 mc-share = { workspace = true, features = ["test-support"] }
-nkeys = "0.4"
-sha2 = { workspace = true }
-tempfile = { workspace = true }
-rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "hub"
+required-features = ["test-support"]

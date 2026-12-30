@@ -8,4 +8,7 @@ mod reader;
 mod streams;
 mod witness;
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
 pub use connection::{Dial, NatsHub, NatsSession};

@@ -23,11 +23,20 @@ pub enum Gate {
 #[derive(Default)]
 struct Counts {
     connects: AtomicUsize,
+    closes: AtomicUsize,
     requests: AtomicUsize,
     sent: AtomicUsize,
     received: AtomicUsize,
     held_up: AtomicUsize,
     held_down: AtomicUsize,
+}
+
+struct CountClose(Arc<Counts>);
+
+impl Drop for CountClose {
+    fn drop(&mut self) {
+        self.0.closes.fetch_add(1, Relaxed);
+    }
 }
 
 pub struct Proxy {
@@ -75,6 +84,7 @@ impl Proxy {
                         let counts = metrics.clone();
                         let target = held_target.clone();
                         links.spawn(async move {
+                            let _close = CountClose(counts.clone());
                             let Ok(backend) = TcpStream::connect(("127.0.0.1", server)).await else { return };
                             socket.set_nodelay(true).unwrap();
                             backend.set_nodelay(true).unwrap();
@@ -117,6 +127,9 @@ impl Proxy {
     }
     pub fn connects(&self) -> usize {
         self.counts.connects.load(Relaxed)
+    }
+    pub fn closes(&self) -> usize {
+        self.counts.closes.load(Relaxed)
     }
     pub fn held_up(&self) -> usize {
         self.counts.held_up.load(Relaxed)

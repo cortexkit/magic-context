@@ -1,6 +1,8 @@
+#[path = "hub/close.rs"]
+mod close;
 #[path = "hub/courses.rs"]
 mod courses;
-mod support;
+use mc_share_nats::test_support as support;
 
 use std::time::Duration;
 

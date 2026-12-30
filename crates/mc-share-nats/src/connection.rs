@@ -37,6 +37,7 @@ pub struct NatsHub {
     dial: Box<dyn FnMut() -> Result<Dial, Unavailable> + Send>,
     observer: Arc<dyn Fn(Event) + Send + Sync>,
     connection: Option<Connection>,
+    thread: Option<SessionThread>,
     generation: u64,
     arrivals: watch::Sender<u64>,
 }
@@ -59,6 +60,7 @@ impl NatsHub {
             dial: Box::new(dial),
             observer: Arc::new(|_| {}),
             connection: None,
+            thread: None,
             generation: 0,
             arrivals: watch::channel(0).0,
         }
@@ -78,27 +80,46 @@ impl NatsHub {
     pub fn arrivals(&self) -> watch::Receiver<u64> {
         self.arrivals.subscribe()
     }
+
+    /// Ends the session, if there is one, and returns when its thread and runtime are gone.
+    /// This also cancels a connection whose opening was interrupted.
+    pub async fn close(&mut self) {
+        self.connection = None;
+        if let Some(thread) = self.thread.as_mut() {
+            thread.stop().await;
+        }
+        if let Some(thread) = self.thread.take() {
+            // The thread has already shut down the runtime; join now only
+            // to account for the remainder of the thread's exit.
+            let _ = thread.join.join();
+        }
+    }
 }
 
 impl Hub for NatsHub {
     type Connection<'a> = NatsSession<'a>;
 
     async fn connect(&mut self) -> Result<SessionId, Unavailable> {
-        if let Some(old) = self.connection.take() {
-            old.retire().await?;
-        }
+        self.close().await;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(Unavailable::NoAnswer)?;
         let dial = (self.dial)()?;
-        let connection = Connection::open(
+        let (thread, opened) = SessionThread::start(
             dial,
             self.inbox.clone(),
             self.observer.clone(),
             self.arrivals.clone(),
-        )
-        .await?;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(Unavailable::NoAnswer)?;
+        )?;
+        // Store the stop and completion handles before waiting for the dial.
+        // Dropping this connect future must not detach its session thread.
+        self.thread = Some(thread);
+        let Ok(Ok(connection)) = timeout(REQUEST * 2, opened).await else {
+            self.close().await;
+            return Err(Unavailable::NoAnswer);
+        };
+        self.generation = generation;
         self.connection = Some(connection);
         Ok(SessionId(self.generation))
     }
@@ -132,8 +153,6 @@ impl NatsSession<'_> {
 pub(crate) struct Connection {
     wire: Arc<Wire>,
     witness: String,
-    stop: oneshot::Sender<()>,
-    stopped: oneshot::Receiver<()>,
 }
 
 pub(crate) struct Wire {
@@ -152,19 +171,25 @@ impl Deref for Connection {
     }
 }
 
-impl Connection {
-    async fn open(
+struct SessionThread {
+    stop: Option<oneshot::Sender<()>>,
+    stopped: oneshot::Receiver<()>,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl SessionThread {
+    fn start(
         dial: Dial,
         inbox: String,
         observer: Arc<dyn Fn(Event) + Send + Sync>,
         arrivals: watch::Sender<u64>,
-    ) -> Result<Self, Unavailable> {
+    ) -> Result<(Self, oneshot::Receiver<Connection>), Unavailable> {
         let (stop, stopping) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
         let (end, _) = watch::channel(false);
         let (done, stopped) = oneshot::channel();
         let (denied, denials) = watch::channel(HashSet::new());
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("mc-share-nats".into())
             .spawn(move || {
                 // Both async-nats tasks are spawned on this current-thread runtime.
@@ -200,7 +225,13 @@ impl Connection {
                         let Ok(witness) = crate::witness::create(&wire).await else {
                             return;
                         };
-                        if ready.send((wire.clone(), witness.name.clone())).is_err() {
+                        if ready
+                            .send(Connection {
+                                wire: wire.clone(),
+                                witness: witness.name.clone(),
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                         announced = true;
@@ -218,28 +249,27 @@ impl Connection {
                 let _ = done.send(());
             })
             .map_err(|_| Unavailable::NoAnswer)?;
-        let (wire, witness) = timeout(REQUEST * 2, opened)
-            .await
-            .map_err(|_| Unavailable::NoAnswer)?
-            .map_err(|_| Unavailable::NoAnswer)?;
-        Ok(Self {
-            wire,
-            witness,
-            stop,
-            stopped,
-        })
+        Ok((
+            Self {
+                stop: Some(stop),
+                stopped,
+                join,
+            },
+            opened,
+        ))
     }
 
-    async fn retire(self) -> Result<(), Unavailable> {
-        let Self { stop, stopped, .. } = self;
-        let _ = stop.send(());
-        timeout(REQUEST, stopped)
-            .await
-            .map_err(|_| Unavailable::NoAnswer)?
-            .map_err(|_| Unavailable::NoAnswer)?;
-        Ok(())
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // Borrowing the receiver keeps the same completion wait alive if
+        // the caller cancels close and later calls it again.
+        let _ = (&mut self.stopped).await;
     }
+}
 
+impl Connection {
     pub(crate) async fn require_witness(&self) -> Result<(), Unavailable> {
         crate::witness::check(self, &self.witness).await
     }
@@ -419,6 +449,38 @@ fn denied_subject(error: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn a_dropped_close_keeps_its_thread_completion_handle() {
+        let mut hub = NatsHub::new(BoxId::parse(&"0".repeat(32)).unwrap(), || {
+            Err(Unavailable::NoAnswer)
+        });
+        let (stop, mut stopping) = oneshot::channel();
+        let (done, stopped) = oneshot::channel();
+        let (release, exiting) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            exiting.recv().unwrap();
+            let _ = done.send(());
+        });
+        hub.thread = Some(SessionThread {
+            stop: Some(stop),
+            stopped,
+            join,
+        });
+        tokio::select! {
+            _ = hub.close() => panic!("close completed before the thread exited"),
+            signal = &mut stopping => signal.unwrap(),
+        }
+        let second = hub.close();
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("the second close lost the completion handle"),
+            _ = std::future::ready(()) => {},
+        }
+        release.send(()).unwrap();
+        timeout(REQUEST, second).await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn state_backstop_notifies_waiters_when_disconnect_event_is_lost() {
