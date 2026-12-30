@@ -1,7 +1,7 @@
 # Every table of context.db and sessions.db, with what a retire does to it.
 # store table disposition columns reason
 # Regenerate with MC_REGENERATE_RETIRE_INVENTORY=<path>, then review every change.
-context attribution_facts kept body,fact_id,published_at_ms,recorded_at_ms,seq ids for the spend record, no chat text
+context attribution_facts kept body,deletion_fence,fact_id,published_at_ms,recorded_at_ms,seq ids for the spend record, no chat text
 context chat_storage_names deleted harness,session_id,storage_harness,storage_session_id where the session's message search rows are stored
 context compartment_chunk_embeddings deleted chunk_hash,compartment_id,created_at,dims,end_ordinal,harness,id,model_id,project_path,session_id,start_ordinal,vector,window_index the session's summaries and rows derived from them
 context compartment_events deleted at_compartment,compartment_id,created_at,fields_json,harness,id,kind,session_id the session's summaries and rows derived from them
@@ -171,6 +171,8 @@ context session_projects deleted harness,project_path,session_id,updated_at per-
 context session_render_cache deleted cache_key,session_id,value a standalone plugin host's per-session transform state
 context session_replay_decisions deleted decision,message_id,session_id a standalone plugin host's per-session transform state
 context shadow_embedding_registrations unrelated dims,fingerprint,generation,model_id,project_path,provenance_json,scope,table_epoch,updated_at holds nothing of a chat
+context side_chat_deletion_generations kept generation,kind,name,owner protects deletes against late results, no chat text
+context side_chat_releases kept attempts,enqueued_at_ms,harness,next_attempt_at_ms,revision,runner,session pending requests to release Magic Context's side chats, no chat text
 context single_store_state unrelated backup_dir,id,migrated_at,migrated_by,report_json,state holds nothing of a chat
 context source_contents deleted content,created_at,harness,session_id,tag_id a standalone plugin host's per-session transform state
 context subagent_invocations deleted cache_read_tokens,cache_write_tokens,ended_at,error,harness,id,input_tokens,model_id,output_tokens,parent_invocation_id,provider_id,session_id,started_at,status,subagent,task run records of the session

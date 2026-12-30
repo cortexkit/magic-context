@@ -23,7 +23,19 @@ use std::collections::BTreeMap;
 use cortexkit_role_agent_data::describe::Formats;
 
 use super::snapshot;
-use crate::context_db::SCHEMA_VERSION;
+/// Raise when a table or column carried by moves or archives changes shape,
+/// not when a migration changes only this computer's local bookkeeping.
+pub(crate) const WIRE_SCHEMA_VERSION: i64 = 125;
+
+/// Map the known local-only upgrades to the same carried format. Unexpected
+/// live versions still need to fail the sender's or receiver's store check.
+pub(super) fn wire_version_for_store(version: i64) -> i64 {
+    if version <= i64::from(crate::context_db::SCHEMA_VERSION) {
+        version.min(WIRE_SCHEMA_VERSION)
+    } else {
+        version
+    }
+}
 
 /// Store version → SHA-256 of the carried tables' shape at that version
 /// ([`shape_digest`]), oldest first. The first entry is the floor: no
@@ -127,7 +139,7 @@ pub fn readable(version: i64) -> bool {
 }
 
 fn readable_in(shapes: &[(i64, &str)], version: i64) -> bool {
-    readable_at(shapes, version, i64::from(SCHEMA_VERSION))
+    readable_at(shapes, version, WIRE_SCHEMA_VERSION)
 }
 
 fn readable_at(shapes: &[(i64, &str)], version: i64, current: i64) -> bool {
@@ -158,7 +170,7 @@ pub(crate) fn all_versions_since_floor_are_readable(shapes: &[(i64, &str)], curr
 /// it declares, and reads every store version from the floor to its own
 /// whose carried tables have its shape, oldest first.
 pub fn formats(ref_kinds: &[String]) -> Formats {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = WIRE_SCHEMA_VERSION;
     let writes = ref_kinds
         .iter()
         .map(|kind| (kind.clone(), format(current)))

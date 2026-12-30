@@ -341,6 +341,7 @@ async fn damaged_page_in_a_migration_registers_not_ready() {
         "mc.db",
         |path| {
             drop(ContextDb::create(path).unwrap());
+            mc_module::context_db::rewind_126_for_tests(path);
             mc_module::context_db::rollback_context_125(path).unwrap();
             mc_module::context_db::rollback_context_124(path).unwrap();
             destroy_page(path, "memory_stage_attempts");

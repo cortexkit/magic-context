@@ -13,7 +13,6 @@ mod interleavings;
 mod r3_review;
 use crate::agent_data::crash::{self, Mode, Plan};
 use crate::agent_data::formats::{self, TestShapes};
-use crate::context_db::SCHEMA_VERSION;
 use cortexkit_role_agent_data::errors::DriverAction;
 
 async fn reboot_machine(machine: Machine, agent_data: bool) -> Machine {
@@ -187,7 +186,7 @@ fn stores_and_journal(m: &Machine) -> (Vec<String>, Vec<String>, Vec<u8>) {
 #[tokio::test]
 async fn audit_q1_check_constraint_migration_passes_shape_digest_and_wedges_activate_after_deleting_rows(
 ) {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let (a, b) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
     // Archive on `b` as well so `b` holds hidden rows that activate must preserve on failure.
@@ -319,7 +318,7 @@ async fn a_constraint_changed_after_import_refuses_activate_without_changing_the
 /// shape, and a live constraint is enforced independently of the digest.
 #[tokio::test]
 async fn audit_q1_partial_unique_index_trigger_and_fk_leave_shape_digest_unchanged() {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let (a, b) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
     // Add a second active session note on `a`.
@@ -410,7 +409,7 @@ async fn audit_q1_partial_unique_index_trigger_and_fk_leave_shape_digest_unchang
 /// Leaving the first entry alone does not permit a silent floor raise.
 #[test]
 fn audit_q1_appending_new_digest_drops_older_reads_while_floor_first_entry_stays_old() {
-    let current = i64::from(SCHEMA_VERSION);
+    let current = formats::WIRE_SCHEMA_VERSION;
     let _shapes = TestShapes::set(vec![(current - 1, "old-digest"), (current, "new-digest")]);
     // `SHAPES.first()`-style check still sees `current - 1` as first entry,
     // yet `readable(current - 1)` is false and `formats.reads` omits `current - 1`!
@@ -1565,7 +1564,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     );
     *b.shared.ready_participants.lock().unwrap() = vec!["thalamus-harness".into()];
     let good = b.call("agent_data.describe", json!({})).await.unwrap();
-    let current = formats::format(i64::from(SCHEMA_VERSION));
+    let current = formats::format(formats::WIRE_SCHEMA_VERSION);
     // Older archives still install: only the list of numbers was added.
     assert_eq!(
         good["formats"]["reads"],
@@ -1628,7 +1627,7 @@ async fn audit_q6_plain_move_out_and_back_wire_and_journal_unchanged() {
     let prep_out = a.send_out(CUT, &["s1"]).await;
     assert_eq!(
         prep_out["items"][0]["format"],
-        formats::format(i64::from(SCHEMA_VERSION))
+        formats::format(formats::WIRE_SCHEMA_VERSION)
     );
     assert_eq!(b.diverged(CUT, &["s1"]).await.unwrap(), ["at_cut"]);
     let imp_out = b.op("import", CUT, &["s1"]).await.unwrap();

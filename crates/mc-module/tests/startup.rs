@@ -690,7 +690,8 @@ fn a_released_pre_mark_binary_creates_stores_and_refuses_them_after_migration() 
             before
         );
     };
-    unchanged("schema version 125; this ck-mc reads version 123");
+    unchanged("schema version 126; this ck-mc reads version 123");
+    mc_module::context_db::rewind_126_for_tests(&context);
     mc_module::context_db::rollback_context_125(&context).unwrap();
     mc_module::context_db::rollback_context_124(&context).unwrap();
     unchanged("has schema version 9; this ck-mc supports 8");

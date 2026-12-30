@@ -93,7 +93,7 @@ fn an_older_build_refuses_the_store_and_leaves_it_alone() {
     let later = SCHEMA_VERSION + 1;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
-    drop(ContextDb::create(&path).unwrap());
+    drop(crate::context_migrations::app_move_125::create_125_for_tests(&path));
     let conn = crate::sqlite_checkpoint::open_context(&path, OpenFlags::default()).unwrap();
     conn.execute(
         "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'later', 0)",

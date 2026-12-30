@@ -160,7 +160,11 @@ async fn both_endpoints_of_the_exact_integer_range_travel_unchanged() {
 }
 
 fn snapshot_with_integer(machine: &Machine, integer: &str) -> Vec<u8> {
-    let snapshot = snapshot_at(machine, "s1", i64::from(crate::context_db::SCHEMA_VERSION));
+    let snapshot = snapshot_at(
+        machine,
+        "s1",
+        crate::agent_data::formats::WIRE_SCHEMA_VERSION,
+    );
     let end = 4 + u32::from_be_bytes(snapshot[..4].try_into().unwrap()) as usize;
     let mut header: snapshot::Header = serde_json::from_slice(&snapshot[4..end]).unwrap();
     let mut body = String::new();

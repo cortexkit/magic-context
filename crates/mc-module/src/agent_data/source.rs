@@ -350,8 +350,8 @@ async fn prepare_one<H: Host>(
     .await?
     .map_err(snapshot_refusal)?;
     let version = encoded.header.schema_version;
-    if version != i64::from(SCHEMA_VERSION) {
-        return Err(prepare_version_mismatch("mc.db", version, SCHEMA_VERSION));
+    if version != super::formats::WIRE_SCHEMA_VERSION {
+        return Err(unavailable(format!("incompatible_version: the snapshot has format {version}, but this build writes format {}", super::formats::WIRE_SCHEMA_VERSION)));
     }
     let session_ref = session_ref(session);
     let file = snapshot_file(db, cut, &session_ref);

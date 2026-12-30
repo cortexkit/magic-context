@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use super::install;
 use super::moved::{self, MOVED};
 use super::snapshot::{self, Header, Rows, Snapshot};
-use crate::context_db::{ContextDb, SCHEMA_VERSION};
+use crate::context_db::ContextDb;
 
 const HARNESS: &str = "pi";
 const SESSION: &str = "s1";
@@ -279,7 +279,7 @@ fn a_snapshot_is_the_same_bytes_every_time_and_names_rows_by_natural_keys() {
         ("thalamus-harness", HARNESS, SESSION)
     );
     assert_eq!(header.project.as_deref(), Some(PROJECT));
-    assert_eq!(header.schema_version, i64::from(SCHEMA_VERSION));
+    assert_eq!(header.schema_version, super::formats::WIRE_SCHEMA_VERSION);
     assert_eq!(
         header.body_sha256,
         snapshot::sha256_hex(&first.bytes[4 + header_length..])

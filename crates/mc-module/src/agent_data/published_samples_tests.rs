@@ -7,6 +7,7 @@ fn snapshot_at_123(cut: &str, seed: impl FnOnce(&Connection)) -> snapshot::Encod
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mc.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
+    crate::context_db::rewind_126_for_tests(&path);
     crate::context_db::rollback_context_125(&path).unwrap();
     crate::context_db::rollback_context_124(&path).unwrap();
     let mut conn = crate::sqlite_checkpoint::open_context(&path, Default::default()).unwrap();
