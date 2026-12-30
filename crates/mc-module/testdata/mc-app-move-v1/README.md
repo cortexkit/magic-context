@@ -21,8 +21,15 @@ chats can include `detail_code`, for example `list_mismatch`.
 Summaries of messages no longer in the chat are left as `not_in_chat`. A
 note's text still comes across if an anchor is missing: the copier clears
 only the anchor it cannot place.
-An after-switch move never replaces a chat from an earlier switched move.
-Old rows not present in that destination are left with reason `moved_before`.
+
+`app_move.went_back` returns the move in state `went_back` with
+`went_back_at_ms`, unchanged on repeats, or `{"move":null}` without a move ID.
+`not_switched` means the move's data is not yet in use. Whether or not a later
+`start` sets `after_switch`, it keeps chats already used in CortexKit
+(`moved_before`) and brings over their new session notes without links to old
+messages. It can replace an unopened copy if the old chat changed. A memory,
+project note, or primer changed on both sides stays as it is in CortexKit and
+is reported as `changed_in_both`.
 
 A successful give-up can include `{"kind":"chat","reason":"opened","count":1}`
 in `move.left` for a chat that had its own Setup. The project service reports
