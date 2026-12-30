@@ -4137,6 +4137,7 @@ const SOURCE_FILE_DATA = [
 "w:s-dev-cache.ts",
 "r:npm-registry.ts",
 "r:opencode-db-path.ts",
+"s:wn-app-record.ts",
 "r:prompt-async-transport.ts",
 "y:surface-runtime.ts",
 "15:.ts",
