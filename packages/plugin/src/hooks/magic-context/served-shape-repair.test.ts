@@ -89,6 +89,18 @@ describe("served-shape copied-tag decisions", () => {
         db.close();
     });
 
+    it("fills a frozen slot that holds only a section sign", () => {
+        const db = database();
+        const empty = { info: { id: "old" }, parts: [{ type: "text", text: "" }] };
+        prepareServedShapeRepair(db, "poisoned", adaptPayload(draft()).messages, () => [
+            empty,
+        ]).apply(true);
+        const mapped = adaptPayload(draft("openai", "§"));
+        prepareServedShapeRepair(db, "poisoned", mapped.messages, () => [empty]).apply(false);
+        expect(mapped.messages[0].parts[0]).toMatchObject({ type: "text", text: "§58§" });
+        db.close();
+    });
+
     it("requires unambiguous readable evidence of a served empty slot", () => {
         const db = database();
         const mapped = adaptPayload(draft());
