@@ -20,12 +20,9 @@ use super::*;
 
 mod missing_guards;
 
-macro_rules! preview {
+macro_rules! recorded {
     ($name:literal) => {
-        include_bytes!(concat!(
-            "../../../testdata/own-chat-list-v1-preview/",
-            $name
-        ))
+        include_bytes!(concat!("../../../testdata/own-chat-list-v1/", $name))
     };
 }
 
@@ -188,7 +185,7 @@ async fn setup(f: &Fixture, key: SessionRef, probe: &SetupProbe, window: u64) ->
     session
 }
 
-fn preview_call(
+fn recorded_call(
     app: &str,
     method: &str,
     params: &Value,
@@ -197,13 +194,13 @@ fn preview_call(
     if method == personal::CHAT_LIST {
         let (request, reply): (&[u8], &[u8]) = if app == "pi" {
             (
-                preview!("pi.first.request.json"),
-                preview!("pi.first.reply.json"),
+                recorded!("pi.first.request.json"),
+                recorded!("pi.first.reply.json"),
             )
         } else {
             (
-                preview!("opencode2.first.request.json"),
-                preview!("opencode2.first.reply.json"),
+                recorded!("opencode2.first.request.json"),
+                recorded!("opencode2.first.reply.json"),
             )
         };
         let checked: Value = serde_json::from_slice(request).unwrap();
@@ -215,20 +212,20 @@ fn preview_call(
             assert_eq!(params[field], checked["params"][field]);
         }
         if app == "pi" {
-            sealed.use_preview(reply, preview!("pi.first.list.json"));
+            sealed.use_recorded(reply, recorded!("pi.first.list.json"));
         }
         return Ok(reply.to_vec());
     }
     if app == "opencode2" && method == crate::harness_switch::list::LIST_PAGE {
         let (request, reply): (&[u8], &[u8]) = if params["offset"] == 0 {
             (
-                preview!("opencode2.page-1.request.json"),
-                preview!("opencode2.page-1.reply.json"),
+                recorded!("opencode2.page-1.request.json"),
+                recorded!("opencode2.page-1.reply.json"),
             )
         } else {
             (
-                preview!("opencode2.page-2.request.json"),
-                preview!("opencode2.page-2.reply.json"),
+                recorded!("opencode2.page-2.request.json"),
+                recorded!("opencode2.page-2.reply.json"),
             )
         };
         let expected: Value = serde_json::from_slice(request).unwrap();
@@ -240,7 +237,7 @@ fn preview_call(
     sealed.answer(method, params, |_, _| unreachable!())
 }
 
-fn preview_entries(body: &[u8]) -> Vec<Entry> {
+fn recorded_entries(body: &[u8]) -> Vec<Entry> {
     let (list, _) = crate::import::list::parse_personal(body).unwrap();
     list.messages
         .into_iter()
@@ -284,18 +281,18 @@ fn preview_entries(body: &[u8]) -> Vec<Entry> {
 }
 
 #[tokio::test]
-async fn preview_replays_second_look_receipts_and_page_refusals() {
+async fn recorded_lists_replay_second_look_receipts_and_page_refusals() {
     let f = Fixture::new();
     for (request, reply, list) in [
         (
-            preview!("opencode2.again-unchanged.request.json").as_slice(),
-            preview!("opencode2.again-unchanged.reply.json").as_slice(),
+            recorded!("opencode2.again-unchanged.request.json").as_slice(),
+            recorded!("opencode2.again-unchanged.reply.json").as_slice(),
             None,
         ),
         (
-            preview!("opencode2.again-changed.request.json").as_slice(),
-            preview!("opencode2.again-changed.reply.json").as_slice(),
-            Some(preview!("opencode2.again-changed.list.json").as_slice()),
+            recorded!("opencode2.again-changed.request.json").as_slice(),
+            recorded!("opencode2.again-changed.reply.json").as_slice(),
+            Some(recorded!("opencode2.again-changed.list.json").as_slice()),
         ),
     ] {
         let expected = serde_json::from_slice::<Value>(request).unwrap()["params"].clone();
@@ -303,7 +300,7 @@ async fn preview_replays_second_look_receipts_and_page_refusals() {
             if method == personal::CHAT_LIST {
                 assert_eq!(params, &expected);
                 if let Some(list) = list {
-                    sealed.use_preview(reply, list);
+                    sealed.use_recorded(reply, list);
                 }
                 return Ok(reply.to_vec());
             }
@@ -329,13 +326,14 @@ async fn preview_replays_second_look_receipts_and_page_refusals() {
         .unwrap();
         match (list, answer) {
             (None, personal::Answer::Unchanged) => (),
-            (Some(_), personal::Answer::Listed(listed)) => {
+            (Some(recorded_list), personal::Answer::Listed(listed)) => {
                 let (list, prefix) = personal::read(f.fake.as_ref(), &listed, from)
                     .await
                     .unwrap();
+                let raw: Value = serde_json::from_slice(recorded_list).unwrap();
                 assert_eq!(list.messages.len(), 8);
-                assert_eq!(prefix, Some((4, 4827)));
-                let refused = serde_json::from_slice::<Vec<Value>>(preview!("refusals.json"))
+                assert_eq!(prefix, Some((4, raw["numbers_before"].as_u64().unwrap())));
+                let refused = serde_json::from_slice::<Vec<Value>>(recorded!("refusals.json"))
                     .unwrap()
                     .pop()
                     .unwrap();
@@ -357,27 +355,46 @@ async fn preview_replays_second_look_receipts_and_page_refusals() {
 }
 
 #[tokio::test]
-async fn preview_replays_both_apps_and_renders_the_prepared_head_for_the_setup_window() {
+async fn recorded_lists_replay_both_apps_and_renders_the_prepared_head_for_the_setup_window() {
     for (app, request, reply, list) in [
         (
             "opencode2",
-            preview!("opencode2.first.request.json").as_slice(),
-            preview!("opencode2.first.reply.json").as_slice(),
-            preview!("opencode2.first.list.json").as_slice(),
+            recorded!("opencode2.first.request.json").as_slice(),
+            recorded!("opencode2.first.reply.json").as_slice(),
+            recorded!("opencode2.first.list.json").as_slice(),
         ),
         (
             "pi",
-            preview!("pi.first.request.json").as_slice(),
-            preview!("pi.first.reply.json").as_slice(),
-            preview!("pi.first.list.json").as_slice(),
+            recorded!("pi.first.request.json").as_slice(),
+            recorded!("pi.first.reply.json").as_slice(),
+            recorded!("pi.first.list.json").as_slice(),
         ),
     ] {
         let req: Value = serde_json::from_slice(request).unwrap();
         let reply: Value = serde_json::from_slice(reply).unwrap();
         let source = req["params"]["source"]["session"].as_str().unwrap();
         let target = reply["result"]["session"].as_str().unwrap();
-        let entries = preview_entries(list);
+        let entries = recorded_entries(list);
         let (first, cut, tail) = (&entries[0].mid, &entries[4].mid, &entries[5].mid);
+        // What the chat's newest answer holds differs between the two apps.
+        let raw: Value = serde_json::from_slice(list).unwrap();
+        let answer = &raw["messages"][5];
+        let (parts, numbers) = (
+            answer["parts"].as_array().unwrap(),
+            answer["numbers"].as_array().unwrap(),
+        );
+        let part_of = |kind: &str| parts.iter().position(|part| part["kind"] == kind);
+        let edit_id = |part: usize| parts[part]["edit_id"].as_str().unwrap().to_owned();
+        let number_of = |part: usize| {
+            numbers
+                .iter()
+                .find(|number| number["part"] == part)
+                .unwrap()["number"]
+                .as_u64()
+                .unwrap()
+        };
+        let text = part_of("text").unwrap();
+        let call = part_of("tool_call");
         let f = Fixture::new();
         let old = f.legacy();
         let folder = f.folder("colours");
@@ -402,18 +419,36 @@ async fn preview_replays_both_apps_and_renders_the_prepared_head_for_the_setup_w
             "dropped",
             Some("full"),
         );
-        tag(
-            &old,
-            app,
-            source,
-            4821,
-            "tool",
-            "call_0001",
-            Some(tail),
-            "dropped",
-            Some("skeleton_real"),
-        );
-        let text_index = if app == "pi" { 0 } else { 1 };
+        // The highest old number is the floor that the recorded call names.
+        let highest = req["params"]["tag_floor"].as_i64().unwrap();
+        if let Some(call) = call {
+            tag(
+                &old,
+                app,
+                source,
+                highest,
+                "tool",
+                parts[call]["call_id"].as_str().unwrap(),
+                Some(tail),
+                "dropped",
+                Some("skeleton_real"),
+            );
+        } else {
+            let summarized = &entries[1].mid;
+            tag(
+                &old,
+                app,
+                source,
+                highest,
+                "text",
+                &format!("{summarized}:p0"),
+                None,
+                "active",
+                None,
+            );
+        }
+        // Pi counted only a message's texts, OpenCode every part of it.
+        let text_index = if app == "pi" { 0 } else { text };
         tag(
             &old,
             app,
@@ -434,7 +469,7 @@ async fn preview_replays_both_apps_and_renders_the_prepared_head_for_the_setup_w
         drop(old);
         let sealed = lists::SealedList::default();
         *f.fake.personal.lock().unwrap() = Some(Arc::new(move |method, params| {
-            preview_call(app, method, params, &sealed)
+            recorded_call(app, method, params, &sealed)
         }));
         let engine = f.engine();
         start(&engine).await;
@@ -444,18 +479,26 @@ async fn preview_replays_both_apps_and_renders_the_prepared_head_for_the_setup_w
         assert_eq!(tally(&result, "note"), (1, 1, 0));
         assert_eq!(tally(&result, "dismissed_note"), (1, 1, 0));
         assert_eq!(result["chats"], json!({"done":1,"total":1}));
-        assert_eq!(result["messages"], json!({"done":12,"total":12}));
+        let read = entries.len() + 5;
+        assert_eq!(result["messages"], json!({"done":read,"total":read}));
+        let kept: Vec<_> = std::iter::once(text).chain(call).map(number_of).collect();
+        for number in &kept {
+            assert_eq!(
+                count(
+                    &f.dest(),
+                    &format!("SELECT count(*) FROM tags WHERE tag_number = {number}")
+                ),
+                1,
+                "{app}: {number}"
+            );
+        }
         assert_eq!(
             count(
                 &f.dest(),
-                "SELECT count(*) FROM tags WHERE tag_number IN (4829,4830)"
-            ),
-            2
-        );
-        assert_eq!(
-            count(
-                &f.dest(),
-                "SELECT count(*) FROM tags WHERE tag_number <= 4827"
+                &format!(
+                    "SELECT count(*) FROM tags WHERE tag_number <= {}",
+                    raw["numbers_before"]
+                )
             ),
             0
         );
@@ -487,9 +530,23 @@ async fn preview_replays_both_apps_and_renders_the_prepared_head_for_the_setup_w
             assert!(ops
                 .iter()
                 .any(|op| matches!(op, EditOp::Cut { through } if through == cut)));
-            assert!(ops.iter().any(|op| matches!(op, EditOp::Drop { mid, part: Some(part) } if mid == tail && part == "0")));
-            assert!(ops.iter().any(|op| matches!(op, EditOp::Drop { mid, part: Some(part) } if mid == tail && part == "1")));
-            assert!(ops.iter().any(|op| matches!(op, EditOp::Replace { mid, part, value, .. } if mid == tail && part == "2" && *value == json!("[dropped \u{a7}4830\u{a7}]"))));
+            let dropped = |part: usize| {
+                let id = edit_id(part);
+                ops.iter().any(|op| matches!(op, EditOp::Drop { mid, part: Some(part) } if mid == tail && *part == id))
+            };
+            assert!(dropped(text), "{app}: the queued drop");
+            for (part, listed) in parts.iter().enumerate() {
+                if listed["signed"] == true {
+                    assert!(dropped(part), "{app}: signed thinking behind a new head");
+                }
+            }
+            if let Some(call) = call {
+                let (id, body) = (
+                    edit_id(call),
+                    format!("[dropped \u{a7}{}\u{a7}]", number_of(call)),
+                );
+                assert!(ops.iter().any(|op| matches!(op, EditOp::Replace { mid, part, value, .. } if mid == tail && *part == id && *value == json!(body))));
+            }
             assert_eq!(
                 format!("{ops:?}").contains("FULL COLOUR DETAIL"),
                 window == 100_000,

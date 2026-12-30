@@ -1,0 +1,13 @@
+{
+  "method": "personal.chat_list",
+  "params": {
+    "known_version": "00000000000000000000000000000001",
+    "parts_from": "msg_00000000000000000000000005",
+    "source": {
+      "harness": "opencode2",
+      "location": "/home/example/.local/share/opencode/opencode.db",
+      "session": "ses_00000000000000000000000000001"
+    },
+    "tag_floor": 4821
+  }
+}
