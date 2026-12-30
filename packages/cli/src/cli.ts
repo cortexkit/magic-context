@@ -4,6 +4,7 @@ import { setStoragePrivatePermissionEnforcement } from "@magic-context/core/shar
 import { HARNESS_NAMES, isHarnessKind } from "./adapters/types";
 import { childCommands, hasHelpFlag, helpHint, renderHelp } from "./lib/cli-help";
 import { commandTokens, findOption } from "./lib/cli-options";
+import { stopsForMove } from "./lib/own-app-state";
 import { isPromptCancelledError } from "./lib/prompts";
 import { runSqlitePreflight } from "./lib/sqlite-preflight";
 
@@ -136,6 +137,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         setStoragePrivatePermissionEnforcement(
             loadPluginConfig(process.cwd()).storage.enforce_private_permissions,
         );
+        if (stopsForMove(console.log)) return 1;
         // Await here, inside the try: returning the command's promise directly
         // would let a cancelled prompt reject past this handler, so the
         // process-level handler printed "Cancelled." again and exited 1.

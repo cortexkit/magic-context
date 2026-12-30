@@ -84,7 +84,6 @@ import { describeUncopiedLegacyStore } from "../lib/legacy-store-notice";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-pi";
 import { isOpenCodePluginDistTag } from "../lib/opencode-plugin-cache";
-import { readCliOwnAppState, reportOwnAppState } from "../lib/own-app-state";
 import {
     getPiAgentConfigDir,
     getPiCacheRoot,
@@ -674,8 +673,6 @@ async function runHealthChecks(options: {
     quiet?: boolean;
     configMigrationWarnings?: readonly string[];
     force?: boolean;
-    reportOwnership?: boolean;
-    ownership: ReturnType<typeof readCliOwnAppState>;
 }): Promise<HealthReport> {
     const results: CheckResult[] = [];
     const userConfigMigrationRefused = hasUserConfigLocationMigrationRefusal(
@@ -690,8 +687,6 @@ async function runHealthChecks(options: {
     const self = options.deps.selfVersion();
 
     const pi = options.deps.detectPiBinary();
-    if (pi && options.reportOwnership)
-        reportOwnAppState("pi", options.ownership, options.prompts.log.info);
     const piVersion = pi ? options.deps.getPiVersion(pi.path) : null;
     if (!pi) add(results, "fail", "Pi binary not found on PATH or at ~/.pi/bin/pi");
 
@@ -719,14 +714,14 @@ async function runHealthChecks(options: {
     let packages: unknown[] = [];
     let piPluginInstalled = false;
     if (!existsSync(settingsPath)) {
-        if (pi && options.ownership === "none") {
+        if (pi) {
             add(
                 results,
                 "info",
                 `${piVersion ? `Pi ${piVersion}` : "Pi"} found; Magic Context is not installed there (run setup to add it)`,
             );
         }
-        repairPlan.addPackageEntry = options.ownership === "none";
+        repairPlan.addPackageEntry = true;
     } else {
         const parsed = readJsonc(settingsPath);
         if (parsed.error) {
@@ -738,14 +733,14 @@ async function runHealthChecks(options: {
                 add(results, "pass", `Pi settings found at ${settingsPath}`);
                 add(results, "pass", `${PI_PACKAGE_SOURCE} is registered in packages[]`);
             } else {
-                if (pi && options.ownership === "none") {
+                if (pi) {
                     add(
                         results,
                         "info",
                         `${piVersion ? `Pi ${piVersion}` : "Pi"} found; Magic Context is not installed there (run setup to add it)`,
                     );
                 }
-                repairPlan.addPackageEntry = options.ownership === "none";
+                repairPlan.addPackageEntry = true;
             }
         }
     }
@@ -1599,15 +1594,12 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
     }
 
     prompts.intro("Magic Context for Pi Doctor");
-    const ownership = readCliOwnAppState("pi");
     const first = await runHealthChecks({
         cwd,
         prompts,
         deps,
         configMigrationWarnings,
         force: options.force,
-        reportOwnership: true,
-        ownership,
     });
     console.log("");
     prompts.log.message(`Summary: PASS ${first.pass} / WARN ${first.warn} / FAIL ${first.fail}`);
@@ -1624,7 +1616,6 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
             deps,
             configMigrationWarnings,
             force: false,
-            ownership,
         });
         console.log("");
         prompts.log.message(

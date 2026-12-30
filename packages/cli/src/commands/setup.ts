@@ -7,14 +7,11 @@
  * DCP/OMO conflicts, while Pi and OMP share the extension runtime but differ in
  * installation and native context/memory conflict handling.
  */
-import { openCodeHostGenerationFromVersion } from "@magic-context/core/shared/opencode-db-path";
 import type { HarnessAdapter } from "../adapters/types";
 import { commandTokens, findOption } from "../lib/cli-options";
 import { offerDashboardInstall } from "../lib/dashboard-install";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
-import { detectOpenCode } from "../lib/opencode-detect";
-import { getOpenCodeVersion } from "../lib/opencode-helpers";
-import { readCliOwnAppState, reportOwnAppState } from "../lib/own-app-state";
+import { leavesToCortexKit } from "../lib/own-app-state";
 import { intro, log, note, outro } from "../lib/prompts";
 import { runDoctorStoreInit } from "./doctor-store";
 import { runSetup as runOmpSetup } from "./setup-omp";
@@ -41,17 +38,8 @@ export async function runSetup(argv: string[]): Promise<number> {
         return 1;
     }
 
-    // Setup can only configure one harness. If it is owned by CortexKit, do
-    // not initialize the old store or tell the user to reload the old entry.
-    const target = adapters[0]?.kind;
-    if (target === "opencode" || target === "pi") {
-        const app = target === "opencode" ? "opencode2" : "pi";
-        const ownership = readCliOwnAppState(app);
-        if (ownership !== "none" && (app === "pi" || !isOpenCode1())) {
-            reportOwnAppState(app, ownership, log.info);
-            return 0;
-        }
-    }
+    // Setup configures one harness at a time.
+    if (adapters[0] && leavesToCortexKit(adapters[0].kind, log.info)) return 0;
 
     if (!dryRun && runDoctorStoreInit(log.info) !== 0) {
         outro("Setup stopped — shared store initialization failed.");
@@ -88,13 +76,6 @@ export async function runSetup(argv: string[]): Promise<number> {
     if (!dryRun) await offerDashboardInstall(argv);
     outro(dryRun ? "Dry run done — no changes were made." : "Done.");
     return 0;
-}
-
-function isOpenCode1(): boolean {
-    const detected = detectOpenCode();
-    if (detected.kind !== "cli") return false;
-    const version = getOpenCodeVersion(detected.binary);
-    return !!version && openCodeHostGenerationFromVersion(version) === "v1";
 }
 
 async function dispatchSetup(adapter: HarnessAdapter, dryRun: boolean): Promise<number> {

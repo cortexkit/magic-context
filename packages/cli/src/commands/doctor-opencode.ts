@@ -120,7 +120,6 @@ import {
 } from "../lib/opencode-plugin-cache";
 import { pluginConfigKeyFor, readPluginEntries } from "../lib/opencode-plugin-registration";
 import { inspectPinnedOpenCodePluginSchemaFences } from "../lib/opencode-plugin-schema-fence";
-import { readCliOwnAppState, reportOwnAppState } from "../lib/own-app-state";
 import { detectConfigPaths } from "../lib/paths";
 import { confirm, intro, log, outro, selectOne, spinner, text } from "../lib/prompts";
 import {
@@ -1442,17 +1441,6 @@ export async function runDoctor(
         readOpenCodeStoreGeneration(),
     );
     const storeGeneration = storeChoice.generation;
-    // Desktop has no CLI to version. A valid OpenCode 2 record for this config
-    // directory also covers that install; a known OpenCode 1 CLI never uses it.
-    const activeIsOpenCode2 = hostGeneration === "v2" || activeInstallation.kind === "desktop";
-    const hasOpenCode2 =
-        activeIsOpenCode2 ||
-        installationReports.some(
-            ({ version }) => openCodeHostGenerationFromVersion(version) === "v2",
-        );
-    const ownership = hasOpenCode2 ? readCliOwnAppState("opencode2") : "none";
-    reportOwnAppState("opencode2", ownership, log.info);
-    const setupOwnsActiveHost = activeIsOpenCode2 && ownership !== "none";
     if (storeChoice.source !== "cli") {
         log.info(`Store checks use ${describeOpenCodeHostChoice(storeChoice)}.`);
     }
@@ -1723,8 +1711,7 @@ export async function runDoctor(
     } else {
         warn(`No magic-context.jsonc found — using defaults`);
         log.info(await rerankConfigSummary(undefined, process.cwd()));
-        if (!setupOwnsActiveHost)
-            log.info("  Run 'setup' to create one with model recommendations");
+        log.info("  Run 'setup' to create one with model recommendations");
     }
 
     // 3b. Migrate deprecated experimental config keys in magic-context.jsonc
@@ -2058,14 +2045,13 @@ export async function runDoctor(
     // When the config can't be read, whether Magic Context is registered is
     // unknown. Run the install checks rather than silently skipping them.
     if (!magicContextStatusKnown) magicContextInstalled = true;
-    const hostPluginStatus =
-        magicContextStatusKnown && (!setupOwnsActiveHost || magicContextInstalled)
-            ? getOpenCodePluginHostStatus(
-                  openCodeHostLabel,
-                  activeInstallation.version,
-                  magicContextInstalled,
-              )
-            : null;
+    const hostPluginStatus = magicContextStatusKnown
+        ? getOpenCodePluginHostStatus(
+              openCodeHostLabel,
+              activeInstallation.version,
+              magicContextInstalled,
+          )
+        : null;
     if (hostPluginStatus?.status === "info") log.info(hostPluginStatus.message);
     else if (hostPluginStatus?.status === "fail") fail(hostPluginStatus.message);
     else if (magicContextInstalled && hostGeneration === "v2") {
@@ -2184,7 +2170,7 @@ export async function runDoctor(
     // 1.x-only surface and writing it on a 2.x host would register nothing.
     if (magicContextInstalled && hostGeneration === "v2") {
         pass("TUI sidebar loads from the plugin entry on OpenCode 2 (tui.json not used)");
-    } else if (magicContextInstalled && !setupOwnsActiveHost) {
+    } else if (magicContextInstalled) {
         const tuiAdded = ensureTuiPluginEntry();
         if (tuiAdded) {
             pass("Added TUI sidebar plugin to tui.json");

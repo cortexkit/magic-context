@@ -20,6 +20,7 @@ import {
     openExistingContextDatabaseForMutation,
 } from "../lib/database-access";
 import { resolveAdaptersForCommand } from "../lib/harness-select";
+import { leavesToCortexKit } from "../lib/own-app-state";
 import { confirm, intro, log, outro, selectMany, spinner } from "../lib/prompts";
 import { describeSharedStorageFolder } from "../lib/shared-storage-folder";
 import {
@@ -48,15 +49,18 @@ export async function runDoctor(options: RunDoctorOptions): Promise<number> {
     if (options.clear) return runClear();
 
     const argv = options.argv ?? [];
-    const adapters = await resolveAdaptersForCommand(argv, {
+    const selected = await resolveAdaptersForCommand(argv, {
         allowMulti: true,
         verb: "diagnose",
     });
 
-    if (adapters.length === 0) {
+    if (selected.length === 0) {
         log.warn("No harness selected.");
         return 0;
     }
+    // Before everything below: each step may write to settings or the database.
+    const adapters = selected.filter(({ kind }) => !leavesToCortexKit(kind, log.info));
+    if (adapters.length === 0) return 0;
 
     // The v22 backfill commands operate on the SHARED cortexkit DB (harness-
     // agnostic — there is no per-harness shard for backfill state). Run them
