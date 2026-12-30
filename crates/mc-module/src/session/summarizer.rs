@@ -97,10 +97,15 @@ impl Session {
     }
 
     pub(crate) fn summary_way(&self) -> crate::personal::Way {
-        use crate::personal::{way, Work};
+        self.way(crate::personal::Work::Summary)
+    }
+
+    /// Who does this work for the chat, if anybody may: after a way back to
+    /// the old plugin, nobody does any for a person's chats of that app.
+    pub(super) fn way(&self, work: crate::personal::Work) -> crate::personal::Way {
         self.personal_background.as_ref().map_or_else(
-            || way(self.personal(), Work::Summary),
-            |background| background.way(self.personal(), &self.key.harness, Work::Summary),
+            || crate::personal::way(self.personal(), work),
+            |background| background.way(self.personal(), &self.key.harness, work),
         )
     }
 

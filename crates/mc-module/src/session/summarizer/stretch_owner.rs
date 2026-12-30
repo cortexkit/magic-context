@@ -25,7 +25,7 @@ impl Session {
     }
 
     pub(crate) fn supports_stretch_writes(&self) -> bool {
-        crate::personal::way(self.personal(), crate::personal::Work::Stretch).available()
+        self.way(crate::personal::Work::Stretch).available()
             && self.management.managed()
             && self.db.is_some()
             && self.features.summarizer
@@ -35,7 +35,7 @@ impl Session {
     /// Used only by the worker's background job, not by a request or a fold.
     /// Never starts an ordinary run or changes its admission state.
     pub(crate) fn stretch_write_admitted(&mut self, settings: &Settings) -> bool {
-        crate::personal::way(self.personal(), crate::personal::Work::Stretch).available()
+        self.way(crate::personal::Work::Stretch).available()
             && self.management.managed()
             && !pass::at_execute(&self.pressure(), settings)
             && !self.summaries_wait_for_account()

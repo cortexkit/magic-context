@@ -118,7 +118,7 @@ fn personal_stretch_permission_requires_new_compartments() {
         &route,
         &crate::personal::tests::setup("head"),
         crate::preset::features("head").unwrap(),
-        Some(db),
+        Some(db.clone()),
     );
     session.remember_chat_scope(&route);
     assert!(session.personal());
@@ -128,6 +128,13 @@ fn personal_stretch_permission_requires_new_compartments() {
     assert!(!session.take_stretch_check());
     session.note_stretch_publication(true);
     assert!(session.take_stretch_check());
+
+    // After a way back to the old plugin nobody writes for this app's chats.
+    let background = Arc::new(crate::personal::Background::default());
+    session.personal_background = Some(background.clone());
+    assert!(session.supports_stretch_writes());
+    background.test_pause(&db, "opencode2");
+    assert!(!session.supports_stretch_writes());
 }
 
 #[test]
