@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -26,7 +25,8 @@ use cortexkit_bus_naming::{
     DiscardPolicy, Operation,
 };
 use mc_share::hub::{Hub, Unavailable};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod auth;
@@ -59,7 +59,6 @@ pub struct Server {
     hub_server: Broker,
     _local_server: Broker,
     pub leaf: proxy::Proxy,
-    monitor: u16,
     modules: Vec<ConnectOptions>,
     refused: Vec<Arc<AtomicBool>>,
     pub port: u16,
@@ -72,14 +71,24 @@ struct Broker {
     root: tempfile::TempDir,
     child: Option<Child>,
     port: u16,
+    monitor: Option<u16>,
     ready_as: ConnectOptions,
+}
+
+#[derive(Deserialize)]
+struct BoundPorts {
+    nats: Vec<String>,
+    #[serde(default)]
+    monitoring: Vec<String>,
+}
+
+fn listener_port(url: &str) -> u16 {
+    url.rsplit_once(':').unwrap().1.parse().unwrap()
 }
 
 impl Server {
     pub async fn new(binary: PathBuf, remove_grant: Option<&str>) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let leaf_port = free_port();
-        let monitor = free_port();
         let hub_operator = auth::Operator::new();
         let hub_account = auth::Account::new("hub", true);
         let administrator = hub_account.credential("admin", json!({}), json!({}));
@@ -124,11 +133,11 @@ impl Server {
             ConnectOptions::with_credentials(&administrator).unwrap(),
             |root| {
                 let authentication = hub_operator.config(root, &[hub_account]);
-                format!("{authentication}\nhttp: \"127.0.0.1:{monitor}\"\nleafnodes {{ listen: \"127.0.0.1:{leaf_port}\", no_advertise: true }}")
+                format!("{authentication}\nhttp: \"127.0.0.1:-1\"\nleafnodes {{ listen: \"127.0.0.1:-1\", no_advertise: true }}")
             },
         );
         hub_server.start().await;
-        let leaf = proxy::Proxy::leaf(leaf_port).await;
+        let leaf = proxy::Proxy::leaf(hub_server.leaf_port().await).await;
         let mut local_server = Broker::new(binary, "local", modules[0].clone(), |root| {
             let remotes = local_accounts
                 .iter()
@@ -155,7 +164,6 @@ impl Server {
             hub_server,
             _local_server: local_server,
             leaf,
-            monitor,
             modules,
             refused: (0..BOXES)
                 .map(|_| Arc::new(AtomicBool::new(false)))
@@ -167,27 +175,15 @@ impl Server {
 
     pub async fn start(&mut self) {
         self.hub_server.start().await;
+        self.leaf
+            .set_backend(Some(self.hub_server.leaf_port().await));
         self.wait_leaves().await;
     }
 
     pub async fn leaf_count(&self) -> usize {
-        tokio::time::timeout(PROBE, async {
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", self.monitor))
-                .await
-                .unwrap();
-            socket
-                .write_all(b"GET /leafz HTTP/1.0\r\n\r\n")
-                .await
-                .unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).await.unwrap();
-            let (_, body) = response.split_once("\r\n\r\n").unwrap();
-            serde_json::from_str::<serde_json::Value>(body).unwrap()["leafnodes"]
-                .as_u64()
-                .unwrap() as usize
-        })
-        .await
-        .expect("hub did not answer /leafz")
+        self.hub_server.monitoring("/leafz").await["leafnodes"]
+            .as_u64()
+            .unwrap() as usize
     }
 
     pub async fn wait_leaves(&self) {
@@ -201,6 +197,7 @@ impl Server {
     }
 
     pub fn stop(&mut self) {
+        self.leaf.set_backend(None);
         self.hub_server.stop();
     }
 
@@ -272,14 +269,6 @@ impl Server {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 impl Broker {
     fn new(
         binary: PathBuf,
@@ -289,16 +278,18 @@ impl Broker {
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let extra = config(root.path());
-        let port = free_port();
+        // Let NATS hold its own dynamically assigned ports. Releasing a
+        // probe socket before spawn lets another process claim the port.
         std::fs::write(root.path().join("server.conf"), format!(
-            "listen: \"127.0.0.1:{port}\"\nmax_control_line: 65536\njetstream {{ store_dir: {:?}, domain: {domain} }}\n{extra}\n",
+            "listen: \"127.0.0.1:-1\"\nmax_control_line: 65536\njetstream {{ store_dir: {:?}, domain: {domain} }}\n{extra}\n",
             root.path().join("jetstream"),
         )).unwrap();
         Self {
             binary,
             root,
             child: None,
-            port,
+            port: 0,
+            monitor: None,
             ready_as,
         }
     }
@@ -307,18 +298,62 @@ impl Broker {
         self.ready_as.clone().connect(address(self.port)).await
     }
 
+    async fn monitoring(&self, path: &str) -> Value {
+        tokio::time::timeout(PROBE, async {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", self.monitor.unwrap()))
+                .await
+                .unwrap();
+            socket
+                .write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("hub did not answer {path}"))
+    }
+
+    async fn leaf_port(&self) -> u16 {
+        // The ports file omits the leaf listener; /varz reports the bound port.
+        tokio::time::timeout(PROBE, async {
+            loop {
+                if let Some(port) = self.monitoring("/varz").await["leaf"]["port"]
+                    .as_u64()
+                    .filter(|port| *port != 0)
+                {
+                    return u16::try_from(port).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("hub did not publish its leaf listener port")
+    }
+
+    fn ports_file(&self, pid: u32) -> PathBuf {
+        let binary = self.binary.file_name().unwrap().to_string_lossy();
+        self.root.path().join(format!("{binary}_{pid}.ports"))
+    }
+
     async fn start(&mut self) {
         assert!(self.child.is_none());
         let log = std::fs::File::create(self.root.path().join("server.log")).unwrap();
-        self.child = Some(
-            Command::new(&self.binary)
-                .arg("-c")
-                .arg(self.root.path().join("server.conf"))
-                .stdout(Stdio::null())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
+        let child = Command::new(&self.binary)
+            .arg("-c")
+            .arg(self.root.path().join("server.conf"))
+            .arg("--ports_file_dir")
+            .arg(self.root.path())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let ports_file = self.ports_file(child.id());
+        self.child = Some(child);
+        self.port = 0;
+        self.monitor = None;
         tokio::time::timeout(PROBE, async {
             loop {
                 if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
@@ -327,9 +362,19 @@ impl Broker {
                         std::fs::read_to_string(self.root.path().join("server.log")).unwrap()
                     );
                 }
-                if let Ok(client) = self.client().await {
-                    if client.flush().await.is_ok() {
-                        break;
+                if self.port == 0 {
+                    if let Ok(bytes) = std::fs::read(&ports_file) {
+                        if let Ok(ports) = serde_json::from_slice::<BoundPorts>(&bytes) {
+                            self.port = listener_port(&ports.nats[0]);
+                            self.monitor = ports.monitoring.first().map(|url| listener_port(url));
+                        }
+                    }
+                }
+                if self.port != 0 {
+                    if let Ok(client) = self.client().await {
+                        if client.flush().await.is_ok() {
+                            break;
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -345,6 +390,7 @@ impl Broker {
             // without a graceful connection drain.
             let _ = child.kill();
             child.wait().unwrap();
+            let _ = std::fs::remove_file(self.ports_file(child.id()));
         }
     }
 }

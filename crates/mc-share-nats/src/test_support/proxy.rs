@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
@@ -46,6 +46,7 @@ pub struct Proxy {
     cut: watch::Sender<u64>,
     counts: Arc<Counts>,
     target: Arc<Mutex<Option<String>>>,
+    backend: Arc<AtomicU16>,
     task: JoinHandle<()>,
 }
 
@@ -70,6 +71,8 @@ impl Proxy {
         let metrics = counts.clone();
         let target = Arc::new(Mutex::new(None));
         let held_target = target.clone();
+        let backend = Arc::new(AtomicU16::new(server));
+        let backend_port = backend.clone();
         let task = tokio::spawn(async move {
             let mut links = JoinSet::new();
             loop {
@@ -83,8 +86,10 @@ impl Proxy {
                         let inbound = inbound.clone();
                         let counts = metrics.clone();
                         let target = held_target.clone();
+                        let server = backend_port.load(Relaxed);
                         links.spawn(async move {
                             let _close = CountClose(counts.clone());
+                            if server == 0 { return; }
                             let Ok(backend) = TcpStream::connect(("127.0.0.1", server)).await else { return };
                             socket.set_nodelay(true).unwrap();
                             backend.set_nodelay(true).unwrap();
@@ -108,8 +113,15 @@ impl Proxy {
             cut,
             counts,
             target,
+            backend,
             task,
         }
+    }
+
+    // Keep the leaf's advertised endpoint stable across hub restarts,
+    // while new sockets use the listener chosen by the new broker.
+    pub(super) fn set_backend(&self, port: Option<u16>) {
+        self.backend.store(port.unwrap_or(0), Relaxed);
     }
 
     pub fn upstream(&self, mode: Gate) {
