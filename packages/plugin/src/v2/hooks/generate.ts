@@ -1,4 +1,5 @@
 import { sessionLog } from "../../shared/logger";
+import { inRootAsyncContext } from "../../shared/sqlite";
 import {
     digestHostPrefix,
     type HostPrefixRecord,
@@ -65,7 +66,7 @@ export interface GenerateReplayLimits {
     sessionMaxBytes: number;
     /** Ceiling on the estimate summed over every kept session. */
     totalMaxBytes: number;
-    /** Separate ceiling on host records that no side question has hashed yet. */
+    /** Ceiling on lazy host records. One larger input can be hashing outside this budget. */
     maxRecordBytes?: number;
 }
 
@@ -87,12 +88,33 @@ export const DEFAULT_GENERATE_REPLAY_LIMITS: Readonly<GenerateReplayLimits> = Ob
 class AnchorRecordBudget {
     private readonly records = new Map<GenerateReplayAnchor, () => void>();
     private bytes = 0;
+    private inFlight?: () => void;
 
     constructor(readonly limit: number) {}
 
     add(anchor: GenerateReplayAnchor, evict: () => void): void {
         const bytes = anchor.recordBytes;
         if (bytes === 0) return;
+        if (bytes > this.limit) {
+            // A large raw history can have a tiny served copy. Don't put it in
+            // the lazy cache or evict the other sessions to make room. Process
+            // one such input at a time across all hooks, without a wait queue.
+            // Replacement cancels the old digest at its next slice boundary.
+            this.inFlight?.();
+            this.inFlight = evict;
+            // Don't retain the main pass's inputs through its async context.
+            // An earlier side question starts the same memoized digest.
+            const timer = inRootAsyncContext(() =>
+                setTimeout(() => {
+                    void anchor.prefixDigest.catch(evict);
+                }, 0),
+            );
+            anchor.onRelease = () => {
+                clearTimeout(timer);
+                this.inFlight = undefined;
+            };
+            return;
+        }
         while (this.bytes + bytes > this.limit) {
             const oldest = this.records.values().next().value;
             if (!oldest) throw new Error("Replay record budget has no entry to evict");
@@ -157,12 +179,6 @@ export class V2GenerateReplay {
             sessionLog(draft.sessionID, "generate replay capture skipped: no-anchor");
             return;
         }
-        if (anchor.recordBytes > this.records.limit) {
-            // A record that cannot fit must not push out other sessions.
-            anchor.release();
-            sessionLog(draft.sessionID, "generate replay capture skipped: over-record-cap");
-            return;
-        }
         const parts = {
             system: clonePreservingInstancesMeasured(draft.system),
             messages: clonePreservingInstancesMeasured(draft.messages),
@@ -199,7 +215,9 @@ export class V2GenerateReplay {
             bytes,
         });
         this.totalBytes += bytes;
-        this.records.add(anchor, () => this.forget(sessionID));
+        this.records.add(anchor, () => {
+            if (this.prefixes.get(sessionID)?.anchor === anchor) this.forget(sessionID);
+        });
     }
 
     forget(sessionID: string): void {

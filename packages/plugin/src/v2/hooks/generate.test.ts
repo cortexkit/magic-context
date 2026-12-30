@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as logger from "../../shared/logger";
 import { generateReplayAnchor, V2GenerateReplay } from "./generate";
@@ -292,10 +293,81 @@ test("the unprocessed record limit evicts the oldest, not the requests already k
     capture(replay, sized("old", 9_000));
     capture(replay, sized("new", 9_000));
     expect(replay.stats().sessions.map(({ sessionId }) => sessionId)).toEqual(["new"]);
-    capture(replay, sized("over", 30_000));
-    expect(replay.stats().sessions.map(({ sessionId }) => sessionId)).toEqual(["new"]);
+    // Only the raw history is over the record limit. Its digest must not evict new.
+    const served = sized("over", 100);
+    const raw = sized("over", 30_000, "raw");
+    replay.capture(served, generateReplayAnchor(raw.messages));
+    expect(replay.stats().sessions.map(({ sessionId }) => sessionId)).toEqual(["new", "over"]);
     expect(await replay.apply(sideQuestion("new", 9_000))).toBe(true);
+    const side = sideQuestion("over", 30_000);
+    expect(await replay.apply(side)).toBe(true);
+    expect(side.messages.slice(0, -1)).toEqual(served.messages);
     replay.dispose();
+});
+
+test("oversized history hashes off the main path and still detects same-length edits", async () => {
+    const replay = new V2GenerateReplay({
+        maxSessions: 4,
+        sessionMaxBytes: 1_000_000,
+        totalMaxBytes: 2_000_000,
+        maxRecordBytes: 30_000,
+    });
+    const uri = `data:image/png;base64,${"a".repeat(500_000)}`;
+    const raw = (last: string) => {
+        const input = draft();
+        input.messages[0]!.content.push({ type: "file", uri: uri + last });
+        return input;
+    };
+    const anchor = generateReplayAnchor(raw("A").messages)!;
+    const pass = new AsyncLocalStorage<string>();
+    const createHash = crypto.createHash;
+    const hash = spyOn(crypto, "createHash").mockImplementationOnce((...args) => {
+        expect(pass.getStore()).toBeUndefined();
+        return createHash(...args);
+    });
+    try {
+        pass.run("main", () => replay.capture(sized("s", 10), anchor));
+        expect(hash).not.toHaveBeenCalled();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        expect(hash).toHaveBeenCalledTimes(1);
+        await anchor.prefixDigest;
+        expect(anchor.recordBytes).toBe(0);
+        const edited = raw("B");
+        const unchanged = JSON.stringify(edited);
+        expect(await replay.apply(edited)).toBe(false);
+        expect(JSON.stringify(edited)).toBe(unchanged);
+        expect(await replay.apply(raw("A"))).toBe(true);
+    } finally {
+        hash.mockRestore();
+        replay.dispose();
+    }
+});
+
+test("oversized records share a single cancellable job, not a queue of raw histories", async () => {
+    const limits = {
+        maxSessions: 4,
+        sessionMaxBytes: 1_000_000,
+        totalMaxBytes: 2_000_000,
+        maxRecordBytes: 30_000,
+    };
+    const first = new V2GenerateReplay(limits);
+    const second = new V2GenerateReplay(limits);
+    const anchor = () => generateReplayAnchor(sized("s", 500_000, "raw").messages)!;
+    const old = anchor();
+    first.capture(sized("s", 100), old);
+    const question = sideQuestion("s", 500_000);
+    const before = JSON.stringify(question);
+    const hashing = first.apply(question);
+    const next = anchor();
+    second.capture(sized("s", 100), next);
+    expect(old.recordBytes).toBe(0);
+    expect(await hashing).toBe(false);
+    expect(JSON.stringify(question)).toBe(before);
+    expect(first.stats().sessions).toEqual([]);
+    expect(second.stats().sessions).toHaveLength(1);
+    second.dispose();
+    expect(next.recordBytes).toBe(0);
+    first.dispose();
 });
 
 test("evicting an anchor during a sliced digest leaves the side request untouched", async () => {

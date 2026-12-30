@@ -66,6 +66,7 @@ const CHUNK = 16 * 1024;
 const SLICE_BYTES = 256 * 1024;
 const SLICE_STEPS = 2048;
 
+/** Consume a one-shot record, releasing completed fields between slices. */
 export async function digestHostPrefix(
     current: () => HostPrefixRecord | undefined,
 ): Promise<string | undefined> {
@@ -83,6 +84,7 @@ export async function digestHostPrefix(
         const record = current();
         if (!record) return "evicted";
         const { tokens } = record;
+        const start = index;
         let bytes = 0;
         for (
             let steps = 0;
@@ -115,6 +117,9 @@ export async function digestHostPrefix(
             }
         }
         flush();
+        // Never retain the covered images for the duration of the whole hash.
+        // index stays on the first token of a field until its final chunk.
+        tokens.fill(0, start, index);
         return index === tokens.length ? "done" : "more";
     };
     for (;;) {
