@@ -332,6 +332,89 @@ fn a_person_command_that_changes_nothing_leaves_no_revision_for_the_nightly_writ
 }
 
 #[test]
+fn undo_leaves_a_memory_alone_when_only_its_local_source_session_differs() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let id = global_memory(conn, "Keep the source session here.");
+        conn.execute(
+            "UPDATE memories SET source_session_id = 'local-session', revision = 7 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        mark_sent(conn);
+        let mut before = crate::memory_writes::history_snapshot(conn, id)
+            .unwrap()
+            .unwrap();
+        before["sourceSessionId"] = json!("older-local-session");
+        before["revision"] = json!(6);
+        let entry = person::Entry {
+            before: Some(before),
+            after: crate::memory_writes::history_snapshot(conn, id)
+                .unwrap()
+                .unwrap(),
+            key: "old-decision".into(),
+        };
+
+        let decision =
+            person::undo(conn, &person::global(), Target { id, revision: 7 }, &entry).unwrap();
+
+        assert!(decision.is_null());
+        assert_eq!(
+            crate::memory_writes::history_snapshot(conn, id).unwrap(),
+            Some(entry.after)
+        );
+        let writes: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM replica_outbox),
+                    (SELECT count(*) FROM memory_history),
+                    (SELECT count(*) FROM memory_journal)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(writes, (0, 0, 0));
+    });
+}
+
+#[test]
+fn run_undo_refuses_a_mapping_that_changed_after_the_plan_was_read() {
+    use crate::memory_writes::mapping::{mapping_rows, put_mapping, MappingRow};
+
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let id = global_memory(conn, "Map this to the file that owns it.");
+        let mapping = |path: &str| MappingRow {
+            file_path: path.into(),
+            mapping_origin: "mapper".into(),
+            verified_at: 0,
+            mapped_at: 20,
+        };
+        put_mapping(conn, id, &[mapping("src/nightly.rs")]).unwrap();
+        let plan = person::RunUndo {
+            mappings: vec![person::MappingUndo {
+                id,
+                from: mapping_rows(conn, id).unwrap(),
+                to: vec![mapping("src/before.rs")],
+            }],
+            ..Default::default()
+        };
+        let later = [mapping("src/later.rs")];
+        put_mapping(conn, id, &later).unwrap();
+        mark_sent(conn);
+        let before = revisions(conn);
+
+        let result = person::undo_run(conn, &person::global(), 12, &plan);
+
+        assert!(
+            matches!(result, Err(person::PersonError::Stale)),
+            "{result:?}"
+        );
+        assert_eq!(mapping_rows(conn, id).unwrap(), later);
+        assert_captured(conn, &before, &[]);
+    });
+}
+
+#[test]
 fn a_summarys_observations_are_queued_once_each() {
     let (_dir, db) = store();
     let compartment = crate::summary::validate::ValidatedCompartment {

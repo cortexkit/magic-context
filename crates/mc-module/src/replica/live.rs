@@ -436,10 +436,7 @@ struct Reporter {
 impl Reporter {
     fn new(#[cfg(feature = "memory-replica")] health: Arc<super::health::Health>) -> Self {
         #[cfg(feature = "memory-replica")]
-        {
-            health.set_failure(None);
-            health.set_space_full(false);
-        }
+        health.set_failure(None);
         Self {
             phase: Phase::Starting,
             failing: None,

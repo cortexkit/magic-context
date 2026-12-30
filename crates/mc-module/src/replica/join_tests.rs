@@ -203,6 +203,39 @@ async fn fleet_join_reads_must_agree_and_an_unapplied_join_for_any_hub_holds() {
     );
 }
 
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn hub_space_warning_waits_until_the_fleet_join_is_applied() {
+    use super::hub::StreamSpace;
+    use super::live_tests::health_report_with_sharing;
+    use super::sharing::State;
+
+    let hub = InMemoryHub::new();
+    let computer = Computer::new(&hub, 1);
+    let gate = Arc::new(gate(&computer));
+    let health = Arc::new(super::health::Health::new(gate.clone()));
+    health.record_space(StreamSpace {
+        used_bytes: 96,
+        limit_bytes: std::num::NonZeroU64::new(100),
+    });
+    assert_eq!(
+        computer.replica.round(&gate, Some(HUB)).await.unwrap(),
+        None
+    );
+    assert_eq!(health.join_hold_count(), 1);
+    assert!(health.hub_hold_age().is_none());
+    let report = || health_report_with_sharing(health.clone(), State::On);
+    let held = report();
+    assert_eq!(held.metrics.unwrap()["replica_hub_used_bytes"], 96);
+    assert_eq!(held.summary, None);
+
+    joins::apply(&computer.db, &done()).unwrap();
+    gate.registry_changed();
+    drain(&computer, &gate).await;
+    assert_eq!(health.join_hold_count(), 0);
+    assert!(report().summary.unwrap().contains("(96%)"));
+}
+
 fn next_join() -> FinishedJoin {
     let mut next = done();
     next.seq += 1;

@@ -170,7 +170,7 @@ fn two_summaries(messages: &[i64]) -> Connection {
 }
 
 #[test]
-fn the_visible_best_summary_is_named_last_without_changing_real_rank_or_scores() {
+fn the_visible_best_summary_is_named_first_without_changing_real_rank_or_scores() {
     let conn = two_summaries(&[]);
     conn.execute_batch(
         "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,p1,created_at)
@@ -195,7 +195,7 @@ fn the_visible_best_summary_is_named_last_without_changing_real_rank_or_scores()
     visible.reorder(&[0.1, 0.9]);
     let reply = super::super::reply(&scope, visible);
     assert!(!reply.contains("compartment_id=43"), "{reply}");
-    assert!(reply.ends_with("Already in your history above: 20-29 \"Hawthorn\"; ctx_expand(start=20, end=29) opens the messages behind it."), "{reply}");
+    assert!(reply.starts_with("Found 2 results for \"hawthorn\":\n\nAlready in your history above: 20-29 \"Hawthorn\"; ctx_expand(start=20, end=29) opens the messages behind it.\n\n[1] [message]"), "{reply}");
 }
 
 #[test]

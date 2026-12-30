@@ -997,6 +997,49 @@ async fn undo_run_reverts_the_run_and_names_a_memory_changed_after_it() {
 }
 
 #[tokio::test]
+async fn run_undo_counts_restored_rows_not_planned_rows() {
+    let owner = Owner::new();
+    let mut conn = owner.conn();
+    let restored = memory(&conn, "project", PROJECT, ARCHITECTURE, "Restore my score.");
+    let unchanged = memory(&conn, "project", PROJECT, ARCHITECTURE, "Keep my score.");
+    let edited = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "Keep my later edit.",
+    );
+    // Classification recorded a revision but left this memory's importance unchanged.
+    conn.execute(
+        "UPDATE memories SET importance = 95 WHERE id = ?1",
+        [unchanged],
+    )
+    .unwrap();
+    let run = dream_run(&mut conn, &[restored, unchanged, edited]);
+    agent_update(&mut conn, edited, "This edit came after classification.");
+    let unchanged_before = row(&conn, unchanged).unwrap();
+    let edited_before = row(&conn, edited).unwrap();
+
+    let (preview, answer) = owner
+        .apply(
+            "dreamer_undo_run",
+            project(),
+            json!({"run_id": run}),
+            "undo-count",
+        )
+        .await;
+
+    assert_eq!(preview["facts"][0]["value"], 2.0);
+    assert_eq!(preview["facts"][1]["value"], 1.0);
+    assert_eq!(answer["outcome"], "applied");
+    assert_eq!(answer["facts"][0]["label"], "Memories restored");
+    assert_eq!(answer["facts"][0]["value"], 1.0);
+    assert_eq!(row(&conn, restored).unwrap().2, Some(50));
+    assert_eq!(row(&conn, unchanged).unwrap(), unchanged_before);
+    assert_eq!(row(&conn, edited).unwrap(), edited_before);
+}
+
+#[tokio::test]
 async fn undo_run_puts_back_the_mappings_a_map_run_wrote() {
     use crate::dreamer::tasks::map_memories::{
         mapping_rows, put_mapping, record_mappings, MappingRow,
