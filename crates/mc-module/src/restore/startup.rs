@@ -109,6 +109,8 @@ fn open_at_paths(
     sessions: &Path,
     now: impl FnOnce() -> i64,
 ) -> Result<Stores, StartupError> {
+    // Before `sessions.db` too: opening it already needs room on the disk.
+    context_store_startup::remove_import_leftovers(context)?;
     let prepared = store::SessionsOpen::existing(sessions)?;
     let db = context_store_startup::open(context)?;
     let sessions = store::Store::open_for_start(sessions, prepared)?;

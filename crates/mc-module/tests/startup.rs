@@ -568,6 +568,33 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     assert_startup_refused(root.path(), &context, "already exists");
 }
 
+/// A file size limit of zero stands in for a full disk: SQLite fails at the
+/// same write, and files can still be removed.
+#[cfg(unix)]
+#[test]
+fn a_start_without_room_first_removes_the_copy_of_a_killed_import() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&context).unwrap());
+    drop(mc_module::store::Store::open(&root.path().join("sessions.db")).unwrap());
+    let (_, prefix) = mc_base::snapshot_paths::location(&context).unwrap();
+    let copy = root.path().join(format!("{prefix}0123456789abcdef.db"));
+    std::fs::write(&copy, b"a copy of the old database").unwrap();
+    let output = command_with_binary(root.path(), "/bin/sh")
+        .env("MAGIC_CONTEXT_DB", &context)
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" --subc \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_ck-mc"))
+        .arg(root.path().join("missing-connection.json"))
+        .output()
+        .unwrap();
+    let error = stderr(&output);
+    assert!(
+        !error.contains("ConnectionFile"),
+        "the store was opened without room: {error}"
+    );
+    assert!(!copy.exists(), "{error}");
+}
+
 #[cfg(unix)]
 #[test]
 fn startup_refuses_a_store_without_read_access_before_registration() {

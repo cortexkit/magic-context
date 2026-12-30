@@ -20,12 +20,17 @@ pub fn open(path: &Path) -> Result<ContextDb, StartupError> {
 }
 
 pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<ContextDb, StartupError> {
-    let db = open_with_boundary_reporting(path, |_| Ok(()), progress)?;
-    // A bad header should leave the data folder as it was, including any
-    // scratch files an earlier import left behind.
+    remove_import_leftovers(path)?;
+    open_with_boundary_reporting(path, |_| Ok(()), progress)
+}
+
+/// Remove the copies that an import killed halfway left beside `path`. Opening
+/// a store needs room for its log. Such a copy is as big as the old store and
+/// can be what fills the disk, so it goes before any store is opened. Otherwise
+/// no start would get far enough to remove it.
+pub fn remove_import_leftovers(path: &Path) -> Result<(), String> {
     crate::snapshot_paths::remove_leftovers(path)
-        .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))?;
-    Ok(db)
+        .map_err(|error| format!("ck-mc: cannot remove leftover import snapshots: {error}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,6 +345,19 @@ mod tests {
                 content == b"not sqlite".as_slice()
             );
         }
+    }
+
+    #[test]
+    fn the_copy_of_a_killed_import_goes_even_if_the_store_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(crate::storage_paths::CONTEXT_DB);
+        fs::write(&store, b"not sqlite").unwrap();
+        let (_, prefix) = crate::snapshot_paths::location(&store).unwrap();
+        let copy = dir.path().join(format!("{prefix}0123456789abcdef.db"));
+        fs::write(&copy, b"a copy of the old database").unwrap();
+        assert!(open(&store).err().unwrap().damage().is_some());
+        assert!(!copy.exists());
+        assert_eq!(fs::read(&store).unwrap(), b"not sqlite");
     }
 
     #[test]
