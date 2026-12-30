@@ -45,6 +45,10 @@ import {
     updateSessionMeta,
 } from "../../features/magic-context/storage";
 import {
+    type CavemanReplayState,
+    getCavemanReplayState,
+} from "../../features/magic-context/storage-caveman-rules";
+import {
     hostInstructionRetentionEnabled,
     isHostInstructionRetentionOn,
 } from "../../features/magic-context/storage-host-instruction-retention";
@@ -76,7 +80,9 @@ import {
     getReasoningRemovalState,
     markDropLeavesReasoning,
 } from "../../features/magic-context/storage-reasoning-removal";
+import { getSourceContents } from "../../features/magic-context/storage-source";
 import {
+    getTagById,
     getTagNumberByMessageId,
     markTagsCompactedByMessageIds,
     tryGetReasoningTokenEstimatesByMessage,
@@ -105,6 +111,7 @@ import { stableStringify } from "../../shared/stable-json";
 import { hasAnthropicReasoning } from "./active-anthropic-turn";
 import {
     applyFlushedStatuses,
+    buildReplacementContent,
     type ConvertedToolDropMode,
     foldBustsServedPrefix,
     foldChangesServedPrefix,
@@ -115,6 +122,7 @@ import {
 import { runAutoSearchHint } from "./auto-search-runner";
 import { reclaimRideLabel, reclaimRidePermitted } from "./cache-busting-signals";
 import type { CavemanWordRules } from "./caveman";
+import { cavemanReplayText } from "./caveman-cleanup";
 import {
     rearmChannel2AfterCoverageAdvancingHardFold,
     rearmChannel2AfterMeasuredCollapse,
@@ -163,6 +171,7 @@ import {
 } from "./execute-reclaim";
 import { openCode2ThinkingPayload } from "./final-wire-token-estimate";
 import { foldExecutesThisPass } from "./fold-execution-gate";
+import { discardPendingOpForForeignTag, rememberLegacyForeignTextTags } from "./foreign-text-parts";
 import { applyHeuristicCleanup } from "./heuristic-cleanup";
 import {
     beginHostCheckpointPass,
@@ -237,6 +246,7 @@ import {
     isAnthropicFamilyRoute,
     isNeutralizedReasoningPart,
     modelAcceptsEmptyContent,
+    neutralizeWholeMessage,
     replaySentinelByMessageIds,
 } from "./sentinel";
 import { prepareServedShapeRepair } from "./served-shape-repair";
@@ -2037,6 +2047,7 @@ export interface PostTransformPhaseResult {
      * on the switch that serves covered rows.
      */
     pendingHostInstructionDecisions?: { reclaim?: HostRowReclaim; retention: boolean };
+    commitHostShapeRepair?: (visibleIDs: ReadonlySet<string>) => void;
     thinkingReleasedForFit?: boolean;
     /**
      * The saved-change counter this pass carries (storage-unserved-rewrite.ts):
@@ -2400,12 +2411,56 @@ export async function runPostTransformPhase(
     const replayAtStart = compactionOff
         ? undefined
         : postprocessReplaySnapshot(args.db, args.sessionId);
+    let legacyHostCaveman: CavemanReplayState | undefined;
     const servedShapeRepair = prepareServedShapeRepair(
         args.db,
         args.sessionId,
         args.messages,
         args.readLastServedMessages,
         replayAtStart,
+        args.opencode2 && replayAtStart
+            ? {
+                  stripped: replayAtStart.strippedPlaceholderIds,
+                  legacyText(id, index, raw, repaired) {
+                      const number = getTagNumberByMessageId(
+                          args.db,
+                          args.sessionId,
+                          `${id}:p${index}`,
+                      );
+                      if (number === null) return;
+                      const tag = getTagById(args.db, args.sessionId, number);
+                      if (tag?.type !== "message") return;
+                      rememberLegacyForeignTextTags(args.sessionId, [number]);
+                      discardPendingOpForForeignTag(args.db, args.sessionId, number);
+                      if (repaired) return;
+                      if (tag.status === "dropped") return buildReplacementContent(number);
+                      const source =
+                          getSourceContents(args.db, args.sessionId, [number]).get(number) ?? raw;
+                      const prefix = args.ctxReduceAvailability.callable
+                          ? prependTag(number, "")
+                          : "";
+                      if (
+                          args.cavemanTextCompression?.enabled &&
+                          tag.status === "active" &&
+                          tag.cavemanDepth > 0
+                      ) {
+                          legacyHostCaveman ??= getCavemanReplayState(args.db, args.sessionId);
+                          const compressed = cavemanReplayText(
+                              number,
+                              source,
+                              tag.cavemanDepth,
+                              legacyHostCaveman,
+                              prefix,
+                          );
+                          if (compressed) return compressed.text;
+                      }
+                      return args.ctxReduceAvailability.callable
+                          ? prependTag(number, source)
+                          : source;
+                  },
+                  neutralize: (message) => neutralizeWholeMessage(message, args.resolvedProviderID),
+              }
+            : undefined,
     );
     // Capture before todo/history synthesis can add assistant messages. Reasoning replay skips a
     // metadata-only OpenCode request shell, while trailing-blank freezing still tracks that newest
@@ -3674,6 +3729,17 @@ export async function runPostTransformPhase(
             Math.min(firstApplicationLocations.get(message) ?? Infinity, partIndex),
         );
     };
+    const commitHostShapeRepair =
+        canEditWholePrefix && (servedShapeRepair.hostRows.size || servedShapeRepair.hasHostRepairs)
+            ? servedShapeRepair.commitHostRows
+            : undefined;
+    if (commitHostShapeRepair) {
+        for (const [message, { raw }] of servedShapeRepair.hostRows) {
+            message.parts = raw;
+            delete message.info.hostSystemLegacyShape;
+            recordFirstApplicationAt(message, 0);
+        }
+    }
     // OpenCode 2 instruction rows are served even once the history summary
     // covers them; the delivery trim below already keeps every one still in
     // the array. The switch that extends this to the earlier trims is turned
@@ -6225,6 +6291,7 @@ export async function runPostTransformPhase(
         proactiveThinkingStrip,
         thinkingReleasedForFit,
         pendingHostInstructionDecisions,
+        commitHostShapeRepair,
         restartHeadChanged,
         // A pass that had rebuild permission has carried every saved change. A
         // pass that only wrote a changed head carried that head, and records it

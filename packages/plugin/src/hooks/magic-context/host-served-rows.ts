@@ -1,13 +1,12 @@
 /**
- * Host rows that keep a raw-message ordinal but never reach the provider under
- * their own message id.
+ * Host rows that keep a raw-message ordinal but have no conversation ID.
  *
  * OpenCode 2 stores instruction updates ("Today's date is now: ...", changed
  * AGENTS.md files) as `system` rows in `session_message`. They are part of the
- * raw-message ordinal space, yet the host renders them into the request draft as
- * an id-less system message. A compartment that ends on such a row names a
- * boundary no request ever contains, so every trim that looks the boundary up by
- * id fails and injection falls back to serving the whole history raw.
+ * raw-message ordinal space, but OpenCode's projection into the transform leaves
+ * them without a conversation ID, even when the host supplies a transport ID.
+ * If a compartment ended on such a row, the transform could not find its trim
+ * boundary and would fall back to serving the whole history raw.
  *
  * The rule, matching the Pi adapter's handling of transcript system entries:
  * ordinals stay continuous, but such a row is never a compartment boundary. A
@@ -125,7 +124,7 @@ export function snapTerminalCompartmentToServedRow<
     return { compartments: result, snapped };
 }
 
-/** An id-less system message is the host's rendering of an unserved instruction row. */
+/** Host system messages use no conversation ID in the transform's projection. */
 export function isHostRenderedSystemMessage(message: {
     info: { id?: unknown; role?: unknown };
 }): boolean {

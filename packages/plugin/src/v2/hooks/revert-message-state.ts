@@ -11,11 +11,16 @@ import {
     setPersistedReasoningWatermark,
 } from "../../features/magic-context/storage-meta-persisted";
 import {
+    readReplayEnvelope,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
+import {
     getMaxTagNumberBySession,
     normalizeTagSnapshotRow,
 } from "../../features/magic-context/storage-tags";
 import { repairMissingHistoryBoundary } from "../../hooks/magic-context/history-boundary-repair";
 import { clearNoteNudgeTriggerOnly } from "../../hooks/magic-context/note-nudger";
+import { HOST_SYSTEM_REPAIR } from "../../hooks/magic-context/served-shape-repair";
 import { forgetUnpublishedAutoSearchNoHint } from "../../shared/auto-search-lifecycle";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { sessionLog } from "../../shared/logger";
@@ -227,6 +232,11 @@ function hasStateOfMessages(
 }
 
 function pruneMessages(db: Database, sessionID: string, removed: ReadonlySet<string>): void {
+    const repairs = readReplayEnvelope(db, sessionID).servedShapeRepair;
+    const removedRepairs = Object.keys(repairs ?? {}).filter(
+        (key) =>
+            key.startsWith(HOST_SYSTEM_REPAIR) && removed.has(key.slice(HOST_SYSTEM_REPAIR.length)),
+    );
     const prune = db.transaction(() => {
         const tagNumbers = tagNumbersOfMessages(db, sessionID, removed);
         if (tagNumbers.length) {
@@ -252,6 +262,16 @@ function pruneMessages(db: Database, sessionID: string, removed: ReadonlySet<str
         const trigger = getPersistedNoteNudge(db, sessionID).triggerMessageId;
         if (trigger && removed.has(trigger)) clearNoteNudgeTriggerOnly(db, sessionID);
         pruneAutoSearchHintDecisions(db, sessionID, removed);
+        if (
+            removedRepairs.length &&
+            !updateReplayDocument(db, sessionID, (doc) => {
+                const current = doc.servedShapeRepair as Record<string, unknown> | undefined;
+                if (!current) return false;
+                for (const key of removedRepairs) delete current[key];
+                return true;
+            })
+        )
+            throw new Error("Could not prune reverted host instruction repairs");
 
         // The watermark describes retained reasoning. The allocation counter is
         // separate and never changes here: a removed tag number stays spent.
@@ -263,6 +283,6 @@ function pruneMessages(db: Database, sessionID: string, removed: ReadonlySet<str
     });
     // Each open folder gets this event. After the first one, usually nothing is left to
     // remove, and the others must not take the write lock.
-    if (hasStateOfMessages(db, sessionID, removed)) prune.immediate();
+    if (removedRepairs.length || hasStateOfMessages(db, sessionID, removed)) prune.immediate();
     for (const id of removed) forgetUnpublishedAutoSearchNoHint(sessionID, id);
 }

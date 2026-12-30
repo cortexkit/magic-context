@@ -3,8 +3,11 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { Media } from "@opencode/ai/media";
 import { Message, ToolResultValue } from "@opencode/ai/schema/messages";
+import { runMigrations } from "../../features/magic-context/migrations";
+import { initializeDatabase } from "../../features/magic-context/storage-db";
+import { createTagger } from "../../features/magic-context/tagger";
 import { estimateMessageTokens } from "../../hooks/magic-context/final-wire-token-estimate";
-import type { MessageLike } from "../../hooks/magic-context/tag-messages";
+import { type MessageLike, tagMessages } from "../../hooks/magic-context/tag-messages";
 import {
     createToolDropTarget,
     extractToolCallObservation,
@@ -13,6 +16,7 @@ import {
     ToolMutationBatch,
 } from "../../hooks/magic-context/tool-drop-target";
 import * as logger from "../../shared/logger";
+import { Database } from "../../shared/sqlite";
 import { rememberHostMedia, resetHostMediaForTests } from "../fold/host-media";
 import { restoreRow } from "../fold/restore";
 import type { StoreRow } from "../store-reader";
@@ -91,6 +95,57 @@ function callsAndResults(messages: V2Message[]) {
 }
 
 describe("adaptPayload", () => {
+    it("keeps system transport IDs without allocating tags or times; tools stay in place", () => {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        runMigrations(db);
+        try {
+            const tools = { type: "tools", add: [{ name: "other" }], remove: ["old"] };
+            const messages: V2Message[] = [
+                { id: "user", role: "user", content: [{ type: "text", text: "Run the tools" }] },
+                { id: "catalog", role: "system", content: [{ type: "text", text: "New tools" }] },
+                { role: "system", content: [tools] },
+                { id: "reply", role: "assistant", content: [{ type: "text", text: "Done" }] },
+            ];
+            const compare: unknown[] = [];
+            for (const withID of [false, true]) {
+                const context = draft(structuredClone(messages));
+                if (!withID) delete context.messages[1].id;
+                const mapped = adaptPayload(
+                    context,
+                    undefined,
+                    new Map([["catalog", { created: 123456 }]]),
+                );
+                expect(
+                    mapped.messages.filter(({ info }) => info.id).map(({ info }) => info.id),
+                ).toEqual(["user", "reply"]);
+                expect(mapped.messages[1].info.time).toBeUndefined();
+                const tagged = tagMessages(
+                    context.sessionID,
+                    mapped.messages,
+                    createTagger(),
+                    db,
+                    {},
+                );
+                expect(tagged.targets.size).toBe(2);
+                // Last-good replay reconstructs the projected objects, not their identity.
+                mapped.messages.splice(
+                    0,
+                    mapped.messages.length,
+                    ...structuredClone(mapped.messages),
+                );
+                mapped.commit();
+                expect(context.messages[1].id).toBe(withID ? "catalog" : undefined);
+                expect(context.messages[1].content).toEqual(messages[1].content);
+                expect(context.messages[2]).toEqual(messages[2]);
+                compare.push(context.messages.map(({ role, content }) => ({ role, content })));
+            }
+            expect(compare[1]).toEqual(compare[0]);
+        } finally {
+            db.close();
+        }
+    });
+
     it("render review: 400 timestamp observations preserve exact provider-visible bytes", () => {
         let seed = 4910;
         const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
@@ -1045,7 +1100,14 @@ describe("adaptPayload commit on canonical Anthropic", () => {
         edit: (byId: Map<unknown, MessageLike>) => void,
     ): string[] {
         const mapped = adaptPayload(context);
-        edit(new Map(mapped.messages.map((message) => [message.info.id, message])));
+        edit(
+            new Map(
+                mapped.messages.map((message) => [
+                    message.info.id ?? message.info.hostSystemID,
+                    message,
+                ]),
+            ),
+        );
         const logged: string[] = [];
         const logSpy = spyOn(logger, "sessionLog").mockImplementation((_session, message) => {
             logged.push(message);

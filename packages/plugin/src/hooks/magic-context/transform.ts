@@ -837,7 +837,11 @@ export interface TransformDeps {
      * transform finishes. Host mutation code must use this report rather than
      * derive its own permission.
      */
-    onPassPermission?: (sessionId: string, prefixMutationPermitted: boolean) => void;
+    onPassPermission?: (
+        sessionId: string,
+        prefixMutationPermitted: boolean,
+        commitHostShapeRepair?: (visibleIDs: ReadonlySet<string>) => void,
+    ) => void;
     /** The covered row immediately before the host's restored raw window, for diagnostics only. */
     restoredAfterSummaryBoundary?: (sessionId: string) => string | undefined;
     /** Observe durable history publication without changing this pass's rewrite decision. */
@@ -5095,136 +5099,143 @@ export function createTransform(deps: TransformDeps) {
         // wrapper would hold the refused output as the last good request. Every
         // statement after the capture runs through afterCapture, except
         // noteLkgHealthyPrefix, which the next pass needs to be correct.
-        if (passOutcome.captureEligible || recovery.prefix || recoveryReleaseReason) {
-            const keys = resolveLkgModelKeys(messages);
-            const modelKey = modelForBudget
-                ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
-                : keys.modelKey;
-            const providerKey = modelForBudget?.providerID ?? keys.providerKey;
-            const captured = captureLkgSlot({
-                completeOutput:
-                    !!recovery.prefix ||
-                    !!recoveryReleaseReason ||
-                    isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID) ||
-                    (deps.storeGeneration === "v2" && "changeable"),
-                sessionId,
-                input: lkgInput,
-                output: messages,
-                modelKey,
-                providerKey,
-                systemPromptTokens: sessionMeta.systemPromptTokens,
-                agentName: notificationParams?.agent,
-            });
-            if (captured) {
-                // Preserve ordinary publication timing. Recovery already published
-                // dirty before returning, so its fence stays dirty until this save lands.
-                afterCapture(sessionId, "deferred last-good save", () => {
-                    const capturedSlot = getInMemorySlot(sessionId);
-                    const identity = getInMemorySlotIdentity(sessionId);
-                    if (!capturedSlot || !identity) return;
-                    const revision =
-                        lkgDirtyRevision(sessionId) ??
-                        dirtyLkgRecoveryRevision(sessionId, capturedSlot);
-                    const fence = {
-                        ownDirtyRevision: revision,
-                        requiredRevision:
-                            revision && ownsLkgDirtyFence(sessionId, revision)
-                                ? revision
-                                : undefined,
-                        rebuild: !!recoveryReleaseReason,
-                        retainDirtyRevision:
-                            recovery.prefix && !recoveryReleaseReason ? revision : undefined,
-                    };
-                    const publication = { fence, handledByDispose: false };
-                    const generation = holdLkgCaptureGeneration(sessionId);
-                    lastGoodPublications?.set(identity, publication);
-                    queuedLastGood?.set(sessionId, {
-                        slot: capturedSlot,
-                        publication,
-                        isCurrent: generation.isCurrent,
-                    });
-                    const release = () => {
-                        generation.release();
-                        if (queuedLastGood?.get(sessionId)?.publication === publication)
-                            queuedLastGood.delete(sessionId);
-                    };
-                    // Even a brief wait for SQLite must not delay the request.
-                    try {
-                        withoutSqliteTransformPass(() =>
-                            setImmediate(function saveDeferredLastGood() {
-                                try {
-                                    // Eviction does not invalidate a request, but a newer capture
-                                    // or an explicit drop does, even after the slot leaves the cache.
-                                    if (!generation.isCurrent() || publication.handledByDispose)
-                                        return;
-                                    if (fence.requiredRevision) {
-                                        const latest = getInMemorySlot(sessionId);
-                                        if (
-                                            !latest ||
-                                            latest.capturedAt !== capturedSlot.capturedAt ||
-                                            latest.jsonPrefix !== capturedSlot.jsonPrefix ||
-                                            latest.lastInputMessageId !==
-                                                capturedSlot.lastInputMessageId ||
-                                            latest.modelKey !== capturedSlot.modelKey ||
-                                            latest.providerKey !== capturedSlot.providerKey
-                                        )
-                                            return;
-                                    }
-                                    if (
-                                        saveLkgSlotToDb(
-                                            db,
-                                            sessionId,
-                                            capturedSlot,
-                                            undefined,
-                                            fence,
-                                        )
-                                    )
-                                        lastGoodPublications?.delete(identity);
-                                } catch (error) {
-                                    sessionLog(
-                                        sessionId,
-                                        "Last-good deferred publication remains uncertified:",
-                                        error,
-                                    );
-                                } finally {
-                                    release();
-                                }
-                            }),
-                        );
-                    } catch (error) {
-                        release();
-                        throw error;
-                    }
+        const captureLastGood = () => {
+            if (passOutcome.captureEligible || recovery.prefix || recoveryReleaseReason) {
+                const keys = resolveLkgModelKeys(messages);
+                const modelKey = modelForBudget
+                    ? `${modelForBudget.providerID}/${modelForBudget.modelID}`
+                    : keys.modelKey;
+                const providerKey = modelForBudget?.providerID ?? keys.providerKey;
+                const captured = captureLkgSlot({
+                    completeOutput:
+                        !!recovery.prefix ||
+                        !!recoveryReleaseReason ||
+                        isPrefixBoundThinkingModel(resolvedProviderID, modelForBudget?.modelID) ||
+                        (deps.storeGeneration === "v2" && "changeable"),
+                    sessionId,
+                    input: lkgInput,
+                    output: messages,
+                    modelKey,
+                    providerKey,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    agentName: notificationParams?.agent,
                 });
-                noteLkgHealthyPrefix(sessionId, lkgInput, messages, !!recoveryReleaseReason);
-            }
-            if (!captured) {
-                if (postTransformResult.bustedThisPass) dropSlot(sessionId, "lkg_refresh_declined");
-                noteUncertifiedNormalLkg(
-                    sessionId,
-                    invalidateCleanLkgRecoveryFence(
+                if (captured) {
+                    // Preserve ordinary publication timing. Recovery already published
+                    // dirty before returning, so its fence stays dirty until this save lands.
+                    afterCapture(sessionId, "deferred last-good save", () => {
+                        const capturedSlot = getInMemorySlot(sessionId);
+                        const identity = getInMemorySlotIdentity(sessionId);
+                        if (!capturedSlot || !identity) return;
+                        const revision =
+                            lkgDirtyRevision(sessionId) ??
+                            dirtyLkgRecoveryRevision(sessionId, capturedSlot);
+                        const fence = {
+                            ownDirtyRevision: revision,
+                            requiredRevision:
+                                revision && ownsLkgDirtyFence(sessionId, revision)
+                                    ? revision
+                                    : undefined,
+                            rebuild: !!recoveryReleaseReason,
+                            retainDirtyRevision:
+                                recovery.prefix && !recoveryReleaseReason ? revision : undefined,
+                        };
+                        const publication = { fence, handledByDispose: false };
+                        const generation = holdLkgCaptureGeneration(sessionId);
+                        lastGoodPublications?.set(identity, publication);
+                        queuedLastGood?.set(sessionId, {
+                            slot: capturedSlot,
+                            publication,
+                            isCurrent: generation.isCurrent,
+                        });
+                        const release = () => {
+                            generation.release();
+                            if (queuedLastGood?.get(sessionId)?.publication === publication)
+                                queuedLastGood.delete(sessionId);
+                        };
+                        // Even a brief wait for SQLite must not delay the request.
+                        try {
+                            withoutSqliteTransformPass(() =>
+                                setImmediate(function saveDeferredLastGood() {
+                                    try {
+                                        // Eviction does not invalidate a request, but a newer capture
+                                        // or an explicit drop does, even after the slot leaves the cache.
+                                        if (!generation.isCurrent() || publication.handledByDispose)
+                                            return;
+                                        if (fence.requiredRevision) {
+                                            const latest = getInMemorySlot(sessionId);
+                                            if (
+                                                !latest ||
+                                                latest.capturedAt !== capturedSlot.capturedAt ||
+                                                latest.jsonPrefix !== capturedSlot.jsonPrefix ||
+                                                latest.lastInputMessageId !==
+                                                    capturedSlot.lastInputMessageId ||
+                                                latest.modelKey !== capturedSlot.modelKey ||
+                                                latest.providerKey !== capturedSlot.providerKey
+                                            )
+                                                return;
+                                        }
+                                        if (
+                                            saveLkgSlotToDb(
+                                                db,
+                                                sessionId,
+                                                capturedSlot,
+                                                undefined,
+                                                fence,
+                                            )
+                                        )
+                                            lastGoodPublications?.delete(identity);
+                                    } catch (error) {
+                                        sessionLog(
+                                            sessionId,
+                                            "Last-good deferred publication remains uncertified:",
+                                            error,
+                                        );
+                                    } finally {
+                                        release();
+                                    }
+                                }),
+                            );
+                        } catch (error) {
+                            release();
+                            throw error;
+                        }
+                    });
+                    noteLkgHealthyPrefix(sessionId, lkgInput, messages, !!recoveryReleaseReason);
+                }
+                if (!captured) {
+                    if (postTransformResult.bustedThisPass)
+                        dropSlot(sessionId, "lkg_refresh_declined");
+                    noteUncertifiedNormalLkg(
                         sessionId,
-                        () => loadPersistedLkgSlot(db, sessionId, true),
-                        lkgDirtyRevision(sessionId),
-                    ),
+                        invalidateCleanLkgRecoveryFence(
+                            sessionId,
+                            () => loadPersistedLkgSlot(db, sessionId, true),
+                            lkgDirtyRevision(sessionId),
+                        ),
+                    );
+                }
+            } else if (passOutcome.degradations.length > 0) {
+                if (compactionOff) {
+                    noteUncertifiedNormalLkg(
+                        sessionId,
+                        invalidateCleanLkgRecoveryFence(
+                            sessionId,
+                            () => loadPersistedLkgSlot(db, sessionId, true),
+                            lkgDirtyRevision(sessionId),
+                        ),
+                    );
+                }
+                sessionLog(
+                    sessionId,
+                    `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
                 );
             }
-        } else if (passOutcome.degradations.length > 0) {
-            if (compactionOff) {
-                noteUncertifiedNormalLkg(
-                    sessionId,
-                    invalidateCleanLkgRecoveryFence(
-                        sessionId,
-                        () => loadPersistedLkgSlot(db, sessionId, true),
-                        lkgDirtyRevision(sessionId),
-                    ),
-                );
-            }
-            sessionLog(
-                sessionId,
-                `lkg_capture_declined degradations=${passOutcome.degradations.map((item) => item.site).join(",")}`,
-            );
-        }
+        };
+        const commitHostShapeRepair = postTransformResult.commitHostShapeRepair;
+        // OpenCode 2 still has a final admission check outside the shared transform.
+        // Neither the repair nor its last-good copy can stand for a refused request.
+        if (!commitHostShapeRepair) captureLastGood();
 
         // The request is decided and goes out carrying the saved-change counter
         // its pass read at entry or raised before its first save. Record that, so
@@ -5509,7 +5520,19 @@ export function createTransform(deps: TransformDeps) {
                 }),
             );
         afterCapture(sessionId, "pass permission report", () =>
-            deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
+            deps.onPassPermission?.(
+                sessionId,
+                postTransformResult.prefixMutationPermitted,
+                commitHostShapeRepair &&
+                    ((visibleIDs) => {
+                        commitHostShapeRepair(visibleIDs);
+                        afterCapture(
+                            sessionId,
+                            "last-good host instruction repair",
+                            captureLastGood,
+                        );
+                    }),
+            ),
         );
         // If the provider refuses this request too, is there anything left that
         // would make the next one smaller? Older history to summarize was looked

@@ -324,7 +324,29 @@ export function insertControls(
     controls: readonly EffortControl[],
     coordinate: (message: V2Message) => string | undefined,
 ): V2Message[] {
-    const remaining = new Set(controls);
+    const live = new Map<string, number>();
+    let after: string | undefined;
+    for (const message of messages) {
+        const part = effortPart(message);
+        if (part) {
+            const key =
+                rememberedControlKey(message) ??
+                controlKey({
+                    after,
+                    effort: part.effort as string | undefined,
+                    previous: part.previous as string | undefined,
+                });
+            live.set(key, (live.get(key) ?? 0) + 1);
+        } else after = coordinate(message) ?? after;
+    }
+    const missing = controls.filter((control) => {
+        const key = controlKey(control);
+        const count = live.get(key) ?? 0;
+        if (count === 0) return true;
+        live.set(key, count - 1);
+        return false;
+    });
+    const remaining = new Set(missing);
     const emit = (control: EffortControl): V2Message => {
         remaining.delete(control);
         const message: V2Message = {
@@ -341,12 +363,12 @@ export function insertControls(
         return message;
     };
     const ids = new Set(messages.flatMap((message) => coordinate(message) ?? []));
-    const output: V2Message[] = controls
+    const output: V2Message[] = missing
         .filter((control) => !control.after || !ids.has(control.after))
         .map(emit);
     for (const message of messages) {
         output.push(message);
-        const id = coordinate(message);
+        const id = effortPart(message) ? undefined : coordinate(message);
         if (id)
             for (const control of remaining) if (control.after === id) output.push(emit(control));
     }

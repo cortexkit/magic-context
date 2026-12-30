@@ -65,6 +65,7 @@ export function resolveLkgModelKeys(messages: MessageLike[]): LkgModelKeys {
 }
 
 export interface LkgEntryProjection {
+    hostSystemID?: string;
     id: string | null;
     role: string | undefined;
     synthetic: boolean;
@@ -151,6 +152,7 @@ function projectEntryWithDigests(
         const id = noteID ?? info.id;
         const projection: LkgEntryProjection = {
             id: typeof id === "string" && id.length > 0 ? id : null,
+            ...(message.info.hostSystemID ? { hostSystemID: message.info.hostSystemID } : {}),
             role: typeof info.role === "string" ? info.role : undefined,
             synthetic: noteID !== undefined || info.synthetic === true,
             timeCreated,
@@ -437,7 +439,11 @@ export function buildLkgPrefix(
                     : undefined
                 : digest;
             if (!digest) return null;
-            if (!expectedDigest || servedDigest !== expectedDigest) {
+            const legacyHostReplay =
+                message.info.hostSystemLegacyShape === true &&
+                message.info.hostSystemID !== undefined &&
+                message.info.hostSystemID === source.message.hostSystemID;
+            if (!legacyHostReplay && (!expectedDigest || servedDigest !== expectedDigest)) {
                 if (!isRetiredInstructionRow(message.info) || source.index <= anchorIndex)
                     return null;
                 // An unproven retired shape may stay outside the saved prefix.

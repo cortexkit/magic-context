@@ -38,6 +38,7 @@ const HOST_CONTENT_TYPES = new Set([
     "reasoning",
     "compaction",
     "effort",
+    "tools",
 ]);
 
 // Logged to the plugin's own log, never the host's stderr: this runs inside the host's
@@ -356,7 +357,11 @@ export function projectRequestSizingMessages(
     messages: V2Message[],
 ): MessageLike[] {
     return messages.map((message) => ({
-        info: { id: message.id, role: message.role, sessionID: draft.sessionID },
+        info: {
+            id: message.role === "system" ? undefined : message.id,
+            role: message.role,
+            sessionID: draft.sessionID,
+        },
         parts: message.content.map((part) => {
             if (part.type !== "tool-result" || !isRecord(part.result)) return part;
             const result = part.result;
@@ -554,6 +559,9 @@ export function adaptPayload(
     const messages: MessageLike[] = [];
     for (const [index, message] of draft.messages.entries()) {
         if (existingHeads.has(message.id)) continue;
+        // A system row ID belongs to OpenCode's request, not the numbered transcript.
+        // Keep it separately so a cloned last-good request gives the host its ID back.
+        const id = message.role === "system" ? undefined : message.id;
         const noteOwner = sessionOriginNoteOwner(message, draft.messages[index + 1]);
         const parts: Part[] = [];
         const copiedTagOnly: Array<{ index: number; text: string }> = [];
@@ -612,13 +620,14 @@ export function adaptPayload(
         }
         const mapped: MessageLike = {
             info: {
-                id: message.id,
+                id,
+                ...(id === undefined && message.id ? { hostSystemID: message.id } : {}),
                 sessionID: draft.sessionID,
                 role: message.role,
                 ...(noteOwner === undefined ? {} : { hostOriginNoteOwner: noteOwner }),
                 // Internal observation only: commit() projects content, not info,
                 // back to the host's provider draft.
-                time: message.id ? messageTimes.get(message.id) : undefined,
+                time: id ? messageTimes.get(id) : undefined,
                 // No `tools`: on this host `draft.tools` is the full definition of every
                 // tool, not the per-message on/off map an OpenCode 1 message carries, so
                 // no reader of `info.tools` can learn anything from it. Copied onto each
@@ -681,12 +690,13 @@ export function adaptPayload(
             let omitted = 0;
             let emptyTextParts = 0;
             for (const message of sourceMessages) {
+                const sourceID = message.info.id ?? message.info.hostSystemID;
                 const original =
                     originals.get(message) ??
-                    (typeof message.info.id === "string"
-                        ? originalsByID.get(message.info.id)
-                        : undefined);
-                const id = message.info.syntheticHead ? HEAD_IDS[head++] : original?.id;
+                    (typeof sourceID === "string" ? originalsByID.get(sourceID) : undefined);
+                const id = message.info.syntheticHead
+                    ? HEAD_IDS[head++]
+                    : (original?.id ?? message.info.hostSystemID);
                 const content: Part[] = [];
                 const emptyImages = new Set<Part>();
                 const following: V2Message[] = [];

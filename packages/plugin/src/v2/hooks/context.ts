@@ -546,7 +546,13 @@ export function bindKeptInstructionCoordinates(
         if (seq !== undefined) {
             bind(seq);
             previous = seq;
-        } else if (!id && message.role === "system") pending.push(message);
+        } else if (
+            !id &&
+            message.role === "system" &&
+            message.content.length === 1 &&
+            message.content[0]?.type === "text"
+        )
+            pending.push(message);
     }
     bind();
     return rows;
@@ -574,7 +580,9 @@ function controlSuffixKeys(
                         previous: part.previous,
                     }),
                 );
-        } else {
+        } else if (
+            !(message.role === "system" && message.content.some((p) => p.type === "tools"))
+        ) {
             before = nativeRowID(message);
             occurrence = 0;
         }
@@ -849,6 +857,7 @@ interface V2ContextPass {
     checkpointCoveredThrough?: number;
     legacyCoveredReclaimPermitted?: boolean;
     stageLegacyRetirement?: () => void;
+    commitHostShapeRepair?: (visibleIDs: ReadonlySet<string>) => void;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -3591,12 +3600,15 @@ async function setupContext(
     };
     /** The ids of the messages whose stored times this pass reads. */
     const timeIds = (messages: readonly V2Message[]): string[] => {
-        if (temporalTimes) return messages.flatMap((message) => (message.id ? [message.id] : []));
+        if (temporalTimes)
+            return messages.flatMap((message) =>
+                message.role !== "system" && message.id ? [message.id] : [],
+            );
         if (!anchorTimesOnly) return [];
         // From the newest message back to the latest assistant message.
         const ids: string[] = [];
         for (const message of [...messages].reverse()) {
-            if (message.id) ids.push(message.id);
+            if (message.role !== "system" && message.id) ids.push(message.id);
             if (message.role === "assistant") break;
         }
         return ids;
@@ -3822,8 +3834,10 @@ async function setupContext(
                 const pass = contextPass.getStore();
                 return pass?.sessionID === sessionID ? pass.restoredAfterSummaryId : undefined;
             },
-            onPassPermission: (sessionID, permission) => {
+            onPassPermission: (sessionID, permission, commitHostShapeRepair) => {
                 checkpointPassPermissions.set(sessionID, permission);
+                const pass = contextPass.getStore();
+                if (pass) pass.commitHostShapeRepair = commitHostShapeRepair;
             },
             onHistoryPublished: considerPublishedHostFold,
             reclaimHostRows: (sessionID, messages, permitted, covered) => {
@@ -4000,6 +4014,7 @@ async function setupContext(
                 throw new Error("LKG system identity is unavailable or changed");
             }
             replayHead = restored.head;
+            pass.commitHostShapeRepair = undefined;
         };
         const isMagicContextSynthetic = (id: string) =>
             isAdmittedSynthetic(context, draft.sessionID, id);
@@ -5146,22 +5161,36 @@ async function setupContext(
             }
             if (checkpointPermission === true && replayHead === undefined)
                 admissionRebuildPasses.add(draft.sessionID);
-            const capturedSlot = getSlot(draft.sessionID);
-            if (
-                capturedSlot &&
-                (!slotAtEntry ||
-                    capturedSlot.capturedAt !== slotAtEntry.capturedAt ||
-                    capturedSlot.captureSequence !== slotAtEntry.captureSequence ||
-                    capturedSlot.jsonPrefix !== slotAtEntry.jsonPrefix)
-            ) {
-                lkgSystems.capture(
-                    draft.sessionID,
-                    capturedSlot,
-                    { system: systemAtEntry, checkpoint: checkpointAtEntry ?? null },
-                    draft.system,
-                    headApplied ? servedHead : null,
-                );
-            }
+            const captureLkgSystem = () => {
+                const capturedSlot = getSlot(draft.sessionID);
+                if (
+                    capturedSlot &&
+                    (!slotAtEntry ||
+                        capturedSlot.capturedAt !== slotAtEntry.capturedAt ||
+                        capturedSlot.captureSequence !== slotAtEntry.captureSequence ||
+                        capturedSlot.jsonPrefix !== slotAtEntry.jsonPrefix)
+                ) {
+                    lkgSystems.capture(
+                        draft.sessionID,
+                        capturedSlot,
+                        { system: systemAtEntry, checkpoint: checkpointAtEntry ?? null },
+                        draft.system,
+                        headApplied ? servedHead : null,
+                    );
+                }
+            };
+            const commitHostShapeRepair = pass.commitHostShapeRepair;
+            if (commitHostShapeRepair) {
+                pass.commitHostShapeRepair = (visibleIDs) => {
+                    commitHostShapeRepair(visibleIDs);
+                    try {
+                        captureLkgSystem();
+                    } catch {
+                        // The shape decision is durable. A failed replay snapshot cannot refuse it.
+                        lkgSystems.forget(draft.sessionID);
+                    }
+                };
+            } else captureLkgSystem();
             return "managed";
         } catch (error) {
             if (error instanceof V2LkgAdmissionReplay) return "managed";
@@ -5600,8 +5629,17 @@ async function setupContext(
                 if (!deletedSessions.has(draft.sessionID)) forgetCoveredCutOffs(draft.sessionID);
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
-                if (pass.legacyCarrier && !deletedSessions.has(draft.sessionID))
-                    servedLegacyCarriers.set(draft.sessionID, pass.legacyCarrier);
+                if (!deletedSessions.has(draft.sessionID) && !pass.refused) {
+                    pass.commitHostShapeRepair?.(
+                        new Set(
+                            draft.messages.flatMap((message) =>
+                                message.role === "system" && message.id ? [message.id] : [],
+                            ),
+                        ),
+                    );
+                    if (pass.legacyCarrier)
+                        servedLegacyCarriers.set(draft.sessionID, pass.legacyCarrier);
+                }
                 returned = true;
             } finally {
                 endSystemDateRequest(historyRefreshSessions, draft.sessionID, draft);

@@ -960,6 +960,7 @@ const TEMPLATE_DATA = [
 "[magic-context] Stripped deprecated \"protected_tags\" key during config location migration",
 "historian two-pass: editor failed (editor returned no usable text), falling back to draft",
 "historian: prompt refused before opening a child session: producer_prompt_fit_unavailable",
+"last-good host instruction repair failed after the request was decided; serving the pass:",
 "Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
 "saved-change counter raised by another writer during this pass: stripping signed thinking",
 "v2 refusal: interrupting the turn before the provider request arm=checkpoint-fit-estimate",

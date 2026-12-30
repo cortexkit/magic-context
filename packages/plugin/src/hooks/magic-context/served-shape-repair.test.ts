@@ -9,7 +9,11 @@ import { Database } from "../../shared/sqlite";
 import { adaptPayload } from "../../v2/hooks/payload";
 import type { SessionContext } from "../../v2/hooks/types";
 import { hasReclaimRide, reclaimRideLabel } from "./cache-busting-signals";
-import { markServedShapeRepair, prepareServedShapeRepair } from "./served-shape-repair";
+import {
+    HOST_SYSTEM_REPAIR,
+    markServedShapeRepair,
+    prepareServedShapeRepair,
+} from "./served-shape-repair";
 import { captureInlineThinkingRepairs, stripInlineThinking } from "./strip-content";
 
 function database() {
@@ -253,4 +257,66 @@ describe("served-shape copied-tag decisions", () => {
         }
         db.close();
     });
+});
+
+it("keeps already numbered and dropped host rows until a rebuilding request is served", () => {
+    const db = database();
+    try {
+        const messages = [
+            { id: "old-catalog", role: "system", content: [{ type: "text", text: "Catalogue" }] },
+            { id: "old-date", role: "system", content: [{ type: "text", text: "Date update" }] },
+            { id: "fresh", role: "system", content: [{ type: "text", text: "New instruction" }] },
+        ];
+        for (const step of ["defer", "refused", "defer", "rebuild", "defer-clean", "retire"]) {
+            const context = draft();
+            context.messages = structuredClone(step === "retire" ? messages.slice(2) : messages);
+            const mapped = adaptPayload(context);
+            const repair = prepareServedShapeRepair(
+                db,
+                context.sessionID,
+                mapped.messages,
+                undefined,
+                undefined,
+                {
+                    stripped: new Set(),
+                    legacyText(id, index, _text, repaired) {
+                        if (repaired || index !== 0) return;
+                        if (id === "old-catalog") return "§10§ Catalogue";
+                        if (id === "old-date") return "[dropped §11§]";
+                    },
+                    neutralize() {},
+                },
+            );
+            expect(repair.needsRebuild).toBe(false);
+            if (step === "refused" || step === "rebuild") {
+                for (const [message, { raw }] of repair.hostRows) message.parts = raw;
+            }
+            mapped.commit();
+            if (step === "defer") {
+                expect(context.messages.map((message) => message.content[0]?.text)).toEqual([
+                    "§10§ Catalogue",
+                    "[dropped §11§]",
+                    "New instruction",
+                ]);
+                expect(readReplayEnvelope(db, context.sessionID).servedShapeRepair).toBeUndefined();
+            } else if (step !== "retire") expect(context.messages).toEqual(messages);
+            if (step === "rebuild" || step === "retire") {
+                repair.commitHostRows(new Set(context.messages.flatMap(({ id }) => id ?? [])));
+                expect(readReplayEnvelope(db, context.sessionID).servedShapeRepair).toEqual(
+                    step === "retire"
+                        ? {}
+                        : {
+                              [`${HOST_SYSTEM_REPAIR}old-catalog`]: [
+                                  { index: 0, text: "Catalogue" },
+                              ],
+                              [`${HOST_SYSTEM_REPAIR}old-date`]: [
+                                  { index: 0, text: "Date update" },
+                              ],
+                          },
+                );
+            }
+        }
+    } finally {
+        db.close();
+    }
 });

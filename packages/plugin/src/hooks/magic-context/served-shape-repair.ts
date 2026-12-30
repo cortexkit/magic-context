@@ -10,6 +10,7 @@ type TextDecision = { index: number; text: string };
 type Candidate = TextDecision & { requiresPermission?: boolean };
 type Decisions = Record<string, TextDecision[]>;
 const sources = new WeakMap<MessageLike["info"], Candidate[]>();
+export const HOST_SYSTEM_REPAIR = "\0mc-host-system:";
 
 /** Remember source slots before tagging or inline stripping can erase their provenance. */
 export function markServedShapeRepair(
@@ -54,6 +55,11 @@ export function prepareServedShapeRepair(
     messages: MessageLike[],
     readPreviouslyServed?: () => readonly unknown[] | null,
     snapshot?: { servedShapeRepair?: unknown },
+    hostSystem?: {
+        stripped: ReadonlySet<string>;
+        legacyText(id: string, index: number, raw: string, repaired: boolean): string | undefined;
+        neutralize(message: MessageLike): void;
+    },
 ) {
     let decisions = snapshot
         ? parseDecisions(snapshot.servedShapeRepair)
@@ -71,6 +77,38 @@ export function prepareServedShapeRepair(
         return pending;
     };
     const pending = collectPending();
+    const hostRows = new Map<
+        MessageLike,
+        { key: string; raw: unknown[]; repair: TextDecision[] }
+    >();
+    if (hostSystem) {
+        for (const message of messages) {
+            const id = message.info.hostSystemID;
+            if (typeof id !== "string") continue;
+            const key = `${HOST_SYSTEM_REPAIR}${id}`;
+            const raw = message.parts.slice();
+            const repair: TextDecision[] = [];
+            for (const [index, value] of raw.entries()) {
+                const part = value as { type?: string; text?: string } | undefined;
+                if (part?.type !== "text" || typeof part.text !== "string" || !part.text.trim())
+                    continue;
+                const repaired = decisions[key]?.some((entry) => entry.index === index) === true;
+                const old = hostSystem.legacyText(id, index, part.text, repaired);
+                if (old !== undefined && (old !== part.text || hostSystem.stripped.has(id))) {
+                    repair.push({ index, text: part.text });
+                    message.parts[index] = { ...part, text: old };
+                }
+            }
+            if (repair.length) {
+                if (hostSystem.stripped.has(id)) hostSystem.neutralize(message);
+                hostRows.set(message, { key, raw, repair });
+                Object.defineProperty(message.info, "hostSystemLegacyShape", {
+                    value: true,
+                    configurable: true,
+                });
+            }
+        }
+    }
     // An unseen suffix gets its first representation without invalidating a
     // prefix. Only positive evidence of an old empty slot authorizes a rebuild.
     let previouslyServed: readonly unknown[] | null = null;
@@ -104,6 +142,37 @@ export function prepareServedShapeRepair(
         needsRebuild,
         get messageIDs() {
             return new Set(Object.keys(decisions));
+        },
+        hostRows,
+        hasHostRepairs: Object.keys(decisions).some((key) => key.startsWith(HOST_SYSTEM_REPAIR)),
+        commitHostRows(visibleIDs: ReadonlySet<string>): void {
+            if (
+                !updateReplayDocument(db, sessionID, (doc) => {
+                    const current = parseDecisions(doc.servedShapeRepair);
+                    let changed = false;
+                    for (const key of Object.keys(current)) {
+                        if (
+                            key.startsWith(HOST_SYSTEM_REPAIR) &&
+                            !visibleIDs.has(key.slice(HOST_SYSTEM_REPAIR.length))
+                        ) {
+                            delete current[key];
+                            changed = true;
+                        }
+                    }
+                    for (const { key, repair } of hostRows.values()) {
+                        if (current[key] || !visibleIDs.has(key.slice(HOST_SYSTEM_REPAIR.length)))
+                            continue;
+                        current[key] = repair;
+                        changed = true;
+                    }
+                    if (changed) {
+                        doc.version = 2;
+                        doc.servedShapeRepair = current;
+                    }
+                    return changed;
+                })
+            )
+                throw new Error("Could not persist served host instruction repair");
         },
         apply(allowed: boolean): number {
             const eligible: Decisions = {};

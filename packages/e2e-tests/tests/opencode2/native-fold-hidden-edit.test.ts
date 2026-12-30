@@ -151,7 +151,11 @@ test("a rebuild retires superseding instruction catalogs without dropping deltas
         const incoming = JSON.parse(readFileSync(observed, "utf8")) as Array<{ id?: string; content: unknown }>;
         const incomingCatalogs = incoming.filter(message => wire(message.content).includes("CATALOG_"));
         expect(incomingCatalogs).toHaveLength(2);
-        expect(incomingCatalogs.every(message => message.id === undefined)).toBe(true);
+        expect(incomingCatalogs.map(message => message.id)).toEqual(
+            Bun.semver.satisfies(host.version, ">=2.7.0")
+                ? catalogs.map(row => row.id)
+                : catalogs.map(() => undefined),
+        );
         const unchanged = await turn("Keep the same prefix.");
         expect(wire((unchanged.body.input as unknown[]).slice(0, (held.body.input as unknown[]).length))).toBe(wire(held.body.input));
         await client.session.switchModel({ sessionID: session.id, model: { providerID: "openai", id: "catalog-rebuild" } });

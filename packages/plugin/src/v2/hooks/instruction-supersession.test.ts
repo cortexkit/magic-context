@@ -1,13 +1,21 @@
 import { expect, spyOn, test } from "bun:test";
 import * as replayDocument from "../../features/magic-context/storage-replay-document";
 import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
+import { insertTag, markTagDropped } from "../../features/magic-context/storage-tags";
+import { setCtxReduceRegisteredGlobally } from "../../hooks/magic-context/ctx-reduce-availability";
 import * as lkgRecoveryPrefix from "../../hooks/magic-context/lkg-recovery-prefix";
 import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
+import { HOST_SYSTEM_REPAIR } from "../../hooks/magic-context/served-shape-repair";
 import * as instructionSupersession from "../fold/instruction-supersession";
 import { retiredLiveInstructionIDs } from "../fold/instruction-supersession";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { addCodeModeEntries, replaceCodeModeCatalog } from "./__tests__/code-mode-catalog.fixture";
-import { installBusyAdmission, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+import {
+    capturedLastGoodDigest,
+    installBusyAdmission,
+    oc2ContextFixture,
+} from "./__tests__/oc2-context.fixture";
+import type { SessionContext } from "./types";
 
 const options = { area: "issue-879", instructions: false, temporal: false, cacheTtl: "never" };
 const both = { instructionSources: ["core/codemode", "core/mcp-guidance"] };
@@ -26,6 +34,69 @@ const instructionTexts = (
     pass.draft.messages
         .filter((message) => message.role === "system")
         .flatMap((message) => message.content.map((part) => part.text));
+
+test("OpenCode 2.7 replays legacy instruction bytes, then cleans them on a model rebuild", async () => {
+    const f = await oc2ContextFixture(29880, { ...options, appVersion: "2.7.0" });
+    const withSystemIDs = (draft: SessionContext) => {
+        setCtxReduceRegisteredGlobally(true);
+        draft.tools.ctx_reduce = { description: "Reduce context", input: { type: "object" } };
+        for (const message of draft.messages) {
+            if (message.role === "system")
+                message.id = f.rows.find((row) => row.text === message.content[0]?.text)?.id;
+        }
+    };
+    const pass = () => f.pass(withSystemIDs);
+    try {
+        await pass();
+        f.instruction("First app-owned instruction");
+        const firstID = f.rows.at(-1)!.id;
+        f.instruction("Second app-owned instruction");
+        const secondID = f.rows.at(-1)!.id;
+        insertTag(f.db, f.session, `${firstID}:p0`, "message", 27, 901);
+        insertTag(f.db, f.session, `${secondID}:p0`, "message", 28, 902);
+        markTagDropped(f.db, f.session, 902);
+
+        const old = await pass();
+        expect(instructionTexts(old)).toEqual([
+            "§901§ First app-owned instruction",
+            "[dropped §902§]",
+        ]);
+        expect((await pass()).bytes).toBe(old.bytes);
+        expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
+
+        const lastGood = capturedLastGoodDigest(f);
+        expect(lastGood).toBeDefined();
+        f.db.exec(`CREATE TEMP TRIGGER refuse_instruction_repair
+            BEFORE UPDATE OF trailing_blank_decisions ON session_meta
+            WHEN json_extract(NEW.trailing_blank_decisions, '$.servedShapeRepair') IS NOT NULL
+            BEGIN SELECT RAISE(FAIL, 'refuse repaired request'); END`);
+        try {
+            f.setModel("gpt-4.1-mini");
+            const refused = await f.attempt(withSystemIDs);
+            expect(refused.error).toBeInstanceOf(Error);
+            expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
+            expect(capturedLastGoodDigest(f)).toEqual(lastGood);
+        } finally {
+            f.db.exec("DROP TRIGGER refuse_instruction_repair");
+        }
+        expect(instructionTexts(await pass())).toEqual(instructionTexts(old));
+
+        f.setModel("gpt-4.1");
+        const rebuilt = await pass();
+        expect(instructionTexts(rebuilt)).toEqual([
+            "First app-owned instruction",
+            "Second app-owned instruction",
+        ]);
+        expect(Object.keys(readReplayEnvelope(f.db, f.session).servedShapeRepair ?? {})).toEqual([
+            `${HOST_SYSTEM_REPAIR}${firstID}`,
+            `${HOST_SYSTEM_REPAIR}${secondID}`,
+        ]);
+        await f.restart();
+        expect((await pass()).bytes).toBe(rebuilt.bytes);
+    } finally {
+        await f.cleanup();
+    }
+});
 
 test("a retired catalog remains omitted byte-for-byte on a busy request replay", async () => {
     const f = await oc2ContextFixture(29879, options);

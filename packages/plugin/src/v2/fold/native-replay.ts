@@ -95,6 +95,8 @@ export function nativeRowSequence(message: V2Message): number | undefined {
     return sequences.get(message);
 }
 export function nativeRowID(message: V2Message): string | undefined {
+    // An effort change comes from a model-switch event, not a replayable conversation row.
+    if (effortPart(message)) return undefined;
     return coordinates.get(message) ?? message.id;
 }
 export function bindNativeRowID(message: V2Message, id: string, seq?: number): void {
@@ -1684,11 +1686,15 @@ export class NativeFoldReplay {
             ? restoreAfter(this.storage.db, reader, sessionID, selection.floor)
             : undefined;
         const candidates = native.flatMap((message, index) => {
+            if (
+                effortPart(message) ||
+                (message.role === "system" && message.content.some((part) => part.type === "tools"))
+            )
+                return [];
             const originOwner = sessionOriginNoteOwner(message, native[index + 1]);
             if (!selection) return [{ message, originOwner, covered: false }];
             const id = originOwner ?? nativeRowID(message);
             if (
-                effortPart(message) ||
                 HEAD_IDS.some((head) => head === id) ||
                 (!id &&
                     selection.baseline &&
@@ -1731,7 +1737,10 @@ export class NativeFoldReplay {
             !metadata ||
             this.metadataAfter.get(sessionID) !== after ||
             (this.metadataThrough.get(sessionID) ?? -1) < through ||
-            native.some((message) => message.id && !known.has(message.id))
+            native.some((message) => {
+                const id = nativeRowID(message);
+                return id !== undefined && !known.has(id);
+            })
         ) {
             metadata = reader.rowStampsThrough(sessionID, through, after).filter(conversational);
             this.metadata.set(sessionID, metadata);
@@ -1879,7 +1888,12 @@ export class NativeFoldReplay {
                     : this.records(draft.sessionID, native, reader);
                 if (replay) {
                     const identities = new Map<string, string[]>();
-                    for (const row of rows.filter((row) => row.type === "system")) {
+                    const bound = new Set(
+                        draft.messages.flatMap((message) => nativeRowID(message) ?? []),
+                    );
+                    for (const row of rows.filter(
+                        (row) => row.type === "system" && !bound.has(row.id),
+                    )) {
                         for (const message of reviveNative(JSON.parse(row.data) as V2Message[])) {
                             const key = JSON.stringify(message.content);
                             const found = identities.get(key) ?? [];

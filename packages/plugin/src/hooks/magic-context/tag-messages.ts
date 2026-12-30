@@ -267,6 +267,10 @@ function deriveToolOwnerMessageId(
 
 export type MessageInfo = {
     id?: string;
+    /** OpenCode's transport ID for a system message; never a conversation ID. */
+    hostSystemID?: string;
+    /** This output replays an old numbering decision on a host system row. */
+    hostSystemLegacyShape?: boolean;
     role?: string;
     sessionID?: string;
     providerID?: string;
