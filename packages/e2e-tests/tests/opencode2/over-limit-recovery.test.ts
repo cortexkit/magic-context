@@ -25,7 +25,7 @@ import {
 	SHARED_MOCK_PROVIDER_ID,
 	spawnOpencode1,
 } from "../../src/opencode2-runner/conversion-lane";
-import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { spawnOpencode2, waitForOpenCode2Observation, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 
 const MODEL_WINDOW = 1_000_000;
 // Large enough that the output reserve reaches its cap of a quarter of the window,
@@ -59,7 +59,9 @@ function seedLargeToolTail(path: string, sessionID: string): void {
 		const overLimit = reader.history(sessionID).findLast((row) =>
 			row.type === "assistant" && row.data.content?.some((part) => part.type === "text" && part.text === "big"),
 		);
-		if (!user || !tool || !overLimit) throw new Error("conversion did not produce the tool and over-limit rows");
+		const completed = overLimit?.data.time?.completed;
+		if (!user || !tool || !overLimit || completed === undefined)
+			throw new Error("conversion did not produce the tool and completed over-limit rows");
 		const overLimitTokens = overLimit.data.tokens;
 		const add = db.prepare(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
 			SELECT ?, session_id, type, ?, time_created, time_updated, ? FROM session_message WHERE id = ?`);
@@ -74,10 +76,16 @@ function seedLargeToolTail(path: string, sessionID: string): void {
 				add.run(`msg_fixture_user_${String(index).padStart(4, "0")}`, ++seq, JSON.stringify(prompt), user.id);
 				const assistant = JSON.parse(tool.data) as {
 					tokens?: unknown;
+					time?: { created?: number; completed?: number };
 					content: Array<{ type: string; id: string; state: { input: Record<string, unknown>; content: unknown[] } }>;
 				};
 				delete assistant.tokens;
-				if (index === TOOL_COUNT - 1) assistant.tokens = overLimitTokens;
+				if (index === TOOL_COUNT - 1) {
+					assistant.tokens = overLimitTokens;
+					// Make the copied token count newer than the one the old host saved.
+					// With the copied tool's own timestamp, the restart treats it as stale.
+					assistant.time = { ...assistant.time, completed: completed + 1 };
+				}
 				const part = assistant.content.find((entry) => entry.type === "tool");
 				if (!part) throw new Error("converted tool disappeared");
 				part.id = `toolu_fixture_${String(index).padStart(4, "0")}`;
@@ -195,8 +203,19 @@ hostTest("a converted session over its usable window gets a reducing pass and re
 		let turn = await bootV2();
 		mock.setDefault({ text: "big", usage: { input_tokens: REPORTED_INPUT, output_tokens: 20 } });
 		await turn("record the over-limit reading");
+		const usageDb = new Database(fixture.contextDbPath, { readonly: true });
+		try {
+			const reading = usageDb.prepare("SELECT last_input_tokens AS tokens FROM session_meta WHERE session_id = ?");
+			await waitForOpenCode2Observation(v2!, "the provider reading to be persisted before restart", () => {
+				const row = reading.get(sessionID) as { tokens: number } | null;
+				return row?.tokens === REPORTED_INPUT ? row : undefined;
+			});
+		} finally {
+			usageDb.close();
+		}
 		await v2!.stopHost();
 		v2 = undefined;
+		const restartLogOffset = readFileSync(logPath, "utf8").length;
 		seedLargeToolTail(fixture.openCodeDbPath, sessionID);
 
 		// A fresh host process starts from the stored reading alone, as the reporter's did.
@@ -216,6 +235,10 @@ hostTest("a converted session over its usable window gets a reducing pass and re
 		await v2!.stopHost();
 		v2 = undefined;
 		const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+		const restartedLog = log.slice(restartLogOffset);
+		const reset = restartedLog.indexOf("transform: first pass reset");
+		expect(reset).toBeGreaterThan(-1);
+		expect(restartedLog.slice(0, reset)).toContain(`v2 usage: inputTokens=${REPORTED_INPUT} contextLimit=750000`);
 		const usageLines = log.split("\n").filter((line) => line.includes("v2 usage:"));
 		// The limit is the model's window minus the capped reply reserve; the
 		// provider's accepted figure counts as pressure against it rather than
