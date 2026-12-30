@@ -252,6 +252,23 @@ async fn transport_idle_sweeps_at_ten_minutes_and_reopens() {
     assert_eq!(f.counts(), (1, 1));
 }
 
+#[tokio::test]
+async fn transport_idle_restarts_the_sweep_after_its_ledger_empties() {
+    let mut f = Fixture::start(true).await;
+    let first = echo(&f.shared, "first", CallOptions::default()).await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.goodbye(first).await;
+    assert_eq!(f.counts(), (0, 1));
+    assert!(!f.ledger().state().sweeping);
+
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    let second = echo(&f.shared, "second", CallOptions::default()).await;
+    assert_ne!(first, second);
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.goodbye(second).await;
+    assert_eq!(f.counts(), (0, 2));
+}
+
 fn scope(epoch: u64) -> ScopeSelector {
     ScopeSelector::new(
         Principal::Reserved {
@@ -403,6 +420,64 @@ async fn transport_idle_reconnect_forgets_the_old_cache() {
 }
 
 #[tokio::test]
+async fn transport_idle_reconnect_keeps_old_admissions_with_new_calls() {
+    let mut f = Fixture::start(false).await;
+    let session = "across-reconnect";
+    let old_channel = echo(&f.shared, session, CallOptions::default()).await;
+    // The SDK can carry an admitted call across a reconnect. Keep two such
+    // admissions without depending on where an SDK retry happens to pause.
+    let first = f
+        .ledger()
+        .take(f.consumer.clone(), chat_route(session))
+        .await;
+    let second = f
+        .ledger()
+        .take(f.consumer.clone(), chat_route(session))
+        .await;
+
+    tokio::time::resume();
+    let old_epoch = f.consumer.current_epoch();
+    f.consumer.reconnect().await.unwrap();
+    assert_ne!(f.consumer.current_epoch(), old_epoch);
+    tokio::time::pause();
+
+    let shared = f.shared.clone();
+    let options = CallOptions {
+        timeout: Duration::from_secs(1200),
+        ..CallOptions::default()
+    };
+    let new_call = tokio::spawn(async move { call(&shared, session, b"hold", options).await });
+    let Event::Held(release) = f.event().await else {
+        panic!("expected a held call on the new connection")
+    };
+
+    drop(first);
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.sweep().await;
+    assert_eq!(
+        f.counts(),
+        (1, 0),
+        "ending an old call must not release the new call"
+    );
+    release.send(()).unwrap();
+    let new_channel = new_call.await.unwrap();
+    assert_ne!(old_channel, new_channel);
+
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.sweep().await;
+    assert_eq!(
+        f.counts(),
+        (1, 0),
+        "the other old call still holds admission"
+    );
+    drop(second);
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.sweep().await;
+    f.goodbye(new_channel).await;
+    assert_eq!(f.counts(), (0, 1));
+}
+
+#[tokio::test]
 async fn transport_idle_tracks_session_reads_but_not_fixed_module_reads() {
     let mut f = Fixture::start(false).await;
     let session = super::super::SessionRef::new("test-runner", "test-harness", "chat");
@@ -446,20 +521,69 @@ async fn transport_idle_tracks_session_reads_but_not_fixed_module_reads() {
     assert_eq!(closed, expected);
 }
 
-fn begin_close(f: &Fixture, session: &str) -> (ChatRoute, u64) {
-    let epoch = f.consumer.current_epoch();
-    let route = ChatRoute::new(
+fn chat_route(session: &str) -> ChatRoute {
+    ChatRoute::new(
         target(),
         identity(session),
         None,
         &CallOptions::default(),
         None,
-    );
+    )
+}
+
+fn begin_close(f: &Fixture, session: &str) -> (ChatRoute, u64) {
+    let epoch = f.consumer.current_epoch();
+    let route = chat_route(session);
     let closing = f
         .ledger()
         .begin_close(&f.consumer, &route.key, epoch)
         .unwrap();
     (closing, epoch)
+}
+
+fn pick_due(f: &Fixture, session: &str) -> (Arc<Key>, u64) {
+    let key = chat_route(session).key;
+    let state = f.ledger().state();
+    // Model the sweep stopping after it picked this key, before claiming it.
+    assert!(state.routes[&key].usage.is_due(Instant::now()));
+    (key, state.epoch)
+}
+
+#[tokio::test]
+async fn transport_idle_rechecks_a_candidate_with_a_call_now_in_flight() {
+    let mut f = Fixture::start(false).await;
+    let session = "racing";
+    let channel = echo(&f.shared, session, CallOptions::default()).await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let (key, epoch) = pick_due(&f, session);
+
+    let shared = f.shared.clone();
+    let request =
+        tokio::spawn(async move { call(&shared, session, b"hold", CallOptions::default()).await });
+    let Event::Held(release) = f.event().await else {
+        panic!("expected a call in flight before the sweep claimed its key")
+    };
+    assert!(f.ledger().begin_close(&f.consumer, &key, epoch).is_none());
+    release.send(()).unwrap();
+    assert_eq!(request.await.unwrap(), channel);
+}
+
+#[tokio::test]
+async fn transport_idle_rechecks_a_candidate_after_a_call_just_ended() {
+    let mut f = Fixture::start(false).await;
+    let session = "racing";
+    let channel = echo(&f.shared, session, CallOptions::default()).await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let (key, epoch) = pick_due(&f, session);
+
+    assert_eq!(
+        echo(&f.shared, session, CallOptions::default()).await,
+        channel
+    );
+    assert!(f.ledger().begin_close(&f.consumer, &key, epoch).is_none());
+    tokio::time::advance(Duration::from_secs(600)).await;
+    f.sweep().await;
+    f.goodbye(channel).await;
 }
 
 #[tokio::test]
