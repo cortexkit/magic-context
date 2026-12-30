@@ -79,11 +79,13 @@ impl Session {
             view_validation: Default::default(),
             search_dirty_from: None,
             search_reconcile_from: None,
+            named_search_changes: Vec::new(),
             scan_counts: crate::summary::chunk::CountCache::default(),
             due_window: crate::summary::due::Window::default(),
             #[cfg(any(test, feature = "notice-cost-timing"))]
             legacy_summary_scan: false,
             index_ready: true,
+            retry_named_notice: false,
             transcript_behind: None,
             witness: None,
             owed: Default::default(),
@@ -1035,6 +1037,7 @@ impl Session {
         done: Option<oneshot::Sender<()>>,
     ) {
         let started = std::time::Instant::now();
+        self.retry_named_notice = false;
         self.app_memory_packs
             .get_or_insert_with(|| crate::app_read::memory_packs(None));
         self.log_pack_at_setup(route);

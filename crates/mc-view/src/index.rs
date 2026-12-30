@@ -3,10 +3,10 @@
 //! It is the "what the model is working with" half of ck-mc's picture of a
 //! session; the other half is the view the runner applies.
 //!
-//! The index only grows from the runner's notices and reads. Only the newest
-//! message may change after it was written (a tool gets its result), so an
-//! entry at a known ordinal with a different id or content means the
-//! transcript changed under ck-mc, and the index is rebuilt from a read.
+//! The index only grows from the runner's notices and reads. The newest
+//! message can still be written, and an older one can receive a tool result.
+//! Other content changes mean the transcript changed under ck-mc, and the
+//! index is rebuilt from a read.
 //!
 //! It holds the transcript from a base ordinal on: once a view replaces the
 //! older messages with their summaries, ck-mc forgets everything before the
@@ -18,7 +18,7 @@
 
 use cortexkit_role_compaction::part::{Part, PartBody, ToolStatus};
 use cortexkit_role_compaction::read::{Cursor, Entry, Role};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Whether `new` is `held` with only tool parts changed: the same parts in
 /// the same order, each the same or a tool part (its status, result, or a
@@ -110,6 +110,7 @@ pub struct Index {
     app_truncated: Option<u64>,
     app_pruned: Option<u64>,
     positions: std::collections::HashMap<String, u64>,
+    running: BTreeSet<u64>,
     summary_changed: Option<u64>,
     /// The ordinal of the newest held entry marked `numbers_unknown`. Kept
     /// as entries arrive so a pass need not scan the whole window for it.
@@ -140,6 +141,16 @@ fn clear_counts(entry: &mut Entry) {
                 ride.tokens = None;
             }
         }
+    }
+}
+
+fn note_running(running: &mut BTreeSet<u64>, entry: &Entry) {
+    if entry.parts.iter().any(
+        |part| matches!(&part.body, PartBody::Tool(tool) if tool.status == ToolStatus::Running),
+    ) {
+        running.insert(entry.ordinal);
+    } else {
+        running.remove(&entry.ordinal);
     }
 }
 
@@ -242,6 +253,7 @@ impl Index {
             app_truncated: None,
             app_pruned: None,
             positions: Default::default(),
+            running: Default::default(),
             summary_changed: Some(base),
             numbers_unknown_through: None,
             sealed_through: None,
@@ -411,6 +423,7 @@ impl Index {
                 self.summary_changed = Some(entry.ordinal);
                 self.app_changed.insert(entry.ordinal);
                 self.positions.insert(entry.mid.clone(), entry.ordinal);
+                note_running(&mut self.running, &entry);
                 self.note_numbers_unknown(&entry);
                 Arc::make_mut(&mut self.entries).insert(0, entry);
                 continue;
@@ -426,6 +439,7 @@ impl Index {
                 );
                 self.app_changed.insert(entry.ordinal);
                 self.positions.insert(entry.mid.clone(), entry.ordinal);
+                note_running(&mut self.running, &entry);
                 self.note_numbers_unknown(&entry);
                 Arc::make_mut(&mut self.entries).push(entry);
                 continue;
@@ -537,6 +551,7 @@ impl Index {
                 );
                 self.app_changed.insert(entry.ordinal);
                 let was_marked = held.numbers_unknown;
+                note_running(&mut self.running, &entry);
                 *held = entry;
                 if was_marked || held.numbers_unknown {
                     self.recount_numbers_unknown();
@@ -546,6 +561,19 @@ impl Index {
             return Extend::Diverged;
         }
         Extend::Continued
+    }
+
+    /// Validate a named read of an older held entry before passing it to
+    /// `extend_counted`. A named read must not append, replace an entry's id,
+    /// or accept edits to its stored words other than tool results.
+    pub fn can_refresh_held(&self, entry: &Entry) -> bool {
+        self.at(entry.ordinal).is_some_and(|held| {
+            held.mid == entry.mid
+                && (held.digest == entry.digest
+                    || only_tool_results_changed(held, entry)
+                    || lost_its_numbers(held, entry)
+                    || only_the_notice_mark_changed(held, entry))
+        })
     }
 
     /// Forget every entry from `ordinal` on. An ordinal before the base
@@ -565,6 +593,7 @@ impl Index {
             self.positions.remove(&entry.mid);
         }
         self.app_truncated = Some(self.app_truncated.map_or(ordinal, |old| old.min(ordinal)));
+        self.running.retain(|running| *running < ordinal);
         Arc::make_mut(&mut self.entries).truncate(ordinal.saturating_sub(self.base) as usize);
         if self
             .numbers_unknown_through
@@ -608,6 +637,7 @@ impl Index {
         for entry in &gone {
             self.positions.remove(&entry.mid);
         }
+        self.running.retain(|running| *running >= self.base);
         if self
             .numbers_unknown_through
             .is_some_and(|marked| marked < self.base)
@@ -635,21 +665,23 @@ impl Index {
     /// on, whose results may yet carry a reminder that rides on them. A read
     /// from here sees every change a notice could not carry.
     pub fn changeable_from(&self) -> Option<u64> {
-        let running = self.entries.iter().find(|entry| {
-            entry.parts.iter().any(|part| {
-                matches!(&part.body, PartBody::Tool(tool) if tool.status == ToolStatus::Running)
-            })
-        });
-        let newest_assistant = self
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| entry.role == Role::Assistant);
-        [running, newest_assistant]
+        [self.running.first().copied(), self.newest_assistant()]
             .into_iter()
             .flatten()
-            .map(|entry| entry.ordinal)
             .min()
+    }
+
+    pub fn newest_assistant(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.role == Role::Assistant)
+            .map(|entry| entry.ordinal)
+    }
+
+    /// Held entries with at least one running tool call, oldest first.
+    pub fn running_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.running.iter().filter_map(|ordinal| self.at(*ordinal))
     }
 
     /// The entry and part that carry tag number `tag`.

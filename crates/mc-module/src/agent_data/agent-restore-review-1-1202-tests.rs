@@ -725,6 +725,7 @@ async fn audit_q2_older_archive_over_newer_leaves_decided_publications_and_newer
             newest,
             from: None,
             reconcile: Some(3),
+            named_changes: Vec::new(),
             base: 3,
             entries: Arc::default(),
             is_subagent: false,

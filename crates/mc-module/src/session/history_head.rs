@@ -4,6 +4,8 @@ use super::*;
 use crate::memory_render::Level;
 use crate::summary::stretch::print::Run;
 use cortexkit_role_compaction::read::Role;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 type AfterHeadRead = Box<dyn FnOnce()>;
@@ -185,6 +187,7 @@ impl Session {
                 ordinal = %entries[running].ordinal,
                 "ck-mc: session: the cut stops before a message whose tool call is still running"
             );
+            self.warn_running_cut(entries[running].ordinal, entries[end].ordinal);
             // With nothing held before the running call, no new cut: the
             // view carries the cut the runner has now.
             let before = entries[..running]
@@ -193,6 +196,46 @@ impl Session {
             Some((before.ordinal, before.mid.clone()))
         };
         from_entries().or(anchor)
+    }
+
+    fn warn_running_cut(&self, running: u64, through: u64) {
+        const MIN_SUMMARIZED_BEHIND: u64 = 200;
+        if through.saturating_sub(running) < MIN_SUMMARIZED_BEHIND {
+            return;
+        }
+        // Count only messages covered by summaries, not gaps in coverage
+        // or the ordinal kept for the call itself.
+        let mut covered = running;
+        let mut summarized = 0;
+        for summary in self.summaries.iter() {
+            let start = (summary.start_message as u64).max(covered + 1);
+            let end = (summary.end_message as u64).min(through);
+            if start <= end {
+                summarized += end - start + 1;
+                covered = end;
+                if covered == through {
+                    break;
+                }
+            }
+        }
+        if summarized < MIN_SUMMARIZED_BEHIND {
+            return;
+        }
+        // A worker can be evicted and recreated without restarting ck-mc.
+        static WARNED: OnceLock<Mutex<HashSet<SessionRef>>> = OnceLock::new();
+        if WARNED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(self.key.clone())
+        {
+            tracing::warn!(
+                session = %self.key.session,
+                ordinal = running,
+                summarized_messages = summarized,
+                "ck-mc: session: a running tool call keeps summarized messages in the request"
+            );
+        }
     }
 
     /// Whether summaries wait for a view: one was published since the last
