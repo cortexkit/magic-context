@@ -595,6 +595,29 @@ fn a_start_without_room_first_removes_the_copy_of_a_killed_import() {
     assert!(!copy.exists(), "{error}");
 }
 
+#[test]
+fn clean_local_model_takes_the_plugins_folder_whatever_the_modules_database_is() {
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("plugin");
+    std::fs::create_dir_all(plugin.join("models/maker")).unwrap();
+    std::fs::write(plugin.join("models/maker/model.onnx"), b"a model").unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    let design = project.join("models/design.obj");
+    std::fs::write(&design, b"a design").unwrap();
+    for name in ["context.db", "mc.db"] {
+        let output = command(root.path())
+            .env("MAGIC_CONTEXT_STORAGE_DIR", &plugin)
+            .env("MAGIC_CONTEXT_DB", project.join(name))
+            .args(["clean-local-model", "--yes", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(design.is_file(), "{name}: {output:?}");
+        assert!(!plugin.join("models").exists(), "{name}: {output:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn startup_refuses_a_store_without_read_access_before_registration() {
