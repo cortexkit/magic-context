@@ -973,9 +973,6 @@ fn run(
             });
         }
     } else {
-        if let Some(state) = store.peek_state(target).map_err(state_unread)? {
-            durable.reminder_counter = state.reminder_counter;
-        }
         store
             .save(target, &durable)
             .map_err(|e| format!("state_save_failed: {e}"))?;
