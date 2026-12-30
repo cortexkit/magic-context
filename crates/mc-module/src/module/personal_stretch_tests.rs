@@ -346,6 +346,13 @@ async fn personal_stretch_holds_only_one_permission_even_with_forty_owed() {
         Ok(schedule::Checked::Due {
             stretch: Box::new(rows_before[1].clone()),
             input: "## 11-20 · importance 10 · Earlier changes\nWork.".into(),
+            deletion_fence: module
+                .inner
+                .db
+                .as_ref()
+                .unwrap()
+                .with_connection(|conn| mc_db::side_chats::Fence::capture(conn, &[]))
+                .unwrap(),
         }),
     );
     handle(&mut worker, &module, &mut session, event);

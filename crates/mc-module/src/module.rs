@@ -2355,7 +2355,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 && !session.has_pending_publication()
                             {
                                 if let Some(request) = session.summary_due(settings) {
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
                                 }
                             } else if payer_retry_now && !session.has_pending_publication() {
                                 if let Some(mut request) = session.summary_due(settings) {
