@@ -48,7 +48,11 @@ afterEach(() => {
 	temp.cleanup();
 });
 
-function fixture(state: "moving" | "new_plugin", compaction: boolean) {
+function fixture(
+	state: "moving" | "new_plugin",
+	compaction: boolean,
+	enabled = true,
+) {
 	const records = join(
 		process.env.XDG_DATA_HOME!,
 		"cortexkit",
@@ -74,6 +78,7 @@ function fixture(state: "moving" | "new_plugin", compaction: boolean) {
 	writeFileSync(
 		join(configHome, "magic-context.jsonc"),
 		JSON.stringify({
+			enabled,
 			compaction: { enabled: compaction },
 			fail_closed_blocking: false,
 		}),
@@ -161,6 +166,15 @@ test.each([
 	} else {
 		expect([...hooks.keys()]).toEqual(["session_start"]);
 	}
+});
+
+test("Pi holds nothing back during the move for a plugin that is switched off", async () => {
+	fixture("moving", true, false);
+	__setPiHarnessKindForTesting("pi");
+	const { default: extension } = await import("./index.ts?own-app=disabled");
+	const { pi, hooks } = fakePi();
+	await extension(pi);
+	expect([...hooks.keys()]).toEqual(["session_start"]);
 });
 
 test("Oh My Pi ignores a valid Pi record even when both use the same config folder", async () => {

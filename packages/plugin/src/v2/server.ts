@@ -68,9 +68,9 @@ export async function setup(context: V2Context) {
             const takeBack = noteStepsAside(packageMetadata.name, context.location.directory);
             return async () => takeBack();
         }
-        if (
-            isCompactionEnabled(loadPluginConfigDetailed(context.location.directory, false).config)
-        ) {
+        // Hold requests back only where this plugin would manage their history.
+        const { config } = loadPluginConfigDetailed(context.location.directory, false);
+        if (config.enabled && isCompactionEnabled(config)) {
             const refuse = async ({ sessionID }: { sessionID: string }) => {
                 try {
                     await interruptBeforeProvider(context.session, sessionID);

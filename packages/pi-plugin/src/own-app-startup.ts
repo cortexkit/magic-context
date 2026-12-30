@@ -40,12 +40,10 @@ export function stepAsideForPiOwnership(
 		ownership.shown = true;
 		ctx.ui.notify(message, "warning");
 	});
-	if (
-		ownership.state === "moving" &&
-		isCompactionEnabled(
-			loadPiConfigDetailed({ cwd: process.cwd() }, false).config,
-		)
-	) {
+	if (ownership.state !== "moving") return true;
+	// Hold requests back only where this plugin would manage their history.
+	const { config } = loadPiConfigDetailed({ cwd: process.cwd() }, false);
+	if (config.enabled && isCompactionEnabled(config)) {
 		pi.on("session_before_compact", async () => ({ cancel: true }));
 		pi.on("context", (_event, ctx) => {
 			ctx.abort();

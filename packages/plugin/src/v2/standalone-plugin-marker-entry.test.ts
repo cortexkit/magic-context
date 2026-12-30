@@ -177,6 +177,16 @@ test.each([
     expect(registry.has("magic-context")).toBe(false);
 });
 
+test("OpenCode 2 holds nothing back during the move for a plugin that is switched off", async () => {
+    writeRecord("moving");
+    const configHome = join(process.env.XDG_CONFIG_HOME!, "cortexkit");
+    mkdirSync(configHome, { recursive: true });
+    writeFileSync(join(configHome, "magic-context.jsonc"), '{"enabled":false}');
+    const { context, hooks } = fakeHost();
+    await (await setup(context))();
+    expect([...hooks.keys()]).toEqual([]);
+});
+
 test("the OpenCode 1 compatibility callback does not consult the record", async () => {
     writeRecord("moving");
     await (await setup({} as V2Context))();
