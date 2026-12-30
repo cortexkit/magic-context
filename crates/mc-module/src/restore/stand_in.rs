@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use cortexkit_role_compaction::wire::Refusal;
 #[cfg(feature = "managed-settings")]
 use subc_client_rs::config;
 use subc_client_rs::{
@@ -83,20 +82,13 @@ impl StandIn {
     /// when one refuses, but a damaged store is a reason to restore.
     fn bind_here(&self, request: &RouteBindRequest) -> bool {
         self.inner.here_routes.rebind(request.handle.channel);
-        let admitted = self.inner.damage.get().is_some()
+        self.inner.damage.get().is_some()
             && matches!(&request.target, RouteTarget::ManagementSurface { module_id }
                 if module_id == crate::MODULE_ID)
             // The app never asks it, and would keep a route that refuses
             // everything else.
             && request.identity.harness != "alfonso-desktop"
-            && self.inner.here_routes.bind(request);
-        if admitted {
-            let (code, detail) = self.refusal();
-            self.inner
-                .here_routes
-                .refuse_others(request.handle.channel, Refusal::new(code, detail, None));
-        }
-        admitted
+            && self.inner.here_routes.bind(request)
     }
 
     pub fn stopping(&self) -> bool {
