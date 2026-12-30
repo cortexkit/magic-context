@@ -705,7 +705,7 @@ test("CI and release cover the shipped module, scenarios, mock runner and real d
     expect(workflow.jobs["rust-mc-module-integration"]!.steps.some((step) => step.run?.includes(integrationScript))).toBe(true);
     expect(workflow.jobs["rust-mc-module-integration"]!.steps.some((step) => step.run === "bash scripts/wire-gate.sh")).toBe(true);
     expect(workflow.jobs["rust-workspace-crates"]!.steps.some((step) => step.run?.includes(remainingScript))).toBe(true);
-    expect(await Bun.file(resolve(root, remainingScript)).text()).toContain("cargo test --locked --workspace --exclude mc-base --exclude mc-db --exclude mc-ports --exclude mc-search --exclude mc-share --exclude mc-view --exclude mc-summary --exclude mc-dreamer --exclude mc-module --no-fail-fast");
+    expect(await Bun.file(resolve(root, remainingScript)).text()).toContain("cargo test --locked --workspace --exclude mc-base --exclude mc-db --exclude mc-ports --exclude mc-search --exclude mc-share --exclude mc-view --exclude mc-summary --exclude mc-dreamer --exclude mc-module --features mc-share-nats/test-support --no-fail-fast");
     const wire = await Bun.file(resolve(root, "scripts/wire-gate.sh")).text();
     expect(wire).toContain("cargo build --locked -p mc-mock-runner --bin ck-mock-runner");
     expect(wire).toContain("--test wire --no-fail-fast -- --ignored");
