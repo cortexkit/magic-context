@@ -16,15 +16,17 @@ pub mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub use body::{build_body, may_leave, ProjectEligibility};
+pub use body::{build_body, may_leave, placed_project, ProjectEligibility};
 pub(crate) use body::{export_audience, may_export};
 
 /// A project containing only this person's own chats stays on this computer.
 /// The presence of its mark matters, not the value used by the writer.
 pub fn project_held(conn: &Connection, project: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key = ?1)")?
-        .query_row([format!("ck_mc_local_project:{project}")], |row| row.get(0))
+        .query_row([format!("{LOCAL_PROJECT_MARK}{project}")], |row| row.get(0))
 }
+
+pub const LOCAL_PROJECT_MARK: &str = "ck_mc_local_project:";
 pub use settle::settle;
 pub(crate) use settle::{
     advance_notes, has_notes, read_notes, settle_with_policy, take_notes, Settled,

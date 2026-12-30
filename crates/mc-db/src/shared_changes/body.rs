@@ -18,6 +18,31 @@ pub fn may_leave(conn: &Connection, version: &Version, fleet: Option<&ProjectEli
     may_export(conn, version, fleet, false)
 }
 
+/// A recognized project address and whether it also needs fleet admission.
+/// A project mark can hold observations on this computer, but observations
+/// do not need fleet admission. Keep recognizable addresses even when this
+/// build cannot display their bodies.
+pub fn placed_project(version: &Version) -> Option<(&str, bool)> {
+    let Content::Body { fields } = version.content() else {
+        return None;
+    };
+    let text = |key| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    match (text("row_kind"), text("level")) {
+        (Some("observation"), _) => text("project_id").map(|id| (id, false)),
+        (Some("primer"), _) => text("project_path").map(|id| (id, true)),
+        (_, Some("project")) => text("owner_id").map(|id| (id, true)),
+        (Some("memory"), Some("agent" | "workspace" | "global")) => None,
+        _ => text("project_path")
+            .map(|id| (id, true))
+            .or_else(|| text("project_id").map(|id| (id, false))),
+    }
+}
+
 pub(crate) fn may_export(
     conn: &Connection,
     version: &Version,
@@ -45,21 +70,8 @@ pub(crate) fn export_audience(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    let named_project = match text("row_kind") {
-        Some("observation") => text("project_id"),
-        Some("primer") => text("project_path"),
-        Some("memory") if text("level") == Some("project") => text("owner_id"),
-        Some("memory") if matches!(text("level"), Some("agent" | "workspace" | "global")) => None,
-        _ if received => text("project_id")
-            .or_else(|| text("project_path"))
-            .or_else(|| {
-                (text("level") == Some("project"))
-                    .then(|| text("owner_id"))
-                    .flatten()
-            }),
-        _ => None,
-    };
-    if named_project.is_some_and(|id| super::project_held(conn, id).unwrap_or(true)) {
+    if placed_project(version).is_some_and(|(id, _)| super::project_held(conn, id).unwrap_or(true))
+    {
         return false;
     }
     let project = |key| {

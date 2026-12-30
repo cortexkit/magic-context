@@ -12,7 +12,12 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use mc_share::{
     store::{CarriedTotals, MailboxLog, RememberedMessage, State, Store, Unavailable, Update},
@@ -99,6 +104,8 @@ pub struct SqliteStore {
     fleet: Option<Box<ProjectEligibility>>,
     display_build: Option<String>,
     ineligible: RefCell<HashMap<String, [u8; 64]>>,
+    write_checkpoint: Option<Box<WriteCheckpoint>>,
+    committed_time: Cell<Option<CommittedWrite>>,
     #[cfg(test)]
     cut_before_commit: bool,
     #[cfg(test)]
@@ -111,6 +118,16 @@ pub struct SqliteStore {
     stop_after_chunks: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     incoming_sizes: std::cell::RefCell<Vec<usize>>,
+}
+
+type WriteCheckpoint = dyn Fn(CommittedWrite) -> Result<(), Unavailable> + Send;
+
+#[derive(Clone, Copy)]
+pub struct CommittedWrite {
+    /// Time executing statements while holding the writer transaction.
+    pub work: Duration,
+    /// Time in SQLite's commit, including any disk or checkpoint latency.
+    pub commit: Duration,
 }
 
 #[cfg(test)]
@@ -129,6 +146,8 @@ impl SqliteStore {
             fleet: None,
             display_build: None,
             ineligible: RefCell::default(),
+            write_checkpoint: None,
+            committed_time: Cell::default(),
             #[cfg(test)]
             cut_before_commit: false,
             #[cfg(test)]
@@ -164,6 +183,29 @@ impl SqliteStore {
         display::retry(self, limit)
     }
 
+    /// Pace a live writer after each bounded commit, including the commits
+    /// inside a single inbound part. No transaction or shared connection lock
+    /// is held here. An interruption leaves committed rows intact; the next
+    /// attempt resumes from the progress recorded in SQLite.
+    pub fn with_write_checkpoint(
+        mut self,
+        checkpoint: impl Fn(CommittedWrite) -> Result<(), Unavailable> + Send + 'static,
+    ) -> Self {
+        self.write_checkpoint = Some(Box::new(checkpoint));
+        self
+    }
+
+    fn after_commit(&self) -> Result<(), Unavailable> {
+        if let Some((checkpoint, elapsed)) = self
+            .write_checkpoint
+            .as_ref()
+            .zip(self.committed_time.take())
+        {
+            checkpoint(elapsed)?;
+        }
+        Ok(())
+    }
+
     /// Install the project membership lookup used both when freezing a body
     /// and immediately before offering a previously shared body to the hub.
     pub fn with_project_eligibility(
@@ -183,8 +225,10 @@ impl SqliteStore {
 
     /// Drain one short batch of transactionally captured local edits.
     pub fn settle_local(&self, count: usize) -> Result<usize, Unavailable> {
-        self.write(|tx| self.settle_tx(tx, count, &self.batch_budget()))
-            .map(|settled| settled.committed(&self.db))
+        let settled = self.write(|tx| self.settle_tx(tx, count, &self.batch_budget()))?;
+        let rows = settled.committed(&self.db);
+        self.after_commit()?;
+        Ok(rows)
     }
 
     fn batch_budget(&self) -> BatchBudget {
@@ -275,8 +319,10 @@ impl SqliteStore {
             }
             if next != change { records::save_change(tx, next)?; }
             Ok(Some(last.clone()))
-        }).inspect(|last| {
+        }).and_then(|last| {
             if let Some(hook) = self.hook.as_ref().filter(|_| last.is_some()) { hook.committed(&self.db); }
+            self.after_commit()?;
+            Ok(last)
         })
     }
 
@@ -313,6 +359,7 @@ impl SqliteStore {
             if change_over::converting(&tx).map_err(unavailable)? {
                 return Err(Unavailable);
             }
+            let committed = self.write_checkpoint.as_ref().map(|_| Instant::now());
             #[cfg(test)]
             let start = self.maximum_write.get().map(|_| std::time::Instant::now());
             let value = f(&tx).map_err(unavailable)?;
@@ -325,7 +372,13 @@ impl SqliteStore {
             }
             #[cfg(test)]
             let work = start.map(|start| start.elapsed());
+            let committed = committed.map(|start| (start.elapsed(), Instant::now()));
             tx.commit().map_err(unavailable)?;
+            self.committed_time
+                .set(committed.map(|(work, begin_commit)| CommittedWrite {
+                    work,
+                    commit: begin_commit.elapsed(),
+                }));
             #[cfg(test)]
             if let Some((start, work)) = start.zip(work) {
                 let total = start.elapsed();
@@ -425,7 +478,7 @@ impl Store for SqliteStore {
         version: Version,
         may_leave: bool,
     ) -> Result<bool, Unavailable> {
-        self.write(|tx| {
+        let committed = self.write(|tx| {
             let id = version.id().to_owned();
             let before = get_row(tx, &id)?;
             if expected != before.winner().map(Version::rank) {
@@ -439,7 +492,9 @@ impl Store for SqliteStore {
                 records::save_change(tx, next)?;
             }
             Ok(true)
-        })
+        })?;
+        self.after_commit()?;
+        Ok(committed)
     }
 
     fn state(&mut self) -> Result<State, Unavailable> {
@@ -560,12 +615,13 @@ impl Store for SqliteStore {
         })?;
         settled.committed(&self.db);
         if !applied {
+            self.after_commit()?;
             return Err(Unavailable);
         }
         if let Some(hook) = &self.hook {
             hook.committed(&self.db);
         }
-        Ok(())
+        self.after_commit()
     }
 }
 

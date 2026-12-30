@@ -13,6 +13,47 @@ mod faults;
 #[cfg(target_os = "linux")]
 mod measure;
 
+#[test]
+fn a_post_commit_checkpoint_releases_the_shared_connection_before_it_can_stop() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&database(&dir)).unwrap());
+    let (begin, start) = mpsc::channel();
+    let (finish, done) = mpsc::channel();
+    thread::scope(|scope| {
+        let writer_db = db.clone();
+        scope.spawn(move || {
+            start.recv().unwrap();
+            writer_db.with_connection(|conn| {
+                assert!(conn.is_autocommit());
+                conn.execute(
+                    "INSERT INTO context_store_meta(key,value) VALUES ('chat','done')",
+                    [],
+                )
+                .unwrap();
+            });
+            finish.send(()).unwrap();
+        });
+        let mut store = SqliteStore::new(db.clone()).with_write_checkpoint(move |_| {
+            begin.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("chat writer gets the shared connection while replication is paused");
+            Err(Unavailable)
+        });
+        let first = version("row", 1);
+        assert_eq!(
+            store.commit_local(None, first.clone(), true),
+            Err(Unavailable)
+        );
+        assert_eq!(
+            store.pending(1).unwrap(),
+            [first],
+            "stopping at a checkpoint does not undo its commit"
+        );
+    });
+}
+
 fn database(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("mc.db")
 }

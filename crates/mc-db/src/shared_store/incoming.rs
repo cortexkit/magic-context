@@ -145,6 +145,7 @@ impl Incoming {
                 Chunk::Settled { drained, result } => {
                     result.committed(&store.db);
                     if !drained {
+                        store.after_commit()?;
                         return Err(Unavailable);
                     }
                 }
@@ -163,11 +164,13 @@ impl Incoming {
                         store.stop_after_chunks.set(left.checked_sub(1));
                         if left <= 1 && offset < self.versions.len() {
                             store.stop_after_chunks.set(None);
+                            store.after_commit()?;
                             return Err(Unavailable);
                         }
                     }
                 }
             }
+            store.after_commit()?;
         }
         Ok(())
     }

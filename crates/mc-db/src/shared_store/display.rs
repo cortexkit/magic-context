@@ -147,13 +147,14 @@ pub(super) fn retry(store: &SqliteStore, limit: usize) -> Result<usize, Unavaila
         for notice in notices {
             notice.committed();
         }
+        if settled == 0 && rows != 0 {
+            hook.committed(&store.db);
+        }
+        store.after_commit()?;
         if more_notes {
             return Err(Unavailable);
         }
         if settled == 0 {
-            if rows != 0 {
-                hook.committed(&store.db);
-            }
             return Ok(rows);
         }
     }
