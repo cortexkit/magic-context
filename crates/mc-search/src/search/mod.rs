@@ -672,12 +672,14 @@ fn format_results(
         if remaining > 0 {
             parts.push(&continuation);
         }
+        // Only a stretch among the three best matches is named here, so it may
+        // well be the answer. At the end, weaker results would be read first.
         format!(
-            "Found {} result{} for \"{query}\":\n\n{}{notices}{}",
+            "Found {} result{} for \"{query}\":{}\n\n{}{notices}",
             hits.len(),
             if hits.len() == 1 { "" } else { "s" },
-            parts.join("\n\n"),
             history(shown),
+            parts.join("\n\n"),
         )
     };
     for count in (1..=hits.len()).rev() {
