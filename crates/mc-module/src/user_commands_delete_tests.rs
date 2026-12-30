@@ -363,6 +363,14 @@ async fn permanent_memory_delete_releases_only_the_selected_owners_nightly_chats
             deletion_fence: None
         }
         .record(&SessionRef::new("runner", "mock", "mc-dream:2-a.0:0.0")));
+        let deleted_text = owner.memory_get(command.ids[0]).await["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!deleted_text.is_empty());
+        assert!(side_chats::due(&conn, crate::memory_writes::now_ms(), 10)
+            .unwrap()
+            .is_empty());
         let params = command
             .params(&owner, "deletes", &command.ids[..count])
             .await;
@@ -371,6 +379,15 @@ async fn permanent_memory_delete_releases_only_the_selected_owners_nightly_chats
             "applied"
         );
         assert_eq!(count_rows(&conn, "memories"), (2 - count) as i64);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM memories WHERE content = ?1",
+                [&deleted_text],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
         let due = side_chats::due(&conn, crate::memory_writes::now_ms(), 10).unwrap();
         assert_eq!(due.len(), 1, "{level}");
         assert_eq!(due[0].chat, child, "{level}");

@@ -89,8 +89,23 @@ fn approved_project_removal_queues_all_its_side_chats_even_for_one_group() {
         .record(&child));
     }
     let receipt = f.receipt(&["answers_local"]);
-    apply(&f.db, &receipt, COMPUTER, NOW + 1).unwrap();
+    let mut failures = Vec::new();
+    let groups = authorize(&f.db, &receipt, COMPUTER, NOW + 1, false, &mut failures).unwrap();
+    assert!(failures.is_empty());
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    let action = Action {
+        removal: (&receipt).into(),
+        group: &group.id,
+        scope: group.scope,
+        computer: COMPUTER,
+        shared_delete: &group.shared_delete,
+    };
+    // The batch that completes the group also queues releases. A crash
+    // before then should not leave the deleted answer's side chat behind.
+    assert!(batch(&f.db, &action).unwrap());
     assert!(f.answers().is_empty());
+    assert_eq!(f.progress(), ("deleting".into(), 1, 0));
     let mut names: Vec<_> = f
         .db
         .with_connection(|conn| mc_db::side_chats::due(conn, crate::memory_writes::now_ms(), 10))
@@ -100,6 +115,7 @@ fn approved_project_removal_queues_all_its_side_chats_even_for_one_group() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, ["mc-dream:ours:0.0", "ours:mc-summary:turn"]);
+    assert!(!batch(&f.db, &action).unwrap());
 }
 
 #[test]
