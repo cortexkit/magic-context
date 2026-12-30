@@ -68,7 +68,9 @@ pub fn name_writer(
             "INSERT INTO replica_writer (actor, run_id, role, epoch) VALUES (?1, ?2, ?3, ?4)",
             params![actor, run_id, role, epoch],
         )?;
-        freeze_waiting(tx, Some((actor, role, *epoch)))?;
+        if !crate::shared_changes::installed(tx)? {
+            freeze_waiting(tx, Some((actor, role, *epoch)))?;
+        }
     }
     Ok(())
 }
@@ -85,7 +87,7 @@ pub fn unname_writer(tx: &Connection) -> rusqlite::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    if epochs {
+    if epochs && !crate::shared_changes::installed(tx)? {
         freeze_waiting(tx, None)?;
     }
     tx.execute("DELETE FROM replica_writer", [])?;

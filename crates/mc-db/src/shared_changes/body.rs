@@ -24,8 +24,20 @@ pub(crate) fn may_export(
     fleet: Option<&ProjectEligibility>,
     received: bool,
 ) -> bool {
+    let allowed = export_audience(conn, version, fleet, received);
+    mc_share::may_leave(version, allowed, allowed).unwrap_or(false)
+}
+
+/// Determine the audience separately so conversion can distinguish a body
+/// that is too large from one that must stay on this computer.
+pub(crate) fn export_audience(
+    conn: &Connection,
+    version: &Version,
+    fleet: Option<&ProjectEligibility>,
+    received: bool,
+) -> bool {
     let Content::Body { fields } = version.content() else {
-        return mc_share::may_leave(version, true, true).unwrap_or(false);
+        return true;
     };
     let text = |key| {
         fields
@@ -39,7 +51,7 @@ pub(crate) fn may_export(
             .zip(fleet)
             .is_some_and(|(id, eligible)| eligible(conn, id).unwrap_or(false))
     };
-    let allowed = match text("row_kind") {
+    match text("row_kind") {
         Some("observation") => true,
         Some("primer") => project("project_path"),
         Some("memory") => match text("level") {
@@ -55,8 +67,7 @@ pub(crate) fn may_export(
         _ if received && text("level") == Some("project") => project("owner_id"),
         _ if received && fields.contains_key("project_path") => project("project_path"),
         _ => received,
-    };
-    mc_share::may_leave(version, allowed, allowed).unwrap_or(false)
+    }
 }
 
 /// Rebuild the row's own body without assigning identities or queuing side

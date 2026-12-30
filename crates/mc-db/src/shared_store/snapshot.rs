@@ -30,7 +30,9 @@ impl<'a> SqliteSnapshot<'a> {
         // even on an empty store and before anyone asks for the first part.
         // A writer may have committed between draining the queue and opening
         // this reader. Refuse that cut, rather than upload stale shared rows.
-        if shared_changes::has_notes(&tx).map_err(unavailable)? {
+        if super::change_over::converting(&tx).map_err(unavailable)?
+            || shared_changes::has_notes(&tx).map_err(unavailable)?
+        {
             return Err(Unavailable);
         }
         let active = shared_changes::installed(&tx).map_err(unavailable)?;

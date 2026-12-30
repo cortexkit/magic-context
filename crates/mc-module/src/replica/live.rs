@@ -619,6 +619,9 @@ impl Live {
         let mut box_id: Option<String> = None;
         let mut attempt = 0;
         loop {
+            if self.capture_replaced() {
+                return;
+            }
             upkeep.run(&self.db);
             #[cfg(feature = "memory-replica")]
             self.health.refresh(&self.db);
@@ -653,6 +656,12 @@ impl Live {
                 return;
             }
         }
+    }
+
+    fn capture_replaced(&self) -> bool {
+        self.db.with_connection(|conn| {
+            mc_db::shared_store::change_over::started(conn).unwrap_or(false)
+        })
     }
 
     fn observe(&self, recorder: &mut Recorder, state: State) {
@@ -793,6 +802,9 @@ impl Live {
         };
         let mut failures = 0;
         loop {
+            if self.capture_replaced() {
+                return Ended::Stopped;
+            }
             upkeep.run(&self.db);
             #[cfg(feature = "memory-replica")]
             self.health.refresh(&self.db);

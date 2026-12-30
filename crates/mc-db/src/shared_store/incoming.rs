@@ -61,6 +61,9 @@ impl Incoming {
             // writes just to read and validate old SQLite records.
             let reader = store.reader.as_ref().expect("reader initialized");
             let tx = reader.unchecked_transaction().map_err(unavailable)?;
+            if super::change_over::converting(&tx).map_err(unavailable)? {
+                return Err(Unavailable);
+            }
             state_and_change(&tx).map_err(unavailable)?;
             let mut last = None;
             for version in &self.versions {

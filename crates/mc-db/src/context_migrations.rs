@@ -39,7 +39,7 @@ pub mod removal_120;
 #[path = "replica/schema.rs"]
 pub mod replica_schema;
 #[path = "context_migrations_127.rs"]
-mod shared_memories_127;
+pub(crate) mod shared_memories_127;
 #[path = "context_migrations_126.rs"]
 mod side_chat_releases_126;
 #[cfg(any(test, feature = "test-support"))]

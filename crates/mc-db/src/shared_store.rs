@@ -1,5 +1,6 @@
 //! SQLite implementation of the small hub's local store.
 
+pub mod change_over;
 mod display;
 mod incoming;
 mod log;
@@ -283,7 +284,13 @@ impl SqliteStore {
     ) -> Result<T, Unavailable> {
         #[cfg(test)]
         let start = self.timed_reads.get().map(|_| std::time::Instant::now());
-        let result = self.db.with_connection(|conn| f(conn).map_err(unavailable));
+        let result = self.db.with_connection(|conn| {
+            let tx = conn.transaction().map_err(unavailable)?;
+            if change_over::converting(&tx).map_err(unavailable)? {
+                return Err(Unavailable);
+            }
+            f(&tx).map_err(unavailable)
+        });
         #[cfg(test)]
         if let Some(start) = start {
             self.timed_reads
@@ -301,6 +308,9 @@ impl SqliteStore {
             let mut tx = WriteBegin::Try.immediate(conn).map_err(|err| match err {
                 WriteBeginError::Busy(err) | WriteBeginError::Other(err) => unavailable(err),
             })?;
+            if change_over::converting(&tx).map_err(unavailable)? {
+                return Err(Unavailable);
+            }
             #[cfg(test)]
             let start = self.maximum_write.get().map(|_| std::time::Instant::now());
             let value = f(&tx).map_err(unavailable)?;
@@ -504,11 +514,7 @@ impl Store for SqliteStore {
         at: u64,
         retain: usize,
     ) -> Result<MailboxLog, Unavailable> {
-        self.read(|conn| {
-            // The aggregate and the retention boundary must see the same log.
-            let tx = conn.unchecked_transaction()?;
-            log::read(&tx, first, at, retain)
-        })
+        self.read(|conn| log::read(conn, first, at, retain))
     }
 
     fn private_count(&mut self) -> Result<usize, Unavailable> {
@@ -561,9 +567,8 @@ impl Store for SqliteStore {
 
 impl SqliteStore {
     fn pending_versions(&self, count: usize) -> Result<Vec<Version>, Unavailable> {
-        self.read(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            if !shared_changes::installed(&tx)? {
+        self.read(|tx| {
+            if !shared_changes::installed(tx)? {
                 let sql = format!("SELECT shared_rank, shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1");
                 return tx.prepare_cached(&sql)?.query_map([limit(count)], |row| {
                     records::checked_version(row, 0, 1)?.map(|(version, _)| version).ok_or(rusqlite::Error::InvalidQuery)
@@ -586,7 +591,7 @@ impl SqliteStore {
                     let (version, _) = records::checked_version(r, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
                     Ok((version, r.get(2)?))
                 })?;
-                if shared_changes::may_export(&tx, &version, self.fleet.as_deref(), received) {
+                if shared_changes::may_export(tx, &version, self.fleet.as_deref(), received) {
                     ineligible.remove(id);
                     versions.push(version);
                 } else {

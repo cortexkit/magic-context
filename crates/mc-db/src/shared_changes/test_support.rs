@@ -11,6 +11,9 @@ use crate::{
     shared_store::{SqliteStore, TableProjection},
 };
 
+mod transition;
+pub use transition::{shared_versions, TransitionHub};
+
 /// Apply a remote memory edit so a task test can check the revision fence
 /// between its model read and its write, independently of transport.
 pub fn apply_nightly_winner(db: Arc<ContextDb>, id: i64, lease: u64, change: (&str, Value)) {

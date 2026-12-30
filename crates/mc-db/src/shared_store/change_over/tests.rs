@@ -1,0 +1,497 @@
+use std::sync::Arc;
+
+use mc_share::{
+    store::{Store, Unavailable, Update},
+    Stamp,
+};
+
+use super::*;
+use crate::shared_store::SqliteStore;
+
+mod measure;
+
+struct Fixture {
+    db: Arc<ContextDb>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("mc.db")).unwrap());
+        Self { db, _dir: dir }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.db
+            .with_connection(|conn| conn.execute_batch(sql).unwrap());
+    }
+
+    fn value<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+        self.db
+            .with_connection(|conn| conn.query_row(sql, [], |row| row.get(0)).unwrap())
+    }
+
+    fn memory(&self, local: i64, id: Option<&str>, content: &str) {
+        self.db.with_connection(|conn| {
+            conn.execute("INSERT INTO memories(id, global_id, level, owner_id, category, origin_category, content,
+                normalized_hash, importance, first_seen_at, last_seen_at, created_at, updated_at, status)
+                VALUES (?1, ?2, 'global', 'global', 'swe:architecture', 'ARCHITECTURE', ?3,
+                        ?4, 10, 1, 1, 1, 1, 'active')",
+                params![local, id, content, crate::memory_writes::normalized_hash(content)]).unwrap();
+        });
+    }
+
+    fn settled(&self, local: i64, global: &str, content: &str) {
+        self.memory(local, Some(global), content);
+        self.db.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM replica_outbox WHERE kind='memory' AND local_id=?1",
+                [local],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO replica_ids(kind,global_id,local_id,revision,seq)
+                          VALUES('memory',?2,?1,65539,17)",
+                params![local, global],
+            )
+            .unwrap();
+        });
+    }
+
+    fn begin(&self) {
+        begin(
+            &self.db,
+            OldStream {
+                last_seq: 17,
+                gap: false,
+            },
+        )
+        .unwrap();
+    }
+
+    fn complete(&self) -> OldStream {
+        for _ in 0..3 {
+            while !convert(&self.db, 1).unwrap().finished {}
+            if let Some(old) = finish(&self.db).unwrap() {
+                return old;
+            }
+        }
+        panic!("the coverage certificate did not converge");
+    }
+
+    fn version(&self, id: &str) -> Version {
+        self.db.with_connection(|conn| {
+            records::get_row(conn, id)
+                .unwrap()
+                .winner()
+                .unwrap()
+                .clone()
+        })
+    }
+}
+
+#[test]
+fn begin_fences_legacy_and_blocks_shared_engine_until_finish() {
+    let f = Fixture::new();
+    f.settled(
+        1,
+        "old.m1",
+        "Read-only still serves after a plain migration.",
+    );
+    f.db.with_connection(|conn| {
+        assert_eq!(
+            schema_compat::compare(conn, schema_compat::CONTEXT, 127, 126),
+            schema_compat::Compatibility::AheadUsable
+        );
+    });
+    f.begin();
+    begin(
+        &f.db,
+        OldStream {
+            last_seq: 99,
+            gap: true,
+        },
+    )
+    .unwrap();
+    f.db.with_connection(|conn| {
+        assert_eq!(
+            schema_compat::compare(conn, schema_compat::CONTEXT, 127, 126),
+            schema_compat::Compatibility::TooNew
+        );
+        assert!(require_legacy(conn).is_err());
+        let tx = conn.transaction().unwrap();
+        assert!(schema::replace_memory_triggers(&tx, true).is_err());
+    });
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (name GLOB '*_replica_a*' OR name GLOB '*_replica_raised')"), 0);
+    let mut store = SqliteStore::new(f.db.clone());
+    assert!(matches!(store.pending(1), Err(Unavailable)));
+    assert!(matches!(store.settle_local(1), Err(Unavailable)));
+    assert!(matches!(store.snapshot(), Err(Unavailable)));
+    assert!(matches!(
+        store.apply(Update::Merge {
+            source: None,
+            versions: vec![Version::deleted("old.m1".into())],
+            carried: vec![]
+        }),
+        Err(Unavailable)
+    ));
+    assert!(finish(&f.db).unwrap().is_none());
+    let progress = convert(&f.db, 1).unwrap();
+    assert!(!progress.finished && progress.pause >= Duration::from_millis(10));
+    assert_eq!(
+        f.complete(),
+        OldStream {
+            last_seq: 17,
+            gap: false
+        }
+    );
+    assert_eq!(store.pending(1).unwrap(), [f.version("old.m1")]);
+    assert!(f.db.with_connection(|conn| require_legacy(conn)).is_err());
+}
+
+#[test]
+fn settled_versions_are_canonical_and_strictly_below_real_stamps() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    a.settled(1, "a.m1", "A fact.");
+    b.settled(17, "a.m1", "A fact.");
+    for (f, id) in [(&a, 1), (&b, 17)] {
+        f.sql(&format!("UPDATE memories SET revision=999 WHERE id={id}"));
+        f.begin();
+        f.complete();
+    }
+    let a = a.version("a.m1");
+    let b = b.version("a.m1");
+    assert_eq!(
+        serde_json::to_vec(&a).unwrap(),
+        serde_json::to_vec(&b).unwrap()
+    );
+    assert_eq!(a.rank().person.packed(), 1);
+    assert_eq!(a.rank().last.packed(), (3 << 33) | (17 << 1));
+    assert_eq!(a.rank().tie, digest(a.content()).unwrap());
+    let max = legacy::old_rank(i64::MAX, u32::MAX.into(), u64::MAX >> 1);
+    let first = Stamp::default().advance(0, 0).unwrap();
+    assert!(max.person < first && max.last < first);
+}
+
+#[test]
+fn notes_raise_old_versions_but_new_inserts_wait_for_ordinary_settling() {
+    let f = Fixture::new();
+    f.settled(1, "old.person", "Old text.");
+    f.settled(2, "old.deleted", "Delete me.");
+    f.settled(3, "old.removed", "Only removed here.");
+    f.begin();
+    f.sql(
+        "UPDATE memories SET content='Person now',revision=131072 WHERE id=1;
+           UPDATE memories SET importance=11 WHERE id=1;
+           DELETE FROM memories WHERE id=2;",
+    );
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        shared_changes::note_removal(&tx, &schema::MEMORIES, 3, &["box".into()]).unwrap();
+        tx.execute_batch(
+            "INSERT INTO replica_applying VALUES(1); DELETE FROM memories WHERE id=3;
+                          UPDATE replica_ids SET local_id=NULL WHERE global_id='old.removed';
+                          DELETE FROM replica_applying",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+    f.memory(4, None, "Created after begin.");
+    let new_id: String = f.value("SELECT global_id FROM memories WHERE id=4");
+    f.complete();
+    let edit = f.version("old.person");
+    assert!(edit.rank().person.packed() > 2);
+    assert!(
+        matches!(edit.content(), Content::Body { fields } if fields["content"] == "Person now")
+    );
+    assert!(f.version("old.deleted").content().is_deleted());
+    assert!(
+        matches!(f.version("old.removed").content(), Content::Removed { computers, .. } if computers == &["box"])
+    );
+    assert_eq!(
+        f.value::<String>("SELECT global_id FROM shared_changes"),
+        new_id
+    );
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 3);
+    SqliteStore::new(f.db.clone()).settle_local(1).unwrap();
+    assert_eq!(f.version(&new_id).id(), new_id);
+}
+
+#[test]
+fn bad_sequence_refuses_before_changing_capture_or_fence() {
+    let f = Fixture::new();
+    f.settled(1, "bad", "A row.");
+    assert!(begin(
+        &f.db,
+        OldStream {
+            last_seq: u32::MAX.into(),
+            gap: false
+        }
+    )
+    .is_err());
+    f.sql("UPDATE replica_ids SET seq=4294967296");
+    assert!(begin(
+        &f.db,
+        OldStream {
+            last_seq: 17,
+            gap: false
+        }
+    )
+    .is_err());
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_change_over"), 0);
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM sqlite_schema WHERE name='memories_replica_ai'"),
+        1
+    );
+}
+
+#[test]
+fn waiting_roles_use_their_own_rank_and_no_version_gets_credit() {
+    let f = Fixture::new();
+    for (local, text) in [
+        (1, "Person pending"),
+        (2, "Agent sending"),
+        (3, "Nightly published"),
+        (4, "Raised only"),
+        (5, "Private old row"),
+        (6, "Too large old status"),
+    ] {
+        f.settled(local, &format!("old.{local}"), text);
+    }
+    f.memory(7, None, "Unaddressable without a global id");
+    f.sql("UPDATE memories SET level='project',owner_id='local-project' WHERE id IN (5,7);
+           DELETE FROM replica_outbox;
+           INSERT INTO replica_outbox(kind,local_id,revision,base_revision,created_at,change,state,actor) VALUES
+             ('memory',1,131072,65539,1800000000000,'update','pending','ck-mc'),
+             ('memory',2,65540,65539,1800000000001,'update','sending','ck-mc'),
+             ('memory',3,65540,65539,1800000000002,'update','published','dreamer'),
+             ('memory',4,131072,65539,1800000000003,'metadata','raised','ck-mc'),
+             ('memory',5,65540,65539,1800000000004,'update','unaddressable','dreamer'),
+             ('memory',6,65540,65539,1800000000005,'update','too_large','ck-mc'),
+             ('memory',7,1,0,1800000000006,'create','unaddressable','ck-mc');
+           INSERT INTO replica_ids(kind,global_id,revision,seq,deleted_at) VALUES
+             ('memory','old.delete',3,17,1),('memory','old.remove',65539,17,NULL);");
+    f.begin();
+    f.complete();
+    assert_eq!(f.version("old.1").rank().person.millis(), 1_800_000_000_000);
+    assert_eq!(f.version("old.2").rank().agent.millis(), 1_800_000_000_001);
+    assert_eq!(
+        f.version("old.3").rank().last.packed(),
+        (4 << 33) | (18 << 1)
+    );
+    assert_eq!(
+        f.version("old.4").rank().last.packed(),
+        (3 << 33) | (17 << 1)
+    );
+    assert_eq!(f.version("old.6").rank().agent.millis(), 1_800_000_000_005);
+    assert_eq!(f.version("old.delete").rank(), Rank::DELETED);
+    let removal = f.version("old.remove");
+    assert_eq!(removal.rank().last.packed(), (3 << 33) | (17 << 1) | 1);
+    // SHA-256 of {"computers":[],"kind":"removed"}, taking the high 63 bits.
+    assert_eq!(removal.rank().tie, 0x4ece_fcf9_17d8_8bdd_u64 >> 1);
+    assert!(
+        matches!(removal.content(), Content::Removed { computers, .. } if computers.is_empty())
+    );
+    let id: String = f.value("SELECT global_id FROM memories WHERE id=7");
+    assert!(id.starts_with("r.") && id.len() == 34);
+    assert_eq!(f.version(&id).rank().agent.millis(), 1_800_000_000_006);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows WHERE shared_rank IS NULL AND private_rank IS NOT NULL"), 2);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL OR credit_number IS NOT NULL"), 0);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_outbox"), 7);
+}
+
+#[test]
+fn restore_fallback_loses_to_the_genuine_settled_body_but_can_travel_by_itself() {
+    let genuine = Fixture::new();
+    let fallback = Fixture::new();
+    genuine.settled(1, "same", "The settled body.");
+    fallback.settled(10, "same", "Only text remaining on this computer.");
+    fallback.sql("INSERT INTO replica_restore VALUES('same', 17)");
+    genuine.begin();
+    genuine.complete();
+    fallback.begin();
+    assert!(fallback.complete().gap);
+    assert_eq!(
+        fallback.value::<i64>("SELECT count(*) FROM replica_restore"),
+        1
+    );
+    let genuine = genuine.version("same");
+    let visible = fallback.version("same");
+    assert_eq!(
+        visible.rank().last.packed() + 1,
+        genuine.rank().last.packed()
+    );
+    assert!(visible.rank() < genuine.rank());
+    let joined = Fixture::new();
+    let mut store = SqliteStore::new(joined.db.clone());
+    for version in [visible.clone(), genuine.clone()] {
+        store
+            .apply(Update::Merge {
+                source: None,
+                versions: vec![version.clone()],
+                carried: vec![],
+            })
+            .unwrap();
+        assert_eq!(joined.version("same"), version);
+    }
+}
+
+#[test]
+fn a_person_can_edit_again_while_a_restore_is_still_waiting() {
+    let f = Fixture::new();
+    f.settled(1, "same", "The newly edited local body.");
+    f.sql("INSERT INTO replica_restore VALUES('same', 17);
+           INSERT INTO replica_outbox(kind,local_id,revision,base_revision,created_at,change,state,actor) VALUES
+               ('memory',1,5,4,1800000000000,'update','published','ck-mc'),
+               ('memory',1,131072,65539,1800000000001,'update','pending','ck-mc');");
+    f.begin();
+    assert!(f.complete().gap);
+    assert_eq!(f.version("same").rank().person.millis(), 1_800_000_000_001);
+}
+
+#[test]
+fn bodies_keep_links_and_derived_row_state_for_settled_and_waiting_changes() {
+    for waiting in [false, true] {
+        let f = Fixture::new();
+        f.settled(1, "old.source", "Source of links.");
+        f.memory(2, None, "A target not yet given an id.");
+        f.settled(
+            4,
+            "old.archived",
+            "Archived independently of the duplicate.",
+        );
+        f.sql("UPDATE memories SET status='archived', merged_from='[2]', overrides_memory_id=2 WHERE id=1;
+               UPDATE memories SET status='archived' WHERE id=4;
+               INSERT INTO replica_derived(local_id,survivor,status) VALUES(1,2,'active');
+               INSERT INTO memory_verifications VALUES(1,'src/tea.rs',3,2,'mapper');
+               INSERT INTO replica_pending_links VALUES
+                  ('memory',1,'superseded_by_memory_id','old.deleted',NULL),
+                  ('memory',1,'merged_from','old.removed',NULL),
+                  ('memory',1,'merged_from','old.unknown',NULL);
+               INSERT INTO replica_ids(kind,global_id,revision,seq,deleted_at) VALUES
+                  ('memory','old.deleted',3,17,1),('memory','old.removed',3,17,NULL);
+               INSERT INTO memory_observations(content,session_id,created_at) VALUES('Observation', 'local', 1);
+               INSERT INTO primers(project_path,question,answer,created_at,updated_at) VALUES('project','Why?','Because',1,1);");
+        if !waiting {
+            f.sql("DELETE FROM replica_outbox WHERE kind='memory' AND local_id IN (1,4)");
+        }
+        f.begin();
+        while !convert_with_policy(&f.db, 1, Some(&|_, _| Ok(true)))
+            .unwrap()
+            .finished
+        {}
+        assert!(finish(&f.db).unwrap().is_some());
+        let v = f.version("old.source");
+        let Content::Body { fields } = v.content() else {
+            panic!("expected a body")
+        };
+        let target: String = f.value("SELECT global_id FROM memories WHERE id=2");
+        assert_eq!(fields["status"], "active");
+        let archived = f.version("old.archived");
+        assert!(matches!(archived.content(), Content::Body { fields }
+            if fields["status"] == "archived" && fields["status_before_archive"].is_string()));
+        assert_eq!(fields["overrides_memory_id"], target);
+        assert_eq!(fields["superseded_by_memory_id"], "old.deleted");
+        assert_eq!(
+            fields["merged_from"],
+            serde_json::json!(["old.removed", "old.unknown", target])
+        );
+        assert_eq!(fields["files"][0]["file_path"], "src/tea.rs");
+        assert_eq!(fields["files"][0]["mapped_at"], 2);
+        for (table, kind) in [
+            ("memory_observations", "observation"),
+            ("primers", "primer"),
+        ] {
+            let id: String = f.value(&format!("SELECT global_id FROM {table}"));
+            assert!(
+                matches!(f.version(&id).content(), Content::Body { fields } if fields["row_kind"] == kind)
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_rows_and_oversize_versions_do_not_block_later_rows() {
+    let f = Fixture::new();
+    f.settled(1, "a.bad", "The source has a malformed link.");
+    f.settled(2, "b.big", "Initially short.");
+    f.settled(3, "c.next", "The next row must still be converted.");
+    f.sql("INSERT INTO replica_pending_links VALUES('memory',1,'merged_from',CAST(x'80' AS TEXT),NULL);
+           INSERT INTO replica_applying VALUES(1);
+           UPDATE memories SET content=lower(hex(randomblob(250000))) WHERE id=2;
+           DELETE FROM replica_applying;");
+    f.begin();
+    f.complete();
+    assert_eq!(
+        f.value::<String>("SELECT id FROM shared_conversion_skipped"),
+        "a.bad"
+    );
+    assert_eq!(
+        f.value::<String>(
+            "SELECT id FROM shared_rows WHERE oversize_rank=private_rank AND shared_rank IS NULL"
+        ),
+        "b.big"
+    );
+    assert!(matches!(
+        f.version("c.next").content(),
+        Content::Body { .. }
+    ));
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 3);
+}
+
+#[test]
+fn a_child_edit_of_an_unidentified_old_row_captures_its_writer() {
+    let f = Fixture::new();
+    f.memory(1, None, "Old row that predates sharing.");
+    f.sql("DELETE FROM replica_outbox");
+    f.begin();
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        let named = shared_changes::name_agent(&tx).unwrap();
+        tx.execute(
+            "INSERT INTO memory_verifications VALUES(1,'src/tea.rs',3,2,'mapper')",
+            [],
+        )
+        .unwrap();
+        shared_changes::commit_agent(tx, named).unwrap();
+    });
+    assert_eq!(
+        f.value::<String>("SELECT actor FROM shared_changes"),
+        "agent"
+    );
+    f.complete();
+    let id: String = f.value("SELECT global_id FROM memories WHERE id=1");
+    let v = f.version(&id);
+    assert!(v.rank().agent.packed() > 0);
+    assert!(
+        matches!(v.content(), Content::Body { fields } if fields["files"][0]["file_path"] == "src/tea.rs")
+    );
+}
+
+#[test]
+fn the_coverage_certificate_cannot_survive_a_gap_in_capture() {
+    for reinstall_before_finish in [false, true] {
+        let f = Fixture::new();
+        f.settled(1, "old", "Known and converted.");
+        f.begin();
+        while !convert(&f.db, 1).unwrap().finished {}
+        write(&f.db, shared_changes::remove).unwrap();
+        f.memory(33, None, "Inserted while capture was missing.");
+        if reinstall_before_finish {
+            write(&f.db, shared_changes::install).unwrap();
+        }
+        assert!(finish(&f.db).unwrap().is_none());
+        assert_eq!(
+            f.value::<String>("SELECT stage FROM shared_change_over"),
+            "converting"
+        );
+        assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
+        f.complete();
+        let id: String = f.value("SELECT global_id FROM memories WHERE id=33");
+        assert!(
+            matches!(f.version(&id).content(), Content::Body { fields } if fields["content"] == "Inserted while capture was missing.")
+        );
+    }
+}

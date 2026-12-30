@@ -16,10 +16,12 @@ pub mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use body::may_export;
 pub use body::{build_body, may_leave, ProjectEligibility};
+pub(crate) use body::{export_audience, may_export};
 pub use settle::settle;
-pub(crate) use settle::{has_notes, settle_with_policy, Settled};
+pub(crate) use settle::{
+    advance_notes, has_notes, read_notes, settle_with_policy, take_notes, Settled,
+};
 
 pub(crate) const BATCH_ROWS: usize = 200;
 
@@ -57,13 +59,43 @@ impl BatchBudget {
 
 /// Start capturing edits. Migration alone must not enable capture.
 pub fn install(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    for table in TABLES {
-        tx.execute_batch(&table_triggers(table))?;
-    }
-    for child in &CHILDREN {
-        tx.execute_batch(&child_triggers(child))?;
+    for sql in capture_sql() {
+        tx.execute_batch(&sql)?;
     }
     Ok(())
+}
+
+fn capture_sql() -> impl Iterator<Item = String> {
+    TABLES
+        .iter()
+        .map(|table| table_triggers(table))
+        .chain(CHILDREN.iter().map(child_triggers))
+}
+
+pub(crate) fn capture_matches(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement =
+        conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1")?;
+    for sql in capture_sql() {
+        // The generator emits a CREATE statement per trigger. SQLite keeps
+        // its body verbatim but drops the final statement separator.
+        for definition in sql.split("CREATE TRIGGER ").skip(1) {
+            let name = definition
+                .split_ascii_whitespace()
+                .next()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let stored: Option<String> = rusqlite::OptionalExtension::optional(
+                statement.query_row([name], |row| row.get(0)),
+            )?;
+            if stored
+                .as_deref()
+                .and_then(|sql| sql.strip_prefix("CREATE TRIGGER "))
+                != Some(definition.trim_end().trim_end_matches(';'))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Stop capturing edits without discarding already committed notes.
@@ -265,6 +297,24 @@ fn child_triggers(child: &Child) -> String {
     };
     let old = owner("OLD");
     let new = owner("NEW");
+    let parents = |row: &str| {
+        if name == "memory_conflict_links" {
+            format!("{row}.left_id, {row}.right_id")
+        } else {
+            format!("{row}.{}", child.owner)
+        }
+    };
+    // During conversion a child edit can arrive before its old parent's id
+    // has been assigned. Capture the writer now, not whoever later converts
+    // the parent's body. For a conflict both ids are needed to choose its owner.
+    let identify = |parents: &str| {
+        format!(
+            "UPDATE memories SET global_id = 'r.' || lower(hex(randomblob(16)))
+                              WHERE id IN ({parents}) AND global_id IS NULL;
+         INSERT OR IGNORE INTO replica_ids(kind, global_id, local_id)
+             SELECT 'memory', global_id, id FROM memories WHERE id IN ({parents});"
+        )
+    };
     let link = |id: &str, condition: &str| {
         note(
             &MEMORIES,
@@ -276,17 +326,23 @@ fn child_triggers(child: &Child) -> String {
     };
     format!(
         "CREATE TRIGGER {name}_shared_ai AFTER INSERT ON {name} WHEN {CAPTURING} BEGIN
+              {identify_new}
              {added}
          END;
          CREATE TRIGGER {name}_shared_au AFTER UPDATE ON {name}
            WHEN {CAPTURING} AND ({changed}) BEGIN
+              {identify_both}
              {left}
              {added}
          END;
          CREATE TRIGGER {name}_shared_ad AFTER DELETE ON {name} WHEN {CAPTURING} BEGIN
+              {identify_old}
              {removed}
          END;",
         changed = any_changed(child.replicated),
+        identify_new = identify(&parents("NEW")),
+        identify_old = identify(&parents("OLD")),
+        identify_both = identify(&format!("{}, {}", parents("OLD"), parents("NEW"))),
         added = link(&new, ""),
         left = link(&old, &format!("AND {old} IS NOT {new}")),
         removed = link(&old, ""),

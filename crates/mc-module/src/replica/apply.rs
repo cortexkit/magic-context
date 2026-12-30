@@ -147,6 +147,7 @@ impl Replica {
         &self,
         admission: &Admission<'_>,
     ) -> Result<usize, RoundError> {
+        self.require_legacy()?;
         admission.boundary().await?;
         if self.hub.starts_consumer(self.position()?).await {
             self.check_stream(admission).await?;
@@ -875,6 +876,7 @@ fn apply_message(
     body: Result<Incoming, Rejection>,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     let changes = apply_incoming(&tx, box_id, message, body)?;
     advance(&tx, message)?;
     tx.commit()?;
@@ -892,6 +894,7 @@ fn reread_message(
     body: Result<Incoming, Rejection>,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     tx.execute(
         &format!("DELETE FROM replica_rejects WHERE stream_seq = ?1 AND {UNREAD}"),
         [message.seq as i64],
@@ -984,6 +987,7 @@ fn restore_message(
     body: &Body,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     let queued = tx.execute(
         "DELETE FROM replica_restore WHERE global_id = ?1 AND seq = ?2",

@@ -2,7 +2,7 @@
 
 use rusqlite::Transaction;
 
-pub(super) const VERSION: i64 = 127;
+pub(crate) const VERSION: i64 = 127;
 
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
@@ -77,7 +77,28 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             computers TEXT,
             noted_at INTEGER NOT NULL
          );
-         CREATE INDEX shared_changes_row ON shared_changes(global_id, sequence);",
+          CREATE INDEX shared_changes_row ON shared_changes(global_id, sequence);
+
+          CREATE TABLE shared_change_over (
+             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+             stage TEXT NOT NULL CHECK (stage IN ('converting', 'done')),
+             last_seq INTEGER NOT NULL,
+             gap INTEGER NOT NULL,
+             phase INTEGER NOT NULL,
+             local_after INTEGER,
+             global_after TEXT,
+             memory_end INTEGER,
+             observation_end INTEGER,
+             primer_end INTEGER,
+             global_end TEXT,
+             conversion_id TEXT NOT NULL,
+             proof_id TEXT,
+             proof_schema INTEGER
+          );
+          CREATE TABLE shared_conversion_skipped (
+             id TEXT NOT NULL PRIMARY KEY,
+             reason TEXT NOT NULL
+          ) WITHOUT ROWID;",
     )
 }
 
@@ -93,7 +114,9 @@ pub fn rewind_127_for_tests(path: &std::path::Path) {
     assert_eq!(super::live_schema_version(&tx).unwrap(), VERSION);
     crate::shared_changes::remove(&tx).unwrap();
     tx.execute_batch(
-        "DROP TABLE shared_changes;
+        "DROP TABLE shared_conversion_skipped;
+         DROP TABLE shared_change_over;
+         DROP TABLE shared_changes;
          DROP TABLE shared_mailbox_log;
          DROP TABLE shared_carried;
          DROP TABLE shared_receipts;

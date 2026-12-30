@@ -213,6 +213,16 @@ pub struct Replica {
 }
 
 impl Replica {
+    fn require_legacy(&self) -> Result<(), hub_gate::RoundError> {
+        self.db
+            .with_connection(|conn| mc_db::shared_store::change_over::require_legacy(conn))
+            .map_err(|error| {
+                hub_gate::RoundError::Failed(format!(
+                    "legacy memory sharing is unavailable: {error}"
+                ))
+            })
+    }
+
     pub fn new(
         db: Arc<ContextDb>,
         hub: Arc<dyn Hub>,
@@ -261,6 +271,7 @@ impl Replica {
     /// ([`apply`]); it is still sent, as it stands, and every computer
     /// archives it the same way.
     async fn join_admitted(&self, admission: &Admission<'_>) -> Result<(), RoundError> {
+        self.require_legacy()?;
         self.catch_up(admission).await?;
         if self.joined_at()?.is_some() {
             return Ok(());
@@ -321,6 +332,7 @@ impl Replica {
     /// this whenever it reads from a new consumer, since a hub that lost its
     /// storage only ends the consumer the engine reads.
     async fn check_stream(&self, admission: &Admission<'_>) -> Result<hub::StreamInfo, RoundError> {
+        self.require_legacy()?;
         admission.checkpoint().await?;
         let info = self.hub.info().await.map_err(|error| error.to_string())?;
         let position = self.position()?;
@@ -439,6 +451,7 @@ pub(crate) fn new_store_id(conn: &Connection, why: &str) -> rusqlite::Result<()>
 /// two apart, and both held the store id the migration gave them.
 fn moved_here(conn: &mut Connection, box_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     let recorded: Option<String> =
         tx.query_row("SELECT box_id FROM replica_state WHERE id = 1", [], |row| {
             row.get(0)
@@ -515,6 +528,7 @@ fn record_stream(
     old_projects: &join_outbox::OldProjects,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     if let Some(why) = why {
         tracing::warn!(
             reason = %why,
@@ -745,6 +759,7 @@ pub(crate) fn record_hold(conn: &Connection, epoch: u64, why: &str) -> rusqlite:
 /// mark the computer joined. Returns how many rows were queued.
 fn queue_unsent(conn: &mut Connection, box_id: &str) -> rusqlite::Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     let now = crate::memory_writes::now_ms();
     let mut queued = 0;
     for table in schema::TABLES {

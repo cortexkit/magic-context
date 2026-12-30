@@ -8,6 +8,8 @@ use super::hub::InMemoryHub;
 use super::test_support::{memory, Computer};
 use crate::memory_writes::{normalized_hash, person};
 
+mod change_over;
+
 const ROLE: &str = "dreamer.pj-a";
 
 /// Run `sql` on `computer` as a dreamer run holding generation `gen` of

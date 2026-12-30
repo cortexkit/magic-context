@@ -1,0 +1,224 @@
+use mc_share::{Rank, Stamp};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::{context_migrations::replica_schema, replica_writer};
+
+use super::entropy;
+
+pub(super) struct Remembered {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) local: Option<i64>,
+    pub(super) deleted: bool,
+    revision: Option<i64>,
+    seq: Option<u64>,
+    written: i64,
+    undone: i64,
+}
+
+impl Remembered {
+    pub(super) fn unsettled_identity(&self) -> bool {
+        self.revision.is_none() && self.seq.is_none() && !self.deleted
+    }
+}
+
+pub(super) fn page(
+    conn: &Connection,
+    after: Option<&str>,
+    end: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<Remembered>> {
+    let fence = if after.is_some() {
+        "global_id > ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    conn.prepare_cached(&format!(
+        "SELECT global_id, kind, local_id, deleted_at IS NOT NULL, revision, seq,
+                COALESCE(written, 0), COALESCE(undone, 0) FROM replica_ids
+         WHERE {fence} AND global_id <= ?2 ORDER BY global_id LIMIT ?3"
+    ))?
+    .query_map(params![after, end, limit as i64], |r| {
+        Ok(Remembered {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            local: r.get(2)?,
+            deleted: r.get(3)?,
+            revision: r.get(4)?,
+            seq: r.get::<_, Option<u32>>(5)?.map(u64::from),
+            written: r.get(6)?,
+            undone: r.get(7)?,
+        })
+    })?
+    .collect()
+}
+
+pub(super) fn old_rank(revision: i64, seq: u64, tie: u64) -> Rank {
+    let revision = revision.max(0) as u64;
+    Rank {
+        person: Stamp::from_packed(revision >> 16),
+        last: Stamp::from_packed(((revision & 0xFFFF) << 33) | (seq << 1)),
+        tie,
+        ..Rank::default()
+    }
+}
+
+struct Own {
+    revision: i64,
+    base: i64,
+    at: i64,
+    actor: String,
+}
+
+fn waiting(
+    conn: &Connection,
+    row: &Remembered,
+    local: i64,
+    restoring: bool,
+) -> rusqlite::Result<Option<Own>> {
+    let table = replica_writer::table(&row.kind);
+    let role = replica_schema::row_role(table, "m");
+    // A newer arrival can overwrite a send while its acknowledgement is
+    // still pending. Reconcile can also restore an older frozen own snapshot
+    // and keep the losing send until its echo. Neither send describes the
+    // visible body just because its outbox id is greatest.
+    conn.prepare_cached(&format!(
+        "SELECT o.revision, o.base_revision, o.created_at, o.actor
+         FROM replica_outbox o
+         WHERE o.kind = ?1 AND o.local_id = ?2 AND (o.global_id IS NULL OR o.global_id = ?3)
+           AND o.change <> 'delete' AND o.state <> 'raised' AND o.id > ?4
+           AND ((o.id > ?5 AND NOT ?7) OR (o.revision >= ?6 AND o.state IN ('pending', 'sending', 'published')
+                AND NOT EXISTS(SELECT 1 FROM replica_fences f JOIN {} m ON m.id = ?2
+                               WHERE f.global_id = ?3 AND f.role = {role} AND f.epoch > o.epoch)))
+         ORDER BY o.id DESC LIMIT 1",
+        table.name,
+    ))?
+    .query_row(
+        params![
+            row.kind,
+            local,
+            row.id,
+            row.written,
+            row.undone,
+            row.revision.unwrap_or(0),
+            restoring,
+        ],
+        |r| {
+            Ok(Own {
+                revision: r.get(0)?,
+                base: r.get(1)?,
+                at: r.get(2)?,
+                actor: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub(super) fn rank(
+    conn: &Connection,
+    row: &Remembered,
+    next_seq: u64,
+    tie: u64,
+) -> rusqlite::Result<Rank> {
+    let revision = row.revision.unwrap_or(0);
+    let sequence = row.seq.unwrap_or(0);
+    let settled = old_rank(revision, sequence, tie);
+    let Some(local) = row.local else {
+        return Ok(Rank {
+            last: Stamp::from_packed(settled.last.packed() | 1),
+            ..settled
+        });
+    };
+    let restore: Option<u64> = conn
+        .prepare_cached("SELECT seq FROM replica_restore WHERE global_id = ?1")?
+        .query_row([&row.id], |r| r.get::<_, u32>(0).map(u64::from))
+        .optional()?;
+    // A lost send can remain while its deciding body is queued for reread.
+    // But someone may have edited again since then; a waiting edit that can
+    // still win describes the visible body, not the abandoned send.
+    let waiting = waiting(conn, row, local, restore.is_some())?;
+    if let Some(seq) = restore.filter(|_| waiting.is_none()) {
+        return fallback(
+            conn,
+            &row.id,
+            old_rank(revision, row.seq.unwrap_or(seq), tie),
+        );
+    }
+    let own = match waiting {
+        Some(own) => {
+            let random = entropy(conn)?;
+            if (own.revision >> 16) > (own.base >> 16) {
+                Rank {
+                    person: stamp(settled.person, own.at, random.actor)?,
+                    tie: random.tie >> 1,
+                    ..settled
+                }
+            } else if own.actor != "dreamer" {
+                Rank {
+                    agent: stamp(settled.agent, own.at, random.actor)?,
+                    tie: random.tie >> 1,
+                    ..settled
+                }
+            } else {
+                old_rank(own.revision, next_seq, random.tie >> 1)
+            }
+        }
+        None if row.unsettled_identity() => {
+            let table = replica_writer::table(&row.kind);
+            let is_person = if table.kind == "memory" {
+                "source_type IS 'person'"
+            } else {
+                "0"
+            };
+            let local_row = conn.prepare_cached(&format!(
+                "SELECT revision, created_at, {is_person} FROM {} WHERE id = ?1 AND global_id = ?2", table.name,
+            ))?.query_row(params![local, row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?))).optional()?;
+            let Some((revision, at, person)) = local_row else {
+                return Ok(settled);
+            };
+            let random = entropy(conn)?;
+            if person {
+                Rank {
+                    person: stamp(Stamp::default(), at, random.actor)?,
+                    tie: random.tie >> 1,
+                    ..Rank::default()
+                }
+            } else {
+                old_rank(revision, next_seq, random.tie >> 1)
+            }
+        }
+        None => settled,
+    };
+    let passed: Option<(i64, u64)> = conn
+        .prepare_cached("SELECT revision, seq FROM replica_passed WHERE global_id = ?1")?
+        .query_row([&row.id], |r| {
+            Ok((r.get(0)?, u64::from(r.get::<_, u32>(1)?)))
+        })
+        .optional()?;
+    if let Some((revision, seq)) = passed {
+        // Compare the old order, not the hash of the other content, which
+        // need not be available in the local projection.
+        let expected = old_rank(revision, seq, tie);
+        if own <= expected {
+            return fallback(conn, &row.id, expected);
+        }
+    }
+    Ok(own)
+}
+
+fn stamp(stamp: Stamp, at: i64, bits: u64) -> rusqlite::Result<Stamp> {
+    stamp.advance(at, bits).ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn fallback(conn: &Connection, id: &str, settled: Rank) -> rusqlite::Result<Rank> {
+    conn.execute("UPDATE shared_change_over SET gap = 1 WHERE gap = 0", [])?;
+    tracing::warn!(
+        global_id = id,
+        "ck-mc: shared memories: settled text missing here"
+    );
+    Ok(Rank {
+        last: Stamp::from_packed(settled.last.packed().saturating_sub(1)),
+        ..settled
+    })
+}

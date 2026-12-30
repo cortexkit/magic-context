@@ -690,6 +690,7 @@ pub(crate) fn replace_memory_triggers(
     tx: &Transaction<'_>,
     share_agents: bool,
 ) -> rusqlite::Result<()> {
+    crate::shared_store::change_over::require_legacy(tx)?;
     let drop_triggers = |name, suffixes: &[&str]| {
         for suffix in suffixes {
             tx.execute_batch(&format!("DROP TRIGGER {name}_replica_{suffix};"))?;
@@ -705,10 +706,24 @@ pub(crate) fn replace_memory_triggers(
     Ok(())
 }
 
+pub(crate) fn remove_capture(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    for name in TABLES
+        .iter()
+        .map(|table| table.name)
+        .chain(CHILDREN.iter().map(|child| child.name))
+    {
+        for suffix in ["ai", "au", "ad", "raised"] {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}_replica_{suffix};"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Migration 112's replication tables and capture triggers. Existing rows
 /// are not queued: a computer publishes its rows when it first joins the
 /// stream ([`super::join`]).
 pub fn install(tx: &Transaction) -> rusqlite::Result<()> {
+    crate::shared_store::change_over::require_legacy(tx)?;
     tx.execute_batch(
         "ALTER TABLE memories ADD COLUMN global_id TEXT;
          CREATE UNIQUE INDEX idx_memories_global_id ON memories(global_id)

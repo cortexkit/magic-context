@@ -207,6 +207,7 @@ impl Replica {
         &self,
         admission: &Admission<'_>,
     ) -> Result<PublishReport, RoundError> {
+        self.require_legacy()?;
         let mut report = PublishReport::default();
         if self.joined_at()?.is_none() {
             return Ok(report);
@@ -398,6 +399,7 @@ fn claim(
     old_projects: &join_outbox::OldProjects,
 ) -> rusqlite::Result<(Vec<Claimed>, usize, Vec<crate::app_read::Change>)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    mc_db::shared_store::change_over::require_legacy(&tx)?;
     let mut changes = Vec::new();
     // Read in the claim's own transaction: an apply may have given the
     // store a new one.
