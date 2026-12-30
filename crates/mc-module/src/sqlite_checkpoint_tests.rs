@@ -177,7 +177,8 @@ pub(crate) fn production_strings(source: &str) -> Vec<String> {
 fn scanners() -> (regex::Regex, regex::Regex) {
     use regex::Regex;
     let text = Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
-    let test_items = Regex::new(r#"(?m)^\s*#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]"#).unwrap();
+    // Matched after the strings are blanked, so the feature's name is gone.
+    let test_items = Regex::new(r#"(?m)^\s*#\[cfg\((?:test|any\(test, feature =\s+\))\)\]\s*(?:#\[[^\]\n]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl)\b[^;{]*[;{]"#).unwrap();
     (text, test_items)
 }
 
