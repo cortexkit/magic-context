@@ -9,7 +9,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use mc_share::{
     store::{CarriedTotals, MailboxLog, RememberedMessage, State, Store, Unavailable, Update},
@@ -71,6 +71,7 @@ pub struct SqliteStore {
     reader: Option<Connection>,
     hook: Option<Box<dyn WinnerHook>>,
     fleet: Option<Box<ProjectEligibility>>,
+    ineligible: RefCell<HashMap<String, [u8; 64]>>,
     #[cfg(test)]
     cut_before_commit: bool,
     #[cfg(test)]
@@ -99,6 +100,7 @@ impl SqliteStore {
             reader: None,
             hook: None,
             fleet: None,
+            ineligible: RefCell::default(),
             #[cfg(test)]
             cut_before_commit: false,
             #[cfg(test)]
@@ -128,7 +130,14 @@ impl SqliteStore {
         fleet: impl Fn(&Connection, &str) -> rusqlite::Result<bool> + Send + Sync + 'static,
     ) -> Self {
         self.fleet = Some(Box::new(fleet));
+        self.reset_export_eligibility();
         self
+    }
+
+    /// Forget pending versions passed over under the previous fleet policy.
+    /// Call when membership can have changed, even if no private rows need revisiting.
+    pub fn reset_export_eligibility(&self) {
+        self.ineligible.borrow_mut().clear();
     }
 
     /// Drain one short batch of transactionally captured local edits.
@@ -186,6 +195,9 @@ impl SqliteStore {
         after: Option<&str>,
         count: usize,
     ) -> Result<Option<String>, Unavailable> {
+        if after.is_none() {
+            self.reset_export_eligibility();
+        }
         self.write(|tx| {
             let fence = seek("id", after);
             let sql = format!("SELECT id FROM shared_rows WHERE private_rank IS NOT NULL AND private_rank IS NOT oversize_rank AND {fence} ORDER BY id LIMIT ?2");
@@ -513,16 +525,33 @@ impl SqliteStore {
     fn pending_versions(&self, count: usize) -> Result<Vec<Version>, Unavailable> {
         self.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let active = shared_changes::installed(&tx)?;
-            let sql = format!("SELECT shared_rank, shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1");
+            if !shared_changes::installed(&tx)? {
+                let sql = format!("SELECT shared_rank, shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1");
+                return tx.prepare_cached(&sql)?.query_map([limit(count)], |row| {
+                    records::checked_version(row, 0, 1)?.map(|(version, _)| version).ok_or(rusqlite::Error::InvalidQuery)
+                })?.collect();
+            }
+            let sql = format!("SELECT id, shared_rank FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id");
             let mut statement = tx.prepare_cached(&sql)?;
-            let mut rows = statement.query([if active { -1 } else { limit(count) }])?;
+            let mut rows = statement.query([])?;
+            let mut body = tx.prepare_cached("SELECT shared_rank, shared_body FROM shared_rows WHERE id = ?1")?;
+            let mut ineligible = self.ineligible.borrow_mut();
             let mut versions = Vec::new();
             while versions.len() < count {
                 let Some(row) = rows.next()? else { break };
-                let (version, _) = records::checked_version(row, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
-                if !active || shared_changes::may_leave(&tx, &version, self.fleet.as_deref()) {
+                let id = row.get_ref(0)?.as_str().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let rank: [u8; 64] = row.get(1)?;
+                if ineligible.get(id) == Some(&rank) {
+                    continue;
+                }
+                let version = body.query_row([id], |r| {
+                    records::checked_version(r, 0, 1)?.map(|(version, _)| version).ok_or(rusqlite::Error::InvalidQuery)
+                })?;
+                if shared_changes::may_leave(&tx, &version, self.fleet.as_deref()) {
+                    ineligible.remove(id);
                     versions.push(version);
+                } else {
+                    ineligible.insert(id.to_owned(), rank);
                 }
             }
             Ok(versions)

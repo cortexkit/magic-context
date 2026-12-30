@@ -20,7 +20,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             CHECK ((private_rank IS NULL) = (private_body IS NULL)),
             CHECK (credit_number IS NULL OR credit_file IS NULL)
          );
-         CREATE INDEX shared_rows_pending ON shared_rows(id)
+          CREATE INDEX shared_rows_pending ON shared_rows(id, shared_rank)
             WHERE shared_rank IS NOT NULL AND credit_number IS NULL AND credit_file IS NULL;
          CREATE INDEX shared_rows_exportable ON shared_rows(id) WHERE shared_rank IS NOT NULL;
          CREATE INDEX shared_rows_private ON shared_rows(id) WHERE private_rank IS NOT NULL;

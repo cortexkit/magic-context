@@ -23,6 +23,95 @@ const LOGGED: u64 = 40_000;
 const FILE: &str = "benchmark-file";
 
 #[test]
+#[ignore = "manual steady-state engine measurement"]
+fn measure_pending_with_five_thousand_ineligible_versions() {
+    use mc_share::{
+        test_support::{FakeHub, Keys, SimTime},
+        Activity, Content, Engine,
+    };
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll, Waker},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let looked_up = Arc::new(AtomicUsize::new(0));
+    let calls = looked_up.clone();
+    let mut store = fresh(&database(&dir)).with_project_eligibility(move |_, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(false)
+    });
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        crate::shared_changes::install(&tx).unwrap();
+        let mut change = 0;
+        for i in 0..5_000 {
+            let id = format!("r.{i:032x}");
+            let version = Version::new(
+                id.clone(),
+                Rank::default(),
+                Content::Body {
+                    fields: [
+                        ("row_kind".into(), serde_json::json!("memory")),
+                        ("level".into(), serde_json::json!("project")),
+                        (
+                            "owner_id".into(),
+                            serde_json::json!("project-outside-fleet"),
+                        ),
+                        (
+                            "content".into(),
+                            serde_json::json!("A note that stays on the computer."),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            )
+            .unwrap();
+            let old = Row::default();
+            let mut row = Row::default();
+            row.local(version, true);
+            change = write_row(&tx, &id, &old, &mut row, change).unwrap();
+        }
+        records::save_change(&tx, change).unwrap();
+        tx.commit().unwrap();
+    });
+
+    let mut engine = Engine::new("benchmark".into());
+    let mut hub = FakeHub::new(1, 8 << 20, 128 << 20);
+    let seal = Keys::new([1]);
+    let mut clock = SimTime::seed(1);
+    let mut step = || {
+        let mut future = std::pin::pin!(engine.step(&mut hub, &mut store, &seal, &mut clock));
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the in-memory hub yielded");
+        };
+        result
+    };
+    let cold = Instant::now();
+    assert!((0..20).any(|_| step() == Activity::Idle));
+    let cold = cold.elapsed();
+    assert_eq!(looked_up.load(Ordering::Relaxed), 5_000);
+
+    let mut warm = Vec::new();
+    for _ in 0..11 {
+        let start = Instant::now();
+        assert_eq!(step(), Activity::Idle);
+        warm.push(start.elapsed());
+    }
+    warm.sort();
+    assert_eq!(looked_up.load(Ordering::Relaxed), 5_000);
+    println!(
+        "5,000 blocked ranks: cold {cold:?}, warm step median {:?}; max {:?}",
+        warm[5], warm[10]
+    );
+}
+
+#[test]
 #[ignore = "manual real-table write lock and capture measurement"]
 fn measure_shared_memory_projection() {
     use crate::{memory_writes::now_ms, shared_changes};

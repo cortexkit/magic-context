@@ -520,6 +520,50 @@ fn project_policy_rechecks_private_rows_and_blocks_previously_shared_bodies() {
 }
 
 #[test]
+fn pending_skips_a_passed_over_rank_before_opening_its_body() {
+    let mut node = Computer::new("peer");
+    node.memory("m", "fact");
+    let old = node.winner("m");
+    let calls = Arc::new(AtomicU8::new(0));
+    let eligible = Arc::new(AtomicU8::new(0));
+    node.store = SqliteStore::new(node.db.clone()).with_project_eligibility({
+        let calls = calls.clone();
+        let eligible = eligible.clone();
+        move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(eligible.load(Ordering::SeqCst) != 0)
+        }
+    });
+    assert!(!node.store.has_pending().unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    node.sql(
+        "CREATE TEMP TABLE saved_body AS SELECT shared_body FROM shared_rows;
+        UPDATE shared_rows SET shared_body = x'00'",
+    );
+    assert!(!node.store.has_pending().unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    node.sql("UPDATE shared_rows SET shared_body = (SELECT shared_body FROM saved_body)");
+
+    let new = edited(&old, |fields| {
+        fields.insert("importance".into(), json!(75));
+    });
+    assert!(node
+        .store
+        .commit_local(Some(old.rank()), new.clone(), true)
+        .unwrap());
+    assert!(!node.store.has_pending().unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    eligible.store(1, Ordering::SeqCst);
+    node.store.reconsider_private(None, 200).unwrap();
+    assert_eq!(node.store.pending(10).unwrap(), [new]);
+    eligible.store(0, Ordering::SeqCst);
+    assert!(!node.store.has_pending().unwrap());
+    eligible.store(1, Ordering::SeqCst);
+    node.store.reset_export_eligibility();
+    assert!(node.store.has_pending().unwrap());
+}
+
+#[test]
 fn placement_policy_covers_all_levels_primers_and_observations() {
     let a = Computer::new("a");
     a.db.with_connection(|conn| {
