@@ -819,6 +819,12 @@ async fn interruption_after_target_partial_rows_state_or_before_checkpoint_repla
                 saved.is_some_and(|state| state.prepared_view.is_some()),
                 matches!(at, "state" | "before_checkpoint")
             );
+            // Nobody else may write the half-copied chat.
+            let refused = f
+                .store
+                .save(&key, &crate::store::Durable::default())
+                .unwrap_err();
+            assert!(refused.starts_with(crate::store::SAVE_FENCED), "{refused}");
             if at == "rows" {
                 f.dest()
                     .execute_batch("DROP TRIGGER stop_mid_chat")
@@ -842,7 +848,9 @@ async fn interruption_after_target_partial_rows_state_or_before_checkpoint_repla
             count(&f.dest(), "SELECT count(*) FROM tags WHERE tag_number=11"),
             1
         );
-        assert_eq!(f.store.read_state(&key).unwrap().unwrap().cut, Some(1));
+        let saved = f.store.read_state(&key).unwrap().unwrap();
+        assert_eq!(saved.cut, Some(1));
+        f.store.save(&key, &saved).unwrap();
     }
 }
 

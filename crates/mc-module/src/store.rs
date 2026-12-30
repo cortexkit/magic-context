@@ -1531,6 +1531,13 @@ impl Store {
         self.save_state(key, state, None, true, &[]).map(|_| ())
     }
 
+    /// [`Self::save`] for the one writer that holds the chat's name itself.
+    /// The offline app move writes through the store that serves chats, whose
+    /// fence refuses every save of a chat while the move holds it.
+    pub(crate) fn save_held(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_state(key, state, None, false, &[]).map(|_| ())
+    }
+
     /// False means the stored row no longer carries this move's receipt.
     /// Neither the saved state nor its text references changed.
     pub(crate) fn save_for_move(&self, key: &SessionRef, state: &Durable) -> Result<bool, String> {

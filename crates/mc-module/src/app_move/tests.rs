@@ -16,6 +16,8 @@ use super::engine::Engine;
 use super::personal::{self, Personal};
 use super::state;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
+use crate::agent_data::gate::import_holds::{ImportClaim, ImportGuard};
+use crate::agent_data::Journal;
 
 mod chats;
 mod entorhinal;
@@ -30,7 +32,35 @@ mod settings;
 
 const ID: &str = "mv_synthetic";
 
+/// Takes a chat's name as the served module does.
+fn hold(
+    journal: &Journal,
+    source: (String, String),
+    move_id: &str,
+    claim: ImportClaim,
+) -> Result<Option<ImportGuard>, Refusal> {
+    journal
+        .admit_import(source, move_id, || Ok(((), Some(claim))))
+        .map(|(_, guard)| guard)
+        .map_err(|error| {
+            if error.code == "chat_held" {
+                super::busy()
+            } else {
+                error
+            }
+        })
+}
+
+/// The store as the module serves it: a held chat's saves are refused.
+fn fenced_store(path: &Path, journal: &Journal) -> Arc<crate::store::Store> {
+    let store = crate::store::Store::open(path).unwrap();
+    let gate = Arc::clone(journal.gate());
+    store.set_save_fence(Box::new(move |key| gate.save_allowed(key)));
+    Arc::new(store)
+}
+
 struct Fake {
+    journal: Arc<Journal>,
     db: PathBuf,
     chats: Mutex<BTreeMap<&'static str, Vec<Value>>>,
     created: Mutex<BTreeSet<String>>,
@@ -62,6 +92,15 @@ impl Personal for Fake {
                 "The synthetic chat is missing.",
             ))
         }
+    }
+
+    fn hold(
+        &self,
+        source: (String, String),
+        move_id: &str,
+        claim: ImportClaim,
+    ) -> Result<Option<ImportGuard>, Refusal> {
+        hold(&self.journal, source, move_id, claim)
     }
 
     fn chat_checkpoint(&self, stage: &str) -> Result<(), Refusal> {
@@ -163,7 +202,10 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(ContextDb::create(&dir.path().join("mc.db")).unwrap());
         let old = dir.path().join("context.db");
+        let journal = Arc::new(Journal::in_memory());
+        let store = fenced_store(&dir.path().join("sessions.db"), &journal);
         let fake = Arc::new(Fake {
+            journal,
             db: dir.path().join("opencode.db"),
             chats: Mutex::new(BTreeMap::from([("opencode2", vec![]), ("pi", vec![])])),
             created: Mutex::default(),
@@ -176,7 +218,6 @@ impl Fixture {
             interrupted: Mutex::default(),
             deny_backend: AtomicBool::default(),
         });
-        let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
         Self {
             dir,
             db,

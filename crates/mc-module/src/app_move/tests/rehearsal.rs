@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 struct Rehearsal {
+    journal: Journal,
     chats: BTreeMap<String, Vec<Value>>,
     projects: Mutex<BTreeMap<String, String>>,
     old: PathBuf,
@@ -13,6 +14,15 @@ struct Rehearsal {
 
 #[async_trait::async_trait]
 impl Personal for Rehearsal {
+    fn hold(
+        &self,
+        source: (String, String),
+        move_id: &str,
+        claim: ImportClaim,
+    ) -> Result<Option<ImportGuard>, Refusal> {
+        hold(&self.journal, source, move_id, claim)
+    }
+
     async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
         self.lists.answer(method, params, |harness, session| {
             let folder = self.chats[harness]
@@ -239,6 +249,7 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
     tx.commit()?;
     Ok((
         Rehearsal {
+            journal: Journal::in_memory(),
             chats,
             projects: Mutex::default(),
             old: old.to_owned(),
@@ -379,7 +390,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path, again: bool) -> Value {
             }
         }
     });
-    let store = Arc::new(crate::store::Store::open(&out.join("sessions.db")).unwrap());
+    let store = fenced_store(&out.join("sessions.db"), &backend.journal);
     let mut engine = Engine::new(db, store, old.clone(), backend.clone());
     engine.auto_start = false;
     let engine = Arc::new(engine);
@@ -418,7 +429,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path, again: bool) -> Value {
     assert_eq!(checked["move"]["state"], "ready", "{checked}");
     elapsed.insert("look_again".into(), time.elapsed().as_millis());
     if again {
-        let second = move_again(&engine, &database, &old).await;
+        let second = Box::pin(move_again(&engine, &database, &old)).await;
         sample.abort();
         return json!({"step_ms":elapsed,"destination_ready":dest_ready,"second":second});
     }

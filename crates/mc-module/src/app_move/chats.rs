@@ -345,7 +345,7 @@ async fn install(
         // The destination is personal even before Setup. Publish the mark
         // before any copied chat evidence can be seen by background readers.
         store
-            .save(&chat, &Durable {
+            .save_held(&chat, &Durable {
                 chat_scope: prepared.chat_scope.clone(),
                 ..Durable::default()
             })
@@ -392,7 +392,7 @@ async fn install(
             |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
         )?;
         store
-            .save(&chat, &prepared)
+            .save_held(&chat, &prepared)
             .map_err(|error| InstallError::Work(super::internal(error)))?;
         #[cfg(test)]
         service
