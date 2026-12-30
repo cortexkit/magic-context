@@ -1,0 +1,152 @@
+use mc_share::{
+    store::{Credit, Unavailable, Update},
+    Version,
+};
+
+use super::{
+    apply, get_row, records, shared_changes, state_and_change, unavailable, write_row, SqliteStore,
+    WinnerHook,
+};
+
+pub(super) struct Incoming {
+    versions: Vec<Version>,
+    source: Option<Credit>,
+}
+
+enum Chunk {
+    Retry,
+    Settled,
+    Projected(usize),
+}
+
+impl Incoming {
+    /// Keep a version's proof of where it was read separate from the metadata
+    /// that marks the entire envelope complete.
+    pub(super) fn take(update: &mut Update) -> Option<Self> {
+        let (versions, source) = match update {
+            Update::Read {
+                position, versions, ..
+            } => (versions, Some(Credit::Message(position.number))),
+            Update::Merge {
+                source, versions, ..
+            } => (versions, source.clone()),
+            _ => return None,
+        };
+        if versions.is_empty() {
+            return None;
+        }
+        let mut versions = std::mem::take(versions);
+        versions.sort_by(|a, b| a.id().cmp(b.id()));
+        Some(Self { versions, source })
+    }
+
+    pub(super) fn run(
+        self,
+        store: &SqliteStore,
+        hook: Option<&dyn WinnerHook>,
+        end: Update,
+    ) -> Result<(), Unavailable> {
+        // The wire layer has opened and validated the entire envelope. Read
+        // existing records too, so corruption or a malformed body in its
+        // last row does not let the first chunk through. Do not retain any
+        // winner from this view: each chunk needs to see intervening writes.
+        {
+            // A large part must not hold the connection that serves chat
+            // writes just to read and validate old SQLite records.
+            let reader = store.reader.as_ref().expect("reader initialized");
+            let tx = reader.unchecked_transaction().map_err(unavailable)?;
+            state_and_change(&tx).map_err(unavailable)?;
+            let mut last = None;
+            for version in &self.versions {
+                if let Some(hook) = hook {
+                    hook.validate(version).map_err(unavailable)?;
+                }
+                if last != Some(version.id()) {
+                    get_row(&tx, version.id()).map_err(unavailable)?;
+                    last = Some(version.id());
+                }
+            }
+        }
+
+        let mut end = Some(end);
+        let mut offset = 0;
+        while offset < self.versions.len() {
+            let next = store.write(|tx| {
+                let budget = store.batch_budget();
+                let settled = store.settle_tx(tx, shared_changes::BATCH_ROWS, &budget)?;
+                if shared_changes::has_notes(tx)? {
+                    return Ok(Chunk::Retry);
+                }
+                if settled != 0 {
+                    // Settling and projecting both need room for work at
+                    // their end. Give projection a fresh transaction.
+                    return Ok(Chunk::Settled);
+                }
+
+                if let Some(hook) = hook {
+                    hook.begin(tx)?;
+                }
+                let (_, before_change) = state_and_change(tx)?;
+                let mut change = before_change;
+                let mut end_at = offset;
+                let mut rows = 0;
+                loop {
+                    let start_at = end_at;
+                    let id = self.versions[start_at].id();
+                    let before = get_row(tx, id)?;
+                    let mut row = before.clone();
+                    while let Some(version) = self.versions.get(end_at).filter(|v| v.id() == id) {
+                        let previous = row.clone();
+                        row.merge(version.clone(), self.source.clone());
+                        change = write_row(tx, id, &previous, &mut row, change)?;
+                        end_at += 1;
+                    }
+                    if let Some(hook) = hook {
+                        if before.winner() != row.winner() {
+                            hook.changed(tx, before.winner(), row.winner())?;
+                        }
+                    }
+                    rows += 1;
+                    if end_at == self.versions.len() || budget.full(rows) {
+                        break;
+                    }
+                }
+                if change != before_change {
+                    records::save_change(tx, change)?;
+                }
+                if let Some(hook) = hook {
+                    hook.finish(tx)?;
+                }
+                if end_at == self.versions.len() {
+                    apply(
+                        tx,
+                        None,
+                        end.take().expect("only the last chunk closes the envelope"),
+                    )?;
+                }
+                Ok(Chunk::Projected(end_at))
+            })?;
+            match next {
+                Chunk::Retry => return Err(Unavailable),
+                Chunk::Settled => continue,
+                Chunk::Projected(end_at) => {
+                    #[cfg(test)]
+                    store.incoming_sizes.borrow_mut().push(end_at - offset);
+                    offset = end_at;
+                    if let Some(hook) = hook {
+                        hook.committed(&store.db);
+                    }
+                    #[cfg(test)]
+                    if let Some(left) = store.stop_after_chunks.get() {
+                        store.stop_after_chunks.set(left.checked_sub(1));
+                        if left <= 1 && offset < self.versions.len() {
+                            store.stop_after_chunks.set(None);
+                            return Err(Unavailable);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

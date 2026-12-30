@@ -228,6 +228,61 @@ impl Batch {
 }
 
 impl WinnerHook for TableProjection {
+    fn validate(&self, version: &Version) -> rusqlite::Result<()> {
+        let Content::Body { fields } = version.content() else {
+            return Ok(());
+        };
+        let text = |keys: &[&str]| {
+            keys.iter()
+                .all(|key| fields.get(*key).is_some_and(Value::is_string))
+        };
+        let integer = |keys: &[&str]| {
+            keys.iter()
+                .all(|key| fields.get(*key).and_then(Value::as_i64).is_some())
+        };
+        let member = |key, choices: &[&str], nullable| match fields.get(key) {
+            None => true,
+            Some(Value::Null) => nullable,
+            Some(value) => value.as_str().is_some_and(|value| choices.contains(&value)),
+        };
+        let switch = |key, nullable| match fields.get(key) {
+            None => true,
+            Some(Value::Null) => nullable,
+            Some(value) => value.is_boolean() || matches!(value.as_i64(), Some(0 | 1)),
+        };
+        let valid = match fields.get("row_kind").and_then(Value::as_str) {
+            Some("memory") => {
+                text(&[
+                    "level",
+                    "owner_id",
+                    "category",
+                    "origin_category",
+                    "content",
+                    "normalized_hash",
+                ]) && integer(&["first_seen_at", "created_at"])
+                    && member("level", &["global", "workspace", "project", "agent"], false)
+                    && member("authority", &["learned", "policy"], false)
+                    && member("epistemic", &["confirmed", "claimed"], true)
+                    && switch("sensitive", false)
+                    && switch("safety_critical", true)
+                    && ["scope", "shareable", "mural_cue_rejection_count"]
+                        .iter()
+                        .all(|key| fields.get(*key).is_none_or(|value| !value.is_null()))
+            }
+            Some("observation") => text(&["content"]) && integer(&["created_at"]),
+            Some("primer") => {
+                text(&["project_path", "question", "answer"]) && integer(&["created_at"])
+            }
+            // A newer row kind is not projected, but can still be relayed.
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::InvalidQuery)
+        }
+    }
+
     fn begin(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         *self.batch() = Batch::default();
         tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;

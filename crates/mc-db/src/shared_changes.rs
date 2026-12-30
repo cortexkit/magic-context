@@ -1,5 +1,7 @@
 //! Plain SQLite notes, written in the same transaction as the local edit.
 
+use std::time::{Duration, Instant};
+
 use rusqlite::{params, Connection, Transaction};
 
 use crate::context_migrations::replica_schema::{
@@ -17,6 +19,40 @@ mod tests;
 pub use body::{build_body, may_leave, ProjectEligibility};
 pub use settle::settle;
 pub(crate) use settle::{has_notes, settle_with_policy};
+
+pub(crate) const BATCH_ROWS: usize = 200;
+
+pub(crate) struct BatchBudget {
+    start: Instant,
+    #[cfg(test)]
+    rows: Option<usize>,
+}
+
+impl BatchBudget {
+    pub(crate) fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            #[cfg(test)]
+            rows: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rows(mut self, rows: Option<usize>) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    pub(crate) fn full(&self, rows: usize) -> bool {
+        #[cfg(test)]
+        if let Some(limit) = self.rows {
+            return rows >= limit;
+        }
+        // Leave time for fact derivation and history, which need to see the
+        // whole chunk. Even on a slow disk, let at least one row make progress.
+        rows >= BATCH_ROWS || (rows > 0 && self.start.elapsed() >= Duration::from_millis(40))
+    }
+}
 
 /// Start capturing edits. Migration alone must not enable capture.
 pub fn install(tx: &Transaction<'_>) -> rusqlite::Result<()> {

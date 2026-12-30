@@ -19,7 +19,9 @@ use crate::{
 
 use super::*;
 
+mod chunks;
 mod generated;
+mod person;
 
 struct Computer {
     store: SqliteStore,
@@ -42,11 +44,9 @@ impl Computer {
             install(&tx).unwrap();
             tx.commit().unwrap();
         });
-        Self {
-            store: store(db.clone(), computer),
-            db,
-            dir,
-        }
+        let store = store(db.clone(), computer);
+        store.set_batch_rows(200);
+        Self { store, db, dir }
     }
 
     fn project_store(&self) -> impl FnOnce(&str) -> SqliteStore + '_ {

@@ -1,5 +1,6 @@
 //! SQLite implementation of the small hub's local store.
 
+mod incoming;
 mod log;
 mod projection;
 pub(crate) mod records;
@@ -8,18 +9,16 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use mc_share::{
-    store::{
-        CarriedTotals, Credit, MailboxLog, RememberedMessage, State, Store, Unavailable, Update,
-    },
+    store::{CarriedTotals, MailboxLog, RememberedMessage, State, Store, Unavailable, Update},
     Entropy, Rank, Version,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::context_db::{ContextDb, WriteBegin, WriteBeginError};
-use crate::shared_changes::{self, ProjectEligibility};
+use crate::shared_changes::{self, BatchBudget, ProjectEligibility};
 
 use self::records::{
     carried, get_row, remember_carried, save_state, settle, state_and_change, write_row,
@@ -30,12 +29,18 @@ pub(crate) use projection::hide_target;
 pub use projection::TableProjection;
 
 /// Projection of changed winners into local tables. Each id whose visible
-/// winner differs gets one call, from its pre-transaction winner to its final
-/// winner (including a private overlay). Calls run in id order after all rows
-/// have been written, followed by `finish`. A refusal rolls back the update
-/// and all changes the hook made through the supplied transaction.
+/// winner differs gets one call per committed chunk, from the winner before
+/// that chunk to its final winner (including a private overlay). Calls run in
+/// id order, after that id's version is stored; later ids may not exist yet.
+/// A refusal rolls back this chunk, not earlier chunks. The stream cursor and
+/// completed-envelope bookkeeping advance only when the last chunk commits.
 pub trait WinnerHook: Send + Sync {
-    /// Begin projection after all version and cursor writes in this batch.
+    /// Validate a body's structure before the first projected chunk commits.
+    fn validate(&self, _version: &Version) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    /// Begin projection before writing the first version in this chunk.
     fn begin(&self, _tx: &Transaction<'_>) -> rusqlite::Result<()> {
         Ok(())
     }
@@ -55,7 +60,7 @@ pub trait WinnerHook: Send + Sync {
         Ok(())
     }
 
-    /// Dispatch reload hints only after projection and cursor progress commit.
+    /// Dispatch reload hints after a chunk commits, even before cursor progress.
     fn committed(&self, _db: &ContextDb) {}
 }
 
@@ -72,6 +77,12 @@ pub struct SqliteStore {
     maximum_write: std::cell::Cell<Option<WriteSample>>,
     #[cfg(test)]
     timed_reads: std::cell::Cell<Option<std::time::Duration>>,
+    #[cfg(test)]
+    batch_rows: std::cell::Cell<Option<usize>>,
+    #[cfg(test)]
+    stop_after_chunks: std::cell::Cell<Option<usize>>,
+    #[cfg(test)]
+    incoming_sizes: std::cell::RefCell<Vec<usize>>,
 }
 
 #[cfg(test)]
@@ -94,6 +105,12 @@ impl SqliteStore {
             maximum_write: Default::default(),
             #[cfg(test)]
             timed_reads: Default::default(),
+            #[cfg(test)]
+            batch_rows: Default::default(),
+            #[cfg(test)]
+            stop_after_chunks: Default::default(),
+            #[cfg(test)]
+            incoming_sizes: Default::default(),
         }
     }
 
@@ -116,10 +133,32 @@ impl SqliteStore {
 
     /// Drain one short batch of transactionally captured local edits.
     pub fn settle_local(&self, count: usize) -> Result<usize, Unavailable> {
-        self.write(|tx| self.settle_tx(tx, count))
+        self.write(|tx| self.settle_tx(tx, count, &self.batch_budget()))
     }
 
-    fn settle_tx(&self, tx: &Transaction<'_>, count: usize) -> rusqlite::Result<usize> {
+    fn batch_budget(&self) -> BatchBudget {
+        let budget = BatchBudget::start();
+        #[cfg(test)]
+        let budget = budget.with_rows(self.batch_rows.get());
+        budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_batch_rows(&self, rows: usize) {
+        self.batch_rows.set(Some(rows.max(1)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_after_chunks(&self, chunks: usize) {
+        self.stop_after_chunks.set(Some(chunks));
+    }
+
+    fn settle_tx(
+        &self,
+        tx: &Transaction<'_>,
+        count: usize,
+        budget: &BatchBudget,
+    ) -> rusqlite::Result<usize> {
         shared_changes::settle_with_policy(
             tx,
             crate::memory_writes::now_ms(),
@@ -135,6 +174,7 @@ impl SqliteStore {
             },
             count.min(200),
             self.fleet.as_deref(),
+            budget,
         )
     }
 
@@ -237,6 +277,16 @@ impl SqliteStore {
             }
             Ok(value)
         })
+    }
+
+    fn open_reader(&mut self) -> Result<(), Unavailable> {
+        if self.reader.is_none() {
+            self.reader = Some(ContextDb::diagnostics_reader(&self.db.path).map_err(|reason| {
+                tracing::warn!(%reason, "ck-mc: shared memories: could not open the snapshot reader");
+                Unavailable
+            })?);
+        }
+        Ok(())
     }
 }
 
@@ -425,21 +475,20 @@ impl Store for SqliteStore {
         if self.read(shared_changes::has_notes)? {
             self.settle_local(200)?;
         }
-        if self.reader.is_none() {
-            self.reader = Some(ContextDb::diagnostics_reader(&self.db.path).map_err(|reason| {
-                tracing::warn!(%reason, "ck-mc: shared memories: could not open the snapshot reader");
-                Unavailable
-            })?);
-        }
+        self.open_reader()?;
         SqliteSnapshot::new(
             self.reader.as_mut().expect("reader initialized"),
             self.fleet.as_deref(),
         )
     }
 
-    fn apply(&mut self, update: Update) -> Result<(), Unavailable> {
+    fn apply(&mut self, mut update: Update) -> Result<(), Unavailable> {
+        if let Some(incoming) = incoming::Incoming::take(&mut update) {
+            self.open_reader()?;
+            return incoming.run(self, self.hook.as_deref(), update);
+        }
         let applied = self.write(|tx| {
-            self.settle_tx(tx, 200)?;
+            self.settle_tx(tx, 200, &self.batch_budget())?;
             if shared_changes::has_notes(tx)? {
                 // Commit the bounded settling batch, but do not compare a
                 // remote version before all preceding local edits are known.
@@ -499,37 +548,6 @@ fn ids(
         .collect()
 }
 
-type WinnerChanges = BTreeMap<String, (Option<Version>, Option<Version>)>;
-
-fn merge(
-    tx: &Transaction<'_>,
-    mut winners: Option<&mut WinnerChanges>,
-    source: Option<Credit>,
-    versions: Vec<Version>,
-    carried: impl IntoIterator<Item = RememberedMessage>,
-    mut change: u64,
-) -> rusqlite::Result<u64> {
-    for version in versions {
-        let id = version.id().to_owned();
-        let before = get_row(tx, &id)?;
-        let mut row = before.clone();
-        row.merge(version, source.clone());
-        change = write_row(tx, &id, &before, &mut row, change)?;
-        if let Some(changes) = &mut winners {
-            if before.winner() != row.winner() {
-                let (_, final_winner) = changes
-                    .entry(id)
-                    .or_insert_with(|| (before.winner().cloned(), None));
-                *final_winner = row.winner().cloned();
-            }
-        }
-    }
-    for entry in carried {
-        remember_carried(tx, entry)?;
-    }
-    Ok(change)
-}
-
 fn reconcile(
     conn: &Connection,
     table: &str,
@@ -556,7 +574,6 @@ fn apply(
     hook: Option<&dyn WinnerHook>,
     update: Update,
 ) -> rusqlite::Result<()> {
-    let mut winners = hook.map(|_| WinnerChanges::new());
     let mut placement = None;
     match update {
         Update::State(state) => save_state(tx, &state, state_and_change(tx)?.1)?,
@@ -573,36 +590,34 @@ fn apply(
             carried,
             broken,
         } => {
+            debug_assert!(
+                versions.is_empty(),
+                "the chunk runner owns incoming versions"
+            );
             let (mut state, change) = state_and_change(tx)?;
-            if carried.is_none() {
+            if let Some(entry) = carried {
+                remember_carried(tx, entry)?;
+            } else {
                 tx.prepare_cached(
                     "UPDATE shared_carried SET opened = 1,
                          credit_number = CASE WHEN credit_file IS NULL THEN ?2 END WHERE digest = ?1",
                 )?.execute(params![digest, ordered(position.number)])?;
                 settle(tx, &digest)?;
             }
-            let change = merge(
-                tx,
-                winners.as_mut(),
-                Some(Credit::Message(position.number)),
-                versions,
-                carried,
-                change,
-            )?;
             log::insert(tx, position.number, entry)?;
             state.position = position;
             state.broken_message |= broken;
             save_state(tx, &state, change)?;
         }
         Update::Merge {
-            source,
-            versions,
-            carried,
+            versions, carried, ..
         } => {
-            let (_, change) = state_and_change(tx)?;
-            let next = merge(tx, winners.as_mut(), source, versions, carried, change)?;
-            if next != change {
-                records::save_change(tx, next)?;
+            debug_assert!(
+                versions.is_empty(),
+                "the chunk runner owns incoming versions"
+            );
+            for entry in carried {
+                remember_carried(tx, entry)?;
             }
         }
         Update::Reconcile {
@@ -653,11 +668,8 @@ fn apply(
             }
         }
     }
-    if let Some((hook, changes)) = hook.zip(winners) {
+    if let Some(hook) = hook {
         hook.begin(tx)?;
-        for (_, (old, new)) in changes {
-            hook.changed(tx, old.as_ref(), new.as_ref())?;
-        }
         if let Some(version) = &placement {
             hook.placement_changed(tx, version)?;
         }

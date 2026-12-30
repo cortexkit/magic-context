@@ -63,9 +63,23 @@ fn measure_shared_memory_projection() {
         tx.execute("UPDATE memories SET importance = 62 WHERE id <= 200", []).unwrap();
         tx.commit().unwrap();
     });
+    let settle = |store: &SqliteStore, count| {
+        let mut batches = Vec::new();
+        let mut left = count;
+        while left > 0 {
+            let rows = store.settle_local(left).unwrap();
+            assert_ne!(rows, 0);
+            left -= rows;
+            batches.push(rows);
+        }
+        batches
+    };
     store.maximum_write.set(Some(WriteSample::default()));
-    assert_eq!(store.settle_local(200).unwrap(), 200);
-    println!("settling 200: {}", max_write(&store));
+    let sizes = settle(&store, 200);
+    println!(
+        "settling 200: {}; rows per batch {sizes:?}",
+        max_write(&store)
+    );
     let versions = store
         .pending(200)
         .unwrap()
@@ -98,7 +112,11 @@ fn measure_shared_memory_projection() {
             carried: vec![],
         })
         .unwrap();
-    println!("applying 200 winners: {}", max_write(&store));
+    println!(
+        "applying 200 winners: {}; rows per batch {:?}",
+        max_write(&store),
+        store.incoming_sizes.borrow()
+    );
     store.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
         crate::replica_writer::name_writer(&tx, "dreamer", Some(10), &[("dreamer.p".into(), 22)])
@@ -110,11 +128,9 @@ fn measure_shared_memory_projection() {
     });
     let start = Instant::now();
     store.maximum_write.set(Some(WriteSample::default()));
-    for _ in 0..10 {
-        assert_eq!(store.settle_local(200).unwrap(), 200);
-    }
+    let sizes = settle(&store, 2000);
     println!(
-        "first settlement after 2k nightly edits: ten transactions over {:?}; max lock {}",
+        "first settlement after 2k nightly edits: {:?}; max lock {}; rows per batch {sizes:?}",
         start.elapsed(),
         max_write(&store)
     );

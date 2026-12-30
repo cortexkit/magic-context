@@ -354,10 +354,12 @@ async fn load_file(
         };
         match wire::open_part(seal, file, index, &bytes).await {
             Ok(part) => {
-                for batch in part.versions.chunks(BATCH) {
+                // The store validates the whole part before projecting its
+                // first chunk, even when it needs multiple write transactions.
+                if !part.versions.is_empty() {
                     store.apply(Update::Merge {
                         source: source.clone(),
-                        versions: batch.to_vec(),
+                        versions: part.versions,
                         carried: Vec::new(),
                     })?;
                 }

@@ -44,21 +44,22 @@ pub(super) fn opaque(number: u64, bytes: Vec<u8>) -> RememberedMessage {
 #[test]
 fn a_damaged_row_cannot_advance_the_cursor_or_save_earlier_rows() {
     for sql in [
-        "UPDATE shared_rows SET shared_rank = ?1 WHERE id = 'damaged'",
-        "UPDATE shared_rows SET shared_body = CAST(?1 || substr(shared_body, 9) AS BLOB) WHERE id = 'damaged'",
+        "UPDATE shared_rows SET shared_rank = ?1 WHERE id = 'z-damaged'",
+        "UPDATE shared_rows SET shared_body = CAST(?1 || substr(shared_body, 9) AS BLOB) WHERE id = 'z-damaged'",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = fresh(&database(&dir));
-        store.apply(mail(1, "first", vec![version("damaged", 1)], None)).unwrap();
+        let mut store = hook_store(&database(&dir)).with_winner_hook(Project { refuse: None, refuse_finish: false });
+        store.set_batch_rows(1);
+        store.apply(mail(1, "first", vec![version("z-damaged", 1)], None)).unwrap();
         store.db.with_connection(|conn| {
-            let bad_rank = version("damaged", 99).rank().to_sortable();
+            let bad_rank = version("z-damaged", 99).rank().to_sortable();
             let bad_size = 1000_u64.to_be_bytes();
             let value: &[u8] = if sql.contains("SET shared_rank") { &bad_rank } else { &bad_size };
             assert_eq!(conn.execute(sql, [value]).unwrap(), 1);
         });
-        assert_eq!(store.apply(mail(2, "second", vec![version("healthy", 2), version("damaged", 2)], None)), Err(Unavailable));
+        assert_eq!(store.apply(mail(2, "second", vec![version("healthy", 2), version("z-damaged", 2)], None)), Err(Unavailable));
         assert_eq!(store.state().unwrap().position.number, 1);
-        assert_eq!(store.row_ids(None, 10).unwrap(), ["damaged"]);
+        assert_eq!(store.row_ids(None, 10).unwrap(), ["z-damaged"]);
         assert!(!store.opened("second").unwrap());
     }
 }
@@ -393,6 +394,44 @@ fn hook_refusal_rolls_back_rows_metadata_and_projection_at_either_boundary() {
 }
 
 #[test]
+fn refusal_in_the_second_chunk_keeps_the_first_but_not_the_receipt_or_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database(&dir);
+    let mut store = hook_store(&path).with_winner_hook(Project {
+        refuse: Some("second"),
+        refuse_finish: false,
+    });
+    store.set_batch_rows(1);
+    let update = mail(
+        1,
+        "receipt",
+        vec![version("first", 1), version("second", 2)],
+        None,
+    );
+    assert_eq!(store.apply(update.clone()), Err(Unavailable));
+    assert_eq!(store.row_ids(None, 10).unwrap(), ["first"]);
+    assert_eq!(store.state().unwrap().position.number, 0);
+    assert!(!store.opened("receipt").unwrap());
+    assert_eq!(store.mailbox_log(0, 0, 0).unwrap(), MailboxLog::default());
+    drop(store);
+
+    let mut store = open(&path).with_winner_hook(Project {
+        refuse: None,
+        refuse_finish: false,
+    });
+    store.set_batch_rows(1);
+    store.apply(update).unwrap();
+    assert_eq!(store.row_ids(None, 10).unwrap(), ["first", "second"]);
+    assert_eq!(store.state().unwrap().position.number, 1);
+    assert!(store.opened("receipt").unwrap());
+    let ids = hook_events(&store)
+        .into_iter()
+        .map(|event| event.0)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["first", "finished", "finished", "second", "finished"]);
+}
+
+#[test]
 fn winner_hook_skips_local_edits_and_incoming_credit_or_hidden_changes() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = hook_store(&database(&dir)).with_winner_hook(Project {
@@ -423,7 +462,7 @@ fn winner_hook_skips_local_edits_and_incoming_credit_or_hidden_changes() {
 }
 
 #[test]
-fn winner_hook_sees_only_final_winners_after_all_rows_in_id_order() {
+fn winner_hook_sees_the_final_winner_of_its_id_and_earlier_ids_in_order() {
     struct FinalRows(Project);
 
     impl WinnerHook for FinalRows {
@@ -433,7 +472,8 @@ fn winner_hook_sees_only_final_winners_after_all_rows_in_id_order() {
             old: Option<&Version>,
             new: Option<&Version>,
         ) -> rusqlite::Result<()> {
-            assert_eq!(get_row(tx, "z")?.winner(), Some(&version("z", 4)));
+            let z = version("z", 4);
+            assert_eq!(get_row(tx, "z")?.winner(), new.filter(|v| v.id() == z.id()));
             assert_eq!(get_row(tx, "row")?.winner(), Some(&version("row", 3)));
             self.0.changed(tx, old, new)
         }

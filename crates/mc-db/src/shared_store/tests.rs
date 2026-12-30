@@ -1,7 +1,7 @@
 use std::{cell::OnceCell, collections::BTreeMap, fs, path::Path};
 
 use mc_share::{
-    store::{MemoryStore, Row, SnapshotReader},
+    store::{Credit, MemoryStore, Row, SnapshotReader},
     test_support::{run_generated, run_generated_mixed, ModelStore},
 };
 use tempfile::TempDir;

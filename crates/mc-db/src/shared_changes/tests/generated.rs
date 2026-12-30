@@ -74,6 +74,9 @@ fn tick(
     keys: &Keys,
     rt: &mut SimTime,
 ) -> Activity {
+    nodes[index]
+        .store
+        .set_batch_rows(1 + (rt.random() % 4) as usize);
     nodes[index].store.settle_local(200).unwrap();
     let mut step = std::pin::pin!(engines[index].step(hub, &mut nodes[index].store, keys, rt));
     match std::future::Future::poll(
@@ -300,14 +303,13 @@ fn run(seed: u64) {
     }
 }
 
-#[test]
-fn generated_real_writers_converge() {
+fn run_all(count: u64, lanes: u64) {
     // Each run owns its SQLite files and simulated mailbox, so the runs
     // can use several cores without relaxing the CI time budget.
     std::thread::scope(|scope| {
-        for lane in 0..4 {
+        for lane in 0..lanes {
             scope.spawn(move || {
-                for seed in (lane..200).step_by(4) {
+                for seed in (lane..count).step_by(lanes as usize) {
                     run(seed);
                 }
             });
@@ -316,9 +318,12 @@ fn generated_real_writers_converge() {
 }
 
 #[test]
+fn generated_real_writers_converge() {
+    run_all(200, 4);
+}
+
+#[test]
 #[ignore = "manual long real-table schedule"]
 fn long_generated_real_writers_converge() {
-    for seed in 0..10_000 {
-        run(seed);
-    }
+    run_all(10_000, 8);
 }
