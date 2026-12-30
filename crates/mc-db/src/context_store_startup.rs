@@ -252,7 +252,10 @@ mod tests {
         let before = fs::read(&old).unwrap();
 
         let error = open(&new).err().expect("an alias is not a split store");
-        assert!(error.contains("resolve to the same file"), "{error}");
+        assert!(
+            error.to_string().contains("resolve to the same file"),
+            "{error}"
+        );
         assert_eq!(fs::read(&old).unwrap(), before);
         assert!(!sidecar(&new, "-wal").exists());
     }
