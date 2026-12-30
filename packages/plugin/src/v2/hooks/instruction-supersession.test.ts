@@ -1,7 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
+import { getStrippedPlaceholderIds } from "../../features/magic-context/storage-meta-persisted";
 import * as replayDocument from "../../features/magic-context/storage-replay-document";
 import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
-import { insertTag, markTagDropped } from "../../features/magic-context/storage-tags";
+import {
+    getTagNumberByMessageId,
+    insertTag,
+    markTagDropped,
+} from "../../features/magic-context/storage-tags";
 import { setCtxReduceRegisteredGlobally } from "../../hooks/magic-context/ctx-reduce-availability";
 import * as lkgRecoveryPrefix from "../../hooks/magic-context/lkg-recovery-prefix";
 import { estimateTokens } from "../../hooks/magic-context/read-session-formatting";
@@ -12,9 +17,12 @@ import { NativeFoldReplay } from "../fold/native-replay";
 import { addCodeModeEntries, replaceCodeModeCatalog } from "./__tests__/code-mode-catalog.fixture";
 import {
     capturedLastGoodDigest,
+    drainLastGoodSaves,
+    durableLastGoodDigest,
     installBusyAdmission,
     oc2ContextFixture,
 } from "./__tests__/oc2-context.fixture";
+import * as payload from "./payload";
 import type { SessionContext } from "./types";
 
 const options = { area: "issue-879", instructions: false, temporal: false, cacheTtl: "never" };
@@ -97,6 +105,94 @@ test("OpenCode 2.7 replays legacy instruction bytes, then cleans them on a model
         await f.cleanup();
     }
 });
+
+test("an older host's omitted plugin instructions stay out of a signed prefix through restart until a rebuild", async () => {
+    const f = await oc2ContextFixture(29881, {
+        ...options,
+        appVersion: "2.0.22",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+    });
+    const texts = ["[dropped]", "<system-reminder>Background task finished.</system-reminder>"];
+    const ids = texts.map((_, index) => `${f.rows[0]!.id}_sysrow${index}`);
+    const signedID = f.rows[1]!.id;
+    const draftWithRows = (thinking: boolean) => (draft: SessionContext) => {
+        setCtxReduceRegisteredGlobally(true);
+        draft.tools.ctx_reduce = { description: "Reduce context", input: { type: "object" } };
+        draft.messages.splice(
+            draft.messages.findIndex((message) => message.id === f.rows[0]!.id) + 1,
+            0,
+            ...texts.map((text, index) => ({
+                id: ids[index],
+                role: "system",
+                content: [{ type: "text", text }],
+            })),
+        );
+        if (thinking)
+            draft.messages
+                .find((message) => message.id === signedID)!
+                .content.unshift({
+                    type: "reasoning",
+                    text: "Thinking produced after the two instructions were omitted",
+                    native: { anthropic: { signature: "signed-without-plugin-rows" } },
+                });
+    };
+    // Magic Context 0.49.182 used the host ID as the conversation ID. Let the
+    // tagger, sentinel code and last-good capture write their usual stored state.
+    const adaptCurrent = payload.adaptPayload;
+    const oldAdapter = spyOn(payload, "adaptPayload").mockImplementation((...args) => {
+        const adapted = adaptCurrent(...args);
+        for (const { info } of adapted.messages) {
+            if (!info.hostSystemID || !ids.includes(info.hostSystemID)) continue;
+            info.id = info.hostSystemID;
+            delete info.hostSystemID;
+        }
+        return adapted;
+    });
+    try {
+        // The reminder must be far enough back that the old heuristic would
+        // omit it even if it had not already been marked as dropped.
+        for (let turn = 0; turn < 12; turn += 1) {
+            f.respond();
+            f.user(`Continue with turn ${turn}`, 1000);
+        }
+        const original = await f.pass(draftWithRows(false));
+        expect(instructionTexts(original)).toEqual([]);
+        expect(original.logs.filter((line) => line.includes("v2 payload: left out"))).toEqual([
+            expect.stringContaining("left out 2 emptied messages"),
+        ]);
+        expect([...getStrippedPlaceholderIds(f.db, f.session)].sort()).toEqual([...ids].sort());
+        for (const id of ids)
+            expect(getTagNumberByMessageId(f.db, f.session, `${id}:p0`)).not.toBeNull();
+        const signed = await f.pass(draftWithRows(true));
+        expect(instructionTexts(signed)).toEqual([]);
+        expect(signed.bytes).toContain("signed-without-plugin-rows");
+        await drainLastGoodSaves();
+        expect(durableLastGoodDigest(f)).toBe(capturedLastGoodDigest(f));
+
+        oldAdapter.mockRestore();
+        await f.restart();
+        const ordinary = await f.pass(draftWithRows(true));
+        expect(ordinary.bytes).toBe(signed.bytes);
+        expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
+        await f.restart();
+        expect((await f.pass(draftWithRows(true))).bytes).toBe(signed.bytes);
+        expect(readReplayEnvelope(f.db, f.session).servedShapeRepair).toBeUndefined();
+
+        f.setSystem("The active project instructions changed independently of the plugin update.");
+        const rebuilt = await f.pass(draftWithRows(true));
+        expect(instructionTexts(rebuilt)).toEqual(texts);
+        expect(rebuilt.bytes).not.toContain("signed-without-plugin-rows");
+        expect(Object.keys(readReplayEnvelope(f.db, f.session).servedShapeRepair ?? {})).toEqual(
+            ids.map((id) => `${HOST_SYSTEM_REPAIR}${id}`),
+        );
+        await f.restart();
+        expect((await f.pass(draftWithRows(true))).bytes).toBe(rebuilt.bytes);
+    } finally {
+        oldAdapter.mockRestore();
+        await f.cleanup();
+    }
+}, 60000);
 
 test("a retired catalog remains omitted byte-for-byte on a busy request replay", async () => {
     const f = await oc2ContextFixture(29879, options);

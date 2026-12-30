@@ -6,6 +6,7 @@ import { OpenCode } from "@opencode/client";
 import { type RpcPortFileRecord, rpcPortDir } from "../../../plugin/src/shared/rpc-utils";
 import {
 	anthropicViolation,
+	blocks,
 	emptyTextBlock,
 	type WireMessage,
 } from "../../src/anthropic-request-validator";
@@ -13,7 +14,6 @@ import type { MockResponse } from "../../src/mock-provider/server";
 import { createE2ETempDir } from "../../src/temp-dir";
 import {
 	isolation,
-	readPluginLog,
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
@@ -27,15 +27,11 @@ import {
  * answered every request from then on with HTTP 400 `text content blocks must
  * be non-empty`.
  *
- * A plugin listed ahead of Magic Context puts a `system` row into the draft,
- * the way another user plugin does. One session's row is only a drop marker
- * (`[dropped]`); the other's is a `<system-reminder>`, which Magic Context's
- * heuristic cleanup replaces with a drop marker. A message that holds nothing
- * but drop markers is then "neutralized" (its content replaced as a whole) on
- * the first pass that is allowed to change already-sent bytes (a rebuilding
- * pass; the first pass of a session is one). Every later pass repeats that
- * saved decision, so the request prefix stays the same. The second session
- * also gets a `/ctx-flush` call, which makes its next pass a rebuilding pass;
+ * A plugin listed ahead of Magic Context puts a `system` row into the draft.
+ * One session's row looks like a drop marker (`[dropped]`); the other's is a
+ * `<system-reminder>`. Both are instructions, not numbered conversation:
+ * Magic Context leaves each system row whole, even when it rebuilds the request.
+ * The second session also gets a `/ctx-flush` call, which permits a rebuild;
  * there old signed thinking is cleared (`keep_reasoning_tokens: 0`), which
  * replaces thinking parts in assistant messages with empty text parts that the
  * host must drop. The mock answers like Anthropic does: any empty text block,
@@ -145,7 +141,6 @@ test("OpenCode 2 Anthropic requests never carry an empty text block from Magic C
 				.filter((request) => JSON.stringify(request.body).includes(marker))
 				.map((request) => request.body);
 
-		// The marker row is neutralized on the session's first pass.
 		for (let turn = 0; turn < 3; turn += 1) await prompt(markerSession.id, `marker turn ${turn}`);
 
 		// Make the next pass a rebuilding pass (one allowed to change sent bytes)
@@ -186,19 +181,24 @@ test("OpenCode 2 Anthropic requests never carry an empty text block from Magic C
 		const reminderWires = wires("reminder turn");
 		expect(markerWires).toHaveLength(3);
 		expect(reminderWires).toHaveLength(TURNS_BEFORE_FLUSH + 3);
-		// The injected system rows are absent from every request: not sent as an
-		// empty system message, nor wrapped into a user turn as <system-update> text.
-		for (const body of [...markerWires, ...reminderWires]) {
-			expect(JSON.stringify(body)).not.toContain("bg_42");
-			expect((body.messages as WireMessage[]).some((message) => message.role === "system")).toBe(false);
+		for (const [series, text] of [
+			[markerWires, MARKER_ROW],
+			[reminderWires, REMINDER_ROW],
+		] as const) {
+			for (const body of series) {
+				const messages = body.messages as WireMessage[];
+				const systemRows = messages.filter((message) => message.role === "system");
+				expect(systemRows).toHaveLength(1);
+				expect(blocks(systemRows[0]).map(({ type, text }) => ({ type, text }))).toEqual([
+					{ type: "text", text },
+				]);
+			}
 		}
 		const beforeFlush = reminderWires.slice(0, TURNS_BEFORE_FLUSH);
 		const afterFlush = reminderWires.slice(TURNS_BEFORE_FLUSH);
 		// Within each series every request repeats the previous one byte for byte
 		// and adds the new turn. Only the host's tail cache breakpoint moves: OpenCode
-		// 2's cache policy (packages/ai cache-policy.ts, `messages: { tail: 1 }`)
-		// marks the last text block of the last message, and with the system row
-		// gone that is a real block instead of the empty one.
+		// 2's cache policy marks the last text block of the last message.
 		for (const series of [markerWires, beforeFlush, afterFlush]) {
 			for (let index = 1; index < series.length; index += 1) {
 				const previous = series[index - 1]!.messages as WireMessage[];
@@ -211,23 +211,21 @@ test("OpenCode 2 Anthropic requests never carry an empty text block from Magic C
 				expect(blocks.findLast((block) => block.type === "text")?.cache_control).toBeDefined();
 			}
 		}
-		// Leaving the emptied row out changes the request shape once; the plugin
-		// log records that once per session.
-		const recorded = async (sessionID: string) => {
-			const deadline = Date.now() + 15_000;
-			for (;;) {
-				const lines = readPluginLog(host.env)
-					.split("\n")
-					.filter((line) => line.includes(`[${sessionID}]`) && line.includes("v2 payload: left out"));
-				if (lines.length > 0 || Date.now() > deadline) return lines;
-				await Bun.sleep(100);
-			}
-		};
-		for (const sessionID of [markerSession.id, reminderSession.id]) {
-			const lines = await recorded(sessionID);
-			expect(lines).toHaveLength(1);
-			expect(lines[0]).toContain("left out 1 emptied messages");
-		}
+		// The flush may clear signed thinking, but not change the remaining prefix.
+		const withoutThinking = (messages: WireMessage[]) =>
+			messages.map((message) =>
+				message.role === "assistant" && Array.isArray(message.content)
+					? {
+						...message,
+						content: blocks(message).filter(({ type }) => type !== "thinking" && type !== "redacted_thinking"),
+					}
+					: message,
+			);
+		const previous = beforeFlush.at(-1)!.messages as WireMessage[];
+		const current = afterFlush[0]!.messages as WireMessage[];
+		expect(stripCache(withoutThinking(current.slice(0, previous.length)))).toBe(
+			stripCache(withoutThinking(previous)),
+		);
 	} catch (error) {
 		console.error(violations, host.stderr().slice(-4000));
 		throw error;

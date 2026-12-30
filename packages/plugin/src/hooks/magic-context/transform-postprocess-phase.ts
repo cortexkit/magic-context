@@ -4826,9 +4826,16 @@ export async function runPostTransformPhase(
         // Step 2: Detect — only on cache-busting passes, find NEW eligible messages
         // and persist their IDs so future defer passes can replay.
         if (isCacheBustingPass) {
+            // V2 projects all system messages without a conversation ID. Even a
+            // literal drop marker or reminder in one is an instruction, not a
+            // placeholder. Only a previously saved omission can hide that row.
+            const canNeutralize = (message: MessageLike) =>
+                !args.opencode2 || message.info.role !== "system" || message.info.id !== undefined;
             const droppedResult = stripDroppedPlaceholderMessages(
                 args.messages.filter(
-                    (message) => !servedShapeRepair.messageIDs.has(message.info.id ?? ""),
+                    (message) =>
+                        canNeutralize(message) &&
+                        !servedShapeRepair.messageIDs.has(message.info.id ?? ""),
                 ),
                 args.resolvedProviderID,
                 recordFirstApplicationAt,
@@ -4838,12 +4845,14 @@ export async function runPostTransformPhase(
                 args.messages.length - SYSTEM_INJECTION_ACTIONABLE_TAIL_MESSAGES,
             );
             const systemInjectedResult = stripSystemInjectedMessages(
-                args.messages,
+                args.messages.slice(0, protectedTailStart).filter(canNeutralize),
                 protectedTailStart,
                 args.resolvedProviderID,
                 recordFirstApplicationAt,
             );
-            const hiddenMessages = args.hiddenMessagesAtCompactionSeam ?? [];
+            const hiddenMessages = (args.hiddenMessagesAtCompactionSeam ?? []).filter(
+                canNeutralize,
+            );
             const hiddenDroppedResult = stripDroppedPlaceholderMessages(
                 hiddenMessages,
                 args.resolvedProviderID,
