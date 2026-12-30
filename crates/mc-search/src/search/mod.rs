@@ -629,7 +629,7 @@ fn format_results(
                 } else {
                     format!("\n\n{remarks}")
                 };
-                format!("No hidden results found for \"{query}\".{details}{notices}{history}")
+                format!("No hidden results found for \"{query}\".{history}{details}{notices}")
             };
             let page = render(query);
             let page = if (unreadable.is_some() || !history.is_empty())

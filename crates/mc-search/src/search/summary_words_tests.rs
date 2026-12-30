@@ -199,6 +199,33 @@ fn the_visible_best_summary_is_named_first_without_changing_real_rank_or_scores(
 }
 
 #[test]
+fn a_match_in_the_visible_history_alone_is_named_before_any_remark() {
+    use mc_db::search_gaps::{self, Gap, Reason};
+
+    let conn = two_summaries(&[]);
+    let lost = Gap {
+        first: 25,
+        through: 25,
+        reason: Reason::Missing,
+    };
+    search_gaps::append(&conn, "main", lost).unwrap();
+    let seen = BTreeMap::new();
+    let mut scope = scope(&seen);
+    scope.visible_summaries = vec![7, 8];
+    let input = json!({"query":"hawthorn", "sources":["message"]});
+    let found = prepare(&conn, &mut Default::default(), &scope, &input, None).unwrap();
+    let reply = super::super::reply(&scope, found);
+    assert!(
+        reply.starts_with("No hidden results found for \"hawthorn\".\n\nAlready in your history above: 1-9 \"Hawthorn\""),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("can't be searched on this computer"),
+        "{reply}"
+    );
+}
+
+#[test]
 fn a_visible_tenth_summary_does_not_get_a_notice_or_displace_any_real_hit() {
     let conn = ContextDb::fresh_in_memory();
     for sequence in 1..=11 {
