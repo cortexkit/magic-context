@@ -627,7 +627,9 @@ test("checkpoint review: oversized generate suffix is refused after a permitted 
             },
             () => {},
         );
-        await expect(generating).rejects.toThrow("Context full");
+        await expect(generating).rejects.toThrow(
+            "Magic Context refused an oversized host checkpoint.",
+        );
     } finally {
         await f.close();
     }
@@ -640,7 +642,9 @@ test("generate refuses an oversized checkpoint without a recent-context block or
         const side = measuredCheckpointDraft(f.draft());
         side.messages[0]!.content[0]!.text =
             `<conversation-checkpoint><summary>${"checkpoint summary ".repeat(40000)}</summary></conversation-checkpoint>`;
-        await expect(f.hooks.get("generate")!(side)).rejects.toThrow("Context full");
+        await expect(f.hooks.get("generate")!(side)).rejects.toThrow(
+            "Magic Context refused an oversized host checkpoint.",
+        );
         expect(
             logs.mock.calls.some(([, message]) => message.includes("arm=checkpoint-over-window")),
         ).toBe(true);
@@ -682,7 +686,9 @@ test("generate refuses an unseeded checkpoint whose local count alone dwarfs the
         const text = `<conversation-checkpoint><summary>${"checkpoint summary ".repeat(40000)}</summary></conversation-checkpoint>`;
         draft.messages[0]!.content[0]!.text = text;
         expect(estimateTokens(text)).toBeGreaterThan(2 * draft.model.limit!.context!);
-        await expect(f.hooks.get("generate")!(draft)).rejects.toThrow("Context full");
+        await expect(f.hooks.get("generate")!(draft)).rejects.toThrow(
+            "Magic Context refused an oversized host checkpoint.",
+        );
     } finally {
         await f.close();
     }

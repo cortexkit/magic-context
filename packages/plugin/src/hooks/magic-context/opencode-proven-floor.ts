@@ -64,12 +64,12 @@ function largestAcceptedInput(sessionId: string, modelKey: string): number {
     });
 }
 
-/** Clamp a legacy latch to accepted measurements, once, before TS or Rust consumes it. */
-export function resolveOpenCodeProvenInputFloor(
+/** Validate a proof without repairing the session that owns it. */
+export function readOpenCodeProvenInputFloor(
     db: ContextDatabase,
     sessionId: string,
     modelKey: string | undefined,
-): number {
+): { tokens: number; legacy?: number } {
     // Geometry is a hot path. Do not fetch the session's cached prompt BLOBs
     // just to validate the much smaller measurement record.
     const row = db
@@ -91,7 +91,7 @@ export function resolveOpenCodeProvenInputFloor(
         !Number.isFinite(stored) ||
         stored <= 0
     )
-        return 0;
+        return { tokens: 0 };
     try {
         const record = JSON.parse(row?.deferred_execute_state ?? "{}")[KEY];
         if (
@@ -99,7 +99,7 @@ export function resolveOpenCodeProvenInputFloor(
             record.modelKey === modelKey &&
             record.tokens === stored
         )
-            return stored;
+            return { tokens: stored };
     } catch {
         /* An unreadable state document proves no measured basis. */
     }
@@ -109,7 +109,21 @@ export function resolveOpenCodeProvenInputFloor(
     } catch {
         // Missing history cannot justify retaining an unverified legacy floor.
     }
-    const repaired = Math.min(stored, measured);
+    return { tokens: Math.min(stored, measured), legacy: stored };
+}
+
+/** Clamp a legacy latch to accepted measurements, once, before TS or Rust consumes it. */
+export function resolveOpenCodeProvenInputFloor(
+    db: ContextDatabase,
+    sessionId: string,
+    modelKey: string | undefined,
+): number {
+    const { tokens: repaired, legacy: stored } = readOpenCodeProvenInputFloor(
+        db,
+        sessionId,
+        modelKey,
+    );
+    if (!modelKey || stored === undefined) return repaired;
     updateSessionMeta(db, sessionId, {
         observedSafeInputTokens: repaired,
         cacheAlertSent: false,
