@@ -409,6 +409,34 @@ fn the_full_check_finds_damage_behind_the_header_of_the_plugins_database() {
 }
 
 #[test]
+fn a_damaged_version_mark_is_damage_and_not_a_newer_version() {
+    for db in [CONTEXT_DB, SESSION_DB] {
+        let f = Fixture::healthy();
+        let conn = crate::retire::metadata::test_guard::open(f.data.join(db)).unwrap();
+        if db == CONTEXT_DB {
+            conn.execute(
+                "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+                [crate::context_db::SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        } else {
+            conn.pragma_update(None, "user_version", crate::store::SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        drop(conn);
+        destroy_page(&f.data.join(db), "cortexkit_schema_needed");
+        let findings = f.findings();
+        expect(&findings, "store.unreadable", Severity::Error);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id().as_str().ends_with("too_new")),
+            "{db}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
     let f = Fixture::healthy();
     let old = f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);

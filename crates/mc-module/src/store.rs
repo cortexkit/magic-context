@@ -453,8 +453,11 @@ pub fn store_needed_version() -> u32 {
         .map_or(8, |migration| migration.step.version)
 }
 
-pub(crate) fn serving_compatibility(conn: &Connection, found: u32) -> Compatibility {
-    schema_compat::compare(
+pub(crate) fn serving_compatibility(
+    conn: &Connection,
+    found: u32,
+) -> rusqlite::Result<Compatibility> {
+    schema_compat::compare_for_start(
         conn,
         schema_compat::SESSIONS,
         i64::from(found),

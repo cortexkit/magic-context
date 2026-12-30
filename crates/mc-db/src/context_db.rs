@@ -689,7 +689,7 @@ pub fn schema_compatibility(conn: &Connection) -> rusqlite::Result<(i64, Compati
     let found = live_schema_version(conn)?;
     Ok((
         found,
-        schema_compat::compare(conn, schema_compat::CONTEXT, found, SCHEMA_VERSION),
+        schema_compat::compare_for_start(conn, schema_compat::CONTEXT, found, SCHEMA_VERSION)?,
     ))
 }
 

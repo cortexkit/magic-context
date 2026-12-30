@@ -115,7 +115,7 @@ pub(super) fn check_with_open(
                 immutable,
                 |mut conn| {
                     let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-                    let status = crate::store::serving_compatibility(&conn, found);
+                    let status = crate::store::serving_compatibility(&conn, found)?;
                     match status {
                         Compatibility::AheadUsable => findings.push(ahead_usable(
                             "store.sessions.ahead_usable",
