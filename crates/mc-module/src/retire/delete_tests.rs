@@ -43,14 +43,15 @@ fn others(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> 
 
 /// Tables whose rows the comparison by text can't attribute: the replica's
 /// outbox for deleted observations, the classification items whose excerpt
-/// is cleared, and the links between facts and blocks, which name neither
-/// session (each is checked separately).
+/// is cleared, the links between facts and blocks, and deletion generations
+/// that name a project instead of a session (each is checked separately).
 const WRITTEN_BY_THE_DELETE: &[&str] = &[
     "replica_outbox",
     "replica_ids",
     "memory_classification_items",
     "memory_fact_block_links",
     "compartments_fts",
+    "side_chat_deletion_generations",
 ];
 
 fn summary_postings(conn: &Connection, session: &str, harness: &str) -> Vec<i64> {
@@ -443,6 +444,14 @@ fn retire_queues_all_copies_of_its_chat_and_nightly_copies_of_its_project() {
     ];
     expected.sort_unstable();
     assert_eq!(names, expected);
+    let rows = conn
+        .prepare("SELECT owner FROM side_chat_deletion_generations WHERE kind = 'project_nightly'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows, ["pj-old"]);
 }
 
 #[test]
