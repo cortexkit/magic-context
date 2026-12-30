@@ -85,6 +85,34 @@ mod tests {
         let admitted =
             window_command("commands.preview", params.clone(), key.clone(), None).unwrap();
         assert_eq!(admitted.key(), Some(key.clone()));
+        let mut repeated = params.clone();
+        repeated["subject"] = json!({"kind":"session","session":key});
+        let admitted =
+            window_command("commands.preview", repeated.clone(), key.clone(), None).unwrap();
+        assert_eq!(admitted.key(), Some(key.clone()));
+        repeated["id"] = json!("dreamer_run_now");
+        repeated["args"] = json!({"task":"curate"});
+        let project = Some("project".to_owned());
+        assert!(
+            window_command(
+                "commands.preview",
+                repeated.clone(),
+                key.clone(),
+                project.clone()
+            )
+            .is_err(),
+            "a nightly task belongs to the project"
+        );
+        repeated["subject"] = json!({"kind":"project","project_id":"elsewhere"});
+        assert!(window_command(
+            "commands.preview",
+            repeated.clone(),
+            key.clone(),
+            project.clone()
+        )
+        .is_err());
+        repeated["subject"] = json!({"kind":"project","project_id":"project"});
+        window_command("commands.preview", repeated, key.clone(), project).unwrap();
         let mut other = params.clone();
         other["subject"] = json!({"kind":"session","session":{"runner":"broca","harness":"pi","session":"elsewhere"}});
         assert!(window_command("commands.preview", other, key.clone(), None).is_err());
@@ -476,9 +504,12 @@ fn window_command(
     let fields = params
         .as_object_mut()
         .ok_or_else(|| crate::app_read::invalid("params"))?;
-    if fields.insert("subject".into(), subject).is_some() {
+    // The route already names the chat or project. The shared contract requires
+    // the member all the same, so a caller may repeat it, but not change it.
+    if fields.get("subject").is_some_and(|named| *named != subject) {
         return Err(crate::app_read::invalid("subject"));
     }
+    fields.insert("subject".into(), subject);
     let body = serde_json::to_vec(&json!({"method":method, "params":params}))
         .map_err(|_| crate::app_read::invalid("params"))?;
     crate::user_commands::decode(&body)
