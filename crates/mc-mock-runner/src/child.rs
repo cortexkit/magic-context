@@ -103,6 +103,7 @@ pub struct ChildRun {
 pub struct Runs {
     by_send_id: HashMap<String, String>,
     runs: Vec<ChildRun>,
+    last_run_id: usize,
     /// New runs are held `active` ([`Runs::hold`]).
     holding: bool,
     /// The runs read as `active` until [`Runs::release`].
@@ -153,7 +154,8 @@ impl Runs {
         settings.route_decision_id = request.route_decision_id.clone();
         settings.cache = request.cache.clone();
         let prompt = request.prompt_text().to_owned();
-        let run_id = format!("run-{}", self.runs.len() + 1);
+        self.last_run_id += 1;
+        let run_id = format!("run-{}", self.last_run_id);
         let reply = responder(&settings, &prompt);
         self.by_send_id.insert(key, run_id.clone());
         let mut result = match reply.error {

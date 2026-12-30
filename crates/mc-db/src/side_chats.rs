@@ -193,7 +193,7 @@ fn attributed_child(fact: &Value) -> Option<SessionRef> {
     ))
 }
 
-fn recorded_as_chat(conn: &Connection, child: &SessionRef) -> rusqlite::Result<bool> {
+pub fn recorded_as_chat(conn: &Connection, child: &SessionRef) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session_agent
            WHERE runner = ?1 AND harness = ?2 AND session = ?3)
         OR EXISTS(SELECT 1 FROM session_meta WHERE harness = ?2 AND session_id = ?3 AND is_subagent IS NOT 1)")?

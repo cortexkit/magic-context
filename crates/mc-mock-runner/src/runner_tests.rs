@@ -666,6 +666,34 @@ async fn await_child_runs_times_out_with_the_condition_and_observation() {
     assert!(runner.host().entries().is_empty());
 }
 
+#[test]
+fn release_active_side_chat_is_pending_and_removes_only_that_chat_when_it_ends() {
+    use cortexkit_role_llm_runner::{send::SendRequest, session_retention::ReleaseState};
+    let response: crate::child::Responder = std::sync::Arc::new(|_, _| Default::default());
+    let mut runs = crate::child::Runs::default();
+    let request = |id: &str| {
+        let mut request = SendRequest::new("transcript text", id);
+        request.runner_params = json!({"model":{"provider":"test","model":"summarizer"},
+            "system":"Summarize.","generation":{"max_output_tokens":100},"stop_when":{"max_steps":1}})
+            .as_object().unwrap().clone();
+        request
+    };
+    runs.start("other", request("before"), &response).unwrap();
+    runs.hold();
+    let active = runs.start("delete", request("active"), &response).unwrap();
+    assert_eq!(runs.release_child("delete"), ReleaseState::Pending);
+    assert_eq!(runs.all().len(), 2);
+    runs.release();
+    assert_eq!(runs.release_child("delete"), ReleaseState::Absent);
+    assert_eq!(runs.all()[0].child, "other");
+    assert_ne!(
+        runs.start("other", request("later"), &response).unwrap(),
+        active
+    );
+    assert_eq!(runs.release_child("other"), ReleaseState::Deleted);
+    assert!(runs.all().is_empty());
+}
+
 #[tokio::test]
 async fn await_an_already_satisfied_condition_does_not_add_a_turn() {
     let mut runner = start(config(Kind::OpenAi, free(), 40_000)).await;

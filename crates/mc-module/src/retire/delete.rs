@@ -334,46 +334,6 @@ fn delete_overwriting(
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
-    // Capture the project before removing the chat's project binding. Queue
-    // releases and fence late results in the commit that removes that binding.
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|error| error.to_string())?;
-    let mut projects = tx
-        .prepare("SELECT DISTINCT project_path FROM session_projects WHERE session_id = ?1")
-        .and_then(|mut statement| {
-            statement
-                .query_map([session], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|error| error.to_string())?;
-    use mc_db::side_chats::{self, Scope as ReleaseScope};
-    let now = crate::memory_writes::now_ms();
-    if projects.is_empty() {
-        projects = side_chats::attributed_projects(&tx, session, now)
-            .map_err(|error| error.to_string())?;
-        projects.sort_unstable();
-        projects.dedup();
-    }
-    let mut scopes: Vec<_> = harnesses
-        .iter()
-        .map(|harness| ReleaseScope::Chat { harness, session })
-        .collect();
-    scopes.extend(projects.iter().map(|p| {
-        if matches!(purpose, Purpose::ProjectRemoval) {
-            ReleaseScope::Project(p)
-        } else {
-            ReleaseScope::ProjectNightly(p)
-        }
-    }));
-    side_chats::deleted(&tx, &scopes, now).map_err(|error| error.to_string())?;
-    removed.rows += tx
-        .execute(
-            "DELETE FROM session_projects WHERE session_id = ?1",
-            [session],
-        )
-        .map_err(|error| error.to_string())? as u64;
-    tx.commit().map_err(|error| error.to_string())?;
     let staging = super::move_records::remove_staging(conn, session, harnesses)?;
     removed.rows += staging.rows;
     removed.orphan_move_batches = staging.orphan_batches;
@@ -404,14 +364,28 @@ fn delete_overwriting(
     }
     let mut owned = Vec::new();
     for step in steps {
-        if step.table == "session_projects" {
-            continue;
-        }
         for owner in Owner::of(conn, &step, session)? {
             owned.push((step.clone(), owner));
         }
     }
     for (step, owner) in owned {
+        if step.table == "session_projects" {
+            let started = Instant::now();
+            let count = release_and_unbind(conn, session, harnesses, purpose)
+                .map_err(|error| error.to_string())?;
+            if count > 0 {
+                removed.held(
+                    "retire/session_projects",
+                    started.elapsed(),
+                    count as u64,
+                    true,
+                );
+                removed.rows += count as u64;
+                #[cfg(test)]
+                interrupt::after_batch()?;
+            }
+            continue;
+        }
         if matches!(purpose, Purpose::ProjectRemoval)
             && matches!(
                 step.table.as_str(),
@@ -719,6 +693,52 @@ fn delete_overwriting(
             storage_name::clear_chat_id(&tx, session).map_err(|error| error.to_string())? as u64;
         tx.commit().map_err(|error| error.to_string())?;
     }
+    Ok(removed)
+}
+
+fn release_and_unbind(
+    conn: &mut Connection,
+    session: &str,
+    harnesses: &BTreeSet<String>,
+    purpose: Purpose<'_>,
+) -> rusqlite::Result<usize> {
+    use mc_db::side_chats::{self, Scope as ReleaseScope};
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let bindings = tx
+        .prepare("SELECT harness, project_path FROM session_projects WHERE session_id = ?1")?
+        .query_map([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut names = harnesses.clone();
+    names.extend(bindings.iter().map(|(harness, _)| harness.clone()));
+    let mut scopes = Vec::new();
+    for harness in &names {
+        let scope = ReleaseScope::Chat { harness, session };
+        if side_chats::generation(&tx, scope)? == 0 {
+            scopes.push(scope);
+        }
+    }
+    let now = crate::memory_writes::now_ms();
+    let mut projects: BTreeSet<_> = bindings.into_iter().map(|(_, project)| project).collect();
+    if projects.is_empty() && !scopes.is_empty() {
+        projects.extend(side_chats::attributed_projects(&tx, session, now)?);
+    }
+    scopes.extend(projects.iter().map(|p| {
+        if matches!(purpose, Purpose::ProjectRemoval) {
+            ReleaseScope::Project(p)
+        } else {
+            ReleaseScope::ProjectNightly(p)
+        }
+    }));
+    // Recording the chat's permanent deletion marker makes this safe to
+    // repeat if retirement stops after removing its project binding.
+    side_chats::deleted(&tx, &scopes, now)?;
+    let removed = tx.execute(
+        "DELETE FROM session_projects WHERE session_id = ?1",
+        [session],
+    )?;
+    tx.commit()?;
     Ok(removed)
 }
 

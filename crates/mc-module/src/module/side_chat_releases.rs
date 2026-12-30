@@ -48,6 +48,10 @@ pub(crate) async fn drain(
     now: impl Fn() -> i64,
 ) -> rusqlite::Result<()> {
     for release in db.with_connection(|conn| side_chats::due(conn, now(), 32))? {
+        if db.with_connection(|conn| side_chats::recorded_as_chat(conn, &release.chat))? {
+            db.with_connection(|conn| side_chats::settled(conn, &release))?;
+            continue;
+        }
         let deadline = release.enqueued_at_ms.saturating_add(DEADLINE_MS);
         if now() >= deadline {
             if db.with_connection(|conn| side_chats::settled(conn, &release))? {
