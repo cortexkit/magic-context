@@ -121,6 +121,11 @@ impl Engine {
     /// Project-only scheduling shares startup recovery and reservations with
     /// the managed round. It keeps separate project records so those projects
     /// cannot carry global or workspace work or be selected by the agent round.
+    ///
+    /// The managed engine's settings sources are not copied: they answer from
+    /// settings that hold for agents. The caller gives this engine its own
+    /// ([`Self::with_embedding`], [`Self::with_mural_enabled`]), or tasks that
+    /// need them have nothing to do.
     pub fn for_personal_projects(&self) -> Self {
         let mut engine = Self::with_holder(self.holder.clone(), Vec::new());
         engine.tasks = self.tasks.clone();
@@ -129,6 +134,21 @@ impl Engine {
         engine.clock = self.clock.clone();
         engine.project_only = true;
         engine
+    }
+
+    /// The embedding provider a run of `owner` plans with, naming who pays.
+    pub(super) fn run_embedding(&self, owner: &Owner) -> Option<crate::embedding::Provider> {
+        let (Owner::Project { root, id }, Some(source)) = (owner, &self.embedding) else {
+            return None;
+        };
+        source(root).map(|mut provider| {
+            // In a person's own project the provider already names the person
+            // as the payer; no project's limit covers it.
+            if !self.project_only {
+                provider.set_spend_project(Some(id));
+            }
+            provider
+        })
     }
 
     /// Dispatch only project schedules with a currently selected app chat.
@@ -258,4 +278,37 @@ pub(super) fn has_schedules(
         rusqlite::params![owner.level, owner.owner_id],
         |row| row.get(0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_ports::spend::Owner as Payer;
+
+    /// An agents' run books its embeddings to the project, whose limit covers
+    /// them. In a person's own project the payer the source named stays.
+    #[test]
+    fn only_a_managed_run_books_its_embeddings_to_the_project() {
+        let source: EmbeddingSource = Arc::new(|_| {
+            crate::embedding::Provider::from_tiers(
+                &serde_json::json!({"embedding": {"provider": "openai-compatible",
+                    "endpoint": "https://example.com/v1", "model": "made-up"}}),
+                &serde_json::json!({}),
+                std::path::Path::new("magic-context.jsonc"),
+            )
+        });
+        let owner = Owner::Project {
+            id: "pj-one".into(),
+            root: "/made-up".into(),
+        };
+        let managed = Engine::new("this", Vec::new()).with_embedding(source.clone());
+        let own = managed.for_personal_projects().with_embedding(source);
+        let payer = |engine: &Engine| {
+            let provider = engine.run_embedding(&owner).unwrap();
+            provider.spend_owner().unwrap().clone()
+        };
+        assert_eq!(payer(&managed), Payer::new(Some("pj-one"), None));
+        assert_eq!(payer(&own), Payer::default());
+        assert!(own.run_embedding(&Owner::Global).is_none());
+    }
 }

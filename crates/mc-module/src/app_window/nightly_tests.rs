@@ -2,8 +2,14 @@ use super::*;
 use crate::{context_db::ContextDb, module::Module, store};
 use mc_ports::own_app::test_support::Owner;
 
-#[tokio::test]
-async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_bound_chat() {
+/// Preview and confirm `task` in a person's own project with four memories,
+/// and return what the app was asked, once it was told that the run ended or
+/// the run recorded an end without asking.
+async fn confirmed_run(
+    task: &'static str,
+    reply: &'static str,
+    settings: crate::pass::Settings,
+) -> (Vec<String>, (String, Option<String>), Vec<Option<String>>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&path).unwrap();
@@ -41,14 +47,14 @@ async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_boun
         Ok(match method {
             "personal.task_model" => {
                 assert_eq!(params["chat"], "bound-night");
-                assert_eq!(params["task"], "magic-context.dream.curate");
+                assert_eq!(params["task"], format!("magic-context.dream.{task}"));
                 json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"fixture", "context":400_000,"output":4_000,"source":"configured"}}})
             }
             "personal.task_run" => {
                 json!({"result":{"task_id":params["task_id"],"state":"running"}})
             }
             "personal.task_result" => {
-                json!({"result":{"task_id":params["task_id"],"state":"done","text":"<curate></curate>","cut":false}})
+                json!({"result":{"task_id":params["task_id"],"state":"done","text":reply,"cut":false}})
             }
             "personal.task_end" => json!({"result":{"ended":true}}),
             other => panic!("unexpected call {other}"),
@@ -58,7 +64,7 @@ async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_boun
     // read asks for such folders.
     let module = Module::new(
         owner.with_personal_project(&project.id),
-        crate::pass::Settings::default(),
+        settings,
         Some(db),
         Some(store),
     );
@@ -78,7 +84,7 @@ async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_boun
     assert_eq!(tool["available"], false);
     assert_eq!(tool["reason"], "own_app_tools_hold");
     assert!(tool["effect"].as_str().unwrap().contains("needs tools"));
-    let mut run = args("curate");
+    let mut run = args(task);
     let preview = call("commands.preview", run.clone()).await.unwrap();
     assert_eq!(preview["available"], true, "{preview}");
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -90,24 +96,79 @@ async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_boun
     );
     assert!(methods.lock().unwrap().is_empty());
     run["preview_version"] = preview["version"].clone();
-    run["request_id"] = json!("confirm-curate");
+    run["request_id"] = json!("confirm");
     let answer = call("commands.run", run).await.unwrap();
     assert_eq!(answer["outcome"], "started", "{answer}");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while methods.lock().unwrap().last().map(String::as_str) != Some("personal.task_end") {
-            tokio::task::yield_now().await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let end = conn.query_row(
+                "SELECT outcome, error FROM dream_task_runs WHERE ended_at IS NOT NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            // The app hears of the end after the run is recorded.
+            let told = methods
+                .lock()
+                .unwrap()
+                .last()
+                .is_none_or(|method| method == "personal.task_end");
+            if let (Ok(end), true) = (end, told) {
+                return end;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(
-        methods.lock().unwrap().as_slice(),
-        [
-            "personal.task_model",
-            "personal.task_run",
-            "personal.task_result",
-            "personal.task_end"
-        ]
-    );
     assert!(module.config().personal_dreamer().is_none());
+    let cues = conn
+        .prepare("SELECT mural_cue FROM memories ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let methods = methods.lock().unwrap().clone();
+    (methods, ended, cues)
+}
+
+const ASKED: [&str; 4] = [
+    "personal.task_model",
+    "personal.task_run",
+    "personal.task_result",
+    "personal.task_end",
+];
+
+#[tokio::test]
+async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_bound_chat() {
+    let (asked, (outcome, _), _) = confirmed_run(
+        "curate",
+        "<curate></curate>",
+        crate::pass::Settings::default(),
+    )
+    .await;
+    assert_eq!(asked, ASKED);
+    assert_eq!(outcome, "nothing_to_do");
+}
+
+/// The mural's cues are written only for a person who switched it on, and the
+/// engine for the person's own projects reads that from the person's settings.
+#[tokio::test]
+async fn cues_in_a_persons_own_project_follow_the_persons_mural_setting() {
+    let reply = "<cues><cue id=\"1\">rule 1</cue><cue id=\"2\">rule 2</cue><cue id=\"3\">rule 3</cue><cue id=\"4\">rule 4</cue></cues>";
+    let (asked, (outcome, error), cues) =
+        confirmed_run("compress-cues", reply, crate::pass::Settings::default()).await;
+    assert_eq!(asked, [""; 0]);
+    assert_eq!(outcome, "nothing_to_do");
+    assert_eq!(error.as_deref(), Some("mural is not enabled"));
+    assert_eq!(cues, [None, None, None, None]);
+
+    let on = crate::pass::Settings {
+        mural_enabled: true,
+        ..crate::pass::Settings::default()
+    };
+    let (asked, (outcome, error), cues) = confirmed_run("compress-cues", reply, on).await;
+    assert_eq!(asked, ASKED);
+    assert_eq!(outcome, "applied", "{error:?}");
+    assert_eq!(cues.iter().flatten().count(), 4, "{cues:?}");
 }

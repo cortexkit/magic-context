@@ -2695,13 +2695,7 @@ impl Engine {
             end.skip(reason);
             return end;
         }
-        let embedding = match (&owner, &self.embedding) {
-            (Owner::Project { root, id }, Some(source)) => source(root).map(|mut provider| {
-                provider.set_spend_project(Some(id));
-                provider
-            }),
-            _ => None,
-        };
+        let embedding = self.run_embedding(&owner);
         // Asked once per run, and not again within it whatever core answers:
         // a run without the guidance still curates.
         let guidance = if task.reads_guidance() {

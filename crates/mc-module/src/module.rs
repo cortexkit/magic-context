@@ -615,6 +615,22 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             gate: journal.gate().clone(),
         });
         let dreamer_enabled = dreamer.is_some() && config.initial_dreamer_enabled();
+        // A person's own projects follow the person's own settings, never the
+        // managed ones, as their chats do.
+        let app_dreamer = dreamer.as_ref().map(|engine| {
+            let settings = config.clone();
+            let mural_settings = config.clone();
+            Arc::new(
+                engine
+                    .for_personal_projects()
+                    .with_embedding(Arc::new(move |_| {
+                        settings.resolve_personal("", 0).embedding
+                    }))
+                    .with_mural_enabled(Arc::new(move |_, _| {
+                        mural_settings.resolve_personal("", 0).mural_enabled
+                    })),
+            )
+        });
         let personal_background = Arc::new(db.as_ref().map_or_else(Default::default, |db| {
             db.with_connection(|conn| crate::personal::Background::load(conn))
         }));
@@ -654,9 +670,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 project_checks: Default::default(),
                 active_projects: Mutex::new(HashMap::new()),
                 upkeep_wake: upkeep::WakeProjects::default(),
-                app_dreamer: dreamer
-                    .as_ref()
-                    .map(|engine| Arc::new(engine.for_personal_projects())),
+                app_dreamer,
                 dreamer,
                 personal_activity: Mutex::default(),
                 personal_background,
