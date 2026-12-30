@@ -303,7 +303,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         let mut checked = std::collections::BTreeSet::new();
         for (project, root, awaiting_registry_pack) in projects {
-            let answer = project_packs::nightly(&self.inner, &project, &root).await;
+            let answer = project_packs::nightly(&self.inner, &project, &root, false).await;
             let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
             let answered = matches!(&answer, project_packs::Nightly::Answer(_));
             let usable = match answer {

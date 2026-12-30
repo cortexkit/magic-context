@@ -65,6 +65,9 @@ pub(crate) fn way(personal: bool, work: Work) -> Way {
 pub(crate) struct Background {
     paused: AtomicU8,
     edits: Mutex<()>,
+    /// Why a project's nightly work waits, as last logged: the round comes
+    /// back every few minutes, and the log needs each reason once.
+    waiting: Mutex<std::collections::HashMap<String, String>>,
 }
 
 const APPS: [&str; 2] = ["opencode2", "pi"];
@@ -76,6 +79,24 @@ fn bit(harness: &str) -> u8 {
 }
 
 impl Background {
+    /// Log why this project's nightly work waits, once per reason. `None`
+    /// says that nothing is in its way any more.
+    pub(crate) fn note_waiting_night(&self, project: &str, reason: Option<&str>) {
+        let mut waiting = self.waiting.lock().expect("waiting personal projects");
+        let Some(reason) = reason else {
+            waiting.remove(project);
+            return;
+        };
+        if waiting.get(project).map(String::as_str) != Some(reason) {
+            tracing::info!(
+                project = %project,
+                reason = %reason,
+                "ck-mc: a personal project's nightly work waits"
+            );
+            waiting.insert(project.to_owned(), reason.to_owned());
+        }
+    }
+
     pub(crate) fn load(conn: &Connection) -> Self {
         let paused = APPS.into_iter().fold(0, |set, harness| {
             let paused = conn
@@ -90,6 +111,7 @@ impl Background {
         Self {
             paused: AtomicU8::new(paused),
             edits: Mutex::default(),
+            waiting: Mutex::default(),
         }
     }
 

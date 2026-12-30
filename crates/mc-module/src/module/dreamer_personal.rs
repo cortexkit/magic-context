@@ -162,13 +162,16 @@ impl<C: RunnerClient + Router> Module<C> {
         }
         let mut targets = HashMap::new();
         for (project, (_, chat, folder)) in candidates {
-            if let Some(profile) = self
+            let profile = self
                 .personal_dreamer_profile(&chat, &project, &folder)
-                .await
-            {
-                if engine.learn_personal_project(db, &project, &folder, profile, &settings, now) {
-                    targets.insert(project, chat);
-                }
+                .await;
+            self.inner
+                .personal_background
+                .note_waiting_night(&project, profile.as_ref().err().map(String::as_str));
+            if profile.is_ok_and(|profile| {
+                engine.learn_personal_project(db, &project, &folder, profile, &settings, now)
+            }) {
+                targets.insert(project, chat);
             }
         }
         targets.retain(|_, chat| allowed(chat));
@@ -180,11 +183,11 @@ impl<C: RunnerClient + Router> Module<C> {
         chat: &SessionRef,
         project: &str,
         folder: &str,
-    ) -> Option<Arc<crate::memory_profile::Profile>> {
+    ) -> Result<Arc<crate::memory_profile::Profile>, String> {
         use project_packs::Nightly;
-        let context = match project_packs::nightly(&self.inner, project, folder).await {
+        let context = match project_packs::nightly(&self.inner, project, folder, true).await {
             Nightly::Answer(context) => Some(context),
-            Nightly::WrongProject => return None,
+            Nightly::WrongProject => return Err("its folder belongs to another project now".into()),
             Nightly::Unanswered => self
                 .inner
                 .store
@@ -193,15 +196,12 @@ impl<C: RunnerClient + Router> Module<C> {
                 .filter(|context| context.project_id.as_deref() == Some(project))
                 .map(Box::new),
         };
-        if crate::memory_categories::pack_state(context.as_deref())
-            .reason
-            .is_some()
-        {
-            return None;
+        if let Some(reason) = crate::memory_categories::pack_state(context.as_deref()).reason {
+            return Err(reason.to_owned());
         }
         crate::memory_profile::prompt_profile(context.as_deref())
-            .ok()
             .map(Arc::new)
+            .map_err(|error| format!("{error:?}"))
     }
 }
 

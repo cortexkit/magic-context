@@ -9,7 +9,7 @@ pub use workspace_head::FleetPlacement;
 
 use std::time::Duration;
 
-use cortexkit_agent_identity::{ContextProjectParams, ContextSessionParams};
+use cortexkit_agent_identity::ContextSessionParams;
 use cortexkit_project_identity::{Outcome, Presence, RefusalCode, Request};
 use cortexkit_role_compaction::read::SessionRef;
 use serde::de::DeserializeOwned;
@@ -38,7 +38,7 @@ pub async fn read<C: RunnerClient>(
     folder: &str,
     agent_id: Option<&str>,
 ) -> MemoryContext {
-    let project = read_project(client, session, folder).await;
+    let project = read_project(client, session, folder, false).await;
     let agent = read_agent(client, session, agent_id).await;
     let mut context = resolve(&project, &agent, &crate::memory_profile::installed());
     // Entorhinal refuses `context.session` for a retired or merged agent
@@ -60,21 +60,56 @@ pub async fn read<C: RunnerClient>(
     context
 }
 
+/// The params of `context.project`. `include_unmanaged` isn't in the shared
+/// type yet.
+#[derive(Serialize)]
+struct ProjectParams<'a> {
+    folder: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    include_unmanaged: bool,
+}
+
+/// `personal` says that the read is for a person's own chat or project.
+/// Entorhinal answers "no project" for a folder that no Fonso works in,
+/// unless the read asks for such folders; then the person's project is named.
+/// A Fonso's read never asks, so it can't reach a person's memories that way.
 pub async fn read_project<C: RunnerClient>(
     client: &C,
     session: &SessionRef,
     folder: &str,
+    personal: bool,
 ) -> ContextAnswer<ProjectContext> {
+    let params = ProjectParams {
+        folder,
+        include_unmanaged: personal,
+    };
+    let decode = if personal {
+        decode_personal_project
+    } else {
+        decode_reply
+    };
     read_one(
         client,
         session,
-        Request::new(
-            "context.project",
-            ContextProjectParams::new(folder.to_owned()),
-        ),
-        decode_reply,
+        Request::new("context.project", params),
+        decode,
     )
     .await
+}
+
+/// A reply that names a person's project marks it `unmanaged`. The caller
+/// asked for such a project, so the mark says nothing new, and the strict
+/// reader below would refuse a member that it doesn't know.
+fn decode_personal_project(bytes: &[u8]) -> ContextAnswer<ProjectContext> {
+    let Ok(mut reply) = serde_json::from_slice::<Value>(bytes) else {
+        return ContextAnswer::NotAnswering;
+    };
+    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+        if result.get("unmanaged") == Some(&Value::Bool(true)) {
+            result.remove("unmanaged");
+        }
+    }
+    decode_reply(&serde_json::to_vec(&reply).expect("a JSON value"))
 }
 
 pub async fn read_agent<C: RunnerClient>(
@@ -263,6 +298,57 @@ mod entorhinal_sample_tests {
             .as_str()
             .unwrap()
             .contains("stale_since_ms"));
+    }
+}
+
+#[cfg(test)]
+mod personal_project_tests {
+    use super::*;
+    use crate::own_app::test_support::Owner;
+
+    /// Entorhinal's own recording of the read of a person's project.
+    fn recorded() -> Value {
+        let all: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../mc-module/testdata/ento-unmanaged-projects-v1/context-project-include-unmanaged.json"
+        ))
+        .unwrap();
+        all[0].clone()
+    }
+
+    #[test]
+    fn the_recorded_reply_for_a_persons_project_is_an_answer() {
+        let reply = serde_json::to_vec(&recorded()["reply"]).unwrap();
+        let ContextAnswer::Answer(project) = decode_personal_project(&reply) else {
+            panic!("the marked reply was refused");
+        };
+        assert_eq!(project.project_id.as_deref(), Some("pj-0000000000000001"));
+        // Any other unknown member still makes the reply unreadable.
+        let mut unknown = recorded()["reply"].clone();
+        unknown["result"]["another"] = true.into();
+        assert!(matches!(
+            decode_personal_project(&serde_json::to_vec(&unknown).unwrap()),
+            ContextAnswer::NotAnswering
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_persons_read_is_told_a_persons_project() {
+        let owner = Owner::new(|_, _| panic!("no call to the owner"))
+            .with_personal_project("pj-0000000000000001");
+        let chat = SessionRef::new("owner", "opencode2", "chat");
+        for (personal, project) in [(true, Some("pj-0000000000000001")), (false, None)] {
+            let ContextAnswer::Answer(reply) =
+                read_project(&owner, &chat, "/fixture/repo", personal).await
+            else {
+                panic!("no answer");
+            };
+            assert_eq!(reply.project_id.as_deref(), project);
+        }
+        let sent = serde_json::to_value(ProjectParams {
+            folder: "/fixture/repo",
+            include_unmanaged: true,
+        });
+        assert_eq!(sent.unwrap(), recorded()["params"]);
     }
 }
 

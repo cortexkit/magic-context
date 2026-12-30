@@ -212,7 +212,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let profile = self
             .personal_dreamer_profile(chat, project, &folder)
             .await
-            .ok_or_else(crate::user_commands::owner::unavailable_error)?;
+            .map_err(|reason| {
+                tracing::info!(
+                    session = %chat.session,
+                    reason = %reason,
+                    "ck-mc: a personal chat's nightly command can't run now"
+                );
+                crate::user_commands::owner::unavailable_error()
+            })?;
         engine.remember_personal_project(
             project,
             &folder,
@@ -228,7 +235,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         .await
     }
 
-    fn personal_setup(&self, key: &SessionRef) -> bool {
+    pub(super) fn personal_setup(&self, key: &SessionRef) -> bool {
         let setups = self.inner.set_up.lock().expect("setup sessions");
         if let Some(setup) = setups.get(key) {
             return setup.personal;

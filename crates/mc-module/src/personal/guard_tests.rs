@@ -369,16 +369,16 @@ async fn personal_chat_cannot_supply_a_checkout_for_managed_nightly_pack_lookup(
             .dreamer_round(db, &engine, &NightlySettings::default(), now)
             .await
     );
-    let folders: Vec<_> = calls
+    let asked: Vec<_> = calls
         .lock()
         .unwrap()
         .iter()
         .filter(|(who, call)| {
             who.session == "dreamer-project-pack" && call["method"] == "context.project"
         })
-        .map(|(_, call)| call["params"]["folder"].as_str().unwrap().to_owned())
+        .map(|(_, call)| call["params"].clone())
         .collect();
-    assert_eq!(folders, [shared.to_str().unwrap()]);
+    assert_eq!(asked, [json!({"folder":shared.to_str().unwrap()})]);
 }
 
 #[tokio::test]
@@ -532,6 +532,16 @@ async fn personal_setup_never_asks_for_an_inherited_agents_pack() {
     assert!(calls
         .iter()
         .any(|(key, call)| key.session == "personal-pack" && call["method"] == "context.project"));
+    // Entorhinal hides a person's own project from every read that doesn't
+    // ask for it: the person's chat asks, a Fonso's never does.
+    for (key, call) in calls
+        .iter()
+        .filter(|(_, call)| call["method"] == "context.project")
+    {
+        let asked = call["params"].get("include_unmanaged");
+        let expected = (key.session == "personal-pack").then_some(json!(true));
+        assert_eq!(asked, expected.as_ref(), "{}", key.session);
+    }
     let agent_lookups: Vec<_> = calls
         .iter()
         .filter(|(_, call)| call["method"] == "context.session")

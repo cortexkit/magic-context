@@ -54,8 +54,10 @@ async fn app_window_nightly_preview_is_read_only_and_confirmed_run_uses_the_boun
             other => panic!("unexpected call {other}"),
         })
     });
+    // A project that no Fonso works in: the registry names it only when the
+    // read asks for such folders.
     let module = Module::new(
-        owner,
+        owner.with_personal_project(&project.id),
         crate::pass::Settings::default(),
         Some(db),
         Some(store),

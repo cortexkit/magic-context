@@ -315,7 +315,7 @@ impl Handler {
         };
         let workdir = head.project_root;
         let project = if let Some(root) = workdir.as_deref() {
-            match crate::memory_context::read_project(client, &identity, root).await {
+            match crate::memory_context::read_project(client, &identity, root, false).await {
                 crate::memory_context::ContextAnswer::Answer(reply) => {
                     reply.project_id.map(|id| Project {
                         id,

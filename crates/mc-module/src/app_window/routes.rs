@@ -461,6 +461,7 @@ async fn run_window_command<C: crate::client::RunnerClient + crate::routing::Rou
         params["id"].as_str(),
         Some("dreamer_run_now" | "dreamer_run_all")
     );
+    let command = params["id"].as_str().unwrap_or_default().to_owned();
     let request = window_command(method, params, key.clone(), project.clone())?;
     let answer = if nightly {
         module
@@ -470,6 +471,14 @@ async fn run_window_command<C: crate::client::RunnerClient + crate::routing::Rou
         module.command_on_personal_chat(request).await
     };
     answer.map_err(|error| {
+        // The app gets one plain sentence, so the real one goes to the log.
+        tracing::info!(
+            session = %key.session,
+            command = %command,
+            code = %error.code,
+            error = %error.message,
+            "ck-mc: a personal chat's command was refused"
+        );
         Refusal::new(
             &error.code,
             "Magic Context could not run the chat command.",

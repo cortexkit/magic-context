@@ -263,7 +263,8 @@ async fn read_scope<C: RunnerClient + Router + Send + Sync + 'static>(
         }
         let read = inner.pack_follow.read();
         let from = keys.first().expect("a live session");
-        match memory_context::read_project(inner.client.as_ref(), from, &folder).await {
+        let personal = keys.iter().any(|key| module.personal_setup(key));
+        match memory_context::read_project(inner.client.as_ref(), from, &folder, personal).await {
             ContextAnswer::Answer(reply) if matches!(scope, Scope::Project(project) if reply.project_id.as_ref() == Some(project)) =>
             {
                 matched = Some((read, reply));
@@ -492,8 +493,13 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         async {
             match folder.as_deref() {
                 Some(folder) => {
-                    memory_context::read_project(inner.client.as_ref(), &route.session, folder)
-                        .await
+                    memory_context::read_project(
+                        inner.client.as_ref(),
+                        &route.session,
+                        folder,
+                        personal,
+                    )
+                    .await
                 }
                 None => ContextAnswer::NotAnswering,
             }
@@ -645,7 +651,7 @@ pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
         return Ok(Some(context));
     }
     // No chat has used this pack since the module started: load it now.
-    let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root).await;
+    let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root, false).await;
     let (fresh, load) = project::prepare(answer, Some(&own.id));
     let loaded = match load {
         Some(load) => match start_load(inner, load, &fresh).await {
@@ -681,9 +687,11 @@ pub(super) async fn nightly<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     project_id: &str,
     folder: &str,
+    personal: bool,
 ) -> Nightly {
     let identity = SessionRef::new("magic-context", "magic-context", "dreamer-project-pack");
-    let answer = memory_context::read_project(inner.client.as_ref(), &identity, folder).await;
+    let answer =
+        memory_context::read_project(inner.client.as_ref(), &identity, folder, personal).await;
     match &answer {
         ContextAnswer::Answer(reply) if reply.project_id.as_deref() == Some(project_id) => {}
         ContextAnswer::Answer(_) => return Nightly::WrongProject,
