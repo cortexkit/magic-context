@@ -1,22 +1,29 @@
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use async_nats::{
     jetstream::{consumer, ErrorCode},
-    StatusCode, Subscriber,
+    Message, StatusCode, Subscriber,
 };
 use cortexkit_bus_naming::federation::HUB_MEMORY_BOX_STREAM;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use mc_share::hub::Unavailable;
 use serde_json::json;
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
 
 use crate::{
-    connection::{Wire, REQUEST},
+    connection::{signal_arrival, Wire, REQUEST},
     protocol::{api, Reply},
 };
 
-const HEARTBEAT: Duration = Duration::from_secs(5);
-const UNREACHABLE: Duration = Duration::from_secs(30);
+// JetStream push heartbeats must be at least 100 ms. Its inactivity limit
+// is separate and runs when delivery loses subscription interest; keeping
+// it longer than three beats lets a briefly cut leaf keep its witness.
+const HEARTBEAT: Duration = Duration::from_secs(60);
+const INACTIVE_THRESHOLD: Duration = Duration::from_secs(10 * 60);
+const UNREACHABLE: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) struct Witness {
     pub(crate) name: String,
@@ -40,7 +47,7 @@ pub(crate) async fn create(wire: &Wire) -> Result<Witness, Unavailable> {
             headers_only: true,
             memory_storage: true,
             idle_heartbeat: HEARTBEAT,
-            inactive_threshold: UNREACHABLE,
+            inactive_threshold: INACTIVE_THRESHOLD,
             ..Default::default()
         };
         let info: consumer::Info = api(
@@ -54,6 +61,8 @@ pub(crate) async fn create(wire: &Wire) -> Result<Witness, Unavailable> {
             || info.config.durable_name.is_some()
             || !info.config.memory_storage
             || info.config.deliver_subject.as_deref() != Some(&deliver)
+            || info.config.idle_heartbeat != HEARTBEAT
+            || info.config.inactive_threshold != INACTIVE_THRESHOLD
         {
             return Err(Unavailable::NoAnswer);
         }
@@ -91,9 +100,27 @@ pub(crate) async fn check(wire: &Wire, name: &str) -> Result<(), Unavailable> {
     }
 }
 
-pub(crate) async fn monitor(wire: &Wire, mut witness: Witness) {
+pub(crate) async fn monitor(wire: &Wire, mut witness: Witness, arrivals: &watch::Sender<u64>) {
+    watch_witness(
+        &mut witness.messages,
+        arrivals,
+        HEARTBEAT,
+        UNREACHABLE,
+        || check(wire, &witness.name),
+    )
+    .await;
+    wire.end();
+}
+
+async fn watch_witness<F: Future<Output = Result<(), Unavailable>>>(
+    messages: &mut (impl Stream<Item = Message> + Unpin),
+    arrivals: &watch::Sender<u64>,
+    heartbeat: Duration,
+    unreachable: Duration,
+    mut probe: impl FnMut() -> F,
+) {
     loop {
-        match timeout(HEARTBEAT * 3, alive(&mut witness.messages)).await {
+        match timeout(heartbeat * 3, alive(messages, arrivals)).await {
             Ok(true) => continue,
             Ok(false) => break,
             Err(_) => {}
@@ -101,28 +128,73 @@ pub(crate) async fn monitor(wire: &Wire, mut witness: Witness) {
         let recovering = async {
             loop {
                 tokio::select! {
-                    result = check(wire, &witness.name) => match result {
+                    result = probe() => match result {
                         Ok(()) => return true,
                         Err(Unavailable::SessionOver) => return false,
                         Err(Unavailable::NoAnswer) => {},
                     },
-                    result = alive(&mut witness.messages) => return result,
+                    result = alive(messages, arrivals) => return result,
                 }
                 sleep(Duration::from_secs(1)).await;
             }
         };
-        if !timeout(UNREACHABLE, recovering).await.unwrap_or(false) {
+        if !timeout(unreachable, recovering).await.unwrap_or(false) {
             break;
         }
     }
-    wire.end();
 }
 
-async fn alive(messages: &mut Subscriber) -> bool {
+async fn alive(
+    messages: &mut (impl Stream<Item = Message> + Unpin),
+    arrivals: &watch::Sender<u64>,
+) -> bool {
     while let Some(message) = messages.next().await {
-        if matches!(message.status, None | Some(StatusCode::IDLE_HEARTBEAT)) {
-            return true;
+        match message.status {
+            None => {
+                signal_arrival(arrivals);
+                return true;
+            }
+            Some(StatusCode::IDLE_HEARTBEAT) => return true,
+            Some(_) => {}
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn witness_probes_after_three_missed_beats_then_gives_up_without_an_answer() {
+        let heartbeat = Duration::from_millis(20);
+        let unreachable = Duration::from_millis(80);
+        let (arrivals, _) = watch::channel(0);
+        let first_probe = Cell::new(None);
+        let started = Instant::now();
+        timeout(
+            Duration::from_secs(1),
+            watch_witness(
+                &mut futures_util::stream::pending(),
+                &arrivals,
+                heartbeat,
+                unreachable,
+                || {
+                    first_probe.set(Some(started.elapsed()));
+                    std::future::ready(Err(Unavailable::NoAnswer))
+                },
+            ),
+        )
+        .await
+        .expect("the witness should give up after its unanswered probe");
+        let first_probe = first_probe.get().unwrap();
+        assert!((heartbeat * 3..heartbeat * 4).contains(&first_probe));
+        assert!(
+            (first_probe + unreachable..first_probe + unreachable + heartbeat)
+                .contains(&started.elapsed())
+        );
+        assert_eq!(*arrivals.borrow(), 0);
+    }
 }

@@ -279,6 +279,39 @@ async fn generated_engine_courses() {
 }
 
 #[tokio::test]
+#[ignore = "manual measurement over three full witness heartbeat intervals"]
+async fn measure_idle_session_wire() {
+    use mc_share::hub::{Hub, Session};
+
+    let Some(binary) = executable() else { return };
+    let server = Server::new(binary, None).await;
+    server.provision(None, None).await;
+    let proxy = Proxy::new(server.port).await;
+    let mut hub = server.hub_at(proxy.port, 0);
+    let session = hub.connect().await.unwrap();
+    let mut wakeups = hub.arrivals();
+    let before = *wakeups.borrow_and_update();
+
+    // Let the handshake and first heartbeat finish before sampling the
+    // client socket. The sample includes heartbeats and NATS keepalives.
+    tokio::time::sleep(Duration::from_secs(65)).await; // timing-ok: Exclude setup and the first heartbeat from the live traffic sample.
+    let initial = proxy.traffic();
+    let sample = 180;
+    tokio::time::sleep(Duration::from_secs(sample)).await; // timing-ok: Measure wire traffic over three live heartbeat intervals.
+    let (requests, sent, received) = proxy.traffic();
+    let sent = sent - initial.1;
+    let received = received - initial.2;
+    assert_eq!(requests - initial.0, 0);
+    assert_eq!(
+        *wakeups.borrow(),
+        before,
+        "heartbeats are not mail arrivals"
+    );
+    assert_eq!(hub.session(session).head().await, Ok(None));
+    eprintln!("idle wire over {sample}s: {sent} bytes to server, {received} bytes from server; projected per hour: {} bytes to server, {} bytes from server", sent * 3600 / sample as usize, received * 3600 / sample as usize);
+}
+
+#[tokio::test]
 #[ignore = "manual traffic and peak resident memory measurement on Linux"]
 async fn measure_engine_traffic_and_rss() {
     let Some(binary) = executable() else { return };

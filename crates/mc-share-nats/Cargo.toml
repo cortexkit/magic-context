@@ -23,3 +23,4 @@ nkeys = "0.4"
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 rustls = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

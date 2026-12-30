@@ -36,6 +36,77 @@ fn part(index: u32) -> PartName {
 }
 
 #[tokio::test]
+async fn disconnect_event_ends_an_open_request_before_the_state_backstop() {
+    let Some(binary) = executable() else { return };
+    let server = Server::new(binary, None).await;
+    server.provision(None, None).await;
+    let proxy = Proxy::new(server.port).await;
+    let mut hub = server.hub_at(proxy.port, 0);
+    let id = connect(&mut hub).await;
+    proxy.hold_upstream_subject(format!(
+        "{HUB_API_PREFIX}.STREAM.MSG.GET.{HUB_MEMORY_FILE_STREAM}"
+    ));
+    let mut session = hub.session(id);
+    let request = session.head();
+    tokio::pin!(request);
+    tokio::select! {
+        _ = until(|| proxy.held_up() != 0) => {},
+        answer = &mut request => panic!("the held request finished before the cut: {answer:?}"),
+    }
+    proxy.cut();
+    let answer = tokio::time::timeout(Duration::from_millis(750), request)
+        .await
+        .expect("the disconnect event did not wake the request");
+    assert_eq!(answer, Err(Unavailable::SessionOver));
+}
+
+#[tokio::test]
+async fn arrivals_wake_for_mail_and_session_end_across_connections() {
+    let Some(binary) = executable() else { return };
+    let server = Server::new(binary, None).await;
+    server.provision(None, None).await;
+    let proxy = Proxy::new(server.port).await;
+    let mut hub = server.hub_at(proxy.port, 0);
+    let mut wakeups = hub.arrivals();
+    let host = box_id(1);
+    let mut writer = server.hub(1);
+    let writer_id = connect(&mut writer).await;
+    let mut writer = writer.session(writer_id);
+    let first = connect(&mut hub).await;
+    assert_eq!(*wakeups.borrow_and_update(), 0);
+
+    assert_eq!(
+        writer.publish(host.as_str(), "first", b"record").await,
+        Ok(Published::Accepted(1))
+    );
+    let arrived = *tokio::time::timeout(PROBE, wakeups.wait_for(|count| *count > 0))
+        .await
+        .expect("mail did not wake the session")
+        .unwrap();
+
+    proxy.cut();
+    let ended = *tokio::time::timeout(PROBE, wakeups.wait_for(|count| *count > arrived))
+        .await
+        .expect("ending the session did not wake the receiver")
+        .unwrap();
+    assert_eq!(
+        hub.session(first).mailbox().await,
+        Err(Unavailable::SessionOver)
+    );
+
+    let second = connect(&mut hub).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        writer.publish(host.as_str(), "second", b"record").await,
+        Ok(Published::Accepted(2))
+    );
+    tokio::time::timeout(PROBE, wakeups.wait_for(|count| *count > ended))
+        .await
+        .expect("the same receiver should see the next session's mail")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn held_request_cannot_cross_a_restore() {
     let Some(binary) = executable() else { return };
     let mut server = Server::new(binary, None).await;

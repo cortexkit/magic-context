@@ -19,7 +19,8 @@ use tokio::{
 
 pub(crate) const REQUEST: Duration = Duration::from_secs(10);
 pub(crate) const UPLOAD: Duration = Duration::from_secs(30);
-const STATE_POLL: Duration = Duration::from_millis(25);
+const HANDSHAKE_POLL: Duration = Duration::from_millis(25);
+const DISCONNECT_BACKSTOP: Duration = Duration::from_secs(5);
 const MODULE: &str = "magic-context";
 
 /// A single hub address and fresh authentication/TLS options for one dial.
@@ -37,6 +38,7 @@ pub struct NatsHub {
     observer: Arc<dyn Fn(Event) + Send + Sync>,
     connection: Option<Connection>,
     generation: u64,
+    arrivals: watch::Sender<u64>,
 }
 
 impl NatsHub {
@@ -58,6 +60,7 @@ impl NatsHub {
             observer: Arc::new(|_| {}),
             connection: None,
             generation: 0,
+            arrivals: watch::channel(0).0,
         }
     }
 
@@ -67,6 +70,13 @@ impl NatsHub {
     pub fn with_event_observer(mut self, observer: impl Fn(Event) + Send + Sync + 'static) -> Self {
         self.observer = Arc::new(observer);
         self
+    }
+
+    /// Subscribe once for wakeups when mail arrives or a session ends.
+    /// A change means "look at the hub", not a message count or sequence.
+    /// Bursts may coalesce, and the subscription follows new sessions.
+    pub fn arrivals(&self) -> watch::Receiver<u64> {
+        self.arrivals.subscribe()
     }
 }
 
@@ -78,7 +88,13 @@ impl Hub for NatsHub {
             old.retire().await?;
         }
         let dial = (self.dial)()?;
-        let connection = Connection::open(dial, self.inbox.clone(), self.observer.clone()).await?;
+        let connection = Connection::open(
+            dial,
+            self.inbox.clone(),
+            self.observer.clone(),
+            self.arrivals.clone(),
+        )
+        .await?;
         self.generation = self
             .generation
             .checked_add(1)
@@ -141,6 +157,7 @@ impl Connection {
         dial: Dial,
         inbox: String,
         observer: Arc<dyn Fn(Event) + Send + Sync>,
+        arrivals: watch::Sender<u64>,
     ) -> Result<Self, Unavailable> {
         let (stop, stopping) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
@@ -159,12 +176,16 @@ impl Connection {
                 else {
                     return;
                 };
-                runtime.block_on(async move {
-                    let serve = async move {
-                        let client = timeout(REQUEST, establish(dial, inbox, observer, denied))
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
+                let mut announced = false;
+                runtime.block_on(async {
+                    let serve = async {
+                        let client = timeout(
+                            REQUEST,
+                            establish(dial, inbox, observer, denied, end.clone()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
                         let Some(client) = client else { return };
                         let wire = Arc::new(Wire {
                             jetstream: async_nats::jetstream::with_prefix(
@@ -172,7 +193,7 @@ impl Connection {
                                 HUB_API_PREFIX,
                             ),
                             client,
-                            ended: end.clone(),
+                            ended: end,
                             denials,
                             unconfirmed_write: Mutex::new(false),
                         });
@@ -182,14 +203,18 @@ impl Connection {
                         if ready.send((wire.clone(), witness.name.clone())).is_err() {
                             return;
                         }
+                        announced = true;
                         tokio::select! {
                             _ = wire.closed() => {},
-                            _ = crate::witness::monitor(&wire, witness) => {},
+                            _ = crate::witness::monitor(&wire, witness, &arrivals) => {},
                         }
                     };
                     tokio::select! { biased; _ = stopping => {}, _ = serve => {} }
                 });
                 runtime.shutdown_background();
+                if announced {
+                    signal_arrival(&arrivals);
+                }
                 let _ = done.send(());
             })
             .map_err(|_| Unavailable::NoAnswer)?;
@@ -220,22 +245,17 @@ impl Connection {
     }
 }
 
+pub(crate) fn signal_arrival(arrivals: &watch::Sender<u64>) {
+    arrivals.send_modify(|count| *count = count.saturating_add(1));
+}
+
 impl Wire {
     pub(crate) fn end(&self) {
         self.ended.send_replace(true);
     }
 
     async fn closed(&self) {
-        let mut ended = self.ended.subscribe();
-        let disconnected = async {
-            // A disconnect event can be lost when the client's bounded
-            // event queue fills. The state cannot return to Connected.
-            while self.live() {
-                sleep(STATE_POLL).await;
-            }
-        };
-        tokio::select! { _ = ended.wait_for(|ended| *ended) => {}, _ = disconnected => {} }
-        self.end();
+        wait_for_disconnect(&self.ended, || self.client.connection_state()).await;
     }
 
     fn live(&self) -> bool {
@@ -310,6 +330,19 @@ impl Wire {
     }
 }
 
+async fn wait_for_disconnect(ended: &watch::Sender<bool>, state: impl Fn() -> State) {
+    let mut events = ended.subscribe();
+    let backstop = async {
+        // The client can drop events when its bounded queue fills. Its
+        // connection state cannot return to Connected in this session.
+        while state() == State::Connected {
+            sleep(DISCONNECT_BACKSTOP).await;
+        }
+        ended.send_replace(true);
+    };
+    tokio::select! { _ = events.wait_for(|ended| *ended) => {}, _ = backstop => {} }
+}
+
 fn mapped_subject(subject: &str) -> Option<String> {
     let suffix = subject.strip_prefix(HUB_API_PREFIX)?.strip_prefix('.')?;
     Some(if suffix.starts_with("$KV.") {
@@ -324,6 +357,7 @@ async fn establish(
     inbox: String,
     observer: Arc<dyn Fn(Event) + Send + Sync>,
     denied: watch::Sender<HashSet<String>>,
+    ended: watch::Sender<bool>,
 ) -> Result<Client, async_nats::ConnectError> {
     let first = AtomicBool::new(true);
     // async-nats 0.50 resets its attempt counter after success, and treats
@@ -347,6 +381,9 @@ async fn establish(
         .subscription_capacity(1)
         .request_timeout(None)
         .event_callback(move |event| {
+            if matches!(event, Event::Disconnected | Event::Closed) {
+                ended.send_replace(true);
+            }
             if let Event::ServerError(ServerError::Other(text)) = &event {
                 if let Some(subject) = denied_subject(text) {
                     denied.send_if_modified(|subjects| {
@@ -364,7 +401,7 @@ async fn establish(
     let client = options.connect(dial.address).await?;
     // With retry_on_initial_connect the handle can precede the handshake.
     while client.connection_state() == State::Pending {
-        sleep(STATE_POLL).await;
+        sleep(HANDSHAKE_POLL).await;
     }
     Ok(client)
 }
@@ -376,4 +413,42 @@ fn denied_subject(error: &str) -> Option<&str> {
         .or_else(|| tail.strip_prefix("Subscription to "))?;
     let (subject, _) = quoted.strip_prefix('"')?.split_once('"')?;
     Some(subject)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test(start_paused = true)]
+    async fn state_backstop_notifies_waiters_when_disconnect_event_is_lost() {
+        let connected = Cell::new(true);
+        let (ended, mut request) = watch::channel(false);
+        let monitor = wait_for_disconnect(&ended, || {
+            if connected.get() {
+                State::Connected
+            } else {
+                State::Disconnected
+            }
+        });
+        tokio::pin!(monitor);
+        tokio::select! {
+            biased;
+            _ = &mut monitor => panic!("a live connection ended"),
+            _ = std::future::ready(()) => {},
+        }
+
+        connected.set(false);
+        // Unlike the state change, no event updates the request's watch.
+        tokio::select! {
+            _ = sleep(Duration::from_secs(4)) => {},
+            _ = &mut monitor => panic!("the state backstop ran before five seconds"),
+        }
+        assert!(!*request.borrow());
+
+        timeout(Duration::from_millis(1100), monitor)
+            .await
+            .expect("the state backstop did not run at five seconds");
+        assert!(*request.borrow_and_update());
+    }
 }
