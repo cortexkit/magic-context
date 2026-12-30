@@ -163,9 +163,6 @@ pub(super) fn route_matches(harness: &str, session: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 pub(super) fn recovered_evidence_matches(
     db: &super::ContextDb,
     request: &serde_json::Value,
@@ -204,3 +201,6 @@ pub(super) fn recovered_evidence_matches(
         .map_err(|error| error.to_string())
     })
 }
+
+#[cfg(test)]
+mod tests;

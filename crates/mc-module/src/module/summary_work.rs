@@ -11,31 +11,6 @@ pub(super) fn app<C>(client: &Arc<C>, key: &SessionRef) -> AppSummary<C> {
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mc_ports::own_app::test_support::Owner;
-
-    #[test]
-    fn late_personal_summary_cannot_take_a_newer_runs_adapter() {
-        let client = Arc::new(Owner::new(|method, _| panic!("unexpected call {method}")));
-        let key = SessionRef::new("thalamus-harness", "pi", "personal");
-        let next = app(&client, &key);
-        let previous_id = Arc::new(());
-        let next_id = Arc::new(());
-        let mut work = SummaryWork(Some((Stage::Running(next_id.clone()), next.clone())));
-
-        assert!(work.completed(Some(&previous_id)).is_err());
-        assert!(work.completed(None).is_err());
-        let completed = work.completed(Some(&next_id)).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&completed, &next));
-        work.hold_publication(next_id.clone(), completed);
-        assert!(work.published(Some(&previous_id)).is_none());
-        assert!(Arc::ptr_eq(&work.published(Some(&next_id)).unwrap(), &next));
-        assert!(work.published(Some(&next_id)).is_none());
-    }
-}
-
 /// A worker admits one first turn or deferred publication at a time. Once
 /// published, its adapter leaves this slot with the work, not with the chat.
 pub(super) struct SummaryWork<C>(Option<(Stage, AppSummary<C>)>);
@@ -99,5 +74,30 @@ impl<C: RunnerClient> SummaryWork<C> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_ports::own_app::test_support::Owner;
+
+    #[test]
+    fn late_personal_summary_cannot_take_a_newer_runs_adapter() {
+        let client = Arc::new(Owner::new(|method, _| panic!("unexpected call {method}")));
+        let key = SessionRef::new("thalamus-harness", "pi", "personal");
+        let next = app(&client, &key);
+        let previous_id = Arc::new(());
+        let next_id = Arc::new(());
+        let mut work = SummaryWork(Some((Stage::Running(next_id.clone()), next.clone())));
+
+        assert!(work.completed(Some(&previous_id)).is_err());
+        assert!(work.completed(None).is_err());
+        let completed = work.completed(Some(&next_id)).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&completed, &next));
+        work.hold_publication(next_id.clone(), completed);
+        assert!(work.published(Some(&previous_id)).is_none());
+        assert!(Arc::ptr_eq(&work.published(Some(&next_id)).unwrap(), &next));
+        assert!(work.published(Some(&next_id)).is_none());
     }
 }
