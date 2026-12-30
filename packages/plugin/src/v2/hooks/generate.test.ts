@@ -256,11 +256,15 @@ const sideQuestion = (sessionID: string, chars = 100): SessionContext => {
     return input;
 };
 
-const capture = (replay: V2GenerateReplay, served: SessionContext) => {
+const capture = (replay: V2GenerateReplay, served: SessionContext, rawChars?: number) => {
+    const text = served.messages[0]?.content[0]?.text;
+    if (typeof text !== "string") throw new Error("Expected a text fixture");
     const anchor = generateReplayAnchor(
-        sized(served.sessionID, served.messages[0]!.content[0]!.text.length, "raw").messages,
+        sized(served.sessionID, rawChars ?? text.length, "raw").messages,
     );
+    if (!anchor) throw new Error("Expected a replay anchor");
     replay.capture(served, anchor);
+    return anchor;
 };
 
 test("generate replay keeps at most maxSessions sessions and evicts the least recently used", async () => {
@@ -305,13 +309,16 @@ test("the unprocessed record limit evicts the oldest, not the requests already k
     replay.dispose();
 });
 
+// A fresh limits object gives each test its own shared record budget.
+const smallRecordLimits = () => ({
+    maxSessions: 4,
+    sessionMaxBytes: 1_000_000,
+    totalMaxBytes: 2_000_000,
+    maxRecordBytes: 30_000,
+});
+
 test("oversized history hashes off the main path and still detects same-length edits", async () => {
-    const replay = new V2GenerateReplay({
-        maxSessions: 4,
-        sessionMaxBytes: 1_000_000,
-        totalMaxBytes: 2_000_000,
-        maxRecordBytes: 30_000,
-    });
+    const replay = new V2GenerateReplay(smallRecordLimits());
     const uri = `data:image/png;base64,${"a".repeat(500_000)}`;
     const raw = (last: string) => {
         const input = draft();
@@ -343,13 +350,52 @@ test("oversized history hashes off the main path and still detects same-length e
     }
 });
 
+test("a second oversized history does not evict a session whose digest finished", async () => {
+    const limits = smallRecordLimits();
+    const replay = new V2GenerateReplay(limits);
+    const sessions = ["first", "second"];
+    try {
+        for (const id of sessions) {
+            const anchor = capture(replay, sized(id, 100), 30_000);
+            expect(anchor.recordBytes).toBeGreaterThan(limits.maxRecordBytes);
+            await anchor.prefixDigest;
+        }
+        for (const id of sessions) {
+            const side = sideQuestion(id, 30_000);
+            expect(await replay.apply(side)).toBe(true);
+            expect(side.messages.slice(0, -1)).toEqual(sized(id, 100).messages);
+        }
+    } finally {
+        replay.dispose();
+    }
+});
+
+test("a late digest rejection cannot evict a newer capture of the same session", async () => {
+    const replay = new V2GenerateReplay(smallRecordLimits());
+    const started = Promise.withResolvers<void>();
+    const failure = new Error("digest failed");
+    const hash = spyOn(crypto, "createHash").mockImplementationOnce(() => {
+        started.resolve();
+        throw failure;
+    });
+    try {
+        const old = capture(replay, sized("s", 100, "old"), 30_000);
+        // Replace the failed capture before its queued rejection handler runs.
+        await started.promise;
+        const newer = sized("s", 100, "new");
+        capture(replay, newer);
+        await expect(old.prefixDigest).rejects.toBe(failure);
+        const side = sideQuestion("s");
+        expect(await replay.apply(side)).toBe(true);
+        expect(side.messages.slice(0, -1)).toEqual(newer.messages);
+    } finally {
+        hash.mockRestore();
+        replay.dispose();
+    }
+});
+
 test("oversized records share a single cancellable job, not a queue of raw histories", async () => {
-    const limits = {
-        maxSessions: 4,
-        sessionMaxBytes: 1_000_000,
-        totalMaxBytes: 2_000_000,
-        maxRecordBytes: 30_000,
-    };
+    const limits = smallRecordLimits();
     const first = new V2GenerateReplay(limits);
     const second = new V2GenerateReplay(limits);
     const anchor = () => generateReplayAnchor(sized("s", 500_000, "raw").messages)!;
