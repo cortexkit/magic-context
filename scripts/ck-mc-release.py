@@ -197,8 +197,13 @@ def sidecar(path, sha):
     return f"{sha}  {path.name}\n".encode("ascii")
 
 
+# Rosetta translates the whole Intel program before its first start, which
+# takes a busy Apple silicon runner longer than an ordinary start may take.
+START_LIMIT = 180
+
+
 def probe_line(program, flag):
-    text = subprocess.check_output([str(program), flag], text=True, timeout=15)
+    text = subprocess.check_output([str(program), flag], text=True, timeout=START_LIMIT)
     if text.count("\n") != 1 or not text.endswith("\n"):
         raise ValueError(f"{flag} must print exactly one line, got {text!r}")
     return text[:-1]
@@ -330,7 +335,7 @@ def verify_target(directory, target, version, revision):
         fences = probe_line(program, "--print-fences")
         needs = probe_line(program, "--print-store-needs")
         check_store_versions(fences, needs)
-        causes = subprocess.check_output([str(program), "--causes"], timeout=15).decode("utf-8")
+        causes = subprocess.check_output([str(program), "--causes"], timeout=START_LIMIT).decode("utf-8")
         cause_list(causes)
     sha = digest(path)
     path.with_suffix(".zip.sha256").write_bytes(sidecar(path, sha))
