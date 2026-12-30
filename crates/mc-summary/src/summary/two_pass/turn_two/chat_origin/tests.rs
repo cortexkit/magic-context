@@ -67,6 +67,74 @@ fn publish_a_fresh_fact(db: &ContextDb, job: &Job) {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn personal_guard_recovery_never_reads_a_saved_question_over_the_other_way() {
+    use crate::summary::run::never_ran_tests::{active, completed, Client};
+
+    for app in [false, true] {
+        let (_dir, db, managed, personal) = fixture();
+        let mut job = if app { personal } else { managed };
+        // The carried fact belongs to a different chat of the correct kind,
+        // so the evidence check alone permits the saved question.
+        job.owner.session = "recovering".into();
+        let harness = app.then(|| job.owner.harness.clone());
+        let marks = |owner_is_personal| -> ReadSources {
+            let owner = (job.owner.harness.clone(), job.owner.session.clone());
+            Arc::new(move || {
+                let mut keys = sources()().personal().unwrap().clone();
+                if owner_is_personal {
+                    keys.insert(owner.clone());
+                }
+                Sources::from_chats(Some(keys), false)
+            })
+        };
+        let (stage, id) = with_chat_sources(marks(app), harness.clone(), async {
+            let facts = turn_two::turn_facts(&db, &job).unwrap();
+            let stage = turn_two::prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            (stage.stage, facts[0].id)
+        })
+        .await;
+        db.with_connection(|conn| conn.execute(
+            "UPDATE memory_stage_attempts SET state='sending', request_json=json_set(request_json,
+              '$.payerRest',json('true'),'$.payerRunId','run','$.transportSendId','first-send') WHERE stage_key=?1",
+            [&stage],
+        )).unwrap();
+        let reply = json!({"result":{"step":"turn_two","decisions":[{"fact_id":id,"action":"abstain","check":"not a rule"}],"scores":[]}}).to_string();
+        let wrong = Client::new(vec![active()], vec![completed(reply.clone())]);
+        with_chat_sources(marks(!app), harness.clone(), async {
+            let request = db.with_connection(|conn| {
+                turn_two::stage_row(conn, &stage).unwrap().unwrap().request
+            });
+            assert!(recovered_evidence_matches(&db, &request).unwrap());
+            turn_two::recover_one(&wrong, &db, &job, &stage)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(
+            wrong.reads.lock().unwrap().is_empty(),
+            "the wrong client followed a paid question"
+        );
+        assert_eq!(
+            db.with_connection(|conn| turn_two::stage_row(conn, &stage).unwrap().unwrap().state),
+            "sending"
+        );
+
+        let right = Client::new(vec![active()], vec![completed(reply)]);
+        with_chat_sources(
+            marks(app),
+            harness,
+            turn_two::recover_one(&right, &db, &job, &stage),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*right.reads.lock().unwrap(), ["run"]);
+    }
+}
+
 #[tokio::test]
 async fn turn_two_filters_leftovers_by_exact_chat_kind_before_and_after_restart() {
     let (dir, db, managed, personal) = fixture();

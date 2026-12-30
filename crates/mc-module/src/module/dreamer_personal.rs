@@ -201,19 +201,16 @@ impl<C: RunnerClient + Router> Module<C> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn personal_nightly_opt_in_asks_only_the_last_used_app_once() {
-        use mc_ports::own_app::test_support::Owner;
-        use serde_json::json;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
-        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
-        let now = now_ms();
+    fn seed_nightly_chats(
+        dir: &std::path::Path,
+        db: &ContextDb,
+        store: &crate::store::Store,
+        now: i64,
+    ) {
         let mut project_id = String::new();
         for (harness, chat, age) in [("pi", "older", 100), ("opencode2", "newest", 1)] {
             let route = crate::personal::tests::route(
-                dir.path(),
+                dir,
                 chat,
                 true,
                 subc_protocol::scope::ScopeKind::Head,
@@ -248,6 +245,18 @@ mod tests {
                     rusqlite::params![id, project_id, text, crate::memory_writes::normalized_hash(&text)]).unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    async fn personal_nightly_opt_in_asks_only_the_last_used_app_once() {
+        use mc_ports::own_app::test_support::Owner;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let now = now_ms();
+        seed_nightly_chats(dir.path(), &db, &store, now);
         let owner = Owner::new(|method, params| {
             Ok(match method {
                 "personal.task_model" => {
@@ -329,5 +338,78 @@ mod tests {
                 "personal.task_end"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn personal_guard_nightly_uses_the_next_chat_after_app_deletion() {
+        use mc_ports::own_app::test_support::Owner;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let now = now_ms();
+        seed_nightly_chats(dir.path(), &db, &store, now);
+        let owner = Owner::new(|method, _| {
+            assert_eq!(method, "personal.task_model");
+            Ok(
+                json!({"result":{"none":{"code":"chat_deleted","message":"deleted","retryable":false}}}),
+            )
+        });
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"dreamer":{"enabled":true,"tasks":{"curate":{"schedule":"0 5 * * *"}}}}"#,
+        )
+        .unwrap();
+        let module = Module::new(
+            owner,
+            Config::Files(crate::config::Loader::with_user_path(config_path)),
+            Some(db),
+            Some(store),
+        );
+        let db = module.inner.db.as_ref().unwrap();
+        let engine = module.inner.app_dreamer.as_ref().unwrap();
+        module.personal_dreamer_round(db, now).await;
+        for expected in [
+            vec!["newest"],
+            vec!["newest", "older"],
+            vec!["newest", "older"],
+        ] {
+            assert_eq!(
+                db.with_connection(|conn| conn
+                    .execute(
+                        "UPDATE dream_schedules SET next_due_at=?1 WHERE task='swe:curate'",
+                        [now]
+                    )
+                    .unwrap()),
+                1
+            );
+            module.personal_dreamer_round(db, now).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !engine.is_idle_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let calls = module.inner.client.calls();
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|(_, params)| params["chat"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let runs: i64 = db.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM dream_task_runs WHERE outcome='cancelled'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(runs as usize, expected.len());
+        }
     }
 }

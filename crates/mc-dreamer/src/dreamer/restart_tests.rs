@@ -138,6 +138,61 @@ fn own_app_nightly_second_restart_leaves_the_next_regular_slot_unchanged() {
 }
 
 #[test]
+fn personal_guard_a_settled_waiting_slot_cannot_ask_but_a_held_manual_slot_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        let owner = OwnerKey::project("local-project");
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START - 1).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let first = due(conn, &owner, CLASSIFY);
+        let waiting = first.clone();
+        let start = |slot: &Due| {
+            start_own_app(conn, slot, CLASSIFY, "swe", START, (HOLDER, DEAD_PID)).unwrap()
+        };
+        let run = start(&first).unwrap();
+        assert!(before_own_app_question(conn, run, HOLDER).unwrap());
+        assert!(store::settle_slot(
+            conn,
+            &first,
+            &store::Settled::Ran { status: "applied" },
+            None,
+            START
+        )
+        .unwrap());
+        conn.execute(
+            "UPDATE dream_task_runs SET ended_at=?1 WHERE id=?2",
+            params![START, run],
+        )
+        .unwrap();
+        assert!(
+            start(&waiting).is_none(),
+            "a second holder could ask about the settled slot"
+        );
+
+        let next = due(conn, &owner, CLASSIFY);
+        assert!(store::settle_slot(
+            conn,
+            &next,
+            &store::Settled::OwnAppHold {
+                reason: "app is closed".into()
+            },
+            None,
+            START
+        )
+        .unwrap());
+        let held = due(conn, &owner, CLASSIFY);
+        assert_eq!(held.next_due_at, 0);
+        assert!(
+            !store::same_slot(conn, &held).unwrap(),
+            "there is no timed slot for the manual command"
+        );
+        let manual = start(&held).expect("a manual command can start a held task");
+        assert!(before_own_app_question(conn, manual, HOLDER).unwrap());
+    });
+}
+
+#[test]
 fn restart_allows_only_tasks_with_a_durable_position() {
     let enabled: Vec<_> = crate::dreamer::tasks()
         .iter()

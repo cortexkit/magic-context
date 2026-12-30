@@ -155,6 +155,55 @@ fn next_due(db: &ContextDb) -> i64 {
 }
 
 #[tokio::test]
+async fn personal_guard_unreadable_chats_leave_managed_reflection_waiting() {
+    const REFLECT: &str = "reflect-events";
+    const REFLECT_ID: &str = "swe:reflect-patterns";
+    let f = Restart::new();
+    f.approve();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    f.session(db, "managed-yesterday", PROJECT, 1);
+    f.slot(
+        db,
+        &OwnerKey::project(PROJECT),
+        REFLECT_ID,
+        default_schedule(REFLECT),
+        f.now,
+    );
+    let engine = Arc::new(
+        Engine::for_process(vec![Box::new(RecordRun(REFLECT, f.runs.clone()))])
+            .with_leases(SampleLeases::granting()),
+    );
+
+    let store = f.fixture.dir.path().join("sessions.db");
+    let unavailable = f.fixture.dir.path().join("unavailable.db");
+    std::fs::rename(&store, &unavailable).unwrap();
+    assert!(module.personal_nightly_chats().await.is_none());
+    f.round(&module, &engine, f.now).await;
+    assert!(
+        f.runs.lock().unwrap().is_empty(),
+        "managed reflection ran without the chat exclusion"
+    );
+    let slot = db
+        .with_connection(|conn| store::schedule_of(conn, &OwnerKey::project(PROJECT), REFLECT_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.next_due_at, f.now);
+
+    std::fs::rename(&unavailable, &store).unwrap();
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(
+        f.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(task, _)| *task)
+            .collect::<Vec<_>>(),
+        [REFLECT]
+    );
+}
+
+#[tokio::test]
 async fn yesterdays_projects_due_slot_runs_after_restart_without_a_chat() {
     let f = Restart::new();
     let prior = f.fixture.start();

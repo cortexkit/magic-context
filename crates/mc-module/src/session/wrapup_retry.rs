@@ -550,3 +550,52 @@ impl Session {
         Some(request)
     }
 }
+
+#[cfg(test)]
+mod personal_guard_tests {
+    use super::*;
+    use crate::summary::account_wait::{AccountWait, SendKind, Waiting};
+
+    #[test]
+    fn personal_guard_closed_app_suppresses_an_armed_wrapup_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = crate::personal::tests::route(
+            dir.path(),
+            "wrapup",
+            true,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        let mut chat = Session::new(
+            &route,
+            &crate::personal::tests::setup("head"),
+            Features::NONE,
+            None,
+        );
+        chat.chat_scope = route.chat_scope.as_deref().cloned();
+        let mut retry = Retry::new(1_800_000_000_000);
+        retry.arm_fixture(1_800_000_000_000);
+        let deadline = retry.next().unwrap();
+        chat.wrapup_retry = Some(retry);
+        chat.wrapup_timer_ready = true;
+        assert_eq!(chat.wrapup_retry_deadline(), Some(deadline));
+
+        // Keep an armed retry in the fixture; the app-closed wait alone must hide it.
+        let wait = AccountWait::own_app_wait(
+            "opencode2",
+            "app_closed",
+            "the app is closed",
+            None,
+            SendKind::TurnOne,
+            1_800_000_000_000,
+        )
+        .unwrap();
+        chat.account_wait = Some(Waiting::new(wait, None));
+        assert_eq!(
+            chat.wrapup_retry_deadline(),
+            None,
+            "a closed app must not get a wrap-up timer"
+        );
+        assert!(chat.release_own_app_wait(false));
+        assert_eq!(chat.wrapup_retry_deadline(), Some(deadline));
+    }
+}

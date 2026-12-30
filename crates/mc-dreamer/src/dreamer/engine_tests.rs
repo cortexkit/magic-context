@@ -1244,6 +1244,83 @@ fn own_app_curate_fixture(db: &ContextDb) -> Arc<Engine> {
 }
 
 #[tokio::test]
+async fn personal_guard_unrecordable_dispatch_never_asks_the_app() {
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+
+    let (_dir, db) = store();
+    let engine = Arc::new(own_app_curate_fixture(&db).for_personal_projects());
+    let profile = profile();
+    let settings = Settings::default();
+    let now = now_ms();
+    assert!(engine.learn_personal_project(&db, PROJECT, FOLDER, profile.clone(), &settings, now));
+    make_due(&db);
+    db.with_connection(|conn| conn.execute_batch(
+        "CREATE TRIGGER replace_run_holder AFTER INSERT ON dream_task_runs BEGIN
+             UPDATE dream_task_runs SET batches_json=json_set(batches_json,'$[0].scheduled_run.holder','other-holder') WHERE id=NEW.id;
+         END;",
+    )).unwrap();
+    let owner = Arc::new(Owner::new(|_, _| {
+        Ok(json!({"result":{"none":{"code":"app_closed","message":"closed","retryable":true}}}))
+    }));
+    let chat = cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "night");
+    let app = OwnApp::new(
+        owner.clone(),
+        Target::Chat(chat),
+        "magic-context.dream.curate",
+    );
+    let due = db
+        .with_connection(|conn| store::due(conn, now))
+        .unwrap()
+        .remove(0);
+    engine
+        .run_due(
+            &db,
+            &app,
+            &settings,
+            due,
+            PROJECT,
+            FOLDER,
+            &profile,
+            DueStart::Scheduled,
+        )
+        .await;
+    assert!(
+        owner.calls().is_empty(),
+        "the app was asked without a dispatch record"
+    );
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("lock_lost"));
+}
+
+#[test]
+fn personal_guard_declarations_admit_only_scheduled_project_tasks() {
+    let profile = profile();
+    let managed = Engine::new("managed", crate::dreamer::tasks());
+    let personal = managed.for_personal_projects();
+    let kinds = |engine: &Engine| {
+        engine
+            .declarations(&profile)
+            .into_iter()
+            .map(|task| task["kind"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let managed_kinds = kinds(&managed);
+    let personal_kinds = kinds(&personal);
+    for kind in [
+        "review-user-memories",
+        "curate-workspace",
+        "lift-workspace",
+        "keeper",
+    ] {
+        assert!(managed_kinds.contains(&kind), "fixture must declare {kind}");
+        assert!(
+            !personal_kinds.contains(&kind),
+            "personal nights must not declare {kind}"
+        );
+    }
+    assert!(personal_kinds.contains(&"curate"));
+}
+
+#[tokio::test]
 async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
     use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
 
