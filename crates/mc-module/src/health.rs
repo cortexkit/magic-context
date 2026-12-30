@@ -280,6 +280,15 @@ impl Health {
     }
 }
 
+pub(crate) fn add_chat_route_counts(report: &mut HealthReport, (open, closed_idle): (usize, u64)) {
+    if let Some(metrics) = report.metrics.as_mut() {
+        // These are ledger counts, not a daemon census: fixed module routes
+        // are excluded, and the SDK may refuse or evict an entry independently.
+        metrics["chat_routes_open"] = json!(open);
+        metrics["chat_routes_closed_idle"] = json!(closed_idle);
+    }
+}
+
 /// The module works without the plugin's old database, so its state stays as
 /// it is. The line tells the person why their old chats aren't offered.
 pub(crate) fn name_unreadable_old_database(report: &mut HealthReport) {
