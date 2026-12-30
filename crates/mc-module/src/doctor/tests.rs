@@ -381,6 +381,27 @@ fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
     assert!(f.findings().is_empty());
 }
 
+// The check doesn't follow a link, so it can't know what the file behind it
+// holds.
+#[test]
+fn a_link_in_place_of_the_plugins_database_is_not_called_damaged() {
+    let f = Fixture::healthy();
+    let elsewhere = f.home.path().join("elsewhere.db");
+    fs::write(&elsewhere, vec![b'x'; 4096]).unwrap();
+    symlink(
+        &elsewhere,
+        f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB),
+    )
+    .unwrap();
+    let findings = f.findings();
+    assert!(
+        !serde_json::to_string(&findings)
+            .unwrap()
+            .contains("old_database.unreadable"),
+        "{findings:?}"
+    );
+}
+
 #[test]
 fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
     let f = Fixture::new();
