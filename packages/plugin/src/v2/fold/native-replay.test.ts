@@ -122,6 +122,31 @@ test("native replay reports an attachment it replaces with a note", async () => 
     ]);
 });
 
+test("native checkpoint replay keeps attachment bytes flat for image strip replay", async () => {
+    const f = fixture();
+    const data = "iVBORw0KGgo=";
+    f.rows[0]!.data.files = [
+        { mime: "image/png", data, name: "pixel.png", source: { type: "inline" } },
+    ];
+    const replay = new NativeFoldReplay(f.storage, () => f.reader);
+    const messages = await replay.restoreRead(
+        "s",
+        f.cut,
+        context([]).model,
+        f.reader.hostIdentity(),
+    );
+    expect(messages[0]?.content).toEqual([
+        { type: "text", text: "served" },
+        {
+            type: "media",
+            data,
+            mediaType: "image/png",
+            filename: "pixel.png",
+            restoredAttachment: true,
+        },
+    ]);
+});
+
 test("cached native bytes and id-less carriers survive a cut with detached copies", async () => {
     const f = fixture();
     f.rows[1]!.seq = 3;
