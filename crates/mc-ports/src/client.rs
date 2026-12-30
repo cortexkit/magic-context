@@ -211,6 +211,12 @@ pub trait RunnerClient: Send + Sync + 'static {
 
     /// Setup can signal a runner restart without a consumer reconnect.
     fn runner_setup(&self, _runner: &str) {}
+
+    /// The scope the daemon attested for this chat. The runner of a person's
+    /// own chats keeps them apart from the agents' and finds one only on a
+    /// route that carries this scope, so every later call about the chat has to.
+    fn runner_scope(&self, _session: &SessionRef, _scope: Option<&crate::route::ChatScope>) {}
+
     fn note_chat_scope(
         &self,
         _session: &SessionRef,

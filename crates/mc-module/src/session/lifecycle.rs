@@ -687,6 +687,10 @@ impl Session {
         changed
     }
 
+    pub(crate) fn chat_scope(&self) -> Option<&crate::route::ChatScope> {
+        self.chat_scope.as_ref()
+    }
+
     pub(crate) fn personal(&self) -> bool {
         self.chat_scope.as_ref().is_some_and(|scope| scope.personal)
     }
@@ -1132,6 +1136,7 @@ impl Session {
         // separate fact from this call's bind and can let a waiting summary
         // retrieve its result.
         let kind_changed = self.remember_chat_scope(route);
+        client.runner_scope(&self.key, self.chat_scope.as_ref());
         if let Some(scope) = self.chat_scope.as_ref().filter(|scope| !scope.personal) {
             client.note_chat_scope(&self.key, scope).await;
         }

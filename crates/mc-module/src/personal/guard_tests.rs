@@ -19,6 +19,7 @@ use cortexkit_role_llm_runner::{
     send::{SendReply, SendRequest},
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use subc_protocol::scope::ScopeKind;
@@ -206,10 +207,36 @@ struct BoundaryRunner {
     context_calls: ContextCalls,
     entries: Vec<Entry>,
     registry_project: Option<&'static str>,
+    /// The scope each chat's calls run under, and the one every call had.
+    scopes: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    calls: Arc<Mutex<Vec<Option<(String, u64)>>>>,
+}
+
+impl BoundaryRunner {
+    fn called(&self, session: &SessionRef) {
+        let scope = self.scopes.lock().unwrap().get(&session.session).cloned();
+        self.calls.lock().unwrap().push(scope);
+    }
 }
 
 impl RunnerClient for BoundaryRunner {
-    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+    fn runner_scope(&self, session: &SessionRef, scope: Option<&crate::route::ChatScope>) {
+        let mut scopes = self.scopes.lock().unwrap();
+        match scope {
+            Some(scope) => scopes.insert(
+                session.session.clone(),
+                (scope.scope_ref.clone(), scope.scope_epoch),
+            ),
+            None => scopes.remove(&session.session),
+        };
+    }
+
+    async fn read(
+        &self,
+        session: &SessionRef,
+        request: ReadRequest,
+    ) -> Result<ReadPage, ClientError> {
+        self.called(session);
         let mut head = Head::new();
         head.newest = self.entries.last().map(cursor);
         let entries = match request.select {
@@ -234,15 +261,17 @@ impl RunnerClient for BoundaryRunner {
         Ok(ReadPage::new(entries, head))
     }
 
-    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+    async fn applied_view(&self, session: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        self.called(session);
         Ok(AppliedViewAnswer::new())
     }
 
     async fn apply_view(
         &self,
-        _: &SessionRef,
+        session: &SessionRef,
         _: ApplyViewRequest,
     ) -> Result<ApplyViewAnswer, ClientError> {
+        self.called(session);
         Ok(ApplyViewAnswer::Accepted)
     }
 
@@ -619,4 +648,63 @@ async fn personal_project_hold_cannot_be_released_by_a_reply_about_another_proje
         !held(),
         "a definite managed answer is accepted for the named project"
     );
+}
+
+#[tokio::test]
+async fn every_call_about_a_personal_chat_knows_its_scope_also_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = || {
+        (
+            Some(ContextDb::open(&dir.path().join("mc.db")).unwrap()),
+            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+        )
+    };
+    drop(database(dir.path()));
+    let personal = route(dir.path(), "scoped", true, ScopeKind::Head);
+    let scope = Some(("fixture-epoch".to_owned(), 1));
+    let entries: Vec<_> = (1..=3)
+        .map(|ordinal| Entry::new(ordinal, format!("m{ordinal}"), Role::User, 1, vec![]))
+        .collect();
+    let mut request = setup("head");
+    request.newest = entries.last().map(cursor);
+
+    let client = BoundaryRunner {
+        entries: entries.clone(),
+        ..Default::default()
+    };
+    let calls = client.calls.clone();
+    let (db, store) = stores();
+    let module = Module::new(client, Settings::default(), db, store);
+    module.setup(personal.clone(), request).unwrap();
+    module.idle_foreground(&personal.session).await.unwrap();
+    let made = std::mem::take(&mut *calls.lock().unwrap());
+    assert!(!made.is_empty(), "Setup reads the chat");
+    assert!(made.iter().all(|call| *call == scope), "{made:?}");
+    drop(module);
+
+    // A command can load the chat before the runner sets it up again.
+    let client = BoundaryRunner {
+        entries,
+        ..Default::default()
+    };
+    let scopes = client.scopes.clone();
+    let (db, store) = stores();
+    let module = Module::new(client, Settings::default(), db, store);
+    let command = async |method: &str, version: Option<&Value>| {
+        let mut params = json!({
+            "id":"flush","subject":{"kind":"session","session":personal.session},"args":{},
+            "caller":{"app":"opencode2","admission":"operator_app"}});
+        if let Some(version) = version {
+            params["preview_version"] = version.clone();
+            params["request_id"] = json!("scoped-flush");
+        }
+        let body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+        module
+            .command_on_personal_chat(crate::user_commands::decode(&body).unwrap().unwrap())
+            .await
+    };
+    let preview = command("commands.preview", None).await.unwrap();
+    assert!(scopes.lock().unwrap().is_empty(), "a preview wakes nobody");
+    let _ = command("commands.run", Some(&preview["version"])).await;
+    assert_eq!(scopes.lock().unwrap().get("scoped").cloned(), scope);
 }

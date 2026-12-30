@@ -567,7 +567,7 @@ mod personal_guard_tests {
         );
         let mut chat = Session::new(
             &route,
-            &crate::personal::tests::setup("head"),
+            &crate::personal::tests::head_setup(),
             Features::NONE,
             None,
         );

@@ -59,6 +59,10 @@ pub(crate) fn route(root: &Path, chat: &str, personal: bool, kind: ScopeKind) ->
     }
 }
 
+pub(crate) fn head_setup() -> SetupRequest {
+    setup("head")
+}
+
 pub(crate) fn setup(preset: &str) -> SetupRequest {
     SetupRequest::new(
         preset.to_owned(),

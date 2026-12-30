@@ -1465,6 +1465,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         cold.personal_background = Some(inner.personal_background.clone());
                         project_packs::load_saved(&inner, agent.as_deref(), &mut cold);
                         cold.memory_context_not_read_yet();
+                        inner.client.runner_scope(&held_key, cold.chat_scope());
                         session = Some(cold);
                     }
                 }
@@ -2439,6 +2440,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
                             fresh.personal_background = Some(inner.personal_background.clone());
+                            inner.client.runner_scope(&held_key, fresh.chat_scope());
                             if !without_state {
                                 fresh.set_store(inner.store.clone());
                             }
