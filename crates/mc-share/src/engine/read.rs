@@ -72,20 +72,21 @@ impl Engine {
             line: numbers.line.clone(),
             file,
         });
-        let changed_ancestry =
-            observed
-                .as_ref()
-                .zip(numbers.as_ref())
-                .is_some_and(|(new, numbers)| {
-                    let contains =
-                        |file: &str| new.file == file || numbers.chain.iter().any(|id| id == file);
-                    state.head_seen.as_ref().is_some_and(|old| {
-                        old.line != new.line || old.created != new.created || !contains(&old.file)
-                    }) || state
-                        .merging
-                        .as_ref()
-                        .is_some_and(|old| !contains(&old.file))
-                });
+        let changed_ancestry = observed
+            .as_ref()
+            .zip(numbers.as_ref())
+            // Without public coordinates, an unfinished merge cannot
+            // prove that any of its file credits apply to this head.
+            .map_or(state.merging.is_some(), |(new, numbers)| {
+                let contains =
+                    |file: &str| new.file == file || numbers.chain.iter().any(|id| id == file);
+                state.head_seen.as_ref().is_some_and(|old| {
+                    old.line != new.line || old.created != new.created || !contains(&old.file)
+                }) || state
+                    .merging
+                    .as_ref()
+                    .is_some_and(|old| !contains(&old.file))
+            });
         let (head_fits, position_fits) = if let Some(head) = &numbers {
             let head_fits =
                 head.created == mailbox.created && fits(hub, &mailbox, &head.position()).await?;
@@ -108,7 +109,6 @@ impl Engine {
                 .is_some_and(|created| created != mailbox.created);
             let rewind = changed_ancestry
                 || changed_mailbox
-                || state.merging.is_some()
                 || !position_fits
                 || (state.opaque_rewind.as_ref() != Some(&recovery) && !head_fits);
             if rewind {
@@ -170,21 +170,16 @@ impl Engine {
             {
                 state.position = current.head.position();
                 self.restart_reader = true;
-            } else if !reset && !state.damaged_file && state.position.number > at {
-                // A position inherited from a later file need not have a
-                // reader log. Even a complete byte log on another branch
-                // cannot restore receipts learned only from the lost file.
-                let expected = state
-                    .position
-                    .number
-                    .saturating_sub(at.max(mailbox.first.saturating_sub(1)));
-                if changed_ancestry
-                    || store.mailbox_log(mailbox.first, at, RETAIN)?.suffix_read < expected
-                {
-                    state.position = current.head.position();
-                    self.restart_reader = true;
-                    reread_suffix = true;
-                }
+            } else if !reset
+                && !state.damaged_file
+                && state.position.number > at
+                && changed_ancestry
+            {
+                // Reread this branch's suffix: even a complete byte log
+                // cannot restore receipts learned from a file on another branch.
+                state.position = current.head.position();
+                self.restart_reader = true;
+                reread_suffix = true;
             }
             state.line = Some(current.head.line.clone());
             state.inaccessible = None;

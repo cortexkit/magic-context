@@ -105,7 +105,7 @@ impl Engine {
                 })
                 .await?;
                 match cas(hub, &view.token, &bytes).await? {
-                    (Published::Accepted(number), _) => {
+                    (Published::Accepted(_), _) => {
                         let mut local = store.state()?;
                         local.merging = Some(file.clone());
                         store.apply(Update::State(local))?;
@@ -147,20 +147,15 @@ impl Engine {
                         store.apply(Update::State(local))?;
                         purge_parts(hub, purge).await?;
                         let mailbox = hub.mailbox().await?;
-                        let trim = store
+                        let retain_from = store
                             .mailbox_log(mailbox.first, head.at, RETAIN)?
-                            .trim_through;
+                            .retain_from;
                         // Sessions fence sequence reuse. Within this session
-                        // a trim calculated from this head refers to the same messages.
-                        if mailbox.created == head.created
-                            && trim > 0
-                            && hub
-                                .head()
-                                .await?
-                                .as_ref()
-                                .is_some_and(|head| head.number == number && head.bytes == bytes)
-                        {
-                            hub.purge_mailbox(trim).await?;
+                        // a successor still covers the messages this file covered.
+                        if let Some(first_kept) = retain_from.filter(|first_kept| {
+                            mailbox.created == head.created && *first_kept > mailbox.first
+                        }) {
+                            hub.purge_mailbox(first_kept - 1).await?;
                         }
                         return Ok(Activity::Progress);
                     }

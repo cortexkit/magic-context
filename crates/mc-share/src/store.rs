@@ -194,15 +194,14 @@ pub struct ReadEntry {
 /// Aggregate derived from only the locally read, contiguous mailbox prefix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MailboxLog {
-    /// Number of surviving messages actually read after the coverage cut.
-    pub suffix_read: u64,
     /// Bytes read after the current checkpoint's coverage cut.
     pub suffix_bytes: usize,
     /// Oldest recognized key epoch after that cut.
     pub suffix_key: Option<u64>,
-    /// Largest covered number that can be discarded while retaining the
-    /// requested number of bytes; zero when the known prefix is too short.
-    pub trim_through: u64,
+    /// Oldest message to keep, inclusive: the first known covered number
+    /// whose byte sum, starting at `at` and going backwards, reaches `retain`.
+    /// None means not enough bytes are known, so no covered messages are purged.
+    pub retain_from: Option<u64>,
 }
 
 /// Amount of storage and age of envelopes still unread by this computer.
@@ -333,7 +332,10 @@ pub trait Store {
     /// Small counters for health and the file-writing limit.
     fn carried_totals(&mut self) -> Result<CarriedTotals, Unavailable>;
     /// Aggregate the valid reader log; entries below the stream's first number
-    /// or above our durable position do not contribute.
+    /// or above our durable position do not contribute. For retention, sum
+    /// known covered entries newest first and return the first number whose
+    /// inclusive sum reaches `retain`. Ignore gaps; uncounted bytes can only
+    /// increase the retained bytes.
     fn mailbox_log(
         &mut self,
         first: u64,
@@ -525,23 +527,17 @@ impl Store for MemoryStore {
     ) -> Result<MailboxLog, Unavailable> {
         let mut log = MailboxLog::default();
         for (_, entry) in self.read_log.range(first.max(at.saturating_add(1))..) {
-            log.suffix_read += 1;
             log.suffix_bytes += entry.bytes;
             log.suffix_key = log.suffix_key.into_iter().chain(entry.key_epoch).min();
         }
         if first <= at {
             let mut retained = 0;
-            let mut next = at;
             for (&number, entry) in self.read_log.range(first..=at).rev() {
-                if number != next {
-                    break;
-                }
-                if retained >= retain {
-                    log.trim_through = number;
-                    break;
-                }
                 retained += entry.bytes;
-                next = number.saturating_sub(1);
+                if retained >= retain {
+                    log.retain_from = Some(number);
+                    break;
+                }
             }
         }
         Ok(log)

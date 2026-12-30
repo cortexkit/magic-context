@@ -371,10 +371,18 @@ fn lost_head_ack_keeps_parts_and_sets_credit_without_echo() {
     let mut a = Node::new("a", Keys::new([1]));
     let r = body("r", Rank::default(), "file-only", &["missing"]);
     a.put(r.clone(), true);
-    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Progress);
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Progress);
     assert!(a.store.pending(10).unwrap().is_empty());
     assert!(hub.mailbox.messages.is_empty());
     let (file, head) = open_head(&hub, &a.keys);
+    assert_eq!(
+        a.store.state().unwrap().merged,
+        Some(FileRef {
+            file: file.clone(),
+            parts: head.parts
+        })
+    );
     assert!(hub.files.parts.contains_key(&PartName { file, index: 0 }));
     assert_eq!(
         hub.uploads, 1,
@@ -384,6 +392,63 @@ fn lost_head_ack_keeps_parts_and_sets_credit_without_echo() {
     let mut b = Node::new("b", Keys::new([1]));
     drain(&mut hub, &mut time, &mut [&mut b]);
     assert!(b.has(&r));
+}
+
+#[test]
+fn a_lost_cas_answer_keeps_the_file_referenced_by_its_successor() {
+    fn advance_and_damage(hub: &mut MemoryHub) {
+        let keys = Keys::new([1]);
+        let (file, head) = open_head(hub, &keys);
+        let name = PartName {
+            file: file.clone(),
+            index: 0,
+        };
+        let part = run(wire::open_part(
+            &keys,
+            &FileRef {
+                file,
+                parts: head.parts,
+            },
+            0,
+            &hub.files.parts[&name].1,
+        ))
+        .unwrap();
+        fixture_successor(hub, "successor", 1, part.versions);
+        hub.files
+            .parts
+            .remove(&PartName {
+                file: "successor".into(),
+                index: 0,
+            })
+            .unwrap();
+    }
+
+    let mut hub = hub();
+    let mut time = SimTime::seed(57);
+    let mut a = Node::new("a", Keys::new([1]));
+    let x = body(
+        "x",
+        Rank::default(),
+        "survives only in previous",
+        &["missing"],
+    );
+    a.put(x.clone(), true);
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Progress);
+    hub.cas_answers.push_back(Answer::Lost);
+    hub.after_head = Some(advance_and_damage);
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Retry);
+    assert!(hub.mailbox.messages.is_empty());
+    let (file, head) = open_head(&hub, &a.keys);
+    assert_eq!(file, "successor");
+    let previous = head.previous.unwrap();
+    assert!(hub.files.parts.contains_key(&PartName {
+        file: previous.file,
+        index: 0
+    }));
+
+    let mut b = Node::new("b", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut b]);
+    assert!(b.has(&x));
 }
 
 #[test]
@@ -591,11 +656,23 @@ fn a_damaged_checkpoint_does_not_skip_its_surviving_mailbox_prefix() {
     let (damaged, head) = open_head(&hub, &a.keys);
     assert_eq!(head.at, number);
     assert!(head.previous.is_some());
+    let mut b = Node::new("b", Keys::new([1, 2]));
+    drain(&mut hub, &mut time, &mut [&mut b]);
+    assert_eq!(b.store.state().unwrap().position.number, number);
+    assert_eq!(b.store.mailbox_log(number, 0, 0).unwrap().suffix_bytes, 0);
     hub.files.parts.remove(&PartName {
         file: damaged,
         index: 0,
     });
-    let mut b = Node::new("b", Keys::new([1, 2]));
+    b.engine.check_now();
+    assert_eq!(b.step(&mut hub, &mut time), Activity::Progress);
+    assert_eq!(b.store.state().unwrap().position.number, number - 1);
+    assert_eq!(b.step(&mut hub, &mut time), Activity::Progress);
+    assert_eq!(b.store.state().unwrap().position.number, number);
+    assert_eq!(
+        b.store.mailbox_log(number, 0, 0).unwrap().suffix_bytes,
+        hub.mailbox.messages[&number].bytes.len()
+    );
     drain(&mut hub, &mut time, &mut [&mut b]);
     assert!(b.has(&x));
 }
@@ -1094,7 +1171,12 @@ fn opening_a_local_carried_copy_after_restore_does_not_invent_credit() {
     assert!(a.has(&r) && b.has(&r));
 }
 
-fn fixture_successor(hub: &mut MemoryHub, file: &str, epoch: u64, versions: Vec<Version>) {
+pub(super) fn fixture_successor(
+    hub: &mut MemoryHub,
+    file: &str,
+    epoch: u64,
+    versions: Vec<Version>,
+) {
     let keys = Keys::new([1, 2, 3]);
     let (parent, mut head) = open_head(hub, &keys);
     head.chain.insert(0, parent.clone());

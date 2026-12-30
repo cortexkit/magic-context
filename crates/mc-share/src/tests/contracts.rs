@@ -1,11 +1,11 @@
 use super::{
-    courses::{body, drain, entropy, hub, message, open_head, Node},
+    courses::{body, drain, entropy, fixture_successor, hub, message, open_head, Node},
     memory_hub::MemoryHub,
     run, Keys, SimTime,
 };
 use crate::{
     hub::{PartName, Published, Session},
-    store::{RememberedMessage, Store, Update},
+    store::{Credit, MemoryStore, ReadEntry, RememberedMessage, Store, Update},
     wire::{self, Carried, FileRef},
     Activity, Change, Lease, Rank, Runtime,
 };
@@ -480,8 +480,8 @@ fn file_only_restore(read_while_opaque: bool) {
     drain(&mut hub, &mut time, &mut [&mut c]);
     assert_eq!(c.store.state().unwrap().position.number, number);
     assert_eq!(
-        c.store.mailbox_log(1, 0, 3_000_000).unwrap().suffix_read,
-        u64::from(read_while_opaque)
+        c.store.mailbox_log(1, 0, 3_000_000).unwrap().suffix_bytes > 0,
+        read_while_opaque
     );
     assert!(c.store.carried().unwrap().is_empty());
 
@@ -496,4 +496,133 @@ fn file_only_restore(read_while_opaque: bool) {
     drain(&mut hub, &mut time, &mut [&mut c]);
     assert!(open_head(&hub, &c.keys).1.settled.contains(&digest));
     assert!(c.has(&original));
+}
+
+#[test]
+fn a_stop_while_crediting_an_install_cannot_leave_credits_after_rollback() {
+    use super::{memory_hub::ScheduledHub, scheduler::Replica};
+    use std::{
+        sync::{Arc, Mutex},
+        task::Poll,
+    };
+
+    let mut hub = hub();
+    let mut time = SimTime::seed(58);
+    let mut initial = Node::new("writer", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut initial]);
+    let base = hub.files.clone();
+    let base_file = initial.store.state().unwrap().merged;
+    let shared = ScheduledHub(Arc::new(Mutex::new(hub)));
+    let mut writer = Replica::new("writer", Keys::new([1, 2]));
+    *writer.store.0.borrow_mut() = initial.store;
+    let x = body(
+        "x",
+        Rank::default(),
+        "locally credited before the stop",
+        &["missing"],
+    );
+    time.clock = (0..150)
+        .find_map(|_| match writer.poll(&shared, &mut time) {
+            Poll::Ready(Activity::WaitUntil(wake)) => Some(wake),
+            _ => None,
+        })
+        .expect("key rotation schedules an elective write");
+    writer.put(x.clone(), true);
+
+    for _ in 0..250 {
+        let _ = writer.poll(&shared, &mut time);
+        if shared.0.lock().unwrap().files.head != base.head {
+            break;
+        }
+    }
+    let (installed, _) = open_head(&shared.0.lock().unwrap(), &writer.keys);
+    assert_ne!(Some(&installed), base_file.as_ref().map(|file| &file.file));
+    assert!(writer.in_flight());
+    assert!(shared.0.lock().unwrap().mailbox.messages.is_empty());
+    writer.store.0.borrow_mut().interrupt_after = Some(2);
+    assert_eq!(
+        writer.poll(&shared, &mut time),
+        Poll::Ready(Activity::Retry)
+    );
+    assert_eq!(
+        writer.store.0.borrow().rows["x"].credit,
+        Some(Credit::File(installed))
+    );
+    assert_eq!(writer.store.state().unwrap().merged, base_file);
+
+    writer.stop();
+    shared.0.lock().unwrap().restore_files(base);
+    let checked = (0..100).find_map(|_| match writer.poll(&shared, &mut time) {
+        Poll::Ready(activity) => Some(activity),
+        Poll::Pending => None,
+    });
+    assert_eq!(checked, Some(Activity::Progress));
+    assert_eq!(writer.store.pending(1).unwrap(), vec![x]);
+}
+
+#[test]
+fn retention_keeps_the_threshold_message_even_with_gaps_in_the_reader_log() {
+    let mut store = MemoryStore::default();
+    for (number, bytes, key_epoch) in [(2, 7, 1), (4, 8, 2), (7, 12, 3)] {
+        let mut state = store.state().unwrap();
+        state.position.number = number - 1;
+        store.apply(Update::State(state)).unwrap();
+        store
+            .apply(Update::Read {
+                position: wire::Position {
+                    number,
+                    id: Some(number.to_string()),
+                },
+                entry: ReadEntry {
+                    bytes,
+                    key_epoch: Some(key_epoch),
+                },
+                digest: number.to_string(),
+                versions: Vec::new(),
+                carried: None,
+                broken: false,
+            })
+            .unwrap();
+    }
+    let log = store.mailbox_log(1, 5, 10).unwrap();
+    assert_eq!(log.retain_from, Some(2));
+    assert_eq!((log.suffix_bytes, log.suffix_key), (12, Some(3)));
+    assert_eq!(store.mailbox_log(3, 5, 10).unwrap().retain_from, None);
+}
+
+#[test]
+fn an_unidentifiable_head_cannot_confirm_credits_from_an_unfinished_merge() {
+    let mut hub = hub();
+    let mut time = SimTime::seed(59);
+    let mut initial = Node::new("initial", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut initial]);
+    let mut unknown = hub.files.clone();
+    future_form(&mut unknown.head.as_mut().unwrap().bytes);
+
+    let x = body(
+        "x",
+        Rank::default(),
+        "learned only from an interrupted merge",
+        &[],
+    );
+    fixture_successor(&mut hub, "readable", 1, vec![x.clone()]);
+    let readable = hub.files.clone();
+    hub.restore_files(unknown.clone());
+    let mut a = Node::new("a", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert!(a.store.state().unwrap().opaque_rewind.is_some());
+
+    hub.restore_files(readable);
+    a.stop();
+    a.store.interrupt_after = Some(2);
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Retry);
+    assert_eq!(
+        a.store.rows["x"].credit,
+        Some(Credit::File("readable".into()))
+    );
+
+    hub.restore_files(unknown);
+    a.stop();
+    assert_eq!(a.step(&mut hub, &mut time), Activity::Progress);
+    assert_eq!(a.store.pending(1).unwrap(), vec![x]);
 }
