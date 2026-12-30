@@ -10,8 +10,20 @@ use serde_json::{json, Value};
 
 /// The old plugin's folder for downloaded models, beside its `context.db`.
 const MODELS: &str = "models";
-/// A folder of models that a removal has already taken over.
+/// A folder of models that a removal has already taken over: this and the
+/// removing process's id.
 const REMOVING: &str = "models.removing-";
+
+/// Whether a removal can have given a folder this name. Anything else with
+/// the same beginning is somebody's own, a copy for example.
+fn half_removed(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(REMOVING))
+        .is_some_and(|id| {
+            id.parse::<u32>()
+                .is_ok_and(|parsed| parsed.to_string() == id)
+        })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
@@ -127,7 +139,7 @@ fn clean(folder: &Path, yes: bool) -> io::Result<Outcome> {
         let entry = entry?;
         let name = entry.file_name();
         let whole = name == MODELS;
-        if !whole && !name.to_string_lossy().starts_with(REMOVING) {
+        if !whole && !half_removed(&name) {
             continue;
         }
         // `DirEntry::file_type` doesn't follow a link. Its target may be a
@@ -258,8 +270,17 @@ mod tests {
     fn a_removal_that_was_cut_off_is_finished_by_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
         model(dir.path(), "models.removing-17");
+        let own = [
+            "models.removing-",
+            "models.removing-+17",
+            "models.removing-17-copy",
+            "models.removing-backup",
+        ];
+        for name in own {
+            model(dir.path(), name);
+        }
         assert_eq!(clean(dir.path(), true).unwrap().model, Some(750));
-        assert!(names(dir.path()).is_empty());
+        assert_eq!(names(dir.path()), own);
     }
 
     #[cfg(unix)]
