@@ -910,7 +910,7 @@ function withV2ContextPass<T>(
 }
 
 /**
- * Every pre-provider refusal on OpenCode 2 ends the turn with `session.interrupt`, which
+ * A primary pre-provider refusal on OpenCode 2 ends the turn with `session.interrupt`, which
  * the host records as a bare `outcome: "interrupted"` row: no error text reaches the
  * transcript, and under `opencode service` the server's stderr goes nowhere. The only
  * durable record of why a turn died is this log line, so it is written before the
@@ -5323,7 +5323,7 @@ async function setupContext(
         );
         const checkBudget = applyImageBudget && (managedContext || generate);
         if (!hasCheckpoint && !checkBudget) return;
-        const checkReplay = applyImageBudget && generateReplay;
+        const checkGenerate = applyImageBudget && generate;
         const key = fitModelKey(draft);
         const imagesInvalidated = () =>
             checkBudget &&
@@ -5351,14 +5351,17 @@ async function setupContext(
         const useUntrimmedSizing = () =>
             imagesInvalidated() && !imageBudgetModels.get(key)?.runtimeProvider;
         let sizeUntrimmed = useUntrimmedSizing();
-        // Check a draft with no projected eviction only for a checkpoint, a side question
-        // appended to a saved request, or missing model metadata that leaves eviction unknown.
+        // A side question can overflow even on a replay miss with no images.
         const shouldSize = () =>
-            hasCheckpoint || checkReplay || sizing?.evictedImages || sizeUntrimmed;
+            hasCheckpoint || checkGenerate || sizing?.evictedImages || sizeUntrimmed;
         if (!shouldSize()) return;
         const resolveLimit = () => {
             const { providerID, id } = draft.model;
-            const context = { db: storage.current() ?? undefined, sessionID: draft.sessionID };
+            const context = {
+                db: storage.current() ?? undefined,
+                sessionID: draft.sessionID,
+                readOnly: generate,
+            };
             return (
                 resolveContextWindowGeometry(providerID, id, context)?.usableHard ??
                 resolveTrustedContextLimit(providerID, id, context)
@@ -5400,12 +5403,15 @@ async function setupContext(
         try {
             estimate = estimateCheckpointRequest(draft, sizing?.messages, sizeUntrimmed);
         } catch (cause) {
-            await refuseBeforeProvider(
-                context.session,
-                draft.sessionID,
-                `${kind}-fit-estimate`,
-                cause,
-            );
+            if (generate)
+                sessionLog(draft.sessionID, `v2 generate refusal: arm=${kind}-fit-estimate`);
+            else
+                await refuseBeforeProvider(
+                    context.session,
+                    draft.sessionID,
+                    `${kind}-fit-estimate`,
+                    cause,
+                );
             throw new V2ContextRefusal(
                 hasCheckpoint
                     ? "Magic Context could not size the host checkpoint."
@@ -5426,11 +5432,19 @@ async function setupContext(
         const oversized =
             measured !== undefined ? tokens > limit : isClearlyOverWindow(tokens, limit);
         if (!oversized) return;
+        const message = hasCheckpoint
+            ? "Magic Context refused an oversized host checkpoint."
+            : "Magic Context refused a request over the model's context window.";
+        const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
+        // Generate shares the primary session ID, not its pending turn or recovery state.
+        if (generate) {
+            sessionLog(draft.sessionID, `v2 generate refusal: arm=${kind}-over-window ${detail}`);
+            throw new V2ContextRefusal(message);
+        }
         if (!applyImageBudget) {
             await refuseBeforeProvider(context.session, draft.sessionID, "checkpoint-over-window");
-            throw new V2ContextRefusal("Magic Context refused an oversized host checkpoint.");
+            throw new V2ContextRefusal(message);
         }
-        const detail = `estimated input ${tokens} tokens exceeds the usable input limit of ${limit} tokens`;
         if (kind === "image-budget" && db && !rustModeModuleClient) {
             // The local refusal has no provider limit to learn. Arm the existing
             // recovery path with the rejected input, not a new provider sample.
@@ -5461,11 +5475,7 @@ async function setupContext(
             draft.sessionID,
         );
         await refuseBeforeProvider(context.session, draft.sessionID, `${kind}-over-window`, detail);
-        throw new V2ContextRefusal(
-            hasCheckpoint
-                ? "Magic Context refused an oversized host checkpoint."
-                : "Magic Context refused a request over the model's context window.",
-        );
+        throw new V2ContextRefusal(message);
     };
     const withContextHold = (
         draft: SessionContext,

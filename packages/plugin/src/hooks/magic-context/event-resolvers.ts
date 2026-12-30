@@ -23,19 +23,28 @@ import {
     logCatalogModelLimitIssues,
 } from "../../shared/models-dev-cache";
 import { applyProvenInputFloor, hasTrustedAbsoluteWall } from "../../shared/window-geometry";
-import { resolveOpenCodeProvenInputFloor } from "./opencode-proven-floor";
+import {
+    readOpenCodeProvenInputFloor,
+    resolveOpenCodeProvenInputFloor,
+} from "./opencode-proven-floor";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
 
 export { DEFAULT_CONTEXT_LIMIT, escalationBands, MAX_EXECUTE_THRESHOLD };
 
+interface WindowContext {
+    db?: ContextDatabase;
+    sessionID?: string;
+    /** Side requests use the same evidence but do not repair the primary session. */
+    readOnly?: boolean;
+}
+
 function modelMatchedPersistedUsage(
-    db: ContextDatabase | undefined,
-    sessionID: string | undefined,
+    { db, sessionID, readOnly }: WindowContext = {},
     modelKey: string | undefined,
 ): NonNullable<ReturnType<typeof loadPersistedUsage>> | undefined {
     if (!db || !sessionID || !modelKey) return undefined;
     try {
-        resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
+        if (!readOnly) resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
         const persisted = loadPersistedUsage(db, sessionID);
         if (
             persisted !== null &&
@@ -51,16 +60,17 @@ function modelMatchedPersistedUsage(
 }
 
 function modelMatchedProvenContextLimit(
-    db: ContextDatabase | undefined,
-    sessionID: string | undefined,
+    { db, sessionID, readOnly }: WindowContext = {},
     modelKey: string | undefined,
-): number | undefined {
+): { limit?: number; legacy?: number } | undefined {
     if (!db || !sessionID || !modelKey) return undefined;
     try {
         // Reload clears stale pressure, not the model's accepted-input proof.
         // Read the floor independently of loadPersistedUsage's zero-usage gate.
-        const provenLimit = resolveOpenCodeProvenInputFloor(db, sessionID, modelKey);
-        return isSaneLimit(provenLimit) ? provenLimit : undefined;
+        const { tokens, legacy } = readOnly
+            ? readOpenCodeProvenInputFloor(db, sessionID, modelKey)
+            : { tokens: resolveOpenCodeProvenInputFloor(db, sessionID, modelKey) };
+        return { limit: isSaneLimit(tokens) ? tokens : undefined, legacy };
     } catch {
         // Floor resolution is best-effort; catalog and overflow limits still apply.
         return undefined;
@@ -70,10 +80,10 @@ function modelMatchedProvenContextLimit(
 function applySessionProvenFloor(
     geometry: NonNullable<ReturnType<typeof getSdkWindowGeometry>>,
     provenLimit: number | undefined,
-    ctx?: { db?: ContextDatabase; sessionID?: string },
+    ctx?: WindowContext,
 ) {
     const result = applyProvenInputFloor(geometry, provenLimit);
-    if (result.refused && ctx?.db && ctx.sessionID) {
+    if (result.refused && ctx?.db && ctx.sessionID && !ctx.readOnly) {
         const persisted = loadPersistedUsage(ctx.db, ctx.sessionID);
         const impossiblePressure = persisted?.usage.inputTokens
             ? persisted.usage.inputTokens > result.refused.absoluteWall
@@ -96,7 +106,7 @@ function applySessionProvenFloor(
 export function resolveContextWindowGeometry(
     providerID: string | undefined,
     modelID: string | undefined,
-    ctx?: { db?: ContextDatabase; sessionID?: string },
+    ctx?: WindowContext,
 ) {
     if (!providerID || !modelID) return undefined;
     const modelKey = resolveModelKey(providerID, modelID);
@@ -120,7 +130,7 @@ export function resolveContextWindowGeometry(
     if (!geometry || detected !== undefined) return geometry;
     return applySessionProvenFloor(
         geometry,
-        modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey),
+        modelMatchedProvenContextLimit(ctx, modelKey)?.limit,
         ctx,
     );
 }
@@ -168,7 +178,7 @@ export function resolveContextLimit(
             : undefined;
     let resolved = fromModelsDev ?? detected ?? DEFAULT_CONTEXT_LIMIT;
     if (detected === undefined) {
-        const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
+        const provenLimit = modelMatchedProvenContextLimit(ctx, modelKey)?.limit;
         if (isSaneLimit(provenLimit)) {
             const geometry = resolveContextWindowGeometry(providerID, modelID, ctx);
             if (ctx?.reservation !== "none" && geometry) {
@@ -210,7 +220,7 @@ export function resolveContextLimit(
 export function resolveTrustedContextLimit(
     providerID: string | undefined,
     modelID: string | undefined,
-    ctx?: { db?: ContextDatabase; sessionID?: string },
+    ctx?: WindowContext,
 ): number | undefined {
     const modelKey = resolveModelKey(providerID, modelID);
     let detected: number | undefined;
@@ -242,15 +252,19 @@ export function resolveTrustedContextLimit(
 
     // A successful request is a lower bound on the usable window. Keep that
     // model-scoped proof when a later catalog response regresses below it.
-    const provenLimit = modelMatchedProvenContextLimit(ctx?.db, ctx?.sessionID, modelKey);
+    const proof = modelMatchedProvenContextLimit(ctx, modelKey);
+    const provenLimit = proof?.limit;
     if (typeof fromModelsDev === "number" && fromModelsDev > 0) {
         return isSaneLimit(provenLimit) ? Math.max(fromModelsDev, provenLimit) : fromModelsDev;
     }
     if (isSaneLimit(provenLimit)) return provenLimit;
+    // The normal legacy repair clears lastUsageContextLimit. Ignore that stale
+    // denominator on a read-only request too, without persisting the repair.
+    if (proof?.legacy !== undefined) return undefined;
 
     // Unknown models still need the prior usage-derived denominator for token
     // thresholds even when no successful high-water mark has been recorded.
-    const persisted = modelMatchedPersistedUsage(ctx?.db, ctx?.sessionID, modelKey);
+    const persisted = modelMatchedPersistedUsage(ctx, modelKey);
     return isSaneLimit(persisted?.lastUsageContextLimit)
         ? persisted.lastUsageContextLimit
         : undefined;
