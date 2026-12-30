@@ -1033,6 +1033,25 @@ fn applying_drops_an_invalid_cue_and_writes_the_rest() {
     assert_eq!(store.stored(3).0, None);
 }
 
+#[test]
+fn a_shared_revision_change_fences_a_cue_even_when_its_text_is_unchanged() {
+    let store = store(&[row(1), row(2)]);
+    let batch = &store.batches()[0];
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::shared_changes::install(&tx).unwrap();
+        tx.commit().unwrap();
+    });
+    store.execute("UPDATE memories SET importance = 95, revision = revision + 1 WHERE id = 1");
+    let applied = store.apply(batch, &manifest(&[(1, "old anchor"), (2, "fresh anchor")]));
+    assert_eq!(
+        applied.dropped_texts(),
+        ["memory 1 changed after the batch read it"]
+    );
+    assert_eq!(store.stored(1).0, None);
+    assert_eq!(store.stored(2).0.as_deref(), Some("fresh anchor"));
+}
+
 pub fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_read_it(
     assert_run_dropped_kinds: fn(
         &rusqlite::Connection,

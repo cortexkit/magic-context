@@ -234,7 +234,7 @@ fn run(seed: u64) {
     let stale = (selected + 1) % count;
     let sql = format!("UPDATE memories SET importance = 65 WHERE global_id = '{first}'");
     nodes[stale].night(&sql, 42);
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         // Stop with the edit committed but its note not yet settled.
         let saved = copy_db(&nodes[selected].dir);
         nodes[selected] = opened(saved, &names[selected]);

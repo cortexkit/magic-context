@@ -473,6 +473,34 @@ pub fn a_primer_changed_after_the_run_read_it_is_not_overwritten(
 }
 
 #[test]
+fn a_shared_primer_revision_change_fences_an_answer_even_with_the_same_clock() {
+    let store = store();
+    store.db.with_connection(|conn| {
+        insert_primer(conn, &primer(1), "active");
+        let tx = conn.transaction().unwrap();
+        mc_db::shared_changes::install(&tx).unwrap();
+        tx.execute(
+            "UPDATE primers SET total_support = 9, revision = revision + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+    let batch = RefreshBatch {
+        primer: primer(1),
+        system: String::new(),
+        message: String::new(),
+        allowed: true,
+    };
+    let applied = store.write(&batch, "A new answer.", true, 900);
+    assert_eq!(
+        applied.dropped_texts(),
+        ["primer 1: it changed after the run read it"]
+    );
+    assert_eq!(store.stored(1).0, "It works.");
+}
+
+#[test]
 fn an_accepted_reply_holds_a_json_object_and_apply_uses_the_runs_tool_evidence() {
     let store = store();
     store

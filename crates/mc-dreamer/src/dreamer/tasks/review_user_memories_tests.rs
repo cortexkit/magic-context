@@ -373,6 +373,34 @@ fn fixture() -> Store {
     store
 }
 
+#[test]
+fn a_shared_observation_remains_pending_if_its_revision_changed_after_review_read_it() {
+    let store = fixture();
+    let batch = store.batch();
+    store.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        mc_db::shared_changes::install(&tx).unwrap();
+        tx.execute(
+            "UPDATE memory_observations SET revision = revision + 1 WHERE id = 101",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+    let applied = store.apply(&batch, r#"{"consume_candidate_ids": [101, 102]}"#, 7);
+    assert_eq!(applied.applied, 1);
+    store.db.with_connection(|conn| {
+        let pending: bool = conn
+            .query_row(
+                "SELECT consumed_at IS NULL FROM memory_observations WHERE id = 101",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(pending);
+    });
+}
+
 #[tokio::test]
 async fn person_review_uses_the_carriers_checked_namespaces() {
     use crate::memory_profile::visibility_tests::{
