@@ -404,8 +404,11 @@ test("a request without tags counts as sent without the head only when nothing e
         expect(lacked(sent, reply, row("new", "user"))).toBe(true);
         expect(lacked(row("old", "user"), sent, reply)).toBe(false);
         // Text that is only a copied tag mark gets no tag, so the row before it decides.
-        const mark = { ...sent, id: "mark", content: [{ type: "text", text: "§12§" }] };
-        expect(lacked(mark, reply)).toBe(false);
+        // A lone section sign counts as such a mark, as in the requests already sent.
+        for (const text of ["§12§", "§"]) {
+            const mark = { ...sent, id: "mark", content: [{ type: "text", text }] };
+            expect(lacked(mark, reply)).toBe(false);
+        }
         // Nothing was sent since the fold.
         expect(lacked(reply)).toBe(false);
         const tagged = row(f.rows.findLast(({ type }) => type === "assistant")!.id, "assistant");

@@ -62,6 +62,17 @@ describe("whitespace-only assistant tag transition", () => {
         }
     });
 
+    it("never tags a part that holds only section signs", () => {
+        const db = openTestDb();
+        for (const text of ["§", "§§", "§7"]) {
+            const sessionId = `ses-only-signs-${text.length}-${text.endsWith("7")}`;
+            const message = assistant("assistant-signs", [{ type: "text", text }], sessionId);
+            tagMessages(sessionId, [message], createTagger(), db);
+            expect(textOf(message)).toBe(text);
+            expect(getTagsBySession(db, sessionId)).toEqual([]);
+        }
+    });
+
     it("retires an existing whitespace row from active accounting without wire oscillation", () => {
         const db = openTestDb();
         const sessionId = "ses-whitespace-accounting";

@@ -318,6 +318,23 @@ describe("Oh My Pi assistant_message strip", () => {
 		expect(strippedAssistantContent("§4§ legacy string")).toBeUndefined();
 	});
 
+	it("keeps section signs when saving; the earlier rule stays for reading older replies", () => {
+		const text = "See § 433 BGB and §5.";
+		expect(ompHookCleanedText(text, "openai")).toBe(text);
+		expect(ompHookCleanedText(text, "openai", true)).toBe("See  433 BGB and .");
+		expect(
+			register()({
+				message: {
+					role: "assistant",
+					provider: "openai",
+					content: [
+						{ type: "text", text: `§4§ ${text}`, textSignature: "sig" },
+					],
+				},
+			})?.content,
+		).toEqual([{ type: "text", text, textSignature: "sig" }]);
+	});
+
 	it("a part that is only copied notation: emptied for Anthropic, kept for every other provider", () => {
 		// The request check reads an unsigned block through this same cleanup
 		// (`ompHookCleanedText`), so the provider rule must hold there too.
