@@ -16,6 +16,7 @@ pub(super) type Numbers = BTreeMap<i64, i64>;
 
 pub(super) fn restore(
     conn: &mut Connection,
+    undo: Option<&Connection>,
     key: &str,
     plan: &plan::Plan,
     progress: &Progress<'_>,
@@ -39,11 +40,8 @@ pub(super) fn restore(
             .filter(|id| !claimed.contains(id))
             .collect()
     };
-    let replicable_rows = !plan.memories.is_empty() || !observations.is_empty();
-    if replicable_rows {
-        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
-    }
     if !plan.memories.is_empty() {
+        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
         let writer = ImportMemoryTable::load(&tx)?;
         let mut lookup = Lookup::load(&tx)?;
         for (index, &old) in plan.memories.iter().enumerate() {
@@ -89,6 +87,14 @@ pub(super) fn restore(
         }
         let decisions = super::history::carry(&tx, &key, &copied)?;
         links(&tx, &numbers.map, &copied, &decisions)?;
+        tx.execute("DELETE FROM replica_applying", [])?;
+        super::sharing::finish_rows(
+            &tx,
+            undo,
+            &crate::context_migrations::replica_schema::MEMORIES,
+            copied.values().copied(),
+            plan.now,
+        )?;
     }
     numbers.skipped += super::context::project_rows(
         &mut tx,
@@ -96,11 +102,10 @@ pub(super) fn restore(
         &observations,
         "d.global_id = s.global_id OR (d.global_id IS NULL AND s.global_id IS NULL AND
          d.id = s.id AND d.created_at = s.created_at AND d.session_id = s.session_id AND d.content = s.content)",
-        plan.now,
-        progress,
+        &super::sharing::ProjectCopy { undo, now: plan.now, progress },
     )?.skipped;
-    if replicable_rows {
-        tx.execute("DELETE FROM replica_applying", [])?;
+    if let Some(undo) = undo {
+        super::sharing::pending_removals(&tx, undo)?;
     }
     plan::write(&tx, &key, &numbers)?;
     tx.commit()?;

@@ -2059,12 +2059,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 // Keep old project notes hidden while the registry
                                 // confirms that this project now has an agent.
                                 if !route.personal() {
-                                    let _ = db.with_connection(|conn| {
-                                        crate::personal::projects::recheck_on_managed_setup(
-                                            conn,
-                                            &project.id,
-                                        )
-                                    });
+                                    let _ = crate::personal::projects::recheck_on_managed_setup(
+                                        db,
+                                        &project.id,
+                                    );
                                 }
                                 let (db, client, checks, project) = (
                                     db.clone(),

@@ -215,12 +215,10 @@ impl<'a> Move<'a> {
             }
             self.settling = true;
         }
-        // The marker says the first move and outbox cleanup finished. A row
-        // written after the scan waits until the next round. Memory sharing
-        // starts again once the marker exists, but it still sends nothing
-        // under an old id: `replica::publish::claim` and the stream reset in
-        // `replica::start_over` both skip rows whose owner is in
-        // `join_outbox::OldProjects`.
+        // The marker says the row moves and any legacy outbox cleanup finished.
+        // A row written after the scan waits until the next round. Both sharing
+        // engines exclude the superseded project addresses even after the
+        // marker allows sharing to start again.
         let mut unmarked = Vec::new();
         for join in self.joins {
             if !applied(conn, join)? {

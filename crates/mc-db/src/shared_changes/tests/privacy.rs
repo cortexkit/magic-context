@@ -143,7 +143,14 @@ fn a_private_delete_or_reviewed_removal_does_not_replace_the_last_shared_rank() 
             if remove {
                 tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])
                     .unwrap();
-                note_removal(&tx, &MEMORIES, local, &["a".into(), "b".into()]).unwrap();
+                note_removal(
+                    &tx,
+                    &MEMORIES,
+                    local,
+                    &["a".into(), "b".into()],
+                    &"a".repeat(32),
+                )
+                .unwrap();
                 memory_writes::person::purge_replica_tombstone(&tx, local).unwrap();
                 tx.execute("DELETE FROM replica_applying", []).unwrap();
             } else {

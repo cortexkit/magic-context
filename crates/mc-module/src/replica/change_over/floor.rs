@@ -12,7 +12,7 @@ struct FormatFloor {
 
 /// Publish the format floor before changing capture. Keep the prior file if
 /// parsing, writing or syncing the replacement fails.
-pub(super) fn raise(db: &Path) -> io::Result<()> {
+pub(crate) fn raise(db: &Path) -> io::Result<()> {
     let dir = db
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

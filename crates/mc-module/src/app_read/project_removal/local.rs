@@ -140,6 +140,11 @@ fn apply_authorized(
     sharing_on: impl Fn() -> bool,
     failures: &mut Vec<GroupFailure>,
 ) {
+    let generation = || {
+        db.with_connection(|conn| mc_db::shared_store::erasure_generation(conn))
+            .ok()
+    };
+    let before = generation();
     for AuthorizedGroup {
         id: group,
         scope,
@@ -180,6 +185,9 @@ fn apply_authorized(
             }),
             _ => {}
         }
+    }
+    if matches!((before, generation()), (Some(before), Some(after)) if before != after) {
+        crate::retire::wal::reset_erased_context(&db.path);
     }
 }
 
@@ -788,10 +796,13 @@ fn delete_person_shared(
     if table.kind == "memory" {
         approved_memories.push(local);
     } else {
-        tx.execute(
-            &format!("DELETE FROM {} WHERE id = ?1", table.name),
-            [local],
-        )?;
+        mc_db::shared_store::overwriting(tx, || {
+            tx.execute(
+                &format!("DELETE FROM {} WHERE id = ?1", table.name),
+                [local],
+            )?;
+            mc_db::shared_store::erase(tx, global)
+        })?;
     }
     Ok(LocalOutcome::Deleted)
 }

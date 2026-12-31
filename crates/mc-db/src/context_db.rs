@@ -555,6 +555,7 @@ pub struct ContextDb {
     /// next timed round ([`crate::replica::live`]). Set once by that task;
     /// a store without one wakes no one.
     replica_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    sharing_registry_wake: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub join_history: join_history::Observation,
     /// Read-only connections for searches, opened when first needed.
     readers: Arc<readers::Readers>,
@@ -910,6 +911,7 @@ impl ContextDb {
             memory_wakes: std::sync::OnceLock::new(),
             attribution_wake: std::sync::OnceLock::new(),
             replica_wake: std::sync::OnceLock::new(),
+            sharing_registry_wake: std::sync::OnceLock::new(),
             join_history: Default::default(),
             readers: Arc::default(),
             message_index: Arc::default(),
@@ -1057,6 +1059,18 @@ impl ContextDb {
     pub fn wake_replica(&self) {
         if let Some(wake) = self.replica_wake.get() {
             wake.notify_one();
+        }
+    }
+
+    /// Register the wake that makes the sharing task recheck which projects may leave.
+    pub fn wake_on_sharing_registry_changes(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.sharing_registry_wake.set(Box::new(wake));
+    }
+
+    /// A committed change affected which project versions may leave this store.
+    pub fn sharing_registry_changed(&self) {
+        if let Some(wake) = self.sharing_registry_wake.get() {
+            wake();
         }
     }
 

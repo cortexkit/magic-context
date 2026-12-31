@@ -222,7 +222,7 @@ pub fn convert_with_policy(
                         "ck-mc: shared memories: converting a row found by the coverage check"
                     );
                 }
-                counter = convert_row(tx, row, next_seq, counter, fleet)?;
+                counter = convert_row(tx, row, next_seq, counter, fleet, None)?;
             }
             last = Some(&row.id);
             if Instant::now() >= deadline {
@@ -396,6 +396,28 @@ fn entropy(conn: &Connection) -> rusqlite::Result<Entropy> {
         })
 }
 
+/// Use the legacy converter's rank rules for a row kept during restore.
+/// Do not advance the completed backup's conversion cursor.
+pub(super) fn convert_kept(
+    tx: &Transaction<'_>,
+    undo: &Connection,
+    id: &str,
+    next_seq: u64,
+) -> rusqlite::Result<()> {
+    let (_, initial) = records::state_and_change(tx)?;
+    let (kind, local, deleted) = tx
+        .prepare_cached(
+            "SELECT kind, local_id, deleted_at IS NOT NULL FROM replica_ids WHERE global_id = ?1",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let row = legacy::Remembered::kept(id.to_owned(), kind, local, deleted);
+    let counter = convert_row(tx, &row, next_seq, initial, None, Some(undo))?;
+    if counter != initial {
+        records::save_change(tx, counter)?;
+    }
+    Ok(())
+}
+
 fn digest(content: &Content) -> rusqlite::Result<u64> {
     let bytes = serde_jcs::to_vec(content)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -409,9 +431,19 @@ fn convert_row(
     next_seq: u64,
     counter: u64,
     fleet: Option<&ProjectEligibility>,
+    undo: Option<&Connection>,
 ) -> rusqlite::Result<u64> {
+    let source = undo.unwrap_or(tx);
+    let undo_evidence = undo.and_then(|source| legacy::one(source, &row.id).ok());
+    let evidence = if undo.is_some() {
+        undo_evidence.as_ref()
+    } else {
+        Some(row)
+    };
     let notes = shared_changes::read_notes(tx, &row.id)?;
-    if notes.first().is_some_and(|note| note.change == "insert") && row.unsettled_identity() {
+    if notes.first().is_some_and(|note| note.change == "insert")
+        && evidence.is_some_and(legacy::Remembered::unsettled_identity)
+    {
         return Ok(counter);
     }
     let last = notes.last();
@@ -442,10 +474,16 @@ fn convert_row(
             Err(error) => return Err(error),
         }
     } else {
-        Content::Removed {
+        let removal = legacy::waiting_removal(source, &row.id);
+        let removal = if undo.is_some() {
+            removal.unwrap_or_default()
+        } else {
+            removal?
+        };
+        removal.unwrap_or_else(|| Content::Removed {
             computers: Vec::new(),
             extra: Default::default(),
-        }
+        })
     };
     let rank = if delete {
         Rank::DELETED
@@ -455,7 +493,27 @@ fn convert_row(
         } else {
             0
         };
-        let rank = legacy::rank(tx, row, next_seq, tie)?;
+        let ranked = evidence
+            .filter(|_| next_seq != 0)
+            .map(|old| legacy::rank(source, old, next_seq, tie))
+            .transpose();
+        let rank = if undo.is_some() {
+            // A damaged or absent undo record cannot certify the deciding
+            // legacy revision of this body. Keep it below known versions.
+            ranked.ok().flatten().map_or_else(
+                || Rank {
+                    tie,
+                    ..Rank::default()
+                },
+                |(rank, _)| rank,
+            )
+        } else {
+            let (rank, gap) = ranked?.ok_or(rusqlite::Error::InvalidQuery)?;
+            if gap {
+                legacy::mark_gap(tx, &row.id)?;
+            }
+            rank
+        };
         shared_changes::advance_notes(rank, &notes, crate::memory_writes::now_ms(), || entropy(tx))?
     };
     let version =

@@ -173,10 +173,11 @@ pub fn note_removal(
     table: &Table,
     local_id: i64,
     computers: &[String],
+    removal_id: &str,
 ) -> rusqlite::Result<()> {
     if installed(tx)? {
-        let computers = serde_json::to_string(computers)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let computers =
+            serde_json::json!({"computers": computers, "removal_id": removal_id}).to_string();
         let sql = format!("INSERT INTO shared_changes(global_id, row_kind, local_id, revision, change, computers, noted_at)
             SELECT global_id, '{}', id, revision, 'remove', ?2, {NOW_MS} FROM {} WHERE id = ?1", table.kind, table.name);
         tx.prepare_cached(&sql)?

@@ -27,6 +27,18 @@ pub(crate) enum Reset {
     Busy,
 }
 
+/// Try once away from the connection serving chats. Secure deletion rewrites
+/// the main file once SQLite checkpoints the affected pages; an open reader can
+/// delay that. This is not a condition for completing the logical removal.
+pub(crate) fn reset_erased_context(path: &std::path::Path) {
+    if let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    {
+        if conn.busy_timeout(Duration::ZERO).is_ok() {
+            let _ = try_reset(&conn);
+        }
+    }
+}
+
 /// Try once, without waiting, to copy the log into the store and empty it.
 /// The connection waits for no lock meanwhile (its busy timeout is zero),
 /// and it gets its own timeout back afterwards, also when the try fails. The

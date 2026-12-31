@@ -38,6 +38,7 @@ pub(super) type Result<T> = std::result::Result<T, Fault>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Boundary {
+    Sharing,
     List,
     Memories,
     ProjectNotes,
@@ -116,6 +117,12 @@ pub(super) fn carry(
         None
     };
     (work.check_stop)()?;
+    sharing::prepare_backup(
+        db,
+        context.as_ref().map(source::Old::connection),
+        &work.check_stop,
+        &work.reached,
+    )?;
     // During the copy, a statement can read the attached undo store and
     // write the installed store. SQLite's error code does not identify which
     // file failed, so leave those errors to the ordinary restore refusal.
@@ -176,10 +183,10 @@ fn carry_on(
     if old_context.is_some() {
         context::personal_projects(db)?;
     }
-    let numbers = memories::restore(db, key, &plan, progress)?;
+    let numbers = memories::restore(db, old_context, key, &plan, progress)?;
     reached(Boundary::Memories);
     check_stop()?;
-    let notes = context::project_notes(db, key, &plan, progress)?;
+    let notes = context::project_notes(db, old_context, key, &plan, progress)?;
     progress.worked(2, None, What::RECORDS);
     reached(Boundary::ProjectNotes);
     let cursor = format!("{key}:chats");

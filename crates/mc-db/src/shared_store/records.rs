@@ -125,15 +125,23 @@ pub(super) fn checked_version(
 }
 
 pub(crate) fn get_row(conn: &Connection, id: &str) -> rusqlite::Result<Row> {
-    Ok(conn.prepare_cached(
-        "SELECT shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed
-         FROM shared_rows WHERE id = ?1",
-    )?.query_row([id], |r| Ok(Row {
-        shared: checked_version(r, 0, 1)?.map(|(version, _)| version),
-        credit: read_credit(r, 2, 3)?,
-        private: checked_version(r, 4, 5)?.map(|(version, _)| version),
-        changed_at: unsigned(r.get(6)?),
-    })).optional()?.unwrap_or_default())
+    load_row(conn, "SELECT shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed
+         FROM shared_rows WHERE id = ?1", id)
+}
+
+pub(super) fn load_row(conn: &Connection, sql: &str, id: &str) -> rusqlite::Result<Row> {
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row([id], |r| {
+            Ok(Row {
+                shared: checked_version(r, 0, 1)?.map(|(version, _)| version),
+                credit: read_credit(r, 2, 3)?,
+                private: checked_version(r, 4, 5)?.map(|(version, _)| version),
+                changed_at: unsigned(r.get(6)?),
+            })
+        })
+        .optional()?
+        .unwrap_or_default())
 }
 
 pub(crate) fn write_row(

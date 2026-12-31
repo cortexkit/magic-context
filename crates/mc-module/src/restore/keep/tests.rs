@@ -27,6 +27,8 @@ mod history_tests;
 mod note_tests;
 #[path = "record_tests.rs"]
 mod record_tests;
+#[path = "sharing_tests.rs"]
+mod sharing_tests;
 
 struct Fixture {
     _dir: tempfile::TempDir,

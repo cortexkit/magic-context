@@ -1,5 +1,5 @@
-use mc_share::{Rank, Stamp};
-use rusqlite::{params, Connection, OptionalExtension};
+use mc_share::{Content, Rank, Stamp};
+use rusqlite::{params, types::Type, Connection, OptionalExtension};
 
 use crate::{context_migrations::replica_schema, replica_writer};
 
@@ -17,9 +17,44 @@ pub(super) struct Remembered {
 }
 
 impl Remembered {
+    pub(super) fn kept(id: String, kind: String, local: Option<i64>, deleted: bool) -> Self {
+        Self {
+            id,
+            kind,
+            local,
+            deleted,
+            revision: None,
+            seq: None,
+            written: 0,
+            undone: 0,
+        }
+    }
+
     pub(super) fn unsettled_identity(&self) -> bool {
         self.revision.is_none() && self.seq.is_none() && !self.deleted
     }
+}
+
+pub(super) fn waiting_removal(conn: &Connection, id: &str) -> rusqlite::Result<Option<Content>> {
+    conn.prepare_cached(
+        "SELECT removal_id, json_extract(payload, '$.shared_with')
+         FROM project_removal_tombstones WHERE global_id = ?1 AND state = 'pending'
+         AND payload IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+    )?
+    .query_row([id], |r| {
+        let removal_id: String = r.get(0)?;
+        let roster: String = r.get(1)?;
+        let computers = serde_json::from_str(&roster).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+        })?;
+        Ok(Content::Removed {
+            computers,
+            extra: [("removal_id".into(), removal_id.into())]
+                .into_iter()
+                .collect(),
+        })
+    })
+    .optional()
 }
 
 pub(super) fn page(
@@ -38,19 +73,29 @@ pub(super) fn page(
                 COALESCE(written, 0), COALESCE(undone, 0) FROM replica_ids
          WHERE {fence} AND global_id <= ?2 ORDER BY global_id LIMIT ?3"
     ))?
-    .query_map(params![after, end, limit as i64], |r| {
-        Ok(Remembered {
-            id: r.get(0)?,
-            kind: r.get(1)?,
-            local: r.get(2)?,
-            deleted: r.get(3)?,
-            revision: r.get(4)?,
-            seq: r.get::<_, Option<u32>>(5)?.map(u64::from),
-            written: r.get(6)?,
-            undone: r.get(7)?,
-        })
-    })?
+    .query_map(params![after, end, limit as i64], remembered)?
     .collect()
+}
+
+pub(super) fn one(conn: &Connection, id: &str) -> rusqlite::Result<Remembered> {
+    conn.prepare_cached(
+        "SELECT global_id, kind, local_id, deleted_at IS NOT NULL, revision, seq,
+                COALESCE(written, 0), COALESCE(undone, 0) FROM replica_ids WHERE global_id = ?1",
+    )?
+    .query_row([id], remembered)
+}
+
+fn remembered(r: &rusqlite::Row<'_>) -> rusqlite::Result<Remembered> {
+    Ok(Remembered {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        local: r.get(2)?,
+        deleted: r.get(3)?,
+        revision: r.get(4)?,
+        seq: r.get::<_, Option<u32>>(5)?.map(u64::from),
+        written: r.get(6)?,
+        undone: r.get(7)?,
+    })
 }
 
 pub(super) fn old_rank(revision: i64, seq: u64, tie: u64) -> Rank {
@@ -120,15 +165,18 @@ pub(super) fn rank(
     row: &Remembered,
     next_seq: u64,
     tie: u64,
-) -> rusqlite::Result<Rank> {
+) -> rusqlite::Result<(Rank, bool)> {
     let revision = row.revision.unwrap_or(0);
     let sequence = row.seq.unwrap_or(0);
     let settled = old_rank(revision, sequence, tie);
     let Some(local) = row.local else {
-        return Ok(Rank {
-            last: Stamp::from_packed(settled.last.packed() | 1),
-            ..settled
-        });
+        return Ok((
+            Rank {
+                last: Stamp::from_packed(settled.last.packed() | 1),
+                ..settled
+            },
+            false,
+        ));
     };
     let restore: Option<u64> = conn
         .prepare_cached("SELECT seq FROM replica_restore WHERE global_id = ?1")?
@@ -139,11 +187,7 @@ pub(super) fn rank(
     // still win describes the visible body, not the abandoned send.
     let waiting = waiting(conn, row, local, restore.is_some())?;
     if let Some(seq) = restore.filter(|_| waiting.is_none()) {
-        return fallback(
-            conn,
-            &row.id,
-            old_rank(revision, row.seq.unwrap_or(seq), tie),
-        );
+        return Ok(fallback(old_rank(revision, row.seq.unwrap_or(seq), tie)));
     }
     let own = match waiting {
         Some(own) => {
@@ -175,7 +219,7 @@ pub(super) fn rank(
                 "SELECT revision, created_at, {is_person} FROM {} WHERE id = ?1 AND global_id = ?2", table.name,
             ))?.query_row(params![local, row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?))).optional()?;
             let Some((revision, at, person)) = local_row else {
-                return Ok(settled);
+                return Ok((settled, false));
             };
             let random = entropy(conn)?;
             if person {
@@ -201,24 +245,31 @@ pub(super) fn rank(
         // need not be available in the local projection.
         let expected = old_rank(revision, seq, tie);
         if own <= expected {
-            return fallback(conn, &row.id, expected);
+            return Ok(fallback(expected));
         }
     }
-    Ok(own)
+    Ok((own, false))
 }
 
 fn stamp(stamp: Stamp, at: i64, bits: u64) -> rusqlite::Result<Stamp> {
     stamp.advance(at, bits).ok_or(rusqlite::Error::InvalidQuery)
 }
 
-fn fallback(conn: &Connection, id: &str, settled: Rank) -> rusqlite::Result<Rank> {
+pub(super) fn mark_gap(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     conn.execute("UPDATE shared_change_over SET gap = 1 WHERE gap = 0", [])?;
     tracing::warn!(
         global_id = id,
         "ck-mc: shared memories: settled text missing here"
     );
-    Ok(Rank {
-        last: Stamp::from_packed(settled.last.packed().saturating_sub(1)),
-        ..settled
-    })
+    Ok(())
+}
+
+fn fallback(settled: Rank) -> (Rank, bool) {
+    (
+        Rank {
+            last: Stamp::from_packed(settled.last.packed().saturating_sub(1)),
+            ..settled
+        },
+        true,
+    )
 }

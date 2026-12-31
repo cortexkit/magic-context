@@ -3,11 +3,13 @@
 mod busy;
 pub mod change_over;
 mod display;
+mod erasure;
 mod health;
 mod incoming;
 mod log;
 mod projection;
 pub(crate) mod records;
+pub mod restore;
 mod snapshot;
 
 #[cfg(test)]
@@ -35,8 +37,9 @@ use self::records::{
 };
 pub use self::snapshot::SqliteSnapshot;
 pub(crate) use display::{clear_undisplayed, is_undisplayed};
+pub use erasure::{erase, erase_reviewed, erasure_generation, overwriting};
 pub use health::SharingCounts;
-pub(crate) use projection::hide_target;
+pub use projection::hide_target;
 pub use projection::TableProjection;
 
 /// A review can certify only the displayed body the hub holds. Use the same
@@ -63,6 +66,26 @@ pub fn settled_body(conn: &Connection, global_id: &str) -> rusqlite::Result<bool
 /// The current applied cursor, for app reviews that report their read position.
 pub fn mailbox_position(conn: &Connection) -> rusqlite::Result<u64> {
     state_and_change(conn).map(|(state, _)| state.position.number)
+}
+
+/// Whether any work remains for this reviewed removal, not for newer versions
+/// under the same id. A newer winner means no work remains for this removal.
+pub fn removal_pending(conn: &Connection, id: &str, removal: &str) -> rusqlite::Result<bool> {
+    let row = records::get_row(conn, id)?;
+    if conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM shared_changes WHERE global_id = ?1
+          AND change = 'remove' AND json_extract(computers, '$.removal_id') = ?2)",
+        )?
+        .query_row(params![id, removal], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(true);
+    }
+    Ok(row.winner().is_some_and(|version| {
+        matches!(version.content(), mc_share::Content::Removed { extra, .. }
+            if extra.get("removal_id").and_then(serde_json::Value::as_str) == Some(removal))
+            && (row.shared.as_ref() != Some(version) || row.credit.is_none())
+    }))
 }
 
 /// Offline estimate of queued work, without a live fleet eligibility scan.

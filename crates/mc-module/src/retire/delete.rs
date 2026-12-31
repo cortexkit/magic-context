@@ -890,10 +890,19 @@ fn delete_agent_memory(
         }
         // The ordinary DELETE lets replication capture a tombstone for a
         // shared row, just like a memory deleted outside retirement.
-        rows += tx.execute(
-            "DELETE FROM memories WHERE level = 'agent' AND owner_id = ?1",
-            [agent],
-        )?;
+        const DELETE: &str = "DELETE FROM memories WHERE level = 'agent' AND owner_id = ?1";
+        if mc_db::shared_store::change_over::started(tx)? {
+            let globals = tx
+                .prepare_cached(&format!("{DELETE} RETURNING global_id"))?
+                .query_map([agent], |row| row.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows += globals.len();
+            for id in globals.into_iter().flatten() {
+                mc_db::shared_store::erase(tx, &id)?;
+            }
+        } else {
+            rows += tx.execute(DELETE, [agent])?;
+        }
         for sql in [
             format!("DELETE FROM memory_check_attempts WHERE json_extract(CASE WHEN json_valid(decision_key) THEN decision_key END, '$[5]') IN ({OWN_STAGE})"),
             format!("DELETE FROM memory_fact_block_links WHERE fact_id IN ({own_fact}) OR block_id IN
@@ -1180,6 +1189,25 @@ fn apply(
         let had_meta = foreign_tag && has_session_meta(tx, session)?;
         let mut deleted = 0;
         for sql in &statements {
+            if step.table == "memory_observations"
+                && mc_db::shared_store::change_over::started(tx).map_err(|e| e.to_string())?
+            {
+                let global = tx
+                    .prepare_cached(&format!("{sql} RETURNING global_id"))
+                    .and_then(|mut statement| {
+                        statement
+                            .query_row(rusqlite::params![rowid, session], |row| {
+                                row.get::<_, Option<String>>(0)
+                            })
+                            .optional()
+                    })
+                    .map_err(|e| e.to_string())?;
+                deleted += u64::from(global.is_some());
+                if let Some(Some(global)) = global {
+                    mc_db::shared_store::erase(tx, &global).map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
             let changed = statement
                 .execute(rusqlite::params![rowid, session])

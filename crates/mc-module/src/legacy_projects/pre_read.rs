@@ -103,6 +103,7 @@ impl PreRead {
         };
         let mut batch = Batch::new(conn, self);
         batch.common()?;
+        let legacy = !mc_db::shared_store::change_over::started(conn)?;
         let mut generic = false;
         let mut any = false;
         for selection in selected {
@@ -134,6 +135,9 @@ impl PreRead {
                     ("memory_classification_items", "memory_id"),
                     ("memory_verifications", "memory_id"),
                 ] {
+                    if !legacy && table == "replica_outbox" {
+                        continue;
+                    }
                     batch.prefetch(table, column, &ids)?;
                 }
                 batch.prefetch("replica_ids", "global_id", &globals)?;
@@ -175,6 +179,9 @@ impl PreRead {
         old: &str,
         limit: usize,
     ) -> rusqlite::Result<()> {
+        if mc_db::shared_store::change_over::started(conn)? {
+            return Ok(());
+        }
         let mut batch = Batch::new(conn, self);
         batch.common()?;
         batch.cleanup(old, limit)?;
@@ -270,6 +277,7 @@ struct Batch<'c, 's> {
     schema: &'s mut PreRead,
     statements: HashMap<String, Statement<'c>>,
     foreign_keys_on: Option<bool>,
+    legacy_replica: Option<bool>,
     /// Index lookups waiting for [`Batch::flush`], by statement.
     probes: BTreeMap<String, Vec<serde_json::Value>>,
     /// The last row of each table an insert goes to, read once per batch.
@@ -297,6 +305,7 @@ impl<'c, 's> Batch<'c, 's> {
             schema,
             statements: HashMap::new(),
             foreign_keys_on: None,
+            legacy_replica: None,
             probes: BTreeMap::new(),
             lasts: HashMap::new(),
             fetched: HashMap::new(),
@@ -607,22 +616,32 @@ impl<'c, 's> Batch<'c, 's> {
         global: &Value,
         revision: &Value,
     ) -> rusqlite::Result<()> {
+        let legacy = match self.legacy_replica {
+            Some(legacy) => legacy,
+            None => {
+                let legacy = !mc_db::shared_store::change_over::started(self.conn)?;
+                self.legacy_replica = Some(legacy);
+                legacy
+            }
+        };
         let kind_value = text(kind);
         let of_kind = |row: &Row| row.text("kind") == Some(kind);
-        for entry in self.rows_where("replica_outbox", "local_id", local)? {
-            if of_kind(&entry) {
-                self.touch("replica_outbox", &entry, Write::Delete)?;
+        if legacy {
+            for entry in self.rows_where("replica_outbox", "local_id", local)? {
+                if of_kind(&entry) {
+                    self.touch("replica_outbox", &entry, Write::Delete)?;
+                }
             }
+            self.insert(
+                "replica_outbox",
+                &[
+                    ("kind", kind_value),
+                    ("local_id", local.clone()),
+                    ("revision", revision.clone()),
+                    ("state", text("pending")),
+                ],
+            )?;
         }
-        self.insert(
-            "replica_outbox",
-            &[
-                ("kind", kind_value),
-                ("local_id", local.clone()),
-                ("revision", revision.clone()),
-                ("state", text("pending")),
-            ],
-        )?;
         let mut ids: Vec<Row> = self
             .rows_where("replica_ids", "local_id", local)?
             .into_iter()

@@ -12,19 +12,27 @@ async fn converted_receipt_removes_the_reviewed_body_on_both_computers() {
         hub::InMemoryHub,
         test_support::{box_of, memory, Computer},
     };
-    use mc_db::shared_changes::test_support::TransitionHub;
+    use mc_db::shared_changes::test_support::{shared_versions, TransitionHub};
     use mc_db::shared_store::change_over::{begin, convert_with_policy, finish, OldStream};
+    use mc_db::shared_store::{SqliteStore, TableProjection};
+    use mc_share::store::{Credit, Store as _, Update};
 
     let legacy = InMemoryHub::new();
     let a = Computer::new(&legacy, 1);
     let b = Computer::new(&legacy, 2);
+    let c = Computer::new(&legacy, 3);
     let boxes = [box_of(1), box_of(2)];
     memory(&a, PROJECT, "This project memory was reviewed.");
     a.sync().await;
     b.sync().await;
+    c.sync().await;
     let tail = legacy.messages().last().unwrap().seq;
     let mut hub = TransitionHub::new(1);
-    for (computer, id) in [(&a, &boxes[0]), (&b, &boxes[1])] {
+    for (computer, id) in [
+        (&a, boxes[0].clone()),
+        (&b, boxes[1].clone()),
+        (&c, box_of(3)),
+    ] {
         begin(
             &computer.db,
             OldStream {
@@ -38,7 +46,7 @@ async fn converted_receipt_removes_the_reviewed_body_on_both_computers() {
             .finished
         {}
         assert!(finish(&computer.db).unwrap().is_some());
-        hub.join(computer.db.clone(), id.clone());
+        hub.join(computer.db.clone(), id);
     }
     hub.rest();
     assert_eq!(b.live(), ["This project memory was reviewed."]);
@@ -50,6 +58,13 @@ async fn converted_receipt_removes_the_reviewed_body_on_both_computers() {
         .find(|group| group["group"] == "memories_shared")
         .unwrap();
     assert_eq!(group["shared_view"]["count"], 1);
+    a.db.with_connection(|conn| conn.execute_batch("VACUUM").unwrap());
+    let compressed = a.db.with_connection(|conn| {
+        conn.query_row("SELECT substr(shared_body, 9) FROM shared_rows", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    });
     let roster = boxes.to_vec();
     let receipt = Receipt {
         removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
@@ -70,9 +85,115 @@ async fn converted_receipt_removes_the_reviewed_body_on_both_computers() {
             .is_empty()
     );
     assert!(a.live().is_empty());
+    a.db.with_connection(|conn| {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap()
+    });
+    let bytes = std::fs::read(&a.db.path).unwrap();
+    let secret = b"This project memory was reviewed.";
+    assert!(!bytes.windows(secret.len()).any(|bytes| bytes == secret));
+    assert!(!bytes
+        .windows(compressed.len())
+        .any(|bytes| bytes == compressed));
     assert_eq!(b.live(), ["This project memory was reviewed."]);
+    let status_for = |db: &ContextDb, computer: &str, receipt: &Receipt| {
+        let owner = &receipt.owners[0];
+        crate::app_read::project_removal::status(
+            db,
+            &receipt.removal_id,
+            computer,
+            Some(vec![crate::app_read::project_removal::ReceiptEntry {
+                component: owner.module.clone(),
+                computer: owner.computer.clone(),
+                review_digest: owner.review_digest.clone(),
+                groups: vec![crate::app_read::project_removal::Selection {
+                    group: "memories_shared".into(),
+                    scope: Scope::AllComputers,
+                }],
+                shared_with: owner.shared_with.clone().unwrap(),
+            }]),
+            NOW + 4,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &receipt)["groups"][0]["status"],
+        "pending"
+    );
     hub.rest();
     assert!(b.live().is_empty());
+    assert_eq!(c.live(), ["This project memory was reviewed."]);
+    let mut peer =
+        SqliteStore::new(b.db.clone()).with_winner_hook(TableProjection::new(boxes[1].clone()));
+    let tombstones = shared_versions(&a.db);
+    for _ in 0..2 {
+        peer.apply(Update::Merge {
+            source: Some(Credit::File("replayed-file".into())),
+            versions: tombstones.clone(),
+            carried: Vec::new(),
+        })
+        .unwrap();
+    }
+    let received = status_for(&b.db, &boxes[1], &receipt);
+    assert_eq!(received["groups"][0]["status"], "received");
+    assert_eq!(received["groups"][0]["deleted"], 1);
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &receipt)["groups"][0]["tombstones_sent"],
+        1
+    );
+    a.db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE shared_rows SET credit_number=NULL, credit_file=NULL",
+            [],
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &receipt)["groups"][0]["status"],
+        "pending"
+    );
+    assert!(status_for(&c.db, &box_of(3), &receipt)["groups"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    c.db.with_connection(|conn| {
+        let changed = "A newer edit from the computer that kept its copy.";
+        conn.execute(
+            "UPDATE memories SET content = ?1, normalized_hash = ?2, revision = revision + 65536",
+            rusqlite::params![changed, crate::memory_writes::normalized_hash(changed)],
+        )
+        .unwrap();
+    });
+    hub.rest();
+    assert_eq!(
+        a.live(),
+        ["A newer edit from the computer that kept its copy."]
+    );
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &receipt)["groups"][0]["tombstones_sent"],
+        1
+    );
+    let mut second = receipt.clone();
+    second.removal_id = "c".repeat(32);
+    second.removed_at_ms = NOW + 4;
+    second.owners[0].review_digest = review(&a.db, None, PROJECT, &boxes[0], State::On, NOW + 3)
+        .unwrap()["review_digest"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert!(
+        apply_with_sharing(&a.db, &second, &boxes[0], NOW + 4, || true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &receipt)["groups"][0]["tombstones_sent"],
+        1
+    );
+    assert_eq!(
+        status_for(&a.db, &boxes[0], &second)["groups"][0]["status"],
+        "pending"
+    );
     assert_eq!(legacy.messages().last().unwrap().seq, tail);
 }
 

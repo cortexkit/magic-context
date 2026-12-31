@@ -834,7 +834,13 @@ fn only_the_check_can_create_an_approval_and_only_the_sinks_can_delete() {
     tombstone_sites.sort();
     assert_eq!(
         tombstone_sites,
-        ["app_read/project_removal/local_delete.rs", "memory_writes_person.rs", "replica/apply.rs"],
+        [
+            "app_read/project_removal/local_delete.rs",
+            "memory_writes_person.rs",
+            "replica/apply.rs",
+            // The projection writes only the winning replicated version.
+            "shared_store/projection.rs",
+        ],
         "the permanent purge must be reached only through the approved owner, verified project receipt or replica paths"
     );
     assert_eq!(

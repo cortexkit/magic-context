@@ -8,9 +8,9 @@ use std::{
 
 use mc_db::{
     shared_changes::{placed_project, project_held, ProjectEligibility},
-    shared_store::may_relay,
+    shared_store::{erasure_generation, may_relay},
 };
-use mc_share::{wire::Part, Version};
+use mc_share::{store::Unavailable, wire::Part, Version};
 
 use crate::context_db::ContextDb;
 
@@ -31,6 +31,8 @@ type Addresses = BTreeSet<(String, bool)>;
 struct Buffered {
     mail: Vec<Version>,
     parts: Vec<Addresses>,
+    mail_generation: Option<i64>,
+    file_generation: Option<i64>,
 }
 
 impl Export {
@@ -51,12 +53,25 @@ impl Export {
             .mail = versions.to_vec();
     }
 
-    pub(super) fn prepare_file(&self) {
-        self.buffered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .parts
-            .clear();
+    pub(super) fn begin_mail(&self) -> Result<(), Unavailable> {
+        let generation = self.generation()?;
+        let mut buf = self.buffered.lock().unwrap_or_else(PoisonError::into_inner);
+        buf.mail_generation = Some(generation);
+        Ok(())
+    }
+
+    pub(super) fn prepare_file(&self) -> Result<(), Unavailable> {
+        let generation = self.generation()?;
+        let mut buf = self.buffered.lock().unwrap_or_else(PoisonError::into_inner);
+        buf.parts.clear();
+        buf.file_generation = Some(generation);
+        Ok(())
+    }
+
+    fn generation(&self) -> Result<i64, Unavailable> {
+        self.db
+            .with_connection(|conn| erasure_generation(conn))
+            .map_err(|_| Unavailable)
     }
 
     pub(super) fn prepare_part(&self, part: &Part) {
@@ -81,9 +96,11 @@ impl Export {
             return true;
         }
         self.admit(self.db.with_connection(|conn| {
-            buf.mail
-                .iter()
-                .all(|version| may_relay(conn, version, Some(&*self.fleet)))
+            same_generation(conn, buf.mail_generation)
+                && buf
+                    .mail
+                    .iter()
+                    .all(|version| may_relay(conn, version, Some(&*self.fleet)))
         }))
     }
 
@@ -97,14 +114,12 @@ impl Export {
             None => buf.parts.as_slice(),
         };
         let addresses: BTreeSet<_> = parts.iter().flat_map(|ids| ids.iter()).collect();
-        if addresses.is_empty() {
-            return true;
-        }
         self.admit(self.db.with_connection(|conn| {
-            addresses.into_iter().all(|(id, fleet)| {
-                !project_held(conn, id).unwrap_or(true)
-                    && (!fleet || (self.fleet)(conn, id).unwrap_or(false))
-            })
+            same_generation(conn, buf.file_generation)
+                && addresses.into_iter().all(|(id, fleet)| {
+                    !project_held(conn, id).unwrap_or(true)
+                        && (!fleet || (self.fleet)(conn, id).unwrap_or(false))
+                })
         }))
     }
 
@@ -126,6 +141,10 @@ impl Export {
     pub(super) fn take_send(&self) -> bool {
         self.sent.swap(false, Ordering::Relaxed)
     }
+}
+
+fn same_generation(conn: &rusqlite::Connection, observed: Option<i64>) -> bool {
+    observed.is_none_or(|generation| erasure_generation(conn).ok() == Some(generation))
 }
 
 #[cfg(test)]
@@ -180,5 +199,52 @@ mod tests {
         assert!(!export.file(Some(0)));
         assert!(!export.file(None));
         assert!(export.take_refusal());
+    }
+
+    #[test]
+    fn a_committed_erasure_blocks_mail_parts_and_heads_buffered_before_it() {
+        use mc_db::shared_store::change_over::{begin, convert, finish, OldStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        begin(
+            &db,
+            OldStream {
+                last_seq: 0,
+                gap: true,
+            },
+        )
+        .unwrap();
+        while !convert(&db, 10).unwrap().finished {}
+        assert!(finish(&db).unwrap().is_some());
+        let export = Export::new(db.clone(), Arc::new(|_, _| Ok(true)));
+        let version = Version::new(
+            "to-delete".into(),
+            mc_share::Rank::default(),
+            mc_share::Content::Body {
+                fields: serde_json::from_value(
+                    serde_json::json!({"row_kind":"observation","content":"to delete"}),
+                )
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        export.begin_mail().unwrap();
+        export.prepare_mail(std::slice::from_ref(&version));
+        export.prepare_file().unwrap();
+        export.prepare_part(&Part {
+            versions: vec![version],
+            carried: vec![],
+        });
+        assert!(export.mail());
+        assert!(export.file(Some(0)));
+        db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            mc_db::shared_store::erase(&tx, "to-delete").unwrap();
+            tx.commit().unwrap();
+        });
+        assert!(!export.mail());
+        assert!(!export.file(Some(0)));
+        assert!(!export.file(None));
     }
 }

@@ -688,9 +688,23 @@ pub fn purge_approved(tx: &Transaction<'_>, approval: ReviewedDelete<'_>) -> rus
 }
 
 fn purge_and_record(tx: &Transaction<'_>, owner: &str, ids: &[i64]) -> rusqlite::Result<()> {
-    for id in ids {
-        purge(tx, *id)?;
-    }
+    crate::shared_store::overwriting(tx, || {
+        for id in ids {
+            let global = if crate::shared_store::change_over::started(tx)? {
+                tx.prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?
+                    .query_row([id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+            } else {
+                None
+            };
+            purge(tx, *id)?;
+            if let Some(global) = global {
+                crate::shared_store::erase(tx, &global)?;
+            }
+        }
+        Ok(())
+    })?;
     record_receipt(
         tx,
         &decision_key(),

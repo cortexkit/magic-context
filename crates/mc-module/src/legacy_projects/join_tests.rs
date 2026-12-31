@@ -118,6 +118,70 @@ fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
 }
 
 #[test]
+fn fleet_join_crossing_change_over_moves_rows_without_old_cleanup() {
+    use mc_db::shared_store::change_over::{begin, convert, finish, OldStream};
+
+    for before_begin in [0, 1, 2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        db.with_connection(|conn| {
+            memory(conn, "project", OLD, "Keep the first address");
+            memory(conn, "project", OLD, "Keep the second address");
+            conn.execute(
+                "INSERT INTO replica_ids(global_id, kind, owner, level, subject, revision, seq)
+              VALUES ('old-address', 'memory', ?1, 'project', 'old.subject', 2, 1)",
+                [OLD],
+            )
+            .unwrap();
+        });
+        let stamp = join();
+        let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
+        for _ in 0..before_begin {
+            assert!(matches!(
+                db.with_connection(|conn| movement.step(conn, 1)).unwrap(),
+                joins::Step::Moved { .. }
+            ));
+        }
+        let legacy_owner = |conn: &mut Connection| {
+            conn.query_row(
+                "SELECT owner FROM replica_ids WHERE global_id = 'old-address'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let old_owner_at_begin = db.with_connection(legacy_owner);
+        begin(
+            &db,
+            OldStream {
+                last_seq: 5,
+                gap: true,
+            },
+        )
+        .unwrap();
+        if before_begin == 0 {
+            while !convert(&db, 1).unwrap().finished {}
+            assert!(finish(&db).unwrap().is_some());
+        }
+        while let joins::Step::Moved { .. } =
+            db.with_connection(|conn| movement.step(conn, 1)).unwrap()
+        {}
+        db.with_connection(|conn| {
+            assert_eq!(legacy_owner(conn), old_owner_at_begin);
+            assert_eq!(
+                count(
+                    conn,
+                    "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                    NEW
+                ),
+                2
+            );
+            assert!(joins::applied(conn, &stamp).unwrap());
+        });
+    }
+}
+
+#[test]
 fn fleet_join_restores_checkpoint_policy_when_a_write_fails() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

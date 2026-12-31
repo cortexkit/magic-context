@@ -1,7 +1,6 @@
 //! Owns the irreversible handoff from the sealed legacy stream to the mailbox.
 
 mod control;
-mod floor;
 mod legacy;
 #[cfg(test)]
 mod scripted;

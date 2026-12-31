@@ -92,6 +92,107 @@ impl Fixture {
 }
 
 #[test]
+fn converted_permanent_erasure_overwrites_the_bodies_and_beats_a_later_ordinary_rank() {
+    use crate::memory_writes::person::{purge_approved, ReviewedDelete};
+    use mc_share::{
+        store::{Credit, Store, Update},
+        Change, Entropy,
+    };
+
+    let f = Fixture::new();
+    f.settled(
+        1,
+        "old.permanent",
+        "The reviewed body must not survive permanent erasure.",
+    );
+    f.sql("UPDATE memories SET level = 'project', owner_id = 'p' WHERE id = 1; DELETE FROM replica_outbox;");
+    f.begin();
+    while !convert_with_policy(&f.db, 1, Some(&|_, _| Ok(true)))
+        .unwrap()
+        .finished
+    {}
+    assert!(finish(&f.db).unwrap().is_some());
+    let old = f.version("old.permanent");
+    let store = || {
+        crate::shared_store::SqliteStore::new(f.db.clone())
+            .with_project_eligibility(|_, _| Ok(true))
+            .with_winner_hook(crate::shared_store::TableProjection::new("a".into()))
+    };
+    store()
+        .apply(Update::Merge {
+            source: Some(Credit::Message(1)),
+            versions: vec![old.clone()],
+            carried: vec![],
+        })
+        .unwrap();
+    f.sql("INSERT INTO context_store_meta(key, value) VALUES ('ck_mc_local_project:p', 'unchecked');
+        UPDATE memories SET content = 'The private overlay must not survive either.', revision = revision + 65536 WHERE id = 1;");
+    store().settle_local(200).unwrap();
+    let compressed: (Vec<u8>, Vec<u8>) = f.db.with_connection(|conn| conn.query_row(
+        "SELECT substr(shared_body,9), substr(private_body,9) FROM shared_rows WHERE id='old.permanent'", [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap());
+    f.sql("VACUUM;");
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
+        tx.commit().unwrap();
+    });
+    // Nothing that follows the row delete has to run to remove either copy.
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows WHERE private_body IS NOT NULL OR oversize_rank IS NOT NULL"), 0);
+    assert_eq!(f.version("old.permanent").rank(), Rank::DELETED);
+    f.sql("PRAGMA wal_checkpoint(TRUNCATE);");
+    let bytes = std::fs::read(&f.db.path).unwrap();
+    for erased in [
+        compressed.0.as_slice(),
+        compressed.1.as_slice(),
+        b"The private overlay must not survive either.",
+    ] {
+        assert!(!bytes.windows(erased.len()).any(|window| window == erased));
+    }
+    let later = Version::new(
+        old.id().to_owned(),
+        old.rank()
+            .advance(
+                Change::Person,
+                2_000_000_000_000,
+                Entropy {
+                    actor: 1,
+                    last: 2,
+                    tie: 3,
+                },
+            )
+            .unwrap(),
+        old.content().clone(),
+    )
+    .unwrap();
+    store()
+        .apply(Update::Merge {
+            source: Some(Credit::Message(2)),
+            versions: vec![later],
+            carried: vec![],
+        })
+        .unwrap();
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 0);
+}
+
+#[test]
+fn conversion_carries_the_receipt_and_roster_of_a_waiting_legacy_removal() {
+    let f = Fixture::new();
+    f.sql("INSERT INTO replica_ids(kind, global_id, revision, seq) VALUES('memory', 'old.removal', 5, 3);
+        INSERT INTO project_removal_tombstones(removal_id, computer, global_id, row_kind, subject, state, payload)
+             VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a', 'old.removal', 'memory', 'old', 'pending',
+                     '{\"shared_with\":[\"a\",\"b\"]}');");
+    f.begin();
+    f.complete();
+    assert!(
+        matches!(f.version("old.removal").content(), Content::Removed { computers, extra }
+        if computers == &["a", "b"] && extra["removal_id"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+}
+
+#[test]
 fn begin_fences_legacy_and_blocks_shared_engine_until_finish() {
     let f = Fixture::new();
     f.settled(
@@ -189,7 +290,8 @@ fn notes_raise_old_versions_but_new_inserts_wait_for_ordinary_settling() {
     );
     f.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        shared_changes::note_removal(&tx, &schema::MEMORIES, 3, &["box".into()]).unwrap();
+        shared_changes::note_removal(&tx, &schema::MEMORIES, 3, &["box".into()], &"a".repeat(32))
+            .unwrap();
         tx.execute_batch(
             "INSERT INTO replica_applying VALUES(1); DELETE FROM memories WHERE id=3;
                           UPDATE replica_ids SET local_id=NULL WHERE global_id='old.removed';

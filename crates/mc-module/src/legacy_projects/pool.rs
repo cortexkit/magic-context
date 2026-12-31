@@ -451,6 +451,8 @@ pub(super) fn move_batch(
     let mut count = 0;
     let mut generic_changed = false;
     let legacy_log_at = join_kind.is_none().then_some(now);
+    let retire_legacy =
+        join_kind == Some(Kind::Project) && !mc_db::shared_store::change_over::started(tx)?;
     for selection in selected {
         let table = &selection.table;
         let rows = selection.rows(tx, from)?;
@@ -461,7 +463,7 @@ pub(super) fn move_batch(
         if table.name == "memories" {
             let own = progress.own(tx, level, from, to)?;
             memories::move_some(tx, from, to, &rows, &own, now)?;
-            if join_kind == Some(Kind::Project) {
+            if retire_legacy {
                 for source in &rows {
                     crate::replica::join_outbox::retire_replaced(
                         tx,
@@ -479,7 +481,7 @@ pub(super) fn move_batch(
                     continue;
                 }
                 store::move_row(tx, table, row, from, to, legacy_log_at)?;
-                if join_kind == Some(Kind::Project) {
+                if retire_legacy {
                     let kind = match table.name.as_str() {
                         "memory_observations" => Some("observation"),
                         "primers" => Some("primer"),

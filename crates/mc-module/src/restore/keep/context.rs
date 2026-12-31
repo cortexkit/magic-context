@@ -27,6 +27,7 @@ pub(super) fn personal_projects(conn: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn project_notes(
     conn: &mut Connection,
+    undo: Option<&Connection>,
     key: &str,
     plan: &Plan,
     progress: &Progress<'_>,
@@ -36,14 +37,17 @@ pub(super) fn project_notes(
         return Ok(notes);
     }
     let mut tx = conn.transaction()?;
+    let copy = sharing::ProjectCopy {
+        undo,
+        now: plan.now,
+        progress,
+    };
     let mut notes = project_rows(&mut tx, "notes", &plan.notes,
         "d.type = 'smart' AND s.type = 'smart' AND d.project_path IS s.project_path AND d.created_at = s.created_at
-         AND ((d.id = s.id AND d.id <= ?2) OR d.content = s.content)", plan.now, progress)?;
+         AND ((d.id = s.id AND d.id <= ?2) OR d.content = s.content)", &copy)?;
     if !plan.primers.is_empty() {
-        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
         notes.skipped += project_rows(&mut tx, "primers", &plan.primers,
-            "d.global_id = s.global_id OR (d.project_path IS s.project_path AND d.question IS s.question AND d.answer IS s.answer AND d.created_at = s.created_at)", plan.now, progress)?.skipped;
-        tx.execute("DELETE FROM replica_applying", [])?;
+            "d.global_id = s.global_id OR (d.project_path IS s.project_path AND d.question IS s.question AND d.answer IS s.answer AND d.created_at = s.created_at)", &copy)?.skipped;
     }
     plan::write(&tx, &key, &notes)?;
     tx.commit()?;
@@ -55,12 +59,26 @@ pub(super) fn project_rows(
     table: &str,
     ids: &[i64],
     equal: &str,
-    now: i64,
-    progress: &Progress<'_>,
+    copy: &sharing::ProjectCopy<'_>,
 ) -> Result<NumbersReceipt> {
+    let sharing::ProjectCopy {
+        undo,
+        now,
+        progress,
+    } = *copy;
     let mut numbers = NumbersReceipt::default();
     if ids.is_empty() {
         return Ok(numbers);
+    }
+    use crate::context_migrations::replica_schema::{OBSERVATIONS, PRIMERS};
+    let replicable = match table {
+        "memory_observations" => Some(&OBSERVATIONS),
+        "primers" => Some(&PRIMERS),
+        _ => None,
+    };
+    let mut fresh_rows = Vec::new();
+    if replicable.is_some() {
+        conn.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     }
     // A note just copied can get the id of the next source note. Only
     // notes that were already in the backup can match by id and date.
@@ -90,15 +108,15 @@ pub(super) fn project_rows(
     );
     for (index, &old) in ids.iter().enumerate() {
         let tx = conn.savepoint()?;
-        let copied = (|| -> Result<Option<i64>> {
+        let copied = (|| -> Result<Option<(i64, bool)>> {
             let mut matching = tx.prepare_cached(&existing)?;
             let matched = if table == "notes" {
                 matching.query_row(params![old, backup_note_max], |row| row.get(0))
             } else {
                 matching.query_row([old], |row| row.get(0))
             };
-            let id = match matched.optional()? {
-                Some(id) => id,
+            let (id, fresh) = match matched.optional()? {
+                Some(id) => (id, false),
                 None if matches!(table, "memory_observations" | "primers")
                     && sharing::deleted(&tx, table, old)? =>
                 {
@@ -114,19 +132,22 @@ pub(super) fn project_rows(
                     } else if table == "memory_observations" {
                         sharing::observation(&tx, old, id, now)?;
                     }
-                    id
+                    (id, true)
                 }
             };
             if table != "memory_observations" {
                 origins(&tx, table, old, id)?;
             }
-            Ok(Some(id))
+            Ok(Some((id, fresh)))
         })();
         match copied {
             Ok(id) => {
                 tx.commit()?;
-                if let Some(id) = id {
+                if let Some((id, fresh)) = id {
                     numbers.map.insert(old, id);
+                    if fresh && replicable.is_some() {
+                        fresh_rows.push(id);
+                    }
                 }
             }
             Err(error) if records::bad_record(error.as_ref()) => {
@@ -145,6 +166,10 @@ pub(super) fn project_rows(
                 cortexkit_restore::What::NOTES
             },
         );
+    }
+    if let Some(table) = replicable {
+        conn.execute("DELETE FROM replica_applying", [])?;
+        sharing::finish_rows(conn, undo, table, fresh_rows.into_iter(), now)?;
     }
     Ok(numbers)
 }

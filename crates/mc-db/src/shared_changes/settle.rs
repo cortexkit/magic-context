@@ -40,15 +40,22 @@ pub(crate) struct Note {
 
 impl Note {
     pub(crate) fn removed(&self) -> rusqlite::Result<Content> {
-        let computers = serde_json::from_str(
+        #[derive(serde::Deserialize)]
+        struct Removal {
+            computers: Vec<String>,
+            removal_id: String,
+        }
+        let removal: Removal = serde_json::from_str(
             self.computers
                 .as_deref()
                 .ok_or(rusqlite::Error::InvalidQuery)?,
         )
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Content::Removed {
-            computers,
-            extra: Default::default(),
+            computers: removal.computers,
+            extra: [("removal_id".into(), removal.removal_id.into())]
+                .into_iter()
+                .collect(),
         })
     }
 }
@@ -213,12 +220,22 @@ pub(crate) fn settle_with_policy(
         )?;
         if rank == Rank::DELETED {
             let mut row = before.clone();
+            let done = matches!(
+                crate::shared_store::change_over::stage(tx)?,
+                crate::shared_store::change_over::Stage::Done(_)
+            );
             let exported = before
                 .shared
                 .as_ref()
-                .is_some_and(|version| may_leave(tx, version, fleet));
+                .is_some_and(|version| done || may_leave(tx, version, fleet));
             row.local(Version::deleted(id.clone()), exported);
             counter = records::write_row(tx, id, &before, &mut row, counter)?;
+            if done && last.change == "delete" {
+                tx.prepare_cached(
+                    "UPDATE replica_ids SET local_id = NULL, deleted_at = ?2 WHERE global_id = ?1",
+                )?
+                .execute(params![id, now])?;
+            }
             if last.change != "delete" {
                 tracing::warn!(
                     global_id = id,

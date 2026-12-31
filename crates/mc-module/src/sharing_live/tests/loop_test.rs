@@ -870,6 +870,47 @@ async fn a_policy_wake_clears_the_sampled_waiting_count_even_without_a_hub() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn removing_a_personal_mark_wakes_an_idle_sharer_and_releases_three_versions() {
+    use crate::personal::{
+        projects::{hold, Checks},
+        tests::Runner,
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (writer, live) = Node::new("writer", vec![1]);
+            let (reader, peer) = Node::new("reader", vec![1]);
+            super::super::subscribe_local_registry(&writer.db, writer.registry.clone());
+            writer.db.with_connection(|conn| hold(conn, "p").unwrap());
+            for id in ["one", "two", "three"] {
+                writer.insert(id);
+            }
+            let writer_task =
+                task::spawn_local(live.run(login(network.clone(), "writer"), TestClock::new()));
+            let reader_task =
+                task::spawn_local(peer.run(login(network.clone(), "reader"), TestClock::new()));
+            until(|| {
+                writer.trace.idle.load(SeqCst)
+                    && writer
+                        .count("SELECT count(*) FROM shared_rows WHERE private_rank IS NOT NULL")
+                        == 3
+            })
+            .await;
+            assert_eq!(reader.count("SELECT count(*) FROM memories"), 0);
+            Checks::default()
+                .refresh(&writer.db, &Runner::managing_projects(), "p")
+                .await;
+            until(|| reader.count("SELECT count(*) FROM memories") == 3).await;
+            writer.stop.send_replace(true);
+            reader.stop.send_replace(true);
+            writer_task.await.unwrap();
+            reader_task.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn retry_keeps_its_deadline_and_looks_once_at_buffered_arrivals() {
     LocalSet::new()
         .run_until(async {

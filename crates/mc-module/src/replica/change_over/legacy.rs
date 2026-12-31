@@ -9,9 +9,10 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::context_db::ContextDb;
 
-use super::{busy, floor, DbRetry, FirstRun, Health, Management, GRACE, INTERVAL};
+use super::{busy, DbRetry, FirstRun, Health, Management, GRACE, INTERVAL};
 use crate::replica::{
     apply::UNREAD,
+    format_floor,
     hub::StreamInfo,
     hub_gate::Admission,
     nats::{HubStream, RolloutInfo, STREAM},
@@ -388,7 +389,7 @@ enum BeginError {
 }
 
 fn begin(db: &ContextDb, old: OldStream) -> Result<(), BeginError> {
-    floor::raise(&db.path).map_err(BeginError::Floor)?;
+    format_floor::raise(&db.path).map_err(BeginError::Floor)?;
     db_change::begin(db, old).map_err(BeginError::Database)
 }
 

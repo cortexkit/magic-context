@@ -267,7 +267,30 @@ impl WinnerHook for TableProjection {
         match new.content() {
             Content::Body { fields } => row.body(tx, new, old, fields),
             Content::Removed { computers, .. } if !computers.contains(&self.computer) => Ok(()),
-            Content::Removed { .. } | Content::Deleted { .. } => row.remove(tx, new),
+            Content::Removed { extra, .. } => {
+                if let Some(removal_id) =
+                    extra
+                        .get("removal_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| {
+                            id.len() == 32
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                {
+                    tx.prepare_cached(
+                        "INSERT INTO project_removal_tombstones
+                             (removal_id, computer, global_id, row_kind, subject, state)
+                         SELECT ?1, ?2, global_id, kind, COALESCE(subject, ''), 'applied'
+                         FROM replica_ids WHERE global_id = ?3
+                         ON CONFLICT(removal_id, computer, global_id) DO NOTHING",
+                    )?
+                    .execute(params![removal_id, self.computer, new.id()])?;
+                }
+                row.remove(tx, new)
+            }
+            Content::Deleted { .. } => row.remove(tx, new),
         }?;
         self.batch().include(row);
         Ok(())
@@ -360,7 +383,7 @@ fn resolve_waiting(tx: &Connection, global: &str, target: i64) -> rusqlite::Resu
 
 // Derived disappearance must not erase the other rows' own links. Their
 // targets cease to be visible here, but may be present on an unlisted peer.
-pub(crate) fn hide_target(tx: &Connection, local: i64, global: &str) -> rusqlite::Result<()> {
+pub fn hide_target(tx: &Connection, local: i64, global: &str) -> rusqlite::Result<()> {
     for (field, select) in [
         ("superseded_by_memory_id", "SELECT m.id, NULL FROM memories m LEFT JOIN replica_derived d ON d.local_id = m.id
             WHERE m.id <> ?1 AND CASE WHEN d.local_id IS NULL THEN m.superseded_by_memory_id ELSE d.superseded_by END = ?1"),

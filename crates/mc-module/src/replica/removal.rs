@@ -237,6 +237,39 @@ pub(crate) fn delete_reviewed(
     if settled_digest(tx, table.kind, local, reviewed.global)?.as_deref() != Some(reviewed.digest) {
         return Ok(Some(false));
     }
+    let purge = || -> rusqlite::Result<()> {
+        tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
+        super::apply::purge_for_removal(tx, table, local, reviewed.global)?;
+        tx.execute("DELETE FROM replica_applying", [])?;
+        Ok(())
+    };
+    use mc_db::shared_store::{
+        change_over::{stage, Stage},
+        erase_reviewed, overwriting,
+    };
+    if matches!(stage(tx)?, Stage::Done(_)) {
+        tx.execute(
+            "INSERT INTO project_removal_tombstones
+            (removal_id, computer, global_id, row_kind, digest, project_id, subject, state)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'pending')",
+            params![
+                reviewed.removal,
+                reviewed.computer,
+                reviewed.global,
+                table.kind,
+                reviewed.digest,
+                reviewed.project
+            ],
+        )?;
+        overwriting(tx, || {
+            if table.kind == "memory" {
+                mc_db::shared_store::hide_target(tx, local, reviewed.global)?;
+            }
+            purge()?;
+            erase_reviewed(tx, reviewed.global, reviewed.removal, reviewed.shared_with)
+        })?;
+        return Ok(Some(true));
+    }
     let subject = wire::subject(
         table.kind,
         (table.kind == "memory").then_some("project"),
@@ -266,10 +299,7 @@ pub(crate) fn delete_reviewed(
         params![body.removal_id, reviewed.computer, body.global_id, body.row_kind, body.digest, reviewed.project, subject,
             serde_json::to_string(&body).expect("a removal tombstone serializes")],
     )?;
-    tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
-    mc_db::shared_changes::note_removal(tx, table, local, reviewed.shared_with)?;
-    super::apply::purge_for_removal(tx, table, local, reviewed.global)?;
-    tx.execute("DELETE FROM replica_applying", [])?;
+    purge()?;
     Ok(Some(true))
 }
 

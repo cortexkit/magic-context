@@ -64,6 +64,9 @@ impl Checks {
                 .expect("managed project checks")
                 .insert(project.to_owned());
         }
+        if matches!(saved, Ok(rows) if rows > 0) {
+            db.sharing_registry_changed();
+        }
     }
 
     pub(crate) async fn refresh_for_catalog(
@@ -117,11 +120,16 @@ pub(crate) fn hold_without_agent(
     Ok(())
 }
 
-pub(crate) fn recheck_on_managed_setup(conn: &Connection, project: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE context_store_meta SET value = 'unchecked' WHERE key = ?1 AND value = 'unmanaged'",
-        [format!("{PREFIX}{project}")],
-    )?;
+pub(crate) fn recheck_on_managed_setup(db: &ContextDb, project: &str) -> rusqlite::Result<()> {
+    let changed = db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE context_store_meta SET value = 'unchecked' WHERE key = ?1 AND value = 'unmanaged'",
+            [format!("{PREFIX}{project}")],
+        )
+    })?;
+    if changed != 0 {
+        db.sharing_registry_changed();
+    }
     Ok(())
 }
 

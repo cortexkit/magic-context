@@ -77,6 +77,7 @@ impl<S: Store> Store for TimedStore<'_, S> {
     time_method!(apply(update: Update) -> ());
 
     fn pending(&mut self, count: usize) -> Result<Vec<Version>, Unavailable> {
+        self.export.begin_mail()?;
         let rows = self.time.measure(|| self.store.pending(count))?;
         self.export.prepare_mail(&rows);
         Ok(rows)
@@ -91,7 +92,7 @@ impl<S: Store> Store for TimedStore<'_, S> {
     }
 
     fn snapshot(&mut self) -> Result<Self::ReadSnapshot<'_>, Unavailable> {
-        self.export.prepare_file();
+        self.export.prepare_file()?;
         // Taking a full set also settles local notes. Bound that drain by
         // the same post-commit checkpoints as any other SQLite writer.
         let snapshot = self.time.measure(|| self.store.snapshot())?;

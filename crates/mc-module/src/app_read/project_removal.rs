@@ -392,6 +392,27 @@ fn tombstone_counts(
     one: &str,
     two: &str,
 ) -> rusqlite::Result<(i64, i64, i64)> {
+    use mc_db::shared_store::change_over::{stage, Stage};
+    if one == "sent" && matches!(stage(conn)?, Stage::Done(_)) {
+        let mut statement = conn.prepare_cached(
+            "SELECT global_id, state FROM project_removal_tombstones
+             WHERE removal_id = ?1 AND computer = ?3
+               AND ((?2 = 'memories_shared' AND row_kind IN ('memory', 'observation'))
+                    OR (?2 = 'answers_shared' AND row_kind = 'primer'))",
+        )?;
+        let mut rows = statement.query(params![removal, group, computer])?;
+        let (mut sent, mut waiting, mut abandoned) = (0, 0, 0);
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            match row.get::<_, String>(1)?.as_str() {
+                "abandoned" => abandoned += 1,
+                "applied" | "kept" => {}
+                _ if mc_db::shared_store::removal_pending(conn, &id, removal)? => waiting += 1,
+                _ => sent += 1,
+            }
+        }
+        return Ok((sent, waiting, abandoned));
+    }
     conn.query_row(
         "SELECT count(*) FILTER (WHERE state = ?3), count(*) FILTER (WHERE state = ?4),
                 count(*) FILTER (WHERE state = 'abandoned')

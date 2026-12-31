@@ -74,6 +74,7 @@ pub(crate) async fn run(
     let local = db.replica_wake();
     let key = Marker::new();
     let registry = Marker::new();
+    subscribe_local_registry(&db, registry.clone());
     let health = Arc::new(Health::default());
     health.set_state(State::Unreachable);
     let _ = rollout_health.shared.set(health.clone());
@@ -162,6 +163,10 @@ pub(crate) async fn run(
     let _markers = (key_marker, registry_marker);
     live.run(login, Clock).await;
     checkpoint.stop();
+}
+
+fn subscribe_local_registry(db: &ContextDb, registry: Marker) {
+    db.wake_on_sharing_registry_changes(move || registry.notify_one());
 }
 
 #[cfg(test)]

@@ -1,0 +1,316 @@
+use super::*;
+use mc_db::shared_store::change_over::{
+    begin, convert_with_policy, finish, stage, OldStream, Stage,
+};
+
+fn set_stage(folder: &Path, target: Stage) {
+    let context = ContextDb::open(&folder.join("mc.db")).unwrap();
+    if target == Stage::Legacy {
+        return;
+    }
+    begin(
+        &context,
+        OldStream {
+            last_seq: 17,
+            gap: false,
+        },
+    )
+    .unwrap();
+    if target == Stage::Converting {
+        return;
+    }
+    while !convert_with_policy(&context, 1, Some(&|_, _| Ok(true)))
+        .unwrap()
+        .finished
+    {}
+    assert!(finish(&context).unwrap().is_some());
+}
+
+const DONE: Stage = Stage::Done(OldStream {
+    last_seq: 17,
+    gap: false,
+});
+
+#[test]
+fn keeps_sharing_rows_for_every_pair_of_stages() {
+    for backup in [Stage::Legacy, Stage::Converting, DONE] {
+        for kept in [Stage::Legacy, Stage::Converting, DONE] {
+            let f = Fixture::new();
+            let undo = db(&f.undo);
+            memory(&undo, 1, ("global", "global"), "Undelivered own text", 2);
+            undo.execute_batch("UPDATE memories SET global_id = 'restored-row' WHERE id = 1;
+                INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+                    VALUES ('restored-row', 'memory', 1, 4, 3);
+                DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id = 1;
+                INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor)
+                    VALUES ('memory', 1, 'restored-row', 5, 4, 'update', 2, 'ck-mc');").unwrap();
+            drop(undo);
+            set_stage(&f.backup, backup);
+            set_stage(&f.undo, kept);
+            let (restored, _) = f.finish();
+            restored.with_connection(|conn| {
+                assert_eq!(conn.query_row("SELECT content FROM memories WHERE global_id = 'restored-row'", [], |r| r.get::<_, String>(0)).unwrap(), "Undelivered own text");
+                let expected_legacy = backup == Stage::Legacy && kept == Stage::Legacy;
+                assert_eq!(stage(conn).unwrap() == Stage::Legacy, expected_legacy);
+                let queued: i64 = conn.query_row("SELECT count(*) FROM replica_outbox WHERE global_id = 'restored-row'", [], |r| r.get(0)).unwrap();
+                assert_eq!(queued, i64::from(expected_legacy));
+                let waiting: i64 = conn.query_row("SELECT count(*) FROM shared_rows WHERE id = 'restored-row' AND shared_rank IS NOT NULL AND credit_number IS NULL AND credit_file IS NULL", [], |r| r.get(0)).unwrap();
+                assert_eq!(waiting, i64::from(!expected_legacy));
+            });
+        }
+    }
+}
+
+#[test]
+fn kept_notes_leave_the_visible_edit_or_delete_in_place_until_settled() {
+    use mc_db::shared_changes::test_support::TransitionHub;
+
+    for kept in [Stage::Converting, DONE] {
+        for edit in ["person", "agent", "delete"] {
+            let f = Fixture::new();
+            let undo = db(&f.undo);
+            memory(&undo, 1, ("global", "global"), "Original version", 2);
+            undo.execute_batch(
+                "UPDATE memories SET global_id = 'kept-note' WHERE id = 1;
+                INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+                    VALUES ('kept-note', 'memory', 1, 4, 3);
+                DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id = 1;",
+            )
+            .unwrap();
+            drop(undo);
+            set_stage(&f.undo, kept);
+            let old = ContextDb::open(&f.undo.join("mc.db")).unwrap();
+            while !old.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM shared_rows WHERE id = 'kept-note')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            }) {
+                convert_with_policy(&old, 1, Some(&|_, _| Ok(true))).unwrap();
+            }
+            old.with_connection(|conn| {
+                let tx = conn.transaction().unwrap();
+                if edit == "delete" {
+                    tx.execute("DELETE FROM memories WHERE global_id = 'kept-note'", []).unwrap();
+                } else {
+                    let named = edit == "agent" && mc_db::shared_changes::name_agent(&tx).unwrap();
+                    tx.execute("UPDATE memories SET content = ?1, normalized_hash = ?2, revision = revision + ?3 WHERE global_id = 'kept-note'",
+                        params!["Newest unsettled version", crate::memory_writes::normalized_hash("Newest unsettled version"), if named {1} else {65536}]).unwrap();
+                    mc_db::shared_changes::commit_agent(tx, named).unwrap();
+                    return;
+                }
+                tx.commit().unwrap();
+            });
+            drop(old);
+            let (restored, _) = f.finish();
+            let visible = |conn: &Connection| {
+                use rusqlite::OptionalExtension;
+                conn.query_row(
+                    "SELECT content FROM memories WHERE global_id = 'kept-note'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap()
+            };
+            let expected = (edit != "delete").then(|| "Newest unsettled version".to_owned());
+            restored.with_connection(|conn| {
+                assert_eq!(visible(conn), expected);
+                assert_eq!(conn.query_row("SELECT COALESCE(actor, change) FROM shared_changes WHERE global_id = 'kept-note' ORDER BY sequence DESC LIMIT 1", [], |r| r.get::<_, String>(0)).unwrap(), edit);
+            });
+            let neighbor =
+                Arc::new(ContextDb::create_for_tests(&f._dir.path().join("neighbor.db")).unwrap());
+            neighbor.with_connection(|conn| {
+                memory(conn, 1, ("global", "global"), "Original version", 2);
+                conn.execute_batch(
+                    "UPDATE memories SET global_id = 'kept-note' WHERE id = 1;
+                    INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+                        VALUES ('kept-note', 'memory', 1, 4, 3);
+                    DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id = 1;",
+                )
+                .unwrap();
+            });
+            begin(
+                &neighbor,
+                OldStream {
+                    last_seq: 17,
+                    gap: true,
+                },
+            )
+            .unwrap();
+            while !convert_with_policy(&neighbor, 10, Some(&|_, _| Ok(true)))
+                .unwrap()
+                .finished
+            {}
+            assert!(finish(&neighbor).unwrap().is_some());
+            if edit == "person" {
+                neighbor.with_connection(|conn| {
+                    let tx = conn.transaction().unwrap();
+                    mc_db::replica_writer::name_writer(&tx, "dreamer", Some(10), &[]).unwrap();
+                    let body = "A nightly edit on the other computer";
+                    tx.execute("UPDATE memories SET content = ?1, normalized_hash = ?2, revision = revision + 1",
+                        params![body, crate::memory_writes::normalized_hash(body)]).unwrap();
+                    mc_db::replica_writer::unname_writer(&tx).unwrap();
+                    tx.commit().unwrap();
+                });
+            }
+            let mut hub = TransitionHub::new(1);
+            hub.join(Arc::new(restored), "a".repeat(32));
+            hub.join(neighbor.clone(), "b".repeat(32));
+            hub.rest();
+            assert_eq!(neighbor.with_connection(|conn| visible(conn)), expected);
+        }
+    }
+}
+
+#[test]
+fn restore_resumes_after_each_backup_conversion_commit() {
+    use std::cell::Cell;
+
+    for stop_at in 1..50 {
+        let f = Fixture::new();
+        memory(
+            &db(&f.undo),
+            1,
+            ("global", "global"),
+            "Kept across the stop",
+            2,
+        );
+        memory(
+            &db(&f.backup),
+            1,
+            ("global", "global"),
+            "Already in the backup",
+            2,
+        );
+        set_stage(&f.undo, DONE);
+        let commits = Cell::new(0);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.open(&BTreeSet::new(), |boundary| {
+                if boundary == Boundary::Kept(Kept::Sharing) {
+                    commits.set(commits.get() + 1);
+                    if commits.get() == stop_at {
+                        std::panic::panic_any(Kept::Sharing);
+                    }
+                }
+            })
+            .unwrap()
+        }));
+        let (restored, _) = match stopped {
+            Ok(stores) => {
+                drop(stores);
+                assert!(commits.get() > 2);
+                return;
+            }
+            Err(error) => {
+                assert_eq!(error.downcast_ref::<Kept>(), Some(&Kept::Sharing));
+                assert!(f.backup.join("format-floor.json").is_file());
+                let placed = db(&f.backup);
+                let count: i64 = placed
+                    .query_row(
+                        "SELECT count(*) FROM memories WHERE content = 'Kept across the stop'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+                drop(placed);
+                f.finish()
+            }
+        };
+        restored.with_connection(|conn| {
+            assert_eq!(
+                stage(conn).unwrap(),
+                Stage::Done(OldStream {
+                    last_seq: 0,
+                    gap: true
+                })
+            );
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2);
+        });
+    }
+    panic!("the conversion never completed without a stop");
+}
+
+#[test]
+fn the_legacy_reread_evidence_controls_the_rank_of_a_kept_body() {
+    use mc_db::shared_changes::test_support::TransitionHub;
+
+    let text = |store: &ContextDb| {
+        store.with_connection(|conn| {
+            conn.query_row(
+                "SELECT content FROM memories WHERE global_id = 'old-reread'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        })
+    };
+    for resolved in [false, true] {
+        let f = Fixture::new();
+        let undo = db(&f.undo);
+        memory(
+            &undo,
+            1,
+            ("global", "global"),
+            if resolved {
+                "The deciding remote body"
+            } else {
+                "Body overwritten by the losing send"
+            },
+            2,
+        );
+        let evidence = "UPDATE memories SET global_id = 'old-reread' WHERE id = 1;
+          INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+              VALUES ('old-reread', 'memory', 1, 5, 3);
+          DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id = 1;";
+        undo.execute_batch(evidence).unwrap();
+        if !resolved {
+            undo.execute_batch("INSERT INTO replica_restore(global_id, seq) VALUES ('old-reread', 3);
+              INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor, state)
+                 VALUES ('memory', 1, 'old-reread', 4, 3, 'update', 2, 'dreamer', 'published');").unwrap();
+        }
+        drop(undo);
+        set_stage(&f.backup, DONE);
+
+        let neighbor_dir = f._dir.path().join("neighbor");
+        std::fs::create_dir(&neighbor_dir).unwrap();
+        let other = ContextDb::create_for_tests(&neighbor_dir.join("mc.db")).unwrap();
+        other.with_connection(|conn| {
+            memory(conn, 1, ("global", "global"), "The deciding remote body", 2);
+            conn.execute_batch(evidence).unwrap();
+        });
+        drop(other);
+        set_stage(&neighbor_dir, DONE);
+        let peer = Arc::new(ContextDb::open(&neighbor_dir.join("mc.db")).unwrap());
+        let (restored, _) = f.finish();
+        let rank = |store: &ContextDb| {
+            store.with_connection(|conn| {
+                conn.query_row(
+                    "SELECT shared_rank FROM shared_rows WHERE id='old-reread'",
+                    [],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .unwrap()
+            })
+        };
+        if resolved {
+            assert_eq!(rank(&restored), rank(&peer));
+        } else {
+            assert_eq!(text(&restored), "Body overwritten by the losing send");
+            assert!(rank(&restored) < rank(&peer));
+        }
+        let restored = Arc::new(restored);
+        let mut hub = TransitionHub::new(1);
+        hub.join(restored.clone(), "a".repeat(32));
+        hub.join(peer.clone(), "b".repeat(32));
+        hub.rest();
+        assert_eq!(text(&restored), "The deciding remote body");
+        assert_eq!(text(&peer), "The deciding remote body");
+    }
+}

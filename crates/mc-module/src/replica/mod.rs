@@ -53,6 +53,8 @@ pub mod apply;
 #[cfg(feature = "memory-replica")]
 pub(crate) mod change_over;
 pub mod epochs;
+#[path = "change_over/floor.rs"]
+pub(crate) mod format_floor;
 #[cfg(feature = "memory-replica")]
 pub(crate) mod health;
 

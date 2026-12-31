@@ -84,6 +84,15 @@ pub(crate) struct Runner {
     registry_calls: Arc<AtomicUsize>,
 }
 
+impl Runner {
+    pub(crate) fn managing_projects() -> Self {
+        Self {
+            registry: AtomicU8::new(2),
+            ..Self::default()
+        }
+    }
+}
+
 impl RunnerClient for Runner {
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
         Ok(ReadPage::new(Vec::new(), Head::new()))
@@ -671,9 +680,7 @@ async fn personal_unmanaged_memory_is_never_sent_until_the_registry_says_managed
     );
 
     registry.registry.store(2, Ordering::Relaxed);
-    home.db
-        .with_connection(|conn| projects::recheck_on_managed_setup(conn, PROJECT))
-        .unwrap();
+    projects::recheck_on_managed_setup(&home.db, PROJECT).unwrap();
     checks.refresh(&home.db, &registry, PROJECT).await;
     home.sync().await;
     other.sync().await;

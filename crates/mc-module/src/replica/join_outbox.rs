@@ -100,6 +100,11 @@ pub(crate) fn clean_step(
     new: &str,
     limit: usize,
 ) -> rusqlite::Result<Option<Cleaned>> {
+    // At begin, row edits start leaving version notes instead of outbox
+    // entries. A join must then leave the old evidence alone for conversion.
+    if mc_db::shared_store::change_over::started(tx)? {
+        return Ok(None);
+    }
     let ids: Vec<(String, String, Option<String>)> = tx.prepare_cached(
         "SELECT global_id, kind, level FROM replica_ids
           WHERE owner = ?1 AND subject IS NOT NULL AND (kind = 'primer' OR (kind = 'memory' AND level = 'project'))
