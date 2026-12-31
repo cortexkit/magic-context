@@ -48,6 +48,7 @@ import {
 } from "./cache-bust-runner-views";
 
 const HOUR = 3_600_000;
+const MAX_DELAYED_WAKE_AGE_MS = 6 * HOUR;
 const RETENTION = RUNNER_VIEW_RETENTION_MS;
 export interface RunnerHeadFacts {
     harness: string;
@@ -117,6 +118,7 @@ export function loadRunnerHeads(
 interface PendingRow {
     row: RunnerFeedRow;
     firstRun: number;
+    previousFeedReadAtMs?: number;
 }
 export interface RunnerObservation extends RunnerClassification, RunnerFeedPromptChange {
     step: string;
@@ -152,6 +154,7 @@ interface RateState {
 export interface RunnerMonitorState {
     run: number;
     cursor?: string;
+    lastFeedReadAtMs?: number;
     gaps: number;
     lastGapAt?: number;
     failures: number;
@@ -235,6 +238,7 @@ const viewRewriteSchema = z.object({
 const monitorSchema = z.object({
     run: nonnegative,
     cursor: z.string().optional(),
+    lastFeedReadAtMs: nonnegative.optional(),
     gaps: nonnegative,
     lastGapAt: nonnegative.optional(),
     failures: nonnegative,
@@ -267,7 +271,11 @@ const monitorSchema = z.object({
                     }),
                 )
                 .default({}),
-            pending: z.record(z.string(), z.object({ row: runnerFeedRow, firstRun: nonnegative })),
+            pending: z.record(z.string(), z.object({
+                row: runnerFeedRow,
+                firstRun: nonnegative,
+                previousFeedReadAtMs: nonnegative.optional(),
+            })),
             summary: z.array(observationSchema),
             updatedAt: nonnegative,
             lastFeedAt: nonnegative.optional(),
@@ -323,6 +331,7 @@ export interface RunnerAlert {
 }
 export interface RunnerRunSummary {
     judged: number;
+    lag_ms: number | null;
     not_metered: number;
     skipped: number;
     bounded: boolean;
@@ -332,6 +341,10 @@ export interface RunnerRunSummary {
     late_revisions: number;
     late_token_revisions: number;
     malformed_cache_chain?: number;
+}
+
+export function runnerFeedLagMs(state: RunnerMonitorState, now: number): number | null {
+    return state.lastFeedReadAtMs === undefined ? null : Math.max(0, now - state.lastFeedReadAtMs);
 }
 
 export function headsWithoutMeter(
@@ -402,6 +415,7 @@ export async function scanRunnerFeed(args: {
     const { state, source, heads, now, clock, deadline } = args;
     const summary: RunnerRunSummary = {
         judged: 0,
+        lag_ms: null,
         not_metered: 0,
         skipped: 0,
         bounded: false,
@@ -410,6 +424,7 @@ export async function scanRunnerFeed(args: {
         late_revisions: 0,
         late_token_revisions: 0,
     };
+    const previousFeedReadAtMs = state.lastFeedReadAtMs;
     state.run++;
     let drained = false;
     while (clock() < deadline) {
@@ -475,12 +490,19 @@ export async function scanRunnerFeed(args: {
             const carried = row.cache_chain === undefined && prior?.row.cache_chain !== undefined
                 ? { ...row, cache_chain: prior.row.cache_chain }
                 : row;
-            head.pending[id] = { row: carried, firstRun: prior?.firstRun ?? state.run };
+            // Judgment waits for another run. Keep the checkpoint from before
+            // the first read so draining or revising the row cannot re-age it.
+            head.pending[id] = {
+                row: carried,
+                firstRun: prior?.firstRun ?? state.run,
+                previousFeedReadAtMs: prior ? prior.previousFeedReadAtMs : previousFeedReadAtMs,
+            };
         }
         if (page.next !== null && page.next === state.cursor)
             throw new Error("usage feed cursor did not advance");
         state.cursor = page.next ?? page.through;
         if (page.next === null) {
+            state.lastFeedReadAtMs = clock();
             drained = true;
             break;
         }
@@ -488,9 +510,11 @@ export async function scanRunnerFeed(args: {
     summary.heads_without_meter = headsWithoutMeter(state, heads, now);
     if (!drained) {
         summary.bounded = true;
+        summary.lag_ms = runnerFeedLagMs(state, clock());
         return summary;
     }
     let settlingWaveAt = Infinity;
+    let newestJudgedAtMs = -Infinity;
     const ready = Object.entries(state.heads)
         .flatMap(([key, head]) => {
             const ordered = Object.entries(head.pending).sort(
@@ -578,6 +602,7 @@ export async function scanRunnerFeed(args: {
         // Sending a closing summary saves the state file. Leave this step pending
         // so a restart can still judge it if the process stops during delivery.
         if (previous && step.at > previous.at) await advanceWave(step.at);
+        const readAfterMs = head.pending[id]?.previousFeedReadAtMs;
         delete head.pending[id];
         if (previous && step.at <= previous.at) continue;
         const warmTouch = head.warmTouch;
@@ -595,7 +620,9 @@ export async function scanRunnerFeed(args: {
             }));
             continue;
         }
-        const fresh = now - step.at <= args.wakeAge;
+        const ageMs = now - step.at;
+        const fresh = ageMs <= args.wakeAge ||
+            (readAfterMs !== undefined && step.at > readAfterMs && ageMs <= MAX_DELAYED_WAKE_AGE_MS);
         const emit = async (event: RunnerAlert): Promise<boolean> => {
             if (!fresh || state.sent[event.id]) return false;
             state.sent[event.id] = step.at;
@@ -638,6 +665,7 @@ export async function scanRunnerFeed(args: {
             ...(chain?.continued === false && chain.reason === "request_changed" && sameModel ? { sameModel: true as const } : {}),
         };
         summary.judged++;
+        newestJudgedAtMs = Math.max(newestJudgedAtMs, step.at);
         if (fresh) head.summary.push(observation);
         const alert = alertFor(row, observation, facts.harness, args.root, sameModel);
         if (state.wave.open && !waveResult.member && classified.class === "unexplained" && step.read === 0)
@@ -794,6 +822,9 @@ export async function scanRunnerFeed(args: {
         if (facts) syncRunnerViews(head.viewAttribution ??= emptyRunnerViewAttribution(), facts.decisions, now);
     }
     pruneRunnerState(state, now);
+    summary.lag_ms = summary.judged > 0
+        ? Math.max(0, clock() - newestJudgedAtMs)
+        : runnerFeedLagMs(state, clock());
     return summary;
 }
 

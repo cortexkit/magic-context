@@ -42,6 +42,7 @@ import {
 import { disruptionLogMarkers } from "./cache-bust-scheduler-log";
 import { AstrocyteRunnerMeterSource, decodeRunnerFeedPage, type RunnerFeedRow } from "./cache-bust-runner-feed";
 import { parseRunnerDecision, type RunnerDecision } from "./cache-bust-runner-log";
+import { emptyRunnerState } from "./cache-bust-runner-monitor";
 
 const temporaryDirectories: string[] = [];
 
@@ -1293,18 +1294,25 @@ describe("cache-bust sentinel runs", () => {
         ]);
     });
 
-    test("rotates sessions across bounded runs instead of starving the one listed last", async () => {
-        // Each Pi analysis can exhaust a run's budget. The store lists sessions in a
-        // fixed order, so the second session used to wait forever behind the first.
+    test("rotates an over-budget Pi session behind quiet backlog even when the Pi session stays active", async () => {
         const directory = temporaryDirectory("cache-bust-sentinel-rotation-");
         const stateFile = join(directory, "state.json");
         const analyzed: string[][] = [];
-        let time = 10_000;
-        const sessions = ["ses_listed_first", "ses_listed_second"];
+        const start = 10_000;
+        let time = start;
+        const state = __test.defaultState();
+        state.sessions.ses_listed_second = {
+            lastScannedAtMs: start - 1,
+            lastAnalyzedRequestTimestampMs: start - 100,
+            scanCursor: "backlog",
+        };
+        saveSentinelState(stateFile, state);
         const deps = {
             now: () => time,
-            listActiveSessions: () =>
-                sessions.map((sessionId) => ({ ...activeSession, sessionId, activityMs: time - 1 })),
+            listActiveSessions: () => [
+                { ...activeSession, harness: "pi" as const, sessionId: "ses_listed_first", activityMs: time - 1 },
+                { ...activeSession, sessionId: "ses_listed_second", activityMs: start - 1 },
+            ],
             loadDecisions: () => [],
             analyzeSession: async (session: ActiveCacheBustSession) => {
                 analyzed.at(-1)?.push(session.sessionId);
@@ -1327,6 +1335,20 @@ describe("cache-bust sentinel runs", () => {
             ["ses_listed_second"],
             ["ses_listed_first"],
         ]);
+    });
+
+    test("does not start a legacy analysis if reading its decisions used the remaining budget", async () => {
+        const settings = { ...options(join(temporaryDirectory("sentinel-legacy-deadline-"), "state.json")), maxRunMs: 30_000 };
+        let time = 100_000;
+        const counters = await runSentinelOnce(settings, {
+            now: () => time,
+            listActiveSessions: () => [activeSession],
+            loadDecisions: () => { time += 30_000; return []; },
+            analyzeSession: async () => { throw new Error("analysis started after the deadline"); },
+            stderr: () => {},
+        });
+        expect(counters.bounded).toBe(true);
+        expect(loadSentinelState(settings.stateFile).sessions).toEqual({});
     });
 
     test("persists and reuses the per-session request high-water mark", async () => {
@@ -1570,8 +1592,7 @@ describe("cache-bust sentinel runs", () => {
 });
 
 
-test("runner double rebuild uses the existing high-urgency wake and saved state survives restart", async () => {
-    const root = temporaryDirectory("sentinel-double-rebuild-");
+function runnerDoubleRebuildFixture() {
     const first = Date.parse("2026-11-11T17:29:24.444Z");
     const second = Date.parse("2026-11-11T17:29:27.823Z");
     const rows: RunnerFeedRow[] = [
@@ -1588,6 +1609,12 @@ test("runner double rebuild uses the existing high-urgency wake and saved state 
         [first - 1, "view 5 accepted (579 edits, cut through msg_500)"],
         [second - 1, "view 6 accepted (675 edits, cut through msg_600)"],
     ].map(([at, body]) => parseRunnerDecision(`${new Date(at!).toISOString()} INFO ck-mc: session head: ${body}`, "head")!);
+    return { rows, decisions, second };
+}
+
+test("runner double rebuild uses the existing high-urgency wake and saved state survives restart", async () => {
+    const root = temporaryDirectory("sentinel-double-rebuild-");
+    const { rows, decisions, second } = runnerDoubleRebuildFixture();
     const settings = { ...options(join(root, "state.json")), send: true, runnerDataDir: root };
     const delivered: CacheBustEvent[] = [];
     const deps = {
@@ -1617,6 +1644,93 @@ test("runner double rebuild uses the existing high-urgency wake and saved state 
     expect(delivered).toHaveLength(1);
     const saved = loadSentinelState(settings.stateFile).runner!;
     expect(saved.rebuilds[delivered[0]!.vendor_event_id]!.rewrites.map((rewrite) => rewrite.viewVersion)).toEqual([5, 6]);
+});
+
+test("judges and delivers the runner alert before an oversized legacy Pi session starts", async () => {
+    const root = temporaryDirectory("sentinel-runner-first-");
+    const { rows, decisions, second } = runnerDoubleRebuildFixture();
+    const settings = { ...options(join(root, "state.json")), send: true, runnerDataDir: root };
+    const order: string[] = [];
+    let time = second + 1000;
+    const deps = {
+        now: () => time,
+        runnerHeads: new Map([["head", { harness: "broca", decisions }]]),
+        runnerSource: { id: "astrocyte", read: async (cursor?: string) => {
+            order.push("feed");
+            return { rows: cursor ? [] : rows, next: null, through: "end" };
+        } },
+        listActiveSessions: () => {
+            order.push("list legacy");
+            return [{ ...activeSession, harness: "pi" as const }];
+        },
+        loadDecisions: () => [],
+        analyzeSession: async () => {
+            order.push("analyze legacy");
+            time += 31_000;
+            return { requests: [], highWaterMarkMs: null };
+        },
+        transport: { record: async () => {
+            order.push("deliver");
+            return { disposition: "delivered", committed_order: 1 };
+        } },
+        stderr: () => {},
+    };
+
+    await runSentinelOnce(settings, deps);
+    expect(await runSentinelOnce(settings, deps)).toMatchObject({ accepted: 1, runner: { judged: 2, lag_ms: 32_000 } });
+    expect(order).toEqual([
+        "feed", "list legacy", "analyze legacy",
+        "feed", "deliver", "list legacy", "analyze legacy",
+    ]);
+});
+
+const sixHoursMs = 6 * 60 * 60_000;
+test.each([
+    { scenario: "the watcher was behind by six hours", checkpointOffsetMs: -10_000, ageMs: sixHoursMs, expected: 1 },
+    { scenario: "the event was at the last complete read", checkpointOffsetMs: 0, ageMs: DEFAULT_MAX_WAKE_AGE_MS + 1, expected: 0 },
+    { scenario: "the delay exceeded six hours", checkpointOffsetMs: -10_000, ageMs: sixHoursMs + 1, expected: 0 },
+    { scenario: "older saved state has no checkpoint", checkpointOffsetMs: "old", ageMs: DEFAULT_MAX_WAKE_AGE_MS + 1, expected: 0 },
+    { scenario: "the state file is missing", checkpointOffsetMs: "missing", ageMs: DEFAULT_MAX_WAKE_AGE_MS + 1, expected: 0 },
+])("delayed runner wake: $scenario", async ({ checkpointOffsetMs, ageMs, expected }) => {
+    const root = temporaryDirectory("sentinel-delayed-runner-wake-");
+    const settings = { ...options(join(root, "state.json")), runnerDataDir: root, send: true };
+    const { rows, decisions, second } = runnerDoubleRebuildFixture();
+    const delivered: CacheBustEvent[] = [];
+    const summaries: unknown[] = [];
+    let time = second;
+    let pageRows: RunnerFeedRow[] = [];
+    const deps = {
+        now: () => time,
+        listActiveSessions: () => [],
+        runnerHeads: new Map([["head", { harness: "broca", decisions }]]),
+        runnerSource: { id: "astrocyte", read: async () => ({ rows: pageRows, next: null, through: "end" }) },
+        transport: { record: async (event: CacheBustEvent) => {
+            delivered.push(event);
+            return { disposition: "delivered", committed_order: 1 };
+        } },
+        stderr: (line: string) => {
+            const log = JSON.parse(line);
+            if (log.kind === "cache_bust_sentinel_summary") summaries.push(log);
+        },
+    };
+    if (typeof checkpointOffsetMs === "number") {
+        time = second + checkpointOffsetMs;
+        await runSentinelOnce(settings, deps);
+        expect(loadSentinelState(settings.stateFile).runner?.lastFeedReadAtMs).toBe(time);
+    } else if (checkpointOffsetMs === "old") {
+        const state = __test.defaultState();
+        state.runner = { ...emptyRunnerState(), cursor: "old" };
+        saveSentinelState(settings.stateFile, state);
+    }
+
+    time = second + ageMs - 1000;
+    pageRows = rows;
+    expect((await runSentinelOnce(settings, deps)).runner?.judged).toBe(0);
+    time = second + ageMs;
+    pageRows = rows.map((row) => ({ ...row, cursor: `${row.cursor}-revised` }));
+    await runSentinelOnce(settings, deps);
+    expect(delivered.map((event) => event.payload.divergence_class)).toEqual(expected ? ["double_rebuild"] : []);
+    expect(summaries.at(-1)).toMatchObject({ counters: { runner: { judged: 2, lag_ms: ageMs } } });
 });
 
 const chainSampleDir = join(import.meta.dir, "test-fixtures/cache-bust-sentinel/usage-steps-cache-chain-v1");

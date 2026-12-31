@@ -995,7 +995,7 @@ function sentinelOptions(root: string): CacheBustSentinelOptions {
     };
 }
 
-test("shared budget runs legacy first, reserves a third for the feed, and does not overrun a slow source", async () => {
+test("the feed uses the shared budget first and legacy gets only the time left", async () => {
     const options = sentinelOptions(directory());
     let now = NOW;
     const order: string[] = [];
@@ -1010,22 +1010,52 @@ test("shared budget runs legacy first, reserves a third for the feed, and does n
         loadDecisions: () => [],
         analyzeSession: async (_session, _since, _decisions, options) => {
             order.push("legacy");
-            expect(options.scanDeadlineMs).toBe(NOW + 20_000);
-            now += 20_000;
+            expect(now).toBe(NOW + 29_000);
+            expect(options.scanDeadlineMs).toBe(NOW + 30_000);
+            now += 1000;
             return { requests: [], highWaterMarkMs: null };
         },
         runnerSource: {
             id: "astrocyte",
-            read: async (_after, timeout) => {
+            read: async (after, timeout) => {
                 order.push("runner");
-                expect(timeout).toBe(2000);
-                now += 10_000;
-                return { rows: [], next: "more", through: "now" };
+                if (!after) {
+                    expect(timeout).toBe(2000);
+                    now += 28_500;
+                    return { rows: [], next: "more", through: "now" };
+                }
+                expect(timeout).toBe(1500);
+                now += 500;
+                return { rows: [], next: null, through: "now" };
             },
         },
     });
-    expect(order).toEqual(["legacy", "runner"]);
+    expect(order).toEqual(["runner", "runner", "legacy"]);
     expect(now).toBe(NOW + 30_000);
+});
+
+test("a bounded feed read leaves the last completed read and reports its age", async () => {
+    const options = sentinelOptions(directory());
+    let now = NOW;
+    let pause = false;
+    const deps = {
+        now: () => now,
+        runnerHeads: facts(),
+        listActiveSessions: () => [],
+        stderr: () => {},
+        runnerSource: {
+            id: "astrocyte",
+            read: async () => {
+                if (pause) now += 30_000;
+                return { rows: [], next: pause ? "more" : null, through: "end" };
+            },
+        },
+    };
+    await runSentinelOnce(options, deps);
+    pause = true;
+    now += 3_600_000;
+    expect((await runSentinelOnce(options, deps)).runner).toMatchObject({ bounded: true, lag_ms: 3_630_000 });
+    expect(loadSentinelState(options.stateFile).runner).toMatchObject({ cursor: "more", lastFeedReadAtMs: NOW });
 });
 
 test("five feed failures give one quiet blind notice, recovery gives one more and legacy continues", async () => {

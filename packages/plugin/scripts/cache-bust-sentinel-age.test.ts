@@ -189,13 +189,18 @@ test("backfill remembers the partial first streak even when a later streak ends 
     expect(events).toHaveLength(2);
 });
 
+const emptyRunnerSource = {
+    id: "fixture",
+    read: async () => ({ rows: [], next: null, through: "end" }),
+};
+
 test("lag persists and prints a line, sends once after three runs, and resets after catch-up", async () => {
     const opts = { ...options(), maxRunMs: 1 };
     let now = 60 * minute;
     let bounded = true;
     const notices: Array<{ deliveryId: string; content: string }> = [];
     const logs: Array<Record<string, unknown>> = [];
-    const deps = { now: () => now, listActiveSessions: () => [session], loadDecisions: () => [],
+    const deps = { now: () => now, runnerSource: emptyRunnerSource, listActiveSessions: () => [session], loadDecisions: () => [],
         analyzeSession: async () => { now += 1; return { requests: [], highWaterMarkMs: null, scanBounded: bounded,
             scanCursor: bounded ? "fixture-cursor" : undefined, pendingFiles: bounded ? 70 : 0,
             oldestPendingTimestampMs: bounded ? now - 20 * minute : undefined }; },
@@ -229,7 +234,7 @@ test("quiet lag delivery uses normal urgency and a refusal is logged without ret
     const opts = { ...options(), maxRunMs: 1 };
     let now = 60 * minute;
     const logs: string[] = [];
-    const deps = { now: () => now, listActiveSessions: () => [session], loadDecisions: () => [],
+    const deps = { now: () => now, runnerSource: emptyRunnerSource, listActiveSessions: () => [session], loadDecisions: () => [],
         analyzeSession: async () => { now += 1; return { requests: [], highWaterMarkMs: null, scanBounded: true, scanCursor: "fixture",
             pendingFiles: 100, oldestPendingTimestampMs: now - 20 * minute }; }, transport,
         stdout: () => {}, stderr: (line: string) => logs.push(line) };

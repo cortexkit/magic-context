@@ -41,8 +41,8 @@ import { Database } from "bun:sqlite";
  * content: a fold, a flush or a batch of drops. A second rewrite right after one
  * means a single threshold crossing was billed twice.
  *
- * Wakes expire after 30 minutes: older findings cannot guide a live repair. A
- * resumed session starts no earlier than that wake-age horizon; unseen windows
+ * Legacy wakes expire after 30 minutes: older findings cannot guide a live repair.
+ * A resumed session starts no earlier than that wake-age horizon; unseen windows
  * outside it are neither read nor summarized. Discovered windows that expire
  * before delivery persist as stale observations instead of waking the operator.
  *
@@ -79,7 +79,7 @@ import { type CacheBustScanProgress, parseScanCursor } from "./cache-bust-scan";
 import { DEFAULT_RUNNER_DATA_DIR } from "./cache-bust-runner-sources";
 import { AstrocyteRunnerMeterSource, type RunnerMeterSource } from "./cache-bust-runner-feed";
 import { PREFRONTAL_MODULE_ID } from "./prefrontal-wake-module";
-import { emptyRunnerState, headsWithoutMeter, loadRunnerHeads, parseRunnerMonitorState, pruneRunnerState, scanRunnerFeed, type RunnerHeads, type RunnerMonitorState, type RunnerRunSummary } from "./cache-bust-runner-monitor";
+import { emptyRunnerState, headsWithoutMeter, loadRunnerHeads, parseRunnerMonitorState, pruneRunnerState, runnerFeedLagMs, scanRunnerFeed, type RunnerHeads, type RunnerMonitorState, type RunnerRunSummary } from "./cache-bust-runner-monitor";
 
 const STATE_VERSION = 1;
 const BUST_WINDOW_MS = 120_000;
@@ -239,6 +239,7 @@ interface SentDeliveryState {
 export interface CacheBustSentinelState {
     version: 1;
     sessions: Record<string, SessionWatermarkState>;
+    lastOverBudgetSessionId?: string;
     windows: Record<string, SentWindowState>;
     deliveries: Record<string, SentDeliveryState>;
     suppressedWindows: Record<string, { divergenceClass: string; rewrittenTokens: number; windowStartMs?: number; reason?: "stale"; threadBreakRequests?: string[]; threadBreakBeforeMs?: number }>;
@@ -366,6 +367,9 @@ export function loadSentinelState(path: string): CacheBustSentinelState {
     }
 
     const state = defaultState();
+    if (typeof root.lastOverBudgetSessionId === "string") {
+        state.lastOverBudgetSessionId = root.lastOverBudgetSessionId;
+    }
     const readThreadBreaks = (row: Record<string, unknown>) => {
         if (row.threadBreakRequests === undefined) return {};
         if (!Array.isArray(row.threadBreakRequests) || !row.threadBreakRequests.every((entry) => typeof entry === "string")) {
@@ -1414,12 +1418,9 @@ function updateOpenWindowState(
 /**
  * Order a run's sessions so that the run budget cannot starve one of them.
  *
- * A run stops at its deadline, and one large Pi session can take the whole
- * budget. The database returns sessions in a fixed order, so in listed order
- * the same session would be scanned first on every run, and a session listed
- * after it could go unscanned indefinitely while its watermark never moved.
- * Sessions with activity since their last scan come first, then the one scanned
- * longest ago, then the most recently active.
+ * Put the session that used up the previous run's budget last, even if it
+ * acquired new activity while the other sessions were waiting. Otherwise prefer
+ * new activity, then the session scanned longest ago, then the most active.
  */
 export function orderSessionsForScan(
     sessions: readonly ActiveCacheBustSession[],
@@ -1431,6 +1432,8 @@ export function orderSessionsForScan(
         session.activityMs > lastScanned(session);
     return [...sessions].sort(
         (left, right) =>
+            Number(left.sessionId === state.lastOverBudgetSessionId) -
+                Number(right.sessionId === state.lastOverBudgetSessionId) ||
             Number(hasNewActivity(right)) - Number(hasNewActivity(left)) ||
             lastScanned(left) - lastScanned(right) ||
             right.activityMs - left.activityMs ||
@@ -1446,19 +1449,10 @@ export async function runSentinelOnce(
     const nowMs = clock();
     const maxWakeAgeMs = maxWakeAgeMsFor(options);
     const deadlineMs = nowMs + (options.maxRunMs ?? 30_000);
-    // Dump scans run first and own two thirds of the shared budget. A slow
-    // runner service therefore cannot consume the OpenCode 1 scan's slot.
-    const legacyDeadlineMs = deps.runnerSource || existsSync(options.connectionFile)
-        ? nowMs + (options.maxRunMs ?? 30_000) * 2 / 3 : deadlineMs;
     const stdout = deps.stdout ?? console.log;
     const stderr = deps.stderr ?? console.error;
     const state = loadSentinelState(options.stateFile);
-    const listSessions = deps.listActiveSessions ?? enumerateActiveSessions;
-    const sessions = orderSessionsForScan(listSessions(state, nowMs, options), state);
     const counters = emptyCounters();
-    const scanIndex = createOpenCodeDumpScanIndex(deps.scanMetrics);
-    counters.sessions = sessions.length;
-    let staleBacklog = false;
     stderr(JSON.stringify({ kind: "cache_bust_sentinel_start", at: new Date(nowMs).toISOString() }));
     const transport = options.send
         ? (deps.transport ??
@@ -1471,12 +1465,23 @@ export async function runSentinelOnce(
         : null;
 
     try {
+        // Legacy sessions can overrun inside a synchronous scan. Read and judge
+        // the runner feed first so a long session cannot delay its alerts.
+        await runRunnerLane();
+        const listSessions = deps.listActiveSessions ?? enumerateActiveSessions;
+        const sessions = clock() < deadlineMs
+            ? orderSessionsForScan(listSessions(state, nowMs, options), state)
+            : [];
+        counters.sessions = sessions.length;
+        counters.bounded = clock() >= deadlineMs;
+        const scanIndex = createOpenCodeDumpScanIndex(deps.scanMetrics);
+        let staleBacklog = false;
         // Requeue unfinished sessions behind the rest of the pass so every
         // session's newest batch comes before another session's older backlog.
         const scanQueue = [...sessions];
         for (let batchIndex = 0; batchIndex < scanQueue.length; batchIndex += 1) {
             const batchNowMs = clock();
-            if (batchNowMs >= legacyDeadlineMs) {
+            if (batchNowMs >= deadlineMs) {
                 counters.bounded = true;
                 break;
             }
@@ -1491,11 +1496,16 @@ export async function runSentinelOnce(
             staleBacklog ||= Boolean(priorSession?.scanCursor && priorSession.oldestPendingTimestampMs !== undefined &&
                 priorSession.oldestPendingTimestampMs < sinceExclusiveMs);
             const decisions = (deps.loadDecisions ?? loadSessionDecisions)(session, options);
+            if (clock() >= deadlineMs) {
+                state.lastOverBudgetSessionId = session.sessionId;
+                counters.bounded = true;
+                break;
+            }
             const analysis = await (deps.analyzeSession ?? analyzeActiveSession)(
                 session,
                 Math.min(sinceExclusiveMs, ...(priorSession?.pendingNotJudged ?? []).map((row) => Date.parse(row.at) - 1)),
                 decisions,
-                { ...options, scanCursor: priorSession?.scanCursor, scanDeadlineMs: legacyDeadlineMs, scanNow: clock, scanMetrics: deps.scanMetrics, scanIndex,
+                { ...options, scanCursor: priorSession?.scanCursor, scanDeadlineMs: deadlineMs, scanNow: clock, scanMetrics: deps.scanMetrics, scanIndex,
                     finalizeNotJudgedBeforeMs: batchNowMs - maxWakeAgeMs, pendingNotJudged: priorSession?.pendingNotJudged },
             );
             counters.filesExamined += analysis.filesExamined ?? 0;
@@ -1694,6 +1704,8 @@ export async function runSentinelOnce(
                     eventStartMs: earliest.eventStartMs ?? earliest.startMs, threadRewrittenTokens: windowRewrittenTokens(earliest) };
             } else if (!analysis.scanBounded || movedBackfill) delete sessionState.backfillWindow;
             state.sessions[session.sessionId] = sessionState;
+            if (clock() >= deadlineMs) state.lastOverBudgetSessionId = session.sessionId;
+            else if (state.lastOverBudgetSessionId === session.sessionId) delete state.lastOverBudgetSessionId;
             if (analysis.scanBounded || analysis.pendingFiles) {
                 // An unchanged, empty scan cannot drain its backlog. Leave it
                 // for the next run instead of spinning until the deadline.
@@ -1732,6 +1744,22 @@ export async function runSentinelOnce(
                 } else stdout(JSON.stringify({ kind: "cache_bust_sentinel_lag_notice", ...notice }));
             }
         } else if (state.lag) state.lag.consecutiveRuns = 0;
+    } finally {
+        // Keep batch progress in memory until the end of the run: rewriting the
+        // complete state after each batch would multiply I/O while draining a
+        // backlog. Alert sends still save IDs before and outcomes after sending.
+        // Saving here also keeps the progress of a run that throws. An abrupt exit can lose
+        // watermark updates or an in-flight delivery outcome; the next run then
+        // re-reads those requests, but it never emits the same event id again,
+        // because each event id is saved before it is sent.
+        pruneIdleSessionState(state, nowMs);
+        saveSentinelState(options.stateFile, state);
+        await transport?.close?.();
+    }
+    stderr(JSON.stringify({ kind: "cache_bust_sentinel_summary", at: new Date(clock()).toISOString(), elapsedMs: clock() - nowMs, counters }));
+    return counters;
+
+    async function runRunnerLane(): Promise<void> {
         const runner = state.runner ??= emptyRunnerState();
         let runnerHeads = deps.runnerHeads ?? new Map();
         let runnerDeliveryFailed = false;
@@ -1774,32 +1802,19 @@ export async function runSentinelOnce(
         } catch (error) {
             if (runnerDeliveryFailed) throw error;
             runner.failures++; runner.blindSince ??= nowMs;
-            counters.runner = { judged: 0, not_metered: 0, skipped: 0, bounded: false, gaps: 0, failure: errorMessage(error), heads_without_meter: headsWithoutMeter(runner, runnerHeads, nowMs), late_revisions: 0, late_token_revisions: 0 };
+            counters.runner = { judged: 0, lag_ms: runnerFeedLagMs(runner, clock()), not_metered: 0, skipped: 0, bounded: false, gaps: 0, failure: errorMessage(error), heads_without_meter: headsWithoutMeter(runner, runnerHeads, nowMs), late_revisions: 0, late_token_revisions: 0 };
             if (runner.failures >= 5 && !runner.blindNotified) {
                 runner.blindNotified = true;
                 saveSentinelState(options.stateFile, state);
                 await runnerNotice(`Runner cache-bust lane is blind after ${runner.failures} failed runs: ${errorMessage(error)}. Existing dump/session lanes still run.`, "blind");
             }
         } finally {
-            counters.runner ??= { judged: 0, not_metered: 0, skipped: 0, bounded: true, gaps: 0,
+            counters.runner ??= { judged: 0, lag_ms: runnerFeedLagMs(runner, clock()), not_metered: 0, skipped: 0, bounded: true, gaps: 0,
                 heads_without_meter: headsWithoutMeter(runner, runnerHeads, nowMs), late_revisions: 0, late_token_revisions: 0 };
             pruneRunnerState(runner, nowMs);
             if (feedTransport !== transport) await feedTransport.close();
         }
-    } finally {
-        // Keep batch progress in memory until the end of the run: rewriting the
-        // complete state after each batch would multiply I/O while draining a
-        // backlog. Alert sends still save IDs before and outcomes after sending.
-        // Saving here also keeps the progress of a run that throws. An abrupt exit can lose
-        // watermark updates or an in-flight delivery outcome; the next run then
-        // re-reads those requests, but it never emits the same event id again,
-        // because each event id is saved before it is sent.
-        pruneIdleSessionState(state, nowMs);
-        saveSentinelState(options.stateFile, state);
-        await transport?.close?.();
     }
-    stderr(JSON.stringify({ kind: "cache_bust_sentinel_summary", at: new Date(clock()).toISOString(), elapsedMs: clock() - nowMs, counters }));
-    return counters;
 }
 
 async function main(): Promise<void> {
