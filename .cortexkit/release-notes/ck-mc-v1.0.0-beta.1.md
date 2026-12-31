@@ -12,6 +12,14 @@
 - **Undoing "these two memories contradict each other" arrives on your other computers, too.**
 - **Magic Context says what sharing is waiting for:** the hub, a computer with an older version, or a key.
 - **One damaged memory no longer stops a computer's sharing.** A whole copy from another computer replaces it. `ck doctor --full` names such memories.
+- **A chat's cache is no longer rewritten twice in a row.** After a clean-up, a size report from before it could arrive late, and in rare cases Magic Context cleaned up a second time because of it.
+
+For your own OpenCode and Pi, which stay as they are until CortexKit's Setup offers them:
+
+- **A small model of your own can write the summaries.** An answer that is right but in a simpler form counts now.
+- **A failed summary is tried again,** after 15 minutes and then less and less often. Until now it could wait for ever when only one model was available. The side panel says so.
+- **A project's own settings file counts there,** as with the old plugin: memory or Magic Context switched off, or a higher threshold.
+- **A move that can't start yet leaves no chat behind.** It says why, and goes on where it stopped.
 
 ## The change-over
 
