@@ -4,6 +4,8 @@
 
 - **Your computers share their memories with only a few megabytes on your hub.** Until now the hub kept every version of every memory, and once it was full, it would have stopped taking changes. Now a change waits there for about two weeks at most, and one packed, encrypted file holds the full set. A new computer, or one that was off for months, reads that file and is up to date.
 
+- **Search by meaning works on a computer without a graphics card.** The Local AI Engine 0.1.0-alpha.11 or later has a small model for the processor, which Magic Context then uses by itself. The first time takes long, hours for years of chats. Memories come first and then the newest chats, so today's work is findable after minutes. Until an older chat's turn has come, it's found by its words.
+
 ## Better
 
 - **Your own edit wins on every computer,** also when an agent or a nightly task changed the same memory on another one without having seen yours.
