@@ -19,7 +19,8 @@ pub(super) fn engine(f: &Fixture) -> (Arc<Engine>, PathBuf) {
     let xdg = f.dir.path().join("xdg");
     Arc::get_mut(&mut engine).unwrap().settings_paths =
         UserPaths::new(Some(f.dir.path()), Some(xdg.clone()));
-    (engine, xdg.join("cortexkit/magic-context.jsonc"))
+    // One part at a time: the report names the file with the system's separators.
+    (engine, xdg.join("cortexkit").join("magic-context.jsonc"))
 }
 
 pub(super) fn project_file(folder: &Path) -> PathBuf {
