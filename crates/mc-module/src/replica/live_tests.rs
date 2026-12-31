@@ -587,9 +587,10 @@ async fn change_over_live_loop_drains_but_never_attempts_an_old_send() {
     let (stop, receiver) = watch::channel(false);
     let running = tokio::spawn(async move { live.run_rollout(receiver, Some(&mut rollout)).await });
     until(|| memories(&db) == 2).await;
-    // Let the catch-up complete; an ordinary round would attempt to send
-    // the local memory even though the sealed stream refuses it.
-    tokio::time::advance(Duration::from_secs(5)).await;
+    // An ordinary round would attempt to send the local memory now, even though
+    // the sealed stream refuses it. Sleeping lets the loop run until it's idle;
+    // only advancing the clock would end the test before that round.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     stop.send_replace(true);
     running.await.unwrap();
     assert_eq!(server.publishes.load(Ordering::SeqCst), calls);

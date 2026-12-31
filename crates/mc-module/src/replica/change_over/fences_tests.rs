@@ -425,3 +425,45 @@ async fn only_a_fresh_store_with_an_empty_old_stream_can_seal_without_grace() {
         script.assert_consumed();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn messages_that_appear_behind_the_known_end_stop_the_conversion() {
+    for grew in [true, false] {
+        let hub = InMemoryHub::new();
+        let source = Computer::new(&hub, 1);
+        let node = Computer::new(&hub, 2);
+        memory(&source, "pj-a", "The last message before the seal.");
+        source.sync().await;
+        node.sync().await;
+        let end = hub.info().await.unwrap();
+        if grew {
+            // A restored hub can open the old stream again under the same name
+            // and creation time. The probe below still reports the known end.
+            memory(&source, "pj-a", "Written after the hub was restored.");
+            source.sync().await;
+            assert!(hub.info().await.unwrap().last_seq > end.last_seq);
+        }
+        let script = ScriptedManagement::new([Some(true)], []);
+        let mut legacy = observed(
+            script.manager(),
+            crate::memory_writes::now_ms(),
+            Tail::Present(end.clone()),
+        );
+        let wire = Streams::new([mailbox(), (STREAM, found(end, 1, true))]);
+        let begun = legacy
+            .begin_if_ready(
+                &node.replica,
+                &wire,
+                Some(HOME),
+                &Admission::ungated(),
+                &Health::default(),
+                &Notify::new(),
+            )
+            .await;
+        assert_eq!(begun, !grew);
+        if grew {
+            waiting(&node);
+        }
+        script.assert_consumed();
+    }
+}
