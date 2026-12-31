@@ -289,6 +289,40 @@ async fn identical_deleted_positions_cannot_reuse_an_old_hubs_observation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn without_the_old_stream_only_edits_of_the_last_ninety_days_take_a_stamp() {
+    let node = Computer::new(&InMemoryHub::new(), 2);
+    let before = crate::memory_writes::now_ms();
+    let script = ScriptedManagement::new([Some(true)], []);
+    let mut legacy = observed(script.manager(), before, Tail::Removed);
+    let wire = Streams::new([mailbox(), (STREAM, Ok(None))]);
+    assert!(
+        legacy
+            .begin_if_ready(
+                &node.replica,
+                &wire,
+                Some(HOME),
+                &Admission::ungated(),
+                &Health::default(),
+                &Notify::new()
+            )
+            .await
+    );
+    let stamped_from: i64 = node.db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM context_store_meta
+              WHERE key = 'shared_memories_stamped_from'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    let ninety_days = 90 * 24 * 60 * 60 * 1000;
+    let after = crate::memory_writes::now_ms();
+    assert!((before - ninety_days..=after - ninety_days).contains(&stamped_from));
+    script.assert_consumed();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_move_during_the_final_probe_is_checked_before_writing_the_floor() {
     let node = Computer::new(&InMemoryHub::new(), 2);
     let script = ScriptedManagement::new([Some(true)], []);

@@ -444,6 +444,38 @@ fn kept_notes_leave_the_visible_edit_or_delete_in_place_until_settled() {
     }
 }
 
+/// The person changed memory 1 a second time, and that waits to be sent.
+const WAITING_EDIT: &str = "UPDATE memories SET global_id = 'waited' WHERE id = 1;
+    INSERT INTO replica_ids(global_id, kind, local_id, revision, seq) VALUES ('waited', 'memory', 1, 65539, 3);
+    DELETE FROM replica_outbox;
+    INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor)
+    VALUES ('memory', 1, 'waited', 131072, 65539, 'update', 1790000000000, 'ck-mc');";
+
+#[test]
+fn a_kept_waiting_edit_takes_a_stamp_only_if_its_store_had_read_the_old_stream() {
+    for (undo, stamped) in [(Stage::Legacy, false), (Stage::Converting, true)] {
+        let f = Fixture::new();
+        let kept = db(&f.undo);
+        memory(&kept, 1, ("global", "global"), "A kept edit", 2);
+        kept.execute_batch(WAITING_EDIT).unwrap();
+        drop(kept);
+        set_stage(&f.undo, undo);
+        set_stage(&f.backup, DONE);
+        let (restored, _) = f.finish();
+        let versions = mc_db::shared_changes::test_support::shared_versions(&restored);
+        let waited = versions
+            .iter()
+            .find(|version| version.id() == "waited")
+            .unwrap();
+        let person = waited.rank().person;
+        if stamped {
+            assert_eq!(person.millis(), 1_790_000_000_000, "{undo:?}");
+        } else {
+            assert_eq!(person.packed(), 2, "{undo:?}");
+        }
+    }
+}
+
 #[test]
 fn an_edit_that_waited_in_an_older_backup_takes_no_stamp_in_the_restore() {
     for backup in [Stage::Legacy, Stage::Converting] {
@@ -456,11 +488,7 @@ fn an_edit_that_waited_in_an_older_backup_takes_no_stamp_in_the_restore() {
             "An edit from the backup",
             2,
         );
-        placed.execute_batch("UPDATE memories SET global_id = 'waited' WHERE id = 1;
-            INSERT INTO replica_ids(global_id, kind, local_id, revision, seq) VALUES ('waited', 'memory', 1, 65539, 3);
-            DELETE FROM replica_outbox;
-            INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor)
-                VALUES ('memory', 1, 'waited', 131072, 65539, 'update', 1790000000000, 'ck-mc');").unwrap();
+        placed.execute_batch(WAITING_EDIT).unwrap();
         drop(placed);
         set_stage(&f.backup, backup);
         set_stage(&f.undo, DONE);

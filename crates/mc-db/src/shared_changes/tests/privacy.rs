@@ -93,15 +93,22 @@ fn a_row_loses_its_credit_when_the_next_full_set_leaves_it_out() {
     let first = author.store.state().unwrap().merged;
 
     mark_local(&author);
-    for n in 0..12 {
+    'written: for n in 0..12 {
         author.sql(&format!(
             "INSERT INTO memory_observations(global_id, content, session_id, created_at)
              VALUES ('o{n}', hex(randomblob(10000)), 's', 1)"
         ));
         author.store.settle_local(200).unwrap();
-        steps(6, &mut sender, &mut author.store, &mut hub, &mut clock);
+        for _ in 0..6 {
+            steps(1, &mut sender, &mut author.store, &mut hub, &mut clock);
+            if author.store.state().unwrap().merged != first {
+                break 'written;
+            }
+        }
     }
     assert_ne!(author.store.state().unwrap().merged, first);
+    // In the same step: a later check of the file's parts would take the
+    // credit too, but that check can be days away.
     assert_eq!(author.value::<i64>(uncredited), 1);
 }
 

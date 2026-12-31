@@ -251,6 +251,29 @@ fn a_damaged_version_is_built_again_below_the_whole_one() {
 }
 
 #[test]
+fn a_damaged_version_that_cannot_be_built_holds_up_nothing() {
+    let mut a = Computer::new("a");
+    a.memory("damaged", "Lost here in both places.");
+    a.memory("sound", "This one is fine.");
+    a.winner("damaged");
+    let sound = a.winner("sound");
+    a.sql(DAMAGE);
+    a.sql(
+        "INSERT INTO replica_applying VALUES (1);
+         DELETE FROM memories WHERE global_id = 'damaged';
+         DELETE FROM replica_applying;",
+    );
+    assert_eq!(a.store.pending(10).unwrap(), std::slice::from_ref(&sound));
+
+    // The sender looks often. It must not write each time to try again, so it
+    // also gets its answer while another writer is busy.
+    let writer = Connection::open(&a.db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(a.store.has_pending().unwrap());
+    assert_eq!(a.store.pending(10).unwrap(), [sound]);
+}
+
+#[test]
 fn an_edit_of_a_memory_with_a_damaged_version_beats_the_whole_one() {
     let a = Computer::new("a");
     a.memory("damaged", "Before.");
@@ -272,9 +295,22 @@ fn deleting_a_memory_with_a_damaged_version_still_reaches_the_others() {
             "INSERT INTO shared_change_over(singleton, stage, last_seq, gap, phase, conversion_id)
              VALUES (1, 'done', 0, 0, 9, 'done')",
         );
-        a.memory("damaged", "To be deleted.");
-        a.winner("damaged");
-        a.sql(DAMAGE);
+        // Long and random, so that most of it lies in pages of its own.
+        let text: String = a.value("SELECT hex(randomblob(10000))");
+        a.memory("damaged", &text);
+        let whole = a.winner("damaged");
+        // Only the length before the text is wrong. The text can be read.
+        a.sql(
+            "UPDATE shared_rows SET shared_body = CAST(x'00000000000003e8' || substr(shared_body, 9) AS BLOB);
+             VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA secure_delete = OFF;",
+        );
+        let text: Vec<u8> = a.value("SELECT substr(shared_body, 5000, 64) FROM shared_rows");
+        let on_disk = || {
+            a.sql("PRAGMA wal_checkpoint(TRUNCATE);");
+            let file = std::fs::read(&a.db.path).unwrap();
+            file.windows(text.len()).any(|bytes| bytes == text)
+        };
+        assert!(on_disk());
         a.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
             tx.execute("DELETE FROM memories", []).unwrap();
@@ -284,9 +320,15 @@ fn deleting_a_memory_with_a_damaged_version_still_reaches_the_others() {
             tx.commit().unwrap();
         });
         a.store.settle_local(200).unwrap();
-        assert_eq!(
-            a.store.pending(10).unwrap(),
-            [Version::deleted("damaged".into())]
-        );
+        assert!(!on_disk(), "for good: {for_good}");
+        let deleted = [Version::deleted("damaged".into())];
+        assert_eq!(a.store.pending(10).unwrap(), deleted);
+
+        // Damage to the deletion itself brings nothing back.
+        a.sql(DAMAGE);
+        assert_eq!(a.store.pending(10).unwrap(), deleted);
+        a.merge([whole]);
+        assert_eq!(a.winner("damaged"), deleted[0]);
+        assert_eq!(a.value::<i64>("SELECT count(*) FROM memories"), 0);
     }
 }

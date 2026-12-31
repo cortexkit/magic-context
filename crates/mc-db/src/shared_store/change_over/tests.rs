@@ -112,8 +112,17 @@ fn conversion_shows_the_same_copy_of_a_fact_as_a_new_computer() {
         old.value::<String>("SELECT global_id FROM memories WHERE status = 'active'"),
         "z.settled"
     );
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reports = reported.clone();
+    old.db
+        .notify(move |change| reports.lock().unwrap().push(change));
     old.begin();
     old.complete();
+    // Another copy is shown now, so open lists have to load again.
+    assert!(matches!(
+        reported.lock().unwrap().as_slice(),
+        [Change::Memories { level, owner }] if level == "global" && owner == "global"
+    ));
     let versions = [old.version("a.waiting"), old.version("z.settled")];
     for version in &versions {
         assert!(

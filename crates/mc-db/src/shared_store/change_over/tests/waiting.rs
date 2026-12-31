@@ -197,6 +197,21 @@ fn without_the_old_stream_only_edits_younger_than_it_take_a_stamp() {
     assert_eq!(shown(LATER), "Written while away.");
     assert_eq!(shown(LATER - 1), "The rule of last week.");
 
+    // The same holds for a memory of the person that was never sent.
+    let created = |at| {
+        let late = Fixture::new();
+        late.memory(1, Some("old.rule"), "Written while away.");
+        late.sql(&format!(
+            "UPDATE memories SET source_type = 'person', created_at = {at};
+             DELETE FROM replica_outbox;
+             INSERT INTO replica_ids(kind, global_id, local_id) VALUES ('memory', 'old.rule', 1);"
+        ));
+        let (_late, version) = moved_from(late, LATER);
+        version.rank().person.millis()
+    };
+    assert_eq!(created(LATER), LATER as u64);
+    assert_eq!(created(LATER - 1), 0);
+
     // The agent's younger edit takes its stamp although the person's older
     // edit under it doesn't.
     let late = settled_before("The old rule.");
