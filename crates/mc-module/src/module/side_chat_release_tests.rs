@@ -54,7 +54,9 @@ async fn refused_unreachable_and_unsupported_releases_retry_after_reopening_the_
         let db = ContextDb::create_for_tests(&path).unwrap();
         let (child, now) = queue(&db);
         let refused = Runner::new(Err(error));
-        drain(&db, &refused, || now).await.unwrap();
+        let (drained, logs) = crate::test_log::logged_async(drain(&db, &refused, || now)).await;
+        drained.unwrap();
+        assert!(!logs.contains("released="), "{logs}");
         assert_eq!(
             refused.called.lock().unwrap().as_slice(),
             std::slice::from_ref(&child)
@@ -67,8 +69,11 @@ async fn refused_unreachable_and_unsupported_releases_retry_after_reopening_the_
 
         let reopened = ContextDb::open(&path).unwrap();
         let runner = Runner::new(Ok(()));
-        drain(&reopened, &runner, || now + 5_000).await.unwrap();
+        let (drained, logs) =
+            crate::test_log::logged_async(drain(&reopened, &runner, || now + 5_000)).await;
+        drained.unwrap();
         assert_eq!(*runner.called.lock().unwrap(), [child]);
+        assert!(logs.contains("released=1"), "{logs}");
         assert!(reopened
             .with_connection(|conn| side_chats::due(conn, now + 10_000, 10))
             .unwrap()

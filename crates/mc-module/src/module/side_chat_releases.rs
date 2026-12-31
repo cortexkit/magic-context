@@ -47,6 +47,7 @@ pub(crate) async fn drain(
     client: &impl ReleaseClient,
     now: impl Fn() -> i64,
 ) -> rusqlite::Result<()> {
+    let mut released = 0_usize;
     for release in db.with_connection(|conn| side_chats::due(conn, now(), 32))? {
         if db.with_connection(|conn| side_chats::recorded_as_chat(conn, &release.chat))? {
             db.with_connection(|conn| side_chats::settled(conn, &release))?;
@@ -66,11 +67,18 @@ pub(crate) async fn drain(
             .is_ok_and(|reply| reply.is_ok());
         if done {
             db.with_connection(|conn| side_chats::settled(conn, &release))?;
+            released += 1;
         } else {
             db.with_connection(|conn| {
                 side_chats::retry_at(conn, &release, retry_time(&release, now()))
             })?;
         }
+    }
+    if released > 0 {
+        tracing::info!(
+            released,
+            "ck-mc: released side chats that may hold deleted text"
+        );
     }
     Ok(())
 }
