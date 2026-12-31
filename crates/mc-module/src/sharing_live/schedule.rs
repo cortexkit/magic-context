@@ -23,6 +23,7 @@ pub(super) enum Wait {
 pub(super) struct Backoff {
     refused: u32,
     failed: u32,
+    exports_refused: u32,
 }
 
 impl Backoff {
@@ -31,12 +32,27 @@ impl Backoff {
         if !matches!(reason, Refusal::NoBox(_)) {
             self.refused = self.refused.saturating_add(1);
         }
-        let half_ms = base.as_millis() / 2;
-        base + Duration::from_millis((random % (half_ms + 1)) as u64)
+        jitter(base, random)
     }
 
     pub(super) fn connected(&mut self) {
         self.refused = 0;
+    }
+
+    pub(super) fn sent(&mut self) {
+        self.exports_refused = 0;
+    }
+
+    pub(super) fn export_refused(&mut self, random: impl FnOnce() -> u128) -> Option<Duration> {
+        let previous = self.exports_refused;
+        self.exports_refused = previous.saturating_add(1);
+        // A successful dial does not show the export and store agree again.
+        previous.checked_sub(1).map(|attempt| {
+            jitter(
+                retry_after(&Refusal::Failed(String::new()), attempt),
+                random(),
+            )
+        })
     }
 
     pub(super) fn next(&mut self, activity: Activity, now_ms: i64, db: Duration) -> Wait {
@@ -56,4 +72,9 @@ impl Backoff {
             Activity::Blocked => Wait::Held(BLOCKED_RECHECK),
         }
     }
+}
+
+fn jitter(base: Duration, random: u128) -> Duration {
+    let half_ms = base.as_millis() / 2;
+    base + Duration::from_millis((random % (half_ms + 1)) as u64)
 }

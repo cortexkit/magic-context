@@ -22,6 +22,7 @@ pub(super) struct Export {
     fleet: Arc<ProjectEligibility>,
     buffered: Mutex<Buffered>,
     refused: AtomicBool,
+    sent: AtomicBool,
 }
 
 type Addresses = BTreeSet<(String, bool)>;
@@ -39,6 +40,7 @@ impl Export {
             fleet,
             buffered: Mutex::default(),
             refused: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
         }
     }
 
@@ -116,11 +118,33 @@ impl Export {
     pub(super) fn take_refusal(&self) -> bool {
         self.refused.swap(false, Ordering::Relaxed)
     }
+
+    pub(super) fn record_send(&self) {
+        self.sent.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_send(&self) -> bool {
+        self.sent.swap(false, Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unprepared_part_is_refused_even_after_a_valid_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let export = Export::new(db, Arc::new(|_, _| Ok(true)));
+        export.prepare_part(&Part {
+            versions: vec![],
+            carried: vec![],
+        });
+        assert!(export.file(Some(0)));
+        assert!(!export.file(Some(1)));
+        assert!(export.take_refusal());
+    }
 
     #[test]
     fn a_mark_added_after_selection_blocks_buffered_mail_and_file_parts() {

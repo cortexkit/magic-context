@@ -79,6 +79,7 @@ pub(super) struct Trace {
 enum End {
     Wake(Wake),
     Held,
+    ExportRefused,
     SessionLost(Duration),
 }
 
@@ -135,6 +136,16 @@ impl Live {
                         why = match end {
                             End::Wake(cause) => cause,
                             End::Held => self.wait_gate(&mut recorder).await,
+                            End::ExportRefused => {
+                                if let Some(pause) = backoff.export_refused(|| clock.random()) {
+                                    let wake =
+                                        self.wait_to_redial(Instant::now() + pause, &clock).await;
+                                    if wake == Wake::Stop {
+                                        return;
+                                    }
+                                }
+                                Wake::Registry
+                            }
                             End::SessionLost(delay) => {
                                 self.observe(&mut recorder, State::Unreachable);
                                 self.wakes
@@ -278,6 +289,9 @@ impl Live {
                     result = engine.step(&mut hub, &mut store, &self.seal, clock) => Ok(result),
                 };
                 self.checkpoint.controls(None);
+                if self.export.take_send() {
+                    backoff.sent();
+                }
                 let activity = match result {
                     Err(cause) => return End::Wake(cause),
                     Ok(activity) => activity,
@@ -293,7 +307,7 @@ impl Live {
                     continue 'burst;
                 }
                 if self.export.take_refusal() {
-                    return End::Wake(Wake::Registry);
+                    return End::ExportRefused;
                 }
                 let paced = self.checkpoint.waited().saturating_sub(paced_before);
                 let next = backoff.next(
@@ -468,7 +482,7 @@ impl Live {
         }
     }
 
-    async fn prepare(&mut self, why: Wake) -> Result<(), Wake> {
+    pub(super) async fn prepare(&mut self, why: Wake) -> Result<(), Wake> {
         if why == Wake::Local {
             if let Err(cause) = self
                 .pages(|store, _: &mut ()| store.settle_local(PAGE).map(|rows| rows != 0))

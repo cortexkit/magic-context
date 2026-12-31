@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use futures_util::FutureExt;
 use mc_db::shared_store::{SqliteStore, TableProjection};
 use mc_share::{
     hub::{
@@ -131,6 +132,7 @@ struct Network {
     data: AsyncMutex<FakeHub>,
     arrivals: watch::Sender<u64>,
     requests: AtomicUsize,
+    head_checks: AtomicUsize,
     publishes: AtomicUsize,
     connects: AtomicUsize,
     closed: AtomicUsize,
@@ -145,6 +147,7 @@ impl Network {
             data: AsyncMutex::new(FakeHub::new(1, 8_000_000, 128_000_000)),
             arrivals: watch::channel(0).0,
             requests: AtomicUsize::new(0),
+            head_checks: AtomicUsize::new(0),
             publishes: AtomicUsize::new(0),
             connects: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
@@ -227,7 +230,11 @@ impl Session for FakeSession {
     fake_request!(message(number: u64) -> Option<Message>);
     fake_request!(mailbox() -> Mailbox);
     fake_request!(purge_mailbox(through: u64) -> ());
-    fake_request!(head() -> Option<StoredHead>);
+    async fn head(&mut self) -> Result<Option<StoredHead>, Unavailable> {
+        self.0.before_request().await?;
+        self.0.head_checks.fetch_add(1, SeqCst);
+        self.0.data.lock().await.head().await
+    }
     fake_request!(replace_head(expected: Option<u64>, bytes: &[u8]) -> Published);
     fake_request!(file_space() -> FileSpace);
     fake_request!(upload(name: &PartName, bytes: &[u8]) -> Published);
@@ -498,6 +505,172 @@ async fn the_gate_holds_before_dial_and_drops_a_hub_that_changes_mid_step() {
             assert!(stop.elapsed() < seconds(5));
         })
         .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_checks_gate_closure_even_without_a_registry_notification() {
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, live) = Node::new("writer", vec![1]);
+            let task =
+                task::spawn_local(live.run(login(network.clone(), "writer"), TestClock::new()));
+            until(|| node.trace.idle.load(SeqCst)).await;
+            let requests = network.requests.load(SeqCst);
+            node.installed.0.store(false, SeqCst);
+            network.arrivals.send_modify(|turn| *turn += 1);
+            until(|| network.closed.load(SeqCst) == 1).await;
+            assert_eq!(network.requests.load(SeqCst), requests);
+            assert_eq!(network.connects.load(SeqCst), 1);
+            node.stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_login_interrupts_a_hung_request() {
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            network.hang.store(true, SeqCst);
+            let (node, live) = Node::new("writer", vec![1]);
+            let source = login(network.clone(), "writer");
+            let changes = source.changes.clone();
+            let task = task::spawn_local(live.run(source, TestClock::new()));
+            until(|| network.requests.load(SeqCst) == 1).await;
+            changes.send_replace(1);
+            until(|| network.connects.load(SeqCst) == 2).await;
+            assert_eq!(network.closed.load(SeqCst), 1);
+            node.stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_local_preparation_restores_the_consumed_edit_wake() {
+    let (node, mut live) = Node::new("writer", vec![1]);
+    node.insert("edit");
+    assert!(live.wakes.local.notified().now_or_never().is_some());
+    node.registry.notify_one();
+    assert_eq!(live.prepare(Wake::Local).await, Err(Wake::Registry));
+    assert_eq!(node.count("SELECT count(*) FROM shared_changes"), 1);
+    assert!(live.wakes.local.notified().now_or_never().is_some());
+    assert_eq!(live.prepare(Wake::Local).await, Ok(()));
+    assert_eq!(node.count("SELECT count(*) FROM shared_changes"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_and_hourly_wakes_check_the_head_even_without_wall_clock_progress() {
+    struct StillWallClock(SimTime);
+    impl Runtime for StillWallClock {
+        fn now_ms(&self) -> i64 {
+            self.0.now_ms()
+        }
+        fn random(&mut self) -> u128 {
+            self.0.random()
+        }
+    }
+
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, live) = Node::new("writer", vec![1]);
+            let task = task::spawn_local(live.run(
+                login(network.clone(), "writer"),
+                StillWallClock(SimTime::seed(15)),
+            ));
+            until(|| node.trace.idle.load(SeqCst)).await;
+            let heads = network.head_checks.load(SeqCst);
+            node.key.notify_one();
+            until_named("the key wake checks the head", || {
+                network.head_checks.load(SeqCst) > heads && node.trace.idle.load(SeqCst)
+            })
+            .await;
+
+            let heads = network.head_checks.load(SeqCst);
+            advance(HOUR).await;
+            until_named(
+                "the hourly wake checks the head using the monotonic timer",
+                || network.head_checks.load(SeqCst) > heads && node.trace.idle.load(SeqCst),
+            )
+            .await;
+            assert_eq!(network.connects.load(SeqCst), 1);
+            node.stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_export_refusals_back_off_until_a_send_succeeds() {
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, mut live) = Node::new("writer", vec![1]);
+            // Model a disagreement with the store's permissive eligibility check.
+            let allow = Arc::new(AtomicBool::new(false));
+            let export_policy = allow.clone();
+            live.export = Arc::new(super::super::export::Export::new(
+                node.db.clone(),
+                Arc::new(move |_, _| Ok(export_policy.load(SeqCst))),
+            ));
+            let task =
+                task::spawn_local(live.run(login(network.clone(), "writer"), TestClock::new()));
+            until(|| node.trace.idle.load(SeqCst)).await;
+
+            node.insert("edit");
+            until_named("the first refusal reconnects immediately", || {
+                network.connects.load(SeqCst) == 2
+            })
+            .await;
+            until(|| network.closed.load(SeqCst) >= 2).await;
+            let second_close = Instant::now();
+            assert_eq!(
+                network.connects.load(SeqCst),
+                2,
+                "a second refusal must wait before another dial"
+            );
+            assert_eq!(network.publishes.load(SeqCst), 0);
+
+            allow.store(true, SeqCst);
+            advance(seconds(4)).await;
+            task::yield_now().await;
+            assert_eq!(
+                network.connects.load(SeqCst),
+                2,
+                "a second refusal uses at least the 5 s dial backoff"
+            );
+            until_deadline(second_close + millis(7510), || {
+                network.publishes.load(SeqCst) == 1
+            })
+            .await;
+            assert_eq!(network.connects.load(SeqCst), 3);
+            until(|| node.trace.idle.load(SeqCst)).await;
+
+            allow.store(false, SeqCst);
+            node.insert("next-edit");
+            until_named(
+                "a successful publication makes the next refusal immediate again",
+                || network.connects.load(SeqCst) == 4,
+            )
+            .await;
+            node.stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await;
+}
+
+async fn until_deadline(deadline: Instant, mut done: impl FnMut() -> bool) {
+    while Instant::now() < deadline {
+        if done() {
+            return;
+        }
+        advance(millis(10)).await;
+        task::yield_now().await;
+    }
+    assert!(done(), "the retry must fit in the jittered dial backoff");
 }
 
 #[tokio::test(start_paused = true)]

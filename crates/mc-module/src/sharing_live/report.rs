@@ -138,6 +138,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unavailable_count_does_not_replace_the_last_good_sample() {
+        use mc_share::store::Store;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            crate::context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+        );
+        let mut store = SqliteStore::new(db.clone());
+        store
+            .commit_local(None, crate::sharing_live::tests::project_version(), true)
+            .unwrap();
+        let health = Health::default();
+        health.set_state(State::On);
+        assert!(health.sample(&mut store, 0, true));
+        assert_eq!(health.snapshot().app()["waiting_changes"], 1);
+        // The count uses this index explicitly; the engine's state is still readable.
+        db.with_connection(|conn| conn.execute_batch("DROP INDEX shared_changes_row").unwrap());
+        assert!(store.sharing_counts().is_err());
+        assert!(health.sample(&mut store, 1, true));
+        assert_eq!(health.snapshot().app()["waiting_changes"], 1);
+    }
+
+    #[test]
     fn reported_counts_keep_the_app_shape_and_use_the_newer_build_headline_once() {
         let mut sample = Snapshot {
             state: State::On,

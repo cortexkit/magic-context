@@ -14,6 +14,20 @@ use crate::replica::live::Refusal;
 
 mod loop_test;
 
+pub(super) fn project_version() -> mc_share::Version {
+    mc_share::Version::new(
+        "project-row".into(),
+        mc_share::Rank::default(),
+        mc_share::Content::Body {
+            fields: serde_json::from_value(serde_json::json!({
+                "row_kind": "memory", "level": "project", "owner_id": "home", "content": "text"
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap()
+}
+
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
 }
@@ -211,7 +225,12 @@ async fn sqlite_checkpoint_leaves_each_control_wake_for_the_runner() {
             }
             _ => unreachable!(),
         }
-        assert!(checkpoint.after_write(Duration::ZERO).is_err());
+        assert!(checkpoint.after_write(MAX_DB_PAUSE).is_err());
+        assert_eq!(
+            checkpoint.waited(),
+            Duration::ZERO,
+            "a pending control wake must skip the writer pause"
+        );
         assert_eq!(
             wakes
                 .wait(Instant::now() + HOUR, &mut None, false, true)
@@ -219,4 +238,13 @@ async fn sqlite_checkpoint_leaves_each_control_wake_for_the_runner() {
             cause
         );
     }
+}
+
+#[test]
+fn the_checkpoint_gives_chat_writers_a_turn_after_a_nontrivial_write() {
+    let checkpoint = super::checkpoint::Checkpoint::default();
+    checkpoint.after_write(Duration::from_micros(999)).unwrap();
+    assert_eq!(checkpoint.waited(), Duration::ZERO);
+    checkpoint.after_write(millis(1)).unwrap();
+    assert!(checkpoint.waited() >= millis(1));
 }
