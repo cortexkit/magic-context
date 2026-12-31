@@ -128,6 +128,86 @@ fn archiving_a_memory_archives_the_copies_hidden_behind_it() {
 }
 
 #[test]
+fn an_imported_correction_that_archives_a_memory_archives_its_copies() {
+    for text in [None, Some(NEW)] {
+        let here = with_copies("here");
+        let (id, revision) = shown(&here);
+        here.db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            let edit = person::Edit {
+                content: text.map(str::to_owned),
+                ..person::Edit::default()
+            };
+            let target = Target { id, revision };
+            person::edit_imported_in(&tx, &owner(), target, &edit, ("archived", None)).unwrap();
+            tx.commit().unwrap();
+        });
+        for id in ["a", "b", "c"] {
+            let version = here.winner(id);
+            assert_eq!(fields(&version)["status"], "archived", "{text:?}: {id}");
+            assert_ne!(version.rank().person.packed(), 0, "{text:?}: {id}");
+        }
+        assert_eq!(texts(&here), "", "{text:?}");
+        assert_eq!(texts(&elsewhere(&here)), "", "{text:?}");
+    }
+}
+
+/// An agent merged `a` into `b`, and the person undid that. Then another
+/// computer gave `b` the text of `a`, so it is hidden behind `a`. Undoing the
+/// undo leaves `b` as the memory to show.
+#[test]
+fn undoing_back_to_a_merge_shows_its_survivor_although_it_was_a_hidden_copy() {
+    let mut here = Computer::new("here");
+    let targets = [here.memory("a", OLD), here.memory("b", NEW)].map(|id| (id, 1));
+    let id = targets[0].0;
+    here.db.with_connection(|conn| {
+        let writer = Writer {
+            harness: "oc2",
+            session: "session",
+            project: "p",
+            authority: None,
+            line: None,
+        };
+        let merge = memory_writes::Change {
+            operation: Operation::Merge,
+            targets: &targets,
+            content: Some(NEW),
+            category: None,
+            reason: None,
+        };
+        memory_writes::mutate(conn, &writer, &merge).unwrap();
+    });
+    let undo_last = |here: &Computer| {
+        here.db.with_connection(|conn| {
+            let revision = memory_writes::get_memory(conn, id)
+                .unwrap()
+                .unwrap()
+                .revision;
+            let entry = person::entry(conn, id, revision).unwrap().unwrap();
+            person::undo(conn, &owner(), Target { id, revision }, &entry).unwrap();
+        });
+    };
+    undo_last(&here);
+    assert_eq!(texts(&here), format!("{NEW} | {OLD}"));
+
+    let mut author = Computer::new("author");
+    author.merge([here.winner("b")]);
+    author.sql(&format!(
+        "UPDATE memories SET content = '{OLD}', normalized_hash = '{}'",
+        normalized_hash(OLD)
+    ));
+    here.winner("a");
+    here.merge([author.winner("b")]);
+    assert_eq!(shown(&here).0, id);
+    assert_eq!(texts(&here), OLD);
+
+    undo_last(&here);
+    assert_eq!(fields(&here.winner("a"))["superseded_by_memory_id"], "b");
+    assert_eq!(fields(&here.winner("b"))["status"], "active");
+    assert_eq!(texts(&here), OLD);
+}
+
+#[test]
 fn merging_a_memory_archives_the_copies_hidden_behind_it() {
     let here = with_copies("here");
     let other = here.value("SELECT id FROM memories WHERE global_id = 'other'");
