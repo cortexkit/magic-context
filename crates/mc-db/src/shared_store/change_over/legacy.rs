@@ -115,12 +115,22 @@ struct Own {
     actor: String,
 }
 
+impl Own {
+    /// Only the person's own commands raise the high part of a revision.
+    fn by_person(&self) -> bool {
+        (self.revision >> 16) > (self.base >> 16)
+    }
+}
+
+/// This computer's own changes that the visible body contains, newest first.
+/// One memory can have several: a leased nightly run freezes whatever waits
+/// for the row and queues its own change beside it.
 fn waiting(
     conn: &Connection,
     row: &Remembered,
     local: i64,
     restoring: bool,
-) -> rusqlite::Result<Option<Own>> {
+) -> rusqlite::Result<Vec<Own>> {
     let table = replica_writer::table(&row.kind);
     let role = replica_schema::row_role(table, "m");
     // A newer arrival can overwrite a send while its acknowledgement is
@@ -135,10 +145,10 @@ fn waiting(
            AND ((o.id > ?5 AND NOT ?7) OR (o.revision >= ?6 AND o.state IN ('pending', 'sending', 'published')
                 AND NOT EXISTS(SELECT 1 FROM replica_fences f JOIN {} m ON m.id = ?2
                                WHERE f.global_id = ?3 AND f.role = {role} AND f.epoch > o.epoch)))
-         ORDER BY o.id DESC LIMIT 1",
+         ORDER BY o.id DESC",
         table.name,
     ))?
-    .query_row(
+    .query_map(
         params![
             row.kind,
             local,
@@ -156,8 +166,8 @@ fn waiting(
                 actor: r.get(3)?,
             })
         },
-    )
-    .optional()
+    )?
+    .collect()
 }
 
 pub(super) fn rank(
@@ -186,26 +196,27 @@ pub(super) fn rank(
     // But someone may have edited again since then; a waiting edit that can
     // still win describes the visible body, not the abandoned send.
     let waiting = waiting(conn, row, local, restore.is_some())?;
-    if let Some(seq) = restore.filter(|_| waiting.is_none()) {
+    if let Some(seq) = restore.filter(|_| waiting.is_empty()) {
         return Ok(fallback(old_rank(revision, row.seq.unwrap_or(seq), tie)));
     }
-    let own = match waiting {
-        Some(own) => {
+    let own = match waiting.first() {
+        Some(newest) => {
             let random = entropy(conn)?;
-            if (own.revision >> 16) > (own.base >> 16) {
-                Rank {
-                    person: stamp(settled.person, own.at, random.actor)?,
-                    tie: random.tie >> 1,
-                    ..settled
-                }
-            } else if own.actor != "dreamer" {
-                Rank {
-                    agent: stamp(settled.agent, own.at, random.actor)?,
-                    tie: random.tie >> 1,
-                    ..settled
-                }
+            // What a nightly run changed on top must not take the priority
+            // of an edit it was built on.
+            let person = waiting.iter().find(|own| own.by_person());
+            let agent = waiting
+                .iter()
+                .find(|own| !own.by_person() && own.actor != "dreamer");
+            if person.is_none() && agent.is_none() {
+                old_rank(newest.revision, next_seq, random.tie >> 1)
             } else {
-                old_rank(own.revision, next_seq, random.tie >> 1)
+                Rank {
+                    person: raised(settled.person, person, random.actor)?,
+                    agent: raised(settled.agent, agent, random.last)?,
+                    tie: random.tie >> 1,
+                    ..settled
+                }
             }
         }
         None if row.unsettled_identity() => {
@@ -249,6 +260,10 @@ pub(super) fn rank(
         }
     }
     Ok((own, false))
+}
+
+fn raised(settled: Stamp, by: Option<&Own>, bits: u64) -> rusqlite::Result<Stamp> {
+    by.map_or(Ok(settled), |own| stamp(settled, own.at, bits))
 }
 
 fn stamp(stamp: Stamp, at: i64, bits: u64) -> rusqlite::Result<Stamp> {

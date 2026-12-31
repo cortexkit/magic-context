@@ -9,6 +9,7 @@ use super::*;
 use crate::shared_store::SqliteStore;
 
 mod measure;
+mod waiting;
 
 struct Fixture {
     db: Arc<ContextDb>,

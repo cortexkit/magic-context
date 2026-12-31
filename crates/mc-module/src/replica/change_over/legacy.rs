@@ -638,6 +638,105 @@ mod tests {
         assert_eq!(hub.publish_calls(), calls);
     }
 
+    /// The words a person's own command writes on a computer.
+    fn person_edits(computer: &crate::replica::test_support::Computer, content: &str) {
+        use crate::memory_writes::person::{edit, Edit, OwnerRef, Target};
+        computer.db.with_connection(|conn| {
+            let (id, revision) = conn
+                .query_row("SELECT id, revision FROM memories", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            edit(
+                conn,
+                &OwnerRef {
+                    level: "project".into(),
+                    owner_id: "pj-a".into(),
+                },
+                Target { id, revision },
+                &Edit {
+                    content: Some(content.into()),
+                    ..Edit::default()
+                },
+            )
+            .unwrap();
+        });
+    }
+
+    /// The old stream is closed, and a computer that isn't updated yet works
+    /// alone: the person edits a memory there, and that computer's nightly run
+    /// rates the new text. The same memory was edited earlier on a computer
+    /// that had already moved.
+    async fn later_edit_on_an_old_computer(night: bool) -> [Vec<String>; 2] {
+        use crate::replica::{
+            hub::InMemoryHub,
+            test_support::{box_of, memory, Computer},
+        };
+        use mc_db::shared_changes::test_support::TransitionHub;
+
+        let hub = InMemoryHub::new();
+        let newer = Computer::new(&hub, 1);
+        let older = Computer::new(&hub, 2);
+        memory(&newer, "pj-a", "Deploy on Mondays.");
+        newer.sync().await;
+        older.sync().await;
+        let tail = hub.messages().last().unwrap().seq;
+        hub.refuse_next(usize::MAX);
+        let convert = |computer: &Computer| {
+            let old = OldStream {
+                last_seq: tail,
+                gap: false,
+            };
+            begin(&computer.db, old).unwrap();
+            while !db_change::convert_with_policy(&computer.db, 10, Some(&|_, _| Ok(true)))
+                .unwrap()
+                .finished
+            {}
+            assert_eq!(db_change::finish(&computer.db).unwrap(), Some(old));
+        };
+        let mut next = TransitionHub::new(1);
+        convert(&newer);
+        next.join(newer.db.clone(), box_of(1));
+        next.rest();
+        person_edits(&newer, "Deploy on Tuesdays.");
+        next.rest();
+
+        std::thread::sleep(Duration::from_millis(20));
+        person_edits(&older, "Deploy on Wednesdays.");
+        assert!(older.replica.publish().await.is_err());
+        if night {
+            older.db.with_connection(|conn| {
+                let tx = conn.transaction().unwrap();
+                mc_db::replica_writer::name_writer(
+                    &tx,
+                    "dreamer",
+                    Some(1),
+                    &[("dreamer.pj-a".into(), 5)],
+                )
+                .unwrap();
+                tx.execute("UPDATE memories SET importance = 70", [])
+                    .unwrap();
+                mc_db::replica_writer::unname_writer(&tx).unwrap();
+                tx.commit().unwrap();
+            });
+        }
+        convert(&older);
+        next.join(older.db.clone(), box_of(2));
+        next.rest();
+        [newer.live(), older.live()]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_computers_later_edit_wins_with_and_without_a_nightly_run_on_top() {
+        for night in [false, true] {
+            assert_eq!(
+                later_edit_on_an_old_computer(night).await,
+                [["Deploy on Wednesdays."], ["Deploy on Wednesdays."]],
+                "nightly run on top: {night}"
+            );
+        }
+    }
+
     #[test]
     fn silence_keeps_the_grace_and_a_new_stream_or_hub_restarts_it() {
         let first = remember(None, "home", None, DAY);
