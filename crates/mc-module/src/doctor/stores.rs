@@ -1001,6 +1001,15 @@ fn read_journal(
 }
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    use mc_db::shared_store::{
+        change_over::{stage, started, Stage},
+        queued_changes,
+    };
+    let stage = if started(conn)? {
+        stage(conn)?
+    } else {
+        Stage::Legacy
+    };
     if let Some(report) = crate::replica::join_history::last_observed(conn)? {
         findings.push(finding(
             "sharing.join_history_diverged",
@@ -1014,7 +1023,10 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
         ));
     }
     if let Some(since) = crate::replica::sharing::join_history_unreadable_since(conn)? {
-        let (waiting, _) = crate::replica::sharing::backlog(conn)?;
+        let waiting = match stage {
+            Stage::Done(_) => queued_changes(conn)?,
+            Stage::Converting | Stage::Legacy => crate::replica::sharing::backlog(conn)?.0,
+        };
         let changes = if waiting == 1 { "change" } else { "changes" };
         // A finding's summary holds at most 200 characters.
         findings.push(finding(
@@ -1034,6 +1046,14 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
             "The last hub check found no hub on this computer. Run `ck upgrade` to set one up.",
             Vec::new(),
         ));
+    }
+    match stage {
+        Stage::Done(_) => {
+            sharing_queued(findings, queued_changes(conn)?);
+            return Ok(());
+        }
+        Stage::Converting => return Ok(()),
+        Stage::Legacy => {}
     }
     let (auth_reject_count, newest_reject_at) =
         crate::replica::epochs::authentication_rejects(conn)?;
@@ -1088,15 +1108,19 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
         |row| crate::store::read_unsigned(row, 0),
     )?;
     let sendable = unsent - local_only_outbox_count(conn, SENDABLE)?;
-    if sendable > 0 {
+    sharing_queued(findings, sendable);
+    Ok(())
+}
+
+fn sharing_queued(findings: &mut Vec<Finding>, count_waiting: u64) {
+    if count_waiting > 0 {
         findings.push(finding(
             "sharing.unsent",
             Severity::Info,
             "Magic Context has changes queued for the other computers.",
-            vec![count("count", sendable)],
+            vec![count("count", count_waiting)],
         ));
     }
-    Ok(())
 }
 
 #[cfg(test)]

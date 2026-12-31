@@ -6,6 +6,76 @@ const PROJECT: &str = "pj-removal";
 const COMPUTER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NOW: i64 = 10;
 
+#[tokio::test]
+async fn converted_receipt_removes_the_reviewed_body_on_both_computers() {
+    use crate::replica::{
+        hub::InMemoryHub,
+        test_support::{box_of, memory, Computer},
+    };
+    use mc_db::shared_changes::test_support::TransitionHub;
+    use mc_db::shared_store::change_over::{begin, convert_with_policy, finish, OldStream};
+
+    let legacy = InMemoryHub::new();
+    let a = Computer::new(&legacy, 1);
+    let b = Computer::new(&legacy, 2);
+    let boxes = [box_of(1), box_of(2)];
+    memory(&a, PROJECT, "This project memory was reviewed.");
+    a.sync().await;
+    b.sync().await;
+    let tail = legacy.messages().last().unwrap().seq;
+    let mut hub = TransitionHub::new(1);
+    for (computer, id) in [(&a, &boxes[0]), (&b, &boxes[1])] {
+        begin(
+            &computer.db,
+            OldStream {
+                last_seq: tail,
+                gap: false,
+            },
+        )
+        .unwrap();
+        while !convert_with_policy(&computer.db, 10, Some(&|_, _| Ok(true)))
+            .unwrap()
+            .finished
+        {}
+        assert!(finish(&computer.db).unwrap().is_some());
+        hub.join(computer.db.clone(), id.clone());
+    }
+    hub.rest();
+    assert_eq!(b.live(), ["This project memory was reviewed."]);
+    let reviewed = review(&a.db, None, PROJECT, &boxes[0], State::On, NOW).unwrap();
+    let group = reviewed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["group"] == "memories_shared")
+        .unwrap();
+    assert_eq!(group["shared_view"]["count"], 1);
+    let roster = boxes.to_vec();
+    let receipt = Receipt {
+        removal_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        project_id: PROJECT.into(),
+        removed_at_ms: NOW + 1,
+        owners: vec![Owner {
+            computer: boxes[0].clone(),
+            module: crate::MODULE_ID.into(),
+            scope: Scope::AllComputers,
+            review_digest: reviewed["review_digest"].as_str().unwrap().into(),
+            selected: vec!["memories_shared".into()],
+            shared_with: Some(roster),
+        }],
+    };
+    assert!(
+        apply_with_sharing(&a.db, &receipt, &boxes[0], NOW + 1, || true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(a.live().is_empty());
+    assert_eq!(b.live(), ["This project memory was reviewed."]);
+    hub.rest();
+    assert!(b.live().is_empty());
+    assert_eq!(legacy.messages().last().unwrap().seq, tail);
+}
+
 struct Fixture {
     db: ContextDb,
     _dir: tempfile::TempDir,

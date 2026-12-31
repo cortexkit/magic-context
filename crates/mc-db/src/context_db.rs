@@ -966,7 +966,11 @@ impl ContextDb {
                 &mut connection,
                 &FRESH_SCHEMA.replace(":applied_at", &now.to_string()),
             )
-            .map_err(|error| format!("fresh schema: {error}"))
+            .map_err(|error| format!("fresh schema: {error}"))?;
+            #[cfg(feature = "shared-memories-rollout")]
+            crate::shared_store::change_over::first_run(&connection, 0)
+                .map_err(|error| format!("fresh store sharing time: {error}"))?;
+            Ok(())
         })();
         let linked = written.and_then(|()| {
             std::fs::hard_link(&temp, path).map_err(|error| format!("{}: {error}", path.display()))

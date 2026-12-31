@@ -32,8 +32,8 @@ cortexkit-persona = "=0.3.1"
 # subc-core is the daemon itself. No workspace member depends on it, so Cargo
 # never locks it; the line is here on purpose, as the one place that pins the
 # daemon revision the integration tests build (scripts/cargo-lock-pins.py reads
-# it, and preflight fails without it). This revision matches subc-daemon 0.78.1;
-# the in-process tests below use the published daemon independently.
+# it, and preflight fails without it). This revision is the 0.25.68 core
+# release; the in-process tests use the published daemon independently.
 # A build machine that accepts only git sources found in Cargo.lock refuses
 # the manifest because of this line: remove it in that run's working tree,
 # uncommitted, and never in a commit.
@@ -50,7 +50,7 @@ subc-os = "=0.1.100"
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
 # It shares the SDK's config, control, protocol and transport crates.
 subc-daemon = { version = "=0.82.0", features = ["test-support"] }
-subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "2eb3cdbe70a4182ff5daee2358c02c8d808f43e8" }
+subc-core = { git = "https://github.com/cortexkit/subconscious", rev = "36a06314b3e00911ee23e596fb8118cfb45c3d5e" }
 
 
 # The compaction contract (compaction-provider/v2, compaction-runner/v1).

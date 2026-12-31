@@ -43,8 +43,12 @@ pub(crate) struct BatchBudget {
 
 impl BatchBudget {
     pub(crate) fn start() -> Self {
+        Self::at(Instant::now())
+    }
+
+    pub(crate) fn at(start: Instant) -> Self {
         Self {
-            start: Instant::now(),
+            start,
             time: Duration::from_millis(40),
             #[cfg(test)]
             rows: None,
@@ -54,6 +58,11 @@ impl BatchBudget {
     pub(crate) fn with_time(mut self, time: Duration) -> Self {
         self.time = time;
         self
+    }
+
+    pub(crate) fn with_deadline(mut self, start: Instant, time: Duration) -> Self {
+        self.start = start;
+        self.with_time(time)
     }
 
     #[cfg(test)]

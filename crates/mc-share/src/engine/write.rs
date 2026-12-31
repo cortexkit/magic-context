@@ -1,6 +1,22 @@
 use super::read::newest_receipts;
 use super::*;
 use crate::{hub::PartName, store::SnapshotReader};
+use serde_json::Value;
+
+fn merge_old_stream(previous: Option<Value>, local: Option<(u64, bool)>) -> Option<Value> {
+    let Some((last_seq, complete)) = local else {
+        return previous;
+    };
+    let mut fields = match previous {
+        Some(Value::Object(fields)) => fields,
+        _ => Default::default(),
+    };
+    let last_seq = last_seq.max(fields.get("last_seq").and_then(Value::as_u64).unwrap_or(0));
+    let complete = complete || fields.get("complete").and_then(Value::as_bool) == Some(true);
+    fields.insert("last_seq".into(), last_seq.into());
+    fields.insert("complete".into(), complete.into());
+    Some(Value::Object(fields))
+}
 
 impl Engine {
     pub(super) async fn write(
@@ -82,10 +98,12 @@ impl Engine {
                     &snapshot.settled,
                 ),
                 written_at: rt.now_ms(),
-                old_stream: view
-                    .current
-                    .as_ref()
-                    .and_then(|current| current.head.old_stream.clone()),
+                old_stream: merge_old_stream(
+                    view.current
+                        .as_ref()
+                        .and_then(|current| current.head.old_stream.clone()),
+                    self.old_stream,
+                ),
                 extra: view
                     .current
                     .as_ref()
@@ -176,7 +194,7 @@ impl Engine {
             let cleaned = if attempt == 2 {
                 false
             } else if view.token.is_none() {
-                bootstrap_cleanup(hub, seal, rt, &mut view, epoch, &line).await?
+                bootstrap_cleanup(hub, seal, rt, &mut view, epoch, &line, self.old_stream).await?
             } else {
                 fence_cleanup(hub, seal, &mut view, attempt != 0).await?
             };
@@ -198,6 +216,7 @@ async fn bootstrap_cleanup(
     view: &mut View,
     epoch: u64,
     line: &str,
+    old_stream: Option<(u64, bool)>,
 ) -> Result<bool, Interrupted> {
     let file = FileRef {
         file: id(rt),
@@ -214,7 +233,7 @@ async fn bootstrap_cleanup(
         previous: None,
         settled: Vec::new(),
         written_at: rt.now_ms(),
-        old_stream: None,
+        old_stream: merge_old_stream(None, old_stream),
         extra: Default::default(),
     };
     let bytes = wire::encode_head(seal, epoch, &file.file, &head)
@@ -369,6 +388,38 @@ async fn fence_cleanup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_stream_evidence_keeps_the_highest_sequence_completion_and_unknown_members() {
+        use super::merge_old_stream;
+        use serde_json::json;
+
+        assert_eq!(merge_old_stream(None, None), None);
+        assert_eq!(
+            merge_old_stream(None, Some((8, false))),
+            Some(json!({"last_seq":8, "complete":false}))
+        );
+        let complete = json!({"last_seq":13, "complete":true, "future":{"token":"witness"}});
+        assert_eq!(
+            merge_old_stream(Some(complete.clone()), None),
+            Some(complete.clone())
+        );
+        assert_eq!(
+            merge_old_stream(Some(complete.clone()), Some((7, false))),
+            Some(complete.clone())
+        );
+        assert_eq!(
+            merge_old_stream(Some(complete), Some((17, false))),
+            Some(json!({"last_seq":17, "complete":true, "future":{"token":"witness"}}))
+        );
+        assert_eq!(
+            merge_old_stream(
+                Some(json!({"last_seq":13,"complete":false})),
+                Some((8, true))
+            ),
+            Some(json!({"last_seq":13,"complete":true}))
+        );
+    }
+
     use super::*;
     use crate::{
         hub::Hub,

@@ -252,11 +252,11 @@ struct FakeLogin {
 impl LoginSource for FakeLogin {
     type Transport = FakeTransport;
 
-    fn changes(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
+    fn changes(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.changes.subscribe())
     }
 
-    fn candidate(&mut self) -> Result<Candidate<FakeTransport>, Refusal> {
+    async fn candidate(&mut self) -> Result<Candidate<FakeTransport>, Refusal> {
         Ok(Candidate {
             transport: FakeTransport(self.network.clone(), false),
             box_id: self.box_id.clone(),
@@ -278,13 +278,19 @@ struct Node {
 
 impl Node {
     fn new(box_id: &str, keys: Vec<u64>) -> (Self, Live) {
+        Self::with_capture(box_id, keys, true)
+    }
+
+    fn with_capture(box_id: &str, keys: Vec<u64>, shared: bool) -> (Self, Live) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
-        db.with_connection(|conn| {
-            let tx = conn.transaction().unwrap();
-            mc_db::shared_changes::install(&tx).unwrap();
-            tx.commit().unwrap();
-        });
+        if shared {
+            db.with_connection(|conn| {
+                let tx = conn.transaction().unwrap();
+                mc_db::shared_changes::install(&tx).unwrap();
+                tx.commit().unwrap();
+            });
+        }
         let store = SqliteStore::new(db.clone())
             .with_project_eligibility(|_, _| Ok(true))
             .with_winner_hook(TableProjection::new(box_id.into()))
@@ -307,6 +313,7 @@ impl Node {
         };
         let live = Live {
             checkpoint: Arc::default(),
+            rollout: None,
             export: Arc::new(super::super::export::Export::new(
                 db.clone(),
                 Arc::new(|_, _| Ok(true)),
@@ -1077,6 +1084,7 @@ async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merg
                 .with_winner_hook(TableProjection::new("reader".into()));
             let again = Live {
                 checkpoint: Arc::default(),
+                rollout: None,
                 db: reader.db.clone(),
                 gate: Arc::new(HubGate::new(reader.installed.clone())),
                 store,

@@ -1,0 +1,21 @@
+{"case":"not-ready-before-view","request":{"method":"ckbus.hub_memory","params":{}},"response":{"error":{"code":"not_ready","detail":{"retry_after_ms":1000},"message":"the hub server is not ready"}}}
+{"case":"not-hub-read","request":{"method":"ckbus.hub_memory","params":{}},"response":{"result":{"state":"not_hub"}}}
+{"case":"not-hub-change","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"result":{"state":"not_hub"}}}
+{"case":"not-hub-delete","request":{"method":"ckbus.hub_memory","params":{"step":"delete_old"}},"response":{"result":{"state":"not_hub"}}}
+{"case":"server-not-ready","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"error":{"code":"not_ready","detail":{"retry_after_ms":1000},"message":"the hub instance is not up"}}}
+{"case":"old","request":{"method":"ckbus.hub_memory","params":{}},"response":{"result":{"state":"old"}}}
+{"case":"wrong-module","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"error":{"code":"not admitted","message":"ckbus.hub_memory answers only reserved:magic-context"}}}
+{"case":"direct-caller","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"error":{"code":"not admitted","message":"ckbus.hub_memory answers only reserved:magic-context"}}}
+{"case":"no-principal","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"error":{"code":"not admitted","message":"ckbus.hub_memory answers only reserved:magic-context"}}}
+{"case":"unknown-member","request":{"method":"ckbus.hub_memory","params":{"extra":true,"step":"change_over"}},"response":{"error":{"code":"bad request","message":"ckbus.hub_memory expects only an optional step"}}}
+{"case":"unknown-step","request":{"method":"ckbus.hub_memory","params":{"step":"replace"}},"response":{"error":{"code":"bad request","message":"unknown ckbus.hub_memory step"}}}
+{"case":"malformed-params","request":{"method":"ckbus.hub_memory","params":null},"response":{"error":{"code":"bad request","message":"ckbus.hub_memory expects only an optional step"}}}
+{"case":"delete-before-change","request":{"method":"ckbus.hub_memory","params":{"step":"delete_old"}},"response":{"error":{"code":"not_changed","message":"change over before deleting"}}}
+{"case":"changing","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"result":{"error":"seal HUB_MEMORY: request timed out","state":"changing"}}}
+{"case":"delete-while-changing","request":{"method":"ckbus.hub_memory","params":{"step":"delete_old"}},"response":{"error":{"code":"not_changed","message":"change over before deleting"}}}
+{"case":"change-over","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"result":{"changed_at_ms":1800000000123,"state":"changed"}}}
+{"case":"changed","request":{"method":"ckbus.hub_memory","params":{}},"response":{"result":{"changed_at_ms":1800000000123,"state":"changed"}}}
+{"case":"repeat-change-over","request":{"method":"ckbus.hub_memory","params":{"step":"change_over"}},"response":{"result":{"changed_at_ms":1800000000123,"state":"changed"}}}
+{"case":"delete-old","request":{"method":"ckbus.hub_memory","params":{"step":"delete_old"}},"response":{"result":{"changed_at_ms":1800000000123,"state":"old_deleted"}}}
+{"case":"old-deleted","request":{"method":"ckbus.hub_memory","params":{}},"response":{"result":{"changed_at_ms":1800000000123,"state":"old_deleted"}}}
+{"case":"repeat-delete-old","request":{"method":"ckbus.hub_memory","params":{"step":"delete_old"}},"response":{"result":{"changed_at_ms":1800000000123,"state":"old_deleted"}}}

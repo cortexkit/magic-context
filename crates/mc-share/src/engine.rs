@@ -115,6 +115,7 @@ struct Flight {
 /// lose store data: cursor and credit updates only happen in store transactions.
 pub struct Engine {
     box_id: String,
+    old_stream: Option<(u64, bool)>,
     session: Option<SessionId>,
     view: Option<View>,
     checked_at: Option<i64>,
@@ -132,6 +133,7 @@ impl Engine {
     pub fn new(box_id: String) -> Self {
         Self {
             box_id,
+            old_stream: None,
             session: None,
             view: None,
             checked_at: None,
@@ -142,6 +144,13 @@ impl Engine {
             flight: None,
             restart_reader: true,
         }
+    }
+
+    /// Add evidence from the local legacy import to the next normal full set.
+    /// Evidence alone does not schedule a write.
+    pub fn with_old_stream(mut self, last_seq: u64, complete: bool) -> Self {
+        self.old_stream = Some((last_seq, complete));
+        self
     }
 
     /// Ask for an immediate check, such as when a key arrives or a running

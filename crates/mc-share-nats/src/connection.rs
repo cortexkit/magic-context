@@ -40,9 +40,16 @@ pub struct NatsHub {
     thread: Option<SessionThread>,
     generation: u64,
     arrivals: watch::Sender<u64>,
+    mailbox_missing: bool,
 }
 
 impl NatsHub {
+    /// Use the exact inbox granted by the credential for requests and subscriptions.
+    pub fn with_inbox_prefix(mut self, inbox: String) -> Self {
+        self.inbox = inbox;
+        self
+    }
+
     /// The factory supplies authentication, TLS and exactly one address. The
     /// transport owns inbox routing, queue bounds, timeouts, event dispatch
     /// and reconnection settings; it sets those options after the factory.
@@ -63,7 +70,13 @@ impl NatsHub {
             thread: None,
             generation: 0,
             arrivals: watch::channel(0).0,
+            mailbox_missing: false,
         }
+    }
+
+    /// True only when JetStream said the mailbox stream did not exist.
+    pub fn mailbox_missing(&self) -> bool {
+        self.mailbox_missing
     }
 
     /// Observe client events without replacing the transport's own callback.
@@ -102,6 +115,7 @@ impl Hub for NatsHub {
 
     async fn connect(&mut self) -> Result<SessionId, Unavailable> {
         self.close().await;
+        self.mailbox_missing = false;
         let generation = self
             .generation
             .checked_add(1)
@@ -117,9 +131,13 @@ impl Hub for NatsHub {
         // Store the stop and completion handles before waiting for the dial.
         // Dropping this connect future must not detach its session thread.
         self.thread = Some(thread);
-        let Ok(Ok(connection)) = timeout(REQUEST * 2, opened).await else {
-            self.close().await;
-            return Err(Unavailable::NoAnswer);
+        let connection = match timeout(REQUEST * 2, opened).await {
+            Ok(Ok(Some(connection))) => connection,
+            result => {
+                self.mailbox_missing = matches!(result, Ok(Ok(None)));
+                self.close().await;
+                return Err(Unavailable::NoAnswer);
+            }
         };
         self.generation = generation;
         self.connection = Some(connection);
@@ -186,7 +204,7 @@ impl SessionThread {
         observer: Arc<dyn Fn(Event) + Send + Sync>,
         arrivals: watch::Sender<u64>,
         witness_heartbeat: Duration,
-    ) -> Result<(Self, oneshot::Receiver<Connection>), Unavailable> {
+    ) -> Result<(Self, oneshot::Receiver<Option<Connection>>), Unavailable> {
         let (stop, stopping) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
         let (end, _) = watch::channel(false);
@@ -225,14 +243,16 @@ impl SessionThread {
                             denials,
                             unconfirmed_write: Mutex::new(false),
                         });
-                        let Ok(witness) = crate::witness::create(&wire).await else {
-                            return;
+                        let witness = match crate::witness::create(&wire).await {
+                            Ok(Some(witness)) => witness,
+                            Ok(None) => { let _ = ready.send(None); return; }
+                            Err(_) => return,
                         };
                         if ready
-                            .send(Connection {
+                            .send(Some(Connection {
                                 wire: wire.clone(),
                                 witness: witness.name.clone(),
-                            })
+                            }))
                             .is_err()
                         {
                             return;

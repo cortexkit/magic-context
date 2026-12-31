@@ -47,7 +47,7 @@ MODULE_PAGE_CHECKSUM = f"{MODULE_PAGE}.sha256"
 # The first public core that reads `x-ck-guards` in a settings schema; an older one
 # refuses the whole declaration for that word. The manifest has one value for all
 # systems.
-REQUIRES_CORE = "0.25.47"
+REQUIRES_CORE = "0.25.68"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = ".github/workflows/ck-mc-release.yml"
@@ -392,6 +392,7 @@ def assemble(directory, output, version, revision):
         "requires_core": REQUIRES_CORE,
         "binaries": {BIN: {"reports": reports}},
         "stores": stores,
+        "formats": {"shared-memories": 1},
         "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
     }
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

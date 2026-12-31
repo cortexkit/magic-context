@@ -50,6 +50,8 @@
 //! outbox kept to one row per changed row.
 
 pub mod apply;
+#[cfg(feature = "memory-replica")]
+pub(crate) mod change_over;
 pub mod epochs;
 #[cfg(feature = "memory-replica")]
 pub(crate) mod health;
@@ -301,6 +303,14 @@ impl Replica {
     /// is one found made anew while the engine runs, which reads it to its
     /// end again before it sends.
     async fn catch_up(&self, admission: &Admission<'_>) -> Result<(), RoundError> {
+        self.catch_up_with_rereads(admission, false).await
+    }
+
+    async fn catch_up_with_rereads(
+        &self,
+        admission: &Admission<'_>,
+        draining: bool,
+    ) -> Result<(), RoundError> {
         if self.caught_up.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -310,7 +320,7 @@ impl Replica {
             .map_err(|error| error.to_string())?;
         let last = self.check_stream(admission).await?.last_seq;
         while self.position()? < last {
-            if self.follow_admitted(admission).await? == 0 {
+            if self.follow_with_rereads(admission, draining).await? == 0 {
                 break;
             }
         }
@@ -406,6 +416,28 @@ impl Replica {
         let result = async {
             admission.boundary().await?;
             self.run_admitted(&admission).await
+        }
+        .await;
+        match result {
+            Ok(count) => Ok(Some(count)),
+            Err(RoundError::Held) => Ok(None),
+            Err(RoundError::Failed(error)) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "memory-replica")]
+    fn reset_rereads(&self) {
+        self.reread_to.store(0, Ordering::SeqCst);
+    }
+
+    /// Once the mailbox exists, catch-up and rereads are the only legacy
+    /// operations allowed. In particular, do not claim a pending change.
+    #[cfg(feature = "memory-replica")]
+    async fn drain_round(&self, admission: &Admission<'_>) -> Result<Option<usize>, String> {
+        let result = async {
+            admission.boundary().await?;
+            self.catch_up_with_rereads(admission, true).await?;
+            self.follow_with_rereads(admission, true).await
         }
         .await;
         match result {

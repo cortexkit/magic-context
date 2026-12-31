@@ -346,6 +346,11 @@ impl Replica {
         // A reader treats an unknown state as waiting; an unknown reason under
         // a known state keeps that state's meaning with no specific cause.
         // waiting_changes is always present and is 0 when nothing waits.
+        #[cfg(feature = "memory-replica")]
+        if let Some(sharing) = self.sharing.live_app() {
+            reply["memory_sharing"] = sharing;
+            return Ok(reply);
+        }
         let (waiting, _) = crate::replica::sharing::backlog(&conn).map_err(pages::store_error)?;
         reply["memory_sharing"] = self.sharing.get().app(waiting);
         Ok(reply)

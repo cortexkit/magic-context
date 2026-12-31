@@ -40,6 +40,21 @@ fn part(index: u32) -> PartName {
 }
 
 #[tokio::test]
+async fn scoped_login_distinguishes_a_missing_mailbox_from_a_failed_session() {
+    let Some(binary) = executable() else {
+        return;
+    };
+    let server = Server::new(binary, None).await;
+    let mut hub = server.hub(1);
+    assert!(hub.connect().await.is_err());
+    assert!(hub.mailbox_missing());
+    server.provision(None, None).await;
+    hub.connect().await.unwrap();
+    assert!(!hub.mailbox_missing());
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn disconnect_event_ends_an_open_request_before_the_state_backstop() {
     let Some(binary) = executable() else { return };
     let server = Server::new(binary, None).await;

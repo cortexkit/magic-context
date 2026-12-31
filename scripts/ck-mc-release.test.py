@@ -254,9 +254,10 @@ esac
         release.assemble(built, output, VERSION, SHA)
         self.assertEqual({path.name for path in output.iterdir()}, NAMES)
         self.assertEqual(json.loads((output / "release-manifest.json").read_text(encoding="utf-8")), {
-            "requires_core": "0.25.47",
+            "requires_core": "0.25.68",
             "binaries": {"ck-mc": {"reports": REPORT}},
             "stores": {"mc.db": 399, "sessions.db": 22},
+            "formats": {"shared-memories": 1},
             "restore": {"how": "copy", "after": ["entorhinal"], "replaces": "entries", "aside": ["agent-data"]},
         })
 

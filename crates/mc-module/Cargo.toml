@@ -23,7 +23,7 @@ agent-data = []
 # never contacts the hub and opens no lease watch; the store still records
 # each change in its outbox, to be sent once a build with the feature runs
 # (see `replica::FEATURE`), and those changes carry no lease epoch.
-memory-replica = ["mc-dreamer/memory-replica", "dep:mc-share", "dep:mc-share-nats", "dep:getrandom"]
+memory-replica = ["mc-db/shared-memories-rollout", "mc-dreamer/memory-replica", "dep:mc-share", "dep:mc-share-nats", "dep:getrandom"]
 # Take the user's settings from the daemon's managed settings (subc's config
 # gate): declare `assets/settings-schema.json`, rewrite a 0.49-shaped user file
 # once before connecting, and read every setting from the view the daemon
@@ -105,7 +105,7 @@ cortexkit-bus-trait = { workspace = true }
 cortexkit-bus-naming = { workspace = true }
 # The computer's box id (`BusClient::box_id`), which names every memory this
 # computer shares with the user's other computers (`replica/`).
-cortexkit-bus-client = "=0.7.5"
+cortexkit-bus-client = "=0.7.6"
 # API keys the user names as `{vault:<credential id>}` are read from the
 # CortexKit vault over ck-mc's own SDK consumer (`vault.rs`), and shared
 # memories are sealed and opened under the fleet epoch key with its typed

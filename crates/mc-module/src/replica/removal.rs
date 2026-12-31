@@ -165,6 +165,27 @@ pub(super) fn is_settled(
     id: i64,
     global: &str,
 ) -> rusqlite::Result<bool> {
+    use mc_db::shared_store::change_over::{stage, Stage};
+
+    match stage(conn)? {
+        Stage::Converting => return Ok(false),
+        Stage::Done(_) => {
+            // Only the visible, credited body can be reviewed. Legacy
+            // publications can stay in the outbox long after conversion.
+            let mapped = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM replica_ids
+                    WHERE kind = ?1 AND local_id = ?2 AND global_id = ?3 AND deleted_at IS NULL)",
+                )?
+                .query_row(params![kind, id, global], |row| row.get::<_, bool>(0))?;
+            return if mapped {
+                mc_db::shared_store::settled_body(conn, global)
+            } else {
+                Ok(false)
+            };
+        }
+        Stage::Legacy => {}
+    }
     // An unclaimed write may not name the global id yet; a frozen or sent
     // write keeps that id until its echo settles, even if the local id moved.
     Ok(conn.query_row(

@@ -147,17 +147,25 @@ impl Replica {
         &self,
         admission: &Admission<'_>,
     ) -> Result<usize, RoundError> {
+        self.follow_with_rereads(admission, false).await
+    }
+
+    pub(super) async fn follow_with_rereads(
+        &self,
+        admission: &Admission<'_>,
+        draining: bool,
+    ) -> Result<usize, RoundError> {
         self.require_legacy()?;
         admission.boundary().await?;
         if self.hub.starts_consumer(self.position()?).await {
             self.check_stream(admission).await?;
         }
-        if self.restore(admission).await? {
+        if self.restore(admission, draining).await? {
             admission.boundary().await?;
         } else {
             admission.checkpoint().await?;
         }
-        let reread = self.reread(admission).await?;
+        let reread = self.reread(admission, draining).await?;
         let after = self.position()?;
         let messages = self
             .hub
@@ -485,7 +493,7 @@ impl Replica {
 
     /// Read again, by sequence, each message queued to be read again
     /// ([`reconcile`]), and apply it if it still decides its row.
-    async fn restore(&self, admission: &Admission<'_>) -> Result<bool, RoundError> {
+    async fn restore(&self, admission: &Admission<'_>, draining: bool) -> Result<bool, RoundError> {
         let (queued, restore_held): (Vec<(String, u64)>, bool) = self
             .db
             .with_connection(|conn| {
@@ -548,6 +556,9 @@ impl Replica {
                     .db
                     .with_connection(|conn| restore_message(conn, &self.box_id, &message, &body))
                     .map_err(|error| format!("applying {seq} again: {error}"))?,
+                // Keep the unresolved row and its sequence for conversion's
+                // fallback rank if they cannot be recovered before the deadline.
+                (_, _) if draining => continue,
                 (_, opening) => {
                     let why = match opening {
                         Opening::Skip(rejection) => rejection.reason,
@@ -601,7 +612,7 @@ impl Replica {
     /// hub or the vault doesn't answer, the next round goes on from the same
     /// message. One that no longer opens, or can't be applied, keeps its
     /// record for the next start of the engine.
-    async fn reread(&self, admission: &Admission<'_>) -> Result<usize, RoundError> {
+    async fn reread(&self, admission: &Admission<'_>, draining: bool) -> Result<usize, RoundError> {
         let after = self.reread_to.load(Ordering::SeqCst);
         if after == i64::MAX {
             return Ok(0);
@@ -611,10 +622,12 @@ impl Replica {
             .with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
                 conn.prepare(&format!(
                     "SELECT DISTINCT stream_seq FROM replica_rejects
-                      WHERE {UNREAD} AND reason NOT GLOB ?1 AND stream_seq > ?2
+                      WHERE {UNREAD} AND (?4 OR reason NOT GLOB ?1) AND stream_seq > ?2
                       ORDER BY stream_seq LIMIT ?3"
                 ))?
-                .query_map(params![unread("*"), after, BATCH as i64], |row| row.get(0))?
+                .query_map(params![unread("*"), after, BATCH as i64, draining], |row| {
+                    row.get(0)
+                })?
                 .collect()
             })
             .map_err(|error| error.to_string())?;
@@ -628,6 +641,16 @@ impl Replica {
             admission.checkpoint().await?;
             match self.hub.get(seq as u64).await {
                 Ok(Some(message)) => messages.push(message),
+                Ok(None) if draining => {
+                    // Keep the rejection for this missing sequence and let
+                    // the rest of the batch go through. The next sweep checks it again.
+                    if messages.is_empty() {
+                        self.reread_to.store(seq, Ordering::SeqCst);
+                        read += 1;
+                    } else {
+                        break;
+                    }
+                }
                 Ok(None) => {
                     // No build can read it any more: the record ages out.
                     self.db

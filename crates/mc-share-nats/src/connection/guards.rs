@@ -97,7 +97,7 @@ async fn the_session_thread_ends_when_the_hub_loses_its_witness() {
         Duration::from_millis(20),
     )
     .unwrap();
-    let connection = timeout(REQUEST, opened).await.unwrap().unwrap();
+    let connection = timeout(REQUEST, opened).await.unwrap().unwrap().unwrap();
     timeout(REQUEST, wakeup.wait_for(|count| *count > 0))
         .await
         .unwrap()

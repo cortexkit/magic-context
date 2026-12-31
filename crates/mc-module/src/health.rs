@@ -186,9 +186,15 @@ pub(crate) struct Health {
 
 impl Health {
     pub(crate) fn report(self) -> HealthReport {
+        #[cfg(feature = "memory-replica")]
+        let shared = self
+            .replica
+            .as_ref()
+            .and_then(|replica| replica.shared.get())
+            .map(|health| health.snapshot());
         self.report_inner(
             #[cfg(feature = "memory-replica")]
-            None,
+            shared.as_ref(),
         )
     }
 
@@ -258,6 +264,10 @@ impl Health {
             .filter(|v| *v != sessions_supported)
         {
             metrics["sessions_db_found_version"] = json!(found);
+        }
+        #[cfg(feature = "memory-replica")]
+        if let Some(health) = &self.replica {
+            health.rollout_metrics(&mut metrics);
         }
         #[cfg(feature = "memory-replica")]
         if let Some(shared) = shared {

@@ -30,7 +30,7 @@ pub(crate) struct Witness {
     messages: Subscriber,
 }
 
-pub(crate) async fn create(wire: &Wire) -> Result<Witness, Unavailable> {
+pub(crate) async fn create(wire: &Wire) -> Result<Option<Witness>, Unavailable> {
     let deliver = wire.client.new_inbox();
     wire.wait(&[&deliver], REQUEST, async {
         let messages = wire
@@ -50,13 +50,20 @@ pub(crate) async fn create(wire: &Wire) -> Result<Witness, Unavailable> {
             inactive_threshold: INACTIVE_THRESHOLD,
             ..Default::default()
         };
-        let info: consumer::Info = api(
+        let reply = api::<consumer::Info>(
             wire,
             format!("CONSUMER.CREATE.{HUB_MEMORY_BOX_STREAM}"),
             json!({"stream_name": HUB_MEMORY_BOX_STREAM, "config": config, "action": "create"}),
         )
-        .await?
-        .value()?;
+        .await?;
+        let info = match reply {
+            Reply::Error { error }
+                if error.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND =>
+            {
+                return Ok(None)
+            }
+            reply => reply.value()?,
+        };
         if info.name.is_empty()
             || info.config.durable_name.is_some()
             || !info.config.memory_storage
@@ -66,10 +73,10 @@ pub(crate) async fn create(wire: &Wire) -> Result<Witness, Unavailable> {
         {
             return Err(Unavailable::NoAnswer);
         }
-        Ok(Witness {
+        Ok(Some(Witness {
             name: info.name,
             messages,
-        })
+        }))
     })
     .await
 }

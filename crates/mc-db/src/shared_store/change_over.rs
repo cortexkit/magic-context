@@ -8,7 +8,7 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use mc_share::{store::Row, Content, Entropy, Rank, Version};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -24,6 +24,54 @@ use super::records;
 pub struct OldStream {
     pub last_seq: u64,
     pub gap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Legacy,
+    Converting,
+    Done(OldStream),
+}
+
+pub fn stage(conn: &Connection) -> rusqlite::Result<Stage> {
+    conn.prepare_cached("SELECT stage, last_seq, gap FROM shared_change_over WHERE singleton = 1")?
+        .query_row([], |row| match row.get::<_, String>(0)?.as_str() {
+            "converting" => Ok(Stage::Converting),
+            "done" => Ok(Stage::Done(OldStream {
+                last_seq: u64::from(row.get::<_, u32>(1)?),
+                gap: row.get(2)?,
+            })),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        })
+        .optional()
+        .map(|stage| stage.unwrap_or(Stage::Legacy))
+}
+
+/// Keep the first startup that can participate in change-over. A new store writes zero
+/// before its initialized file is made visible.
+pub fn first_run(conn: &Connection, now_ms: i64) -> rusqlite::Result<i64> {
+    const KEY: &str = "shared_memories_first_run";
+    let read = || {
+        conn.query_row(
+            "SELECT value FROM context_store_meta WHERE key = ?1",
+            [KEY],
+            |row| {
+                row.get::<_, String>(0)?
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|ms| *ms >= 0)
+                    .ok_or(rusqlite::Error::InvalidQuery)
+            },
+        )
+    };
+    if let Some(first) = read().optional()? {
+        return Ok(first);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO context_store_meta(key, value) VALUES (?1, ?2)",
+        params![KEY, now_ms.to_string()],
+    )?;
+    read()
 }
 
 const VERSION_PHASE: i64 = 3;

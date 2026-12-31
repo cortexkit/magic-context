@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use mc_share::{
     store::{Credit, Unavailable, Update},
     Version,
@@ -77,7 +79,7 @@ impl Incoming {
         let mut end = Some(end);
         let mut offset = 0;
         while offset < self.versions.len() {
-            let next = store.write(|tx| {
+            let next = store.write_started(|tx, began| {
                 let budget = store.batch_budget();
                 let settled = store.settle_tx(tx, shared_changes::BATCH_ROWS, &budget)?;
                 if settled.rows != 0 {
@@ -93,6 +95,13 @@ impl Incoming {
                     hook.begin(tx)?;
                 }
                 let (_, before_change) = state_and_change(tx)?;
+                // Leave room for flushes from the winner hook and for the
+                // final envelope bookkeeping before releasing the writer.
+                let budget = if store.write_checkpoint.is_some() {
+                    budget.with_deadline(began, Duration::from_millis(20))
+                } else {
+                    budget
+                };
                 let mut change = before_change;
                 let mut end_at = offset;
                 let mut rows = 0;

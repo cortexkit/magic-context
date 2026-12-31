@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use crate::{
     context_db::ContextDb,
     replica::{
+        change_over::Management,
         epochs::FleetEpochs,
         hub_gate::{Admission, HubGate},
         live::{unless_stopped, Refusal, Reporter, IDLE},
@@ -63,8 +64,16 @@ pub(super) struct Live {
     pub(super) wakes: Wakes,
     pub(super) export: Arc<Export>,
     pub(super) checkpoint: Arc<Checkpoint>,
+    pub(super) rollout: Option<Rollout>,
     #[cfg(test)]
     pub(super) trace: Arc<Trace>,
+}
+
+pub(super) struct Rollout {
+    pub(super) old: mc_db::shared_store::change_over::OldStream,
+    pub(super) management: Management,
+    pub(super) health: Arc<crate::replica::health::Health>,
+    pub(super) hub: Option<String>,
 }
 
 #[cfg(test)]
@@ -90,7 +99,7 @@ impl Live {
         )));
         let mut recorder = Recorder::default();
         let mut backoff = Backoff::default();
-        self.wakes.login = Some(login.changes());
+        self.wakes.login = login.changes();
         if !self.startup().await {
             return;
         }
@@ -116,67 +125,125 @@ impl Live {
             }
             self.health
                 .sample(&mut self.store, clock.now_ms(), why == Wake::Registry);
-            let refusal = match login.candidate() {
+            if let Some(rollout) = self.rollout.as_mut() {
+                if unless_stopped(
+                    &mut self.wakes.stop,
+                    rollout.management.poll(true, false, 0, &rollout.health),
+                )
+                .await
+                .is_none()
+                {
+                    return;
+                }
+            }
+            let Some(answer) =
+                crate::replica::live::unless_stopped(&mut self.wakes.stop, login.candidate()).await
+            else {
+                return;
+            };
+            self.wakes.login = login.changes();
+            let mut mailbox_missing = false;
+            let refusal = match answer {
                 Err(refusal) => refusal,
-                Ok(mut candidate) => match self.connect(&mut candidate).await {
-                    Ok(id) => {
-                        backoff.connected();
-                        reporter.connected();
-                        let end = self
-                            .serve(
-                                &mut candidate,
-                                id,
-                                &mut clock,
-                                &mut backoff,
-                                &mut reporter,
-                                &mut recorder,
-                            )
-                            .await;
-                        candidate.transport.close().await;
-                        why = match end {
-                            End::Wake(cause) => cause,
-                            End::Held => self.wait_gate(&mut recorder).await,
-                            End::ExportRefused => {
-                                if let Some(pause) = backoff.export_refused(|| clock.random()) {
-                                    let wake =
-                                        self.wait_to_redial(Instant::now() + pause, &clock).await;
-                                    if wake == Wake::Stop {
-                                        return;
-                                    }
-                                }
-                                Wake::Registry
-                            }
-                            End::SessionLost(delay) => {
-                                self.observe(&mut recorder, State::Unreachable);
-                                self.wakes
-                                    .wait(Instant::now() + delay, &mut None, false, true)
-                                    .await
-                            }
-                        };
-                        continue;
+                Ok(mut candidate) => {
+                    if let Some(rollout) = self.rollout.as_mut() {
+                        if rollout.hub.as_deref() != Some(&candidate.hub_id) || why == Wake::Login {
+                            rollout.hub = Some(candidate.hub_id.clone());
+                            rollout.management.wake();
+                        }
                     }
-                    Err(end) => {
-                        candidate.transport.close().await;
-                        match end {
-                            ConnectEnd::Interrupted(cause) => {
-                                why = cause;
-                                continue;
-                            }
-                            ConnectEnd::Held => {
-                                why = self.wait_gate(&mut recorder).await;
-                                continue;
-                            }
-                            ConnectEnd::Failed => {
-                                Refusal::Failed("shared-memory session could not open".into())
+                    let connection = if self
+                        .rollout
+                        .as_ref()
+                        .is_some_and(|rollout| !rollout.management.allows_mailbox())
+                    {
+                        mailbox_missing = true;
+                        Err(ConnectEnd::Failed)
+                    } else {
+                        self.connect(&mut candidate).await
+                    };
+                    match connection {
+                        Ok(id) => {
+                            backoff.connected();
+                            reporter.connected();
+                            let end = self
+                                .serve(
+                                    &mut candidate,
+                                    id,
+                                    &mut clock,
+                                    &mut backoff,
+                                    &mut reporter,
+                                    &mut recorder,
+                                )
+                                .await;
+                            candidate.transport.close().await;
+                            why = match end {
+                                End::Wake(cause) => cause,
+                                End::Held => self.wait_gate(&mut recorder).await,
+                                End::ExportRefused => {
+                                    if let Some(pause) = backoff.export_refused(|| clock.random()) {
+                                        let deadline =
+                                            self.management_deadline(Instant::now() + pause);
+                                        let wake = self.wait_to_redial(deadline, &clock).await;
+                                        if wake == Wake::Stop {
+                                            return;
+                                        }
+                                    }
+                                    Wake::Registry
+                                }
+                                End::SessionLost(delay) => {
+                                    self.observe(&mut recorder, State::Unreachable);
+                                    let deadline = self.management_deadline(Instant::now() + delay);
+                                    self.wakes.wait(deadline, &mut None, false, true).await
+                                }
+                            };
+                            continue;
+                        }
+                        Err(end) => {
+                            candidate.transport.close().await;
+                            match end {
+                                ConnectEnd::Interrupted(cause) => {
+                                    why = cause;
+                                    continue;
+                                }
+                                ConnectEnd::Held => {
+                                    why = self.wait_gate(&mut recorder).await;
+                                    continue;
+                                }
+                                ConnectEnd::Failed => {
+                                    mailbox_missing |= candidate.transport.mailbox_missing();
+                                    Refusal::Failed("shared-memory session could not open".into())
+                                }
                             }
                         }
                     }
-                },
+                }
             };
-            self.observe(&mut recorder, refusal.sharing_state());
+            let state = if mailbox_missing {
+                State::AwaitingMailbox
+            } else {
+                refusal.sharing_state()
+            };
+            if let Some(rollout) = self.rollout.as_mut() {
+                if !matches!(state, State::AwaitingMailbox) {
+                    rollout.hub = None;
+                }
+                if unless_stopped(
+                    &mut self.wakes.stop,
+                    rollout.management.retire(false, &rollout.health),
+                )
+                .await
+                .is_none()
+                {
+                    return;
+                }
+            }
+            self.observe(&mut recorder, state);
             reporter.refused(&refusal);
             let pause = backoff.refused(&refusal, clock.random());
-            why = self.wait_to_redial(Instant::now() + pause, &clock).await;
+            let deadline = login.retry_at().unwrap_or_else(|| Instant::now() + pause);
+            let deadline = self.management_deadline(deadline);
+            why = self.wait_to_redial(deadline, &clock).await;
         }
     }
 
@@ -188,9 +255,14 @@ impl Live {
 
     async fn wait_gate(&mut self, recorder: &mut Recorder) -> Wake {
         self.observe(recorder, State::Moving);
-        self.wakes
-            .wait(Instant::now() + IDLE, &mut None, false, true)
-            .await
+        let deadline = self.management_deadline(Instant::now() + IDLE);
+        self.wakes.wait(deadline, &mut None, false, true).await
+    }
+
+    fn management_deadline(&self, deadline: Instant) -> Instant {
+        self.rollout
+            .as_ref()
+            .map_or(deadline, |rollout| deadline.min(rollout.management.next()))
     }
 
     async fn wait_to_redial(&mut self, deadline: Instant, clock: &impl Runtime) -> Wake {
@@ -243,6 +315,9 @@ impl Live {
             export: &export,
         };
         let mut engine = Engine::new(candidate.box_id.clone());
+        if let Some(rollout) = &self.rollout {
+            engine = engine.with_old_stream(rollout.old.last_seq, !rollout.old.gap);
+        }
         let gate = self.gate.clone();
         let admission = Admission::new(&gate, Some(&candidate.hub_id));
         let mut why = Wake::Timer;
@@ -271,6 +346,40 @@ impl Live {
             }
 
             loop {
+                if let Some(rollout) = self.rollout.as_mut() {
+                    let control = async {
+                        rollout
+                            .management
+                            .poll(true, false, 0, &rollout.health)
+                            .await;
+                        if !rollout.management.allows_mailbox() {
+                            return false;
+                        }
+                        if rollout.management.retention_due() {
+                            let mut session = hub.session(id);
+                            let complete = match session.head().await {
+                                Ok(Some(head)) => {
+                                    mc_share::wire::open_head(&self.seal, &head.bytes)
+                                        .await
+                                        .ok()
+                                        .and_then(|(_, head)| head.old_stream)
+                                        .is_some_and(|old| old["complete"].as_bool() == Some(true))
+                                }
+                                _ => false,
+                            };
+                            let current = complete
+                                && admission.boundary().await.is_ok()
+                                && !ended.load(Ordering::Relaxed);
+                            rollout.management.retire(current, &rollout.health).await;
+                        }
+                        true
+                    };
+                    tokio::select! {
+                        biased;
+                        cause = self.wakes.control() => return End::Wake(cause),
+                        allowed = control => if !allowed { return End::Wake(Wake::Login); }
+                    }
+                }
                 let time = DbTime::new();
                 let paced_before = self.checkpoint.waited();
                 #[cfg(test)]
@@ -354,6 +463,10 @@ impl Live {
                     Wait::Held(delay) => (delay, false, activity == Activity::Blocked),
                 };
                 let deadline = Instant::now() + delay;
+                let deadline = self
+                    .rollout
+                    .as_ref()
+                    .map_or(deadline, |rollout| deadline.min(rollout.management.next()));
                 if activity != Activity::Retry
                     && space_sample.is_none_or(|at| at.elapsed() >= super::report::SAMPLE_INTERVAL)
                 {

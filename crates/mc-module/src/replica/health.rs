@@ -22,6 +22,10 @@ pub(crate) struct Health {
     space: Mutex<Option<SpaceSample>>,
     space_full: AtomicBool,
     gate: Arc<HubGate>,
+    pub(crate) shared: std::sync::OnceLock<Arc<crate::sharing_live::report::Health>>,
+    draining: AtomicBool,
+    rollout_stuck: AtomicBool,
+    rollout_note: Mutex<Option<&'static str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +77,43 @@ impl Health {
             space: Mutex::new(None),
             space_full: AtomicBool::new(false),
             gate,
+            shared: std::sync::OnceLock::new(),
+            draining: AtomicBool::new(false),
+            rollout_stuck: AtomicBool::new(false),
+            rollout_note: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Relaxed);
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_rollout_stuck(&self, stuck: bool) {
+        self.rollout_stuck.store(stuck, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_rollout_note(&self, note: Option<&'static str>) {
+        *self
+            .rollout_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = note;
+    }
+
+    pub(crate) fn rollout_metrics(&self, metrics: &mut serde_json::Value) {
+        if self.rollout_stuck.load(Ordering::Relaxed) {
+            metrics["shared_change_over"] = "stuck".into();
+            metrics["shared_change_over_reason"] = super::change_over::STUCK.into();
+        }
+        if let Some(note) = *self
+            .rollout_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            metrics["shared_change_over_hub"] = note.into();
         }
     }
 

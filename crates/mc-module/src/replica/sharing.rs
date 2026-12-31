@@ -20,7 +20,18 @@ pub(crate) enum State {
     NotSetUp,
     Unreachable,
     Moving,
+    #[cfg(feature = "memory-replica")]
+    ChangingFormat,
+    #[cfg(feature = "memory-replica")]
+    AwaitingMailbox,
 }
+
+#[cfg(feature = "memory-replica")]
+const CHANGING_FORMAT: &str =
+    "The shared memories on your hub are moving to a new form. New changes follow in a moment.";
+#[cfg(feature = "memory-replica")]
+const AWAITING_MAILBOX: &str =
+    "The hub doesn't have the new shared memory streams yet. Changes are waiting on this computer.";
 
 impl Default for State {
     fn default() -> Self {
@@ -45,6 +56,10 @@ impl State {
                 format!("the hub is unreachable; {waiting} {changes} waiting to be shared")
             }
             Self::Moving => format!("the hub is moving; {waiting} {changes} waiting to be shared"),
+            #[cfg(feature = "memory-replica")]
+            Self::ChangingFormat => CHANGING_FORMAT.into(),
+            #[cfg(feature = "memory-replica")]
+            Self::AwaitingMailbox => AWAITING_MAILBOX.into(),
         }
     }
 
@@ -55,6 +70,17 @@ impl State {
             Self::NotSetUp => ("off", Some("not_set_up")),
             Self::Unreachable => ("waiting", Some("unreachable")),
             Self::Moving => ("waiting", Some("moving")),
+            #[cfg(feature = "memory-replica")]
+            Self::ChangingFormat => (
+                if waiting_changes == 0 {
+                    "on"
+                } else {
+                    "waiting"
+                },
+                Some(CHANGING_FORMAT),
+            ),
+            #[cfg(feature = "memory-replica")]
+            Self::AwaitingMailbox => ("waiting", Some(AWAITING_MAILBOX)),
         };
         let mut value = json!({"state":state,"waiting_changes":waiting_changes});
         if let Some(reason) = reason {
@@ -64,15 +90,33 @@ impl State {
     }
 }
 
-pub(crate) struct Sharing(watch::Sender<State>);
+pub(crate) struct Sharing(
+    watch::Sender<State>,
+    #[cfg(feature = "memory-replica")]
+    std::sync::OnceLock<std::sync::Arc<crate::sharing_live::report::Health>>,
+);
 
 impl Default for Sharing {
     fn default() -> Self {
-        Self(watch::channel(State::default()).0)
+        Self(
+            watch::channel(State::default()).0,
+            #[cfg(feature = "memory-replica")]
+            Default::default(),
+        )
     }
 }
 
 impl Sharing {
+    #[cfg(feature = "memory-replica")]
+    pub(crate) fn attach_live(&self, health: std::sync::Arc<crate::sharing_live::report::Health>) {
+        let _ = self.1.set(health);
+    }
+
+    #[cfg(feature = "memory-replica")]
+    pub(crate) fn live_app(&self) -> Option<Value> {
+        self.1.get().map(|health| health.snapshot().app())
+    }
+
     pub(crate) fn get(&self) -> State {
         *self.0.borrow()
     }

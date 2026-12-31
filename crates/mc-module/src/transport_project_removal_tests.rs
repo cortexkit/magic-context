@@ -159,6 +159,103 @@ async fn removal_review_splits_global_ids_and_digests_settled_shared_content() {
 }
 
 #[tokio::test]
+async fn removal_review_uses_the_durable_stage_and_not_the_abandoned_outbox() {
+    use mc_db::shared_changes::test_support::TransitionHub;
+    use mc_db::shared_store::change_over::{begin, convert_with_policy, finish, OldStream};
+
+    let fixture = removal_fixture();
+    let handler = removal_handler(&fixture, State::On);
+    let caller = desktop(&handler).await;
+    let check = |reply: &Value, count: u64| {
+        let group = group(&reply["result"], "memories_shared");
+        assert_eq!(group["shared_view"]["count"], count, "{reply}");
+    };
+    check(&review_reply(&handler, &caller, PROJECT).await, 1);
+    let db = Arc::new(
+        crate::context_db::ContextDb::open(&fixture.dir.path().join("context.db")).unwrap(),
+    );
+    begin(
+        &db,
+        OldStream {
+            last_seq: 42,
+            gap: false,
+        },
+    )
+    .unwrap();
+    let converting = review_reply(&handler, &caller, PROJECT).await;
+    check(&converting, 0);
+    assert_eq!(
+        group(&converting["result"], "memories_shared")["counts"]["not_synced"],
+        1
+    );
+    while !convert_with_policy(&db, 100, Some(&|_, _| Ok(true)))
+        .unwrap()
+        .finished
+    {}
+    assert!(finish(&db).unwrap().is_some());
+    check(&review_reply(&handler, &caller, PROJECT).await, 0);
+    let mut hub = TransitionHub::new(1);
+    hub.join(db, COMPUTER.to_owned());
+    hub.rest();
+
+    let context = fixture.context();
+    context.execute_batch("UPDATE replica_ids SET seq = NULL WHERE global_id = 'portable.m2';
+        INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor, state)
+            SELECT 'memory', id, global_id, 99, 98, 'update', 1, 'fixture', 'pending' FROM memories WHERE global_id = 'portable.m2';").unwrap();
+    check(&review_reply(&handler, &caller, PROJECT).await, 1);
+
+    for (condition, undo) in [
+        ("UPDATE replica_ids SET deleted_at = 1 WHERE global_id = 'portable.m2'", "UPDATE replica_ids SET deleted_at = NULL WHERE global_id = 'portable.m2'"),
+        ("UPDATE replica_ids SET local_id = NULL WHERE global_id = 'portable.m2'", "UPDATE replica_ids SET local_id = (SELECT id FROM memories WHERE global_id = 'portable.m2') WHERE global_id = 'portable.m2'"),
+        ("UPDATE shared_rows SET credit_number = NULL, credit_file = NULL WHERE id = 'portable.m2'", "UPDATE shared_rows SET credit_file = 'test-credit' WHERE id = 'portable.m2'"),
+        ("UPDATE shared_rows SET private_rank = shared_rank, private_body = shared_body WHERE id = 'portable.m2'", "UPDATE shared_rows SET private_rank = NULL, private_body = NULL WHERE id = 'portable.m2'"),
+        ("UPDATE shared_rows SET oversize_rank = shared_rank WHERE id = 'portable.m2'", "UPDATE shared_rows SET oversize_rank = NULL WHERE id = 'portable.m2'"),
+        ("UPDATE shared_rows SET undisplayed_rank = shared_rank WHERE id = 'portable.m2'", "UPDATE shared_rows SET undisplayed_rank = NULL WHERE id = 'portable.m2'"),
+        ("INSERT INTO replica_pending_links (kind, local_id, field, target_global_id) SELECT 'memory', id, 'merged_from', 'missing-target' FROM memories WHERE global_id = 'portable.m2'", "DELETE FROM replica_pending_links WHERE target_global_id = 'missing-target'"),
+    ] {
+        context.execute_batch(condition).unwrap();
+        check(&review_reply(&handler, &caller, PROJECT).await, 0);
+        context.execute_batch(undo).unwrap();
+        check(&review_reply(&handler, &caller, PROJECT).await, 1);
+    }
+    context
+        .execute_batch(
+            "UPDATE memories SET content = 'One more edit' WHERE global_id = 'portable.m2'",
+        )
+        .unwrap();
+    check(&review_reply(&handler, &caller, PROJECT).await, 0);
+
+    // Keep the display row and its mapping while replacing only the
+    // credited version. A reviewed removal needs an actual shared body.
+    use mc_share::store::{Credit, Store as _, Update};
+    context
+        .execute_batch("DELETE FROM shared_changes WHERE global_id = 'portable.m2'")
+        .unwrap();
+    let db = Arc::new(
+        crate::context_db::ContextDb::open(&fixture.dir.path().join("context.db")).unwrap(),
+    );
+    let mut store = mc_db::shared_store::SqliteStore::new(db);
+    store
+        .apply(Update::Merge {
+            source: Some(Credit::File("test-tombstone".into())),
+            versions: vec![mc_share::Version::deleted("portable.m2".into())],
+            carried: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        context
+            .query_row(
+                "SELECT count(*) FROM memories WHERE global_id = 'portable.m2'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    check(&review_reply(&handler, &caller, PROJECT).await, 0);
+}
+
+#[tokio::test]
 async fn removal_review_lists_and_keeps_only_head_and_presetless_chats() {
     let fixture = removal_fixture();
     let handler = removal_handler(&fixture, State::On);

@@ -38,6 +38,41 @@ pub use health::SharingCounts;
 pub(crate) use projection::hide_target;
 pub use projection::TableProjection;
 
+/// A review can certify only the displayed body the hub holds. Use the same
+/// version decoder as the live engine; a stored tombstone is not a body.
+pub fn settled_body(conn: &Connection, global_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT shared_rank, shared_body FROM shared_rows
+          WHERE id = ?1 AND shared_rank IS NOT NULL
+            AND (credit_number IS NOT NULL OR credit_file IS NOT NULL)
+            AND private_rank IS NULL AND oversize_rank IS NULL AND undisplayed_rank IS NULL
+            AND NOT EXISTS (SELECT 1 FROM shared_changes WHERE global_id = ?1)",
+    )?
+    .query_row([global_id], |row| {
+        Ok(
+            records::checked_version(row, 0, 1)?.is_some_and(|(version, _)| {
+                matches!(version.content(), mc_share::Content::Body { .. })
+            }),
+        )
+    })
+    .optional()
+    .map(|body| body.unwrap_or(false))
+}
+
+/// The current applied cursor, for app reviews that report their read position.
+pub fn mailbox_position(conn: &Connection) -> rusqlite::Result<u64> {
+    state_and_change(conn).map(|(state, _)| state.position.number)
+}
+
+/// Offline estimate of queued work, without a live fleet eligibility scan.
+pub fn queued_changes(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.prepare_cached(&format!(
+        "SELECT (SELECT count(*) FROM {PENDING_INDEX} WHERE {PENDING})
+          + (SELECT count(DISTINCT global_id) FROM shared_changes INDEXED BY shared_changes_row)"
+    ))?
+    .query_row([], |row| row.get(0))
+}
+
 /// Recheck export just before sending. A received unknown placement may be
 /// relayed, but its exact rank must still match the recorded receipt.
 pub fn may_relay(conn: &Connection, version: &Version, fleet: Option<&ProjectEligibility>) -> bool {
@@ -356,18 +391,26 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Unavailable> {
+        self.write_started(|tx, _| f(tx))
+    }
+
+    fn write_started<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>, Instant) -> rusqlite::Result<T>,
+    ) -> Result<T, Unavailable> {
         self.db.with_connection(|conn| {
             #[allow(unused_mut)]
             let mut tx = WriteBegin::Try.immediate(conn).map_err(|err| match err {
                 WriteBeginError::Busy(err) | WriteBeginError::Other(err) => unavailable(err),
             })?;
+            let began = Instant::now();
             if change_over::converting(&tx).map_err(unavailable)? {
                 return Err(Unavailable);
             }
-            let committed = self.write_checkpoint.as_ref().map(|_| Instant::now());
+            let committed = self.write_checkpoint.as_ref().map(|_| began);
             #[cfg(test)]
-            let start = self.maximum_write.get().map(|_| std::time::Instant::now());
-            let value = f(&tx).map_err(unavailable)?;
+            let start = self.maximum_write.get().map(|_| began);
+            let value = f(&tx, began).map_err(unavailable)?;
             #[cfg(test)]
             if self.cut_before_commit {
                 // Leave the transaction open for the test to close the actual

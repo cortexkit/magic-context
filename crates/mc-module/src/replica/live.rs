@@ -52,6 +52,8 @@ use super::nats::{HubStream, JetStream, NatsHub};
 use super::seal::Sealer;
 use super::sharing::{Recorder, Sharing, State};
 use super::Replica;
+#[cfg(feature = "memory-replica")]
+use super::{change_over::Legacy, hub_gate::Admission};
 use crate::context_db::ContextDb;
 use crate::entorhinal_changes::{self, MarkerTask, WatchState};
 
@@ -202,7 +204,7 @@ struct Ckbus {
     bus: Arc<crate::bus::Bus>,
 }
 
-fn refusal(error: cortexkit_bus_client::Error) -> Refusal {
+pub(crate) fn refusal(error: cortexkit_bus_client::Error) -> Refusal {
     match error {
         cortexkit_bus_client::Error::HubUnavailable(reason) => Refusal::Unavailable(reason),
         cortexkit_bus_client::Error::HubNotGranted => Refusal::NotGranted,
@@ -279,6 +281,7 @@ pub struct ReplicaTask {
 }
 
 impl ReplicaTask {
+    #[cfg(any(test, not(feature = "memory-replica")))]
     pub(crate) fn spawn(live: Live) -> Self {
         let (stop, stopped) = watch::channel(false);
         Self {
@@ -341,8 +344,11 @@ pub(crate) fn start(
     ));
     let (key, state, changed) = registry_marker(Arc::clone(&registry_wake), Arc::clone(&hub_gate));
     let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
-    let mut task = ReplicaTask::spawn(Live {
-        connect: Arc::new(Ckbus { consumer, bus }),
+    let live = Live {
+        connect: Arc::new(Ckbus {
+            consumer: consumer.clone(),
+            bus: bus.clone(),
+        }),
         db,
         sealer,
         epochs,
@@ -353,9 +359,45 @@ pub(crate) fn start(
         #[cfg(feature = "memory-replica")]
         health: Arc::new(super::health::Health::new(Arc::clone(&hub_gate))),
         hub_gate,
-    });
-    task.markers = vec![epoch_marker, registry_marker];
-    Some(task)
+    };
+    let markers = vec![epoch_marker, registry_marker];
+    #[cfg(feature = "memory-replica")]
+    {
+        let (stop, stopped) = watch::channel(false);
+        let health = live.health.clone();
+        #[cfg(test)]
+        let sharing = live.sharing.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (thread, finished) = match crate::sharing_live::owner_thread(move || {
+            runtime.block_on(super::change_over::run(
+                live, consumer, bus, stopped, markers,
+            ))
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: shared memories: cannot start the sharing thread");
+                return None;
+            }
+        };
+        let handle = tokio::spawn(async move {
+            let _ = finished.await;
+            let _ = thread.join();
+        });
+        Some(ReplicaTask {
+            stop,
+            handle,
+            health,
+            #[cfg(test)]
+            sharing,
+            markers: Vec::new(),
+        })
+    }
+    #[cfg(not(feature = "memory-replica"))]
+    {
+        let mut task = ReplicaTask::spawn(live);
+        task.markers = markers;
+        Some(task)
+    }
 }
 
 pub(crate) fn registry_marker(
@@ -618,7 +660,21 @@ enum Ended {
 }
 
 impl Live {
-    pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
+    #[cfg(any(test, not(feature = "memory-replica")))]
+    pub(crate) async fn run(self, stop: watch::Receiver<bool>) {
+        self.run_rollout(
+            stop,
+            #[cfg(feature = "memory-replica")]
+            None,
+        )
+        .await;
+    }
+
+    pub(super) async fn run_rollout(
+        self,
+        mut stop: watch::Receiver<bool>,
+        #[cfg(feature = "memory-replica")] mut rollout: Option<&mut Legacy>,
+    ) {
         let mut report = Reporter::new(
             #[cfg(feature = "memory-replica")]
             Arc::clone(&self.health),
@@ -644,7 +700,7 @@ impl Live {
                     let result = tokio::select! {
                         biased;
                         never = self.observe_link(link.as_ref(), &mut recorder) => match never {},
-                        result = self.serve(&box_id, link.as_ref(), &mut report, &mut upkeep, &mut stop) => result,
+                        result = self.serve(&box_id, link.as_ref(), &mut report, &mut upkeep, &mut stop, #[cfg(feature = "memory-replica")] rollout.as_deref_mut()) => result,
                     };
                     match result {
                         None => return,
@@ -658,9 +714,25 @@ impl Live {
             if !matches!(refusal, Refusal::NoBox(_)) {
                 attempt = attempt.saturating_add(1);
             }
-            if unless_stopped(&mut stop, tokio::time::sleep(pause))
-                .await
-                .is_none()
+            if unless_stopped(&mut stop, async {
+                #[cfg(feature = "memory-replica")]
+                if let Some(rollout) = rollout.as_deref_mut() {
+                    let retry = Instant::now() + pause;
+                    loop {
+                        rollout.disconnected(&self.health).await;
+                        let due = rollout.management_next();
+                        if due >= retry {
+                            tokio::time::sleep_until(retry).await;
+                            break;
+                        }
+                        tokio::time::sleep_until(due).await;
+                    }
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+            })
+            .await
+            .is_none()
             {
                 return;
             }
@@ -674,6 +746,12 @@ impl Live {
     }
 
     fn observe(&self, recorder: &mut Recorder, state: State) {
+        #[cfg(feature = "memory-replica")]
+        let state = if self.health.draining() && state == State::On {
+            State::ChangingFormat
+        } else {
+            state
+        };
         self.sharing.set(state);
         recorder.observe(&self.db, state);
     }
@@ -732,6 +810,7 @@ impl Live {
 
     /// Run rounds on `link` until the task is told to stop (`None`) or the
     /// link ends, with what refused it.
+    #[allow(clippy::too_many_arguments)]
     async fn serve(
         &self,
         box_id: &str,
@@ -739,6 +818,7 @@ impl Live {
         report: &mut Reporter,
         upkeep: &mut Upkeep,
         stop: &mut watch::Receiver<bool>,
+        #[cfg(feature = "memory-replica")] mut rollout: Option<&mut Legacy>,
     ) -> Option<Refusal> {
         let mut changes = link.changes();
         changes.borrow_and_update();
@@ -748,6 +828,12 @@ impl Live {
                 Err(refusal) => return Some(refusal),
             };
             report.connected();
+            #[cfg(feature = "memory-replica")]
+            let wire = stream.stream.clone();
+            #[cfg(feature = "memory-replica")]
+            if let Some(rollout) = rollout.as_deref_mut() {
+                rollout.connected();
+            }
             let hub = NatsHub::new(stream.stream);
             #[cfg(feature = "memory-replica")]
             let hub = hub.with_health(Arc::clone(&self.health));
@@ -766,6 +852,10 @@ impl Live {
                 upkeep,
                 &mut changes,
                 stop,
+                #[cfg(feature = "memory-replica")]
+                rollout
+                    .as_deref_mut()
+                    .map(|rollout| (rollout, wire.as_ref())),
             );
             // Never wait on an optional sample to finish a round or leave
             // this connection. The sampler has no timer of its own.
@@ -796,6 +886,7 @@ impl Live {
 
     /// Rounds on one connection until it is replaced or closed, or the
     /// task is told to stop.
+    #[allow(clippy::too_many_arguments)]
     async fn rounds(
         &self,
         replica: &Replica,
@@ -804,6 +895,7 @@ impl Live {
         upkeep: &mut Upkeep,
         changes: &mut watch::Receiver<u64>,
         stop: &mut watch::Receiver<bool>,
+        #[cfg(feature = "memory-replica")] mut rollout: Option<(&mut Legacy, &dyn HubStream)>,
     ) -> Ended {
         let ended = |changed: Result<(), watch::error::RecvError>| match changed {
             Ok(()) => Ended::Replaced,
@@ -817,11 +909,49 @@ impl Live {
             upkeep.run(&self.db);
             #[cfg(feature = "memory-replica")]
             self.health.refresh(&self.db);
+            #[cfg(feature = "memory-replica")]
+            let admission = Admission::new(&self.hub_gate, stream.1);
+            #[cfg(feature = "memory-replica")]
+            if let Some((rollout, wire)) = rollout.as_mut() {
+                let begin = tokio::select! {
+                    biased;
+                    () = stopped(stop) => return Ended::Stopped,
+                    changed = changes.changed() => return ended(changed),
+                    begin = async {
+                        rollout.poll(replica, *wire, stream.1, &admission, &self.health).await;
+                        if rollout.next() <= Instant::now() { return false; }
+                        rollout.begin_if_ready(replica, *wire, stream.1, &admission, &self.health).await
+                    } => begin,
+                };
+                if begin {
+                    return Ended::Stopped;
+                }
+                match (self.sharing.get(), rollout.draining()) {
+                    (State::On, true) => self.sharing.set(State::ChangingFormat),
+                    (State::ChangingFormat, false) => self.sharing.set(State::On),
+                    _ => {}
+                }
+                if rollout.next() <= Instant::now() {
+                    continue;
+                }
+            }
+            #[cfg(feature = "memory-replica")]
+            let due = rollout.as_ref().map(|(rollout, _)| rollout.next());
             let outcome = tokio::select! {
                 biased;
                 () = stopped(stop) => return Ended::Stopped,
                 changed = changes.changed() => return ended(changed),
-                outcome = replica.round(&self.hub_gate, stream.1) => outcome,
+                outcome = async {
+                    #[cfg(feature = "memory-replica")]
+                    if let Some((rollout, _)) = rollout.as_ref() {
+                        if rollout.draining() {
+                            if !rollout.has_tail() { return Ok(None); }
+                            return replica.drain_round(&admission).await;
+                        }
+                    }
+                    replica.round(&self.hub_gate, stream.1).await
+                } => outcome,
+                () = rollout_due(#[cfg(feature = "memory-replica")] due) => continue,
             };
             report.round(&outcome);
             // After a failed round only time brings the next one, so a
@@ -853,12 +983,24 @@ impl Live {
                 changed = changes.changed() => return ended(changed),
                 () = self.wake.notified(), if normal_idle => {}
                 () = stream.0.arrival(), if normal_idle => {}
-                () = self.epoch_wake.notified() => {}
+                () = self.epoch_wake.notified() => {
+                    #[cfg(feature = "memory-replica")]
+                    if rollout.as_ref().is_some_and(|(rollout, _)| rollout.draining()) { replica.reset_rereads(); }
+                }
                 () = self.registry_wake.notified() => {}
                 () = tokio::time::sleep(retry.unwrap_or(IDLE)) => {}
+                () = rollout_due(#[cfg(feature = "memory-replica")] due) => {}
             }
         }
     }
+}
+
+async fn rollout_due(#[cfg(feature = "memory-replica")] due: Option<Instant>) {
+    #[cfg(feature = "memory-replica")]
+    if let Some(due) = due {
+        return tokio::time::sleep_until(due).await;
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]

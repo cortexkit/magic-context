@@ -152,6 +152,12 @@ pub trait HubStream: Send + Sync {
     /// the same `STREAM.INFO` response.
     async fn info(&self) -> Result<StreamInfo, Fault>;
 
+    /// Stream info for the rollout. An unanswered request is not absence.
+    #[cfg(feature = "memory-replica")]
+    async fn rollout_info(&self, _name: &str) -> Result<Option<(StreamInfo, u64)>, Fault> {
+        Err(Fault::Failed("stream detection is unavailable".into()))
+    }
+
     /// The message stored at `seq`, by a direct get; `None` when the stream
     /// holds none there.
     async fn get(&self, seq: u64) -> Result<Option<HubMessage>, Fault>;
@@ -599,6 +605,19 @@ impl JetStream {
     }
 }
 
+fn stream_info(info: &jetstream::stream::Info) -> StreamInfo {
+    StreamInfo {
+        created: info.created.to_string(),
+        last_seq: info.state.last_sequence,
+        space: StreamSpace {
+            used_bytes: info.state.bytes,
+            limit_bytes: u64::try_from(info.config.max_bytes)
+                .ok()
+                .and_then(std::num::NonZeroU64::new),
+        },
+    }
+}
+
 #[async_trait]
 impl HubStream for JetStream {
     async fn publish(
@@ -628,17 +647,25 @@ impl HubStream for JetStream {
             .get_stream(STREAM)
             .await
             .map_err(request_fault)?;
-        let info = stream.cached_info();
-        Ok(StreamInfo {
-            created: info.created.to_string(),
-            last_seq: info.state.last_sequence,
-            space: StreamSpace {
-                used_bytes: info.state.bytes,
-                limit_bytes: u64::try_from(info.config.max_bytes)
-                    .ok()
-                    .and_then(std::num::NonZeroU64::new),
-            },
-        })
+        Ok(stream_info(stream.cached_info()))
+    }
+
+    #[cfg(feature = "memory-replica")]
+    async fn rollout_info(&self, name: &str) -> Result<Option<(StreamInfo, u64)>, Fault> {
+        use jetstream::{context::GetStreamErrorKind, ErrorCode};
+        match self.context.get_stream(name).await {
+            Ok(stream) => {
+                let info = stream.cached_info();
+                Ok(Some((stream_info(info), info.state.messages)))
+            }
+            Err(error)
+                if matches!(error.kind(), GetStreamErrorKind::JetStream(reply)
+                if reply.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(request_fault(error)),
+        }
     }
 
     async fn get(&self, seq: u64) -> Result<Option<HubMessage>, Fault> {

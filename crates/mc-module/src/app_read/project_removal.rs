@@ -219,16 +219,20 @@ pub(crate) fn review(
     let (review_id, synced_through, groups) = (|| {
         let mut context = Connection::open_with_flags(&db.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let context = context.transaction()?;
-        let (review_id, through) = context.query_row(
-            "SELECT lower(hex(randomblob(16))), stream_seq FROM replica_state WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    crate::store::read_unsigned(row, 1)?,
-                ))
-            },
-        )?;
+        use mc_db::shared_store::{
+            change_over::{stage, Stage},
+            mailbox_position,
+        };
+        let review_id: String =
+            context.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let through = match stage(&context)? {
+            Stage::Done(_) => mailbox_position(&context)?,
+            Stage::Converting | Stage::Legacy => context.query_row(
+                "SELECT stream_seq FROM replica_state WHERE id = 1",
+                [],
+                |row| crate::store::read_unsigned(row, 0),
+            )?,
+        };
         let mut sessions = store
             .map(|path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY))
             .transpose()?;

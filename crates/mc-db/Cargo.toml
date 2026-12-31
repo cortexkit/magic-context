@@ -8,6 +8,7 @@ publish = false
 [features]
 context-db-timing = ["mc-base/context-db-timing"]
 managed-settings = []
+shared-memories-rollout = []
 test-support = ["dep:tempfile", "mc-base/test-support", "mc-share/test-support", "rusqlite/trace"]
 
 [dependencies]

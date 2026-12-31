@@ -140,6 +140,7 @@ fn measure_shared_memory_projection() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = fresh(&database(&dir))
         .with_project_eligibility(|_, _| Ok(true))
+        .with_write_checkpoint(|_| Ok(()))
         .with_winner_hook(super::super::TableProjection::new("measure".into()));
     store.db.with_connection(|conn| {
         conn.execute_batch("INSERT INTO replica_applying(applying) VALUES (1);
