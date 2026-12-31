@@ -146,7 +146,7 @@ mod tests {
             .unwrap()
         });
         assert_eq!(
-            hub.session(id).replace_head(None, b"head").await,
+            hub.session(id).replace_head(None, b"any bytes").await,
             Err(Unavailable::NoAnswer)
         );
         assert!(transport.head().await.unwrap().is_none());
