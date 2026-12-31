@@ -178,6 +178,33 @@ fn a_missing_part_without_previous_repairs_from_the_surviving_store() {
 }
 
 #[test]
+fn a_fresh_session_reopens_a_restored_part_under_the_same_head() {
+    let (mut hub, mut time, writer, first, second) = two_files();
+    let (file, head) = open_head(&hub, &writer.keys);
+    let image = hub.files.clone();
+    hub.files
+        .parts
+        .remove(&PartName {
+            file: file.clone(),
+            index: 0,
+        })
+        .unwrap();
+
+    let mut reader = Node::new("reader", writer.keys.clone());
+    assert_eq!(reader.step(&mut hub, &mut time), Activity::Progress);
+    assert!(reader.store.state().unwrap().damaged_file);
+    assert!(reader.has(&first));
+    assert!(!reader.has(&second));
+
+    hub.restore_files(image);
+    assert_eq!(reader.step(&mut hub, &mut time), Activity::Retry);
+    assert_eq!(reader.step(&mut hub, &mut time), Activity::Progress);
+    assert!(reader.has(&second));
+    assert!(!reader.store.state().unwrap().damaged_file);
+    assert_eq!(open_head(&hub, &writer.keys), (file, head));
+}
+
+#[test]
 fn expired_mail_uses_a_young_head_without_a_cas_but_not_a_damaged_part() {
     for damage in [false, true] {
         let (mut hub, mut time, mut writer, _, second) = two_files();

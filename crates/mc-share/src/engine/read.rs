@@ -145,7 +145,9 @@ impl Engine {
             let remerged = state.merged.as_ref() != Some(&current.file)
                 || state.merging.is_some()
                 || reset
-                || changed_line;
+                || changed_line
+                // A restored hub can have the same head and a repaired part.
+                || (state.damaged_file && self.view.is_none());
             let remerged = remerged
                 || (!state.damaged_file
                     && (verify_parts || !all_parts_present(hub, &current.file).await?));
