@@ -139,6 +139,18 @@ impl Management {
         }
     }
 
+    async fn watch_during_conversion(
+        &mut self,
+        first_run: i64,
+        health: &Health,
+    ) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep_until(self.next()).await;
+            self.poll(false, false, first_run, health).await;
+            self.retire(false, health).await;
+        }
+    }
+
     fn handle(&mut self, reply: control::Answer, health: &Health) {
         use control::{Answer, State};
         let error = match reply {
@@ -270,7 +282,14 @@ pub(super) async fn run(
         Stage::Done(old) => old,
         Stage::Converting => {
             sharing.set(State::ChangingFormat);
-            let Some(old) = convert(&db, &gate, &health, &mut stop).await else {
+            // Hub status still needs polling if a database retry outlasts
+            // a poll interval. Network work may not delay local conversion.
+            let old = tokio::select! {
+                biased;
+                old = convert(&db, &gate, &health, &mut stop) => old,
+                never = management.watch_during_conversion(first.hub, &health) => match never {},
+            };
+            let Some(old) = old else {
                 return;
             };
             old
