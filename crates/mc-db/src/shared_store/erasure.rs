@@ -104,7 +104,7 @@ fn replace(tx: &Connection, version: Version) -> rusqlite::Result<()> {
     let mut row = before.clone();
     // A row that already had a shared version needs an exportable tombstone
     // even if its body is no longer eligible. Never export a private-only id.
-    row.local(version, before.shared.is_some());
+    row.local(version, records::was_shared(tx, &id)?);
     let (_, counter) = records::state_and_change(tx)?;
     let change = records::write_row(tx, &id, &before, &mut row, counter)?;
     if change != counter {

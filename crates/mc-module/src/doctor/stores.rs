@@ -383,6 +383,9 @@ fn read_context(
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
         stale_local_moves(conn, unix_ms, findings)?;
+        if budget.is_full() {
+            damaged_shared_versions(conn, findings)?;
+        }
         let plans = retire_left_stored(conn, sessions_unknown, findings)?;
         search_rows_without_owner(conn, findings)?;
         return Ok(plans);
@@ -1160,6 +1163,33 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
     )?;
     let sendable = unsent - local_only_outbox_count(conn, SENDABLE)?;
     sharing_queued(findings, sendable);
+    Ok(())
+}
+
+/// Reads every stored version, so only the full check has the time for it.
+/// The page check can't see this damage: the pages around it are sound.
+fn damaged_shared_versions(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    if !mc_db::shared_store::change_over::started(conn)? {
+        return Ok(());
+    }
+    let damaged = mc_db::shared_store::damaged_versions(conn)?;
+    if damaged.is_empty() {
+        return Ok(());
+    }
+    let mut details = vec![count("count", damaged.len() as u64)];
+    details.extend(
+        damaged
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(i, id)| code(&format!("memory_{}_code", i + 1), &table_code(id))),
+    );
+    findings.push(finding(
+        "sharing.damaged_versions",
+        Severity::Warning,
+        "Stored versions of shared memories are damaged. Sharing goes on without them.",
+        details,
+    ));
     Ok(())
 }
 

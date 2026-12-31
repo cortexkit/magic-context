@@ -1229,6 +1229,45 @@ fn unsent_excludes_local_only_project_rows_even_after_joining() {
 }
 
 #[test]
+fn only_the_full_check_names_damaged_versions_of_shared_memories() {
+    use mc_db::shared_store::change_over::{begin, convert, finish, OldStream};
+
+    let f = Fixture::healthy();
+    let conn = f.context();
+    record_project_memory(&conn, "pj-a", "sound");
+    record_project_memory(&conn, "pj-a", "damaged");
+    conn.execute(
+        "UPDATE memories SET global_id = 'store.m' || id, level = 'global', owner_id = 'global'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let path = f.data.join("mc.db");
+    let db = crate::context_db::ContextDb::open(&path).unwrap();
+    let old = OldStream {
+        last_seq: 0,
+        gap: true,
+    };
+    begin(&db, old).unwrap();
+    while !convert(&db, 200).unwrap().finished {}
+    finish(&db).unwrap().unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE shared_rows SET shared_body = x'0000000000000009ffff' WHERE id = 'store.m2'",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    let id = "sharing.damaged_versions";
+    assert!(f.findings().iter().all(|found| found.id().as_str() != id));
+    let full = check_at(f.home.path(), &Budget::new(Mode::Full, Instant::now), NOW);
+    let found = expect(&full, id, Severity::Warning);
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["memory_1_code"], "store.m2");
+}
+
+#[test]
 fn a_never_joined_install_does_not_report_its_captured_outbox() {
     let f = Fixture::healthy();
     let conn = f.context();

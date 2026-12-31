@@ -154,8 +154,15 @@ pub(super) fn retry(store: &SqliteStore, limit: usize) -> Result<usize, Unavaila
                 hook.begin(tx)?;
                 for id in ids {
                     let row = get_row(tx, &id)?;
-                    let winner = row.winner().ok_or(rusqlite::Error::InvalidQuery)?;
-                    notices.extend(project(tx, hook, Some(build), None, winner)?);
+                    if let Some(winner) = row.winner() {
+                        notices.extend(project(tx, hook, Some(build), None, winner)?);
+                    } else {
+                        // It is damaged. Mark it as tried by this build.
+                        tx.prepare_cached(
+                            "UPDATE shared_rows SET undisplayed_build = ?2 WHERE id = ?1",
+                        )?
+                        .execute(params![id, build])?;
+                    }
                     rows += 1;
                     if budget.full(rows) {
                         break;

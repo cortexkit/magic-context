@@ -6,7 +6,7 @@ use std::{
 use mc_share::{
     store::{Credit, RememberedMessage, Row, State},
     wire::Carried,
-    Content, Rank, Version,
+    Content, Rank, Stamp, Version,
 };
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
 use rusqlite::{
@@ -134,40 +134,171 @@ fn credit(credit: &Option<Credit>) -> (Option<i64>, Option<&str>) {
     }
 }
 
-pub(super) fn checked_version(
+/// A stored version, or none when it is damaged. Compression carries a
+/// checksum, so a body that decodes is whole even if the rank beside it isn't.
+/// Every deletion is the same version and needs no body.
+pub(super) fn sound_version(
     r: &rusqlite::Row<'_>,
+    id: &str,
     key: usize,
     body: usize,
 ) -> rusqlite::Result<Option<(Version, usize)>> {
-    if let Some(rank) = r.get::<_, Option<[u8; 64]>>(key)? {
-        let (version, size) = version(blob(r, body)?)?;
-        if version.rank() != Rank::from_sortable(rank) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        Ok(Some((version, size)))
-    } else {
-        Ok(None)
+    if matches!(r.get_ref(key)?, ValueRef::Null) {
+        return Ok(None);
     }
+    match blob(r, body).and_then(version) {
+        Ok(found) if found.0.id() == id => return Ok(Some(found)),
+        Err(rusqlite::Error::SqliteFailure(code, message)) => {
+            return Err(rusqlite::Error::SqliteFailure(code, message));
+        }
+        _ => {}
+    }
+    if stored_rank(r, key) == Some(Rank::DELETED) {
+        return Ok(Some((Version::deleted(id.to_owned()), 0)));
+    }
+    if first_report("damaged version", id) {
+        tracing::warn!(
+            global_id = id,
+            "ck-mc: shared memories: a stored version is damaged; treating it as missing"
+        );
+    }
+    Ok(None)
 }
 
+fn stored_rank(r: &rusqlite::Row<'_>, key: usize) -> Option<Rank> {
+    r.get::<_, [u8; 64]>(key).ok().map(Rank::from_sortable)
+}
+
+/// The ids of damaged versions, for a check that reads all of them.
+pub fn damaged_versions(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT id, shared_rank, shared_body, private_rank, private_body FROM shared_rows",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut damaged = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        for (key, body) in [(1, 2), (3, 4)] {
+            let missing = !matches!(row.get_ref(key)?, ValueRef::Null)
+                && stored_rank(row, key) != Some(Rank::DELETED)
+                && blob(row, body)
+                    .and_then(version)
+                    .map_or(true, |(found, _)| found.id() != id);
+            if missing {
+                damaged.push(id);
+                break;
+            }
+        }
+    }
+    Ok(damaged)
+}
+
+/// The version shown here is damaged: what is still known of it.
+struct Lost {
+    rank: Option<Rank>,
+    private: bool,
+}
+
+const ROW: &str = "SELECT shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed
+         FROM shared_rows WHERE id = ?1";
+
 pub(crate) fn get_row(conn: &Connection, id: &str) -> rusqlite::Result<Row> {
-    load_row(conn, "SELECT shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed
-         FROM shared_rows WHERE id = ?1", id)
+    load_row(conn, ROW, id)
 }
 
 pub(super) fn load_row(conn: &Connection, sql: &str, id: &str) -> rusqlite::Result<Row> {
+    Ok(stored(conn, sql, id)?.0)
+}
+
+fn stored(conn: &Connection, sql: &str, id: &str) -> rusqlite::Result<(Row, Option<Lost>)> {
     Ok(conn
         .prepare_cached(sql)?
         .query_row([id], |r| {
-            Ok(Row {
-                shared: checked_version(r, 0, 1)?.map(|(version, _)| version),
-                credit: read_credit(r, 2, 3)?,
-                private: checked_version(r, 4, 5)?.map(|(version, _)| version),
+            let shared = sound_version(r, id, 0, 1)?.map(|(version, _)| version);
+            let private = sound_version(r, id, 4, 5)?.map(|(version, _)| version);
+            let has = |key: usize| r.get_ref(key).map(|value| value != ValueRef::Null);
+            let lost = if has(4)? {
+                private.is_none().then(|| Lost {
+                    rank: stored_rank(r, 4),
+                    private: true,
+                })
+            } else {
+                (has(0)? && shared.is_none()).then(|| Lost {
+                    rank: stored_rank(r, 0),
+                    private: false,
+                })
+            };
+            let row = Row {
+                // Without the version there is nothing the credit speaks for.
+                credit: if shared.is_some() {
+                    read_credit(r, 2, 3)?
+                } else {
+                    None
+                },
+                shared,
+                private,
                 changed_at: unsigned(r.get(6)?),
-            })
+            };
+            Ok((row, lost))
         })
         .optional()?
         .unwrap_or_default())
+}
+
+/// Whether the hub may hold a version of this row, even if the copy here is
+/// damaged. A deletion then has to reach the other computers.
+pub(crate) fn was_shared(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM shared_rows WHERE id = ?1 AND shared_rank IS NOT NULL)",
+    )?
+    .query_row([id], |r| r.get(0))
+}
+
+/// The row to compare or build on. If the version shown here is damaged, build
+/// one from the tables, which still show it, just below its rank: the whole
+/// one wins wherever it exists, an older one doesn't.
+pub(crate) fn mended_row(conn: &Connection, id: &str, change: &mut u64) -> rusqlite::Result<Row> {
+    let (before, lost) = stored(conn, ROW, id)?;
+    let Some(lost) = lost else {
+        return Ok(before);
+    };
+    // The tables never showed a version this release cannot display.
+    let source: Option<(String, i64)> = conn
+        .prepare_cached(
+            "SELECT i.kind, i.local_id FROM replica_ids i JOIN shared_rows s ON s.id = i.global_id
+              WHERE i.global_id = ?1 AND i.local_id IS NOT NULL
+                AND s.undisplayed_rank IS NOT COALESCE(s.private_rank, s.shared_rank)",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((kind, local)) = source else {
+        return Ok(before);
+    };
+    let fields = match crate::shared_changes::build_body(conn, &kind, local, None) {
+        Err(error) if unreadable(&error) => None,
+        body => body?,
+    };
+    let Some(fields) = fields else {
+        return Ok(before);
+    };
+    let content = Content::Body { fields };
+    let rank = lost.rank.unwrap_or_default();
+    let rank = Rank {
+        last: Stamp::from_packed(rank.last.packed().saturating_sub(1)),
+        tie: super::change_over::digest(&content)?,
+        ..rank
+    };
+    let Some(version) = Version::new(id.to_owned(), rank, content) else {
+        return Ok(before);
+    };
+    let mut row = before.clone();
+    if lost.private {
+        row.local(version, false);
+    } else {
+        row.merge(version, None);
+    }
+    *change = write_row(conn, id, &before, &mut row, *change)?;
+    Ok(row)
 }
 
 pub(crate) fn write_row(
@@ -200,22 +331,36 @@ pub(crate) fn write_row(
         row.private.as_ref().map(freeze).transpose()?, ordered(row.changed_at),
     ])
     };
-    // Both settling a local delete and merging a remote one can replace
-    // compressed text. A tombstone that does not replace a body needs no PRAGMA.
-    let erased = row
+    // A damaged version is missing from `before`, but may hold readable text.
+    let hides_damage = row
         .winner()
         .is_some_and(|winner| winner.content().is_deleted())
-        && [
-            (&before.shared, &row.shared),
-            (&before.private, &row.private),
-        ]
-        .into_iter()
-        .any(|(old, new)| {
-            old != new
-                && old
-                    .as_ref()
-                    .is_some_and(|version| matches!(version.content(), Content::Body { .. }))
-        });
+        && conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM shared_rows WHERE id = ?1
+                    AND ((shared_body IS NOT NULL AND ?2) OR (private_body IS NOT NULL AND ?3)))",
+            )?
+            .query_row(
+                params![id, before.shared.is_none(), before.private.is_none()],
+                |r| r.get::<_, bool>(0),
+            )?;
+    // Both settling a local delete and merging a remote one can replace
+    // compressed text. A tombstone that does not replace a body needs no PRAGMA.
+    let erased = hides_damage
+        || row
+            .winner()
+            .is_some_and(|winner| winner.content().is_deleted())
+            && [
+                (&before.shared, &row.shared),
+                (&before.private, &row.private),
+            ]
+            .into_iter()
+            .any(|(old, new)| {
+                old != new
+                    && old
+                        .as_ref()
+                        .is_some_and(|version| matches!(version.content(), Content::Body { .. }))
+            });
     if erased {
         super::overwriting(conn, write)?;
         super::erasure::invalidate_publication(conn)?;

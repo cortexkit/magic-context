@@ -836,6 +836,7 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | When last seen, memory sharing was paused: the joined computers recorded here don't match those in Fonsos and Projects … | Fonsos and Projects, the part of CortexKit that knows your agents, projects and computers, was probably restored from an older backup. Memories stay on each computer and are not shared until both agree again. | Do not delete anything. Report it with the output of `ck doctor`. |
 | When last seen, memory sharing was paused: Magic Context can't read which computers have joined … | Fonsos and Projects is older than Magic Context needs. | Run `ck upgrade`. |
 | When last seen, chats of retired Fonsos were not being cleaned up … | Magic Context is older than Fonsos and Projects. | Run `ck upgrade`. |
+| Stored versions of shared memories are damaged. Sharing goes on without them. | A disk problem damaged how some memories are kept for your other computers. The memories themselves are still shown here. | Nothing: each is replaced by a whole version from another computer or from the text here. Check the disk with your system's own disk tool. |
 | Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
 
 **When something is wrong with Magic Context,** `ck` and the Alfonso app show one sentence:

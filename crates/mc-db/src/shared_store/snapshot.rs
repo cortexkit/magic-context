@@ -77,18 +77,21 @@ impl<'a> SqliteSnapshot<'a> {
                     self.rows_done = true;
                     break;
                 };
-                let (version, size) =
-                    records::checked_version(row, 1, 2)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                let id: String = row.get(0)?;
+                let Some((version, size)) = records::sound_version(row, &id, 1, 2)? else {
+                    self.row_after = Some(id);
+                    continue;
+                };
                 if self.active
                     && !shared_changes::may_export(&self.tx, &version, self.fleet, row.get(3)?)
                 {
-                    self.row_after = Some(row.get(0)?);
+                    self.row_after = Some(id);
                     continue;
                 }
                 if !part.versions.is_empty() && len + size > TARGET_PART {
                     break;
                 }
-                self.row_after = Some(row.get(0)?);
+                self.row_after = Some(id);
                 part.versions.push(version);
                 len += size;
             }

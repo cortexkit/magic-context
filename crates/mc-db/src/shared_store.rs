@@ -31,6 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use crate::context_db::{ContextDb, WriteBegin, WriteBeginError};
 use crate::shared_changes::{self, BatchBudget, ProjectEligibility, Settled};
 
+pub use self::records::damaged_versions;
 use self::records::{
     carried, get_row, remember_carried, save_state, settle, state_and_change, write_row,
     CARRIED_COLUMNS,
@@ -54,7 +55,7 @@ pub fn settled_body(conn: &Connection, global_id: &str) -> rusqlite::Result<bool
     )?
     .query_row([global_id], |row| {
         Ok(
-            records::checked_version(row, 0, 1)?.is_some_and(|(version, _)| {
+            records::sound_version(row, global_id, 0, 1)?.is_some_and(|(version, _)| {
                 matches!(version.content(), mc_share::Content::Body { .. })
             }),
         )
@@ -731,34 +732,63 @@ impl Store for SqliteStore {
 
 impl SqliteStore {
     fn pending_versions(&self, count: usize) -> Result<Vec<Version>, Unavailable> {
-        self.read(|tx| {
-            if !shared_changes::installed(tx)? {
-                let sql = format!("SELECT shared_rank, shared_body FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id LIMIT ?1");
-                return tx.prepare_cached(&sql)?.query_map([limit(count)], |row| {
-                    records::checked_version(row, 0, 1)?.map(|(version, _)| version).ok_or(rusqlite::Error::InvalidQuery)
-                })?.collect();
+        let (versions, damaged) = self.sound_pending(count)?;
+        if damaged.is_empty() {
+            return Ok(versions);
+        }
+        // Build what can be built from the tables. What can't is passed over
+        // by its rank from now on, like a row that may not leave.
+        self.write(|tx| {
+            let (_, before) = state_and_change(tx)?;
+            let mut change = before;
+            for (id, _) in &damaged {
+                records::mended_row(tx, id, &mut change)?;
             }
-            let sql = format!("SELECT id, shared_rank FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id");
+            if change != before {
+                records::save_change(tx, change)?;
+            }
+            Ok(())
+        })?;
+        self.after_commit()?;
+        self.ineligible.borrow_mut().extend(damaged);
+        self.sound_pending(count).map(|(versions, _)| versions)
+    }
+
+    /// Versions to send, and the damaged ones met on the way with the rank
+    /// they are stored under.
+    fn sound_pending(&self, count: usize) -> Result<(Vec<Version>, Vec<RankedId>), Unavailable> {
+        self.read(|tx| {
+            let policy = shared_changes::installed(tx)?;
+            let sql =
+                format!("SELECT id, shared_rank FROM {PENDING_INDEX} WHERE {PENDING} ORDER BY id");
             let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement.query([])?;
             let mut body = tx.prepare_cached(PENDING_BODY)?;
             let mut ineligible = self.ineligible.borrow_mut();
-            let mut versions = Vec::new();
+            let (mut versions, mut damaged) = (Vec::new(), Vec::new());
             while versions.len() < count {
                 let Some(row) = rows.next()? else { break };
-                let id = row.get_ref(0)?.as_str().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let rank: [u8; 64] = row.get(1)?;
+                let id = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                // A rank of another length is damaged. No sound one is zero.
+                let rank: [u8; 64] = row.get(1).unwrap_or([0; 64]);
                 if ineligible.get(id) == Some(&rank) {
                     continue;
                 }
-                if let Some(version) = self.eligible_pending(tx, &mut body, id)? {
-                    ineligible.remove(id);
-                    versions.push(version);
-                } else {
-                    ineligible.insert(id.to_owned(), rank);
+                match self.eligible_pending(tx, &mut body, id, policy)? {
+                    Pending::Sendable(version) => {
+                        ineligible.remove(id);
+                        versions.push(version);
+                    }
+                    Pending::Held => {
+                        ineligible.insert(id.to_owned(), rank);
+                    }
+                    Pending::Damaged => damaged.push((id.to_owned(), rank)),
                 }
             }
-            Ok(versions)
+            Ok((versions, damaged))
         })
     }
 
@@ -767,17 +797,33 @@ impl SqliteStore {
         conn: &Connection,
         body: &mut rusqlite::Statement<'_>,
         id: &str,
-    ) -> rusqlite::Result<Option<Version>> {
+        policy: bool,
+    ) -> rusqlite::Result<Pending> {
         let (version, received) = body.query_row([id], |r| {
-            let (version, _) =
-                records::checked_version(r, 0, 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
-            Ok((version, r.get(2)?))
+            Ok((records::sound_version(r, id, 0, 1)?, r.get(2)?))
         })?;
+        let Some((version, _)) = version else {
+            return Ok(Pending::Damaged);
+        };
         Ok(
-            shared_changes::may_export(conn, &version, self.fleet.as_deref(), received)
-                .then_some(version),
+            if !policy
+                || shared_changes::may_export(conn, &version, self.fleet.as_deref(), received)
+            {
+                Pending::Sendable(version)
+            } else {
+                Pending::Held
+            },
         )
     }
+}
+
+type RankedId = (String, [u8; 64]);
+
+enum Pending {
+    Sendable(Version),
+    /// It may not leave this computer now.
+    Held,
+    Damaged,
 }
 
 fn seek(column: &str, after: Option<&str>) -> String {

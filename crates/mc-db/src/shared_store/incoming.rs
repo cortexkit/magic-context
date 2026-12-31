@@ -55,9 +55,10 @@ impl Incoming {
             self.versions.sort_by(|a, b| a.id().cmp(b.id()));
         }
         // The wire layer has opened and validated the entire envelope. Read
-        // existing records too, so SQLite corruption in the last row cannot
-        // let the first chunk through. A body with valid wire syntax does
-        // not have to be displayable. Each chunk reads its winners afresh.
+        // existing records too, so a database that can't be read at the last
+        // row cannot let the first chunk through. A body with valid wire
+        // syntax does not have to be displayable, and a damaged version
+        // counts as missing. Each chunk reads its winners afresh.
         store
             .busy
             .read(|| {
@@ -125,7 +126,7 @@ impl Incoming {
                 loop {
                     let start_at = end_at;
                     let id = self.versions[start_at].id();
-                    let before = get_row(tx, id)?;
+                    let before = records::mended_row(tx, id, &mut change)?;
                     let mut row = before.clone();
                     while let Some(version) = self.versions.get(end_at).filter(|v| v.id() == id) {
                         let previous = row.clone();

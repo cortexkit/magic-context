@@ -173,7 +173,7 @@ pub(crate) fn settle_with_policy(
         let notes = read_notes(tx, id)?;
         take_notes(tx, id)?;
         let last = notes.last().ok_or(rusqlite::Error::InvalidQuery)?;
-        let before = records::get_row(tx, id)?;
+        let before = records::mended_row(tx, id, &mut counter)?;
         let previous = before.winner();
         let held = match previous {
             Some(version) => is_undisplayed(tx, version)?,
@@ -212,10 +212,10 @@ pub(crate) fn settle_with_policy(
                 crate::shared_store::change_over::stage(tx)?,
                 crate::shared_store::change_over::Stage::Done(_)
             );
-            let exported = before
-                .shared
-                .as_ref()
-                .is_some_and(|version| done || may_leave(tx, version, fleet));
+            let exported = match &before.shared {
+                Some(version) => done || may_leave(tx, version, fleet),
+                None => done && records::was_shared(tx, id)?,
+            };
             row.local(Version::deleted(id.clone()), exported);
             counter = records::write_row(tx, id, &before, &mut row, counter)?;
             if done && last.change == "delete" {

@@ -42,7 +42,7 @@ pub(super) fn opaque(number: u64, bytes: Vec<u8>) -> RememberedMessage {
 }
 
 #[test]
-fn a_damaged_row_cannot_advance_the_cursor_or_save_earlier_rows() {
+fn an_arrival_replaces_a_damaged_version_and_the_cursor_goes_on() {
     for sql in [
         "UPDATE shared_rows SET shared_rank = ?1 WHERE id = 'z-damaged'",
         "UPDATE shared_rows SET shared_body = CAST(?1 || substr(shared_body, 9) AS BLOB) WHERE id = 'z-damaged'",
@@ -57,10 +57,16 @@ fn a_damaged_row_cannot_advance_the_cursor_or_save_earlier_rows() {
             let value: &[u8] = if sql.contains("SET shared_rank") { &bad_rank } else { &bad_size };
             assert_eq!(conn.execute(sql, [value]).unwrap(), 1);
         });
-        assert_eq!(store.apply(mail(2, "second", vec![version("healthy", 2), version("z-damaged", 2)], None)), Err(Unavailable));
-        assert_eq!(store.state().unwrap().position.number, 1);
-        assert_eq!(store.row_ids(None, 10).unwrap(), ["z-damaged"]);
-        assert!(!store.opened("second").unwrap());
+        let arrived = version("z-damaged", 2);
+        store.apply(mail(2, "second", vec![version("healthy", 2), arrived.clone()], None)).unwrap();
+        assert_eq!(store.state().unwrap().position.number, 2);
+        assert_eq!(store.row_ids(None, 10).unwrap(), ["healthy", "z-damaged"]);
+        assert!(store.opened("second").unwrap());
+        store.db.with_connection(|conn| {
+            assert_eq!(super::super::records::get_row(conn, "z-damaged").unwrap().shared, Some(arrived));
+            let rank: [u8; 64] = conn.query_row("SELECT shared_rank FROM shared_rows WHERE id = 'z-damaged'", [], |r| r.get(0)).unwrap();
+            assert_eq!(rank, version("z-damaged", 2).rank().to_sortable());
+        });
     }
 }
 

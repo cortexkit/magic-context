@@ -517,7 +517,7 @@ pub(super) fn convert_kept(
     Ok(())
 }
 
-fn digest(content: &Content) -> rusqlite::Result<u64> {
+pub(super) fn digest(content: &Content) -> rusqlite::Result<u64> {
     let bytes = serde_jcs::to_vec(content)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let hash = Sha256::digest(bytes);

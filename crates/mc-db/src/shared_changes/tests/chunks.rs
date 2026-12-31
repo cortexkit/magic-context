@@ -214,3 +214,79 @@ fn a_damaged_row_stops_neither_the_other_changes_nor_what_arrives() {
         "This text will be damaged.active"
     );
 }
+
+const DAMAGE: &str =
+    "UPDATE shared_rows SET shared_body = x'0000000000000009ffff' WHERE id = 'damaged'";
+
+#[test]
+fn a_damaged_version_is_built_again_below_the_whole_one() {
+    let mut a = Computer::new("a");
+    a.memory("damaged", "Its stored version will be damaged.");
+    a.memory("sound", "This one is fine.");
+    let whole = a.winner("damaged");
+    let sound = a.winner("sound");
+    a.sql(DAMAGE);
+    let part = a.store.snapshot().unwrap().next_part().unwrap().unwrap();
+    assert_eq!(part.versions, [sound]);
+
+    let pending = a.store.pending(10).unwrap();
+    assert_eq!(pending.len(), 2);
+    let built = pending.iter().find(|v| v.id() == "damaged").unwrap();
+    assert_eq!(fields(built), fields(&whole));
+    assert_eq!(built.rank().agent, whole.rank().agent);
+    assert!(built.rank() < whole.rank());
+
+    // The whole version wins when it comes back, an older one doesn't.
+    let older = Computer::new("older");
+    older.memory("damaged", "What it said a year ago.");
+    older.sql("UPDATE shared_changes SET noted_at = 1770000000000");
+    a.sql(DAMAGE);
+    a.merge([older.winner("damaged")]);
+    assert_eq!(
+        a.value::<String>("SELECT content FROM memories WHERE global_id = 'damaged'"),
+        "Its stored version will be damaged."
+    );
+    a.merge([whole.clone()]);
+    assert_eq!(a.winner("damaged"), whole);
+}
+
+#[test]
+fn an_edit_of_a_memory_with_a_damaged_version_beats_the_whole_one() {
+    let a = Computer::new("a");
+    a.memory("damaged", "Before.");
+    person_importance(&a, 20);
+    let whole = a.winner("damaged");
+    a.sql(DAMAGE);
+    a.night("UPDATE memories SET importance = 55", 7);
+    let edited = a.winner("damaged");
+    assert_eq!(fields(&edited)["importance"], 55);
+    assert_eq!(edited.rank().person, whole.rank().person);
+    assert!(edited.rank() > whole.rank());
+}
+
+#[test]
+fn deleting_a_memory_with_a_damaged_version_still_reaches_the_others() {
+    for for_good in [true, false] {
+        let mut a = Computer::new("a");
+        a.sql(
+            "INSERT INTO shared_change_over(singleton, stage, last_seq, gap, phase, conversion_id)
+             VALUES (1, 'done', 0, 0, 9, 'done')",
+        );
+        a.memory("damaged", "To be deleted.");
+        a.winner("damaged");
+        a.sql(DAMAGE);
+        a.db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM memories", []).unwrap();
+            if for_good {
+                crate::shared_store::erase(&tx, "damaged").unwrap();
+            }
+            tx.commit().unwrap();
+        });
+        a.store.settle_local(200).unwrap();
+        assert_eq!(
+            a.store.pending(10).unwrap(),
+            [Version::deleted("damaged".into())]
+        );
+    }
+}

@@ -2,7 +2,8 @@ use mc_share::store::Unavailable;
 use rusqlite::params;
 
 use super::{
-    display, limit, seek, shared_changes, size, SqliteStore, PENDING, PENDING_BODY, PENDING_INDEX,
+    display, limit, seek, shared_changes, size, Pending, SqliteStore, PENDING, PENDING_BODY,
+    PENDING_INDEX,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,12 +35,17 @@ impl SqliteStore {
             let mut last = None;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
-                let rank: [u8; 64] = row.get(1)?;
+                let rank: [u8; 64] = row.get(1).unwrap_or([0; 64]);
                 if ineligible.get(&id) != Some(&rank) {
-                    if self.eligible_pending(tx, &mut body, &id)?.is_some() {
-                        ineligible.remove(&id);
-                    } else {
-                        ineligible.insert(id.clone(), rank);
+                    match self.eligible_pending(tx, &mut body, &id, true)? {
+                        Pending::Sendable(_) => {
+                            ineligible.remove(&id);
+                        }
+                        Pending::Held => {
+                            ineligible.insert(id.clone(), rank);
+                        }
+                        // The sender mends it when it comes to this row.
+                        Pending::Damaged => {}
                     }
                 }
                 last = Some(id);
