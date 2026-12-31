@@ -310,10 +310,10 @@ async fn personal_upkeep_indexes_held_memories_with_its_own_credential() {
     db.with_connection(|conn| projects::hold(conn, PROJECT))
         .unwrap();
     upkeep::test_support::add_memory(db, PROJECT, "The lakeside library opens at nine.", "active");
-    let (report, _) = module
-        .project_round(db, PROJECT, dir.path().to_str().unwrap(), None)
+    let report = module
+        .memory_round(db, PROJECT, dir.path().to_str().unwrap())
         .await;
-    assert_eq!(report.memories_embedded, 1);
+    assert_eq!(report.embedded, 1);
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
     assert!(matches!(
         budget.try_recv(),
@@ -357,14 +357,14 @@ async fn personal_upkeep_never_indexes_held_memories_at_a_managed_endpoint() {
         .unwrap();
     upkeep::test_support::add_memory(db, PROJECT, "The lakeside library opens at nine.", "active");
     let root = dir.path().to_str().unwrap();
-    let (held, _) = module.project_round(db, PROJECT, root, None).await;
-    assert_eq!(held.memories_embedded, 0);
+    let held = module.memory_round(db, PROJECT, root).await;
+    assert_eq!(held.embedded, 0);
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
 
     let managed = "pj-managed";
     upkeep::test_support::add_memory(db, managed, "The team meeting starts at ten.", "active");
-    let (ordinary, _) = module.project_round(db, managed, root, None).await;
-    assert_eq!(ordinary.memories_embedded, 1);
+    let ordinary = module.memory_round(db, managed, root).await;
+    assert_eq!(ordinary.embedded, 1);
     assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
 }
 
@@ -713,4 +713,64 @@ async fn shutdown_cancels_both_the_catch_up_pause_and_a_live_batch() {
         }
     })
     .await;
+}
+
+/// A round over two projects embeds the memories of both before the chats of
+/// the first, workspace memories before all of them, and begins with the
+/// project where somebody works now.
+#[tokio::test(start_paused = true)]
+async fn a_full_round_embeds_every_projects_memories_before_the_first_chat() {
+    let f = Fixture::local(false);
+    f.add("workspace", "team", 1);
+    for (project, chat) in [("dir:a", "chat-a"), ("dir:b", "chat-b")] {
+        f.add("project", project, 1);
+        f.setup(project, chat);
+        f.db.with_connection(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state(id, watermark_rowid, completed) VALUES (1, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO compartments(session_id, harness, sequence, start_message, end_message, title, p1, content, created_at)
+                 VALUES (?1, 'mock', 1, 1, 3, ?1, 'summary', 'summary', 1)",
+                [chat],
+            )
+            .unwrap();
+        });
+    }
+    let order = |first: &str| {
+        let mut active = f.module.inner.active_projects.lock().unwrap();
+        for (id, (_, seen)) in active.iter_mut() {
+            *seen = now_ms() - i64::from(id != first) * 60_000;
+        }
+    };
+    order("dir:b");
+    let reports = f.module.run_upkeep().await;
+    let texts: Vec<String> = f
+        .engine
+        .fake
+        .params("embed.batch")
+        .iter()
+        .flat_map(|params| params["items"].as_array().unwrap().clone())
+        .map(|item| item["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "team fact 0",
+            "dir:b fact 0",
+            "dir:a fact 0",
+            "chat-b\nsummary",
+            "chat-a\nsummary",
+        ]
+    );
+    // Both passes are in the one report of each project.
+    for (id, report) in reports {
+        assert_eq!(
+            (report.memories_embedded, report.chunk_summaries_embedded),
+            (1, 1),
+            "{id}"
+        );
+    }
 }

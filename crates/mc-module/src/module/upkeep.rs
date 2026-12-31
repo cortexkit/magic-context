@@ -104,8 +104,9 @@ impl ProjectRound {
 }
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
-    /// One upkeep round: the workspace and agent memories, then each project with a Setup
-    /// or notice in the last hour. Returns only the project reports.
+    /// One upkeep round: the workspace and agent memories, then the memories of
+    /// each project with a Setup or notice in the last hour, then their chats
+    /// and commits. Returns only the project reports.
     pub async fn run_upkeep(&self) -> Vec<(String, Report)> {
         self.full_vector_and_git_round()
             .await
@@ -152,16 +153,28 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // These projects already have a seat in this round. A Setup
             // after the snapshot remains pending for the vector-only round.
             wakes.pending.retain(|id| !active.contains_key(id));
+            // Where somebody works now comes first: on a computer that embeds
+            // slowly the last project waits long.
             let mut projects: Vec<_> = active
                 .iter()
-                .map(|(id, (root, _))| (id.clone(), root.clone()))
+                .map(|(id, (root, seen))| (std::cmp::Reverse(*seen), id.clone(), root.clone()))
                 .collect();
             projects.sort();
             projects
+                .into_iter()
+                .map(|(_, id, root)| (id, root))
+                .collect()
         };
+        // Finding a memory by meaning is worth more than finding an old chat,
+        // so no project's memories wait for another one's history.
+        let mut memories = Vec::new();
+        for (id, root) in &projects {
+            memories.push(self.memory_round(&db, id, root).await);
+        }
         let mut reports = Vec::new();
-        for (id, root) in projects {
-            let (report, local) = self.project_round(&db, &id, &root, None).await;
+        for ((id, root), memories) in projects.into_iter().zip(memories) {
+            let (mut report, local) = self.project_round(&db, &id, &root, None).await;
+            report.count_memories(&memories);
             if report != Report::default() {
                 tracing::info!(project = %id, ?report, "ck-mc: upkeep finished for a project");
             }
@@ -174,13 +187,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
     }
 
-    async fn project_round(
-        &self,
-        db: &ContextDb,
-        id: &str,
-        root: &str,
-        work: Option<VectorWork>,
-    ) -> (Report, bool) {
+    /// What the project's upkeep does now, and whether it is a personal one.
+    fn project_plan(&self, db: &ContextDb, id: &str, root: &str) -> (upkeep::Plan, bool) {
         // Upkeep reads no per-model setting, so no model is named.
         let held = db
             .with_connection(|conn| crate::personal::projects::held(conn, id))
@@ -193,7 +201,24 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .config
                 .resolve_for_project(Some(root), Some(id), "", 0)
         };
-        let plan = upkeep::Plan::from_settings(&settings);
+        (upkeep::Plan::from_settings(&settings), personal)
+    }
+
+    async fn memory_round(&self, db: &ContextDb, id: &str, root: &str) -> MemoryReport {
+        let (plan, _) = self.project_plan(db, id, root);
+        upkeep::run_project_memories(db, id, &plan).await
+    }
+
+    /// The project's vectors `work` names, or without it, its history: the
+    /// chats' vectors and the commits.
+    async fn project_round(
+        &self,
+        db: &ContextDb,
+        id: &str,
+        root: &str,
+        work: Option<VectorWork>,
+    ) -> (Report, bool) {
+        let (plan, personal) = self.project_plan(db, id, root);
         let local = upkeep::is_local_engine(plan.embedding.as_ref());
         // Only sessions registered in this process belong to this upkeep
         // scope. After a restart their persisted summaries wait until the
@@ -221,7 +246,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         let report = match work {
             None => {
-                upkeep::run_project_scoped(db, id, Path::new(root), &plan, &now_ms, &owned).await
+                upkeep::run_project_history(db, id, Path::new(root), &plan, &now_ms, &owned).await
             }
             Some(work) => upkeep::run_project_vectors(db, id, &plan, &now_ms, &owned, work).await,
         };

@@ -140,14 +140,25 @@ pub fn row_dump(db: &ContextDb, id: i64) -> Vec<String> {
     })
 }
 
-pub fn cursor(db: &ContextDb, project: &str) -> Option<i64> {
-    db.with_connection(|conn| {
+/// The stretches of summary ids the project's stored position counts as looked
+/// at, the highest first; none without a position.
+pub fn looked(db: &ContextDb, project: &str) -> Vec<(i64, i64)> {
+    let value: Option<String> = db.with_connection(|conn| {
         conn.query_row(
-            "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",
-            [format!("ck_mc_chunk_cursor:{project}")],
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [format!("ck_mc_chunk_cursor:newest:{project}")],
             |r| r.get(0),
         )
         .optional()
         .unwrap()
+    });
+    value.map_or_else(Vec::new, |value| {
+        let value: serde_json::Value = serde_json::from_str(&value).unwrap();
+        serde_json::from_value(value["looked"].clone()).unwrap()
     })
+}
+
+/// Forget what the rounds of this project keep in memory, as a restart does.
+pub fn restart(db: &ContextDb, project: &str, provider: &Provider) {
+    super::ROUNDS.set(db, project, &provider.chunk_model_id(), None);
 }

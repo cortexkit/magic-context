@@ -143,6 +143,13 @@ pub struct Report {
     pub sweep: Option<Sweep>,
 }
 
+impl Report {
+    pub fn count_memories(&mut self, memories: &MemoryReport) {
+        self.memories_embedded = memories.embedded;
+        self.memory_backlog = memories.backlog();
+    }
+}
+
 /// The vector lanes to run for a project, independently of its git sweep.
 #[derive(Clone, Copy, Default)]
 pub struct VectorWork {
@@ -210,9 +217,40 @@ pub async fn run_project(
     run_project_scoped(db, project, root, plan, clock, &Vec::new).await
 }
 
-/// `owned` is read again inside every chunk write transaction, so a session
-/// moved to another project while the provider ran cannot leave misfiled rows.
+/// A project's memories, and then its [`run_project_history`].
 pub async fn run_project_scoped(
+    db: &ContextDb,
+    project: &str,
+    root: &Path,
+    plan: &Plan,
+    clock: &(impl Fn() -> i64 + Sync),
+    owned: &(impl Fn() -> Vec<(String, String)> + Sync),
+) -> Report {
+    let memories = run_project_memories(db, project, plan).await;
+    let mut report = run_project_history(db, project, root, plan, clock, owned).await;
+    report.count_memories(&memories);
+    report
+}
+
+/// Embed the project's memories. They are few beside the chats and commits
+/// and say the most, so a round over several projects does this for all of
+/// them before the first one's history.
+pub async fn run_project_memories(db: &ContextDb, project: &str, plan: &Plan) -> MemoryReport {
+    let Some(provider) = plan.embedding.as_ref().filter(|_| plan.memory) else {
+        return MemoryReport::default();
+    };
+    if !provider.prepare().await {
+        return MemoryReport::default();
+    }
+    let memories = embed_memories(db, Some(project), provider).await;
+    memories.log_budget(project);
+    memories
+}
+
+/// Embed the project's chats, then sweep its commits. `owned` is read again
+/// inside every chunk write transaction, so a session moved to another
+/// project while the provider ran cannot leave misfiled rows.
+pub async fn run_project_history(
     db: &ContextDb,
     project: &str,
     root: &Path,
@@ -228,12 +266,10 @@ pub async fn run_project_scoped(
         Some(provider) if provider.prepare().await => Some(provider),
         _ => None,
     };
-    let mut report = match embedding {
-        Some(provider) => {
-            project_vectors(db, project, provider, plan.memory, clock, owned, None).await
-        }
-        None => Report::default(),
-    };
+    let mut report = Report::default();
+    if let Some(provider) = embedding {
+        embed_chunks(db, project, provider, clock, owned, &mut report).await;
+    }
     if let Some(git) = plan.git.filter(|_| !missing_root(project, root)) {
         report.sweep = Some(sweep_commits(db, project, root, git, embedding, clock).await);
     }
@@ -249,42 +285,34 @@ pub async fn run_project_vectors(
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
     work: VectorWork,
 ) -> Report {
-    match &plan.embedding {
-        Some(provider) if is_local_engine(Some(provider)) && provider.prepare().await => {
-            project_vectors(db, project, provider, plan.memory, clock, owned, Some(work)).await
-        }
-        _ => Report::default(),
+    let mut report = Report::default();
+    let provider = match &plan.embedding {
+        Some(provider) if is_local_engine(Some(provider)) && provider.prepare().await => provider,
+        _ => return report,
+    };
+    if plan.memory && work.memories {
+        report.count_memories(&embed_memories(db, Some(project), provider).await);
     }
+    if work.chunks {
+        embed_chunks(db, project, provider, clock, owned, &mut report).await;
+    }
+    report
 }
 
-async fn project_vectors(
+async fn embed_chunks(
     db: &ContextDb,
     project: &str,
     provider: &Provider,
-    memory: bool,
     clock: &(impl Fn() -> i64 + Sync),
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
-    work: Option<VectorWork>,
-) -> Report {
-    let mut report = Report::default();
-    let lanes = work.unwrap_or(VectorWork::ALL);
-    if memory && lanes.memories {
-        let memories = embed_memories(db, Some(project), provider).await;
-        if work.is_none() {
-            memories.log_budget(project);
-        }
-        report.memories_embedded = memories.embedded;
-        report.memory_backlog = memories.backlog();
+    report: &mut Report,
+) {
+    if let Some(chunks) = chunks::embed(db, project, provider, clock, owned).await {
+        report.chunks_embedded = chunks.windows;
+        report.chunk_summaries_embedded = chunks.summaries;
+        report.chunk_stop = Some(chunks.stop);
+        report.chunk_backlog = chunks.backlog;
     }
-    if lanes.chunks {
-        if let Some(chunks) = chunks::embed(db, project, provider, clock, owned).await {
-            report.chunks_embedded = chunks.windows;
-            report.chunk_summaries_embedded = chunks.summaries;
-            report.chunk_stop = Some(chunks.stop);
-            report.chunk_backlog = chunks.backlog;
-        }
-    }
-    report
 }
 
 pub mod chunks;

@@ -409,6 +409,83 @@ async fn a_batch_of_refused_texts_is_a_refusal_and_not_a_failure() {
     );
 }
 
+/// Stores a summary whose messages make many windows.
+fn long_summary(db: &ContextDb, session: &str, sentences: usize) {
+    upkeep::chunks::test_support::compartment(db, session, "What the long chat was about.");
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO message_history_fts(session_id, message_ordinal, message_id, role, content)
+             VALUES (?1, 1, 'm1', 'user', ?2)",
+            [session, &(0..sentences)
+                    .map(|index| format!("Detail {index} of the store. "))
+                    .collect::<String>()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_fts_rowid_map(session_id, message_ordinal, fts_rowid) VALUES (?1, 1, ?2)",
+            rusqlite::params![session, conn.last_insert_rowid()],
+        )
+        .unwrap();
+    });
+}
+
+/// Each round has time for one group of the summary's windows. What a round
+/// made is kept, the next one goes on with the same summary, and no window is
+/// sent twice.
+#[tokio::test(start_paused = true)]
+async fn a_long_summary_is_embedded_over_several_rounds_without_repeating_a_window() {
+    let (_dir, db) = database();
+    upkeep::chunks::test_support::compartment(&db, "older", "An older chat.");
+    long_summary(&db, "long", 1_500);
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[100; 40]);
+    let owned = || {
+        ["older", "long"]
+            .map(|chat| ("opencode".into(), chat.into()))
+            .to_vec()
+    };
+    let mut summaries = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        let report = upkeep::run_project_scoped(
+            &db,
+            "pj",
+            Path::new("."),
+            &plan(provider.clone()),
+            &|| 1,
+            &owned,
+        )
+        .await;
+        // One group past the 90 seconds a round has at most.
+        assert!(start.elapsed() <= Duration::from_secs(90 + 120));
+        summaries.push(report.chunk_summaries_embedded);
+        if !report.chunk_backlog {
+            break;
+        }
+        assert!(report.chunks_embedded > 0, "each round gets further");
+    }
+    assert!(summaries.len() > 2, "{summaries:?}");
+    assert_eq!(summaries.iter().sum::<usize>(), 2, "{summaries:?}");
+    let sent: Vec<String> = fake
+        .params("embed.batch")
+        .iter()
+        .flat_map(|params| params["items"].as_array().unwrap().clone())
+        .map(|item| item["text"].as_str().unwrap().to_owned())
+        .collect();
+    let distinct: std::collections::BTreeSet<_> = sent.iter().collect();
+    assert_eq!(distinct.len(), sent.len(), "a window was sent twice");
+    assert_eq!(sent.last().unwrap(), "History\nAn older chat.");
+    let stored: i64 = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT count(*) FROM compartment_chunk_embeddings",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(stored, sent.len() as i64);
+}
+
 /// 5,000 memories on a slow processor: the round ends one group after its
 /// minute, with everything saved that was made.
 #[tokio::test(start_paused = true)]

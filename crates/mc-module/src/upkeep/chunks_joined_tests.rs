@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::context_db::ContextDb;
 use crate::upkeep::chunks::test_support::{
-    compartment, cursor, database, drain_for_test, embed_for_test, endpoint, row_dump, CURSOR_STEP,
+    compartment, database, drain_for_test, embed_for_test, endpoint, looked, row_dump, CURSOR_STEP,
 };
 use crate::upkeep::{run_project_scoped, ChunkStop, Plan};
 
@@ -18,7 +18,8 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
                 .map(|i| ("opencode".into(), format!("managed-{i}")))
                 .collect()
         };
-        let last = (0..current_count)
+        let next = compartment(&db, "managed-0", "An old summary the round leaves.");
+        let ids: Vec<i64> = (1..=current_count)
             .map(|i| {
                 compartment(
                     &db,
@@ -26,13 +27,8 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
                     &format!("Indexed summary {i}."),
                 )
             })
-            .last()
-            .unwrap();
-        let next = compartment(
-            &db,
-            &format!("managed-{current_count}"),
-            "A new summary after the cursor.",
-        );
+            .collect();
+        let done = [(ids[0], ids[current_count - 1])];
         let report = drain_for_test(
             &db,
             "project",
@@ -46,18 +42,18 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
         .unwrap();
         assert_eq!(report.summaries, current_count);
         assert_eq!(report.stop, ChunkStop::Budget);
-        assert_eq!(cursor(&db, "project"), Some(last));
+        assert_eq!(looked(&db, "project"), done);
         assert_eq!(inputs.lock().unwrap().len(), current_count);
         inputs.lock().unwrap().clear();
 
         crate::legacy_projects::joins::apply_project_join_for_test(&db, "project", "pj-joined");
         if keep_cursor {
-            assert_eq!(cursor(&db, "pj-joined"), Some(last));
-            assert_eq!(cursor(&db, "project"), None);
+            assert_eq!(looked(&db, "pj-joined"), done);
+            assert_eq!(looked(&db, "project"), []);
         } else {
             db.with_connection(|conn| {
                 conn.execute(
-                    "DELETE FROM schema_migrations_meta WHERE key = 'ck_mc_chunk_cursor:pj-joined'",
+                    "DELETE FROM schema_migrations_meta WHERE key = 'ck_mc_chunk_cursor:newest:pj-joined'",
                     [],
                 )
             })
@@ -67,31 +63,44 @@ async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows()
             .await
             .unwrap();
         let requests = inputs.lock().unwrap();
-        assert_eq!(cursor(&db, "pj-joined"), Some(next));
+        assert_eq!(looked(&db, "pj-joined"), [(0, ids[current_count - 1])]);
+        assert_eq!(row_dump(&db, next).len(), 1);
         assert_eq!(report.summaries, 1);
         assert_eq!(report.stop, ChunkStop::Done);
         assert_eq!(
             *requests,
-            [vec!["History\nA new summary after the cursor.".to_owned()]]
+            [vec!["History\nAn old summary the round leaves.".to_owned()]]
         );
     }
 }
 
+/// With a position on both sides, the joined project looks again at whatever
+/// one of the two has not looked at.
 #[test]
-fn fleet_join_keeps_the_earlier_chunk_cursor_when_both_projects_have_one() {
-    for (old, new) in [("9", "20"), ("20", "9")] {
+fn fleet_join_keeps_what_both_chunk_positions_have_looked_at() {
+    let position = |looked: &str| format!(r#"{{"model":"m","looked":{looked},"chats":[]}}"#);
+    for (old, new) in [("[[9,30]]", "[[20,40]]"), ("[[20,40]]", "[[9,30]]")] {
         let (_dir, db) = database();
         db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO schema_migrations_meta(key, value)
-             VALUES ('ck_mc_chunk_cursor:project', ?1), ('ck_mc_chunk_cursor:pj-joined', ?2)",
-                [old, new],
+             VALUES ('ck_mc_chunk_cursor:newest:project', ?1), ('ck_mc_chunk_cursor:newest:pj-joined', ?2),
+                    ('ck_mc_chunk_cursor:project', '30')",
+                [position(old), position(new)],
             )
         })
         .unwrap();
         crate::legacy_projects::joins::apply_project_join_for_test(&db, "project", "pj-joined");
-        assert_eq!(cursor(&db, "pj-joined"), Some(9));
-        assert_eq!(cursor(&db, "project"), None);
+        assert_eq!(looked(&db, "pj-joined"), [(20, 30)]);
+        let left: i64 = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE 'ck_mc_chunk_cursor:%project'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(left, 0, "nothing is left under the old name");
     }
 }
 

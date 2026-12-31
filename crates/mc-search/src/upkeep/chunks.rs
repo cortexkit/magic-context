@@ -7,6 +7,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use tokio::time::Instant;
 
+mod position;
+pub use position::move_chunk_cursor;
+use position::Position;
+
 /// How many summaries a round reads before it stores its position again.
 const CURSOR_STEP: usize = 64;
 const VECTOR_BATCH: usize = 16;
@@ -22,32 +26,11 @@ const CHUNK_BUDGET: Budget = Budget {
     time: Duration::from_secs(90),
 };
 
-fn cursor_key(project: &str) -> String {
-    format!("ck_mc_chunk_cursor:{project}")
-}
-
-/// Move the scan position after the project's chunk rows have reached the
-/// target. The lower position keeps work between the two cursors in the next
-/// sweep; rechecking a chunk with matching hashes does not re-embed it.
-pub fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
-    let from = cursor_key(from);
-    let to = cursor_key(to);
-    if conn.execute(
-        "INSERT INTO schema_migrations_meta(key, value)
-         SELECT ?2, value FROM schema_migrations_meta WHERE key = ?1
-         ON CONFLICT(key) DO UPDATE SET value = MIN(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
-        params![from, to],
-    )? != 0 {
-        conn.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [&from])?;
-    }
-    Ok(())
-}
-
-/// How long the summaries behind the position are left alone once a lap over
+/// How long the summaries already looked at are left alone once a lap over
 /// all of them ended. A lap reads the record of every message they cover, so a
 /// project with a long history would keep a computer busy with laps that find
-/// nothing. The price: vectors that go out of date behind the position wait
-/// this long. Search still finds such a summary by its words.
+/// nothing. The price: vectors that go out of date after their summary was
+/// looked at wait this long. Search still finds such a summary by its words.
 const FULL_LAP_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// What the rounds of one project and model leave for the next one. It lives
@@ -64,20 +47,17 @@ struct Rounds {
     /// their vectors: their messages were not indexed yet, or the endpoint gave
     /// nothing for them. Every round tries them again.
     open: BTreeSet<i64>,
-    /// The last of them a round tried. The next one starts behind it, so the
+    /// The last of them a round tried. The next one goes on below it, so the
     /// first ones can't use up every round.
-    open_at: i64,
-    /// The lap going on, once one started at the first summary.
-    lap: Option<Lap>,
-    /// The last lap that reached the end.
-    lapped: Option<Lap>,
-}
-
-#[derive(Clone)]
-struct Lap {
-    started_at: i64,
-    /// The chats whose summaries it went through.
-    chats: BTreeSet<(String, String)>,
+    open_at: Option<i64>,
+    /// Summaries to look at in their place among the others, although the
+    /// position lies behind them: those of a chat that was opened during or
+    /// after the lap, and one whose vectors a round's end cut short.
+    late: BTreeSet<i64>,
+    /// When the lap going on started, once one started at the newest summary.
+    lap: Option<i64>,
+    /// When the last lap that reached the end started.
+    lapped: Option<i64>,
 }
 
 static ROUNDS: LazyLock<Resume<Rounds>> = LazyLock::new(Resume::default);
@@ -297,28 +277,44 @@ pub(super) async fn embed(
     .await
 }
 
-/// The ids behind `after` of these chats' summaries, in order. Each chat is
-/// read on its own through its index, so the scan costs what the project's
+/// The ids of these chats' summaries between two others, in order. Each chat
+/// is read on its own through its index, so the scan costs what the project's
 /// chats hold rather than what the store holds, and other callers get the
 /// shared connection in between.
-fn summaries_after(
+fn summaries_between(
     db: &ContextDb,
     scope: &[(String, String)],
-    after: i64,
-) -> rusqlite::Result<Vec<i64>> {
+    (above, below): (i64, i64),
+) -> rusqlite::Result<BTreeSet<i64>> {
     let mut ids = BTreeSet::new();
     for (harness, session) in scope {
         db.with_connection(|conn| -> rusqlite::Result<()> {
             let mut statement = conn.prepare_cached(
-                "SELECT id FROM compartments WHERE session_id = ?1 AND harness = ?2 AND id > ?3",
+                "SELECT id FROM compartments
+                 WHERE session_id = ?1 AND harness = ?2 AND id > ?3 AND id < ?4",
             )?;
-            for id in statement.query_map(params![session, harness, after], |row| row.get(0))? {
+            let rows =
+                statement.query_map(params![session, harness, above, below], |row| row.get(0))?;
+            for id in rows {
                 ids.insert(id?);
             }
             Ok(())
         })?;
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids)
+}
+
+/// The summaries of these chats that the position has not looked at.
+fn not_looked_at(
+    db: &ContextDb,
+    scope: &[(String, String)],
+    position: &Position,
+) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut ids = BTreeSet::new();
+    for gap in position.gaps() {
+        ids.append(&mut summaries_between(db, scope, gap)?);
+    }
+    Ok(ids)
 }
 
 async fn drain(
@@ -335,16 +331,9 @@ async fn drain(
     if scope.is_empty() {
         return None;
     }
-    let cursor_key = cursor_key(project);
-    let cursor = db.with_connection(|conn| {
-        conn.query_row(
-            "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",
-            [&cursor_key],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-    });
-    let Ok(cursor) = cursor else {
+    let model = provider.chunk_model_id();
+    let stored = db.with_connection(|conn| Position::read(conn, project, &model));
+    let Ok(mut position) = stored else {
         return Some(DrainReport {
             windows: 0,
             summaries: 0,
@@ -352,48 +341,42 @@ async fn drain(
             backlog: false,
         });
     };
-    let model = provider.chunk_model_id();
+    let mut stored = position.clone();
+    let mut store = |position: &Position| {
+        if stored != *position {
+            stored = position.clone();
+            let _ = db.with_connection(|conn| position.store(conn, project, &model));
+        }
+    };
     let mut rounds = ROUNDS.get(db, project, &model).unwrap_or_default();
-    let mut last_id = cursor.unwrap_or(0);
     let started_at = clock();
-    let mut allow_wrap = last_id != 0;
-    let mut open = Vec::new().into_iter();
-    if let Some(lap) = rounds
+    let resting = rounds
         .lapped
-        .as_mut()
-        .filter(|lap| (0..FULL_LAP_MS).contains(&(started_at - lap.started_at)))
-    {
-        allow_wrap = false;
-        // A chat opened since the lap can have summaries behind the position
-        // that it never saw.
-        let new: Vec<_> = scope
-            .iter()
-            .filter(|chat| !lap.chats.contains(*chat))
-            .cloned()
-            .collect();
+        .is_some_and(|lap| (0..FULL_LAP_MS).contains(&(started_at - lap)));
+    // A chat opened since the lap started can have summaries behind the
+    // position that nothing has looked at.
+    if !position.is_new() {
+        let mut joined = position.clone();
+        let new = joined.join(&scope);
         if !new.is_empty() {
-            if let Ok(ids) = summaries_after(db, &new, 0) {
+            if let Ok(ids) = summaries_between(db, &new, (0, i64::MAX)) {
                 rounds
-                    .open
-                    .extend(ids.into_iter().filter(|id| *id <= last_id));
-                lap.chats.extend(new);
+                    .late
+                    .extend(ids.into_iter().filter(|id| position.contains(*id)));
+                position = joined;
             }
         }
-        let (before, behind): (Vec<i64>, Vec<i64>) =
-            rounds.open.iter().partition(|id| **id <= rounds.open_at);
-        open = [behind, before].concat().into_iter();
     }
-    let mut stored_cursor = last_id;
-    let mut store_cursor = |last_id: i64| {
-        if stored_cursor == last_id {
-            return;
-        }
-        stored_cursor = last_id;
-        let _ = db.with_connection(|conn| conn.execute(
-            "INSERT INTO schema_migrations_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![cursor_key, last_id.to_string()],
-        ));
-    };
+    let mut open = Vec::new().into_iter();
+    if resting {
+        let (below, others): (Vec<i64>, Vec<i64>) = rounds
+            .open
+            .iter()
+            .rev()
+            .partition(|id| rounds.open_at.is_some_and(|at| **id < at));
+        open = [below, others].concat().into_iter();
+    }
+    let mut allow_wrap = !resting && !position.is_new();
     let mut candidates = Vec::new().into_iter();
     let mut at_end = false;
     let (mut attempted, mut saved, mut summaries, mut read) = (0, 0, 0, 0_usize);
@@ -407,44 +390,42 @@ async fn drain(
             break ChunkStop::Deadline;
         }
         // Move on even past a summary that is up to date or whose messages
-        // are not all in the search index yet, so an old one that waits for
-        // the indexer can't hold up newer summaries or later repairs.
+        // are not all in the search index yet, so one that waits for the
+        // indexer can't hold up the others or later repairs.
         let id = if let Some(id) = candidates.next() {
-            last_id = id;
+            position.look(id);
+            rounds.late.remove(&id);
             id
         } else if at_end {
             // The open ones lie behind the position and don't move it.
             let Some(id) = open.next() else {
                 break ChunkStop::Done;
             };
-            rounds.open_at = id;
+            rounds.open_at = Some(id);
             id
         } else {
-            let mut after = last_id;
-            let mut page = summaries_after(db, &scope, after);
-            // Wrap only at the start of a round, never back into work from
-            // this round. The persisted cursor is also used by project joins.
-            if allow_wrap && matches!(&page, Ok(ids) if ids.is_empty()) {
-                after = 0;
-                page = summaries_after(db, &scope, after);
+            let mut page = not_looked_at(db, &scope, &position);
+            // A new lap starts only at the start of a round, never back into
+            // work from this round.
+            if allow_wrap && rounds.late.is_empty() && matches!(&page, Ok(ids) if ids.is_empty()) {
+                position.start(&scope);
+                page = not_looked_at(db, &scope, &position);
             }
             allow_wrap = false;
-            let Ok(page) = page else {
+            let Ok(mut page) = page else {
                 break ChunkStop::StoreError;
             };
-            if after == 0 {
+            if position.is_new() {
                 // The page holds every summary of the project's chats.
-                rounds
-                    .up_to_date
-                    .retain(|id, _| page.binary_search(id).is_ok());
-                rounds.open.retain(|id| page.binary_search(id).is_ok());
-                rounds.lap = Some(Lap {
-                    started_at,
-                    chats: scope.iter().cloned().collect(),
-                });
+                position.start(&scope);
+                rounds.up_to_date.retain(|id, _| page.contains(id));
+                rounds.open.retain(|id| page.contains(id));
+                rounds.late.clear();
+                rounds.lap = Some(started_at);
             }
+            page.extend(&rounds.late);
             at_end = page.is_empty();
-            candidates = page.into_iter();
+            candidates = page.into_iter().rev().collect::<Vec<_>>().into_iter();
             continue;
         };
         // Until it is found up to date or its vectors are saved.
@@ -479,7 +460,7 @@ async fn drain(
         // summaries behind the last one again.
         read += 1;
         if read.is_multiple_of(CURSOR_STEP) {
-            store_cursor(last_id);
+            store(&position);
         }
         let raw = chunk_embedding::canonical_text(&snapshot.rows);
         let limit = provider.chunk_max_input_tokens();
@@ -535,38 +516,69 @@ async fn drain(
             attempted += usize::from(!send.is_empty());
             // The request can take long, and a summary that keeps failing
             // must not be the first one again after a restart.
-            store_cursor(last_id);
-            let mut vectors = Vec::new();
+            store(&position);
+            let mut vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(missing.len());
+            let mut end = None;
             for batch in send.chunks(VECTOR_BATCH) {
                 if now() >= deadline {
-                    interrupted = !at_end;
-                    break 'scan ChunkStop::Deadline;
+                    end = Some(ChunkStop::Deadline);
+                    break;
                 }
                 if !owned().contains(&(snapshot.harness.clone(), snapshot.session.clone())) {
                     continue 'scan;
                 }
                 let texts = batch.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
-                let answer = match provider.try_embed_documents(&texts).await {
-                    Ok(answer) => answer,
+                match provider.embed_documents_until(&texts, deadline).await {
+                    Ok(answer) => {
+                        refused = 0;
+                        let whole = answer.iter().all(Option::is_some);
+                        vectors.extend(answer);
+                        if !whole {
+                            // A missing window is not a refusal. This summary
+                            // stays open, and later ones get a chance this
+                            // round, unless the time for it is what ran out.
+                            end = (now() >= deadline).then_some(ChunkStop::Deadline);
+                            break;
+                        }
+                    }
                     // The endpoint refuses what this summary carries, such as
                     // a window over its input limit. Others may pass.
                     Err(DocumentsFailure::Refused) if refused + 1 < REFUSED_IN_A_ROW => {
                         refused += 1;
-                        continue 'scan;
+                        break;
                     }
-                    Err(_) => break 'scan ChunkStop::Refusal,
-                };
-                refused = 0;
-                let Some(answer) = answer.into_iter().collect::<Option<Vec<_>>>() else {
-                    // A missing window is not a refusal. Leave this summary
-                    // unchanged and give later summaries a chance this round.
-                    continue 'scan;
-                };
-                vectors.extend(answer);
+                    Err(_) => {
+                        end = Some(ChunkStop::Refusal);
+                        break;
+                    }
+                }
             }
-            vectors.extend(reused);
-            if vectors.len() != missing.len() {
-                continue;
+            if end == Some(ChunkStop::Deadline) && !at_end {
+                interrupted = true;
+                // The next round goes on with this summary, but only while
+                // each round gets it further.
+                if vectors.iter().any(Option::is_some) {
+                    rounds.late.insert(id);
+                }
+            }
+            vectors.resize(send.len(), None);
+            if reused.is_some() {
+                vectors.push(reused);
+            }
+            // What the provider gave is saved even when windows are missing.
+            // The next round finds those rows by their hashes and asks only
+            // for the rest.
+            let ready: Vec<(&Window, Vec<f32>)> = missing
+                .iter()
+                .zip(vectors)
+                .filter_map(|(window, vector)| Some((*window, vector?)))
+                .collect();
+            let complete = ready.len() == missing.len();
+            if ready.is_empty() && !complete {
+                match end {
+                    Some(stop) => break stop,
+                    None => continue,
+                }
             }
             match save(
                 db,
@@ -574,17 +586,16 @@ async fn drain(
                 &model,
                 &snapshot,
                 &windows,
-                &missing,
-                &vectors,
+                &ready,
                 clock(),
                 owned,
             ) {
                 Ok(count) => {
-                    if count > 0 {
+                    if count > 0 && complete {
                         rounds.open.remove(&id);
+                        summaries += 1;
                     }
                     saved += count;
-                    summaries += usize::from(count > 0);
                 }
                 Err(error) => {
                     tracing::warn!(target: "mc_module::upkeep::chunks",
@@ -595,9 +606,11 @@ async fn drain(
                     break ChunkStop::StoreError;
                 }
             }
+            if let Some(stop) = end {
+                break stop;
+            }
         }
     };
-    store_cursor(last_id);
     // A refusal at the last summary ends the lap too: nothing was left to
     // look at, and the refused ones are open, so every round tries them
     // again. Otherwise an endpoint that always refuses the newest summaries
@@ -605,10 +618,12 @@ async fn drain(
     let has_candidates = !candidates.as_slice().is_empty();
     let refused_at_end = stop == ChunkStop::Refusal && !has_candidates;
     if stop == ChunkStop::Done || refused_at_end {
+        position.finish();
         if let Some(lap) = rounds.lap.take() {
             rounds.lapped = Some(lap);
         }
     }
+    store(&position);
     ROUNDS.set(db, project, &model, Some(rounds));
     // Keep draining only while a budget-bound round saved vectors and the
     // forward scan still has work. Old retries, including unindexed messages,
@@ -631,14 +646,14 @@ fn save(
     model: &str,
     snapshot: &Source,
     windows: &[Window],
-    missing: &[&Window],
-    vectors: &[Vec<f32>],
+    ready: &[(&Window, Vec<f32>)],
     now: i64,
     owned: &(impl Fn() -> Vec<(String, String)> + Sync),
 ) -> rusqlite::Result<usize> {
     // Each transaction writes at most one request's worth of rows. No HTTP or
-    // tokenization runs under the write lock. An interrupted replacement has a
-    // different window count or hash set and is repaired by the next upkeep pass.
+    // tokenization runs under the write lock. A summary with windows still
+    // missing has a different window count or hash set, by which a later round
+    // finds what to add.
     let valid = |conn: &Connection| -> rusqlite::Result<bool> {
         Ok(
             owned().contains(&(snapshot.harness.clone(), snapshot.session.clone()))
@@ -646,18 +661,15 @@ fn save(
         )
     };
     let mut count = 0;
-    for (batch, vectors) in missing
-        .chunks(VECTOR_BATCH)
-        .zip(vectors.chunks(VECTOR_BATCH))
-    {
-        let blobs: Vec<_> = vectors.iter().map(|v| encode(v)).collect();
+    for batch in ready.chunks(VECTOR_BATCH) {
+        let blobs: Vec<_> = batch.iter().map(|(_, vector)| encode(vector)).collect();
         let written = db.with_connection(|conn| -> rusqlite::Result<Option<usize>> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !valid(&tx)? {
                 return Ok(None);
             }
             let mut written = 0;
-            for ((w, vector), blob) in batch.iter().zip(vectors).zip(blobs) {
+            for ((w, vector), blob) in batch.iter().zip(blobs) {
                 written += tx.execute(
                     "INSERT INTO compartment_chunk_embeddings
                      (compartment_id, session_id, project_path, harness, window_index, start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
