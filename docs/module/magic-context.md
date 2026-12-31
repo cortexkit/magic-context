@@ -194,6 +194,8 @@ Settings apply as soon as they are saved; no restart is needed. Each setting bel
 
 For your own OpenCode 2 and Pi chats, Magic Context reads the project's file on top of your own settings and accepts both the settings format from the 0.49 plugin and the newer format. The project can turn off memory or Magic Context for those chats, and it can raise your execute threshold but never lower it.
 
+To switch Magic Context off for your own chats in one project, write `"enabled": false` into the project's file. (Not into your own file: that key belongs to the 0.49 plugin, and CortexKit would then take the whole file for the plugin's.) A chat that already exists follows with its next message or the one after it. From then on the app shortens its long chats itself, if its own setting allows that. The 0.49 plugin's setup had turned this off in OpenCode, and CortexKit leaves that setting as it is. So if you want OpenCode to do it again, set `compaction.auto` to `true` in your `opencode.json`. Otherwise use `/compact` when a chat is full.
+
 Some settings, such as the execute threshold, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
 Several settings mention the *history head*: the block at the very start of every request in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
