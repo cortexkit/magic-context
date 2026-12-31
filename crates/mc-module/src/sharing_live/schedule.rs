@@ -46,7 +46,7 @@ impl Backoff {
     pub(super) fn export_refused(&mut self, random: impl FnOnce() -> u128) -> Option<Duration> {
         let previous = self.exports_refused;
         self.exports_refused = previous.saturating_add(1);
-        // A successful dial does not show the export and store agree again.
+        // A successful dial doesn't show that the export now lets out what the store selects.
         previous.checked_sub(1).map(|attempt| {
             jitter(
                 retry_after(&Refusal::Failed(String::new()), attempt),

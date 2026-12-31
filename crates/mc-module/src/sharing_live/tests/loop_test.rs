@@ -609,7 +609,7 @@ async fn repeated_export_refusals_back_off_until_a_send_succeeds() {
         .run_until(async {
             let network = Network::new();
             let (node, mut live) = Node::new("writer", vec![1]);
-            // Model a disagreement with the store's permissive eligibility check.
+            // The export refuses a memory that the store's own check lets out.
             let allow = Arc::new(AtomicBool::new(false));
             let export_policy = allow.clone();
             live.export = Arc::new(super::super::export::Export::new(
