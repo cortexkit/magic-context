@@ -17,6 +17,7 @@ import {
     clearSessionTracking,
     getMessageIndexQueueHeapStats,
     isSessionReconciled,
+    releaseReconciliationSource,
     scheduleClearAndReindex,
     scheduleIncrementalIndex,
     scheduleReconciliation,
@@ -590,6 +591,24 @@ describe("message-index-async", () => {
         clearSessionTracking("ses-track");
 
         expect(isSessionReconciled("ses-track")).toBe(false);
+    });
+
+    it("releasing a source keeps the one another folder brought for the same session", async () => {
+        const closing = pagedReader([message("m-1", 1, "alpha")]);
+        const open = pagedReader([message("m-1", 1, "alpha")]);
+        for (const session of ["ses-closing", "ses-shared"])
+            scheduleReconciliation(db, session, closing);
+        scheduleReconciliation(db, "ses-shared", open);
+        // A second request while the first is scheduled runs again afterwards.
+        scheduleReconciliation(db, "ses-closing", closing);
+
+        releaseReconciliationSource(closing);
+
+        expect(getMessageIndexQueueHeapStats().sources).toBe(1);
+        await waitUntil(queueIsEmpty);
+        expect(getMessageIndexQueueHeapStats().sources).toBe(1);
+        releaseReconciliationSource(open);
+        expect(getMessageIndexQueueHeapStats().sources).toBe(0);
     });
 
     it("backfills a stalled durable prefix from its watermark in bounded pages", async () => {

@@ -431,6 +431,7 @@ export interface DebugMemoryHolders {
         reconciliationScheduled: number;
         incrementalTimers: number;
         pendingIncremental: number;
+        sources: number;
         activeSessionLocks: number;
         completedIncrementalKeys: number;
         activeBufferMessages: number;

@@ -1252,6 +1252,23 @@ test("disposing a Location cancels a projected page and a replacement catches up
     }
 });
 
+test("closing a Location releases the source of its sessions", async () => {
+    __resetMessageIndexAsyncForTests();
+    const fixture = await oc2ContextFixture(4, { temporal: false, instructions: false });
+    bootQuiet.setBootQuietPeriodForTests(null);
+    try {
+        await fixture.pass();
+        await drainIndex();
+        expect(getMessageIndexQueueHeapStats().sources).toBe(1);
+        await fixture.disposeHook();
+        expect(getMessageIndexQueueHeapStats().sources).toBe(0);
+    } finally {
+        await fixture.cleanup();
+        bootQuiet.setBootQuietPeriodForTests(null);
+        __resetMessageIndexAsyncForTests();
+    }
+});
+
 test("a held reconciliation worker uses only the remaining shutdown budget", async () => {
     __resetMessageIndexAsyncForTests();
     const fixture = await oc2ContextFixture(1124, { temporal: false, instructions: false });

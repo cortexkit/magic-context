@@ -1582,6 +1582,7 @@ function startUndo(
 
 export interface MessageIndexQueueHeapStats {
     queueLength: number;
+    sources: number;
     reconciliationScheduled: number;
     incrementalTimers: number;
     pendingIncremental: number;
@@ -1599,6 +1600,7 @@ export function getMessageIndexQueueHeapStats(): MessageIndexQueueHeapStats {
             heapHolder.incrementalTimers.size +
             heapHolder.pendingIncrementalKeys.size +
             [...heapHolder.sweeps.values()].filter((state) => state !== "done").length,
+        sources: heapHolder.sources.size,
         reconciliationScheduled: heapHolder.reconciliationScheduledSessions.size,
         incrementalTimers: heapHolder.incrementalTimers.size,
         pendingIncremental: heapHolder.pendingIncrementalKeys.size,
@@ -1637,6 +1639,19 @@ export function clearSessionTracking(sessionId: string): void {
     clearRunTimer(sessionId);
     heapHolder.sessionLocks.delete(sessionId);
     heapHolder.activeReconcilerBuffers.delete(sessionId);
+}
+
+/**
+ * Forget a source whose plugin instance has closed. OpenCode 2 unloads idle folders,
+ * and a source reaches everything that its folder's setup created. A session that
+ * another open folder reads by now keeps that folder's source.
+ */
+export function releaseReconciliationSource(source: MessageReconciliationSource): void {
+    for (const held of [heapHolder.sources, heapHolder.reconciliationRerunRequests]) {
+        for (const [sessionId, current] of held) {
+            if (current === source) held.delete(sessionId);
+        }
+    }
 }
 
 export function forgetDeletedSessionIndex(sessionId: string): void {

@@ -34,6 +34,7 @@ import {
 } from "../../features/magic-context/memory/project-identity";
 import {
     forgetDeletedSessionIndex,
+    releaseReconciliationSource,
     scheduleClearAndReindex,
     scheduleIncrementalIndex,
 } from "../../features/magic-context/message-index-async";
@@ -2244,7 +2245,6 @@ async function setupContext(
     });
     let indexReconciler: ReturnType<typeof createMessageIndexReconciler> | undefined;
     cleanup.cancelIndexReconciliation = () => indexReconciler?.cancelAll();
-    cleanup.indexReconciler = () => indexReconciler?.stop();
     const pagedRead = {
         ...createV2RawMessageReader(
             openStoreReader,
@@ -2258,6 +2258,14 @@ async function setupContext(
                     ? createMessageIndexReconciler(db, isDisposed, giveUpSignal)
                     : undefined);
         },
+    };
+    cleanup.indexReconciler = async () => {
+        try {
+            await indexReconciler?.stop();
+        } finally {
+            // Only now: a run that was still ending could have asked for another one.
+            releaseReconciliationSource(pagedRead);
+        }
     };
     const readLiveMessage = Object.assign(pagedRead.findById, {
         readBefore: pagedRead.readBefore,
