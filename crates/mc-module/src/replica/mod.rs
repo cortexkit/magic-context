@@ -80,8 +80,9 @@ pub mod wire;
 /// given when it was encoded, whatever the memory row says now.
 pub(crate) fn local_only_outbox_count(conn: &Connection, states: &str) -> rusqlite::Result<u64> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.owner_id FROM replica_outbox o JOIN memories m ON m.id = o.local_id
-          WHERE o.state IN {states} AND o.kind = 'memory' AND o.frozen IS NULL AND m.level = 'project'"
+        "SELECT m.owner_id FROM replica_outbox o {}
+          WHERE o.state IN {states} AND o.kind = 'memory' AND o.frozen IS NULL AND m.level = 'project' AND NOT {}",
+        publish::project_outbox_joins(), publish::local_project_outbox(),
     ))?;
     let mut rows = stmt.query([])?;
     let mut count = 0;

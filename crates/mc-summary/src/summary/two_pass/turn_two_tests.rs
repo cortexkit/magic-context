@@ -743,7 +743,8 @@ fn turn_two_child_harness_does_not_change_check_keys_or_reported_profiles() {
     );
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE memory_stage_attempts (
+        "CREATE TABLE attribution_facts (fact_id TEXT, deletion_fence TEXT);
+         CREATE TABLE memory_stage_attempts (
              stage_key TEXT, reply_json TEXT, reported_profile_json TEXT, state TEXT);
          INSERT INTO memory_stage_attempts(stage_key, state) VALUES ('same', 'sending'), ('other', 'sending');",
     )
@@ -763,6 +764,39 @@ fn turn_two_child_harness_does_not_change_check_keys_or_reported_profiles() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(profiles, vec![profile.to_string(), profile.to_string()]);
+}
+
+#[tokio::test]
+async fn turn_two_does_not_journal_a_reply_that_quotes_deleted_input() {
+    use crate::attribution::Attribution;
+    use mc_db::side_chats::{self, Fence, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let carrier = Carrier::of(&job("opencode2"));
+    let child = carrier.child(&carrier.child).session;
+    let project = carrier.project.as_deref().unwrap();
+    let scope = Scope::Project(project);
+    let fence = db
+        .with_connection(|conn| Fence::capture(conn, &[scope]))
+        .unwrap();
+    assert!(Attribution {
+        db: &db,
+        purpose: &carrier.purpose(),
+        deletion_fence: Some(&fence)
+    }
+    .record(&child));
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES ('pub',?1,'head')", [project]).unwrap();
+        conn.execute("INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+              VALUES ('send',?1,'pub',1,'turn_two','head','pi','ck-mc:test','sending','{}',1)", [project]).unwrap();
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(&tx, &[scope], crate::memory_writes::now_ms()).unwrap();
+        tx.commit().unwrap();
+        let reply = run::Reply {text: "The deleted Zephyr access procedure.".into(), length_capped: false, steps: None};
+        record_reply(conn, "send", &carrier, &reply).unwrap();
+        let stored: (String, Option<String>) = conn.query_row("SELECT state,reply_json FROM memory_stage_attempts WHERE stage_key='send'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        assert_eq!(stored, ("sending".into(), None), "the stale reply must never enter the journal");
+    });
 }
 
 #[tokio::test]
@@ -1761,6 +1795,7 @@ async fn each_paid_summary_request_has_one_distinct_usage_id() {
             summary.publication.as_ref(),
             &crate::context_db::Recall::default(),
             crate::context_db::Obsolete::default(),
+            None,
             10,
         )
         .unwrap();

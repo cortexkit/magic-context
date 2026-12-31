@@ -45,6 +45,41 @@ fn choices_and_nightly_match_the_handover_examples() {
 }
 
 #[test]
+fn one_app_keeps_shared_project_prompts_but_omits_other_app_choices() {
+    let user = json!({
+        "historian": {"opencode":{"model":"p/oc-summary"},"pi":{"model":"p/pi-summary"}},
+        "pi": {"subagent_extensions":["my-extension"]},
+        "todowrite": {"enabled":true}
+    });
+    let project = json!({
+        "dreamer": {"opencode":{"model":"p/oc-dream"},"pi":{"model":"p/pi-dream"}},
+        "system_prompt_injection": {"enabled":false}
+    });
+    let result = serde_json::to_value(report_for_apps(
+        &user,
+        &[Project {
+            folder: "/synthetic/folder",
+            project_id: Some("pj-0000000000000001"),
+            settings: &project,
+        }],
+        &[App::Opencode2],
+    ))
+    .unwrap();
+    assert_eq!(result["choices"]["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(result["choices"]["apps"][0]["app"], "opencode2");
+    assert_eq!(result["choices"]["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(result["choices"]["projects"][0]["app"], "opencode2");
+    assert_eq!(result["nightly"].as_array().unwrap().len(), 1);
+    assert_eq!(result["nightly"][0]["app"], "opencode2");
+    assert_eq!(result["plugin"]["projects"][0]["guidance"], false);
+    assert!(result["plugin"].get("pi_subagent_extensions").is_none());
+    assert!(!result["lost"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pi_todo_tool")));
+}
+
+#[test]
 fn task_orders_resolve_effective_fallbacks_and_inherit_effort_from_the_default_entry() {
     let user = json!({"dreamer": {
         "opencode": {"model":{"model":"p/default","variant":"low"},"fallback_models":["p/fallback"],

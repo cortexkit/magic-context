@@ -52,6 +52,76 @@ async fn give_up_keeps_a_memory_with_a_new_file_mapping() {
 }
 
 #[tokio::test]
+async fn give_up_preserves_every_authored_memory_field_even_at_the_copied_revision() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let project = f.seed_one(&old, "managed", 1);
+    let edits = [
+        ("content", json!("Review the north gate first.")),
+        ("category", json!("swe:project-rules")),
+        ("importance", json!(92)),
+        ("status", json!("archived")),
+        ("expires_at", json!(4_000_000_000_000_i64)),
+    ];
+    for (offset, (field, _)) in edits.iter().enumerate() {
+        memory(&old, offset as i64 + 2, &project, field, "active");
+    }
+    drop(old);
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+
+    let dest = f.dest();
+    let mut changed = Vec::new();
+    for (field, value) in edits {
+        let query =
+            format!("SELECT id, revision, json_quote({field}) FROM memories WHERE content=?1");
+        let (id, revision, before): (i64, i64, String) = dest
+            .query_row(&query, [field], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_ne!(before, value.to_string(), "fixture must change {field}");
+        dest.execute(
+            &format!("UPDATE memories SET {field}=json_extract(?2,'$') WHERE id=?1"),
+            params![id, value.to_string()],
+        )
+        .unwrap();
+        changed.push((id, revision, field, value));
+    }
+
+    ask(&engine, "give_up").await;
+    let status = run(&engine).await;
+    assert_eq!(status["state"], "given_up", "{status}");
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memories WHERE content='managed'"
+        ),
+        0
+    );
+    for (id, revision, field, value) in changed {
+        let query = format!("SELECT revision, json_quote({field}) FROM memories WHERE id=?1");
+        let actual: (i64, String) = dest
+            .query_row(&query, [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap_or_else(|e| panic!("a memory with a changed {field} was not kept: {e}"));
+        assert_eq!(actual, (revision, value.to_string()), "changed {field}");
+    }
+    assert!(
+        status["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"memory","reason":"changed_since","count":4})),
+        "{status}"
+    );
+    assert!(
+        status["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"archived_memory","reason":"changed_since","count":1})),
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn account_classifies_an_identical_existing_primer_as_already_there() {
     let f = Fixture::new();
     let old = f.legacy();
@@ -130,6 +200,113 @@ async fn switched_requires_an_unchanged_second_look() {
     assert_eq!(checked["state"], "ready");
     assert!(checked["checked_at_ms"].is_u64());
     assert_eq!(ask(&engine, "switched").await["move"]["state"], "switched");
+}
+
+#[tokio::test]
+async fn went_back_is_terminal_and_replaying_it_does_not_pause_an_app_again() {
+    use crate::personal::{Way, Work};
+
+    let f = Fixture::new();
+    drop(f.legacy());
+    let engine = f.engine();
+    let disconnect = |apps| request(&engine, "went_back", json!({"move_id":ID,"apps":apps}));
+    assert_eq!(
+        disconnect(json!(["opencode2"])).await.unwrap_err().code,
+        "unknown_move"
+    );
+    request(&engine, "start", json!({"move_id":ID,"apps":["opencode2"]}))
+        .await
+        .unwrap();
+    let error = disconnect(json!(["opencode2"])).await.unwrap_err();
+    assert_eq!(error.code, "not_switched");
+    assert_eq!(
+        error.message,
+        "The new plugin doesn't use this move's data yet."
+    );
+    assert_eq!(run(&engine).await["state"], "ready");
+    ask(&engine, "look_again").await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    ask(&engine, "switched").await;
+    assert_eq!(
+        disconnect(json!(["pi"])).await.unwrap_err().code,
+        "request_conflict"
+    );
+    let went_back = disconnect(json!(["opencode2"])).await.unwrap();
+    assert_eq!(went_back["move"]["state"], "went_back");
+    assert!(went_back["move"]["went_back_at_ms"].is_i64());
+    assert_eq!(went_back, ask(&engine, "status").await);
+    assert_eq!(state::open_id(&f.dest()).unwrap(), None);
+
+    for method in ["switched", "look_again", "give_up"] {
+        let error = request(&engine, method, json!({"move_id":ID}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "already_switched");
+        assert!(error.message.contains("going back"));
+    }
+    for work in [Work::Nightly, Work::Summary, Work::Index] {
+        assert_eq!(
+            engine.background.way(true, "opencode2", work),
+            Way::Unavailable
+        );
+        assert_eq!(engine.background.way(false, "opencode2", work), Way::Agents);
+        assert_eq!(engine.background.way(true, "pi", work), Way::OwnApp);
+        assert_eq!(
+            f.engine().background.way(true, "opencode2", work),
+            Way::Unavailable
+        );
+    }
+
+    // Load and save the ledger again as other operations do when they write totals.
+    let conn = f.dest();
+    let totals = state::load(&conn, ID).unwrap().unwrap().totals;
+    conn.execute(
+        "UPDATE app_moves SET totals=?2 WHERE move_id=?1",
+        params![ID, state::encode(&totals).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    engine.background.setup(&f.db, "opencode2").unwrap();
+    assert_eq!(went_back, disconnect(json!(["opencode2"])).await.unwrap());
+    assert_eq!(
+        f.engine().background.way(true, "opencode2", Work::Summary),
+        Way::OwnApp
+    );
+}
+
+#[tokio::test]
+async fn two_disconnects_without_a_move_are_saved_per_app() {
+    use crate::personal::{Way, Work};
+    let f = Fixture::new();
+    let engine = f.engine();
+    for _ in 0..2 {
+        for _ in 0..2 {
+            assert_eq!(
+                request(&engine, "went_back", json!({"apps":["pi"]}))
+                    .await
+                    .unwrap(),
+                json!({"move":null})
+            );
+        }
+        assert_eq!(
+            engine.background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        assert_eq!(
+            f.engine().background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        engine.background.setup(&f.db, "opencode2").unwrap();
+        assert_eq!(
+            engine.background.way(true, "pi", Work::Summary),
+            Way::Unavailable
+        );
+        engine.background.setup(&f.db, "pi").unwrap();
+        assert_eq!(
+            f.engine().background.way(true, "pi", Work::Summary),
+            Way::OwnApp
+        );
+    }
 }
 
 #[tokio::test]

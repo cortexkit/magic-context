@@ -210,15 +210,85 @@ fn failing_summary(code: &'static str, started: &'static str) -> Arc<Owner> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lost_app_result_does_not_send_the_summary_to_a_second_sign_in() {
+    for started in [json!("maybe"), json!("future_status"), Value::Null] {
+        let (result, sign_ins) = interrupted_summary(started).await;
+        assert!(matches!(result, Err(SummaryError::OutcomeUnknown(_))));
+        assert_eq!(sign_ins, ["fixture/account:one"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_app_summary_that_never_started_can_try_another_entry() {
+    let (result, sign_ins) = interrupted_summary(json!("no")).await;
+    assert!(matches!(result, Ok(Some(_))));
+    assert_eq!(sign_ins, ["fixture/account:one", "fixture/account:two"]);
+}
+
+async fn interrupted_summary(
+    started: Value,
+) -> (Result<Option<Summarized>, SummaryError>, Vec<String>) {
+    let mut tasks = HashMap::new();
+    let owner = Arc::new(
+        Owner::new(move |method, params| {
+            let task = || params["task_id"].as_str().unwrap();
+            Ok(match method {
+                "personal.task_model" => {
+                    let mut answer = choice();
+                    if !params["tried"].as_array().unwrap().is_empty() {
+                        answer["result"]["choice"]["sign_in"] = json!("fixture/account:two");
+                    }
+                    answer
+                }
+                "personal.task_run" => {
+                    let prompt = params["messages"][0]["text"].as_str().unwrap();
+                    tasks.insert(
+                        task().to_owned(),
+                        (
+                            params["entry"]["sign_in"].clone(),
+                            mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(
+                                prompt,
+                            )),
+                        ),
+                    );
+                    json!({"result":{"task_id":task(),"state":"running"}})
+                }
+                "personal.task_result" => {
+                    let (sign_in, text) = &tasks[task()];
+                    if sign_in == "fixture/account:one" {
+                        json!({"result":{"task_id":task(),"state":"failed","started":started,
+                            "code":"interrupted","message":"The app no longer has the task result."}})
+                    } else {
+                        json!({"result":{"task_id":task(),"state":"done","text":text,"cut":false}})
+                    }
+                }
+                "personal.task_end" => json!({"result":{"ended":true}}),
+                other => panic!("unexpected call {other}"),
+            })
+        })
+        .with_transcript(transcript()),
+    );
+    let job = job();
+    let result = run::run_tracked(&app(&owner, &job), None, &job, None).await;
+    let calls = owner.calls();
+    let sign_ins: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "personal.task_run")
+        .map(|(_, params)| params["entry"]["sign_in"].as_str().unwrap().to_owned())
+        .collect();
+    (result, sign_ins)
+}
+
+#[tokio::test(start_paused = true)]
 async fn overload_retries_twice_and_only_then_excludes_the_entry() {
     let owner = failing_summary("overloaded", "no");
     let job = job();
     let app = app(&owner, &job);
     let before = tokio::time::Instant::now();
-    assert!(matches!(
-        run::run_tracked(&app, None, &job, None).await,
-        Err(SummaryError::Failed(_))
-    ));
+    let result = run::run_tracked(&app, None, &job, None).await;
+    assert!(matches!(result,
+        Err(SummaryError::NeverRan(wait) | SummaryError::PaidThenWait { wait, .. })
+            if wait.code == "tried_out" && wait.own_app_lasting()));
     // Both pauses must happen. Sampled backoffs would use different jitter
     // from the sleeps in the run; their documented bounds don't depend on it.
     assert!(before.elapsed() >= std::time::Duration::from_secs(8));
@@ -256,9 +326,11 @@ async fn a_known_failure_can_run_the_same_range_later_with_a_new_task_id() {
     let owner = failing_summary("failed", "maybe");
     let job = job();
     for _ in 0..2 {
-        assert!(run::run_tracked(&app(&owner, &job), None, &job, None)
-            .await
-            .is_err());
+        assert!(matches!(
+            run::run_tracked(&app(&owner, &job), None, &job, None).await,
+            Err(SummaryError::PaidThenWait { error, wait })
+                if error.contains("fixture failure") && wait.code == "tried_out" && wait.own_app_lasting()
+        ));
     }
     let all = owner.calls();
     let sends: Vec<_> = all
@@ -302,6 +374,7 @@ async fn account_limits_and_sign_in_skip_only_the_exact_entry_and_keep_the_wait(
         assert_eq!(wait.code, code);
         assert_eq!(wait.until_ms - wait.at_ms, 90_000);
         assert_eq!(wait.own_app_message(), Some("fixture failure"));
+        assert_eq!(wait.own_app_setup(), Some(job.session.harness.as_str()));
         let calls = owner.calls();
         assert_eq!(
             calls.last().unwrap().1["tried"][0]["sign_in"],
@@ -361,12 +434,12 @@ async fn app_cancellation_does_not_count_as_a_model_failure_or_choose_another_en
 #[tokio::test(start_paused = true)]
 async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_timer() {
     for (code, lasting) in [
-        ("app_closed", false),
+        ("app_closed", true),
         ("routing_unavailable", false),
         ("inventory_incomplete", false),
         ("cost_unknown", true),
         ("not_runnable", true),
-        ("unknown_chat", true),
+        ("not_found", true),
     ] {
         let owner = Arc::new(Owner::new(move |method, _| {
             assert_eq!(method, "personal.task_model");
@@ -389,14 +462,43 @@ async fn owner_unavailability_is_not_a_failed_attempt_and_lasting_waits_have_no_
         }
         assert_eq!(
             wait.own_app_setup(),
-            (lasting && code != "unknown_chat").then_some("opencode2")
+            (lasting && code != "not_found").then_some("opencode2")
         );
         if code == "app_closed" {
+            assert_eq!(wait.own_app_notice(), Some("opencode2"));
             assert_eq!(
                 wait.own_app_message(),
                 Some("Waits until OpenCode is open again.")
             );
         }
+        if code != "app_closed" {
+            assert_eq!(wait.own_app_notice(), None);
+        }
         assert_eq!(owner.calls().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn an_old_app_that_does_not_serve_task_model_waits_for_setup() {
+    let owner = Arc::new(
+        Owner::new(|method, _| {
+            assert_eq!(method, "personal.task_model");
+            Err(crate::client::ClientError::refused(
+                "unknown_method",
+                "Unknown method",
+            ))
+        })
+        .with_transcript(transcript()),
+    );
+    let mut job = job();
+    job.session.harness = "pi".into();
+    let Err(SummaryError::NeverRan(wait)) =
+        run::run_tracked(&app(&owner, &job), None, &job, None).await
+    else {
+        panic!("the old app did not leave an unsent wait");
+    };
+    assert_eq!(wait.own_app_setup(), Some("pi"));
+    assert_eq!(wait.own_app_notice(), None);
+    assert_eq!(wait.until_ms, i64::MAX);
+    assert_eq!(owner.calls().len(), 1);
 }

@@ -1244,6 +1244,83 @@ fn own_app_curate_fixture(db: &ContextDb) -> Arc<Engine> {
 }
 
 #[tokio::test]
+async fn personal_guard_unrecordable_dispatch_never_asks_the_app() {
+    use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
+
+    let (_dir, db) = store();
+    let engine = Arc::new(own_app_curate_fixture(&db).for_personal_projects());
+    let profile = profile();
+    let settings = Settings::default();
+    let now = now_ms();
+    assert!(engine.learn_personal_project(&db, PROJECT, FOLDER, profile.clone(), &settings, now));
+    make_due(&db);
+    db.with_connection(|conn| conn.execute_batch(
+        "CREATE TRIGGER replace_run_holder AFTER INSERT ON dream_task_runs BEGIN
+             UPDATE dream_task_runs SET batches_json=json_set(batches_json,'$[0].scheduled_run.holder','other-holder') WHERE id=NEW.id;
+         END;",
+    )).unwrap();
+    let owner = Arc::new(Owner::new(|_, _| {
+        Ok(json!({"result":{"none":{"code":"app_closed","message":"closed","retryable":true}}}))
+    }));
+    let chat = cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "night");
+    let app = OwnApp::new(
+        owner.clone(),
+        Target::Chat(chat),
+        "magic-context.dream.curate",
+    );
+    let due = db
+        .with_connection(|conn| store::due(conn, now))
+        .unwrap()
+        .remove(0);
+    engine
+        .run_due(
+            &db,
+            &app,
+            &settings,
+            due,
+            PROJECT,
+            FOLDER,
+            &profile,
+            DueStart::Scheduled,
+        )
+        .await;
+    assert!(
+        owner.calls().is_empty(),
+        "the app was asked without a dispatch record"
+    );
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("lock_lost"));
+}
+
+#[test]
+fn personal_guard_declarations_admit_only_scheduled_project_tasks() {
+    let profile = profile();
+    let managed = Engine::new("managed", crate::dreamer::tasks());
+    let personal = managed.for_personal_projects();
+    let kinds = |engine: &Engine| {
+        engine
+            .declarations(&profile)
+            .into_iter()
+            .map(|task| task["kind"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let managed_kinds = kinds(&managed);
+    let personal_kinds = kinds(&personal);
+    for kind in [
+        "review-user-memories",
+        "curate-workspace",
+        "lift-workspace",
+        "keeper",
+    ] {
+        assert!(managed_kinds.contains(&kind), "fixture must declare {kind}");
+        assert!(
+            !personal_kinds.contains(&kind),
+            "personal nights must not declare {kind}"
+        );
+    }
+    assert!(personal_kinds.contains(&"curate"));
+}
+
+#[tokio::test]
 async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
     use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
 
@@ -1258,8 +1335,7 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
             "personal.task_model" => {
                 assert_eq!(
                     params,
-                    &json!({"task":"magic-context.dream.curate","harness":"pi",
-                "profile_id":"profile-fixture","project_id":PROJECT,"tried":[]})
+                    &json!({"task":"magic-context.dream.curate","chat":"nightly-fixture","tried":[]})
                 );
                 json!({"result":{"choice":{"provider":"test","model":"model","sign_in":"fixture", "context":400_000,"output":4_000,"source":"configured"}}})
             }
@@ -1293,11 +1369,11 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
     }));
     let client = Arc::new(OwnApp::new(
         owner.clone(),
-        Target::Project {
-            harness: "pi".into(),
-            profile_id: "profile-fixture".into(),
-            project_id: PROJECT.into(),
-        },
+        Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+            "thalamus-harness",
+            "pi",
+            "nightly-fixture",
+        )),
         "magic-context.dream.curate",
     ));
     DispatchFence::tick(&engine, &db, &client, &settings, now_ms())
@@ -1320,7 +1396,92 @@ async fn own_app_curate_applies_its_batch_before_ending_the_conversation() {
 }
 
 #[tokio::test]
-async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
+async fn own_app_offline_for_an_hour_is_asked_at_most_four_times_for_curate() {
+    app_curate_waits("offline", [0, 900_000, 1_800_000, 2_700_000].as_slice()).await;
+}
+
+#[tokio::test]
+async fn own_app_closed_does_not_poll_for_a_night_and_only_its_notice_rearms() {
+    app_curate_waits("app_closed", &[0]).await;
+}
+
+#[tokio::test]
+async fn personal_nightly_cancellation_leaves_the_next_slot_and_does_not_open_a_role() {
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_ports::own_app::test_support::Owner;
+
+    let (_dir, db) = store();
+    let managed = own_app_curate_fixture(&db);
+    let engine = Arc::new(managed.for_personal_projects());
+    let settings = Settings::default();
+    let now = now_ms();
+    let chat = SessionRef::new("thalamus-harness", "pi", "deleted");
+    let targets = [(PROJECT.to_owned(), chat.clone())].into_iter().collect();
+    let client = Arc::new(Owner::new(|method, params| {
+        assert_eq!(method, "personal.task_model");
+        assert!(matches!(
+            params["chat"].as_str(),
+            Some("deleted" | "survivor")
+        ));
+        Ok(
+            json!({"result":{"none":{"code":"chat_deleted","message":"The chat was deleted.","retryable":false}}}),
+        )
+    }));
+    assert!(engine.learn_personal_project(&db, PROJECT, FOLDER, profile(), &settings, now));
+    make_due(&db);
+    let task = "swe:curate";
+    let owner = OwnerKey::project(PROJECT);
+    assert!(db
+        .with_connection(|conn| store::lock(conn, &owner, "other-process", task, now, now + 60_000))
+        .unwrap());
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    while !engine.running.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert!(client.calls().is_empty());
+    db.with_connection(|conn| store::unlock(conn, &owner, "other-process"))
+        .unwrap();
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    engine.tick_personal(&db, &client, &settings, now, &targets);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !engine.running.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.calls().len(), 1);
+    assert_eq!(client.calls()[0].1["chat"], "deleted");
+    assert!(engine.app_chat_deleted(&db, &chat));
+    assert_eq!(runs(&db)[0].1.as_deref(), Some("cancelled"));
+    let due = db
+        .with_connection(|conn| store::schedule_of(conn, &owner, task))
+        .unwrap()
+        .unwrap();
+    assert_eq!(due.failures, 0);
+    assert!(due.next_due_at > now);
+    engine.tick_personal(&db, &client, &settings, due.next_due_at, &targets);
+    assert!(engine.running.lock().unwrap().is_empty());
+    assert_eq!(client.calls().len(), 1);
+    let alternate = [(
+        PROJECT.to_owned(),
+        SessionRef::new("thalamus-harness", "opencode", "survivor"),
+    )]
+    .into_iter()
+    .collect();
+    engine.tick_personal(&db, &client, &settings, due.next_due_at, &alternate);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !engine.running.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.calls().len(), 2);
+    assert_eq!(client.calls()[1].1["chat"], "survivor");
+}
+
+async fn app_curate_waits(code: &'static str, expected: &[i64]) {
     use crate::summary::account_wait::TEST_NOW_MS;
     use mc_ports::own_app::{test_support::Owner, OwnApp, Target};
 
@@ -1335,28 +1496,30 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
         conn.execute("UPDATE dream_schedules SET schedule = '*/5 * * * *'", [])
     })
     .unwrap();
-    let owner = Arc::new(Owner::new(|method, _| {
+    let owner = Arc::new(Owner::new(move |method, _| {
         assert_eq!(method, "personal.task_model");
-        Ok(
-            json!({"result":{"none":{"code":"app_closed","message":"Pi is closed","retryable":true}}}),
-        )
+        Ok(json!({"result":{"none":{"code":code,"message":"Pi is unavailable","retryable":true}}}))
     }));
     let client = OwnApp::new(
         owner.clone(),
-        Target::Project {
-            harness: "pi".into(),
-            profile_id: "profile-fixture".into(),
-            project_id: PROJECT.into(),
-        },
+        Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+            "thalamus-harness",
+            "pi",
+            "nightly-fixture",
+        )),
         "magic-context.dream.curate",
     );
     let mut tried_at = Vec::new();
-    for offset in (0..60 * 60_000).step_by(30_000) {
+    let window = if code == "app_closed" { 12 } else { 1 } * 60 * 60_000;
+    for offset in (0..window).step_by(30_000) {
         let at = start + offset;
         let due = db.with_connection(|conn| store::due(conn, at)).unwrap();
         for due in due {
             tried_at.push(offset);
-            assert!(tried_at.len() <= 4, "closed app was polled at {tried_at:?}");
+            assert!(
+                tried_at.len() <= expected.len(),
+                "app was polled at {tried_at:?}"
+            );
             TEST_NOW_MS
                 .scope(
                     at,
@@ -1374,11 +1537,79 @@ async fn own_app_closed_for_an_hour_is_asked_at_most_four_times_for_curate() {
                 .await;
         }
     }
-    assert_eq!(tried_at, [0, 900_000, 1_800_000, 2_700_000]);
+    assert_eq!(tried_at, expected);
     assert_eq!(owner.calls().len(), tried_at.len());
     assert!(runs(&db)
         .iter()
         .all(|run| run.1.as_deref() == Some("waiting")));
+    if code == "app_closed" {
+        let at = start + window;
+        let reopened = engine.for_personal_projects();
+        reopened.load_app_waits(&db);
+        assert!(reopened.app_closed_waiting("pi"));
+        assert!(!reopened.app_closed_waiting("opencode2"));
+        reopened.app_activity(&db, "opencode2", true, at);
+        reopened.app_activity(&db, "opencode2", false, at);
+        assert!(db
+            .with_connection(|conn| store::due(conn, at))
+            .unwrap()
+            .is_empty());
+        reopened.app_activity(&db, "pi", false, at);
+        assert!(!reopened.app_closed_waiting("pi"));
+        reopened.app_activity(&db, "pi", false, at + 1);
+        let due = db.with_connection(|conn| store::due(conn, at)).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].next_due_at, at);
+    }
+}
+
+#[test]
+fn a_changed_setting_releases_the_holds_that_wait_for_one_and_no_other() {
+    let (_dir, db) = store();
+    let held = [
+        ("model", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+        (
+            "tools",
+            r#"{"code":"tools_unsupported","own_app_setup":"opencode2"}"#,
+        ),
+        ("closed", r#"{"code":"app_closed","own_app_setup":"pi"}"#),
+        ("limit", r#"{"code":"account_limit"}"#),
+        ("off", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+        ("newer", r#"{"code":"cost_unknown","own_app_setup":"pi"}"#),
+    ];
+    db.with_connection(|conn| {
+        let run = |project: &str, batch: &str| {
+            conn.execute(
+                "INSERT INTO dream_task_runs(level, owner_id, task, kind, profile, started_at, outcome, batches_json)
+                 VALUES ('project', ?1, 'curate', 'curate', 'swe', 1, 'waiting', '[' || ?2 || ']')",
+                [project, batch],
+            )
+            .unwrap();
+        };
+        for (project, batch) in held {
+            conn.execute(
+                "INSERT INTO dream_schedules(level, owner_id, task, schedule, last_status, next_due_at)
+                 VALUES ('project', ?1, 'curate', ?2, 'waiting', NULL)",
+                [project, if project == "off" { "" } else { "0 3 * * *" }],
+            )
+            .unwrap();
+            run(project, batch);
+        }
+        run("newer", r#"{"code":"account_limit"}"#);
+    });
+    own_app_curate_fixture(&db).app_settings_changed(&db, 77);
+    let released: Vec<(String, i64)> = db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT owner_id, next_due_at FROM dream_schedules
+              WHERE next_due_at IS NOT NULL ORDER BY owner_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    });
+    assert_eq!(released, [("model".into(), 77), ("tools".into(), 77)]);
 }
 
 #[tokio::test]
@@ -1501,6 +1732,7 @@ async fn a_curate_run_stopped_by_its_budget_resumes_at_its_next_part() {
 
 #[tokio::test]
 async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
+    let capture = crate::test_log::capture();
     let (_dir, db) = store();
     let engine = engine(1);
     let mut client = Client::new(&["p/a"], &[]);
@@ -1518,6 +1750,15 @@ async fn an_account_wait_ends_the_run_as_a_wait_due_when_it_ends() {
         .settled(&engine)
         .await;
     assert_eq!(runs(&db)[0].1.as_deref(), Some("waiting"));
+    // The log names the reason, but not the other program's sentence.
+    let log = capture.text();
+    let ended = log
+        .lines()
+        .find(|line| line.contains("a task run ended"))
+        .unwrap();
+    assert!(ended.contains("outcome=waiting"), "{ended}");
+    assert!(ended.contains("reason=no_route"), "{ended}");
+    assert!(!ended.contains("every account is out"), "{ended}");
     let (_, status, _, due) = schedule(&db);
     assert_eq!(status.as_deref(), Some("waiting"));
     // Due when the wait ends, unless the next slot comes first.
@@ -2143,6 +2384,7 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         run_id: 1,
         gens: &[],
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     assert!(matches!(
         engine.commit(&db, &gate, |tx| FakeBatch(0).apply(tx, &reply, 1)),
@@ -2581,6 +2823,7 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         run_id: 9,
         gens: &gens,
         window: &|| Ok(()),
+        deletion_fence: None,
     };
     let applied = engine.commit(&db, &gate, |tx| RememberingBatch.apply(tx, &reply, 9));
     assert!(matches!(applied, Gated::Written(_)));

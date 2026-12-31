@@ -109,7 +109,7 @@ fn entry(path: &Path, access: Access) -> io::Result<Option<(File, FileInformatio
 
 const REPARSE_ERROR: i32 = ERROR_REPARSE_POINT_ENCOUNTERED as i32;
 
-pub(super) fn is_reparse_error(error: &io::Error) -> bool {
+pub(super) fn is_link_error(error: &io::Error) -> bool {
     error.raw_os_error() == Some(REPARSE_ERROR)
 }
 

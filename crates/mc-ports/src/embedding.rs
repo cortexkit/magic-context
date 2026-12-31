@@ -132,6 +132,14 @@ impl Provider {
         self.set_spend_owner(crate::spend::Owner::new(project_id, None));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spend_owner(&self) -> Option<&crate::spend::Owner> {
+        match self {
+            Self::Http(http) => Some(&http.spend.owner),
+            _ => None,
+        }
+    }
+
     pub(crate) fn set_spend_owner(&mut self, owner: crate::spend::Owner) {
         if let Self::Http(http) = self {
             http.spend.owner = owner;

@@ -1,0 +1,25 @@
+{
+  "available": true,
+  "effect": "Shows the changed memories in one rebuild",
+  "facts": [
+    {
+      "label": "Memory changes",
+      "noun": "memory",
+      "unit": "count",
+      "value": 1.0
+    },
+    {
+      "approx": true,
+      "label": "Rewrites once",
+      "unit": "tokens",
+      "value": 1224.0
+    }
+  ],
+  "figure": {
+    "label": "Context after",
+    "unit": "ratio",
+    "value": 0.10144444444444445,
+    "was": 0.10101010101010101
+  },
+  "version": "f1cb69e85d86c671412992e557bdeaa1c3517461bf9c5d0e35d5c599a537e00c"
+}

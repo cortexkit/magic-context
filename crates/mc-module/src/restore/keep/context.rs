@@ -13,6 +13,18 @@ use super::{sharing, Progress, Result};
 pub(super) const IMPORT_RECORDS: &str = "mc_import_records";
 pub(super) const IMPORT_REPLIES: &str = "mc_import_replies";
 
+/// The backup may not know that a project holds only this person's own chats.
+/// Mark it before its rows arrive, or they would be sent to other computers.
+/// The registry that owns the project confirms or lifts the mark later.
+pub(super) fn personal_projects(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO main.context_store_meta (key, value)
+         SELECT key, 'unchecked' FROM import_source.context_store_meta WHERE key GLOB ?1",
+        [format!("{}*", crate::personal::projects::PREFIX)],
+    )?;
+    Ok(())
+}
+
 pub(super) fn project_notes(
     conn: &mut Connection,
     key: &str,

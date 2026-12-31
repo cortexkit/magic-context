@@ -750,6 +750,38 @@ async fn project_leftovers_approval_is_only_loaded_or_resumed_on_its_computer() 
 }
 
 #[tokio::test]
+async fn leftovers_delete_queues_its_projects_side_chat_for_one_selected_group() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    let f = Leftovers::new().await;
+    for (project, name) in [
+        (PROJECT, "mc-dream:own:0.0"),
+        ("another-project", "mc-dream:other:0.0"),
+    ] {
+        let purpose = Purpose::dream("task", Some(project));
+        let child = SessionRef::new("runner", "harness", name);
+        assert!(Attribution {
+            db: f.db(),
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+    }
+    let params = f.review("notes").await;
+    let preview = f.preview(params.clone()).await;
+    let answer = f.run(run_params(params, &preview, REQUEST), &yes).await;
+    assert_eq!(answer["outcome"], "applied", "{answer}");
+    let names: Vec<_> = f
+        .db()
+        .with_connection(|conn| mc_db::side_chats::due(conn, crate::memory_writes::now_ms(), 10))
+        .unwrap()
+        .into_iter()
+        .map(|release| release.chat.session)
+        .collect();
+    assert_eq!(names, ["mc-dream:own:0.0"]);
+}
+
+#[tokio::test]
 async fn project_leftovers_reports_only_groups_with_changed_rows_kept() {
     for changed in [None, Some("notes"), Some("answers_local")] {
         let f = Leftovers::new().await;

@@ -1013,7 +1013,7 @@ pub(crate) fn record_setup(
     session: &mut crate::session::Session,
 ) {
     let preset = session.preset();
-    if preset.clean_slate() || !session.take_agent_record() {
+    if route.personal() || preset.clean_slate() || !session.take_agent_record() {
         return;
     }
     let Some(agent) = route

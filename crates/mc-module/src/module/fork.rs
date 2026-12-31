@@ -90,6 +90,17 @@ pub(super) async fn copy<C: RunnerClient>(
     else {
         return Err(Error::New("the provider holds no origin under this runner"));
     };
+    // A copy would carry a person's own chat to the agents, or theirs to the
+    // person's app and sign-in.
+    let saved_personal = saved
+        .chat_scope
+        .as_ref()
+        .is_some_and(|scope| scope.personal);
+    if route.personal() != saved_personal {
+        return Err(Error::New(
+            "a fork can't cross between personal and managed chats",
+        ));
+    }
     // Two chats without a project share everything, too: their heads hold
     // nothing of a project.
     let same_project = saved.setup_scope.as_ref().is_some_and(|scope| {
@@ -138,7 +149,7 @@ pub(super) async fn copy<C: RunnerClient>(
             "the origin changed before the shared boundary during the copy",
         ));
     }
-    let state = prepare_state(
+    let mut state = prepare_state(
         saved,
         view,
         &mids,
@@ -147,6 +158,9 @@ pub(super) async fn copy<C: RunnerClient>(
         rows.summarized_through(),
         same_project,
     );
+    if route.personal() {
+        state.chat_scope = route.chat_scope.as_deref().cloned();
+    }
     let longest_write = rows.write(db, key).map_err(Error::Wait)?;
     // A restart before this save leaves only the marked rows. The next
     // Setup deletes and recopies them, never restoring them as a new chat.

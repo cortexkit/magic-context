@@ -385,6 +385,39 @@ async fn user_commands_flush_unavailable_reasons() {
 }
 
 #[tokio::test]
+async fn refused_flush_keeps_the_new_host_compaction_floor() {
+    let (mut session, client, settings) = ready();
+    session.features.summarizer = true;
+    *client.refuse.lock().unwrap() = true;
+    *client.refusal.lock().unwrap() = Some(ViewRefusal::CutBeforeHostCompaction {
+        compacted_through: "old".into(),
+    });
+    let p = preview(&mut session, &client, &settings, "flush").await;
+    assert!(p.available, "{p:?}");
+    let request = wire::ModuleRunRequest::new(
+        preview_request(&session, "flush"),
+        p.version,
+        "audit-host-refusal",
+    );
+    let reply = session
+        .command_run(&client, &settings, &request)
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, "failed");
+    assert_eq!(client.offered.lock().unwrap().len(), 1);
+    assert!(
+        session.host_compaction.is_some(),
+        "flush discarded the boundary named by the host, along with the refused edits"
+    );
+    assert!(session
+        .wrapup_target
+        .as_ref()
+        .is_some_and(|target| target.host));
+    assert!(session.wrapup_retry.is_some());
+    assert!(session.wrapup_timer_ready);
+}
+
+#[tokio::test]
 async fn user_commands_push_failure_is_failed_and_replayed_without_retry() {
     for transport in [true, false] {
         let (mut session, client, settings) = ready();

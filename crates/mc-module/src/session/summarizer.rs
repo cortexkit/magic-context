@@ -96,6 +96,19 @@ impl Session {
         }
     }
 
+    pub(crate) fn summary_way(&self) -> crate::personal::Way {
+        self.way(crate::personal::Work::Summary)
+    }
+
+    /// Who does this work for the chat, if anybody may: after a way back to
+    /// the old plugin, nobody does any for a person's chats of that app.
+    pub(super) fn way(&self, work: crate::personal::Work) -> crate::personal::Way {
+        self.personal_background.as_ref().map_or_else(
+            || crate::personal::way(self.personal(), work),
+            |background| background.way(self.personal(), &self.key.harness, work),
+        )
+    }
+
     /// A summarizer run to start now, if one is due: the session has a
     /// summarizer, none is running, and the history it may read is worth a
     /// run at this usage.
@@ -111,7 +124,7 @@ impl Session {
         settings: &Settings,
         refused: bool,
     ) -> Option<run::Request> {
-        if !self.management.managed() {
+        if !self.management.managed() || !self.summary_way().available() {
             return None;
         }
         let _timing = crate::notice_cost_timing::span("trigger.summary_due");
@@ -698,6 +711,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
+        self.summary_way().available().then_some(())?;
         if self.payer_gate() == Some(crate::summary::payer::Gate::Setup) {
             if let Some(db) = &self.db {
                 crate::summary::follow::clear_payer_gate(db, &self.key);
@@ -711,10 +725,14 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
+        let way = self.summary_way();
+        way.available().then_some(())?;
         if !self.management.managed() {
             return None;
         }
-        if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
+        if way == crate::personal::Way::OwnApp {
+            self.restart_follow_for(settings, stops)
+        } else if self.payer_gate() == Some(crate::summary::payer::Gate::Resting) {
             self.wake_payer_follow(settings, stops, false).await
         } else {
             self.restart_follow(settings, stops)
@@ -727,6 +745,7 @@ impl Session {
         settings: &Settings,
         stops: &crate::stop_session::Sessions,
     ) -> Option<run::Request> {
+        self.summary_way().available().then_some(())?;
         if matches!(
             self.payer_gate(),
             Some(crate::summary::payer::Gate::Resting | crate::summary::payer::Gate::Setup)
@@ -741,6 +760,9 @@ impl Session {
         settings: &Settings,
         stops: &Arc<crate::stop_session::Sessions>,
     ) -> Option<run::Request> {
+        crate::personal::way(self.personal(), crate::personal::Work::ManagedPayerFollow)
+            .agents()
+            .then_some(())?;
         use crate::summary::payer::Gate;
         match self.payer_gate()? {
             Gate::Resting => self.wake_payer_follow(settings, stops, true).await,
@@ -1005,6 +1027,33 @@ impl Session {
         self.account_wait_admits_at(usage, crate::summary::account_wait::now_ms())
     }
 
+    pub(crate) fn waits_for_own_app(&self) -> Option<bool> {
+        if !self.personal() {
+            return None;
+        }
+        let refusal = &self.account_wait.as_ref()?.refusal;
+        (refusal.own_app_setup() == Some(self.key.harness.as_str()))
+            .then(|| refusal.own_app_notice().is_some())
+    }
+
+    pub(crate) fn release_own_app_wait(&mut self, setup: bool) -> bool {
+        if self
+            .waits_for_own_app()
+            .is_some_and(|notice| setup || notice)
+        {
+            self.account_wait = None;
+            self.set_no_model(None);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn own_app_wait_is_lasting(&self) -> bool {
+        self.account_wait
+            .as_ref()
+            .is_some_and(|wait| wait.refusal.own_app_lasting())
+    }
+
     pub(super) fn account_wait_admits_at(&mut self, usage: f64, now: i64) -> Option<AccountAdmit> {
         self.account_wait_admits_for(usage, now, false)
     }
@@ -1198,9 +1247,8 @@ impl Session {
         }
     }
 
-    /// A summarizer run ended. New summaries are stored, and when usage is at
-    /// the execute threshold the view that shows them is built now: the pass
-    /// that held its work for this summary is waiting on it.
+    /// A summarizer run ended. New summaries are stored. Outside a person's
+    /// ongoing wrap-up, a pass at the execute threshold can use them now.
     ///
     /// Returns the conversation the two-pass historian's second turn
     /// continues, once its first turn's summaries and candidates are stored.
@@ -1244,7 +1292,9 @@ impl Session {
             }
             _ => None,
         };
-        let session_stopped = result.as_ref().is_err_and(run::SummaryError::is_stopped);
+        let session_stopped = result
+            .as_ref()
+            .is_err_and(|error| error.is_stopped() && !error.input_deleted());
         if session_stopped && self.wrapup_attempt {
             self.stop_wrapup_retry();
         }
@@ -1288,6 +1338,13 @@ impl Session {
             through: self.summarized_through(),
         });
         let summarized = match result {
+            Err(error) if error.input_deleted() => {
+                if let Some(reservation) = reservation {
+                    self.drain.release(reservation);
+                }
+                self.restore_floor_lift(lift);
+                return None;
+            }
             Ok(Some(summarized)) => {
                 // The runner served the summarizer, so whatever account wait
                 // an earlier send met is over, and an older one that arrives
@@ -1476,6 +1533,10 @@ impl Session {
         self.pending_publication.is_some()
     }
 
+    pub(crate) fn take_deleted_summary_input(&mut self) -> bool {
+        std::mem::take(&mut self.summary_input_deleted)
+    }
+
     /// Retry before the next view or summary decision. A failed transcript
     /// read is not evidence that the words changed, so keep the result held.
     pub(crate) async fn retry_summary_publication<C: RunnerClient>(
@@ -1575,6 +1636,10 @@ impl Session {
         fault: PublishFault,
         now_ms: i64,
     ) -> Option<PendingPublication> {
+        if fault == PublishFault::InputDeleted {
+            self.summary_input_deleted = true;
+            return None;
+        }
         // When an earlier try was stored after all, the rows are there and
         // the session doesn't know them: the next summary would then collide
         // with them as this one did.
@@ -1696,6 +1761,8 @@ impl Session {
                 reverted_from: self.reverted_summaries.map(|reverted| reverted.sequence()),
                 damaged_from: self.damaged_summaries_from,
             };
+            let child = publication.result.source.child();
+            let fact = child.map(crate::attribution::fact_id);
             let stored = db.publish_summaries_with_receipt(
                 &self.key.harness,
                 &self.key.session,
@@ -1703,6 +1770,7 @@ impl Session {
                 publication.result.publication.as_ref(),
                 &publication.recall,
                 obsolete,
+                child.zip(fact.as_deref()),
                 now_ms,
             )?;
             if let Some(telemetry) = &publication.result.telemetry {
@@ -1732,7 +1800,7 @@ impl Session {
             telemetry,
             ..
         } = summarized;
-        self.note_stretch_check();
+        self.note_stretch_publication(!validated.compartments.is_empty());
         self.no_progress = None;
         // Stored together with these summaries, the delete is done.
         self.reverted_summaries = None;
@@ -1777,6 +1845,7 @@ impl Session {
         summarized: run::Summarized,
         now_ms: i64,
     ) -> Option<run::Continuation> {
+        let person_wrapup = self.person_wrapup();
         let continuation = self.accept_publication(summarized, now_ms);
         // The last summary of a harness switch's wrap-up: the worker hands
         // over a fully rebuilt view right after this, and a view built here
@@ -1784,15 +1853,25 @@ impl Session {
         if self.switch_view_pending() || self.host_handover_due() {
             return continuation;
         }
+        self.wrapup_waiting_history(now_ms);
         // The signed-thinking hold applies here as on a notice: the summary
         // lands on the next pass the hold lets through.
+        let must_fit = self.refused_request_over();
         let pressure = self.pressure();
+        if !must_fit
+            && !pass::in_force_band(&pressure, settings)
+            && !self.numbers_view_due()
+            && ((person_wrapup && self.wrapup_flush_pending())
+                || self.wrapup_visible_summaries() < self.summaries.len())
+        {
+            return continuation;
+        }
         let execute = pass::at_execute(&pressure, settings)
             && !self.signed_thinking_held(&pressure, settings);
         // A request that did not fit waits for this summary, but the last
         // reading is from before it. Nothing cached or signed is worth
         // keeping for a request that can't be sent.
-        if execute || self.refused_request_over() {
+        if execute || must_fit {
             let (view, _) = self.build_now(client, settings).await;
             if let Some(view) = view {
                 self.publish(client, view).await;
@@ -1807,6 +1886,7 @@ impl Session {
         settings: &Settings,
         continuation: run::Continuation,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        self.summary_way().available().then_some(())?;
         Some(crate::summary::two_pass::turn_two::Job {
             owner: self.key.clone(),
             project: self.writable_memory_level()?,
@@ -1829,6 +1909,7 @@ impl Session {
         settings: &Settings,
         payer_wake: bool,
     ) -> Option<crate::summary::two_pass::turn_two::Job> {
+        self.summary_way().available().then_some(())?;
         if !self.management.managed() {
             return None;
         }
@@ -1845,9 +1926,10 @@ impl Session {
         let root = self.workdir.clone();
         let live = self.live_pack_authority.clone();
         let keep = settings.keep_subagents;
+        let app = self.personal();
         let saved = tokio::task::spawn_blocking(move || {
             saved_reply_or_payer(
-                &db, &owner, &project, root, &live, prompts, keep, payer_wake,
+                &db, &owner, &project, root, &live, prompts, keep, payer_wake, app,
             )
         })
         .await

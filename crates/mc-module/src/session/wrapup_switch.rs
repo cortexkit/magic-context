@@ -149,10 +149,12 @@ impl Session {
             return Ok(());
         };
         target.switch = true;
+        let history = self.wrapup_history.take();
         if self.save().is_err() {
             if let Some(target) = &mut self.wrapup_target {
                 target.switch = false;
             }
+            self.wrapup_history = history;
             return Err(self.target_not_saved("unavailable"));
         }
         Ok(())
@@ -188,7 +190,12 @@ impl Session {
             project: self.project.clone(),
             workdir: self.workdir.clone(),
             paying_agent: None,
-            chat_scope: None,
+            chat_scope: self
+                .chat_scope
+                .as_ref()
+                .filter(|scope| scope.personal)
+                .cloned()
+                .map(Arc::new),
             agent_id: self.agent_id.clone(),
         }
     }
@@ -304,9 +311,9 @@ impl Session {
         // A `ctx_keep` waiting for the next rebuild lands in this one.
         let kept = self.ready_keep(false).cloned();
         let (view, _) = self.build(settings, None, true, kept.as_ref());
-        let (delivered, saved) = match view {
+        let (delivered, saved, _) = match view {
             Some(view) => self.publish_recorded(client, view).await,
-            None => (false, None),
+            None => (false, None, None),
         };
         if !delivered {
             // Only the switch asked for this rebuild. Left due, the fold

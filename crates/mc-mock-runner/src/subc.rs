@@ -387,6 +387,7 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
                 operation(ops::SESSION_APPLIED_VIEW, ManagementOperationKind::Query),
                 operation(ops::SESSION_APPLY_VIEW, ManagementOperationKind::Mutate),
                 operation(ops::SESSION_SEND, ManagementOperationKind::Mutate),
+                operation(runner_ops::SESSION_RELEASE, ManagementOperationKind::Mutate),
                 operation(
                     runner_ops::SESSION_SEND_STATUS,
                     ManagementOperationKind::Query,
@@ -441,6 +442,7 @@ pub struct Handler {
     /// The scopes of played sessions with a project.
     pub scopes: Arc<Scopes>,
     callers: Mutex<HashMap<u16, Caller>>,
+    session_retention: bool,
 }
 
 impl Handler {
@@ -451,7 +453,13 @@ impl Handler {
             hosts: Arc::default(),
             scopes: Arc::default(),
             callers: Mutex::default(),
+            session_retention: false,
         }
+    }
+
+    pub fn with_session_retention(mut self) -> Self {
+        self.session_retention = true;
+        self
     }
 
     /// The session a provider op is about: the one the route is bound to,
@@ -468,6 +476,10 @@ impl Handler {
     /// session's project, as a real runner creates the child there and
     /// refuses a scope without one.
     fn host_and_session(&self, channel: u16) -> Result<(Host, String), Refusal> {
+        self.bound_session(channel, true)
+    }
+
+    fn bound_session(&self, channel: u16, require_folder: bool) -> Result<(Host, String), Refusal> {
         let caller = self
             .callers
             .lock()
@@ -503,7 +515,10 @@ impl Handler {
             .cloned()
             .ok_or_else(Refusal::unknown_session)?;
         let is_child = !hosts.contains_key(&(caller.harness.clone(), caller.session.clone()));
-        if is_child && (host.project_root().is_none() || caller.workdir != host.project_root()) {
+        if require_folder
+            && is_child
+            && (host.project_root().is_none() || caller.workdir != host.project_root())
+        {
             return Err(Refusal::new(
                 codes::INVALID_PARAMS,
                 "a child session needs a scope with the session's project folder",
@@ -517,8 +532,22 @@ impl Handler {
         let (method, params) = wire::decode(body)?;
         match method.as_str() {
             "role.describe" => {
-                let (host, _) = self.host_and_session(channel)?;
-                Ok(json!({"result": host.describe()}))
+                let (host, _) = self.bound_session(channel, false)?;
+                let mut answer = host.describe();
+                answer["majors"] = json!([]);
+                answer["implementation_version"] = json!(env!("CARGO_PKG_VERSION"));
+                if self.session_retention {
+                    use cortexkit_role_llm_runner::capabilities::SESSION_RETENTION;
+                    answer["capabilities"]
+                        .as_array_mut()
+                        .expect("mock capabilities")
+                        .push(json!(SESSION_RETENTION));
+                    answer["session_retention"] =
+                        json!(cortexkit_role_llm_runner::describe::SessionRetention::new(
+                            7, 86_400_000, false
+                        ));
+                }
+                Ok(json!({"result": answer}))
             }
             ops::SESSION_ENTRIES => {
                 let request: ReadRequest = wire::params(params)?;
@@ -557,6 +586,12 @@ impl Handler {
                 let request: SendRequest = wire::params(params)?;
                 let (host, session) = self.host_and_session(channel)?;
                 Ok(json!({"result": host.send(&session, request)?}))
+            }
+            runner_ops::SESSION_RELEASE if self.session_retention => {
+                use cortexkit_role_llm_runner::session_retention::{ReleaseReply, ReleaseRequest};
+                let _: ReleaseRequest = wire::params(params)?;
+                let (host, session) = self.bound_session(channel, false)?;
+                Ok(json!({"result": ReleaseReply::new(host.release_child(&session)?)}))
             }
             runner_ops::SESSION_SEND_STATUS | runner_ops::SEND_STATUS => {
                 let request: SendStatusRequest = wire::params(params)?;

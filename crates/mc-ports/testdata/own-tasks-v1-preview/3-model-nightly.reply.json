@@ -1,9 +1,0 @@
-{
-  "result": {
-    "none": {
-      "code": "cost_unknown",
-      "retryable": false,
-      "message": "No model is chosen for nightly work."
-    }
-  }
-}

@@ -1,0 +1,29 @@
+{
+  "available": true,
+  "effect": "Older messages become summaries over one or more model runs; they replace messages in the prompt once, when it's done.",
+  "facts": [
+    {
+      "label": "To summarize",
+      "noun": "messages",
+      "unit": "count",
+      "value": 4.0
+    },
+    {
+      "approx": true,
+      "label": "Raw history",
+      "unit": "tokens",
+      "value": 400.0
+    },
+    {
+      "label": "Stay raw",
+      "noun": "messages",
+      "unit": "count",
+      "value": 20.0
+    },
+    {
+      "label": "Summarizer",
+      "state": "ready"
+    }
+  ],
+  "version": "eb7f6ce1851f59b43b7fb1543d67e2748af00b820db72fdbef62630aa2a62a3a"
+}

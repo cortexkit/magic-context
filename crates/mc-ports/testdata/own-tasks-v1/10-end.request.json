@@ -1,0 +1,6 @@
+{
+  "method": "personal.task_end",
+  "params": {
+    "conversation": "fixture-conversation"
+  }
+}

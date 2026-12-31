@@ -630,6 +630,7 @@ fn batch(db: &ContextDb, action: &Action<'_>) -> rusqlite::Result<bool> {
             )?;
             if ended > 0 {
                 forget_imports(&tx, removal, action.computer)?;
+                release_project_side_chats(&tx, removal.project)?;
             }
             tx.commit()
         })?;
@@ -712,6 +713,9 @@ fn batch(db: &ContextDb, action: &Action<'_>) -> rusqlite::Result<bool> {
                 ReviewedDelete::from_approved_review(removal.project, &approved_memories),
             )?;
         }
+        if deleted > 0 {
+            release_project_side_chats(&tx, removal.project)?;
+        }
         tx.execute(
             "UPDATE project_removal_groups SET next_item = ?3, deleted = deleted + ?4,
                     kept_changed = kept_changed + ?5
@@ -729,6 +733,17 @@ fn batch(db: &ContextDb, action: &Action<'_>) -> rusqlite::Result<bool> {
         tx.commit()?;
         Ok(true)
     })
+}
+
+pub(crate) fn release_project_side_chats(
+    tx: &rusqlite::Transaction<'_>,
+    project: &str,
+) -> rusqlite::Result<()> {
+    mc_db::side_chats::deleted(
+        tx,
+        &[mc_db::side_chats::Scope::Project(project)],
+        crate::memory_writes::now_ms(),
+    )
 }
 
 fn delete_person_shared(

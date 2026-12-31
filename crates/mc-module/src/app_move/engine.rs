@@ -95,8 +95,11 @@ impl Unmanaged for Production {
 
 pub(crate) struct Engine {
     pub(super) db: Arc<ContextDb>,
+    pub(super) background: Arc<crate::personal::Background>,
     pub(super) old: PathBuf,
     pub(super) store: Arc<Store>,
+    #[cfg(test)]
+    pub(super) settings_paths: super::settings::UserPaths,
     pub(super) admission: std::sync::Mutex<()>,
     pub(super) free_bytes: fn(&std::path::Path) -> std::io::Result<u64>,
     #[cfg(test)]
@@ -121,30 +124,13 @@ impl Engine {
         let db = module.import_context()?;
         let store = module.app_move_store()?;
         let old = crate::storage_paths::old_context_db_path().ok()?;
-        db.with_connection(|conn| {
-            if let Some(id) = state::open_id(conn)? {
-                for unit in super::units::chat_targets(conn, &id)? {
-                    if let Some(target) = unit
-                        .target
-                        .filter(|target| unit.state == "copying" && target != &unit.key.source)
-                    {
-                        module
-                            .journal()
-                            .gate()
-                            .load_orphan_import(super::chats::hold_name(&unit.key), target);
-                    }
-                }
-            }
-            Ok::<_, rusqlite::Error>(())
-        })
-        .map_err(super::database)
-        .ok()?;
-        Some(Arc::new(Self::new(
-            db,
-            store,
-            old,
-            Arc::new(Production(module)),
-        )))
+        db.with_connection(|conn| super::replacement::restore_holds(conn, module.journal().gate()))
+            .map_err(super::database)
+            .ok()?;
+        let background = module.personal_background();
+        let mut engine = Self::new(db, store, old, Arc::new(Production(module)));
+        engine.background = background;
+        Some(Arc::new(engine))
     }
 
     pub(super) fn new(
@@ -153,10 +139,15 @@ impl Engine {
         old: PathBuf,
         backend: Arc<dyn Backend>,
     ) -> Self {
+        let background =
+            Arc::new(db.with_connection(|conn| crate::personal::Background::load(conn)));
         Self {
             db,
+            background,
             store,
             old,
+            #[cfg(test)]
+            settings_paths: super::settings::UserPaths::default(),
             admission: Default::default(),
             free_bytes: crate::restore::available_disk_bytes,
             #[cfg(test)]
@@ -181,6 +172,16 @@ impl Engine {
         let _worker = self.work.lock().await;
         let mut prepared: Option<(Observed, Arc<PreparedCopy>)> = None;
         let path = self.db.path.clone();
+        if let Err(error) = retry(|| {
+            super::replacement::settle_replacements(&path, &self.store, self.backend.clone())
+        })
+        .await
+        {
+            let _ = super::internal(format_args!(
+                "could not recover offline chat replacements ({})",
+                error.code
+            ));
+        }
         let mut span: Option<(String, String, Instant)> = None;
         loop {
             let record = retry(|| {
@@ -190,7 +191,7 @@ impl Engine {
                     let Some(id) = state::open_id(&conn)? else {
                         return Ok(None);
                     };
-                    Ok(state::load(&conn, &id)?.filter(|m| m.state == "running"))
+                    Ok(state::load(&conn, &id)?.filter(|m| m.state() == "running"))
                 })
             })
             .await;
@@ -383,7 +384,7 @@ impl Engine {
                         // batches are still usable after a busy writer.
                         *self.copying.lock().expect("copying project") = Some(identity);
                         let result = super::projects::copy(
-                            path,
+                            &self.db,
                             &record.id,
                             unit,
                             snapshot.clone(),
@@ -458,7 +459,7 @@ impl Engine {
         let (path, id, step) = (self.db.path.clone(), record.id.clone(), record.step.clone());
         blocking(move || {
             Ok(state::load(&state::read(&path)?, &id)?
-                .is_some_and(|record| record.state == "running" && record.step == step))
+                .is_some_and(|record| record.state() == "running" && record.step == step))
         })
         .await
     }
@@ -468,7 +469,7 @@ impl Engine {
             &self.db.path,
             &record.id,
             self.store.clone(),
-            self.backend.as_ref(),
+            self.backend.clone(),
         )
         .await?;
         let (path, id) = (self.db.path.clone(), record.id.clone());

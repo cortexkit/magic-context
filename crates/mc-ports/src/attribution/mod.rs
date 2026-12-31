@@ -132,29 +132,68 @@ impl Purpose {
 pub struct Attribution<'a> {
     pub db: &'a ContextDb,
     pub purpose: &'a Purpose,
+    pub deletion_fence: Option<&'a mc_db::side_chats::Fence>,
 }
 
 impl Attribution<'_> {
     /// Record that `child` is being created for this purpose, unless its
     /// fact is already stored, and wake the event publisher after the commit
-    /// that stored a new one. A fact that can't be stored is logged as a
-    /// warning and the run goes on without it.
-    pub fn record(&self, child: &SessionRef) {
+    /// that stored a new one. The caller must not send when it cannot keep
+    /// the fact that makes a future release possible.
+    pub fn record(&self, child: &SessionRef) -> bool {
         let stored = fact(child, self.purpose, crate::memory_writes::now_ms()).and_then(|fact| {
+            let fence = self
+                .deletion_fence
+                .map(|fence| serde_json::to_string(fence).expect("deletion fence serializes"));
             self.db
-                .with_connection(|conn| insert(conn, &fact))
+                .with_connection(|conn| insert_fenced(conn, &fact, fence.as_deref()))
                 .map_err(|error| error.to_string())
         });
         match stored {
-            Ok(true) => self.db.attribution_recorded(),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(
-                target: "mc_module::attribution",
-                session = %child.session,
-                %error,
-                "ck-mc: attribution: a child runs without an attribution fact"
-            ),
+            Ok(inserted) => {
+                if inserted {
+                    self.db.attribution_recorded();
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(target: "mc_module::attribution", session = %child.session, %error,
+                    "ck-mc: attribution: a side chat could not be recorded before its first send");
+                false
+            }
         }
+    }
+
+    pub fn permits_send(&self, child: &SessionRef) -> bool {
+        self.db
+            .with_connection(|conn| {
+                if let Some(fence) = self.deletion_fence {
+                    if !fence.permits(conn, false)? {
+                        return Ok(false);
+                    }
+                }
+                child_may_publish(conn, child, false)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn release_after_deletion(&self, child: &SessionRef) {
+        if let Err(error) = self.db.with_connection(|conn| {
+            mc_db::side_chats::requeue(conn, child, crate::memory_writes::now_ms())
+        }) {
+            tracing::warn!(%error, "ck-mc: could not requeue a side chat after its input was deleted");
+        }
+    }
+}
+
+pub fn child_may_publish(
+    conn: &Connection,
+    child: &SessionRef,
+    independent_memories: bool,
+) -> rusqlite::Result<bool> {
+    match mc_db::side_chats::Fence::stored(conn, &fact_id(child))? {
+        Some(fence) => fence.permits(conn, independent_memories),
+        None => Ok(true),
     }
 }
 
@@ -262,11 +301,16 @@ pub(crate) fn fact(child: &SessionRef, purpose: &Purpose, now_ms: i64) -> Result
 
 /// Store `fact` unless a fact with its id is already stored. Whether it was
 /// stored now. The insert is its own commit.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn insert(conn: &Connection, fact: &Fact) -> rusqlite::Result<bool> {
+    insert_fenced(conn, fact, None)
+}
+
+fn insert_fenced(conn: &Connection, fact: &Fact, fence: Option<&str>) -> rusqlite::Result<bool> {
     conn.execute(
-        "INSERT OR IGNORE INTO attribution_facts(fact_id, body, recorded_at_ms)
-         VALUES (?1, ?2, ?3)",
-        params![fact.fact_id, fact.body, fact.recorded_at_ms],
+        "INSERT OR IGNORE INTO attribution_facts(fact_id, body, recorded_at_ms, deletion_fence)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![fact.fact_id, fact.body, fact.recorded_at_ms, fence],
     )
     .map(|inserted| inserted == 1)
 }

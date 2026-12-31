@@ -134,6 +134,63 @@ impl Store {
 // --- Which primers a run refreshes ---
 
 #[test]
+fn managed_refresh_omits_personal_questions_and_summary_orientation() {
+    use crate::dreamer::chat_filter::{Sources, CHAT_SOURCES};
+
+    let store = store();
+    store.compartment(
+        "ses-1",
+        10,
+        "Managed work",
+        Some("The bronze telescope points north."),
+        "",
+    );
+    store.compartment(
+        "private",
+        10,
+        "Personal work",
+        Some("The blue umbrella is a secret."),
+        "",
+    );
+    let now = now_ms();
+    store.db.with_connection(|conn| {
+        insert_candidate(conn, &candidate(1, now));
+        insert_candidate(
+            conn,
+            &Candidate {
+                session: "private".into(),
+                ..candidate(2, now)
+            },
+        );
+        for id in 1..=2 {
+            insert_primer(
+                conn,
+                &Primer {
+                    sources: vec![id],
+                    answer_refreshed_at: None,
+                    ..primer(id)
+                },
+                "active",
+            );
+        }
+    });
+    let keys = [("opencode".into(), "private".into())]
+        .into_iter()
+        .collect();
+    CHAT_SOURCES.sync_scope(Sources::from_chats(Some(keys), false), || {
+        store.with_context(|context| {
+            let batches = RefreshPrimers.refresh_batches(context).unwrap();
+            let [batch] = batches.as_slice() else {
+                panic!("expected one managed refresh")
+            };
+            assert!(batch.message.contains("The bronze telescope points north."));
+            assert!(!batch.message.contains("The blue umbrella is a secret."));
+            assert_eq!(batch.primer.id, 1);
+        });
+    });
+}
+
+#[test]
 fn a_run_refreshes_stale_primers_least_recently_refreshed_first_at_most_five() {
     let primers = vec![
         // Fresh: answered and not asked again since.

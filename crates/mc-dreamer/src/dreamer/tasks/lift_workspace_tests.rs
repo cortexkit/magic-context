@@ -533,7 +533,9 @@ fn a_workspace_verdict_moves_the_row_with_history_and_undoing_the_run_puts_it_ba
             "project".into(),
             PROJECT.into(),
             Some(PROJECT.into()),
-            3,
+            // From 2: an undo is the person's own change, which counts in the
+            // high part.
+            0x1_0003,
             "Rule 1.".into()
         )
     );

@@ -98,6 +98,16 @@ impl Fixture {
             }
         );
         assert!(self.marker().exists());
+        // Only this module's list says what its own codes mean.
+        let own = [STORE_UNREADABLE, "kept_not_written", "fonso_not_made_here"];
+        let refused: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(self.dir().join(cortexkit_restore::folder::REFUSED_NAME)).unwrap(),
+        )
+        .unwrap();
+        let causes = own
+            .contains(&expected)
+            .then(|| serde_json::json!([{"code": expected, "group": "disk"}]));
+        assert_eq!(refused.get("causes"), causes.as_ref(), "{refused}");
     }
 }
 
@@ -189,7 +199,7 @@ fn preflight_refusals_leave_both_stores_and_the_marker_byte_for_byte() {
 
 #[test]
 fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
-    use mc_db::startup_error::{StartupError, StoreFile};
+    use mc_db::startup_error::{Sign, StartupError, StoreFile};
 
     for store in [StoreFile::Context, StoreFile::Sessions] {
         let f = Fixture::new();
@@ -206,9 +216,136 @@ fn damaged_restored_store_returns_typed_damage_after_marking_the_refusal() {
             &Default::default(),
         );
         assert!(
-            matches!(result, Err(StartupError::Damaged(damage, _)) if damage.store == store && damage.code == rusqlite::ffi::SQLITE_NOTADB)
+            matches!(result, Err(StartupError::Damaged(damage, _)) if damage.store == store && damage.sign == Sign::Sqlite(rusqlite::ffi::SQLITE_NOTADB))
         );
         f.refused(STORE_UNREADABLE);
+    }
+}
+
+#[tokio::test]
+async fn a_log_from_before_the_start_is_kept_until_the_start_has_succeeded() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE as KEEPS;
+
+    for found in [false, true] {
+        let f = Fixture::new();
+        if found {
+            for (store, change) in [
+                (
+                    f.context(),
+                    "INSERT INTO schema_migrations_meta (key, value) VALUES ('k', 'v')",
+                ),
+                (
+                    f.sessions(),
+                    "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+                ),
+            ] {
+                let live = f.dir().join("live.db");
+                fs::copy(&store, &live).unwrap();
+                let conn = Connection::open(&live).unwrap();
+                conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {change}"))
+                    .unwrap();
+                fs::copy(&live, &store).unwrap();
+                fs::copy(
+                    f.dir().join("live.db-wal"),
+                    super::read_only::sidecar(&store, "-wal"),
+                )
+                .unwrap();
+            }
+        }
+        let (db, store) = f.start(NOW, |_| ()).unwrap();
+        let keeps = |db: &ContextDb, store: &Store| {
+            [
+                db.with_connection(|conn| conn.db_config(KEEPS)).unwrap(),
+                store
+                    .with_connection_for_restore(|conn| conn.db_config(KEEPS))
+                    .unwrap(),
+            ]
+        };
+        assert_eq!(keeps(&db, &store), [found; 2]);
+        let module = crate::module::Module::with_journal_for_start(
+            crate::transport::SubcRunnerClient::new(
+                f.dir().join("unused-connection.json"),
+                std::sync::Arc::new(crate::child_scopes::ChildScopes::new(MODULE)),
+            ),
+            crate::pass::Settings::default(),
+            db,
+            store,
+            std::sync::Arc::new(crate::agent_data::Journal::in_memory()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            keeps(module.store_db().unwrap(), &module.serving_store().unwrap()),
+            [false; 2],
+            "a module that serves must merge its log when it stops"
+        );
+    }
+}
+
+fn save_chat(f: &Fixture) {
+    Connection::open(f.sessions())
+        .unwrap()
+        .execute(
+            "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_empty_context_store_is_damage_once_a_chat_was_saved() {
+    let f = Fixture::new();
+    save_chat(&f);
+    fs::write(f.context(), b"").unwrap();
+    let sessions = fs::read(f.sessions()).unwrap();
+    for _ in 0..2 {
+        let error = f.start(NOW, |_| ()).err().unwrap();
+        assert_eq!(error, "mc.db: the file is empty");
+        assert!(fs::read(f.context()).unwrap().is_empty());
+        assert_eq!(fs::read(f.sessions()).unwrap(), sessions);
+    }
+}
+
+#[test]
+fn an_empty_context_store_without_a_chat_is_a_first_start_again() {
+    for sessions in [Some(&b""[..]), None] {
+        let f = Fixture::new();
+        fs::write(f.context(), b"").unwrap();
+        match sessions {
+            Some(bytes) => fs::write(f.sessions(), bytes).unwrap(),
+            None => fs::remove_file(f.sessions()).unwrap(),
+        }
+        let (db, _store) = f.start(NOW, |_| ()).unwrap();
+        db.with_connection(|conn| {
+            assert_eq!(
+                crate::context_db::live_schema_version(conn).unwrap(),
+                i64::from(crate::context_db::SCHEMA_VERSION)
+            );
+        });
+    }
+}
+
+#[test]
+fn an_empty_sessions_store_beside_summaries_is_named_in_the_log() {
+    for summaries in [false, true] {
+        let f = Fixture::new();
+        if summaries {
+            crate::retire::metadata::test_guard::open(f.context())
+                .unwrap()
+                .execute(
+                    "INSERT INTO compartments (session_id, sequence, start_message, end_message, title, content, created_at)
+                     VALUES ('s', 1, 1, 2, 'A title', 'A summary', 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        fs::write(f.sessions(), b"").unwrap();
+        let (started, log) = crate::test_log::logged(|| f.start(NOW, |_| ()));
+        started.unwrap();
+        assert_eq!(log.contains("sessions.db was empty"), summaries, "{log}");
+        let (again, log) = crate::test_log::logged(|| f.start(NOW, |_| ()));
+        again.unwrap();
+        assert!(!log.contains("sessions.db was empty"), "{log}");
     }
 }
 

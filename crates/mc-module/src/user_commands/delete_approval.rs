@@ -28,7 +28,7 @@ fn refusal(error: OperatorConfirmError) -> &'static str {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Command {
+pub(crate) enum Command {
     GlobalMemory,
     WorkspaceMemory,
     ProjectMemory,
@@ -38,7 +38,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) fn from_id(id: &str) -> Option<Self> {
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "global_memory_delete" => Self::GlobalMemory,
             "workspace_memory_delete" => Self::WorkspaceMemory,

@@ -90,8 +90,39 @@ impl<T> Progress<T> {
         match self {
             Progress::Indexed(value) => value,
             Progress::Stopped(hold) => panic!("expected the chat to be indexed, got {hold:?}"),
+            Progress::AppPaused => panic!("expected the chat to be indexed, but the app paused"),
         }
     }
+}
+
+async fn batch<C: EntryReader>(
+    client: &C,
+    conn: &mut Connection,
+    index: &super::super::messages::IndexGeneration,
+    key: &SessionRef,
+    mark: &mut Mark,
+    activity: &mut Activity,
+) -> Result<Progress<bool>, BatchError> {
+    let reader = BatchReader {
+        client,
+        admit: None,
+    };
+    super::batch(&reader, conn, index, key, mark, activity).await
+}
+
+async fn index_batch<C: EntryReader>(
+    client: &C,
+    conn: &mut Connection,
+    index: &super::super::messages::IndexGeneration,
+    key: &SessionRef,
+    mark: &mut Mark,
+    activity: &mut Activity,
+) -> Result<Progress<bool>, BatchError> {
+    let reader = BatchReader {
+        client,
+        admit: None,
+    };
+    super::index_batch(&reader, conn, index, key, mark, activity).await
 }
 
 pub async fn index_moved_window(
@@ -398,6 +429,35 @@ impl Fixture {
             expected as i64
         );
     }
+}
+
+#[tokio::test]
+async fn disconnect_discards_the_in_flight_page_and_resumes_at_setup() {
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::new(PAGE_ENTRIES + 1);
+    let worker = f.worker();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.client.pause.lock().unwrap() = Some(release.clone());
+    let open = Arc::new(AtomicBool::new(true));
+    let connected = open.clone();
+    let admit: Arc<Admit> = Arc::new(move || connected.load(Ordering::SeqCst));
+    worker.mark_when(&f.key, f.client.mark(None), false, admit.clone());
+    tokio::time::timeout(Duration::from_secs(5), f.client.started.notified())
+        .await
+        .expect("the indexer reached the app read");
+    open.store(false, Ordering::SeqCst);
+    release.add_permits(2);
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(f.client.reads.load(Ordering::SeqCst), 1);
+    f.assert_rows(0);
+
+    *f.client.pause.lock().unwrap() = None;
+    open.store(true, Ordering::SeqCst);
+    worker.mark_when(&f.key, f.client.mark(None), true, admit);
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows((PAGE_ENTRIES + 1) as usize);
+    assert_eq!(f.client.reads.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -777,6 +837,26 @@ async fn coalesced_batches_fill_the_gap_in_order_without_duplicate_fts_rows() {
     worker.mark(&f.key, f.client.mark(None));
     worker.idle(&f.key).await.unwrap();
     f.assert_rows(1_201);
+}
+
+#[tokio::test]
+async fn own_app_indexing_waits_for_the_next_admitted_setup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new(4);
+    let worker = f.worker();
+    let allowed = Arc::new(AtomicBool::new(false));
+    let gate = {
+        let allowed = allowed.clone();
+        Arc::new(move || allowed.load(Ordering::Acquire))
+    };
+    worker.mark_when(&f.key, f.client.mark(None), false, gate.clone());
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(0);
+    allowed.store(true, Ordering::Release);
+    worker.mark_when(&f.key, f.client.mark(None), true, gate);
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(4);
 }
 
 #[tokio::test]

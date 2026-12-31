@@ -868,6 +868,7 @@ pub fn publish(db: &ContextDb, job: &Request, summarized: &Summarized) {
         summarized.publication.as_ref(),
         &crate::context_db::Recall::default(),
         crate::context_db::Obsolete::default(),
+        None,
         10,
     )
     .unwrap();

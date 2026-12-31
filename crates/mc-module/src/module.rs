@@ -52,10 +52,12 @@ use crate::summary::run;
 use crate::summary::stretch::write::{queue, schedule};
 
 mod app_reads;
+mod app_waits;
 pub(crate) mod chat_erase;
 mod compaction;
 pub(crate) use compaction::SetupWait;
 mod dreamer;
+mod dreamer_personal;
 #[cfg(test)]
 mod dreamer_restart_tests;
 #[cfg(test)]
@@ -75,7 +77,10 @@ mod retire;
 mod routing_changes;
 mod saved_state;
 mod sharing;
+pub(crate) mod side_chat_releases;
 mod stretch_worker;
+mod summary_work;
+use summary_work::{AppSummary, SummaryWork};
 #[cfg(test)]
 mod stretch_worker_tests;
 mod summary_route_retry;
@@ -108,6 +113,8 @@ pub enum ModuleError {
     Tool(String),
     /// A move holds the session ([`crate::agent_data`]).
     Gated(crate::agent_data::Gated),
+    /// The project could not be marked local before admitting personal writes.
+    LocalProjectUnavailable,
 }
 
 pub struct Module<C> {
@@ -156,6 +163,7 @@ struct Inner<C> {
     /// the `statement_order` module). In memory only: after a restart every
     /// session is set up again.
     set_up: Mutex<HashMap<SessionRef, SetUp>>,
+    app_summary_waits: app_waits::Summaries,
     setup_count: AtomicUsize,
     old_database_unreadable: std::sync::OnceLock<bool>,
     /// The chats whose waiting jobs were dropped because their stores could
@@ -176,6 +184,7 @@ struct Inner<C> {
     agent_data: crate::agent_data::Service,
     /// Each session's project, from its Setup route's scope.
     session_projects: Arc<Mutex<HashMap<SessionRef, crate::route::Project>>>,
+    project_checks: Arc<crate::personal::projects::Checks>,
     /// Projects with recent activity: folder and the last Setup or notice
     /// time, keyed by project id. Upkeep runs for these.
     active_projects: Mutex<HashMap<String, (String, i64)>>,
@@ -183,6 +192,9 @@ struct Inner<C> {
     /// The dreamer, which runs scheduled memory tasks for the projects this
     /// process has sessions of. `None` without `mc.db`.
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
+    app_dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
+    personal_activity: Mutex<HashMap<SessionRef, i64>>,
+    personal_background: Arc<crate::personal::Background>,
     /// Once the dreamer has learned a project, its last chat can go quiet
     /// without taking the project out of maintenance.
     dreamer_folders: Mutex<DreamerFolders>,
@@ -268,6 +280,7 @@ struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
     management: crate::management::Management,
+    personal: bool,
     view_seen: Arc<AtomicBool>,
     live: watch::Sender<()>,
 }
@@ -280,6 +293,7 @@ thread_local! {
 enum Job {
     Command {
         request: crate::user_commands::Request,
+        personal_setup: bool,
         reply: oneshot::Sender<Result<Value, subc_protocol::ErrorBody>>,
     },
     /// The harness switch's `wrapup.start` on this chat.
@@ -360,12 +374,16 @@ enum Job {
     SummaryFinished(
         Box<Result<Option<run::Summarized>, run::SummaryError>>,
         crate::agent_data::busy::RunGuard,
+        Option<Arc<()>>,
     ),
     Stretch(stretch_worker::Event),
     StretchOrdinaryEnded,
     /// A second turn met the runner's account wait: the session's summaries
     /// wait for the time it named, as after a first turn that met it.
     AccountWait(crate::summary::account_wait::AccountWait),
+    OwnAppOpened {
+        setup: bool,
+    },
     /// Entorhinal's answer, read again after a Setup, for the project and
     /// workspace the session's folder is in now
     /// ([`Session::follow_workspace`]).
@@ -524,7 +542,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         agent_data: bool,
         starting: bool,
     ) -> Result<Self, mc_db::startup_error::StartupError> {
-        use mc_db::startup_error::StartupError;
+        use mc_db::startup_error::{StartupError, StoreFile};
         if let Some(db) = &db {
             if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
                 tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
@@ -555,6 +573,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     return Err(error);
                 }
             }
+            // From here on nothing that the stores hold can end the start.
+            db.opened_for_good()
+                .map_err(|error| StoreFile::Context.sqlite(error, |error| error.to_string()))?;
+        }
+        if let Some(store) = &store {
+            store
+                .opened_for_good()
+                .map_err(|error| StoreFile::Sessions.sqlite(error, |error| error.to_string()))?;
         }
         // A worker that was running when a move took its chat must not save
         // over what the mover wrote: every session save asks the gate.
@@ -640,6 +666,25 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             gate: journal.gate().clone(),
         });
         let dreamer_enabled = dreamer.is_some() && config.initial_dreamer_enabled();
+        // A person's own projects follow the person's own settings, never the
+        // managed ones, as their chats do.
+        let app_dreamer = dreamer.as_ref().map(|engine| {
+            let settings = config.clone();
+            let mural_settings = config.clone();
+            Arc::new(
+                engine
+                    .for_personal_projects()
+                    .with_embedding(Arc::new(move |_| {
+                        settings.resolve_personal("", 0).embedding
+                    }))
+                    .with_mural_enabled(Arc::new(move |_, _| {
+                        mural_settings.resolve_personal("", 0).mural_enabled
+                    })),
+            )
+        });
+        let personal_background = Arc::new(db.as_ref().map_or_else(Default::default, |db| {
+            db.with_connection(|conn| crate::personal::Background::load(conn))
+        }));
         let (stretch_lifetime, stretch_live) = watch::channel(());
         let module = Self {
             inner: Arc::new(Inner {
@@ -656,6 +701,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 journal,
                 workers: Mutex::new(HashMap::new()),
                 set_up: Mutex::new(HashMap::new()),
+                app_summary_waits: app_waits::Summaries::default(),
                 setup_count: AtomicUsize::new(0),
                 old_database_unreadable: std::sync::OnceLock::new(),
                 given_up: Default::default(),
@@ -671,9 +717,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 stop_sessions: Arc::default(),
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
+                project_checks: Default::default(),
                 active_projects: Mutex::new(HashMap::new()),
                 upkeep_wake: upkeep::WakeProjects::default(),
+                app_dreamer,
                 dreamer,
+                personal_activity: Mutex::default(),
+                personal_background,
                 dreamer_folders: Mutex::default(),
                 labs: Arc::default(),
                 dreamer_enabled: AtomicBool::new(dreamer_enabled),
@@ -793,7 +843,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Where the module's settings come from.
-    #[cfg(feature = "managed-settings")]
     pub fn config(&self) -> &Config {
         &self.inner.config
     }
@@ -814,6 +863,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
 
     pub(crate) fn import_context(&self) -> Option<Arc<ContextDb>> {
         self.inner.db.clone()
+    }
+
+    pub(crate) fn personal_background(&self) -> Arc<crate::personal::Background> {
+        self.inner.personal_background.clone()
     }
 
     pub(crate) fn app_move_store(&self) -> Option<Arc<Store>> {
@@ -1049,6 +1102,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // moves the quiet time.
             let mut quiet_from = None;
             let mut wrapup_timer = wrapup_timer::Timer::default();
+            let mut summary_work = SummaryWork::new();
             let mut route_wait = None;
             let mut summary_stopped = false;
             loop {
@@ -1083,7 +1137,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 #[cfg(test)]
                 inner.jobs_unread.store(unread.len(), Ordering::Relaxed);
                 if session.as_mut().is_some_and(Session::take_stretch_check) {
-                    stretches.request();
+                    if session.as_ref().is_some_and(Session::personal) {
+                        stretches.published();
+                    } else {
+                        stretches.request();
+                    }
                 }
                 let retry = session.as_ref().and_then(Session::wrapup_retry_deadline);
                 wrapup_timer.set(retry);
@@ -1113,6 +1171,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // write's own run limit bounds that. Wait for its end
                         // or for a job, never for a time already past.
                         let finishing_write = quiet_at <= now && stretches.in_flight();
+                        if finishing_write
+                            && !stretches.is_quiet()
+                            && session.as_ref().is_some_and(Session::personal)
+                        {
+                            // Hold the worker only for the result, not for any
+                            // permission earned while the app was answering.
+                            stretches.go_quiet();
+                            #[cfg(test)]
+                            inner.worker_stretches_quiet.store(true, Ordering::Relaxed);
+                        }
                         let time_to_rest = if retry.is_some() {
                             !stretches.is_quiet()
                         } else {
@@ -1195,6 +1263,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // that was unloaded while idle (its quiet carry), or restart
                         // the idle clock that decides when a session is unloaded.
                         let input = match session.as_ref().filter(|session| session.compacting()) {
+                            Some(session)
+                                if !crate::personal::way(
+                                    session.personal(),
+                                    crate::personal::Work::SummaryLab,
+                                )
+                                .agents() =>
+                            {
+                                Err("the summary lab cannot run in a personal chat".into())
+                            }
                             Some(session) if inner.journal.gate().check(&held_key).is_ok() => {
                                 let (root, model, usable) = session.config_inputs_for(None);
                                 let settings = inner.config.resolve_for_project(
@@ -1349,6 +1426,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     let resumed = resume(&inner, &held_key, quiet).await;
                     if !matches!(&job, Job::RetrySummaryRoutes(_))
                         && resumed.supports_stretch_writes()
+                        && !resumed.personal()
                     {
                         stretches.request();
                     }
@@ -1372,6 +1450,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::RetrySummaryRoutes(_)
                         | Job::SummaryFinished(..)
                         | Job::AccountWait(_)
+                        | Job::OwnAppOpened { .. }
                 );
                 let starts = saved_state::needs(&job, session.as_ref(), !unread.is_empty());
                 let mut stored = None;
@@ -1447,8 +1526,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             inner.db.clone(),
                             inner.store.clone(),
                         );
+                        cold.personal_background = Some(inner.personal_background.clone());
                         project_packs::load_saved(&inner, agent.as_deref(), &mut cold);
                         cold.memory_context_not_read_yet();
+                        inner.client.runner_scope(&held_key, cold.chat_scope());
                         session = Some(cold);
                     }
                 }
@@ -1481,9 +1562,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         };
                         let (root, model_key, usable) = session.config_inputs_for(incoming);
                         let project = session.config_project_id();
-                        inner
-                            .config
-                            .resolve_for_project(root, project, &model_key, usable)
+                        if session.personal() {
+                            inner.config.resolve_personal(&model_key, usable)
+                        } else {
+                            inner
+                                .config
+                                .resolve_for_project(root, project, &model_key, usable)
+                        }
                     }
                     // The first tool call of a session that has no Setup: only
                     // the project's settings matter to its tools.
@@ -1492,10 +1577,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     (_, None) => match &carry {
                         Some(carry) => {
                             let (root, model_key, usable) = carry.config_inputs();
-                            let project = carry.config_project_id();
-                            inner
-                                .config
-                                .resolve_for_project(root, project, &model_key, usable)
+                            if carry.personal() {
+                                inner.config.resolve_personal(&model_key, usable)
+                            } else {
+                                let project = carry.config_project_id();
+                                inner
+                                    .config
+                                    .resolve_for_project(root, project, &model_key, usable)
+                            }
                         }
                         None => Settings::default(),
                     },
@@ -1504,29 +1593,56 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     owner: Some(owner), ..
                 } = &job
                 {
-                    settings = settings.with_spending_owner(owner.clone());
+                    settings = if owner.is_personal() {
+                        let (_, model, usable) = session.as_ref().map_or_else(
+                            || {
+                                carry
+                                    .as_ref()
+                                    .map_or((None, String::new(), 0), |carry| carry.config_inputs())
+                            },
+                            Session::config_inputs,
+                        );
+                        inner.config.resolve_personal(&model, usable)
+                    } else {
+                        settings.with_spending_owner(owner.clone())
+                    };
                 }
                 let settings = &settings;
                 let mut wrapup_stop_reply = None;
                 let mut wrapup_launch = None;
                 let mut publication_settled = false;
+                let mirror_app_wait = matches!(
+                    &job,
+                    Job::SummaryFinished(..)
+                        | Job::AccountWait(_)
+                        | Job::OwnAppOpened { .. }
+                        | Job::Setup(..)
+                        | Job::Notice(_)
+                );
                 if on_summaries
                     && !matches!(&job, Job::SummaryFinished(..) | Job::RetrySummaryRoutes(_))
                 {
                     if let Some(session) = session.as_mut().filter(|s| s.has_pending_publication())
                     {
-                        if let Some(continuation) = session
+                        let publication = summary_work.publishing();
+                        let continuation = session
                             .retry_summary_publication(
                                 inner.client.as_ref(),
                                 crate::summary::account_wait::now_ms(),
                             )
-                            .await
-                        {
-                            if let Some(job) = session.turn_two_job(settings, continuation) {
-                                start_turn_two(&inner, own.clone(), job, session);
-                            }
-                        }
+                            .await;
                         publication_settled = !session.has_pending_publication();
+                        if publication_settled {
+                            settle_summary(
+                                &inner,
+                                &own,
+                                session,
+                                settings,
+                                continuation,
+                                summary_work.published(publication.as_ref()),
+                            )
+                            .await;
+                        }
                     }
                 }
                 let publish_app = !matches!(
@@ -1611,7 +1727,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::Resume => {
                         if inner.journal.gate().check(&held_key).is_ok() {
-                            stretches.resume_from_move();
+                            stretches
+                                .resume_from_move(session.as_ref().is_some_and(Session::personal));
                         }
                         continue;
                     }
@@ -1668,7 +1785,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             .await
                                             .or_else(|| session.pending_wrapup_summary(settings))
                                         {
-                                            start_summary(&inner, own.clone(), request, &held_key);
+                                            start_summary(
+                                                &inner,
+                                                own.clone(),
+                                                request,
+                                                session,
+                                                &mut summary_work,
+                                            );
                                         }
                                         SwitchWrapupAnswer::Done(done)
                                     }
@@ -1680,7 +1803,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         };
                         let _ = reply.send(answer);
                     }
-                    Job::Command { request, reply } => {
+                    Job::Command {
+                        request,
+                        personal_setup,
+                        reply,
+                    } => {
+                        if personal_setup && !session.as_ref().is_some_and(Session::personal) {
+                            let _ = reply.send(Err(crate::personal::setup_required()));
+                            continue;
+                        }
                         let read_only =
                             matches!(&request, crate::user_commands::Request::Preview(_));
                         let wrapup_run = matches!(
@@ -1734,7 +1865,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         .await
                                         .or_else(|| session.pending_wrapup_summary(settings))
                                     {
-                                        start_summary(&inner, own.clone(), request, &held_key);
+                                        start_summary(
+                                            &inner,
+                                            own.clone(),
+                                            request,
+                                            session,
+                                            &mut summary_work,
+                                        );
                                     }
                                 }
                             }
@@ -1776,7 +1913,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                             &inner,
                                             own.clone(),
                                             request,
-                                            &held_key,
+                                            session,
+                                            &mut summary_work,
                                             Some(work),
                                         );
                                     }
@@ -1801,7 +1939,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             }
                             let _ = until.await;
                             if inner.journal.gate().check(&held_key).is_ok() {
-                                stretches.resume_from_move();
+                                stretches.resume_from_move(
+                                    session.as_ref().is_some_and(Session::personal),
+                                );
                             }
                         }
                         continue;
@@ -1862,14 +2002,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 wrapup_timer.delivered();
                                 let now = crate::summary::account_wait::now_ms();
                                 if session.fire_wrapup_publication_retry(deadline, now) {
-                                    if let Some(job) = session
+                                    let publication = summary_work.publishing();
+                                    let continuation = session
                                         .retry_summary_publication(inner.client.as_ref(), now)
-                                        .await
-                                        .and_then(|continuation| {
-                                            session.turn_two_job(settings, continuation)
-                                        })
-                                    {
-                                        start_turn_two(&inner, own.clone(), job, session);
+                                        .await;
+                                    if !session.has_pending_publication() {
+                                        settle_summary(
+                                            &inner,
+                                            &own,
+                                            session,
+                                            settings,
+                                            continuation,
+                                            summary_work.published(publication.as_ref()),
+                                        )
+                                        .await;
                                     }
                                 } else if let Some(request) =
                                     session.fire_wrapup_retry(settings, deadline, now)
@@ -1900,6 +2046,37 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         wrapup_stop_reply = Some((mark, reply));
                     }
                     Job::Setup(route, request, features, management, view_seen, mut done) => {
+                        if route.personal() {
+                            app_waits::opened(&inner, &held_key, true);
+                        }
+                        if let (Some(db), Some(project)) = (&inner.db, &route.project) {
+                            if db
+                                .with_connection(|conn| {
+                                    crate::personal::projects::held(conn, &project.id)
+                                })
+                                .unwrap_or(false)
+                            {
+                                // Keep old project notes hidden while the registry
+                                // confirms that this project now has an agent.
+                                if !route.personal() {
+                                    let _ = db.with_connection(|conn| {
+                                        crate::personal::projects::recheck_on_managed_setup(
+                                            conn,
+                                            &project.id,
+                                        )
+                                    });
+                                }
+                                let (db, client, checks, project) = (
+                                    db.clone(),
+                                    inner.client.clone(),
+                                    inner.project_checks.clone(),
+                                    project.id.clone(),
+                                );
+                                tokio::spawn(async move {
+                                    checks.refresh(&db, client.as_ref(), &project).await;
+                                });
+                            }
+                        }
                         match &mut session {
                             // A session that so far only called tools starts
                             // afresh below, like any new one.
@@ -1925,6 +2102,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         done,
                                     )
                                     .await;
+                                let app_released = existing.release_own_app_wait(true);
                                 if management != crate::management::Management::Nothing {
                                     crate::retire::record_setup(
                                         inner
@@ -1943,8 +2121,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     .setup_follow(settings, &inner.stop_sessions)
                                     .await
                                     .or_else(|| existing.host_setup_summary(settings))
+                                    .or_else(|| {
+                                        app_released
+                                            .then(|| existing.summary_due(settings))
+                                            .flatten()
+                                    })
                                 {
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        existing,
+                                        &mut summary_work,
+                                    );
                                 }
                             }
                             _ => {
@@ -1958,6 +2147,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     fresh.inherit_memory_context(old);
                                 }
                                 fresh.use_live_move_gate(Arc::clone(inner.journal.gate()));
+                                fresh.personal_background = Some(inner.personal_background.clone());
                                 fresh.set_store(inner.store.clone());
                                 fresh.share_refused_reads(&inner.refused_reads);
                                 let mut stored =
@@ -2058,7 +2248,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                         &mut fresh,
                                     );
                                 }
-                                if fresh.supports_stretch_writes() {
+                                if fresh.supports_stretch_writes() && !fresh.personal() {
                                     stretches.request();
                                 }
                                 // A first turn an earlier module process sent for
@@ -2069,7 +2259,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     .await
                                     .or_else(|| fresh.host_setup_summary(settings))
                                 {
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        &fresh,
+                                        &mut summary_work,
+                                    );
                                 }
                                 session = Some(fresh);
                             }
@@ -2083,16 +2279,39 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             continue;
                         }
                         if let Some(session) = &mut session {
+                            let app_released = if session.personal() {
+                                app_waits::opened(&inner, &held_key, false);
+                                session.release_own_app_wait(false)
+                            } else {
+                                false
+                            };
                             if let Some(request) = session
                                 .notice(inner.client.as_ref(), settings, notice)
                                 .await
+                                .or_else(|| {
+                                    app_released
+                                        .then(|| session.summary_due(settings))
+                                        .flatten()
+                                })
                             {
-                                start_summary(&inner, own.clone(), request, &held_key);
+                                start_summary(
+                                    &inner,
+                                    own.clone(),
+                                    request,
+                                    session,
+                                    &mut summary_work,
+                                );
                             }
                         }
                     }
-                    Job::SummaryFinished(result, counted) => {
+                    Job::SummaryFinished(result, counted, id) => {
+                        let Ok(app) = summary_work.completed(id.as_ref()) else {
+                            continue;
+                        };
                         let progressed = matches!(&*result, Ok(Some(_)));
+                        let input_deleted = (*result)
+                            .as_ref()
+                            .is_err_and(run::SummaryError::input_deleted);
                         if let Some(session) = &mut session {
                             let payer_override = matches!(
                                 &*result,
@@ -2124,18 +2343,43 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 // The stop job can precede the in-flight summary's refusal.
                                 session.stop_summary_route_retry();
                             }
-                            if let Some(job) = continuation.and_then(|continuation| {
-                                session.turn_two_job(settings, continuation)
-                            }) {
-                                start_turn_two(&inner, own.clone(), job, session);
+                            session
+                                .offer_released_wrapup(inner.client.as_ref(), settings)
+                                .await;
+                            if session.has_pending_publication() {
+                                if let (Some(id), Some(app)) = (id, app) {
+                                    summary_work.hold_publication(id, app);
+                                }
+                            } else {
+                                settle_summary(&inner, &own, session, settings, continuation, app)
+                                    .await;
                             }
                             // A run that made progress is followed at once by
                             // the next one a numbers floor or a wrap-up still
                             // needs, not by the session's next notice.
-                            if payer_retry_now && !session.has_pending_publication() {
+                            let deleted_publication = session.take_deleted_summary_input();
+                            if (input_deleted || deleted_publication)
+                                && !session.has_pending_publication()
+                            {
+                                if let Some(request) = session.summary_due(settings) {
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
+                                }
+                            } else if payer_retry_now && !session.has_pending_publication() {
                                 if let Some(mut request) = session.summary_due(settings) {
                                     request.payer_replacement = true;
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
                                 }
                             } else if (progressed || payer_override)
                                 && !session.has_pending_publication()
@@ -2144,7 +2388,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     .pending_numbers_summary(settings)
                                     .or_else(|| session.pending_wrapup_summary(settings))
                                 {
-                                    start_summary(&inner, own.clone(), request, &held_key);
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
                                 }
                             }
                         }
@@ -2156,6 +2406,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::AccountWait(wait) => {
                         if let Some(session) = &mut session {
                             session.account_refused(wait);
+                        }
+                    }
+                    Job::OwnAppOpened { setup } => {
+                        if let Some(session) = &mut session {
+                            if session.release_own_app_wait(setup) {
+                                if let Some(request) = session.summary_due(settings) {
+                                    start_summary(
+                                        &inner,
+                                        own.clone(),
+                                        request,
+                                        session,
+                                        &mut summary_work,
+                                    );
+                                }
+                            }
                         }
                     }
                     Job::Workspace { project, workspace } => {
@@ -2225,11 +2490,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         // After the answer: the runner is waiting for it, and
                         // ends the turn whether or not a summary starts.
-                        if let Some(request) = session
-                            .as_mut()
-                            .and_then(|session| session.refusal_summary(settings))
-                        {
-                            start_summary(&inner, own.clone(), request, &held_key);
+                        if let Some(session) = &mut session {
+                            if let Some(request) = session.refusal_summary(settings) {
+                                start_summary(
+                                    &inner,
+                                    own.clone(),
+                                    request,
+                                    session,
+                                    &mut summary_work,
+                                );
+                            }
                         }
                     }
                     Job::Tool {
@@ -2252,6 +2522,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                         if session.is_none() {
                             let mut fresh = Session::tools_only(&route, inner.db.clone());
+                            fresh.personal_background = Some(inner.personal_background.clone());
+                            inner.client.runner_scope(&held_key, fresh.chat_scope());
                             if !without_state {
                                 fresh.set_store(inner.store.clone());
                             }
@@ -2274,13 +2546,44 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let session = session.as_mut().expect("tool session");
                         let (root, model, usable) = session.config_inputs();
                         let project = session.config_project_id();
-                        let settings = inner
-                            .config
-                            .resolve_for_project(root, project, &model, usable)
-                            .with_spending_owner(route.spend_owner());
-                        let config = inner.config.catalog_for_tool_call(root, project);
+                        let (settings, config, personal_mode) = if route.personal() {
+                            (
+                                inner.config.resolve_personal(&model, usable),
+                                inner.config.personal_catalog(),
+                                Some(crate::management::personal(&inner.config)),
+                            )
+                        } else {
+                            (
+                                inner
+                                    .config
+                                    .resolve_for_project(root, project, &model, usable)
+                                    .with_spending_owner(route.spend_owner()),
+                                inner.config.catalog_for_tool_call(root, project),
+                                None,
+                            )
+                        };
                         timing.mark("config");
-                        let (answer, undo) = if !session.serves_tool(&name, &config) {
+                        let omitted = personal_mode.is_some_and(|mode| {
+                            mode == crate::management::Management::Nothing
+                                || (!mode.managed()
+                                    && matches!(
+                                        name.as_str(),
+                                        "ctx_reduce" | "ctx_expand" | "ctx_keep"
+                                    ))
+                        });
+                        let scope_mismatch = route.personal() != session.personal()
+                            || (route.personal_worker()
+                                && session.preset() != crate::catalog::Preset::Worker)
+                            || (route.personal()
+                                && name == "ctx_memory"
+                                && crate::memory_tool::writes(&input)
+                                && route.project.as_ref().map(|project| project.id.as_str())
+                                    != session.config_project_id());
+                        let (answer, undo) = if scope_mismatch {
+                            let message =
+                                "The app must set up this chat again before using its tools.";
+                            (Err(ModuleError::Tool(message.into())), None)
+                        } else if omitted || !session.serves_tool(&name, &config) {
                             (Err(ModuleError::UnknownTool(name.clone())), None)
                         } else if name == "ctx_memory" && !settings.memory_enabled {
                             (
@@ -2294,7 +2597,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 project_packs::ensure(&inner, &route, session, None, &own).await;
                                 timing.mark("memory_context");
                             }
-                            let dreamer = (name == "ctx_memory"
+                            let dreamer = (!route.personal()
+                                && name == "ctx_memory"
                                 && crate::memory_tool::uses_keeper(&input))
                             .then(|| inner.config.keeper_tool_settings());
                             let (answer, undo) = session
@@ -2324,26 +2628,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                     Job::PreUser {
+                        owner,
                         text,
                         now,
                         mut reply,
-                        ..
                     } => {
                         // Whoever asked may leave while the job is queued or
                         // while it searches. Only the search ends then; the
                         // rest of the job is done as for any other message.
+                        let unchanged = |personal| {
+                            owner
+                                .as_ref()
+                                .is_none_or(|owner| owner.is_personal() == personal)
+                        };
                         let answer = match (&session, &carry) {
-                            (Some(session), _) => {
+                            (Some(session), _) if unchanged(session.personal()) => {
                                 session
                                     .pre_user_unless(settings, &text, now, reply.closed())
                                     .await
                             }
-                            (None, Some(carry)) => {
+                            (None, Some(carry)) if unchanged(carry.personal()) => {
                                 carry
                                     .pre_user_unless(settings, &text, now, reply.closed())
                                     .await
                             }
-                            (None, None) => Addition::default(),
+                            _ => Addition::default(),
                         };
                         let _ = reply.send(answer);
                         // A person's message is followed by the runner's next
@@ -2352,7 +2661,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // for the resume.
                         if let Some(quiet) = carry.take() {
                             let resumed = resume(&inner, &held_key, quiet).await;
-                            if resumed.supports_stretch_writes() {
+                            if resumed.supports_stretch_writes() && !resumed.personal() {
                                 stretches.request();
                             }
                             session = Some(resumed);
@@ -2404,6 +2713,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 if let Some(session) = &mut session {
                     session.finish_revert();
                 }
+                if mirror_app_wait {
+                    inner.app_summary_waits.record(
+                        &held_key,
+                        session.as_ref().and_then(Session::waits_for_own_app),
+                    );
+                }
                 if may_take_up_replies && inner.journal.gate().check(&held_key).is_ok() {
                     if let Some(session) = &mut session {
                         if let Some(job) = session.saved_turn_two(settings, payer_wake).await {
@@ -2413,6 +2728,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 job,
                                 session,
                                 SecondTurn::Saved { payer_wake },
+                                None,
                             );
                         }
                     }
@@ -2443,13 +2759,31 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .await;
                     }
                     session.settle_wrapup_status();
-                    session.restore_wrapup_retry_schedule(crate::summary::account_wait::now_ms());
+                    let now = crate::summary::account_wait::now_ms();
+                    session.restore_wrapup_retry_schedule(now);
+                    session.wrapup_waiting_history(now);
+                    session
+                        .offer_released_wrapup(inner.client.as_ref(), settings)
+                        .await;
                     session.app_publish_update(&inner.app_read, app_checkpoint);
                     if refresh_search && session.search_enabled() {
                         if let Some(search) = &inner.search {
                             let key = session.key().clone();
                             let mark = session.search_mark();
-                            if search_setup {
+                            if session.personal() {
+                                let background = inner.personal_background.clone();
+                                let harness = key.harness.clone();
+                                search.mark_when(
+                                    &key,
+                                    mark,
+                                    search_setup,
+                                    Arc::new(move || {
+                                        background
+                                            .way(true, &harness, crate::personal::Work::Index)
+                                            .available()
+                                    }),
+                                );
+                            } else if search_setup {
                                 search.mark_setup(&key, mark);
                             } else {
                                 search.mark(&key, mark);
@@ -2531,9 +2865,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     break;
                 }
-                if let Some((request, work)) = wrapup_launch {
+                if let (Some((request, work)), Some(session)) = (wrapup_launch, session.as_ref()) {
                     // Save the retry state before handing the attempt to the runner.
-                    start_registered_summary(&inner, own.clone(), request, &held_key, Some(work));
+                    start_registered_summary(
+                        &inner,
+                        own.clone(),
+                        request,
+                        session,
+                        &mut summary_work,
+                        Some(work),
+                    );
                 }
             }
         };
@@ -2749,6 +3090,7 @@ fn hold(
         | Job::WrapupRetry(..)
         | Job::WrapupStop(..)
         | Job::AccountWait(_)
+        | Job::OwnAppOpened { .. }
         | Job::Workspace { .. }
         | Job::ProjectPack(..) => {
             if held.is_empty() {
@@ -2843,6 +3185,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Stretch(_) => "history_stretch",
         Job::StretchOrdinaryEnded => "history_stretch_ordinary_ended",
         Job::AccountWait(_) => "account_wait",
+        Job::OwnAppOpened { .. } => "own_app_opened",
         Job::Workspace { .. } => "workspace",
         Job::ProjectPack(..) => "project_pack",
         Job::Recent { .. } => "recent",
@@ -3099,20 +3442,23 @@ fn start_summary<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Arc<Inner<C>>,
     worker: mpsc::WeakUnboundedSender<Job>,
     request: run::Request,
-    session: &SessionRef,
+    session: &Session,
+    work: &mut SummaryWork<C>,
 ) {
-    start_registered_summary(inner, worker, request, session, None);
+    start_registered_summary(inner, worker, request, session, work, None);
 }
 
 fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Arc<Inner<C>>,
     worker: mpsc::WeakUnboundedSender<Job>,
     request: run::Request,
-    session: &SessionRef,
+    session: &Session,
+    work: &mut SummaryWork<C>,
     registered: Option<crate::stop_session::Work>,
 ) {
+    let app = work.begin(&inner.client, session);
     *inner.summaries_running.lock().expect("summary count") += 1;
-    let counted = inner.runs.start(session);
+    let counted = inner.runs.start(session.key());
     let inner = Arc::clone(inner);
     tokio::spawn(wrapup_timer::inherit_clock(async move {
         let telemetry = inner.search.as_ref().map(|writer| {
@@ -3122,12 +3468,20 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
                 request.trigger,
             )
         });
-        let run = Box::pin(run::run_tracked(
-            inner.client.as_ref(),
-            inner.db.as_deref(),
-            &request,
-            telemetry,
-        ));
+        let run: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> = match &app {
+            Some((_, app)) => Box::pin(run::run_tracked(
+                app.as_ref(),
+                inner.db.as_deref(),
+                &request,
+                telemetry,
+            )),
+            None => Box::pin(run::run_tracked(
+                inner.client.as_ref(),
+                inner.db.as_deref(),
+                &request,
+                telemetry,
+            )),
+        };
         let tracked = async {
             match registered {
                 Some(work) => work.run(run).await,
@@ -3155,7 +3509,11 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
         let summarized = matches!(result, Ok(Some(_)));
         let delivered = worker.upgrade().is_some_and(|worker| {
             worker
-                .send(Job::SummaryFinished(Box::new(result), counted))
+                .send(Job::SummaryFinished(
+                    Box::new(result),
+                    counted,
+                    app.map(|(id, _)| id),
+                ))
                 .is_ok()
         });
         if !delivered {
@@ -3174,18 +3532,28 @@ fn start_registered_summary<C: RunnerClient + Router + Send + Sync + 'static>(
     }));
 }
 
-/// Run the two-pass historian's second turn beside the session's worker.
-/// It writes only memories and candidate rows, never the session's state,
-/// so only account waits and a stretch wake come back to the worker;
-/// [`Module::idle`] waits for it as for a summary, and it counts for
-/// `session` until it ends.
-fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
+/// A durable publication can pass its adapter to the next turn. If that
+/// turn cannot run, close the conversations whose replies have been read.
+async fn settle_summary<C: RunnerClient + Router + Send + Sync + 'static>(
     inner: &Arc<Inner<C>>,
-    worker: mpsc::WeakUnboundedSender<Job>,
-    job: crate::summary::two_pass::turn_two::Job,
+    worker: &mpsc::WeakUnboundedSender<Job>,
     session: &Session,
+    settings: &Settings,
+    continuation: Option<run::Continuation>,
+    app: Option<AppSummary<C>>,
 ) {
-    start_second_turn(inner, worker, job, session, SecondTurn::New);
+    let own_app = session.personal();
+    if app.is_some() == own_app {
+        if let Some(job) =
+            continuation.and_then(|continuation| session.turn_two_job(settings, continuation))
+        {
+            start_second_turn(inner, worker.clone(), job, session, SecondTurn::New, app);
+            return;
+        }
+    }
+    if let Some(app) = app {
+        app.finish_work().await;
+    }
 }
 
 /// What a second-turn job does.
@@ -3203,6 +3571,7 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
     job: crate::summary::two_pass::turn_two::Job,
     session: &Session,
     kind: SecondTurn,
+    app: Option<AppSummary<C>>,
 ) {
     let Some(db) = inner.db.clone() else {
         return;
@@ -3210,22 +3579,49 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
     *inner.summaries_running.lock().expect("summary count") += 1;
     let counted = inner.runs.start(session.key());
     let authority = session.live_pack_authority();
+    let app = app.or_else(|| {
+        (matches!(kind, SecondTurn::Saved { .. }) && session.personal())
+            .then(|| summary_work::app(&inner.client, session.key()))
+    });
+    let chat_sources = Module::<C>::chat_source_reader(inner, true);
+    let app_harness = app.as_ref().map(|_| session.key().harness.clone());
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let run = async {
+        async fn run<C: RunnerClient>(
+            client: &C,
+            db: &ContextDb,
+            job: &crate::summary::two_pass::turn_two::Job,
+            stops: Arc<crate::stop_session::Sessions>,
+            authority: crate::summary::two_pass::pack_authority::Live,
+            kind: SecondTurn,
+        ) -> crate::summary::two_pass::turn_two::Outcome {
             use crate::summary::two_pass::turn_two::{recover_at_setup, recover_live, run_live};
-            let (client, stops) = (inner.client.as_ref(), inner.stop_sessions.clone());
             match kind {
-                SecondTurn::New => run_live(client, &db, &job, stops, authority).await,
+                SecondTurn::New => run_live(client, db, job, stops, authority).await,
                 SecondTurn::Saved { payer_wake: false } => {
-                    recover_live(client, &db, &job, stops, authority).await
+                    recover_live(client, db, job, stops, authority).await
                 }
                 SecondTurn::Saved { payer_wake: true } => {
-                    recover_at_setup(client, &db, &job, stops, authority).await
+                    recover_at_setup(client, db, job, stops, authority).await
                 }
             }
+        }
+        let execute = async {
+            let stops = inner.stop_sessions.clone();
+            match &app {
+                Some(app) => run(app.as_ref(), &db, &job, stops, authority, kind).await,
+                None => run(inner.client.as_ref(), &db, &job, stops, authority, kind).await,
+            }
         };
-        let outcome = crate::job_panic::caught("turn_two", &job.owner.session, run).await;
+        let protected = crate::summary::two_pass::turn_two::with_chat_sources(
+            chat_sources,
+            app_harness,
+            execute,
+        );
+        let outcome = crate::job_panic::caught("turn_two", &job.owner.session, protected).await;
+        if let Some(app) = app {
+            app.finish_work().await;
+        }
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
         if let Some(project) = job.actual_project() {
@@ -3265,6 +3661,9 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
 }
 
 fn route_settings(config: &Config, route: &Route, model_key: &str, usable: u64) -> Settings {
+    if route.personal() {
+        return config.resolve_personal(model_key, usable);
+    }
     config.resolve_for_project(
         route
             .project

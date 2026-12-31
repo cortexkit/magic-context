@@ -1,0 +1,31 @@
+{
+  "method": "personal.task_run",
+  "params": {
+    "chat": "own-fixture-chat",
+    "conversation": "fixture-conversation",
+    "entry": {
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "sign_in": "si-fixture-anthropic"
+    },
+    "max_output_tokens": 32000,
+    "messages": [
+      {
+        "role": "user",
+        "text": "Sum this up: …"
+      },
+      {
+        "role": "assistant",
+        "text": "A summary."
+      },
+      {
+        "role": "user",
+        "text": "Compare it with these memories: …"
+      }
+    ],
+    "system": "You write summaries.",
+    "task": "magic-context.summary",
+    "task_id": "task-2",
+    "timeout_ms": 600000
+  }
+}

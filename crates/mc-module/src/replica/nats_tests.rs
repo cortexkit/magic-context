@@ -668,7 +668,7 @@ async fn remaking_the_consumer_restarts_the_hour_between_space_reads() {
 
 #[cfg(feature = "memory-replica")]
 #[tokio::test(start_paused = true)]
-async fn a_duplicate_publish_confirmation_does_not_clear_the_full_stream() {
+async fn only_a_new_stored_change_clears_the_full_stream() {
     let script = Script::new();
     let health = Arc::new(super::health::Health::default());
     let hub = script.hub().with_health(health.clone());
@@ -691,6 +691,14 @@ async fn a_duplicate_publish_confirmation_does_not_clear_the_full_stream() {
             .duplicate
     );
     assert!(health.space_full(), "the hub did not store anything new");
+
+    let timeout = "publishing to the hub: timed out";
+    script.answer_publish(Err(Fault::Failed(timeout.into())));
+    assert_eq!(
+        hub.publish(subject, "new", Vec::new()).await,
+        Err(HubError(timeout.into()))
+    );
+    assert!(health.space_full(), "no answer says nothing about room");
 
     script.answer_publish(Ok(Ack {
         seq: 2,

@@ -16,6 +16,8 @@ use super::engine::Engine;
 use super::personal::{self, Personal};
 use super::state;
 use super::unmanaged::{Ensured, Removed, Unmanaged};
+use crate::agent_data::gate::import_holds::{ImportClaim, ImportGuard};
+use crate::agent_data::Journal;
 
 mod chats;
 mod entorhinal;
@@ -25,10 +27,40 @@ mod rehearsal;
 mod retries;
 mod rules;
 mod samples;
+mod second;
+mod settings;
 
 const ID: &str = "mv_synthetic";
 
+/// Takes a chat's name as the served module does.
+fn hold(
+    journal: &Journal,
+    source: (String, String),
+    move_id: &str,
+    claim: ImportClaim,
+) -> Result<Option<ImportGuard>, Refusal> {
+    journal
+        .admit_import(source, move_id, || Ok(((), Some(claim))))
+        .map(|(_, guard)| guard)
+        .map_err(|error| {
+            if error.code == "chat_held" {
+                super::busy()
+            } else {
+                error
+            }
+        })
+}
+
+/// The store as the module serves it: a held chat's saves are refused.
+fn fenced_store(path: &Path, journal: &Journal) -> Arc<crate::store::Store> {
+    let store = crate::store::Store::open(path).unwrap();
+    let gate = Arc::clone(journal.gate());
+    store.set_save_fence(Box::new(move |key| gate.save_allowed(key)));
+    Arc::new(store)
+}
+
 struct Fake {
+    journal: Arc<Journal>,
     db: PathBuf,
     chats: Mutex<BTreeMap<&'static str, Vec<Value>>>,
     created: Mutex<BTreeSet<String>>,
@@ -36,9 +68,11 @@ struct Fake {
     removed: Mutex<Vec<String>>,
     removal_reply: Mutex<Option<Removed>>,
     busy_checkpoint: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_chat_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     listing_refused: AtomicBool,
     personal: Mutex<Option<Arc<PersonalCall>>>,
     interrupted: Mutex<Option<&'static str>>,
+    deny_backend: AtomicBool,
 }
 
 type PersonalCall = dyn Fn(&str, &Value) -> Result<Vec<u8>, ClientError> + Send + Sync;
@@ -46,6 +80,10 @@ type PersonalCall = dyn Fn(&str, &Value) -> Result<Vec<u8>, ClientError> + Send 
 #[async_trait::async_trait]
 impl Personal for Fake {
     async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "called the runner: {method}"
+        );
         let response = self.personal.lock().unwrap().clone();
         if let Some(response) = response {
             response(method, params)
@@ -57,7 +95,22 @@ impl Personal for Fake {
         }
     }
 
+    fn hold(
+        &self,
+        source: (String, String),
+        move_id: &str,
+        claim: ImportClaim,
+    ) -> Result<Option<ImportGuard>, Refusal> {
+        hold(&self.journal, source, move_id, claim)
+    }
+
     fn chat_checkpoint(&self, stage: &str) -> Result<(), Refusal> {
+        if stage == "before_checkpoint" {
+            let action = self.before_chat_commit.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+        }
         let mut interrupted = self.interrupted.lock().unwrap();
         if *interrupted == Some(stage) {
             interrupted.take();
@@ -70,6 +123,10 @@ impl Personal for Fake {
 #[async_trait::async_trait]
 impl ListingPages for Fake {
     async fn page(&self, feed: Feed, after: Option<&str>, _limit: u16) -> Result<Value, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked an app to list chats"
+        );
         assert!(after.is_none());
         let chats = self.chats.lock().unwrap();
         let sessions = chats.get(feed.request_harness()).ok_or_else(|| {
@@ -90,6 +147,10 @@ impl Unmanaged for Fake {
         Ok(())
     }
     async fn ensure(&self, path: &str) -> Result<Ensured, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked for a project"
+        );
         if !Path::new(path).is_dir() {
             return Err(Refusal::new(
                 "root_not_found",
@@ -118,6 +179,10 @@ impl Unmanaged for Fake {
     }
 
     async fn remove(&self, projects: &[String]) -> Result<Removed, Refusal> {
+        assert!(
+            !self.deny_backend.load(Ordering::SeqCst),
+            "asked to remove projects"
+        );
         self.removed.lock().unwrap().extend_from_slice(projects);
         Ok(self
             .removal_reply
@@ -144,7 +209,10 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(ContextDb::create(&dir.path().join("mc.db")).unwrap());
         let old = dir.path().join("context.db");
+        let journal = Arc::new(Journal::in_memory());
+        let store = fenced_store(&dir.path().join("sessions.db"), &journal);
         let fake = Arc::new(Fake {
+            journal,
             db: dir.path().join("opencode.db"),
             chats: Mutex::new(BTreeMap::from([("opencode2", vec![]), ("pi", vec![])])),
             created: Mutex::default(),
@@ -152,11 +220,12 @@ impl Fixture {
             removed: Mutex::default(),
             removal_reply: Mutex::default(),
             busy_checkpoint: Mutex::default(),
+            before_chat_commit: Mutex::default(),
             listing_refused: AtomicBool::default(),
             personal: Mutex::default(),
             interrupted: Mutex::default(),
+            deny_backend: AtomicBool::default(),
         });
-        let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
         Self {
             dir,
             db,
@@ -403,7 +472,7 @@ async fn advance_to(f: &Fixture, engine: &Arc<Engine>, stop: &str) {
     let mut prepared = None;
     for _ in 0..16 {
         let record = state::load(&f.dest(), ID).unwrap().unwrap();
-        assert_eq!(record.state, "running");
+        assert_eq!(record.state(), "running");
         if record.step == stop {
             return;
         }
@@ -493,7 +562,7 @@ async fn move_resumes_at_every_step_and_restarts_a_committed_copying_unit() {
         let engine = f.engine();
         let conn = f.dest();
         let record = state::load(&conn, ID).unwrap().unwrap();
-        if record.state != "running" {
+        if record.state() != "running" {
             break;
         }
         steps.insert(record.step.clone());

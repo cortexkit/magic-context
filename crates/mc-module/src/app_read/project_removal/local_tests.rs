@@ -132,6 +132,63 @@ impl Fixture {
 }
 
 #[test]
+fn approved_project_removal_queues_all_its_side_chats_even_for_one_group() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+
+    let f = Fixture::new();
+    f.execute("INSERT INTO primers(id, project_path, question, answer, created_at, updated_at, last_observed_at)
+        VALUES (1, 'pj-removal', 'What?', 'Remove this', 1, 1, 1);");
+    for (chat, project) in [("ours", PROJECT), ("other", "pj-other")] {
+        let parent = SessionRef::new("runner", "harness", chat);
+        let purpose = Purpose::summary(&parent, None, Some(project));
+        let child = SessionRef::new("runner", "harness", format!("{chat}:mc-summary:turn"));
+        assert!(Attribution {
+            db: &f.db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+        let purpose = Purpose::dream("task", Some(project));
+        let child = SessionRef::new("runner", "harness", format!("mc-dream:{chat}:0.0"));
+        assert!(Attribution {
+            db: &f.db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+    }
+    let receipt = f.receipt(&["answers_local"]);
+    let mut failures = Vec::new();
+    let groups = authorize(&f.db, &receipt, COMPUTER, NOW + 1, false, &mut failures).unwrap();
+    assert!(failures.is_empty());
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    let action = Action {
+        removal: (&receipt).into(),
+        group: &group.id,
+        scope: group.scope,
+        computer: COMPUTER,
+        shared_delete: &group.shared_delete,
+    };
+    // The batch that completes the group also queues releases. A crash
+    // before then should not leave the deleted answer's side chat behind.
+    assert!(batch(&f.db, &action).unwrap());
+    assert!(f.answers().is_empty());
+    assert_eq!(f.progress(), ("deleting".into(), 1, 0));
+    let mut names: Vec<_> = f
+        .db
+        .with_connection(|conn| mc_db::side_chats::due(conn, crate::memory_writes::now_ms(), 10))
+        .unwrap()
+        .into_iter()
+        .map(|release| release.chat.session)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["mc-dream:ours:0.0", "ours:mc-summary:turn"]);
+    assert!(!batch(&f.db, &action).unwrap());
+}
+
+#[test]
 fn local_project_removal_keeps_edited_shared_and_new_answers() {
     let f = Fixture::new();
     f.execute("INSERT INTO primers(id, project_path, question, answer, created_at, updated_at, last_observed_at)

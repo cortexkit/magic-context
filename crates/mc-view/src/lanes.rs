@@ -952,8 +952,8 @@ pub fn duplicate_lookups(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey
 pub fn lookup_replacements(context: &Context, cutoff: Option<u64>) -> Vec<(PartKey, PartKey)> {
     #[derive(Default)]
     struct Latest<'a> {
-        completed: Option<(u64, &'a str)>,
-        failed: Option<(u64, &'a str)>,
+        completed: Option<(u64, &'a ToolPart, &'a str)>,
+        failed: Option<(u64, &'a ToolPart, &'a str)>,
     }
     let recent = recent_owner_messages(context);
     let mut newest = BTreeMap::<_, Latest<'_>>::new();
@@ -980,20 +980,24 @@ pub fn lookup_replacements(context: &Context, cutoff: Option<u64>) -> Vec<(PartK
         } else {
             &mut latest.failed
         };
-        if held.is_none_or(|(newest, _)| tag > newest) {
-            *held = Some((tag, part.id.as_str()));
+        if held.is_none_or(|(newest, ..)| tag > newest) {
+            *held = Some((tag, tool, part.id.as_str()));
         }
         if !in_tail(part, cutoff) || !recent.contains(entry.mid.as_str()) {
-            calls.push((key, tag, part, completed));
+            calls.push((key, tag, part, tool));
         }
     }
     calls
         .into_iter()
-        .filter_map(|(key, tag, part, completed)| {
+        .filter_map(|(key, tag, part, tool)| {
             let latest = &newest[&key];
-            let later = |(newer, _): &(u64, &str)| *newer > tag;
-            let (_, replacement) = latest.completed.filter(later).or_else(|| {
-                (!completed)
+            // The later result of an equal call may lack the picture or the
+            // file that this one brought.
+            let later = |(newer, by, _): &(u64, &ToolPart, &str)| {
+                *newer > tag && (tool.attachments().is_empty() || !by.attachments().is_empty())
+            };
+            let (.., replacement) = latest.completed.filter(later).or_else(|| {
+                (tool.status != ToolStatus::Completed)
                     .then_some(latest.failed)
                     .flatten()
                     .filter(later)
@@ -2026,6 +2030,54 @@ mod tests {
                 signed_floor: None,
             };
             assert_eq!(duplicate_lookups(&context, Some(1)), gone, "{newer} newer");
+        }
+    }
+
+    #[test]
+    fn a_lookup_with_a_picture_stays_unless_the_later_one_has_a_picture_too() {
+        use cortexkit_role_compaction::part::Attachment;
+
+        let read = |tag: u64, picture: bool| {
+            let mut tool = ToolPart::new(
+                format!("c{tag}"),
+                "read",
+                json!({"filePath":"diagram.png"}),
+                ToolStatus::Completed,
+            );
+            if picture {
+                tool.set_attachments(vec![Attachment::new(
+                    "diagram",
+                    AttachmentItem::File(FileMedia::inline("image/png", Some(10_000))),
+                )]);
+            }
+            part(
+                format!("p{tag}"),
+                Some(tag),
+                Seal::None,
+                PartBody::Tool(tool),
+            )
+        };
+        let edited = Edited::default();
+        let protected_tools = BTreeMap::new();
+        let gone = vec![(key("m1", "p1"), Shape::Whole)];
+        for (first, second, expected) in [
+            (true, false, vec![]),
+            (true, true, gone.clone()),
+            (false, true, gone.clone()),
+            (false, false, gone),
+        ] {
+            let mut index = Index::default();
+            index.extend([entry(
+                1,
+                Role::Assistant,
+                vec![read(1, first), read(2, second)],
+            )]);
+            let context = context(&index, &edited, &protected_tools);
+            assert_eq!(
+                duplicate_lookups(&context, None),
+                expected,
+                "first {first}, second {second}"
+            );
         }
     }
 

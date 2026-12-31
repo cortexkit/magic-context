@@ -1,7 +1,10 @@
 use super::*;
 use crate::client::{Child, ClientError};
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
+use std::collections::VecDeque;
 
+#[path = "user_commands_wrapup_own_app_tests.rs"]
+mod own_app;
 #[path = "wrapup_timer_tests.rs"]
 mod retry;
 
@@ -13,9 +16,12 @@ struct Trace {
     session_sends: Mutex<usize>,
     complete: bool,
     telemetry: Option<TelemetryCase>,
+    deleted_first_answer: Option<&'static str>,
+    before_child_send_answers: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     retry: Option<Arc<retry::Script>>,
     fleet: Mutex<Option<Value>>,
     fleet_reads: std::sync::atomic::AtomicUsize,
+    app: Option<mc_ports::own_app::test_support::Owner>,
 }
 
 struct SummaryClient(Arc<Trace>);
@@ -69,6 +75,21 @@ async fn wrapup_bring_up_reuses_the_workers_transcript_read_wait() {
 }
 
 impl RunnerClient for SummaryClient {
+    async fn own_app_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+        check: Option<crate::client::DispatchCheck>,
+    ) -> Result<Value, ClientError> {
+        self.0
+            .app
+            .as_ref()
+            .expect("a managed summary never calls the app")
+            .own_app_call(method, params, timeout, check)
+            .await
+    }
+
     async fn read(
         &self,
         session: &SessionRef,
@@ -148,6 +169,10 @@ impl RunnerClient for SummaryClient {
             child.session.clone(),
             serde_json::to_string(&request).unwrap(),
         ));
+        let before_answer = self.0.before_child_send_answers.lock().unwrap().pop_front();
+        if let Some(before_answer) = before_answer {
+            before_answer();
+        }
         if self.0.telemetry == Some(TelemetryCase::Unconfirmed) {
             return Err(ClientError::unanswered(PRIVATE_FIXTURE_TEXT));
         }
@@ -195,7 +220,13 @@ impl RunnerClient for SummaryClient {
             script.finish_child().await;
         }
         let mut result = RunResult::new("summary-run", "completed");
-        let p1 = if self.0.telemetry.is_some() {
+        let p1 = if let Some(deleted) = self.0.deleted_first_answer {
+            if child.session.session.contains(":summary-decision-1:") {
+                deleted
+            } else {
+                "Completed earlier work."
+            }
+        } else if self.0.telemetry.is_some() {
             result.usage = Some(
                 serde_json::from_value(json!({
                     "steps": 1, "unreported_steps": 0, "input_tokens": 100,

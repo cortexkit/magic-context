@@ -53,8 +53,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
         let reply = serde_json::json!({"outcome":"started", "out_dir":spec.out_dir});
         let module = self.clone();
+        let chat_sources = Self::chat_source_reader(&self.inner, true);
         tokio::spawn(async move {
-            run::lab::execute(module.inner.client.as_ref(), &module, &source, spec).await;
+            crate::summary::two_pass::turn_two::with_chat_sources(
+                chat_sources,
+                None,
+                run::lab::execute(module.inner.client.as_ref(), &module, &source, spec),
+            )
+            .await;
         });
         Ok(reply)
     }
@@ -168,17 +174,108 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         check: crate::user_commands::delete_approval::Check<'_>,
         computer: impl std::future::Future<Output = Option<String>> + Send,
     ) -> Result<Value, subc_protocol::ErrorBody> {
+        self.command_scoped(request, check, computer, false).await
+    }
+
+    pub(crate) async fn command_on_personal_chat(
+        &self,
+        request: crate::user_commands::Request,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        self.command_scoped(
+            request,
+            crate::user_commands::delete_approval::Check::NoRoute,
+            std::future::ready(None),
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn command_on_personal_project(
+        &self,
+        request: crate::user_commands::Request,
+        chat: &SessionRef,
+        project: &str,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let Some((db, engine)) = self.inner.db.as_ref().zip(self.inner.app_dreamer.as_ref()) else {
+            return Err(crate::user_commands::owner::unavailable_error());
+        };
+        let Some(crate::store::PersonalNightlyChat::Identified {
+            project: Some(scoped_project),
+            folder: Some(folder),
+            ..
+        }) = self
+            .personal_nightly_chats()
+            .await
+            .and_then(|mut chats| chats.remove(chat))
+        else {
+            return Err(crate::personal::setup_required());
+        };
+        if scoped_project != project || engine.app_chat_deleted(db, chat) {
+            return Err(crate::personal::setup_required());
+        }
+        let profile = self
+            .personal_dreamer_profile(chat, project, &folder)
+            .await
+            .map_err(|reason| {
+                tracing::info!(
+                    session = %chat.session,
+                    reason = %reason,
+                    "ck-mc: a personal chat's nightly command can't run now"
+                );
+                crate::user_commands::owner::unavailable_error()
+            })?;
+        engine.remember_personal_project(
+            project,
+            &folder,
+            profile,
+            &self.inner.config.personal_manual_dreamer(),
+        );
+        self.owner_command(
+            request,
+            crate::user_commands::delete_approval::Check::NoRoute,
+            std::future::ready(None),
+            Some(chat),
+        )
+        .await
+    }
+
+    pub(super) fn personal_setup(&self, key: &SessionRef) -> bool {
+        let setups = self.inner.set_up.lock().expect("setup sessions");
+        if let Some(setup) = setups.get(key) {
+            return setup.personal;
+        }
+        self.inner
+            .store
+            .as_ref()
+            .and_then(|store| store.read_state(key).ok().flatten())
+            .and_then(|saved| saved.chat_scope)
+            .is_some_and(|scope| scope.personal)
+    }
+
+    async fn command_scoped(
+        &self,
+        request: crate::user_commands::Request,
+        check: crate::user_commands::delete_approval::Check<'_>,
+        computer: impl std::future::Future<Output = Option<String>> + Send,
+        personal_setup: bool,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands as commands;
         let Some(key) = request.key() else {
-            return self.owner_command(request, check, computer).await;
+            if personal_setup {
+                return Err(crate::personal::setup_required());
+            }
+            return self.owner_command(request, check, computer, None).await;
         };
+        if personal_setup && !self.personal_setup(&key) {
+            return Err(crate::personal::setup_required());
+        }
         // "Summarize history" previewed for a chat that is not in memory:
         // answered from its saved state, with no worker and no read of the
         // chat's transcript from its runner,
         // because a preview is a local, bounded read.
         if let commands::Request::Preview(preview) = &request {
             if preview.id == "wrapup" {
-                if let Some(answer) = self.cold_wrapup_preview(&key, preview) {
+                if let Some(answer) = self.cold_wrapup_preview(&key, preview, personal_setup) {
                     return answer;
                 }
             }
@@ -213,7 +310,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 Some(slot) => {
                     self.running(slot, &key)
                         .map_err(|_| session_moving_command())?
-                        .send(Job::Command { request, reply })
+                        .send(Job::Command {
+                            request,
+                            personal_setup,
+                            reply,
+                        })
                         .map_err(|_| commands::invalid("subject"))?;
                     None
                 }
@@ -241,6 +342,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         &self,
         key: &SessionRef,
         request: &cortexkit_role_user_commands::ModulePreviewRequest,
+        personal_setup: bool,
     ) -> Option<Result<Value, subc_protocol::ErrorBody>> {
         if self
             .inner
@@ -259,14 +361,27 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         COLD_PREVIEW_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let read = self.inner.store.as_ref()?.read_state(key);
         let saved = match crate::store::LoadError::kept(read) {
-            Ok(saved) => saved?,
+            Ok(Some(saved)) => saved,
+            Ok(None) if personal_setup => return Some(Err(crate::personal::setup_required())),
+            Ok(None) => return None,
             // Answered as a chat ck-mc doesn't hold, it would look as if
             // there were nothing to summarize.
             Err(fault) => {
+                if personal_setup {
+                    return Some(Err(crate::personal::setup_required()));
+                }
                 let refused = saved_state::Refused::of(&self.inner, key, fault.damaged);
                 return Some(Err(refused.command()));
             }
         };
+        if personal_setup
+            && !saved
+                .chat_scope
+                .as_ref()
+                .is_some_and(|scope| scope.personal)
+        {
+            return Some(Err(crate::personal::setup_required()));
+        }
         // A chat that a move holds closed gets the same refusal as when it
         // is in memory.
         if self.admit(key).is_err() {
@@ -303,12 +418,36 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         request: crate::user_commands::Request,
         check: crate::user_commands::delete_approval::Check<'_>,
         computer: impl std::future::Future<Output = Option<String>> + Send,
+        personal_chat: Option<&SessionRef>,
     ) -> Result<Value, subc_protocol::ErrorBody> {
         use crate::user_commands::{self as commands, owner, Request};
         let (id, subject) = match &request {
             Request::Preview(request) => (&request.id, &request.subject),
             Request::Run(request) => (&request.id, &request.subject),
         };
+        if personal_chat.is_none()
+            && matches!(id.as_str(), "dreamer_run_now" | commands::dreamer::RUN_ALL)
+        {
+            if let Some(engine) = self.inner.dreamer.as_ref() {
+                self.protect_dreamer_chat_sources(engine);
+            }
+            if let cortexkit_role_user_commands::Subject::Project { project_id } = subject {
+                let personal = self
+                    .nightly_personal_projects(now_ms())
+                    .await
+                    .ok_or_else(|| subc_protocol::ErrorBody::new(
+                        "unavailable",
+                        "Magic Context could not read which app owns the project's chats. Try again shortly.",
+                    ))?
+                    .contains(project_id);
+                if !crate::personal::way(personal, crate::personal::Work::Nightly).agents() {
+                    return Err(subc_protocol::ErrorBody::new(
+                        "app_required",
+                        "Nightly work must run through the app that owns the chat.",
+                    ));
+                }
+            }
+        }
         let leftovers = if id == commands::leftovers::ID {
             let computer = computer.await;
             let project_exists = match subject {
@@ -332,6 +471,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             None
         };
         let project_known = match subject {
+            _ if personal_chat.is_some() => true,
             cortexkit_role_user_commands::Subject::Project { project_id } => {
                 self.inner.app_read.knows_project(project_id).await
             }
@@ -340,9 +480,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let context = owner::Context {
             db: self.inner.db.as_ref(),
             store: self.inner.store.as_deref(),
-            dreamer: self.inner.dreamer.as_ref(),
-            dreamer_settings: self.inner.config.dreamer(),
+            dreamer: if personal_chat.is_some() {
+                self.inner.app_dreamer.as_ref()
+            } else {
+                self.inner.dreamer.as_ref()
+            },
+            dreamer_settings: if personal_chat.is_some() {
+                Some(self.inner.config.personal_manual_dreamer())
+            } else {
+                self.inner.config.dreamer()
+            },
             client: &self.inner.client,
+            personal_chat,
             project_known,
             gate: Some(self.inner.journal.gate().as_ref()),
             leftovers,

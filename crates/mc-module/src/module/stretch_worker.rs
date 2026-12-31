@@ -4,8 +4,8 @@
 //!
 //! Writing a text is not session activity: once the session's quiet time has
 //! passed ([`Worker::go_quiet`]) no new write starts, a write already in
-//! flight is waited for and stored, and any check still wanted is made when
-//! the session is active again ([`Worker::wake`]).
+//! flight is waited for and stored. Only managed chats pick up deferred
+//! checks when they are active again ([`Worker::wake`]).
 
 use super::*;
 use crate::summary::stretch::write::{
@@ -31,6 +31,9 @@ pub(super) struct Worker {
     phase: Phase,
     tasks: JoinSet<Event>,
     check_again: bool,
+    /// One ordinary publication can pay for one personal stretch. Never
+    /// store this permission: after a restart the app may have run the question.
+    personal_permission: bool,
     /// The session's quiet time has passed: no new write starts.
     quiet: bool,
     /// A check was wanted while `quiet`; it is made when the session is
@@ -83,11 +86,59 @@ pub(super) struct Completed {
     stretch: Box<HistoryStretch>,
     outcome: child::WriteOutcome,
     record: Option<Record>,
+    app: Option<AppWork>,
     /// Saves of this result that already failed with a storage error.
     failed_saves: u8,
 }
 
+/// A pending app conversation belongs to the result until it is stored. If
+/// the worker is dropped or parked in the meantime, no one will read it again.
+struct AppWork(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl AppWork {
+    fn new<C: RunnerClient + Send + Sync + 'static>(app: AppSummary<C>) -> Self {
+        Self(Some(Box::new(move |stored_or_given_up| {
+            tokio::spawn(async move {
+                if stored_or_given_up {
+                    app.finish_work().await;
+                }
+                // There is nothing to recover, even if a send or result read
+                // failed after the app started work. Ending is idempotent.
+                app.abandon_work().await;
+            });
+        })))
+    }
+
+    fn finish(mut self) {
+        if let Some(close) = self.0.take() {
+            close(true);
+        }
+    }
+}
+
+impl Drop for AppWork {
+    fn drop(&mut self) {
+        if let Some(close) = self.0.take() {
+            close(false);
+        }
+    }
+}
+
 impl Worker {
+    pub(super) fn published(&mut self) {
+        if !self.quiet && !matches!(self.phase, Phase::Parked) {
+            self.personal_permission = true;
+            self.request();
+        }
+    }
+
+    fn finish_app(&mut self, app: AppWork) {
+        app.finish();
+        if self.personal_permission {
+            self.request();
+        }
+    }
+
     pub(super) fn request(&mut self) {
         match self.phase {
             Phase::Parked => {}
@@ -112,9 +163,10 @@ impl Worker {
     /// goes on and is stored, but starts no other.
     pub(super) fn go_quiet(&mut self) {
         self.quiet = true;
+        let personal_pending = std::mem::take(&mut self.personal_permission);
         if !self.in_flight() && !matches!(self.phase, Phase::Idle | Phase::Parked) {
             self.phase = Phase::Idle;
-            self.deferred = true;
+            self.deferred = !personal_pending;
         }
     }
 
@@ -147,8 +199,8 @@ impl Worker {
 
     pub(super) fn pause_for_move(&mut self) {
         if !matches!(self.phase, Phase::Idle | Phase::Parked) {
-            // Stretch texts are not carried in an agent move. Abandon the
-            // child without touching the runner or committing its result.
+            // Stretch texts are not carried in a move. Drop the result and
+            // leave managed runner children alone; app work cleans itself up.
             *self = Self {
                 phase: Phase::Parked,
                 ..Self::default()
@@ -156,9 +208,13 @@ impl Worker {
         }
     }
 
-    pub(super) fn resume_from_move(&mut self) {
+    pub(super) fn resume_from_move(&mut self, personal: bool) {
         if matches!(self.phase, Phase::Parked) {
-            self.phase = Phase::Requested;
+            self.phase = if personal {
+                Phase::Idle
+            } else {
+                Phase::Requested
+            };
         }
     }
 
@@ -223,11 +279,19 @@ impl Worker {
         // A result the model was paid for is stored even when the session
         // no longer writes texts; nothing else runs for such a session.
         if !matches!(&event, Event::Completed(_)) && !session.supports_stretch_writes() {
+            self.personal_permission = false;
             return;
         }
+        let personal = session.personal();
         // Past the quiet time only a write already in flight is finished.
         if self.quiet && matches!(&event, Event::Check(_) | Event::Prepared(_)) {
-            self.deferred = true;
+            self.deferred = !personal;
+            return;
+        }
+        if personal
+            && !self.personal_permission
+            && matches!(&event, Event::Check(_) | Event::Prepared(_))
+        {
             return;
         }
         let owner = session.key();
@@ -287,12 +351,16 @@ impl Worker {
                 }
                 match result {
                     Ok(Checked::Empty) => {
-                        if self.check_again {
+                        if personal {
+                            self.personal_permission = false;
+                        } else if self.check_again {
                             self.request();
                         }
                     }
                     Ok(Checked::Wait(at)) => {
-                        if self.check_again {
+                        if personal {
+                            self.personal_permission = false;
+                        } else if self.check_again {
                             self.request();
                         } else {
                             self.retry_after(Phase::Until(inner.stretch_clock.clone(), at));
@@ -300,11 +368,17 @@ impl Worker {
                     }
                     Err(_) => {
                         tracing::debug!(session = %owner.session, "ck-mc: history stretch check could not read its input");
-                        if self.check_again {
+                        if personal {
+                            self.personal_permission = false;
+                        } else if self.check_again {
                             self.request();
                         }
                     }
-                    Ok(Checked::Due { stretch, input }) => {
+                    Ok(Checked::Due {
+                        stretch,
+                        input,
+                        deletion_fence,
+                    }) => {
                         let permit = match permit
                             .map_or_else(|| inner.stretch_queue.permit(), Admission::Ready)
                         {
@@ -317,6 +391,10 @@ impl Worker {
                         let options = session.stretch_child_options(settings);
                         let db = Arc::clone(db);
                         let client = Arc::clone(&inner.client);
+                        let app = personal.then(|| summary_work::app(&client, &owner));
+                        if personal {
+                            self.personal_permission = false;
+                        }
                         let stop_sessions = Arc::clone(&inner.stop_sessions);
                         let telemetry = inner
                             .search
@@ -325,6 +403,7 @@ impl Worker {
                         let mut live = inner.stretch_live.clone();
                         self.phase = Phase::Running;
                         self.tasks.spawn(async move {
+                            let app_work = app.as_ref().map(|app| AppWork::new(Arc::clone(app)));
                             let request = child::Request {
                                 owner: &owner,
                                 child_harness: options.harness.as_deref(),
@@ -335,13 +414,19 @@ impl Worker {
                                 keep_subagents: options.keep_subagents,
                                 stretch: &stretch,
                                 input: &input,
+                                deletion_fence: Some(&deletion_fence),
                             };
                             let child::FinishedWrite { outcome, record } = tokio::select! {
                                 biased;
                                 _ = live.changed() => return Event::Abandoned,
                                 outcome = stop_sessions.track(
                                     &owner, crate::stop_session::Kind::SuperSummary, None,
-                                    child::run(client.as_ref(), &db, &request, telemetry),
+                                    async {
+                                        match &app {
+                                            Some(app) => child::run(app.as_ref(), &db, &request, telemetry).await,
+                                            None => child::run(client.as_ref(), &db, &request, telemetry).await,
+                                        }
+                                    },
                                 ) => outcome,
                             };
                             Event::Completed(Box::new(Completed {
@@ -350,6 +435,7 @@ impl Worker {
                                 stretch,
                                 outcome,
                                 record,
+                                app: app_work,
                                 failed_saves: 0,
                             }))
                         });
@@ -388,7 +474,11 @@ impl Worker {
                             %error,
                             "ck-mc: history stretch result could not be stored"
                         );
-                        self.retry_after(Phase::Timer(Instant::now() + SAVE_FAILED_RETRY));
+                        if let Some(app) = completed.app {
+                            self.finish_app(app);
+                        } else {
+                            self.retry_after(Phase::Timer(Instant::now() + SAVE_FAILED_RETRY));
+                        }
                         return;
                     }
                 };
@@ -411,11 +501,16 @@ impl Worker {
                     lease,
                     permit,
                     outcome,
+                    app,
                     ..
                 } = *completed;
                 // Release the session key and the module's write permit
                 // before asking for the next check.
                 drop((lease, permit));
+                if let Some(app) = app {
+                    self.finish_app(app);
+                    return;
+                }
                 if outcome.undelivered() {
                     self.undelivered = self.undelivered.saturating_add(1);
                 } else {
@@ -429,7 +524,11 @@ impl Worker {
                     self.request();
                 }
             }
-            Event::Abandoned => {}
+            Event::Abandoned => {
+                if self.personal_permission {
+                    self.request();
+                }
+            }
         }
     }
 }
@@ -482,6 +581,7 @@ impl Event {
             stretch: Box::new(stretch),
             outcome,
             record: None,
+            app: None,
             failed_saves: 0,
         }))
     }

@@ -371,7 +371,9 @@ async fn startup_drains_damaged_store_cleanly() {
     };
     assert_eq!(hello.header.ty, FrameType::Hello);
     let body: serde_json::Value = serde_json::from_slice(&hello.body).unwrap();
-    assert_eq!(body["manifest"]["ready"], false);
+    // It takes calls at once: `ck restore` asks it what a backup would replace.
+    // A manifest names `ready` only to say no.
+    assert_ne!(body["manifest"]["ready"], false);
 
     let frame = |ty, corr, body| {
         Frame::build(
@@ -554,8 +556,8 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     drop(conn);
     assert_startup_refused(root.path(), &context, "this ck-mc reads version");
 
-    // Promise SQLite that the app-move tables have not been created, but leave
-    // them in place. Its ordinary duplicate-table error is not corruption.
+    // Promise SQLite that the newest migration has not run, but leave its
+    // tables in place. The ordinary duplicate-table error is not corruption.
     let conn = rusqlite::Connection::open(&context).unwrap();
     conn.execute(
         "DELETE FROM schema_migrations WHERE version > ?1",
@@ -563,7 +565,69 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     )
     .unwrap();
     drop(conn);
-    assert_startup_refused(root.path(), &context, "table app_moves already exists");
+    assert_startup_refused(root.path(), &context, "already exists");
+}
+
+#[test]
+fn startup_takes_a_store_that_another_program_holds_for_busy_not_for_damaged() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&context).unwrap());
+    let other = rusqlite::Connection::open(&context).unwrap();
+    other
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    assert_startup_refused(root.path(), &context, "database is locked");
+}
+
+/// A file size limit of zero stands in for a full disk: SQLite fails at the
+/// same write, and files can still be removed.
+#[cfg(unix)]
+#[test]
+fn a_start_without_room_first_removes_the_copy_of_a_killed_import() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("mc.db");
+    drop(mc_module::context_db::ContextDb::create(&context).unwrap());
+    drop(mc_module::store::Store::open(&root.path().join("sessions.db")).unwrap());
+    let (_, prefix) = mc_base::snapshot_paths::location(&context).unwrap();
+    let copy = root.path().join(format!("{prefix}0123456789abcdef.db"));
+    std::fs::write(&copy, b"a copy of the old database").unwrap();
+    let output = command_with_binary(root.path(), "/bin/sh")
+        .env("MAGIC_CONTEXT_DB", &context)
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" --subc \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_ck-mc"))
+        .arg(root.path().join("missing-connection.json"))
+        .output()
+        .unwrap();
+    let error = stderr(&output);
+    assert!(
+        !error.contains("ConnectionFile"),
+        "the store was opened without room: {error}"
+    );
+    assert!(!copy.exists(), "{error}");
+}
+
+#[test]
+fn clean_local_model_takes_the_plugins_folder_whatever_the_modules_database_is() {
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("plugin");
+    std::fs::create_dir_all(plugin.join("models/maker")).unwrap();
+    std::fs::write(plugin.join("models/maker/model.onnx"), b"a model").unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    let design = project.join("models/design.obj");
+    std::fs::write(&design, b"a design").unwrap();
+    for name in ["context.db", "mc.db"] {
+        let output = command(root.path())
+            .env("MAGIC_CONTEXT_STORAGE_DIR", &plugin)
+            .env("MAGIC_CONTEXT_DB", project.join(name))
+            .args(["clean-local-model", "--yes", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(design.is_file(), "{name}: {output:?}");
+        assert!(!plugin.join("models").exists(), "{name}: {output:?}");
+    }
 }
 
 #[cfg(unix)]

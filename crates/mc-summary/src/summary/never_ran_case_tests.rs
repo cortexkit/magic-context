@@ -218,6 +218,29 @@ async fn send_reply_contract_non_run_states_are_refused() {
     }
 }
 
+/// What Model Runner answers for a message that still waited in a backup which
+/// was brought back: it may have run after the backup was made.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_a_restored_runner_cannot_account_for_may_have_run() {
+    const ANSWER: &str = r#"{"state":"finished","submission_id":"sub-run-sid-Q7M5YJjJvBpcNWJzdDppX4","delivered":{"as":"unknown"}}"#;
+    for kind in [
+        SendKind::TurnOne,
+        SendKind::TurnTwo,
+        SendKind::FactCheck,
+        SendKind::Dream,
+    ] {
+        let client = Client::new(vec![serde_json::from_str(ANSWER).unwrap()], vec![]);
+        let (reply, observed) = recorded(&client, kind).await;
+        assert!(
+            matches!(reply, Err(SummaryError::Uncertain(_))),
+            "{kind:?}: {reply:?}"
+        );
+        assert!(observed.accepted && !observed.never_delivered, "{kind:?}");
+        assert!(observed.run_id.is_none() && observed.queued_request.is_none());
+        assert_eq!(client.sends.lock().unwrap().len(), 1, "{kind:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn send_reply_contract_existing_run_states_keep_their_request_and_reads() {
     // Pin the wire bytes so reply handling cannot change the identity of a

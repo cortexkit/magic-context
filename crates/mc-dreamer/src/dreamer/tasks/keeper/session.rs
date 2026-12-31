@@ -405,6 +405,7 @@ pub(crate) struct SessionOptions {
     pub(crate) workspace_rules: Option<String>,
     pub(crate) embedding: Option<Provider>,
     pub(crate) authorize: Option<crate::client::DispatchCheck>,
+    pub(crate) deletion_fence: Option<mc_db::side_chats::Fence>,
 }
 
 /// A started record must go through the finalizer regardless of the run
@@ -476,6 +477,7 @@ pub(super) async fn run_session_with<C: RunnerClient + Router>(
         attribution: Some(crate::attribution::Attribution {
             db: &session.db,
             purpose: &purpose,
+            deletion_fence: session.options.deletion_fence.as_ref(),
         }),
     };
     let fence = session

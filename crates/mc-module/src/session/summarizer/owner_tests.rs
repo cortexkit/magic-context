@@ -105,6 +105,39 @@ fn snapshot(session: &Session) -> serde_json::Value {
 }
 
 #[test]
+fn personal_stretch_permission_requires_new_compartments() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = crate::personal::tests::route(
+        dir.path(),
+        "published",
+        true,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    let mut session = Session::new(
+        &route,
+        &crate::personal::tests::setup("head"),
+        crate::preset::features("head").unwrap(),
+        Some(db.clone()),
+    );
+    session.remember_chat_scope(&route);
+    assert!(session.personal());
+    assert!(session.supports_stretch_writes());
+
+    session.note_stretch_publication(false);
+    assert!(!session.take_stretch_check());
+    session.note_stretch_publication(true);
+    assert!(session.take_stretch_check());
+
+    // After a way back to the old plugin nobody writes for this app's chats.
+    let background = Arc::new(crate::personal::Background::default());
+    session.personal_background = Some(background.clone());
+    assert!(session.supports_stretch_writes());
+    background.test_pause(&db, "opencode2");
+    assert!(!session.supports_stretch_writes());
+}
+
+#[test]
 fn an_own_app_hold_blocks_emergency_summaries_until_setup_releases_it() {
     let mut session = fixture(96_000, true);
     let now = account_wait::now_ms();
@@ -285,6 +318,7 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
         ],
         form_tokens: [Some(3), None, None, Some(2)],
         model: "test/model".into(),
+        child: None,
     });
     assert!(store::commit(&db, &owner.harness, &owner.session, &stretch, &written, 2).unwrap());
     session.render_head(&settings);
@@ -311,6 +345,7 @@ fn marking_keeps_the_fold_byte_identical_and_writes_wait_for_a_later_fold() {
             forms: [Some(format!("{word} work")), None, None, Some(word.into())],
             form_tokens: [Some(3), None, None, Some(1)],
             model: "test/model".into(),
+            child: None,
         });
         assert!(store::commit(&db, &owner.harness, &owner.session, &row(), &text, time).unwrap());
     };

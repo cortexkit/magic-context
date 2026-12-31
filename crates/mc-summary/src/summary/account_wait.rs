@@ -258,13 +258,56 @@ impl AccountWait {
     /// There is no timer for a setting that must change in the app. A Setup
     /// from that app can clear the hold without changing other account waits.
     pub fn own_app_setup(&self) -> Option<&str> {
-        if !matches!(
-            self.code.as_str(),
-            "cost_unknown" | "not_runnable" | "tools_unsupported"
-        ) {
+        let no_model = self.no_model.as_deref()?;
+        if !no_model.wake_on_app_setup()
+            && !matches!(
+                self.code.as_str(),
+                "cost_unknown" | "not_runnable" | "tried_out" | "tools_unsupported" | "app_closed"
+            )
+        {
             return None;
         }
-        self.no_model.as_deref()?.own_app_harness()
+        no_model.own_app_harness()
+    }
+
+    fn app_retry_reported(&self) -> bool {
+        self.no_model
+            .as_deref()
+            .is_some_and(NoModel::app_retry_reported)
+    }
+
+    /// Keep the first known opportunity to retry an entry. An app that
+    /// gave no time does not displace a retry the owner actually reported.
+    pub fn earliest_app_retry(self, other: Option<Self>) -> Self {
+        if let Some(other) = other {
+            match (self.app_retry_reported(), other.app_retry_reported()) {
+                (true, false) => self,
+                (false, true) => other,
+                (true, true) if other.until_ms < self.until_ms => other,
+                _ => self.or_sooner(Some(other)),
+            }
+        } else {
+            self
+        }
+    }
+
+    /// An exhausted app has no timer of its own. If an earlier entry named
+    /// one, keep it, but let a setup or settings change release it sooner.
+    pub fn after_app_exhaustion(self, retry: Option<Self>) -> Self {
+        let Some(mut retry) = retry.filter(Self::app_retry_reported) else {
+            return self;
+        };
+        if let Some(model) = &mut retry.no_model {
+            model.allow_app_setup_wake();
+        }
+        retry
+    }
+
+    /// Only a closed app is known to have recovered when it sends a notice.
+    pub fn own_app_notice(&self) -> Option<&str> {
+        (self.code == "app_closed")
+            .then(|| self.own_app_setup())
+            .flatten()
     }
 
     pub fn own_app_message(&self) -> Option<&str> {
@@ -274,7 +317,7 @@ impl AccountWait {
     /// An unsent app task needs time for its owner to become reachable,
     /// even if the schedule would otherwise become due sooner.
     pub fn own_app_unavailable(&self) -> bool {
-        matches!(self.cause, Cause::RetryFloor | Cause::AppClosed)
+        self.cause == Cause::RetryFloor
             && self
                 .no_model
                 .as_deref()
@@ -291,25 +334,19 @@ impl AccountWait {
         now_ms: i64,
     ) -> Option<Self> {
         let (cause, until_ms) = match code {
-            "cost_unknown" | "not_runnable" | "tools_unsupported" | "unknown_chat" => {
-                (Cause::NoRoute, i64::MAX)
-            }
+            "cost_unknown" | "not_runnable" | "tried_out" | "tools_unsupported" | "not_found"
+            | "chat_deleted" => (Cause::NoRoute, i64::MAX),
+            "app_closed" => (Cause::AppClosed, i64::MAX),
             "limit" => (Cause::AccountLimit, until(now_ms, retry_after_secs, None)),
             "sign_in" => (Cause::SignIn, until(now_ms, retry_after_secs, None)),
-            "app_closed"
-            | "offline"
+            "offline"
             | "routing_unavailable"
             | "inventory_incomplete"
             | "model_unavailable_now"
             | "conversation_busy"
             | mc_ports::own_app::NEVER_STARTED => (
-                if code == "app_closed" {
-                    Cause::AppClosed
-                } else {
-                    Cause::RetryFloor
-                },
-                // A background app can stay closed for hours. Don't turn its
-                // night-long absence into a new entry every few seconds.
+                Cause::RetryFloor,
+                // Give a transient problem time to clear before asking again.
                 now_ms.saturating_add(if send == SendKind::Dream {
                     NIGHTLY_APP_WAIT_MS
                 } else {
@@ -336,7 +373,12 @@ impl AccountWait {
             cause,
             refusal: None,
             person_ending: (code == "sign_in").then(|| message.clone()),
-            no_model: Some(Box::new(NoModel::own_app(harness, code, &message))),
+            no_model: Some(Box::new(NoModel::own_app(
+                harness,
+                code,
+                &message,
+                retry_after_secs.is_some_and(|secs| secs.is_finite() && secs >= 0.0),
+            ))),
             spend_limit: None,
         })
     }

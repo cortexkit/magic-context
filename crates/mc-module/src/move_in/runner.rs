@@ -943,7 +943,19 @@ fn run(
     if let Some(hook) = BEFORE_RUNNER_STATE_SAVE.with_borrow_mut(Option::take) {
         hook();
     }
+    // Use the move's timestamp so replaying the same move does not reseed
+    // the destination from the clock at the time of the retry.
+    durable.reminder_counter = moved_at;
     if request.changes_name() {
+        // This is a new session for the same chat. Its clock can be behind a
+        // counter that has already advanced on the source harness.
+        if let Some(source) = movement.source_state(store)? {
+            if let Some(state) = store.peek_state(&source).map_err(state_unread)? {
+                durable.reminder_counter = durable
+                    .reminder_counter
+                    .max(state.reminder_counter.saturating_add(1));
+            }
+        }
         durable.move_reply = Some(crate::store::MoveReplyReceipt {
             checksum: progress["checksum"]
                 .as_str()

@@ -337,6 +337,7 @@ impl Record {
         self.update(|run| {
             (run.status, run.reason) = match error {
                 None => ("noop", None),
+                Some(error) if error.input_deleted() => ("noop", Some("input_deleted")),
                 Some(SummaryError::SessionStopped(_)) => ("stopped", None),
                 Some(SummaryError::AccountWait(wait)) if wait.person_ending.is_some() => {
                     ("noop", error.map(summary_error_class))
@@ -493,8 +494,10 @@ pub fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) | SummaryError::OutcomeUnknown(_) => "unconfirmed",
+        SummaryError::SessionStopped(_) if error.input_deleted() => "input_deleted",
         SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
         SummaryError::PackChanged => "pack_changed",
+        SummaryError::InputDeleted => "input_deleted",
         SummaryError::NothingToShow { .. } => "nothing_to_show",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message)

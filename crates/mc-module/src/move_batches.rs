@@ -401,13 +401,20 @@ pub(crate) fn search_skip_bounds(session: &str) -> (String, String) {
 }
 
 pub(crate) fn session_tables(conn: &Connection) -> Result<Vec<String>, String> {
+    session_id_tables(conn, true).map_err(|e| e.to_string())
+}
+
+pub(crate) fn session_id_tables(
+    conn: &Connection,
+    require_harness: bool,
+) -> rusqlite::Result<Vec<String>> {
     conn.prepare(
         "SELECT m.name FROM sqlite_master m WHERE m.type='table'
         AND EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='session_id')
-        AND EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='harness') ORDER BY m.name",
+        AND (NOT ?1 OR EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='harness'))
+        ORDER BY m.name",
     )
-    .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-    .map_err(|e| e.to_string())
+    .and_then(|mut s| s.query_map([require_harness], |r| r.get(0))?.collect())
 }
 
 /// Use a session index when one exists. Virtual tables have no ordinary

@@ -32,6 +32,7 @@ pub struct Request<'a> {
     pub stretch: &'a HistoryStretch,
     /// Exact writer input for this row's fingerprint.
     pub input: &'a str,
+    pub deletion_fence: Option<&'a mc_db::side_chats::Fence>,
 }
 
 #[derive(Debug)]
@@ -39,6 +40,7 @@ pub struct Text {
     pub forms: Forms,
     pub form_tokens: [Option<u64>; 4],
     pub model: String,
+    pub child: Option<Box<SessionRef>>,
 }
 
 #[derive(Debug)]
@@ -107,9 +109,8 @@ impl Ending {
 
 /// Ask the historian for one text. The caller picks the stretch and its
 /// input, checks that the write is not stale and stores the result; this
-/// function picks the model and falls back to others. No send record is
-/// kept, so a write that a restart interrupts is not resumed: the caller
-/// starts it again.
+/// function picks the model and, for managed chats, falls back to others.
+/// No send record is kept, so a write interrupted by a restart is not resumed.
 pub async fn run<C: RunnerClient + Router>(
     client: &C,
     db: &ContextDb,
@@ -132,6 +133,18 @@ async fn write<C: RunnerClient + Router>(
     telemetry: Option<&Record>,
 ) -> WriteOutcome {
     let deadline = Instant::now() + RUN_TIMEOUT;
+    let captured;
+    let deletion_fence = match job.deletion_fence {
+        Some(fence) => fence,
+        None => {
+            let Ok(fence) = crate::summary::run::summary_deletion_fence(db, job.owner, job.project)
+            else {
+                return WriteOutcome::NotAnAttempt;
+            };
+            captured = fence;
+            &captured
+        }
+    };
     if let Some(record) = telemetry {
         record.chunk(
             job.stretch.first_message as u64,
@@ -143,7 +156,8 @@ async fn write<C: RunnerClient + Router>(
     let prompts = StretchPrompts::bundled();
     let prompt = prompts.first(job.input);
     let purpose = Purpose::summary(job.owner, job.agent_id, job.project);
-    let child_harness = job.child_harness.unwrap_or(&job.owner.harness);
+    let app = client.own_app_harness();
+    let child_harness = app.or(job.child_harness).unwrap_or(&job.owner.harness);
     let child_runner = SessionRef::new(&job.owner.runner, child_harness, &job.owner.session);
     let work = WorkKey::stretch(
         &job.owner.harness,
@@ -165,7 +179,9 @@ async fn write<C: RunnerClient + Router>(
     };
     let mut send_errors = Vec::new();
     let mut next = None;
-    let mut selections_left = 1 + MAX_FALLBACKS;
+    // One publication pays for one app question, not a series of fresh
+    // attempts. Shortening an overlong answer still uses the same conversation.
+    let mut selections_left = if app.is_some() { 1 } else { 1 + MAX_FALLBACKS };
     let mut accepted_send = false;
     // A prompt over the window on every route it was offered is not a
     // passing condition: count it as a failed attempt so that it takes the
@@ -239,6 +255,7 @@ async fn write<C: RunnerClient + Router>(
                 attribution: Some(Attribution {
                     db,
                     purpose: &purpose,
+                    deletion_fence: Some(deletion_fence),
                 }),
             },
         };
@@ -261,9 +278,24 @@ async fn write<C: RunnerClient + Router>(
         };
         let (raw, child) = match initial {
             Ok(reply) => reply,
+            Err(Failure::Stopped(error)) if error.input_deleted() => {
+                settle_route(
+                    client,
+                    &answer.decision_id,
+                    deadline,
+                    Outcome::Cancelled,
+                    &usage,
+                )
+                .await;
+                return WriteOutcome::NotAnAttempt;
+            }
             Err(Failure::Payer(exit)) => return payer_outcome(job, &exit, false),
             Err(failure) => {
-                let placement_hold = placement::failure_wait(&failure).map(|wait| wait.until_ms);
+                let placement_hold = if app.is_none() {
+                    placement::failure_wait(&failure).map(|wait| wait.until_ms)
+                } else {
+                    None
+                };
                 let route_outcome = if placement_hold.is_some() {
                     Outcome::Cancelled
                 } else {
@@ -395,6 +427,20 @@ async fn write<C: RunnerClient + Router>(
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .map(String::as_str);
+                if matches!(
+                    &rewritten,
+                    Some(Err(CallError::Summary(error))) if error.input_deleted()
+                ) {
+                    settle_route(
+                        client,
+                        &answer.decision_id,
+                        deadline,
+                        Outcome::Cancelled,
+                        &usage,
+                    )
+                    .await;
+                    return WriteOutcome::NotAnAttempt;
+                }
                 let forms = initial.finish(text).map_err(|_| {
                     if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
                         Ending::Stopped
@@ -413,14 +459,16 @@ async fn write<C: RunnerClient + Router>(
                     }
                     // The first reply can still be written without shortening.
                 }
-                placement_hold = rewritten
-                    .as_ref()
-                    .and_then(|result| result.as_ref().err())
-                    .and_then(|error| match error {
-                        CallError::Summary(error) => placement::error_wait(error),
-                        _ => None,
-                    })
-                    .map(|wait| wait.until_ms);
+                if app.is_none() {
+                    placement_hold = rewritten
+                        .as_ref()
+                        .and_then(|result| result.as_ref().err())
+                        .and_then(|error| match error {
+                            CallError::Summary(error) => placement::error_wait(error),
+                            _ => None,
+                        })
+                        .map(|wait| wait.until_ms);
+                }
                 held = matches!(&rewritten, Some(Err(CallError::Summary(error))) if error.hold().is_some());
                 (forms, over)
             }
@@ -458,6 +506,7 @@ async fn write<C: RunnerClient + Router>(
                     forms,
                     form_tokens,
                     model: route,
+                    child: Some(Box::new(child.session.clone())),
                 });
             }
             Err(end) => {
@@ -519,7 +568,6 @@ async fn shorten<C: RunnerClient>(
     let how = Model {
         continuation: true,
         creates_child: false,
-        attribution: None,
         send: SendKind::StretchShorten,
         ..*first
     };

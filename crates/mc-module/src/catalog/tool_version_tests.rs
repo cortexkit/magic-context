@@ -41,6 +41,7 @@ fn every_tool_variant_is_versioned_and_model_visible_changes_require_a_bump() {
         smart_notes_enabled: false,
         user_commands: false,
         memory_enabled: true,
+        local_project_memory: false,
         dreamer_runnable: false,
         caveman_text_compression: false,
         language: None,

@@ -17,10 +17,12 @@ use crate::store::{Durable, Store};
 
 use super::engine::{blocking, Backend};
 use super::personal::{self, Answer};
+use super::replacement::{self, Phase, Replacement};
 use super::state;
 use super::units::{self, ChatReceipt, Key, Unit};
+use crate::import::session_note_origins::{self, Retire, Writer as NoteReceipts};
 
-fn key(target: &Destination) -> SessionRef {
+pub(super) fn key(target: &Destination) -> SessionRef {
     SessionRef::new(&target.runner, &target.harness, &target.session)
 }
 
@@ -49,17 +51,70 @@ pub(super) async fn give_up(
     path: &Path,
     id: &str,
     store: Arc<Store>,
-    service: &dyn Backend,
+    backend: Arc<dyn Backend>,
 ) -> Result<u64, Refusal> {
+    let service = backend.as_ref();
     let (lookup, move_id) = (path.to_owned(), id.to_owned());
     let units = blocking(move || units::chat_targets(&state::read(&lookup)?, &move_id)).await?;
     let mut pending = Vec::new();
     let mut opened_count = 0;
     for mut unit in units {
+        if unit.info.replacement.is_some() {
+            replacement::rollback_replacement(path, id, &store, &mut unit, backend.clone()).await?;
+            continue;
+        }
+        if let Some(earlier) = unit.info.earlier_chat.clone() {
+            if let Some(receipt) = &unit.receipt {
+                let mark = receipt.old_rows_mark.as_ref().unwrap_or(&unit.mark).clone();
+                let receipt = state::encode(receipt).map_err(super::database)?;
+                let (path, id) = (path.to_owned(), id.to_owned());
+                blocking(move || {
+                    let mut conn = state::work_writer(&path)?;
+                    session_note_origins::retire(
+                        &mut conn,
+                        unit.target
+                            .as_deref()
+                            .ok_or(rusqlite::Error::InvalidQuery)?,
+                        Retire::Reassign {
+                            owner: &id,
+                            earlier: &earlier.move_id,
+                        },
+                    )?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    // The newer copy is already installed. Leave it in place,
+                    // with the same cleanup owner it had before this move.
+                    tx.execute(
+                        "UPDATE app_move_units SET target=?4,saved_result=?5,old_rows_mark=?6
+                         WHERE move_id=?1 AND kind='chat' AND app=?2 AND source_key=?3",
+                        params![
+                            earlier.move_id,
+                            unit.key.app,
+                            unit.key.source,
+                            unit.target,
+                            receipt,
+                            mark
+                        ],
+                    )?;
+                    unit.target = None;
+                    unit.receipt = None;
+                    unit.info.earlier_chat = None;
+                    units::put(&tx, &id, &unit)?;
+                    tx.commit()
+                })
+                .await?;
+                continue;
+            }
+            if unit.state != "copying" {
+                // A kept chat never entered the copying path.
+                continue;
+            }
+        }
         let Some(target) = recorded(&unit) else {
             continue;
         };
         if unit.reason.as_deref() == Some("opened") {
+            forget_note_receipts(path, id, &target.session).await?;
             opened_count += 1;
             continue;
         }
@@ -67,6 +122,7 @@ pub(super) async fn give_up(
             let mut guard = match hold(service, id, &unit, &target) {
                 Ok(guard) => guard,
                 Err(error) if error.code == "already_open" => {
+                    forget_note_receipts(path, id, &target.session).await?;
                     unit.reason = Some("opened".into());
                     save(path, id, unit).await?;
                     opened_count += 1;
@@ -78,17 +134,36 @@ pub(super) async fn give_up(
             save(path, id, unit.clone()).await?;
             guard.preserve = true;
             let (path_buf, store, copied) = (path.to_owned(), store.clone(), target.clone());
+            let interrupted = unit
+                .info
+                .earlier_chat
+                .clone()
+                .map(|earlier| (earlier, unit.key.clone()));
             let cleared = tokio::task::spawn_blocking(move || {
                 if opened(&store, &copied)? {
                     return Ok(false);
+                }
+                if let Some((earlier, key)) = interrupted {
+                    // This copy has no finished receipt. Forget the earlier
+                    // baseline before clearing it so a later move reads the
+                    // chat from the start rather than keeping a partial copy.
+                    state::work_writer(&path_buf).map_err(super::database)?.execute(
+                        "UPDATE app_move_units SET state='left',reason='moved_before',target=NULL,saved_result=NULL
+                         WHERE move_id=?1 AND kind='chat' AND app=?2 AND source_key=?3",
+                        params![earlier.move_id, key.app, key.source],
+                    ).map_err(super::database)?;
                 }
                 clear(&path_buf, &store, &copied)?;
                 Ok::<_, Refusal>(true)
             })
             .await
             .map_err(super::internal)??;
+            unit.info.earlier_chat = None;
             unit.reason = Some(if cleared { "give_up_list" } else { "opened" }.into());
             unit.state = "left".into();
+            if !cleared {
+                forget_note_receipts(path, id, &target.session).await?;
+            }
             save(path, id, unit.clone()).await?;
             guard.preserve = false;
             if !cleared {
@@ -212,6 +287,9 @@ async fn install(
         })?;
         let mut prepared = Durable {
             marker_possible: true,
+            chat_scope: Some(crate::route::ChatScope::personal_before_setup(
+                plan.project.clone(),
+            )),
             move_floor: cut.map(|(ordinal, mid)| MoveFloor {
                 ordinal,
                 mid: mid.to_owned(),
@@ -225,7 +303,7 @@ async fn install(
         }
         .save_for(&mut prepared, cut.map(|(entry, _)| entry));
 
-        let began = recorded(&staged);
+        let began = recorded(&staged).or_else(|| earlier(&staged));
         if opened(&store, &target).map_err(InstallError::Work)?
             || began
                 .as_ref()
@@ -248,15 +326,34 @@ async fn install(
         {
             run::require_vacant(&writer, &store, &target, None).map_err(InstallError::Refused)?;
         }
-        // Mark the target for recovery before its previous rows go away.
+        // A replacement is copied under its own name. While that copy is
+        // incomplete, Setup can still use the earlier chat.
+        let exchange = earlier(&staged)
+            .map(|old| Replacement::new(&writer, old.session, target.session.clone()))
+            .transpose()?;
+        if exchange.is_some() {
+            std::mem::replace(&mut guard, Held { guard: None, preserve: false }).done();
+        }
+        let mut write_target = target.clone();
+        if let Some(exchange) = &exchange {
+            write_target.session.clone_from(&exchange.staging);
+            staged.info.replacement = Some(exchange.clone());
+        }
+        let write_chat = key(&write_target);
+        // Mark the target for recovery before any partial rows go in.
         // If copying stops here, the runner's source version could still
         // match the old receipt even though the destination is incomplete.
         staged.state = "copying".into();
+        if staged.target.is_none() {
+            staged.target = began.as_ref().map(|old| old.session.clone());
+        }
         staged.receipt = None;
         units::put(&writer, &id, &staged)?;
-        guard.preserve = true;
-        if let Some(old) = &began {
-            clear(&path, &store, old).map_err(InstallError::Work)?;
+        if exchange.is_none() {
+            guard.preserve = true;
+            if let Some(old) = &began {
+                clear(&path, &store, old).map_err(InstallError::Work)?;
+            }
         }
         staged.target = Some(target.session.clone());
         units::put(&writer, &id, &staged)?;
@@ -267,6 +364,14 @@ async fn install(
         service
             .chat_checkpoint("target")
             .map_err(InstallError::Work)?;
+        // The destination is personal even before Setup. Publish the mark
+        // before any copied chat evidence can be seen by background readers.
+        store
+            .save_held(&write_chat, &Durable {
+                chat_scope: prepared.chat_scope.clone(),
+                ..Durable::default()
+            })
+            .map_err(|error| InstallError::Work(super::internal(error)))?;
         let mut receipt = ChatReceipt {
             source_version: plan.listed.source_version.clone(),
             list_id: plan.listed.list_id().to_owned(),
@@ -285,14 +390,19 @@ async fn install(
             tags_left_out: tags.tags_left_out,
             tags_unresolved: tags.tags_unresolved,
             tag_checkpoint: tags.tag_checkpoint,
+            old_rows_mark: Some(staged.mark.clone()),
         };
+        let private_project = exchange.as_ref().and(plan.project.as_deref()).map(replacement::private_project);
         chat_copy::copy_to(
             &mut writer,
             Some(&old),
             chat_copy::CopyChat {
                 source: &plan.source,
-                target: &target,
-                project: plan.project.as_deref(),
+                target: &write_target,
+                project: private_project.as_deref().or(plan.project.as_deref()),
+                note_receipts: Some(NoteReceipts::new(
+                    &write_target.session, &id, &staged.key.source,
+                )),
             },
             &positions,
             &tags,
@@ -301,23 +411,64 @@ async fn install(
         (receipt.notes, receipt.dismissed_notes) = writer.query_row(
             "SELECT count(*) FILTER (WHERE status<>'dismissed'),count(*) FILTER (WHERE status='dismissed')
              FROM notes WHERE session_id=?1 AND harness=?2 AND type='session'",
-            params![target.session, target.harness],
+            params![write_target.session, write_target.harness],
             |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
         )?;
+        #[cfg(test)]
+        service.chat_checkpoint("context_copied").map_err(InstallError::Work)?;
         store
-            .save(&chat, &prepared)
+            .save_held(&write_chat, &prepared)
             .map_err(|error| InstallError::Work(super::internal(error)))?;
         #[cfg(test)]
         service
             .chat_checkpoint("state")
             .map_err(InstallError::Work)?;
-        staged.state = "done".into();
-        staged.receipt = Some(receipt);
-        staged.info.old_rows_changed = false;
         #[cfg(test)]
         service
             .chat_checkpoint("before_checkpoint")
             .map_err(InstallError::Work)?;
+        staged.receipt = Some(receipt);
+        staged.info.old_rows_changed = false;
+        if let Some(exchange) = &exchange {
+            let mut claim = staged.clone();
+            claim.target = None;
+            claim.state = "waiting".into();
+            guard = match hold(service.as_ref(), &id, &claim, &target) {
+                Ok(guard) => guard,
+                Err(error) if error.code == "already_open" => {
+                    clear(&path, &store, &write_target).map_err(InstallError::Work)?;
+                    staged.info.replacement = None;
+                    staged.target = None;
+                    staged.receipt = None;
+                    units::put(&writer, &id, &staged)?;
+                    return Err(InstallError::Refused(error));
+                }
+                Err(error) => return Err(InstallError::Work(error)),
+            };
+            let before = earlier(&staged).expect("earlier chat");
+            if opened(&store, &before).map_err(InstallError::Work)? || opened(&store, &target).map_err(InstallError::Work)? {
+                clear(&path, &store, &write_target).map_err(InstallError::Work)?;
+                staged.info.replacement = None;
+                staged.target = None;
+                staged.receipt = None;
+                units::put(&writer, &id, &staged)?;
+                return Err(InstallError::Refused(Refusal::new("already_open", "The chat has already had Setup.", None)));
+            }
+            if before.session != target.session {
+                run::require_vacant(&writer, &store, &target, None).map_err(InstallError::Work)?;
+            }
+            exchange.forward(&mut writer, &id, &mut staged)?;
+            guard.preserve = true;
+            if let Some(guard) = &guard.guard { guard.recorded_replacement(); }
+            #[cfg(test)]
+            service.chat_checkpoint("context_swapped").map_err(InstallError::Work)?;
+            replacement::finish_replacement(&mut writer, &store, &id, &mut staged, service.as_ref())
+                .map_err(InstallError::Work)?;
+            // Until the switch, abandoning the move can put the first copy back. Don't
+            // admit Setup that would make the replacement in use just yet.
+            return Ok(staged);
+        }
+        staged.state = "done".into();
         units::put(&writer, &id, &staged)?;
         if let Some(old) = &began {
             service.removed(&key(old));
@@ -332,7 +483,7 @@ async fn install(
     Ok(())
 }
 
-fn recorded(unit: &Unit) -> Option<Destination> {
+pub(super) fn recorded(unit: &Unit) -> Option<Destination> {
     let session = unit
         .target
         .as_ref()
@@ -349,6 +500,15 @@ fn recorded(unit: &Unit) -> Option<Destination> {
     })
 }
 
+fn earlier(unit: &Unit) -> Option<Destination> {
+    Some(Destination {
+        runner: personal::RUNNER.into(),
+        harness: unit.key.app.clone(),
+        session: unit.info.earlier_chat.as_ref()?.target.clone(),
+        session_ref: String::new(),
+    })
+}
+
 pub(super) fn hold_name(key: &Key) -> (String, String) {
     // A hosted import and an in-place copy may read the same old chat.
     (format!("app_move/{}", key.app), key.source.clone())
@@ -356,13 +516,13 @@ pub(super) fn hold_name(key: &Key) -> (String, String) {
 
 // Holding the old target keeps Setup from racing its replacement. Once a
 // batch can have changed its rows, preserve the hold until recovery.
-struct Held {
+pub(super) struct Held {
     guard: Option<ImportGuard>,
-    preserve: bool,
+    pub(super) preserve: bool,
 }
 
 impl Held {
-    fn done(mut self) {
+    pub(super) fn done(mut self) {
         self.preserve = false;
     }
 }
@@ -377,7 +537,7 @@ impl Drop for Held {
     }
 }
 
-fn hold(
+pub(super) fn hold(
     service: &dyn Backend,
     id: &str,
     unit: &Unit,
@@ -388,7 +548,9 @@ fn hold(
             hold_name(&unit.key),
             id,
             ImportClaim {
-                durable: recorded(unit).map(|target| target.session),
+                durable: recorded(unit)
+                    .or_else(|| earlier(unit))
+                    .map(|target| target.session),
                 requested: target.session.clone(),
             },
         )
@@ -405,13 +567,25 @@ fn opened(store: &Store, target: &Destination) -> Result<bool, Refusal> {
         .is_some_and(|saved| saved.setup_scope.is_some()))
 }
 
-fn clear(path: &Path, store: &Store, target: &Destination) -> Result<(), Refusal> {
-    chat_copy::clear_partial(
+pub(super) fn clear(path: &Path, store: &Store, target: &Destination) -> Result<(), Refusal> {
+    chat_copy::clear_partial_move(
         &mut state::work_writer(path).map_err(super::database)?,
         target,
     )
     .map_err(super::database)?;
     store.clear_session(&key(target)).map_err(super::internal)
+}
+
+async fn forget_note_receipts(path: &Path, id: &str, target: &str) -> Result<(), Refusal> {
+    let (path, id, target) = (path.to_owned(), id.to_owned(), target.to_owned());
+    blocking(move || {
+        session_note_origins::retire(
+            &mut state::work_writer(&path)?,
+            &target,
+            Retire::Forget { owner: &id },
+        )
+    })
+    .await
 }
 
 async fn save(path: &Path, id: &str, unit: Unit) -> Result<(), Refusal> {
@@ -531,6 +705,28 @@ pub(super) async fn copy(
 ) -> Result<(), Refusal> {
     let service = backend.as_ref();
     let started = Instant::now();
+    if let Some(exchange) = &unit.info.replacement {
+        if exchange.phase == Phase::Forward {
+            return replacement::recover_replacement(path, id, &store, unit, backend).await;
+        }
+        replacement::rollback_replacement(path, id, &store, &mut unit, backend.clone()).await?;
+    }
+    if let Some(target) = earlier(&unit) {
+        let store = store.clone();
+        let held_target = target.clone();
+        let was_opened = tokio::task::spawn_blocking(move || opened(&store, &held_target))
+            .await
+            .map_err(super::internal)??;
+        if was_opened
+            || unit
+                .info
+                .earlier_chat
+                .as_ref()
+                .is_some_and(|earlier| earlier.old_rows_mark == unit.mark)
+        {
+            return keep_earlier(path, id, unit, snapshot, target).await;
+        }
+    }
     if let Some(reason) = unit.reason.clone() {
         return leave(
             path,
@@ -598,6 +794,10 @@ pub(super) async fn copy(
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+            Err(error) if error.code == "already_open" && earlier(&unit).is_some() => {
+                let target = earlier(&unit).expect("earlier chat");
+                return keep_earlier(path, id, unit, snapshot, target).await;
+            }
             Err(error) => return leave(path, store, id, unit, service, error).await,
         };
         let (list, prefix) = match personal::read(service, &listed, boundary).await {
@@ -606,6 +806,10 @@ pub(super) async fn copy(
                 changed_tries += 1;
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
+            }
+            Err(error) if error.code == "already_open" && earlier(&unit).is_some() => {
+                let target = earlier(&unit).expect("earlier chat");
+                return keep_earlier(path, id, unit, snapshot, target).await;
             }
             Err(error) => return leave(path, store, id, unit, service, error).await,
         };
@@ -640,6 +844,10 @@ pub(super) async fn copy(
         let target = listed.target();
         let guard = match hold(service, id, &unit, &target) {
             Ok(guard) => guard,
+            Err(error) if error.code == "already_open" && earlier(&unit).is_some() => {
+                let target = earlier(&unit).expect("earlier chat");
+                return keep_earlier(path, id, unit, snapshot, target).await;
+            }
             Err(error) => return leave(path, store, id, unit, service, error).await,
         };
         let plan = Plan {
@@ -673,10 +881,40 @@ pub(super) async fn copy(
             Err(InstallError::NeedParts) => {
                 unreachable!("a list without a parts boundary omits no prefix")
             }
+            Err(InstallError::Refused(error))
+                if error.code == "already_open" && earlier(&unit).is_some() =>
+            {
+                let target = earlier(&unit).expect("earlier chat");
+                return keep_earlier(path, id, unit, snapshot, target).await;
+            }
             Err(InstallError::Refused(error)) => {
                 return leave(path, store, id, unit, service, error).await
             }
             Err(InstallError::Work(error)) => return Err(error),
         }
     }
+}
+
+async fn keep_earlier(
+    path: &Path,
+    id: &str,
+    mut unit: Unit,
+    snapshot: Arc<PreparedCopy>,
+    target: Destination,
+) -> Result<(), Refusal> {
+    let (path, id) = (path.to_owned(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let old = snapshot.open().map_err(run::wire_refusal)?;
+        let mut dest = state::work_writer(&path).map_err(super::database)?;
+        super::chat_notes::bring(&old, &mut dest, &id, &unit.key, &target.session)
+            .map_err(super::database)?;
+        unit.state = "done".into();
+        unit.reason = Some("moved_before".into());
+        unit.target = None;
+        unit.receipt = None;
+        unit.info.switched_target = Some(target.session);
+        units::put(&dest, &id, &unit).map_err(super::database)
+    })
+    .await
+    .map_err(super::internal)?
 }

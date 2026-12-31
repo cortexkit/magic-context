@@ -201,6 +201,7 @@ pub struct PublicationSource {
     pub from: u64,
     pub until: u64,
     entries: Vec<cortexkit_role_compaction::read::Cursor>,
+    child: Option<SessionRef>,
 }
 
 impl PublicationSource {
@@ -208,6 +209,7 @@ impl PublicationSource {
         Self {
             from,
             until,
+            child: None,
             entries: entries
                 .iter()
                 .filter(|entry| (from..until).contains(&entry.ordinal))
@@ -220,6 +222,10 @@ impl PublicationSource {
                 })
                 .collect(),
         }
+    }
+
+    pub fn child(&self) -> Option<&SessionRef> {
+        self.child.as_ref()
     }
 
     pub fn matches(&self, entries: &[cortexkit_role_compaction::read::Entry]) -> bool {
@@ -349,6 +355,23 @@ pub async fn run_tracked<C: RunnerClient + Router>(
     result
 }
 
+pub(super) fn summary_deletion_fence(
+    db: &ContextDb,
+    chat: &SessionRef,
+    project: Option<&str>,
+) -> Result<mc_db::side_chats::Fence, SummaryError> {
+    use mc_db::side_chats::{Fence, Scope};
+    let mut scopes = vec![Scope::Chat {
+        harness: &chat.harness,
+        session: &chat.session,
+    }];
+    scopes.extend(project.map(Scope::Project));
+    db.with_connection(|conn| Fence::capture(conn, &scopes))
+        .map_err(|error| {
+            SummaryError::Failed(format!("reading summary deletion generations: {error}"))
+        })
+}
+
 #[derive(Default)]
 struct RunAccounting {
     recorded_usage: Vec<StepUsage>,
@@ -404,6 +427,9 @@ async fn run_inner<C: RunnerClient + Router>(
     // The same deadline covers preparation, retries and route fallbacks.
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
     let reader = job.read_wait.reader(client);
+    let deletion_fence = db
+        .map(|db| summary_deletion_fence(db, &job.session, job.project.as_deref()))
+        .transpose()?;
     let entries = tokio::time::timeout_at(deadline, read_range(&reader, job))
         .await
         .map_err(|_| TIMED_OUT)?
@@ -463,6 +489,7 @@ async fn run_inner<C: RunnerClient + Router>(
     let attribution = db.map(|db| crate::attribution::Attribution {
         db,
         purpose: &purpose,
+        deletion_fence: deletion_fence.as_ref(),
     });
     let mut reselect = Reselect::start(
         client,
@@ -513,6 +540,20 @@ async fn run_inner<C: RunnerClient + Router>(
             match tokio::time::timeout_at(deadline, client.select(select.clone())).await {
                 Ok(Ok(answer)) if tokio::time::Instant::now() < deadline => answer,
                 Ok(Ok(_)) | Err(_) => break,
+                Ok(Err(error)) if error.code == "tried_out" && app.is_some() => {
+                    let wait = AccountWait::own_app_selection(
+                        app.expect("a refusal from the app"),
+                        &error,
+                        SendKind::TurnOne,
+                    )
+                    .expect("an exhausted app holds the work")
+                    .after_app_exhaustion(app_account_wait);
+                    return Err(match paid_failure {
+                        Some(error) => SummaryError::PaidThenWait { error, wait },
+                        None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                        None => SummaryError::AccountWait(wait),
+                    });
+                }
                 Ok(Err(_)) if app_account_wait.is_some() => break,
                 Ok(Err(error)) if spend_limit.is_some() && paid_failure.is_none() => {
                     // Routing's own time for the other routes only moves the
@@ -657,14 +698,14 @@ async fn run_inner<C: RunnerClient + Router>(
                 if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
             {
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
-                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                app_account_wait = Some(wait.earliest_app_retry(app_account_wait));
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait })
                 if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
             {
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
-                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                app_account_wait = Some(wait.earliest_app_retry(app_account_wait));
                 paid_failure = Some(error);
                 continue;
             }
@@ -708,6 +749,22 @@ async fn run_inner<C: RunnerClient + Router>(
                     Some(error) => SummaryError::PaidThenWait { error, wait },
                     None => SummaryError::AccountWait(wait),
                 });
+            }
+            Err(Failure::NeverRan(wait) | Failure::AccountWait(wait))
+                if wait.code == "tried_out" && wait.own_app_lasting() =>
+            {
+                let wait = wait.after_app_exhaustion(app_account_wait);
+                return Err(match paid_failure {
+                    Some(error) => SummaryError::PaidThenWait { error, wait },
+                    None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                    None => SummaryError::AccountWait(wait),
+                });
+            }
+            Err(Failure::PaidThenWait { error, wait })
+                if wait.code == "tried_out" && wait.own_app_lasting() =>
+            {
+                let wait = wait.after_app_exhaustion(app_account_wait);
+                return Err(SummaryError::PaidThenWait { error, wait });
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
             Err(Failure::NeverRan(wait)) if wait.is_placement_changed() => {
@@ -912,6 +969,8 @@ pub enum SummaryError {
     StoppedBeforeSend,
     /// The input was built for a memory pack the recipient no longer runs.
     PackChanged,
+    /// A person permanently deleted material the side chat was working from.
+    InputDeleted,
     /// The stop ended this wait. The inner error carries deadline bookkeeping,
     /// not a failure read from the runner.
     SessionStopped(Box<SummaryError>),
@@ -984,6 +1043,7 @@ impl std::fmt::Display for SummaryError {
             Self::RunFailed(error) => error.fmt(f),
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
             Self::PackChanged => f.write_str("pack changed"),
+            Self::InputDeleted => f.write_str("summary input was deleted"),
             Self::SessionStopped(_) => f.write_str("the session stopped the summary"),
             Self::NothingToShow { .. } => {
                 f.write_str("the messages hold nothing for a summarizer to read")
@@ -999,6 +1059,16 @@ impl SummaryError {
 
     pub fn is_stopped(&self) -> bool {
         matches!(self, Self::StoppedBeforeSend | Self::SessionStopped(_))
+    }
+
+    /// A stopped wait can carry the real reason the summary ended. A
+    /// permanent deletion is not a request from the person to stop the chat.
+    pub fn input_deleted(&self) -> bool {
+        match self {
+            Self::InputDeleted => true,
+            Self::SessionStopped(error) => error.input_deleted(),
+            _ => false,
+        }
     }
 
     pub(crate) fn split_stop(self) -> (Self, bool) {
@@ -1227,9 +1297,9 @@ impl From<SummaryError> for Failure {
             SummaryError::NothingToShow { .. } => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::OutcomeUnknown(error) => Self::OutcomeUnknown(error),
-            SummaryError::StoppedBeforeSend | SummaryError::PackChanged => {
-                Self::Stopped(Box::new(error))
-            }
+            SummaryError::StoppedBeforeSend
+            | SummaryError::PackChanged
+            | SummaryError::InputDeleted => Self::Stopped(Box::new(error)),
             SummaryError::SessionStopped(error) => Self::Stopped(error),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
         }
@@ -1849,6 +1919,7 @@ pub(super) fn use_reply(
                 Vec::new()
             },
         });
+    let child = asked.child.session.clone();
     let window = asked.window;
     let continuation = send.as_ref().filter(|_| anchored).map(|send| Continuation {
         telemetry: None,
@@ -1868,7 +1939,8 @@ pub(super) fn use_reply(
         prompts: asked.prompts.clone(),
         keep_child: asked.keep_child,
     });
-    let source = PublicationSource::new(job.from, validated.unprocessed_from, entries);
+    let mut source = PublicationSource::new(job.from, validated.unprocessed_from, entries);
+    source.child = Some(child);
     Ok(Summarized {
         telemetry: None,
         validated,
@@ -1978,6 +2050,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
     dispatch: Option<&turn_one::Dispatch<'_>>,
 ) -> Result<(String, Child), Failure> {
     let how = &first.how;
+    let app_stretch = how.send == SendKind::Stretch && client.own_app_harness().is_some();
     let mut retry = 0;
     let mut paid_failure = None;
     let mut retry_error = None;
@@ -2033,7 +2106,9 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             dispatch,
         )
         .await;
-        if result.is_err() {
+        // A personal stretch owns its app conversation until the outcome
+        // is stored or given up; it never replaces a failed first question.
+        if result.is_err() && !app_stretch {
             client.child_done(&child).await;
         }
         let paid = spent.is_some();
@@ -2073,7 +2148,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             usage.push((id, spent));
         }
         if let Err(CallError::Summary(error)) = &result {
-            if let Some(delay) = error.retry_delay(retry) {
+            if let Some(delay) = (!app_stretch).then(|| error.retry_delay(retry)).flatten() {
                 let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
@@ -2098,13 +2173,16 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             Err(CallError::Summary(SummaryError::Payer(super::payer::Exit::Held {
                 code: super::payer::OWNER_CHANGED,
                 ..
-            }))) if !payer_retry && !paid && paid_failure.is_none() => {
+            }))) if !app_stretch && !payer_retry && !paid && paid_failure.is_none() => {
                 // A receipt proved non-delivery. Never reuse this child's scope,
                 // even if the scope later names the first payer again.
                 payer_retry = true;
                 retry += 1;
             }
             Err(CallError::RetryAt { next_ms, error }) => {
+                if app_stretch {
+                    return Err(Failure::Failed(error));
+                }
                 let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
@@ -2129,7 +2207,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 retry += 1;
             }
             Err(CallError::Summary(SummaryError::NeverRan(wait)))
-                if retry < MAX_RETRIES && wait.code == "handover_failed" =>
+                if !app_stretch && retry < MAX_RETRIES && wait.code == "handover_failed" =>
             {
                 let remaining = how
                     .deadline
@@ -2490,7 +2568,7 @@ impl ObservedSend {
         deadline: Instant,
         usage: &mut Option<StepUsage>,
     ) -> Option<Result<Ended, SummaryError>> {
-        self.withdraw_queued_guarded(client, child, deadline, usage, None)
+        self.withdraw_queued_guarded(client, child, deadline, usage, None, None)
             .await
     }
 
@@ -2501,6 +2579,7 @@ impl ObservedSend {
         deadline: Instant,
         usage: &mut Option<StepUsage>,
         fence: Option<&SendFence<'_>>,
+        attribution: Option<&crate::attribution::Attribution<'_>>,
     ) -> Option<Result<Ended, SummaryError>> {
         let request = self.queued_request.take()?;
         let submission = self.submission_id.as_deref()?;
@@ -2513,6 +2592,7 @@ impl ObservedSend {
             deadline,
             &mut self.replayed_after_retract,
             fence,
+            attribution,
         )
         .await
         {
@@ -2546,6 +2626,7 @@ impl ObservedSend {
                 .map_err(|error| error.into_summary(SendKind::Dream)),
             ),
             Retraction::OutcomeUnknown(error) => Some(Err(SummaryError::OutcomeUnknown(error))),
+            Retraction::InputDeleted => Some(Err(SummaryError::InputDeleted)),
             Retraction::StartedWithoutId | Retraction::Refused | Retraction::Unconfirmed => None,
         }
     }
@@ -2746,7 +2827,9 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
     // first purpose whatever later sends to it say.
     if how.creates_child {
         if let Some(attribution) = &how.attribution {
-            attribution.record(&child.session);
+            if !attribution.record(&child.session) {
+                return Err(SummaryError::Failed("could not record the side chat".into()).into());
+            }
         }
     }
     let mut resent = false;
@@ -2773,6 +2856,12 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 );
             }
         }
+        if let Some(attribution) = &how.attribution {
+            if !attribution.permits_send(&child.session) {
+                attribution.release_after_deletion(&child.session);
+                return Err(SummaryError::InputDeleted.into());
+            }
+        }
         if fence.as_ref().is_some_and(|fence| !(fence.authorize)()) {
             if pending {
                 break Err(QueuedExit::PackChanged);
@@ -2797,6 +2886,14 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             }) => sent,
             _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
         };
+        if let Some(attribution) = &how.attribution {
+            if !attribution.permits_send(&child.session) {
+                attribution.release_after_deletion(&child.session);
+                if how.send != SendKind::Dream {
+                    return Err(SummaryError::InputDeleted.into());
+                }
+            }
+        }
         // The runner writes nothing for a plan it refuses, so the same send may
         // come again, once, with the tool tags that the runner got.
         if let (Ok(Err(error)), Some(plan), false) = (&sent, &request.plan, pending || retagged) {
@@ -2901,7 +2998,8 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 // Only replay the identical send. Another route or child
                 // cannot tell whether the runner already accepted these words.
                 let delay = backoff(reattachments);
-                if matches!(how.send, SendKind::TurnOne | SendKind::Stretch)
+                if (how.send == SendKind::TurnOne
+                    || (how.send == SendKind::Stretch && client.own_app_harness().is_none()))
                     && reattachments < MAX_RETRIES
                     && tokio::time::Instant::now() + delay < how.deadline
                 {
@@ -3080,6 +3178,16 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             .await;
         } else if let Some(run_id) = run_id {
             break Ok(run_id.to_owned());
+        } else if reply.state == send_states::FINISHED {
+            // After a backup was brought back, the runner can't tell whether
+            // a message that still waited in it has run since. It may have,
+            // so the same work isn't asked for and paid for again.
+            if let Some(observed) = reported.as_deref_mut() {
+                observed.queued_request = None;
+            }
+            return Err(
+                SummaryError::Uncertain("the send ended without naming a run".into()).into(),
+            );
         } else {
             if let Some(observed) = reported.as_deref_mut() {
                 observed.never_delivered = true;
@@ -3115,6 +3223,7 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                     QueuedExit::Refused(_) | QueuedExit::PlacementRefused(_)
                 ),
                 fence.as_ref(),
+                how.attribution.as_ref(),
             )
             .await;
             if let Some(observed) = reported.as_deref_mut() {
@@ -3269,6 +3378,11 @@ pub(super) async fn follow_named_run<C: RunnerClient>(
                     send,
                     now_ms(),
                 ) {
+                    // A deleted chat is permanently unavailable whichever side
+                    // of dispatch the owner first noticed its deletion on.
+                    if wait.code == "chat_deleted" {
+                        return Err(SummaryError::NeverRan(wait).into());
+                    }
                     if error.class == mc_ports::own_app::NEVER_STARTED {
                         if let Some(observed) = reported.as_deref_mut() {
                             observed.never_delivered = true;
@@ -3549,6 +3663,7 @@ async fn queued_timeout<C: RunnerClient>(
     replayed: &mut bool,
     refused: bool,
     fence: Option<&SendFence<'_>>,
+    attribution: Option<&crate::attribution::Attribution<'_>>,
 ) -> Result<String, SummaryError> {
     use crate::stop_session::{Outcome, Reading};
 
@@ -3571,6 +3686,7 @@ async fn queued_timeout<C: RunnerClient>(
             follow,
             replayed,
             fence,
+            attribution,
         )
         .await
         {
@@ -3608,6 +3724,7 @@ async fn queued_timeout<C: RunnerClient>(
             }
             Retraction::Refused => outcome = Outcome::Refused,
             Retraction::Unconfirmed => {}
+            Retraction::InputDeleted => return Err(SummaryError::InputDeleted),
         }
         if stop.is_none() && !refused {
             tracing::warn!(target: "mc_module::summary::run",
@@ -3632,6 +3749,7 @@ enum Retraction {
     OutcomeUnknown(String),
     Refused,
     Unconfirmed,
+    InputDeleted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3644,6 +3762,7 @@ async fn retract_queued<C: RunnerClient>(
     deadline: Instant,
     replayed: &mut bool,
     fence: Option<&SendFence<'_>>,
+    attribution: Option<&crate::attribution::Attribution<'_>>,
 ) -> Retraction {
     match timeout_at(
         retract_deadline,
@@ -3655,6 +3774,8 @@ async fn retract_queued<C: RunnerClient>(
         Ok(Ok(ChildRetract::NotPending)) => Retraction::Refused,
         Ok(Err(error)) if !error.outcome_unknown => Retraction::Refused,
         Ok(Ok(ChildRetract::AlreadyStarted)) => {
+            let input_deleted =
+                || attribution.filter(|attribution| !attribution.permits_send(&child.session));
             let reply = timeout_at(deadline, async {
                 if Instant::now() >= deadline {
                     return Err(ClientError::new(TIMED_OUT));
@@ -3667,6 +3788,9 @@ async fn retract_queued<C: RunnerClient>(
                     // This withdrawal proves the send already started. Replay
                     // its exact body once on older runners to discover the ID.
                     None if !*replayed && Instant::now() < deadline => {
+                        if input_deleted().is_some() {
+                            return Err(ClientError::new("side chat input was deleted"));
+                        }
                         *replayed = true;
                         if let Some(fence) = fence {
                             client
@@ -3680,6 +3804,10 @@ async fn retract_queued<C: RunnerClient>(
                 }
             })
             .await;
+            if let Some(attribution) = input_deleted() {
+                attribution.release_after_deletion(&child.session);
+                return Retraction::InputDeleted;
+            }
             match reply {
                 Ok(Ok(reply)) => {
                     if let Some(why) = NotDelivered::of(&reply) {

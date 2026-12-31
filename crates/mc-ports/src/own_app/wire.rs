@@ -2,7 +2,7 @@ use cortexkit_role_llm_runner::{
     run::{states, FinalMessage, Finish, RunError, RunResult, RunUsage},
     send::{states as send_states, SendReply},
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::{ClientError, OUTCOME_UNKNOWN};
@@ -46,11 +46,20 @@ pub(super) struct Selection {
     pub none: Option<NoChoice>,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Started {
     No,
     Maybe,
+}
+
+impl<'de> Deserialize<'de> for Started {
+    fn deserialize<D: Deserializer<'de>>(value: D) -> Result<Self, D::Error> {
+        // Only an explicit "no" proves the owner did not ask a model.
+        Ok(match Value::deserialize(value)?.as_str() {
+            Some("no") => Self::No,
+            _ => Self::Maybe,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -108,7 +117,7 @@ pub(super) fn bad_answer(method: &str, reason: impl std::fmt::Display) -> Client
 
 pub(super) fn task_refusal(mut error: ClientError) -> ClientError {
     match error.code.as_deref() {
-        Some("unknown_task") => {
+        Some("unknown_task" | OUTCOME_UNKNOWN) => {
             error.code = Some(OUTCOME_UNKNOWN.into());
             error.outcome_unknown = true;
         }
@@ -142,7 +151,8 @@ pub(super) fn failure_code(code: &str) -> &str {
         | "cost_unknown"
         | "not_runnable"
         | "tried_out"
-        | "unknown_chat"
+        | "not_found"
+        | "chat_deleted"
         | "conversation_busy"
         | "task_id_reuse" => code,
         _ => "failed",
@@ -188,8 +198,8 @@ impl TaskReply {
                 retry_after_ms,
             } => {
                 let code = failure_code(&code);
-                if code == "unknown_task" {
-                    return Err(task_refusal(ClientError::refused(code, message)));
+                if code == "unknown_task" || (code == "interrupted" && started != Started::No) {
+                    return Err(task_refusal(ClientError::refused(OUTCOME_UNKNOWN, message)));
                 }
                 if code == "ended" {
                     let mut result = RunResult::new(id, states::CANCELLED);
@@ -202,7 +212,9 @@ impl TaskReply {
                     FAILED_CLASS
                 };
                 let mut error = RunError::new(class, message, code);
-                error.retry_after_secs = retry_after_ms.map(|ms| ms as f64 / 1_000.0);
+                if code != "chat_deleted" {
+                    error.retry_after_secs = retry_after_ms.map(|ms| ms as f64 / 1_000.0);
+                }
                 let mut result = RunResult::new(id, states::ERROR);
                 result.error = Some(error);
                 Ok(result)

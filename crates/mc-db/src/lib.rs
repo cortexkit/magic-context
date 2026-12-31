@@ -18,6 +18,7 @@ pub(crate) use mc_base::test_log;
 pub(crate) use mc_base::tool_output;
 pub(crate) use mc_base::wall_clock;
 
+pub mod chat_sources;
 pub mod chunk_embedding;
 pub mod closed_chats;
 pub mod context_db;
@@ -44,6 +45,7 @@ pub mod schema_compat;
 pub mod search_gaps;
 pub mod shared_changes;
 pub mod shared_store;
+pub mod side_chats;
 pub mod spend_restrictions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sql_work;

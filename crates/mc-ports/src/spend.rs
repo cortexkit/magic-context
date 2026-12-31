@@ -225,6 +225,8 @@ pub struct Owner {
     pub(crate) project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent_id: Option<String>,
+    #[serde(skip)]
+    personal: bool,
 }
 
 impl Owner {
@@ -232,7 +234,19 @@ impl Owner {
         Self {
             project_id: project.map(str::to_owned),
             agent_id: agent.map(str::to_owned),
+            personal: false,
         }
+    }
+
+    pub fn personal() -> Self {
+        Self {
+            personal: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_personal(&self) -> bool {
+        self.personal
     }
 
     fn is_empty(&self) -> bool {
@@ -348,7 +362,9 @@ impl Context {
         request: reqwest::RequestBuilder,
     ) -> Result<Reply, SendError> {
         let mut receipt = self.attempt(endpoint, model, key);
-        if let Some(receipt) = &mut receipt {
+        // A personal search may report the credential that paid, but it
+        // never asks for a budget and never names a project or an agent.
+        if let Some(receipt) = receipt.as_mut().filter(|_| !self.owner.personal) {
             if let Some(budget) = receipt.reporter.0.budget.get() {
                 let report = receipt.report.as_mut().expect("new spend report");
                 if let Some(allow) = budget

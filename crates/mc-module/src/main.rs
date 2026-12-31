@@ -1019,21 +1019,19 @@ async fn serve(
         Err(StartupError::Damaged(damage, _)) => {
             tracing::error!(
                 file = damage.store.name(),
-                sqlite_code = damage.code,
-                "ck-mc: the database is damaged; the module is not ready"
+                sign = %damage,
+                "ck-mc: the database is damaged; the module refuses every call"
             );
-            if let Some((stand_in, _, serve)) = early {
-                stand_in.report_damage(damage);
+            let sessions = store_path(&context_path).map_err(CliPathRefusal)?;
+            let stores = (context_path, sessions);
+            if let Some((stand_in, handle, serve)) = early {
+                stand_in.report_damage(damage, stores);
+                // While a module isn't ready, the daemon answers for it that
+                // the caller should try again, which never helps here.
+                handle.set_ready(true).await?;
                 serve.await??;
             } else {
-                serve_damaged(
-                    &connection_file,
-                    &context_path,
-                    &module_id,
-                    agent_data,
-                    damage,
-                )
-                .await?;
+                serve_damaged(&connection_file, stores, &module_id, agent_data, damage).await?;
             }
             return Ok(());
         }
@@ -1105,6 +1103,7 @@ async fn serve(
     // Entorhinal's agent-identity marker.
     let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let project_removal = module.spawn_project_removal(Arc::clone(&bus));
+    let side_chat_releases = module.spawn_side_chat_releases();
     let result: Result<(), Box<dyn Error + Send + Sync>> = async {
         if let Some(bringing_back) = bringing_back {
             handle.set_ready(true).await?;
@@ -1126,6 +1125,10 @@ async fn serve(
     drop(registry_watch);
     drop(pack_activation);
     drop(retire_watch);
+    if let Some(task) = side_chat_releases {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some((watch, task)) = project_removal {
         drop(watch);
         task.abort();
@@ -1143,20 +1146,21 @@ async fn serve(
 
 async fn serve_damaged(
     connection_file: &std::path::Path,
-    _context: &std::path::Path,
+    stores: (std::path::PathBuf, std::path::PathBuf),
     module_id: &str,
     agent_data: bool,
     damage: mc_module::damaged_store::Damage,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     #[cfg(feature = "managed-settings")]
     let stand_in = mc_module::restore::StandIn::declaring(
-        managed_settings(_context, None).config_declaration(),
+        managed_settings(&stores.0, None).config_declaration(),
     );
     #[cfg(not(feature = "managed-settings"))]
     let stand_in = mc_module::restore::StandIn::default();
-    stand_in.report_damage(damage);
-    let mut manifest = manifest_for(module_id, agent_data);
-    manifest.ready = Some(false);
+    stand_in.report_damage(damage, stores);
+    // Ready, so that callers get this module's own refusal and its reason
+    // instead of the daemon's "try again".
+    let manifest = manifest_for(module_id, agent_data);
     let (_handle, serve) =
         subc_client_rs::serve_with_handle(connection_file, manifest, stand_in).await?;
     serve.await?;
@@ -1652,7 +1656,8 @@ mod tests {
             "handle.set_ready(true)",
         ]);
         assert_eq!(serve.matches(".ready = Some(false)").count(), 1);
-        assert_eq!(serve.matches(".set_ready(true)").count(), 1);
+        // The second one stands where the brought back database is damaged.
+        assert_eq!(serve.matches(".set_ready(true)").count(), 2);
     }
 
     /// A store with a chat being deleted whose fence lost a trigger, while

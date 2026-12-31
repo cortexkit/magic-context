@@ -449,19 +449,7 @@ pub fn dispatched(
     )
 }
 
-/// Give up an open send record whose outcome need not block future sends.
-/// Returns whether it was still open.
-pub fn supersede(conn: &Connection, stage_key: &str) -> rusqlite::Result<bool> {
-    conn.execute(
-        &format!(
-            "UPDATE memory_stage_attempts SET state = 'superseded', {}
-             WHERE stage_key = ?1 AND stage = 'turn_one' AND state IN ('sending', 'dispatched')",
-            clear_stage("1")
-        ),
-        params![stage_key],
-    )
-    .map(|changed| changed > 0)
-}
+pub use crate::context_db::first_turn::supersede;
 
 /// Close the send and save its gate together, before another process can read it.
 pub(in crate::summary) fn lose(

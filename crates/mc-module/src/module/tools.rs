@@ -26,13 +26,44 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         crate::catalog::catalog_answer_for_management(arguments, &config, management)
     }
 
-    pub(crate) fn catalog_for_route(
+    pub(crate) async fn catalog_for_route(
         &self,
         route: &Route,
         project_root: Option<&str>,
         project_id: Option<&str>,
         arguments: &Value,
     ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
+        if route.personal() {
+            let mut config = self.personal_catalog_config(route);
+            if !route.personal_worker() {
+                if self.hold_personal_project(route).is_err() {
+                    config.local_project_memory = true;
+                } else if let Some((db, project)) =
+                    self.inner.db.as_ref().zip(route.project.as_ref())
+                {
+                    self.inner
+                        .project_checks
+                        .refresh_for_catalog(db, self.inner.client.as_ref(), &project.id)
+                        .await;
+                    config.local_project_memory = self.local_project_memory(route);
+                }
+            }
+            let mut worker_arguments;
+            let arguments =
+                if route.personal_worker() && (arguments.is_object() || arguments.is_null()) {
+                    worker_arguments = arguments.clone();
+                    worker_arguments["preset"] =
+                        serde_json::json!(crate::catalog::Preset::Worker.as_str());
+                    &worker_arguments
+                } else {
+                    arguments
+                };
+            return crate::catalog::catalog_answer_for_management(
+                arguments,
+                &config,
+                crate::management::personal(&self.inner.config),
+            );
+        }
         let config = self.catalog_config_for_project(project_root, project_id);
         let management = self
             .inner
@@ -43,6 +74,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map(|setup| setup.management)
             .unwrap_or_else(|| self.configured_management(project_root, project_id));
         crate::catalog::catalog_answer_for_management(arguments, &config, management)
+    }
+
+    pub(crate) fn personal_catalog_config(&self, route: &Route) -> crate::catalog::CatalogConfig {
+        let mut config = self.inner.config.personal_catalog();
+        config.local_project_memory = self.local_project_memory(route);
+        config
+    }
+
+    fn local_project_memory(&self, route: &Route) -> bool {
+        let Some((db, project)) = self.inner.db.as_ref().zip(route.project.as_ref()) else {
+            return true;
+        };
+        db.with_connection(|conn| crate::personal::projects::held(conn, &project.id))
+            .unwrap_or(true)
     }
 
     fn configured_management(
@@ -107,6 +152,25 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
     }
 
+    pub(crate) fn chat_tool_selection_on_route(
+        &self,
+        route: &Route,
+    ) -> (crate::catalog::Preset, bool) {
+        let (preset, compacting) = self.chat_tool_selection(&route.session);
+        if route.personal() {
+            (
+                if route.personal_worker() {
+                    crate::catalog::Preset::Worker
+                } else {
+                    preset
+                },
+                crate::management::personal(&self.inner.config).managed(),
+            )
+        } else {
+            (preset, compacting)
+        }
+    }
+
     /// A `ctx_*` tool call from a session's model, on the session's tool
     /// route. A session that never had a Setup is one Magic Context only
     /// serves tools to ([`Session::tools_only`]); its first call starts its
@@ -137,6 +201,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         arrived: std::time::Instant,
     ) -> Result<String, ModuleError> {
         self.admit(&route.session)?;
+        if route.personal() && name == "ctx_memory" && crate::memory_tool::writes(&input) {
+            self.hold_personal_project(route)?;
+        }
         // Tests stop an admitted call here, before the worker-map lock, to
         // force a move's hold in between.
         #[cfg(test)]

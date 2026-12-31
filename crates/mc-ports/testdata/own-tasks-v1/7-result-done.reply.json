@@ -1,0 +1,14 @@
+{
+  "result": {
+    "cut": false,
+    "state": "done",
+    "task_id": "task-1",
+    "text": "A summary.",
+    "usage": {
+      "cache_read": 0,
+      "cache_write": 48210,
+      "input": 812,
+      "output": 412
+    }
+  }
+}

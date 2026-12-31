@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 struct Rehearsal {
+    journal: Journal,
     chats: BTreeMap<String, Vec<Value>>,
     projects: Mutex<BTreeMap<String, String>>,
     old: PathBuf,
@@ -13,6 +14,15 @@ struct Rehearsal {
 
 #[async_trait::async_trait]
 impl Personal for Rehearsal {
+    fn hold(
+        &self,
+        source: (String, String),
+        move_id: &str,
+        claim: ImportClaim,
+    ) -> Result<Option<ImportGuard>, Refusal> {
+        hold(&self.journal, source, move_id, claim)
+    }
+
     async fn personal(&self, method: &str, params: &Value) -> Result<Vec<u8>, ClientError> {
         self.lists.answer(method, params, |harness, session| {
             let folder = self.chats[harness]
@@ -239,6 +249,7 @@ fn listings(conn: &Connection, old: &Path, out: &Path) -> rusqlite::Result<(Rehe
     tx.commit()?;
     Ok((
         Rehearsal {
+            journal: Journal::in_memory(),
             chats,
             projects: Mutex::default(),
             old: old.to_owned(),
@@ -275,7 +286,68 @@ fn used_bytes(path: &Path) -> u64 {
         .sum()
 }
 
-async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
+/// Why a chat is left, or why the move stops, is only logged.
+struct Printed(crate::test_log::Capture);
+impl Drop for Printed {
+    fn drop(&mut self) {
+        for line in self.0.text().lines().filter(|line| line.contains(" move ")) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// What a person changes in the old plugin after going back to it, written to
+/// the private copy: a new note, a reworded memory, and nothing else.
+fn use_the_old_plugin(old: &Path) -> rusqlite::Result<()> {
+    // The old store's triggers refuse writes to projects that its experimental
+    // Rust mode manages, unless the writer says so, as that mode does.
+    Connection::open(old)?.execute_batch(
+        "BEGIN IMMEDIATE;
+         UPDATE context_privilege_state SET enabled=1 WHERE id=1;
+         INSERT INTO notes(session_id,harness,type,content,created_at,updated_at,status)
+            SELECT session_id,harness,'session','Written after the way back',created_at+1,created_at+1,'active'
+            FROM notes WHERE type='session' ORDER BY id DESC LIMIT 1;
+         UPDATE memories SET content=content||' (reworded after the way back)',updated_at=updated_at+1
+            WHERE id=(SELECT max(id) FROM memories WHERE status='active');
+         UPDATE context_privilege_state SET enabled=0 WHERE id=1;
+         COMMIT;",
+    )
+}
+
+/// Take the move into use, go back, and move again after `use_the_old_plugin`.
+async fn move_again(engine: &Arc<Engine>, database: &Path, old: &Path) -> Value {
+    const SECOND: &str = "mv_after_the_way_back";
+    let apps = json!(["opencode2", "pi"]);
+    assert_eq!(ask(engine, "switched").await["move"]["state"], "switched");
+    request(engine, "went_back", json!({"move_id":ID,"apps":apps}))
+        .await
+        .unwrap();
+    use_the_old_plugin(old).unwrap();
+    let time = Instant::now();
+    request(
+        engine,
+        "start",
+        json!({"move_id":SECOND,"apps":apps,"after_switch":true}),
+    )
+    .await
+    .unwrap();
+    engine.resume().await;
+    let reply = request(engine, "status", json!({"move_id":SECOND}))
+        .await
+        .unwrap();
+    assert_eq!(reply["move"]["state"], "ready", "{reply}");
+    let elapsed = time.elapsed().as_millis();
+    let destination = summary(&state::read(database).unwrap()).unwrap();
+    request(engine, "give_up", json!({"move_id":SECOND}))
+        .await
+        .unwrap();
+    engine.resume().await;
+    json!({"elapsed_ms":elapsed,"account":reply["move"]["account"],"reasons":reply["move"]["left"],
+        "destination":destination,
+        "destination_after_give_up":summary(&state::read(database).unwrap()).unwrap()})
+}
+
+async fn rehearse(old: &Path, out: &Path, live: &Path, again: bool) -> Value {
     let old = guarded_path(old, live).unwrap();
     let out = guarded_path(out, live).unwrap();
     assert!(
@@ -324,7 +396,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
             }
         }
     });
-    let store = Arc::new(crate::store::Store::open(&out.join("sessions.db")).unwrap());
+    let store = fenced_store(&out.join("sessions.db"), &backend.journal);
     let mut engine = Engine::new(db, store, old.clone(), backend.clone());
     engine.auto_start = false;
     let engine = Arc::new(engine);
@@ -338,7 +410,7 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
         let row = state::load(&state::read(&database).unwrap(), ID)
             .unwrap()
             .unwrap();
-        if row.state != "running" {
+        if row.state() != "running" {
             break;
         }
         let chat = (row.step == "chats")
@@ -362,6 +434,11 @@ async fn rehearse(old: &Path, out: &Path, live: &Path) -> Value {
     let checked = ask(&engine, "status").await;
     assert_eq!(checked["move"]["state"], "ready", "{checked}");
     elapsed.insert("look_again".into(), time.elapsed().as_millis());
+    if again {
+        let second = Box::pin(move_again(&engine, &database, &old)).await;
+        sample.abort();
+        return json!({"step_ms":elapsed,"destination_ready":dest_ready,"second":second});
+    }
     time = Instant::now();
     ask(&engine, "give_up").await;
     engine.resume().await;
@@ -394,20 +471,20 @@ async fn real_store_move() {
     let old = PathBuf::from(std::env::var_os("MC_APP_MOVE_STORE").expect("set MC_APP_MOVE_STORE"));
     let out = PathBuf::from(std::env::var_os("MC_APP_MOVE_OUT").expect("set MC_APP_MOVE_OUT"));
     let home = std::env::home_dir().expect("home directory for the live store guard");
-    // Why a chat is left, or why the move stops, is only logged.
-    struct Printed(crate::test_log::Capture);
-    impl Drop for Printed {
-        fn drop(&mut self) {
-            for line in self.0.text().lines().filter(|line| line.contains(" move ")) {
-                eprintln!("{line}");
-            }
-        }
-    }
     let _log = Printed(crate::test_log::capture());
     println!(
         "{}",
-        serde_json::to_string(&rehearse(&old, &out, &home.join(".local/share/cortexkit")).await)
-            .unwrap()
+        serde_json::to_string(
+            &rehearse(
+                &old,
+                &out,
+                &home.join(".local/share/cortexkit"),
+                // Changes the private copy of the old store.
+                std::env::var_os("MC_APP_MOVE_AGAIN").is_some(),
+            )
+            .await
+        )
+        .unwrap()
     );
 }
 
@@ -447,7 +524,7 @@ async fn real_store_move_rehearsal_uses_private_paths_and_synthetic_folders() {
         std::os::unix::fs::symlink(nested, &symlink).unwrap();
         assert!(guarded_path(&symlink, &live).is_err());
     }
-    let report = rehearse(&f.old, &out, &live).await;
+    let report = rehearse(&f.old, &out, &live, false).await;
     println!(
         "{}",
         json!({"step_ms":report["step_ms"],"slowest_chats":report["slowest_chats"]})
@@ -472,4 +549,46 @@ async fn real_store_move_rehearsal_uses_private_paths_and_synthetic_folders() {
         json!(["ok"])
     );
     assert!(report["peak_output_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rehearsal_of_a_second_move_adds_only_what_the_old_plugin_changed() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    f.seed_one(&old, "managed", 1);
+    old.execute_batch("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+            VALUES ('managed','pi','m1',1,'synthetic','synthetic','user',1);
+        INSERT INTO notes(session_id,harness,type,content,created_at,updated_at,status)
+            VALUES ('managed','pi','session','An early note',1,1,'active');").unwrap();
+    drop(old);
+    let (out, live) = (f.folder("output"), f.folder("not-an-input"));
+    let _log = Printed(crate::test_log::capture());
+    let report = tokio::time::timeout(
+        Duration::from_secs(240),
+        rehearse(&f.old, &out, &live, true),
+    )
+    .await
+    .expect("the second move ends");
+    let rows = |at: &Value, table: &str| at["tables"][table].as_i64().unwrap();
+    let (first, second) = (&report["destination_ready"], &report["second"]);
+    assert_eq!(rows(first, "notes"), 1);
+    assert!(
+        second["account"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { *entry == json!({"kind":"note","old":2,"brought":2,"left":0}) }),
+        "{}",
+        second["account"]
+    );
+    // The raw count includes one note in the backup and two in the new copy.
+    assert_eq!(rows(&second["destination"], "notes"), 3);
+    assert_eq!(
+        rows(&second["destination"], "memories"),
+        rows(first, "memories")
+    );
+    // The second copy stood beside the first one. Giving it up brings the
+    // first one back, without the note that came later.
+    assert_eq!(rows(&second["destination_after_give_up"], "notes"), 1);
+    assert_eq!(second["destination"]["integrity_check"], json!(["ok"]));
 }

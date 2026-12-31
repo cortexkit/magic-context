@@ -825,7 +825,7 @@ pub(crate) fn current_major_pin(
 ) -> Result<String, CatalogError> {
     // Surface and preset change wording only. The structural variant comes
     // from the route's project configuration, not from the rejected pin.
-    let schema = schema_variant(tool, config.surface_default, config.smart_notes_enabled)?;
+    let schema = schema_variant(tool, config.surface_default, config)?;
     let digest = catalog::schema_digest(&schema)
         .map_err(|error| CatalogError::Internal(error.to_string()))?;
     ToolMajorPin::new(&tool.name, digest, tool_version(tool).major)
@@ -862,6 +862,10 @@ fn current_digests(tool: &ToolDefinition) -> Vec<String> {
             let mut without = schema;
             disable_smart_note_schema(&mut without);
             variants.push(without);
+        } else if tool.name == "ctx_memory" {
+            let mut local = schema;
+            project_memory_schema(&mut local);
+            variants.push(local);
         }
         for digest in variants
             .iter()
@@ -1148,13 +1152,22 @@ pub(crate) fn serves_codemode(name: &str) -> bool {
 fn schema_variant(
     tool: &ToolDefinition,
     surface: Surface,
-    smart_notes: bool,
+    config: &CatalogConfig,
 ) -> Result<Value, CatalogError> {
     let mut schema = input_schema(tool, surface)?;
-    if tool.name == "ctx_note" && !smart_notes {
+    if tool.name == "ctx_note" && !config.smart_notes_enabled {
         disable_smart_note_schema(&mut schema);
     }
+    if tool.name == "ctx_memory" && config.local_project_memory {
+        project_memory_schema(&mut schema);
+    }
     Ok(schema)
+}
+
+fn project_memory_schema(schema: &mut Value) {
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.remove("level");
+    }
 }
 
 fn catalog_tool(
@@ -1164,7 +1177,7 @@ fn catalog_tool(
     config: &CatalogConfig,
     preset: Preset,
 ) -> Result<Value, CatalogError> {
-    let mut schema = schema_variant(tool, surface, config.smart_notes_enabled)?;
+    let mut schema = schema_variant(tool, surface, config)?;
     let schema_digest = catalog::schema_digest(&schema)
         .map_err(|error| CatalogError::Internal(error.to_string()))?;
     if tool.name == "ctx_reduce" && schema_digest != FROZEN_CTX_REDUCE_SCHEMA_DIGEST {

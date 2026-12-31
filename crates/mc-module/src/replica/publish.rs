@@ -421,6 +421,24 @@ struct Waiting {
     frozen: Option<String>,
 }
 
+/// A pending row uses today's owner; a frozen row may still go to an older
+/// one. Neither address may disclose a project that must stay on this device.
+pub(super) fn project_outbox_joins() -> &'static str {
+    "LEFT JOIN memories m ON o.kind = 'memory' AND m.id = o.local_id AND m.level = 'project'
+     LEFT JOIN primers p ON o.kind = 'primer' AND p.id = o.local_id
+     LEFT JOIN memory_observations a ON o.kind = 'observation' AND a.id = o.local_id"
+}
+
+pub(super) fn local_project_outbox() -> String {
+    let prefix = crate::personal::projects::PREFIX;
+    let fixed = join_outbox::fixed_project();
+    format!(
+        "EXISTS (SELECT 1 FROM context_store_meta mark WHERE mark.key IN (
+         '{prefix}' || m.owner_id, '{prefix}' || p.project_path,
+         '{prefix}' || a.project_id, '{prefix}' || ({fixed})))"
+    )
+}
+
 /// Claim up to `limit` rows to send: `pending` ones and `sending` ones a
 /// round before could not confirm. Returns the claimed rows and how many
 /// were found unaddressable.
@@ -442,32 +460,28 @@ fn claim(
     let limit = limit as i64;
     let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&limit];
     let old = old_projects.json();
-    let local_prefix = mc_db::shared_changes::LOCAL_PROJECT_MARK;
-    let local_marks: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key GLOB ?1)")?
-        .query_row([format!("{local_prefix}*")], |row| row.get(0))?;
-    if old.is_some() || local_marks {
+    let joins = project_outbox_joins();
+    let local = local_project_outbox();
+    if let Some(ref old) = old {
         // Exclude late writes before LIMIT so they cannot starve the rest
         // of the queue. Resolve current owners in the claim's one SQL read.
         statement = tx.prepare_cached(&format!(
             "WITH old(id) AS (SELECT value FROM json_each(?2))
-             SELECT {columns} FROM replica_outbox o
-               LEFT JOIN memories m ON o.kind = 'memory' AND m.id = o.local_id AND m.level = 'project'
-               LEFT JOIN primers p ON o.kind = 'primer' AND p.id = o.local_id
-               LEFT JOIN memory_observations a ON o.kind = 'observation' AND a.id = o.local_id
+             SELECT {columns} FROM replica_outbox o {joins}
               WHERE o.state IN ('pending', 'sending')
+                AND NOT {local}
                 AND COALESCE(m.owner_id, '') NOT IN (SELECT id FROM old)
                 AND COALESCE(p.project_path, '') NOT IN (SELECT id FROM old)
                 AND COALESCE(a.project_id, '') NOT IN (SELECT id FROM old)
                 AND COALESCE({}, '') NOT IN (SELECT id FROM old)
-                 AND NOT EXISTS (SELECT 1 FROM context_store_meta held WHERE held.key IN
-                     (?3 || m.owner_id, ?3 || p.project_path, ?3 || a.project_id, ?3 || ({})))
-               ORDER BY o.id LIMIT ?1", join_outbox::fixed_project(), join_outbox::fixed_project(),
+              ORDER BY o.id LIMIT ?1",
+            join_outbox::fixed_project(),
         ))?;
-        bindings.extend([&old as &dyn rusqlite::ToSql, &local_prefix]);
+        bindings.push(old);
     } else {
         statement = tx.prepare_cached(&format!(
-            "SELECT {columns} FROM replica_outbox o WHERE o.state IN ('pending', 'sending') ORDER BY o.id LIMIT ?1",
+            "SELECT {columns} FROM replica_outbox o {joins}
+              WHERE o.state IN ('pending', 'sending') AND NOT {local} ORDER BY o.id LIMIT ?1",
         ))?;
     }
     let rows: Vec<Waiting> = statement

@@ -118,6 +118,7 @@ impl Session {
             switch: false,
             host: true,
         });
+        self.wrapup_history = None;
         let now = user_commands::wall_now();
         let from = self.summarized_through().map_or(1, |n| n + 1);
         self.summarizer_status.get_or_insert_default().wrapup =

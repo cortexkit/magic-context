@@ -287,6 +287,8 @@ impl Engine {
             crate::memory_profile::visibility::generation(),
         );
         let now = now_ms();
+        let deletion_fence = super::nightly_deletion_fence(work.db, &work.due.owner)
+            .map_err(|error| error.to_string())?;
         let active = PassDate::open(work.db, work.due, work.run_id, work.root, now)?;
         if !active.resume {
             daily_list::seal_earlier(work.db, work.project, active.date)?;
@@ -396,8 +398,18 @@ impl Engine {
                     provider
                 }),
             authorize: None,
+            deletion_fence: Some(deletion_fence.clone()),
         };
         while let Some(planned) = session::planned(work.db, &active.run)?.into_iter().next() {
+            if !work
+                .db
+                .with_connection(|conn| deletion_fence.permits(conn, false))
+                .map_err(|error| error.to_string())?
+            {
+                close_pass(work.db, &active.run)?;
+                end.skip(super::input_deleted());
+                return Ok(());
+            }
             if !self.keeper_listed(work.project, work.settings) || !authorize() {
                 close_pass(work.db, &active.run)?;
                 break;
@@ -467,6 +479,15 @@ impl Engine {
                     },
                 )?;
             }
+            if !work
+                .db
+                .with_connection(|conn| deletion_fence.permits(conn, false))
+                .map_err(|error| error.to_string())?
+            {
+                close_pass(work.db, &active.run)?;
+                end.skip(super::input_deleted());
+                return Ok(());
+            }
             if let Some(reason) = dispatch.lease_loss() {
                 record_usage(
                     end,
@@ -510,6 +531,7 @@ impl Engine {
                 wait,
                 usage,
                 pre_admission_no_model,
+                ..
             }) => {
                 end.pre_admission_route_wait = pre_admission_no_model;
                 let placement_hold = wait.is_placement_changed();

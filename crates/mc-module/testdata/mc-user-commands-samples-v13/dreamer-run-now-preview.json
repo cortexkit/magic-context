@@ -1,0 +1,12 @@
+{
+  "available": true,
+  "effect": "Runs the task \"Classify memories\" for this project now; it counts as the task's scheduled run.",
+  "facts": [
+    {
+      "label": "Failures in a row",
+      "unit": "count",
+      "value": 0.0
+    }
+  ],
+  "version": "9951326bf63a31143f6cf0332e0c2c63f9ed84e382fdf86e881d983314d9c95d"
+}

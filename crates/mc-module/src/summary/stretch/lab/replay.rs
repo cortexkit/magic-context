@@ -164,7 +164,7 @@ fn import(
         // The file does not say which model wrote its texts. `--model` only
         // picks the tokenizer the render counts with, so it is not recorded
         // as the author of an imported text.
-        let outcome = WriteOutcome::Written(Text { forms, form_tokens, model: "lab-import".into() });
+        let outcome = WriteOutcome::Written(Text { forms, form_tokens, model: "lab-import".into(), child: None });
         if !store::commit(db, &args.harness, &args.session, stretch, &outcome, now)
             .map_err(|error| format!("storing stretch {}: {error}", entry.stretch_index))? {
             return Err(format!("stretch {} changed while importing its text", entry.stretch_index));

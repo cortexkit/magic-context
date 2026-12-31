@@ -436,6 +436,132 @@ async fn summary_route_retry_keeps_wrapup_backoff_and_expiry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_discarded_summary_dispatches_its_replacement_without_another_chat_message() {
+    let mut f = Fixture::new(Mode::Publish).await;
+    let db = Arc::new(set_up_summary_deletion(&mut f, &[1, 2]));
+    // Both deletions happen after their sends reach the runner, but before
+    // it answers, so neither refusal can count as wrap-up progress.
+    for id in [1, 2] {
+        let db = db.clone();
+        f.trace
+            .before_child_send_answers
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || delete_summary_input(&db, id)));
+    }
+    let module = f.start().await;
+    f.command(&module).await;
+    assert_eq!(
+        f.sends(),
+        [0, 0, 0],
+        "each deletion restarts the summary once, without a notice or timer"
+    );
+    assert_no_deleted_summary(&db);
+    assert_eq!(f.status(&module).await["wrapup"]["ended"], "finished");
+}
+
+const DELETED_PROJECT: &str = "pj-summary-deleted";
+const DELETED_ANSWER: &str = "The Zephyr pilot account is tied to the mint environment.";
+
+fn set_up_summary_deletion(f: &mut Fixture, ids: &[i64]) -> ContextDb {
+    f.route.project = Some(crate::route::Project {
+        id: DELETED_PROJECT.into(),
+        root: f._dir.path().to_str().unwrap().into(),
+    });
+    let trace = Arc::get_mut(&mut f.trace).unwrap();
+    trace.telemetry = Some(TelemetryCase::Stored);
+    trace.deleted_first_answer = Some(DELETED_ANSWER);
+    let db = ContextDb::open(&f.db).unwrap();
+    db.with_connection(|conn| {
+        for id in ids {
+            conn.execute("INSERT INTO primers(id,project_path,question,answer,created_at,updated_at,last_observed_at)
+                 VALUES(?1,?2,?3,?4,1,1,1)", rusqlite::params![id,DELETED_PROJECT,format!("What is pilot rule {id}?"),DELETED_ANSWER]).unwrap();
+        }
+    });
+    db
+}
+
+fn delete_summary_input(db: &ContextDb, id: i64) {
+    use mc_db::side_chats::{self, Scope};
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM primers WHERE id=?1 AND answer=?2",
+                rusqlite::params![id, DELETED_ANSWER]
+            )
+            .unwrap(),
+            1
+        );
+        side_chats::deleted(
+            &tx,
+            &[Scope::Project(DELETED_PROJECT)],
+            crate::memory_writes::now_ms(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    });
+}
+
+fn assert_no_deleted_summary(db: &ContextDb) {
+    db.with_connection(|conn| {
+        let stored: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM compartments WHERE instr(COALESCE(p1, ''), ?1) > 0",
+                [DELETED_ANSWER],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored, 0,
+            "discard the stale answer before offering its replacement"
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_summary_discarded_at_publication_is_replaced_without_another_notice() {
+    use cortexkit_role_compaction::{
+        notice::{Conditions, NoticeRequest},
+        tokens::PartTokens,
+    };
+    let mut f = Fixture::new(Mode::BlockedResult).await;
+    let db = set_up_summary_deletion(&mut f, &[1]);
+    f.setup.context_window = 10_000;
+    f.setup.output_reserve = 0;
+    for entry in f.trace.runner.entries.lock().unwrap().iter_mut() {
+        entry.parts[0].tokens = Some(PartTokens::count(450));
+    }
+    let module = f.start().await;
+    let mut conditions = Conditions::new(
+        f.setup.model.clone(),
+        f.setup.context_window,
+        f.setup.output_reserve,
+        f.setup.rules.clone(),
+    );
+    conditions.last_prompt_tokens = Some(9_800);
+    let mut notice = NoticeRequest::new(1, conditions);
+    notice.newest.clone_from(&f.setup.newest);
+    module.notice(f.key(), notice).unwrap();
+    hang_guard(
+        "the automatic summary did not reach its held result",
+        f.script.result_entered.notified(),
+    )
+    .await;
+    assert_eq!(f.sends(), [0]);
+    delete_summary_input(&db, 1);
+    f.mode(Mode::Publish);
+    f.script.result_release.add_permits(1);
+    f.idle(&module).await;
+    assert_eq!(
+        f.sends(),
+        [0, 0],
+        "a discarded publication must trigger one fresh run"
+    );
+    assert_no_deleted_summary(&db);
+}
+
+#[tokio::test(start_paused = true)]
 async fn quiet_wrapup_replacement_keeps_a_timer_after_the_old_run_publishes() {
     let mut f = Fixture::new(Mode::Failed).await;
     f.setup.context_window = 1000;

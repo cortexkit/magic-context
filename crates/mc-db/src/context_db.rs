@@ -56,6 +56,8 @@ pub use crate::context_migrations::removal_120::{
     check_rollback_context_120, rollback_context_120,
 };
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::context_migrations::rewind_126_for_tests;
 pub use crate::context_migrations::storage_names_121::{
     check_rollback_context_121, rollback_context_121,
 };
@@ -689,7 +691,7 @@ pub fn schema_compatibility(conn: &Connection) -> rusqlite::Result<(i64, Compati
     let found = live_schema_version(conn)?;
     Ok((
         found,
-        schema_compat::compare(conn, schema_compat::CONTEXT, found, SCHEMA_VERSION),
+        schema_compat::compare_for_start(conn, schema_compat::CONTEXT, found, SCHEMA_VERSION)?,
     ))
 }
 
@@ -726,9 +728,18 @@ impl ContextDb {
     }
 
     pub fn open_reporting(path: &Path, progress: &dyn Fn(u32)) -> Result<Self, String> {
-        Self::open_reporting_typed(path, progress).map_err(|error| error.to_string())
+        let db = Self::open_reporting_typed(path, progress).map_err(|error| error.to_string())?;
+        db.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(db)
     }
 
+    /// The store turned out to be usable. Until then a log that was there
+    /// before stays as it is, see [`crate::sqlite_checkpoint::keep_found_log`].
+    pub fn opened_for_good(&self) -> rusqlite::Result<()> {
+        self.with_connection(|conn| crate::sqlite_checkpoint::merge_log_at_close(conn))
+    }
+
+    /// The start calls [`Self::opened_for_good`] when it has read what it needs.
     pub(crate) fn open_reporting_typed(
         path: &Path,
         progress: &dyn Fn(u32),
@@ -770,6 +781,9 @@ impl ContextDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(with_path)?;
+        if establish_wal {
+            crate::sqlite_checkpoint::keep_found_log(&connection).map_err(with_path)?;
+        }
         // Wait briefly for an ordinary write lock so a collision doesn't fail
         // a summary or memory save, without holding the shared executor thread
         // for longer than that if a writer is stuck.
@@ -944,7 +958,9 @@ impl ContextDb {
     /// only when complete, so a crash never leaves a half-made store, and a
     /// store another process created meanwhile is never replaced.
     pub fn create(path: &Path) -> Result<Self, String> {
-        Self::create_typed(path).map_err(|error| error.to_string())
+        let db = Self::create_typed(path).map_err(|error| error.to_string())?;
+        db.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(db)
     }
 
     pub(crate) fn create_typed(path: &Path) -> Result<Self, crate::startup_error::StartupError> {
@@ -1269,6 +1285,7 @@ impl ContextDb {
             publication,
             recall,
             Obsolete::default(),
+            None,
             now_ms,
         )
         .map(|stored| stored.candidates)
@@ -1289,10 +1306,26 @@ impl ContextDb {
         publication: Option<&first_turn::Publication>,
         recall: &Recall,
         obsolete: Obsolete,
+        child: Option<(&cortexkit_role_compaction::read::SessionRef, &str)>,
         now_ms: i64,
     ) -> Result<PublishedSummaries, PublishFailed> {
         let mut connection = self.lock();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((child, fact)) = child {
+            if let Some(fence) = crate::side_chats::Fence::stored(&transaction, fact)? {
+                if !fence.permits(&transaction, false)? {
+                    crate::side_chats::requeue(&transaction, child, now_ms)?;
+                    if let Some(publication) = publication {
+                        first_turn::supersede(&transaction, &publication.send.stage_key)?;
+                    }
+                    transaction.commit()?;
+                    return Err(PublishFailed {
+                        error: "summary input was deleted".into(),
+                        fault: PublishFault::InputDeleted,
+                    });
+                }
+            }
+        }
         let mut delete_from = obsolete.reverted_from;
         let mut not_copied = None;
         // A revert that reaches further back took the messages of the damaged
@@ -2465,6 +2498,8 @@ pub struct PublishFailed {
 /// What a failed store of a run's summaries says about the next try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishFault {
+    /// The person deleted something covered by the input after it was selected.
+    InputDeleted,
     /// The next try may succeed: the disk was full, or the store busy.
     Passing,
     /// Rows with their numbers are there already. After a commit that took

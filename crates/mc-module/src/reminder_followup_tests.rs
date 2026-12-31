@@ -222,11 +222,12 @@ async fn definite_refusal_restores_the_previous_record_and_keeps_the_reserved_co
         let row = before_send_store.load(&key).unwrap();
         let records = serde_json::to_value(row.reminder_records).unwrap();
         assert_eq!(
-            records["keep"]["send_id"], "mc.ctx_keep:counter:2",
+            records["keep"]["send_id"],
+            format!("mc.ctx_keep:counter:{}", FIRST_SEND_NUMBER + 1),
             "save the new record before dispatching even when the runner will refuse it"
         );
         assert!(row.keep_requested);
-        assert_eq!(row.reminder_counter, 2);
+        assert_eq!(row.reminder_counter, FIRST_SEND_NUMBER + 1);
     }));
     client
         .send_refusals
@@ -236,14 +237,14 @@ async fn definite_refusal_restores_the_previous_record_and_keeps_the_reserved_co
     kind.pass(&mut session, &client, &settings, true).await;
     assert_eq!(kind.record(&session), previous);
     assert!(!session.keep_requested);
-    assert_eq!(session.reminder_counter, 2);
+    assert_eq!(session.reminder_counter, FIRST_SEND_NUMBER + 1);
     let saved = store.load(&session.key).unwrap();
     assert_eq!(
         serde_json::to_value(saved.reminder_records).unwrap()["keep"],
         previous
     );
     assert!(!saved.keep_requested);
-    assert_eq!(saved.reminder_counter, 2);
+    assert_eq!(saved.reminder_counter, FIRST_SEND_NUMBER + 1);
 }
 
 #[tokio::test(start_paused = true)]

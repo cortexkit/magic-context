@@ -11,7 +11,7 @@ use cortexkit_role_compaction::ride::{RideAnswer, RideCause, RideRequest};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, RuleBreak, SignedParts};
 use cortexkit_role_compaction::setup::{ModelRef, SetupAnswer, SetupRequest};
 use cortexkit_role_compaction::view::{
-    ApplyViewAnswer, ApplyViewRequest, Edit, EditOp, View, ViewRefusal,
+    ApplyViewAnswer, ApplyViewRequest, Edit, EditOp, InsertAt, InsertedMessage, View, ViewRefusal,
 };
 use serde_json::{json, Value};
 
@@ -666,6 +666,34 @@ async fn await_child_runs_times_out_with_the_condition_and_observation() {
     assert!(runner.host().entries().is_empty());
 }
 
+#[test]
+fn release_active_side_chat_is_pending_and_removes_only_that_chat_when_it_ends() {
+    use cortexkit_role_llm_runner::{send::SendRequest, session_retention::ReleaseState};
+    let response: crate::child::Responder = std::sync::Arc::new(|_, _| Default::default());
+    let mut runs = crate::child::Runs::default();
+    let request = |id: &str| {
+        let mut request = SendRequest::new("transcript text", id);
+        request.runner_params = json!({"model":{"provider":"test","model":"summarizer"},
+            "system":"Summarize.","generation":{"max_output_tokens":100},"stop_when":{"max_steps":1}})
+            .as_object().unwrap().clone();
+        request
+    };
+    runs.start("other", request("before"), &response).unwrap();
+    runs.hold();
+    let active = runs.start("delete", request("active"), &response).unwrap();
+    assert_eq!(runs.release_child("delete"), ReleaseState::Pending);
+    assert_eq!(runs.all().len(), 2);
+    runs.release();
+    assert_eq!(runs.release_child("delete"), ReleaseState::Absent);
+    assert_eq!(runs.all()[0].child, "other");
+    assert_ne!(
+        runs.start("other", request("later"), &response).unwrap(),
+        active
+    );
+    assert_eq!(runs.release_child("other"), ReleaseState::Deleted);
+    assert!(runs.all().is_empty());
+}
+
 #[tokio::test]
 async fn await_an_already_satisfied_condition_does_not_add_a_turn() {
     let mut runner = start(config(Kind::OpenAi, free(), 40_000)).await;
@@ -1150,6 +1178,79 @@ async fn a_reply_without_its_self_tag_breaks_the_chain_every_time() {
         ])
         .await;
     assert_eq!(continued(&runner.report), [false, false]);
+}
+
+#[tokio::test]
+async fn a_version_five_view_replays_its_reply_bytes_across_the_cleaner_upgrade() {
+    use cortexkit_role_compaction::read::Role;
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("../testdata/reply-cleaning.json")).unwrap();
+    let reply = || {
+        Step::Model(Turn {
+            text: Some(fixture["written"].as_str().unwrap().into()),
+            self_tag: SelfTag::Next,
+            ..Turn::default()
+        })
+    };
+    let mut runner = start(config(Kind::Anthropic, free(), 100_000)).await;
+    runner.play(&[user("Check the law.")]).await;
+    runner.resume_run_at(5);
+    // Let the view apply before either assistant reply is written.
+    let first = runner.provider().next_view(vec![]);
+    assert_eq!(
+        runner.host().apply_view(ApplyViewRequest::new(first)),
+        ApplyViewAnswer::Accepted
+    );
+    runner.play(&[reply()]).await;
+    let old = runner.host().rendered()[1].clone();
+    let text = |msg: &cortexkit_compaction_view::render::RenderedMessage| {
+        let part = &msg.parts[0];
+        msg.wire_text(part).unwrap()
+    };
+    let tagged = |msg: &cortexkit_compaction_view::render::RenderedMessage, expected: &str| {
+        format!(
+            "{}{expected}",
+            cortexkit_compaction_view::tags::tag_prefix(msg.parts[0].tag.unwrap())
+        )
+    };
+    assert_eq!(
+        text(&old),
+        tagged(&old, fixture["plan_5"].as_str().unwrap())
+    );
+
+    runner
+        .play(&[Step::SetupAgain { timeout_ms: 100 }, reply()])
+        .await;
+    assert_eq!(runner.host().applied_version(), Some(1));
+    let deferred = runner.host().rendered();
+    assert_eq!(deferred[1], old);
+    assert_eq!(
+        text(&deferred[2]),
+        tagged(&deferred[2], fixture["plan_5"].as_str().unwrap())
+    );
+
+    let rebuild = runner.provider().next_view(vec![Edit::new(
+        2,
+        EditOp::Insert {
+            at: InsertAt::Start,
+            message: InsertedMessage::new("head", Role::User, vec!["Rebuilt head".into()]),
+        },
+    )]);
+    assert_eq!(
+        runner.host().apply_view(ApplyViewRequest::new(rebuild)),
+        ApplyViewAnswer::Accepted
+    );
+    runner.play(&[user("Check it again."), reply()]).await;
+    assert_eq!(runner.host().applied_version(), Some(2));
+    let rebuilt = runner.host().rendered();
+    assert_eq!(
+        rebuilt[2], old,
+        "a rebuild need not re-clean a stored reply"
+    );
+    let new = rebuilt.last().unwrap();
+    assert_eq!(text(new), tagged(new, fixture["plan_6"].as_str().unwrap()));
+    assert!(runner.report.model_errors.is_empty());
 }
 
 #[tokio::test]

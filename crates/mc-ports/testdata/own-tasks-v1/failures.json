@@ -1,0 +1,172 @@
+[
+  {
+    "reply": {
+      "result": {
+        "code": "model_unavailable_now",
+        "message": "The app has another sign-in or model now.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-model_unavailable_now"
+      }
+    },
+    "when": "model_unavailable_now"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "limit",
+        "message": "The provider's usage limit was reached.",
+        "retry_after_ms": 5400000,
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-limit"
+      }
+    },
+    "when": "limit"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "sign_in",
+        "message": "The app needs you to sign in again.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-sign_in"
+      }
+    },
+    "when": "sign_in"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "too_long",
+        "message": "The request is too long for the model.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-too_long"
+      }
+    },
+    "when": "too_long"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "content_refused",
+        "message": "The provider's content filter stopped the request.",
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "task-content_refused"
+      }
+    },
+    "when": "content_refused"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "refused",
+        "message": "The provider refused the request.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-refused"
+      }
+    },
+    "when": "refused"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "offline",
+        "message": "The app could not reach the provider.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-offline"
+      }
+    },
+    "when": "offline"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "overloaded",
+        "message": "The provider is overloaded.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-overloaded"
+      }
+    },
+    "when": "overloaded"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "timed_out",
+        "message": "The model took too long.",
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "task-timed_out"
+      }
+    },
+    "when": "timed_out"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "app_closed",
+        "message": "The app closed before the task began.",
+        "started": "no",
+        "state": "failed",
+        "task_id": "task-app_closed"
+      }
+    },
+    "when": "app_closed"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "interrupted",
+        "message": "The app no longer has the task result.",
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "task-interrupted"
+      }
+    },
+    "when": "interrupted"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "ended",
+        "message": "The task was taken back.",
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "task-ended"
+      }
+    },
+    "when": "ended"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "failed",
+        "message": "The task failed.",
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "task-failed"
+      }
+    },
+    "when": "failed"
+  },
+  {
+    "reply": {
+      "result": {
+        "code": "chat_deleted",
+        "message": "The chat was deleted.",
+        "retryable": false,
+        "started": "maybe",
+        "state": "failed",
+        "task_id": "pending"
+      }
+    },
+    "when": "chat_deleted"
+  }
+]

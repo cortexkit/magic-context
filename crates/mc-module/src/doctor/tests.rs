@@ -366,6 +366,76 @@ fn a_damaged_database_of_the_plugin_is_one_warning_beside_healthy_stores() {
     }
 }
 
+/// Overwrite the first page of a table or an index.
+fn destroy_page(path: &Path, object: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let conn = Connection::open(path).unwrap();
+    let offset: i64 = conn
+        .query_row(
+            "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name = ?1",
+            [object],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(offset > 0, "the header and the schema stay whole");
+    drop(conn);
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(offset as u64)).unwrap();
+    file.write_all(&[0; 8]).unwrap();
+}
+
+#[test]
+fn the_full_check_finds_damage_behind_the_header_of_the_plugins_database() {
+    let f = Fixture::healthy();
+    let old = f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB);
+    Connection::open(&old)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE session_state (session_id TEXT, message TEXT);
+             INSERT INTO session_state VALUES ('chat', 'PRIVATE_STORE_CANARY');",
+        )
+        .unwrap();
+    chmod(&old, 0o600);
+    let check = |mode| check_at(f.home.path(), &Budget::new(mode, Instant::now), NOW);
+    assert!(check(Mode::Full).is_empty());
+    destroy_page(&old, "session_state");
+    assert!(check(Mode::Quick).is_empty());
+    let findings = check(Mode::Full);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    expect(&findings, "old_database.unreadable", Severity::Warning);
+    assert!(!serde_json::to_string(&findings)
+        .unwrap()
+        .contains("PRIVATE_STORE_CANARY"));
+}
+
+#[test]
+fn a_damaged_version_mark_is_damage_and_not_a_newer_version() {
+    for db in [CONTEXT_DB, SESSION_DB] {
+        let f = Fixture::healthy();
+        let conn = crate::retire::metadata::test_guard::open(f.data.join(db)).unwrap();
+        if db == CONTEXT_DB {
+            conn.execute(
+                "INSERT INTO schema_migrations(version, description, applied_at) VALUES (?1, 'future', 0)",
+                [crate::context_db::SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        } else {
+            conn.pragma_update(None, "user_version", crate::store::SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        drop(conn);
+        destroy_page(&f.data.join(db), "cortexkit_schema_needed");
+        let findings = f.findings();
+        expect(&findings, "store.unreadable", Severity::Error);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id().as_str().ends_with("too_new")),
+            "{db}: {findings:?}"
+        );
+    }
+}
+
 #[test]
 fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
     let f = Fixture::healthy();
@@ -379,6 +449,27 @@ fn a_readable_empty_or_missing_database_of_the_plugin_is_no_finding() {
         .execute_batch("CREATE TABLE made_up(id INTEGER)")
         .unwrap();
     assert!(f.findings().is_empty());
+}
+
+// The check doesn't follow a link, so it can't know what the file behind it
+// holds.
+#[test]
+fn a_link_in_place_of_the_plugins_database_is_not_called_damaged() {
+    let f = Fixture::healthy();
+    let elsewhere = f.home.path().join("elsewhere.db");
+    fs::write(&elsewhere, vec![b'x'; 4096]).unwrap();
+    symlink(
+        &elsewhere,
+        f.data.join(crate::storage_paths::PREVIOUS_CONTEXT_DB),
+    )
+    .unwrap();
+    let findings = f.findings();
+    assert!(
+        !serde_json::to_string(&findings)
+            .unwrap()
+            .contains("old_database.unreadable"),
+        "{findings:?}"
+    );
 }
 
 #[test]
@@ -400,9 +491,46 @@ fn doctor_names_both_non_sqlite_files_even_with_leftover_logs() {
         .unwrap()
         .summary();
     assert!(summary.contains("mc.db and sessions.db"));
-    assert!(summary.contains("left the contents unchanged"));
-    assert!(summary.contains("do not delete"));
+    assert!(summary.contains("changed nothing"));
+    assert!(summary.contains("Run `ck restore`"));
+    assert!(summary.contains("Don't delete"));
     CheckOutput::new(findings).unwrap();
+}
+
+#[test]
+fn a_store_behind_a_link_is_not_checked_and_not_called_unreadable() {
+    let f = Fixture::healthy();
+    let other_disk = f.home.path().join("other-disk");
+    fs::create_dir(&other_disk).unwrap();
+    for db in [CONTEXT_DB, SESSION_DB] {
+        fs::rename(f.data.join(db), other_disk.join(db)).unwrap();
+        symlink(other_disk.join(db), f.data.join(db)).unwrap();
+    }
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = check_at(f.home.path(), &Budget::new(mode, Instant::now), NOW);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let evidence = expect(&findings, INCOMPLETE_ID, Severity::Info);
+        assert_eq!(evidence["stores_open_failed_count"], 2);
+    }
+}
+
+#[test]
+fn an_empty_context_store_is_unreadable_only_beside_saved_chats() {
+    let f = Fixture::healthy();
+    fs::write(f.data.join(CONTEXT_DB), b"").unwrap();
+    assert!(f.findings().is_empty());
+    let sessions = Connection::open(f.data.join(SESSION_DB)).unwrap();
+    sessions
+        .execute(
+            "INSERT INTO sessions (runner, harness, session, state) VALUES ('r', 'h', 's', '{}')",
+            [],
+        )
+        .unwrap();
+    drop(sessions);
+    let findings = f.findings();
+    let evidence = expect(&findings, "store.unreadable", Severity::Error);
+    assert_eq!(evidence["context_store"], "context");
+    assert!(evidence.get("sessions_store").is_none());
 }
 
 #[test]

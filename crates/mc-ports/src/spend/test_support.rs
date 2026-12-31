@@ -48,10 +48,7 @@ pub fn queue_is_empty(reporter: &Reporter) -> bool {
 pub fn context(reporter: Option<Reporter>, project_id: Option<String>) -> super::Context {
     super::Context {
         reporter,
-        owner: super::Owner {
-            project_id,
-            agent_id: None,
-        },
+        owner: super::Owner::new(project_id.as_deref(), None),
     }
 }
 

@@ -72,6 +72,126 @@ fn due(conn: &Connection, owner: &OwnerKey, task: &str) -> Due {
     store::schedule_of(conn, owner, task).unwrap().unwrap()
 }
 
+fn own_app_crash(marked_before_question: bool, sent: bool, restart_twice: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = OwnerKey::project("local-project");
+    db.with_connection(|conn| {
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START - 1).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let run = start_own_app(
+            conn,
+            &due(conn, &owner, CLASSIFY),
+            CLASSIFY,
+            "swe",
+            START,
+            (HOLDER, DEAD_PID),
+        )
+        .unwrap()
+        .unwrap();
+        if marked_before_question {
+            assert!(before_own_app_question(conn, run, HOLDER).unwrap());
+        }
+        let recovery_at = START + 10;
+        let recovered = recover(conn, recovery_at, dead).unwrap();
+        assert_eq!(recovered.closed, 1);
+        assert!(recovered.retries.is_empty());
+        let after = due(conn, &owner, CLASSIFY);
+        assert_eq!(after.failures, 0);
+        let is_due = !store::due(conn, recovery_at).unwrap().is_empty();
+        assert_eq!(is_due, !marked_before_question);
+        assert!(usize::from(sent) + usize::from(is_due) <= 1);
+        assert!(
+            !before_own_app_question(conn, run, HOLDER).unwrap(),
+            "a superseded writer cannot send"
+        );
+        let (outcome, error): (String, String) = conn
+            .query_row(
+                "SELECT outcome,error FROM dream_task_runs WHERE id=?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "interrupted");
+        assert!(error.contains("restarted"));
+        if restart_twice {
+            assert_eq!(recover(conn, recovery_at + 1, dead).unwrap().closed, 0);
+            assert_eq!(due(conn, &owner, CLASSIFY), after);
+        }
+    });
+}
+
+#[test]
+fn own_app_nightly_restart_can_retry_only_a_certainly_unsent_slot() {
+    own_app_crash(false, false, false);
+    own_app_crash(true, false, false);
+}
+
+#[test]
+fn own_app_nightly_restart_does_not_repeat_an_already_sent_question() {
+    own_app_crash(true, true, false);
+}
+
+#[test]
+fn own_app_nightly_second_restart_leaves_the_next_regular_slot_unchanged() {
+    own_app_crash(true, true, true);
+}
+
+#[test]
+fn personal_guard_a_settled_waiting_slot_cannot_ask_but_a_held_manual_slot_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        let owner = OwnerKey::project("local-project");
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START - 1).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let first = due(conn, &owner, CLASSIFY);
+        let waiting = first.clone();
+        let start = |slot: &Due| {
+            start_own_app(conn, slot, CLASSIFY, "swe", START, (HOLDER, DEAD_PID)).unwrap()
+        };
+        let run = start(&first).unwrap();
+        assert!(before_own_app_question(conn, run, HOLDER).unwrap());
+        assert!(store::settle_slot(
+            conn,
+            &first,
+            &store::Settled::Ran { status: "applied" },
+            None,
+            START
+        )
+        .unwrap());
+        conn.execute(
+            "UPDATE dream_task_runs SET ended_at=?1 WHERE id=?2",
+            params![START, run],
+        )
+        .unwrap();
+        assert!(
+            start(&waiting).is_none(),
+            "a second holder could ask about the settled slot"
+        );
+
+        let next = due(conn, &owner, CLASSIFY);
+        assert!(store::settle_slot(
+            conn,
+            &next,
+            &store::Settled::OwnAppHold {
+                reason: "app is closed".into()
+            },
+            None,
+            START
+        )
+        .unwrap());
+        let held = due(conn, &owner, CLASSIFY);
+        assert_eq!(held.next_due_at, 0);
+        assert!(
+            !store::same_slot(conn, &held).unwrap(),
+            "there is no timed slot for the manual command"
+        );
+        let manual = start(&held).expect("a manual command can start a held task");
+        assert!(before_own_app_question(conn, manual, HOLDER).unwrap());
+    });
+}
+
 #[test]
 fn restart_allows_only_tasks_with_a_durable_position() {
     let enabled: Vec<_> = crate::dreamer::tasks()
@@ -91,6 +211,56 @@ fn restart_allows_only_tasks_with_a_durable_position() {
         ]
     );
     assert!(!eligible("a-new-task-kind"));
+}
+
+#[test]
+fn restart_leaves_an_interrupted_run_with_deleted_input_to_the_next_regular_slot() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_db::side_chats::{self, Fence, Scope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let owner = OwnerKey::project("pj-interrupted-delete");
+    let scope = Scope::MemoryOwner {
+        level: "project",
+        id: &owner.owner_id,
+    };
+    let (child, fence) = db.with_connection(|conn| {
+        store::ensure_schedule(conn, &owner, CLASSIFY, CRON, START).unwrap();
+        store::due_at(conn, &owner, CLASSIFY, START).unwrap();
+        let run = claim(conn, &owner, CLASSIFY, CLASSIFY, START);
+        let name = store::runner_name(conn, &run.to_string()).unwrap();
+        (
+            SessionRef::new("runner", "mock", format!("mc-dream:{name}.0:0.0")),
+            Fence::capture(conn, &[scope]).unwrap(),
+        )
+    });
+    let purpose = Purpose::dream(CLASSIFY, Some(&owner.owner_id));
+    assert!(Attribution {
+        db: &db,
+        purpose: &purpose,
+        deletion_fence: Some(&fence)
+    }
+    .record(&child));
+    let now = crate::memory_writes::now_ms();
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(&tx, &[scope], now).unwrap();
+        tx.commit().unwrap();
+        let release = side_chats::due(conn, now, 1).unwrap().pop().unwrap();
+        assert!(side_chats::settled(conn, &release).unwrap());
+    });
+    drop(db);
+    let mut conn = Connection::open(path).unwrap();
+    let recovered = recover(&mut conn, now, dead).unwrap();
+    assert!(recovered.retries.is_empty());
+    assert_eq!(
+        slot(&conn, &owner, CLASSIFY),
+        cron::next_due(CRON, now.max(START)).unwrap()
+    );
+    assert_eq!(side_chats::due(&conn, now, 1).unwrap()[0].chat, child);
 }
 
 #[test]

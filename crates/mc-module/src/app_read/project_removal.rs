@@ -153,7 +153,7 @@ impl Group {
                     if count == 1 { "note" } else { "notes" }
                 )
             }
-            "records" => "Nightly-task records and code index".to_owned(),
+            "records" => "Nightly-task records and commit index".to_owned(),
             _ => unreachable!("unknown removal review group"),
         };
         let mut reply =

@@ -612,7 +612,10 @@ async fn a_summary_result_does_not_count_for_an_unreadable_chat_for_ever() {
     let runs = &r.module.inner.runs;
     let counted = runs.start(r.key());
     r.module
-        .send(r.key(), Job::SummaryFinished(Box::new(Ok(None)), counted))
+        .send(
+            r.key(),
+            Job::SummaryFinished(Box::new(Ok(None)), counted, None),
+        )
         .unwrap();
     r.module.idle_foreground(r.key()).await.unwrap();
     assert!(runs.running(r.key()), "the result waits with the Setup");

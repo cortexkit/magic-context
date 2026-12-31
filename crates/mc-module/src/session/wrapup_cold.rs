@@ -101,14 +101,20 @@ pub(crate) fn cold_wrapup_preview(
     summaries: NewestCompartment,
     keep: u64,
 ) -> Preview {
-    let reason = (!summarizer_on(saved)).then_some("summarizer_disabled");
+    let personal = saved
+        .chat_scope
+        .as_ref()
+        .is_some_and(|scope| scope.personal);
+    let reason = (!crate::personal::way(personal, crate::personal::Work::Summary).available()
+        || !summarizer_on(saved))
+    .then_some("summarizer_disabled");
     let mut preview = Preview::new(
         cold_wrapup_version(saved, summaries, keep),
         reason.is_none(),
     );
     preview.reason = reason.map(str::to_owned);
     if reason.is_none() {
-        preview.effect = Some(super::wrapup::EFFECT.into());
+        preview.effect = Some(super::wrapup::effect(personal).into());
         let now = crate::summary::account_wait::now_ms();
         let waiting = saved
             .wrapup_retry

@@ -8,6 +8,7 @@ use crate::dreamer::engine::{default_schedule, Engine, RunNowRefused, Settings};
 use crate::dreamer::lease_double::SampleLeases;
 use crate::dreamer::store::{self, OwnerKey};
 use crate::dreamer::task::{Batch, Owner, Task, TaskContext};
+use crate::store::PersonalNightlyChat;
 
 use super::memory_context_recording::{Client, Fixture, Reply, PROJECT};
 use super::*;
@@ -155,6 +156,143 @@ fn next_due(db: &ContextDb) -> i64 {
 }
 
 #[tokio::test]
+async fn unreadable_chat_scopes_leave_managed_nightly_work_waiting() {
+    const REFLECT: &str = "reflect-events";
+    const REFLECT_ID: &str = "swe:reflect-patterns";
+    let f = Restart::new();
+    f.approve();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    f.session(db, "managed-yesterday", PROJECT, 1);
+    f.slot(
+        db,
+        &OwnerKey::project(PROJECT),
+        REFLECT_ID,
+        default_schedule(REFLECT),
+        f.now,
+    );
+    let engine = Arc::new(
+        Engine::for_process(vec![Box::new(RecordRun(REFLECT, f.runs.clone()))])
+            .with_leases(SampleLeases::granting()),
+    );
+
+    let store = f.fixture.dir.path().join("sessions.db");
+    let unavailable = f.fixture.dir.path().join("unavailable.db");
+    std::fs::rename(&store, &unavailable).unwrap();
+    assert!(module.personal_nightly_chats().await.is_none());
+    assert!(!Box::pin(module.dreamer_round(db, &engine, &f.settings, f.now)).await);
+    assert!(
+        f.runs.lock().unwrap().is_empty(),
+        "managed reflection ran without the chat exclusion"
+    );
+    let slot = db
+        .with_connection(|conn| store::schedule_of(conn, &OwnerKey::project(PROJECT), REFLECT_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.next_due_at, f.now);
+
+    std::fs::rename(&unavailable, &store).unwrap();
+    f.round(&module, &engine, f.now).await;
+    assert_eq!(
+        f.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(task, _)| *task)
+            .collect::<Vec<_>>(),
+        [REFLECT]
+    );
+}
+
+#[tokio::test]
+async fn damaged_chat_scopes_hold_only_their_own_project() {
+    const PERSONAL: &str = "damaged-scope-project";
+    let f = Restart::new();
+    let other = f.fixture.dir.path().join("damaged-project");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.to_str().unwrap();
+    f.registry(&[(PROJECT, &[(f.root(), true)]), (PERSONAL, &[(other, true)])]);
+    let mut reply = Reply::NoPin.project().unwrap();
+    reply["result"]["project_id"] = json!(PERSONAL);
+    f.fixture.folder_reply(other, Some(reply));
+
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let store = module.serving_store().unwrap();
+    let sessions = rusqlite::Connection::open(f.fixture.dir.path().join("sessions.db")).unwrap();
+    let runner = crate::route::PERSONAL_OWNER;
+    for (harness, chat, state) in [
+        ("mock", "broken-project-chat", "not JSON"),
+        ("pi", "same-id-in-another-harness", r#"{"chat_scope":7}"#),
+    ] {
+        let key = SessionRef::new(runner, harness, chat);
+        store.save(&key, &crate::store::Durable::default()).unwrap();
+        assert_eq!(
+            sessions
+                .execute(
+                    "UPDATE sessions SET state=?4 WHERE runner=?1 AND harness=?2 AND session=?3",
+                    params![runner, harness, chat, state],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let managed = SessionRef::new(runner, "mock", "managed-project-chat");
+    store
+        .save(&managed, &crate::store::Durable::default())
+        .unwrap();
+    f.session(db, &managed.session, PROJECT, 0);
+    f.session(db, "same-id-in-another-harness", PROJECT, 0);
+    f.session(db, "broken-project-chat", PERSONAL, 0);
+    for project in [PROJECT, PERSONAL] {
+        f.slot(
+            db,
+            &OwnerKey::project(project),
+            CLASSIFY_ID,
+            default_schedule(CLASSIFY),
+            f.now,
+        );
+    }
+
+    let chats = module.personal_nightly_chats().await.unwrap();
+    assert_eq!(chats.len(), 2);
+    assert!(chats
+        .values()
+        .all(|chat| matches!(chat, PersonalNightlyChat::Damaged)));
+    assert_eq!(
+        module
+            .nightly_personal_projects_from(&chats, f.now)
+            .unwrap(),
+        std::collections::BTreeSet::from([PERSONAL.to_owned()]),
+    );
+    Box::pin(f.round(&module, &f.engine(), f.now)).await;
+    f.project_runs(PROJECT, &[f.root()]);
+    let held = db
+        .with_connection(|conn| store::schedule_of(conn, &OwnerKey::project(PERSONAL), CLASSIFY_ID))
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.next_due_at, f.now);
+
+    // The damaged chat's texts stay out, but a managed chat beside it is
+    // enough for the project's nights.
+    f.session(db, "managed-neighbor-of-broken-chat", PERSONAL, 0);
+    assert_eq!(
+        module.nightly_personal_projects_from(&chats, f.now),
+        Some(Default::default())
+    );
+    let kept_out = Module::chat_source_reader(&module.inner, false)();
+    assert!(kept_out
+        .personal()
+        .expect("the chats could be read")
+        .contains(&("mock".into(), "broken-project-chat".into())));
+
+    // A database that can't answer is no proof that a project is managed.
+    db.with_connection(|conn| conn.execute_batch("ALTER TABLE session_projects RENAME TO gone"))
+        .unwrap();
+    assert_eq!(module.nightly_personal_projects_from(&chats, f.now), None);
+}
+
+#[tokio::test]
 async fn yesterdays_projects_due_slot_runs_after_restart_without_a_chat() {
     let f = Restart::new();
     let prior = f.fixture.start();
@@ -174,6 +312,108 @@ async fn yesterdays_projects_due_slot_runs_after_restart_without_a_chat() {
     f.project_runs(PROJECT, &[f.root()]);
     assert!(engine.run_now_check(db, PROJECT, CLASSIFY, f.now).is_ok());
     assert!(module.inner.session_projects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn personal_chat_recency_cannot_start_registered_project_work_after_restart() {
+    use subc_protocol::scope::ScopeKind;
+    let f = Restart::new();
+    let prior = f.fixture.start();
+    let db = prior.context_store().unwrap();
+    f.session(db, "personal-yesterday", PROJECT, 1);
+    f.slot(
+        db,
+        &OwnerKey::project(PROJECT),
+        CLASSIFY_ID,
+        default_schedule(CLASSIFY),
+        f.now,
+    );
+    let key = SessionRef::new(crate::route::PERSONAL_OWNER, "mock", "personal-yesterday");
+    let mut stamp = crate::personal::tests::stamp(ScopeKind::Head, Some(true));
+    stamp.project_id = Some(PROJECT.into());
+    prior
+        .serving_store()
+        .unwrap()
+        .save(
+            &key,
+            &crate::store::Durable {
+                chat_scope: Some(crate::route::ChatScope::from_stamp(&stamp)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(prior);
+
+    f.approve();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    f.round(&module, &engine, f.now).await;
+    assert!(matches!(
+        engine.run_now_check(db, PROJECT, CLASSIFY, f.now),
+        Err(RunNowRefused::NotSeen)
+    ));
+    assert_eq!(next_due(db), f.now);
+    f.project_runs(PROJECT, &[]);
+
+    f.session(db, "managed-yesterday", PROJECT, 1);
+    f.round(&module, &engine, f.now).await;
+    f.project_runs(PROJECT, &[f.root()]);
+    assert!(next_due(db) > f.now);
+}
+
+#[tokio::test]
+async fn managed_round_ignores_personal_chat_saved_after_the_first_round() {
+    let f = Restart::new();
+    f.approve();
+    let module = f.fixture.start();
+    let db = module.context_store().unwrap();
+    let engine = f.engine();
+    Box::pin(f.round(&module, &engine, f.now)).await;
+
+    // The registered project can share memories, so it has no database mark
+    // telling the replica to keep its memories on this computer.
+    let chat = "personal-after-first-round";
+    let key = SessionRef::new(crate::route::PERSONAL_OWNER, "mock", chat);
+    let mut stamp =
+        crate::personal::tests::stamp(subc_protocol::scope::ScopeKind::Head, Some(true));
+    stamp.project_id = Some(PROJECT.into());
+    module
+        .serving_store()
+        .unwrap()
+        .save(
+            &key,
+            &crate::store::Durable {
+                chat_scope: Some(crate::route::ChatScope::from_stamp(&stamp)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        module
+            .serving_store()
+            .unwrap()
+            .personal_nightly_chats()
+            .unwrap()
+            .get(&key)
+            .and_then(|chat| match chat {
+                PersonalNightlyChat::Identified { project, .. } => project.as_deref(),
+                PersonalNightlyChat::Damaged => None,
+            }),
+        Some(PROJECT),
+    );
+    f.session(db, chat, PROJECT, 0);
+    f.slot(
+        db,
+        &OwnerKey::project(PROJECT),
+        CLASSIFY_ID,
+        default_schedule(CLASSIFY),
+        f.now,
+    );
+
+    Box::pin(f.round(&module, &engine, f.now)).await;
+    f.project_runs(PROJECT, &[]);
+    assert_eq!(next_due(db), f.now);
 }
 
 #[tokio::test]

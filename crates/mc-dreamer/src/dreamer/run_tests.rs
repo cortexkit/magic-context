@@ -1018,11 +1018,11 @@ async fn an_own_app_tool_task_waits_for_setup_without_even_selecting_a_model() {
     let owner = Arc::new(Owner::new(|method, _| {
         panic!("a tool task called the app owner: {method}")
     }));
-    let profile = Target::Project {
-        harness: "pi".into(),
-        profile_id: "profile-fixture".into(),
-        project_id: "pj-fixture".into(),
-    };
+    let profile = Target::Chat(cortexkit_role_compaction::read::SessionRef::new(
+        "thalamus-harness",
+        "pi",
+        "nightly-fixture",
+    ));
     let demand = DREAM_DEMANDS
         .iter()
         .find(|demand| demand.kind == "verify")
@@ -1239,6 +1239,7 @@ async fn every_dreamer_child_is_attributed_to_its_task_and_project() {
     job.attribution = Some(crate::attribution::Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     });
     let client = Client::new(
         &["p/a", "p/b"],
@@ -1282,6 +1283,7 @@ async fn workspace_task_has_no_named_payer_even_in_a_project_folder() {
     job.attribution = Some(crate::attribution::Attribution {
         db: &db,
         purpose: &purpose,
+        deletion_fence: None,
     });
     let client = Client::new(&["p/a"], &[Ends::Reply("ok")]);
     run(&client, &job, &Task { fits: true }).await.unwrap();
@@ -1345,6 +1347,7 @@ async fn a_hold_of_all_models_makes_a_nightly_fallback_wait_after_a_paid_failure
             wait,
             usage: Some(usage),
             pre_admission_no_model: false,
+            prior_failure: None,
         } = error
         else {
             panic!("expected a nightly wait carrying the first route's usage, got {error:?}");
@@ -1735,6 +1738,7 @@ async fn a_paid_failure_does_not_hide_the_limit_when_nightly_selects_run_out() {
         wait,
         usage: Some(usage),
         pre_admission_no_model: false,
+        prior_failure: None,
     } = error
     else {
         panic!("expected a spending hold with the first route's usage, got {error:?}");

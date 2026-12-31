@@ -1,0 +1,58 @@
+[
+  {
+    "method": "personal.task_model",
+    "reply": {
+      "code": "tools_unsupported",
+      "message": "This app can't run a task with tools."
+    },
+    "when": "tools_unsupported"
+  },
+  {
+    "method": "personal.task_model",
+    "reply": {
+      "code": "not_found",
+      "message": "CortexKit doesn't have that chat."
+    },
+    "when": "not_found"
+  },
+  {
+    "method": "personal.task_run",
+    "reply": {
+      "code": "task_id_reuse",
+      "message": "that task_id belongs to another task"
+    },
+    "when": "task_id_reuse"
+  },
+  {
+    "method": "personal.task_run",
+    "reply": {
+      "code": "conversation_busy",
+      "message": "the conversation's last question isn't answered yet"
+    },
+    "when": "conversation_busy"
+  },
+  {
+    "method": "personal.task_result",
+    "reply": {
+      "code": "unknown_task",
+      "message": "no such task"
+    },
+    "when": "unknown_task"
+  },
+  {
+    "method": "personal.task_model",
+    "reply": {
+      "code": "chat_deleted",
+      "message": "The chat was deleted."
+    },
+    "when": "chat_deleted"
+  },
+  {
+    "method": "personal.task_run",
+    "reply": {
+      "code": "chat_deleted",
+      "message": "The chat was deleted."
+    },
+    "when": "chat_deleted"
+  }
+]

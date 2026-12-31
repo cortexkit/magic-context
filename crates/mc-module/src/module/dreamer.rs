@@ -1,6 +1,7 @@
 //! The dreamer: scheduled rounds, project pack learning, and test accessors.
 
 use super::*;
+use crate::store::PersonalNightlyChat;
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Run the dreamer once a minute, the first time after upkeep's quiet
@@ -15,6 +16,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return Ok(());
         };
         engine.bind_runtime(runtime);
+        if let Some(personal) = &self.inner.app_dreamer {
+            personal.bind_runtime(runtime);
+            if self.inner.config.personal_dreamer().is_some() {
+                personal.load_app_waits(&db);
+            }
+        }
         let (start_engine, start_db) = (engine.clone(), db.clone());
         // Recover interrupted runs before any request can start another one.
         engine
@@ -37,6 +44,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 } else {
                     engine.start(&db, now);
                 }
+                module.personal_dreamer_round(&db, now).await;
                 // Unsent proposal notices are retried every round, also
                 // after the person switched the dreamer off.
                 if let Some(notices) = module.inner.docs_notices.get() {
@@ -66,9 +74,114 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         if !crate::restore::settle_undone(db, || now) || !engine.start(db, now) {
             return false;
         }
+        let Some(personal) = self.nightly_personal_projects(now).await else {
+            return false;
+        };
+        let filtered;
+        let settings = if personal.is_empty() {
+            settings
+        } else {
+            filtered = {
+                let mut settings = settings.clone();
+                settings
+                    .excluded_projects
+                    .extend(personal.into_iter().filter(|_| {
+                        !crate::personal::way(true, crate::personal::Work::Nightly).agents()
+                    }));
+                settings
+            };
+            &filtered
+        };
         let checked = self.learn_dreamer_projects(db, engine, settings, now).await;
+        self.protect_dreamer_chat_sources(engine);
         engine.tick_checked(db, &self.inner.client, settings, now, Some(&checked));
         true
+    }
+
+    pub(crate) fn personal_projects(&self) -> std::collections::BTreeSet<String> {
+        let mut personal = self
+            .inner
+            .db
+            .as_ref()
+            .and_then(|db| {
+                db.with_connection(|conn| crate::personal::projects::held_projects(conn))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let setups = self.inner.set_up.lock().expect("setup sessions");
+        let projects = self
+            .inner
+            .session_projects
+            .lock()
+            .expect("session projects");
+        for (chat, project) in &*projects {
+            if setups.get(chat).is_some_and(|setup| setup.personal) {
+                personal.insert(project.id.clone());
+            }
+        }
+        for (chat, project) in &*projects {
+            if setups.get(chat).is_some_and(|setup| !setup.personal) {
+                personal.remove(&project.id);
+            }
+        }
+        personal
+    }
+
+    pub(crate) async fn nightly_personal_projects(
+        &self,
+        now: i64,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        let chats = self.personal_nightly_chats().await?;
+        self.nightly_personal_projects_from(&chats, now)
+    }
+
+    pub(super) fn nightly_personal_projects_from(
+        &self,
+        personal: &HashMap<SessionRef, PersonalNightlyChat>,
+        now: i64,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        use rusqlite::OptionalExtension;
+
+        let scoped_projects = || {
+            personal.values().filter_map(|chat| match chat {
+                PersonalNightlyChat::Identified { project, .. } => project.clone(),
+                PersonalNightlyChat::Damaged => None,
+            })
+        };
+        let Some(db) = &self.inner.db else {
+            return Some(scoped_projects().collect());
+        };
+        db.with_connection(|conn| -> rusqlite::Result<_> {
+            let mut held = crate::personal::projects::held_projects(conn)?;
+            held.extend(scoped_projects());
+            // A chat whose saved scope is damaged counts as personal. Its texts
+            // stay out of every night, so another chat may still show that the
+            // project is managed.
+            for (chat, scope) in personal {
+                if matches!(scope, PersonalNightlyChat::Damaged) {
+                    let project: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT project_path FROM session_projects
+                              WHERE harness = ?1 AND session_id = ?2",
+                        )?
+                        .query_row(rusqlite::params![chat.harness, chat.session], |row| {
+                            row.get(0)
+                        })
+                        .optional()?;
+                    held.extend(project);
+                }
+            }
+            let keys = personal
+                .keys()
+                .map(|key| (key.harness.as_str(), key.session.as_str()))
+                .collect();
+            let cutoff = now.saturating_sub(crate::dreamer::engine::RECENT_CHAT_MS);
+            let managed = crate::personal::projects::recently_managed(conn, &held, &keys, cutoff)?;
+            held.retain(|project| !managed.contains(project));
+
+            Ok(held)
+        })
+        .ok()
     }
 
     pub(super) async fn learn_dreamer_projects(
@@ -192,7 +305,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         };
         let mut checked = std::collections::BTreeSet::new();
         for (project, root, awaiting_registry_pack) in projects {
-            let answer = project_packs::nightly(&self.inner, &project, &root).await;
+            let answer = project_packs::nightly(&self.inner, &project, &root, false).await;
             let wrong = matches!(&answer, project_packs::Nightly::WrongProject);
             let answered = matches!(&answer, project_packs::Nightly::Answer(_));
             let usable = match answer {
@@ -244,6 +357,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Prefer a main checkout to a chat's temporary worktree. This folder does
     /// not authorize any task to read a checkout.
     pub(super) fn pack_folders_for_sessions(&self) -> Vec<(String, String)> {
+        let setups = self.inner.set_up.lock().expect("setup sessions");
         let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
             std::collections::BTreeMap::new();
         for (session, project) in self
@@ -253,6 +367,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .expect("session projects")
             .iter()
         {
+            if setups.get(session).is_some_and(|setup| setup.personal) {
+                continue;
+            }
             projects
                 .entry(project.id.clone())
                 .or_default()

@@ -1,0 +1,8 @@
+{
+  "method": "personal.task_model",
+  "params": {
+    "chat": "own-fixture-chat",
+    "task": "magic-context.summary",
+    "tried": []
+  }
+}

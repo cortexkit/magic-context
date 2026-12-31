@@ -135,11 +135,7 @@ async fn user_commands_rollback_save_failure_returns_error_and_replays_durable_s
     let store = Arc::new(Store::open(&path).unwrap());
     session.set_store(Some(store.clone()));
     *client.refuse.lock().unwrap() = true;
-    *client.before_apply.lock().unwrap() = Some(Box::new(move || {
-        rusqlite::Connection::open(path).unwrap().execute_batch(
-            "CREATE TRIGGER refuse_session_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'rollback write refused'); END;",
-        ).unwrap();
-    }));
+    refuse_rollback_save(&client, &path);
     let p = preview(&mut session, &client, &settings, "flush").await;
     let request = wire::ModuleRunRequest::new(
         preview_request(&session, "flush"),
@@ -174,6 +170,68 @@ async fn user_commands_rollback_save_failure_returns_error_and_replays_durable_s
         expected
     );
     assert_eq!(client.offered.lock().unwrap().len(), 1);
+}
+
+fn refuse_rollback_save(client: &Client, path: &std::path::Path) {
+    let path = path.to_owned();
+    *client.before_apply.lock().unwrap() = Some(Box::new(move || {
+        rusqlite::Connection::open(path).unwrap().execute_batch(
+            "CREATE TRIGGER refuse_session_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'rollback write refused'); END;",
+        ).unwrap();
+    }));
+}
+
+#[tokio::test]
+async fn user_commands_keeps_host_compaction_after_restoring_a_failed_rollback_save() {
+    let (mut session, client, settings) = ready();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = Arc::new(Store::open(&path).unwrap());
+    session.set_store(Some(store.clone()));
+    session.features.summarizer = true;
+    *client.refuse.lock().unwrap() = true;
+    *client.refusal.lock().unwrap() = Some(ViewRefusal::CutBeforeHostCompaction {
+        compacted_through: "old".into(),
+    });
+    refuse_rollback_save(&client, &path);
+    let p = preview(&mut session, &client, &settings, "flush").await;
+    assert!(p.available, "{p:?}");
+    let request = wire::ModuleRunRequest::new(
+        preview_request(&session, "flush"),
+        p.version,
+        "host-refusal-rollback",
+    );
+    assert_eq!(
+        session
+            .command_run(&client, &settings, &request)
+            .await
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
+
+    let saved = store.load(&session.key).unwrap();
+    assert_eq!(saved.command_answers[0].answer.outcome, "scheduled");
+    assert!(
+        saved.host_compaction.is_none(),
+        "the write-ahead state predates the refusal"
+    );
+    // Restoring the write-ahead state clears the transcript index. Until a
+    // fresh read places the boundary, the host's message id is all we know.
+    assert_eq!(
+        serde_json::to_value(&session.host_compaction).unwrap(),
+        json!({"mid":"old","ordinal":null})
+    );
+
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_session_update")
+        .unwrap();
+    session.save().unwrap();
+    assert_eq!(
+        store.load(&session.key).unwrap().host_compaction,
+        session.host_compaction
+    );
 }
 
 #[test]

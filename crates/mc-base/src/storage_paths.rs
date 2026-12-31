@@ -51,6 +51,48 @@ fn resolve_old_context_db_path(env: &impl EnvSource) -> Result<PathBuf, String> 
     Ok(plugin)
 }
 
+/// The folder in which the old plugin keeps everything of its own, its
+/// downloaded search model for example. It follows the plugin's rule
+/// (`getMagicContextStorageResolution`), which knows none of this module's
+/// variables: `MAGIC_CONTEXT_DB` can point into a folder that the plugin has
+/// never used.
+pub fn old_plugin_dir() -> Result<PathBuf, String> {
+    resolve_old_plugin_dir(&SystemEnv, std::env::home_dir)
+}
+
+fn resolve_old_plugin_dir(
+    env: &impl EnvSource,
+    os_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let in_data_home = |home: String| Path::new(&home).join("cortexkit").join(MODULE_DIR);
+    let data_home = trimmed_var(env, "XDG_DATA_HOME");
+    let dir = if let Some(test_data) = trimmed_var(env, "MAGIC_CONTEXT_TEST_DATA_DIR") {
+        in_data_home(data_home.unwrap_or(test_data))
+    } else if let Some(dir) = trimmed_var(env, "MAGIC_CONTEXT_STORAGE_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(home) = data_home {
+        in_data_home(home)
+    } else {
+        // The plugin uses this folder on Windows as well.
+        os_home()
+            .filter(|home| !home.as_os_str().is_empty())
+            .ok_or("ck-mc: cannot tell the old plugin's folder: there is no home folder")?
+            .join(".local/share/cortexkit")
+            .join(MODULE_DIR)
+    };
+    // The plugin refuses a relative storage folder. It would take a relative
+    // data home from the folder that its own program ran in, which nobody
+    // here knows.
+    if dir.is_absolute() {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "ck-mc: cannot tell the old plugin's folder: {} isn't an absolute path",
+            dir.display()
+        ))
+    }
+}
+
 /// Paths can alias even when only their parents canonicalize, or when their
 /// names differ but the filesystem resolves both to the same file.
 pub fn same_store_file(left: &Path, right: &Path) -> io::Result<bool> {
@@ -546,6 +588,38 @@ mod tests {
                 assert!(result.unwrap_err().contains("resolve to the same file"));
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_old_plugins_folder_follows_the_plugins_own_rule() {
+        const OF_HOME: &str = "/home/fixture/.local/share/cortexkit/magic-context";
+        let db = ("MAGIC_CONTEXT_DB", "/project/context.db");
+        let dir = ("MAGIC_CONTEXT_STORAGE_DIR", " /plugin ");
+        let xdg = ("XDG_DATA_HOME", "/xdg");
+        let test = ("MAGIC_CONTEXT_TEST_DATA_DIR", "/test");
+        for (vars, expected) in [
+            (&[][..], Some(OF_HOME)),
+            (&[db][..], Some(OF_HOME)),
+            (&[db, xdg][..], Some("/xdg/cortexkit/magic-context")),
+            (&[db, dir, xdg][..], Some("/plugin")),
+            (&[dir, test][..], Some("/test/cortexkit/magic-context")),
+            (&[dir, test, xdg][..], Some("/xdg/cortexkit/magic-context")),
+            (&[("MAGIC_CONTEXT_STORAGE_DIR", "relative"), xdg][..], None),
+            (&[("XDG_DATA_HOME", "relative")][..], None),
+        ] {
+            let env = TestEnv {
+                vars,
+                ..TestEnv::default()
+            };
+            let found = resolve_old_plugin_dir(&env, || Some("/home/fixture".into()));
+            assert_eq!(
+                found.as_deref().ok(),
+                expected.map(Path::new),
+                "{vars:?}: {found:?}"
+            );
+        }
+        assert!(resolve_old_plugin_dir(&TestEnv::default(), || None).is_err());
     }
 
     #[test]

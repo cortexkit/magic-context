@@ -132,6 +132,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some(db) = self.inner.db.clone() else {
             return FullRound::default();
         };
+        crate::personal::projects::refresh_unchecked(
+            &self.inner.project_checks,
+            &db,
+            self.inner.client.as_ref(),
+        )
+        .await;
         let (workspace, local_workspace) = self.workspace_round(&db, true).await;
         let now = now_ms();
         let projects: Vec<(String, String)> = {
@@ -176,10 +182,17 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         work: Option<VectorWork>,
     ) -> (Report, bool) {
         // Upkeep reads no per-model setting, so no model is named.
-        let settings = self
-            .inner
-            .config
-            .resolve_for_project(Some(root), Some(id), "", 0);
+        let held = db
+            .with_connection(|conn| crate::personal::projects::held(conn, id))
+            .unwrap_or(true);
+        let personal = held || self.personal_projects().contains(id);
+        let settings = if personal {
+            self.inner.config.resolve_personal("", 0)
+        } else {
+            self.inner
+                .config
+                .resolve_for_project(Some(root), Some(id), "", 0)
+        };
         let plan = upkeep::Plan::from_settings(&settings);
         let local = upkeep::is_local_engine(plan.embedding.as_ref());
         // Only sessions registered in this process belong to this upkeep
@@ -187,6 +200,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         // session registers again; a harness name alone never proves ownership.
         // A session a move holds is skipped: its rows are being moved.
         let owned = || {
+            let setups = self.inner.set_up.lock().expect("setup sessions");
             self.inner
                 .session_projects
                 .lock()
@@ -194,6 +208,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .iter()
                 .filter(|(key, project)| {
                     project.id == id
+                        && (personal || !setups.get(*key).is_some_and(|setup| setup.personal))
                         && self
                             .inner
                             .journal

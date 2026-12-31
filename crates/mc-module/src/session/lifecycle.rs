@@ -28,9 +28,11 @@ impl Session {
     ) -> Self {
         Self {
             live_move_gate: None,
+            personal_background: None,
             build_move_hold: None,
             command_answers: Default::default(),
             wrapup_target: None,
+            wrapup_history: None,
             host_compaction: None,
             prepared_view: None,
             management: crate::management::Management::Managed,
@@ -48,15 +50,17 @@ impl Session {
             db,
             project: route.project.clone(),
             workdir: folder_of(route),
-            agent_id: route.agent_id.clone(),
+            agent_id: route.agent_id.clone().filter(|_| !route.personal()),
             setup_scope: None,
             chat_scope: None,
             chat_unscoped: None,
+            scope_was_saved: false,
             key: route.session.clone(),
             features,
             preset: crate::catalog::Preset::parse(&request.preset)
                 .unwrap_or(crate::catalog::Preset::Head),
-            reminder_counter: 0,
+            // A Fonso's next chat must not start again at the old chat's IDs.
+            reminder_counter: crate::wall_clock::now_ms(),
             reminder_records: Default::default(),
             reminder_status_log: Default::default(),
             undeliverable_reminders: Default::default(),
@@ -145,6 +149,7 @@ impl Session {
             saved_turn_two_asked: false,
             stretch_check_pending: false,
             pending_publication: None,
+            summary_input_deleted: false,
             account_wait: None,
             routing_not_ready_streak: 0,
             run_start: None,
@@ -275,6 +280,16 @@ impl Session {
 
     pub(crate) fn note_memory_context_agent(&mut self, agent: Option<&str>) {
         self.memory_context_agent = agent.map(str::to_owned);
+    }
+
+    pub(crate) fn forget_memory_context(&mut self) {
+        self.memory_context = None;
+        self.memory_categories = None;
+        self.memory_context_agent = None;
+        self.authority = None;
+        self.head_classes = None;
+        self.app_memory_packs = None;
+        self.last_memory_context_read = None;
     }
 
     pub(crate) fn inherit_memory_context(&mut self, old: &Self) {
@@ -491,7 +506,8 @@ impl Session {
 
     pub(crate) fn workspace_head(&self) -> Option<&crate::memory_context::WorkspaceHead> {
         let head = self.memory_context.as_ref()?.workspace_head.as_ref()?;
-        (self.features.summarizer
+        (!self.personal()
+            && self.features.summarizer
             && self.project.is_none()
             && self.agent_id.as_deref() == Some(head.agent.as_str()))
         .then_some(head)
@@ -525,6 +541,12 @@ impl Session {
         );
         let mut session = Self::new(route, &request, Features::NONE, db);
         session.tools_only = true;
+        if route.personal() {
+            session.chat_scope = route.chat_scope.as_deref().cloned();
+            if route.personal_worker() {
+                session.preset = crate::catalog::Preset::Worker;
+            }
+        }
         session
     }
 
@@ -632,6 +654,9 @@ impl Session {
     /// What Setup established about the payer of a new side chat.
     pub(crate) fn summary_payer(&self) -> crate::client::Payer {
         use crate::client::Payer;
+        if self.personal() {
+            return Payer::Unnamed;
+        }
         let mut payer = Payer::summary(self.chat_scope.as_ref());
         match &mut payer {
             Payer::Chat(chat) => chat.session_id = Some(self.key.session.clone()),
@@ -643,9 +668,36 @@ impl Session {
         payer
     }
 
-    pub(super) fn remember_chat_scope(&mut self, route: &Route) {
+    pub(super) fn remember_chat_scope(&mut self, route: &Route) -> bool {
+        let changed = (self.scope_was_saved
+            || self.setup_scope.is_some()
+            || self.chat_scope.is_some()
+            || self.chat_unscoped.is_some())
+            && self.personal() != route.personal();
+        if changed {
+            crate::personal::report_scope_change(&self.key);
+            // A view whose delivery was not confirmed belongs to the old
+            // kind of chat. Never replay it on the new scope.
+            self.unconfirmed.clear();
+            self.prepared_view = None;
+            self.latest = None;
+            self.latest_unknown = self.version > 0;
+            self.baseline = None;
+            self.next_baseline = None;
+            self.fold_due = true;
+            self.head_stale = true;
+        }
         self.chat_scope = route.chat_scope.as_deref().cloned();
         self.chat_unscoped = self.chat_scope.is_none().then_some(true);
+        changed
+    }
+
+    pub(crate) fn chat_scope(&self) -> Option<&crate::route::ChatScope> {
+        self.chat_scope.as_ref()
+    }
+
+    pub(crate) fn personal(&self) -> bool {
+        self.chat_scope.as_ref().is_some_and(|scope| scope.personal)
     }
 
     /// What must survive a restart.
@@ -655,6 +707,7 @@ impl Session {
             move_reply: None,
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
+            wrapup_history: self.wrapup_history,
             host_compaction: self.host_compaction.clone(),
             prepared_view: self.prepared_view.clone(),
             management: self.management,
@@ -717,9 +770,11 @@ impl Session {
             self.setup_scope = durable.setup_scope;
             self.chat_scope = durable.chat_scope;
             self.chat_unscoped = durable.chat_unscoped;
+            self.scope_was_saved = true;
         }
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
+        self.wrapup_history = durable.wrapup_history;
         self.host_compaction = durable.host_compaction;
         self.prepared_view = durable.prepared_view;
         self.management = durable.management;
@@ -1088,8 +1143,9 @@ impl Session {
         // then the worker holds Setup's transcript work. The scope is a
         // separate fact from this call's bind and can let a waiting summary
         // retrieve its result.
-        self.remember_chat_scope(route);
-        if let Some(scope) = &self.chat_scope {
+        let kind_changed = self.remember_chat_scope(route);
+        client.runner_scope(&self.key, self.chat_scope.as_ref());
+        if let Some(scope) = self.chat_scope.as_ref().filter(|scope| !scope.personal) {
             client.note_chat_scope(&self.key, scope).await;
         }
         if !self.summaries_ready() {
@@ -1138,7 +1194,7 @@ impl Session {
             .note_sealed_through(request.sealed_through.as_ref().map(|at| at.ordinal));
         self.project = route.project.clone();
         self.workdir = folder_of(route);
-        self.agent_id = route.agent_id.clone();
+        self.agent_id = route.agent_id.clone().filter(|_| !route.personal());
         self.notice_keep = false;
         self.notice_keep = client.notice_keep(&self.key).await;
         self.setup_scope = Some(crate::store::SetupScope {
@@ -1278,7 +1334,7 @@ impl Session {
         if self.offer_prepared_view(client, settings).await {
             return;
         }
-        let owner_changed = self.agent_head_owner_changed();
+        let owner_changed = kind_changed || self.agent_head_owner_changed();
         self.app_projection.head_read.ready = !self.latest_unknown && !owner_changed;
         if owner_changed {
             self.fold_due = true;

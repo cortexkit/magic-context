@@ -132,16 +132,57 @@ impl Session {
         if self.latest.is_some() || !self.index_ready {
             return;
         }
+        if let Some(view) = self.additive_head(settings) {
+            self.version = view.version;
+            self.publish(client, view).await;
+        }
+    }
+
+    pub(super) fn ride_additive_head(
+        &mut self,
+        settings: &Settings,
+        ride: &RideRequest,
+    ) -> Option<View> {
+        if self.management != Management::HeadOnly
+            || !self.index_ready
+            || self.suspended
+            || !(ride.has(RideCause::ModelChange) || ride.has(RideCause::SurfaceChange))
+        {
+            return None;
+        }
+        let Some(standing @ Standing::Current) = self.standing(&ride.conditions) else {
+            return None;
+        };
+        // The app already changed bytes before the additive head. A notice
+        // of more messages or a cache miss with unchanged bytes cannot refresh it.
+        self.take_conditions("ride", standing, &ride.conditions);
+        let fold_due = std::mem::replace(&mut self.fold_due, true);
+        let view = self.additive_head(settings);
+        self.fold_due = fold_due;
+        view.and_then(|view| self.accept_ride(view))
+    }
+
+    fn additive_head(&mut self, settings: &Settings) -> Option<View> {
         let ops = self.render_head_for(settings, false);
-        if ops.is_empty() || head::is_empty_head(&ops) || ops.iter().any(|op| !additive(op)) {
-            return;
+        let empty = ops.is_empty() || head::is_empty_head(&ops);
+        if (empty && self.latest.is_none())
+            || ops.iter().any(|op| !additive(op))
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|latest| latest.edits.iter().map(|edit| &edit.op).eq(&ops))
+        {
+            self.next_baseline = None;
+            return None;
         }
         let version = self.version + 1;
-        let view = View::seal(
+        Some(View::seal(
             version,
-            ops.into_iter().map(|op| Edit::new(version, op)).collect(),
-        );
-        self.version = version;
-        self.publish(client, view).await;
+            if empty {
+                Vec::new()
+            } else {
+                ops.into_iter().map(|op| Edit::new(version, op)).collect()
+            },
+        ))
     }
 }

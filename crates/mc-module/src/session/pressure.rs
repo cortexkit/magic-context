@@ -131,7 +131,7 @@ impl Session {
     /// each of its notices: it renders nothing, and looks at the memories and
     /// documents again only after they changed.
     pub(super) fn has_head_to_show(&mut self, settings: &Settings) -> bool {
-        if !self.summaries.is_empty() {
+        if self.wrapup_visible_summaries() != 0 {
             return true;
         }
         // The first memory of a new project would otherwise be saved under a

@@ -1,3 +1,6 @@
+//! The person's wrap-up command, its anchored target, and when its saved
+//! summaries become eligible for the request's history head.
+
 use super::user_commands::{number, outcome_unknown, wall_now, MAX_ANSWERS};
 use super::*;
 use crate::app_read::summarizer::{Ending, Projection, Wrapup};
@@ -9,7 +12,37 @@ use cortexkit_role_user_commands::{
 use sha2::{Digest, Sha256};
 
 /// What a `wrapup` run does, as its preview says it.
-pub(super) const EFFECT: &str = "Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.";
+const EFFECT: &str = "Older messages become summaries over one or more model runs; they leave the prompt at the next rebuild or with flush.";
+const PERSONAL_EFFECT: &str = "Older messages become summaries over one or more model runs; they replace messages in the prompt once, when it's done.";
+
+pub(super) fn effect(personal: bool) -> &'static str {
+    if personal {
+        PERSONAL_EFFECT
+    } else {
+        EFFECT
+    }
+}
+
+/// A person's wrap-up can commit rows while the chat still serves its old
+/// history. The sequence bounds survive a process restart and distinguish
+/// earlier releases from summaries of a later run of the same wrap-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct History {
+    released_through: i64,
+    flush_through: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_flush: bool,
+}
+
+impl History {
+    fn new(through: i64) -> Self {
+        Self {
+            released_through: through,
+            flush_through: through,
+            pending_flush: false,
+        }
+    }
+}
 
 /// The exclusive boundary is anchored to a message id so a revert cannot
 /// silently redirect a pending wrapup to different history at the same ordinal.
@@ -40,6 +73,139 @@ impl Target {
 }
 
 impl Session {
+    pub(super) fn person_wrapup(&self) -> bool {
+        self.wrapup_target
+            .as_ref()
+            .is_some_and(|target| !target.switch && !target.host)
+    }
+
+    fn newest_summary_sequence(&self) -> i64 {
+        self.summaries.last().map_or(-1, |row| row.sequence)
+    }
+
+    /// The view records the newest summary read into its frozen history and
+    /// which summaries its delta shows. A cut can also cover rows that
+    /// rendered no text.
+    fn served_summary_sequence(&self) -> i64 {
+        let head = self.baseline.as_ref().map_or(-1, |base| {
+            base.summary_items
+                .iter()
+                .filter_map(|item| item.compartment_id.parse::<i64>().ok())
+                .max()
+                .unwrap_or(-1)
+                .max(base.through_sequence)
+        });
+        let cut = self.cut.map_or(-1, |cut| {
+            let end = self
+                .summaries
+                .partition_point(|row| row.end_message as u64 <= cut);
+            self.summaries[..end].last().map_or(-1, |row| row.sequence)
+        });
+        head.max(cut)
+    }
+
+    pub(super) fn wrapup_visible_summaries(&self) -> usize {
+        let Some(history) = self.wrapup_history.filter(|_| self.person_wrapup()) else {
+            return self.summaries.len();
+        };
+        if self.newest_summary_sequence() <= history.released_through {
+            return self.summaries.len();
+        }
+        let through = history.released_through.max(self.served_summary_sequence());
+        self.summaries
+            .partition_point(|row| row.sequence <= through)
+    }
+
+    pub(super) fn wrapup_history_ahead_of_store(&self) -> bool {
+        self.wrapup_history.is_some_and(|history| {
+            self.newest_summary_sequence() < history.released_through.max(history.flush_through)
+        })
+    }
+
+    fn release_wrapup_history(&mut self, flush: bool) {
+        if self.wrapup_history.is_none() || !self.person_wrapup() {
+            return;
+        }
+        let newest = self.newest_summary_sequence();
+        let should_flush = flush && self.personal() && newest > self.served_summary_sequence();
+        let history = self
+            .wrapup_history
+            .as_mut()
+            .expect("a person's wrap-up history");
+        history.released_through = newest;
+        if should_flush && newest > history.flush_through {
+            history.flush_through = newest;
+            history.pending_flush = true;
+        }
+    }
+
+    /// An undo or a removed summary already changes the history. Release
+    /// what survived and do not schedule a second rewrite for that prefix.
+    pub(super) fn release_changed_wrapup_history(&mut self) {
+        if self.wrapup_history.is_some() {
+            self.head_stale |= self.wrapup_visible_summaries() < self.summaries.len();
+            self.wrapup_history = Some(History::new(self.newest_summary_sequence()));
+        }
+    }
+
+    pub(crate) fn wrapup_waiting_history(&mut self, now: i64) {
+        if self.wrapup_history.is_none() || !self.person_wrapup() {
+            return;
+        }
+        let retry = self.wrapup_retry.as_ref();
+        if retry.is_some_and(wrapup_retry::Retry::stopped) {
+            self.release_wrapup_history(true);
+        } else if !self.summarizing {
+            let waiting = self
+                .summarizer_wait()
+                .is_some_and(|(party, until)| party == Party::Person || now < until)
+                || self.own_app_wait_is_lasting()
+                || self.payer_pauses_wrapup(now)
+                || !self.summary_way().available();
+            if waiting || retry.is_some_and(|retry| retry.releases_history(now)) {
+                self.release_wrapup_history(true);
+            }
+        }
+    }
+
+    pub(super) fn wrapup_flush_pending(&self) -> bool {
+        self.personal()
+            && !self
+                .wrapup_target
+                .as_ref()
+                .is_some_and(|target| target.switch || target.host)
+            && self
+                .wrapup_history
+                .is_some_and(|history| history.pending_flush)
+    }
+
+    pub(super) fn release_paused_wrapup_for_pressure(&mut self, settings: &Settings) {
+        if self.personal()
+            && !self.summarizing
+            && self
+                .wrapup_retry
+                .as_ref()
+                .and_then(wrapup_retry::Retry::next)
+                .is_some()
+            && (self.refused_request_over() || pass::in_force_band(&self.pressure(), settings))
+        {
+            self.release_wrapup_history(true);
+        }
+    }
+
+    pub(super) fn take_wrapup_flush(&mut self) -> bool {
+        if !self.wrapup_flush_pending() || self.summarizing || !self.command_managed() {
+            return false;
+        }
+        let served = self.served_summary_sequence();
+        let planned = self
+            .wrapup_history
+            .as_mut()
+            .expect("the pending wrap-up flush");
+        planned.pending_flush = false;
+        served < planned.flush_through
+    }
+
     /// The first message a wrapup leaves raw, keeping the newest `keep` raw
     /// messages. When the first kept message sits inside a turn, the cut moves
     /// back to that turn's user prompt so the turn isn't split between summary
@@ -93,7 +259,7 @@ impl Session {
             .filter(|e| e.ordinal >= from && e.ordinal < until)
             .collect();
         let raw = entries.iter().filter(|e| e.ordinal >= from).count();
-        let reason = if !self.features.summarizer {
+        let reason = if !self.summary_way().available() || !self.features.summarizer {
             Some("summarizer_disabled")
         } else if raw == 0 {
             Some("nothing_to_summarize")
@@ -129,7 +295,7 @@ impl Session {
         let mut preview = Preview::new(version, reason.is_none());
         preview.reason = reason.map(str::to_owned);
         if reason.is_none() {
-            preview.effect = Some(EFFECT.into());
+            preview.effect = Some(effect(self.personal()).into());
             let state = if running {
                 "building"
             } else if waiting || backoff {
@@ -275,6 +441,11 @@ impl Session {
                 .wrapup_target
                 .as_ref()
                 .is_some_and(|target| target.switch && target.same_end(until, &last.mid));
+        if !switch && (self.wrapup_history.is_none() || !self.person_wrapup()) {
+            self.wrapup_history = Some(History::new(self.newest_summary_sequence()));
+        } else if switch {
+            self.wrapup_history = None;
+        }
         self.wrapup_target = Some(Target {
             until,
             last_mid: last.mid.clone(),
@@ -361,6 +532,7 @@ impl Session {
         settings: &Settings,
         retry_at: Option<i64>,
     ) -> Option<run::Request> {
+        self.summary_way().available().then_some(())?;
         if self.summarizing || self.has_pending_publication() || !self.features.summarizer {
             return None;
         }
@@ -438,6 +610,7 @@ impl Session {
     }
 
     pub(super) fn end_wrapup(&mut self, ending: Ending, now: i64) {
+        self.release_wrapup_history(true);
         self.wrapup_target = None;
         self.wrapup_ask_spend_limit = false;
         self.wrapup_retry = None;
@@ -566,6 +739,11 @@ impl Session {
             .get_or_insert_default()
             .wrapup
             .get_or_insert_with(|| Wrapup::new(now, from, target.until.saturating_sub(from)));
+        if self.wrapup_history.is_none() && self.person_wrapup() {
+            // An older writer did not distinguish held summaries from shown
+            // summaries. Preserve what it may already have handed over.
+            self.wrapup_history = Some(History::new(self.newest_summary_sequence()));
+        }
     }
 
     pub(crate) fn settle_wrapup_status(&mut self) {

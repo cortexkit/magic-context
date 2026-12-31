@@ -1,7 +1,11 @@
 use super::*;
 
 use crate::client::{Child, ClientError};
-use crate::embedding::{circuit_tests::without_auto_advance, synapse::Refusal, Provider};
+use crate::embedding::{
+    circuit_tests::{without_auto_advance, Endpoint},
+    synapse::Refusal,
+    Provider,
+};
 use crate::ports_joined_tests::synapse::{lanes, Fake, DEFAULT_MODEL};
 use cortexkit_role_compaction::{
     read::{ReadPage, ReadRequest},
@@ -15,6 +19,7 @@ use cortexkit_role_llm_runner::{
 };
 use rusqlite::params;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::advance;
@@ -264,6 +269,103 @@ async fn stop(task: JoinHandle<()>) {
         now,
         "shutdown does not wait for a timer or provider"
     );
+}
+
+#[tokio::test]
+async fn personal_upkeep_indexes_held_memories_with_its_own_credential() {
+    use crate::config::{Config, Loader};
+    use crate::personal::{projects, tests::Runner};
+    use crate::ports_joined_tests::spend::{received, record};
+    use crate::spend::test_support::{tracker, Answer, TestVault, EMBED, REFUSE_OVERALL};
+    use crate::vault::Vault;
+
+    const ACCOUNT: &str = "apikey:voyage";
+    let endpoint = Endpoint::hanging().await;
+    endpoint.respond(200, EMBED, false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.jsonc");
+    std::fs::write(
+        &path,
+        json!({"embedding": {"provider": "openai-compatible",
+        "endpoint": endpoint.url, "model": "voyage-4", "api_key": format!("{{vault:{ACCOUNT}}}")}})
+        .to_string(),
+    )
+    .unwrap();
+    let reporter = crate::spend::Reporter::default();
+    let mut budget = tracker(&reporter, [Answer::Reply(REFUSE_OVERALL)]);
+    let mut reports = record(&reporter);
+    let source = Arc::new(TestVault(Notify::new(), ACCOUNT));
+    let vault = Vault::new(source.clone());
+    let loader = Loader::with_user_path(path)
+        .with_vault(vault.clone())
+        .with_spend_reporter(reporter);
+    vault.start();
+    tokio::time::timeout(Duration::from_secs(2), source.0.notified())
+        .await
+        .unwrap();
+
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let module = Module::new(Runner::default(), Config::Files(loader), Some(db), None);
+    let db = module.inner.db.as_ref().unwrap();
+    db.with_connection(|conn| projects::hold(conn, PROJECT))
+        .unwrap();
+    upkeep::test_support::add_memory(db, PROJECT, "The lakeside library opens at nine.", "active");
+    let (report, _) = module
+        .project_round(db, PROJECT, dir.path().to_str().unwrap(), None)
+        .await;
+    assert_eq!(report.memories_embedded, 1);
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        budget.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let report = received(&mut reports).await;
+    assert_eq!(report["params"]["account_ref"], ACCOUNT);
+    assert_eq!(report["params"]["auth_selection"], ACCOUNT);
+    assert!(report["params"].get("owner").is_none());
+    assert!(report["params"].get("budget_request_id").is_none());
+}
+
+#[cfg(feature = "managed-settings")]
+#[tokio::test]
+async fn personal_upkeep_never_indexes_held_memories_at_a_managed_endpoint() {
+    use crate::config::{Config, Loader};
+    use crate::personal::{projects, tests::Runner};
+    use crate::spend::test_support::EMBED;
+    use subc_client_rs::config::{ConfigStatus, ConfigView};
+
+    let endpoint = Endpoint::hanging().await;
+    endpoint.respond(200, EMBED, false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.jsonc");
+    std::fs::write(&path, r#"{"embedding":{"provider":"off"}}"#).unwrap();
+    let loader = Loader::with_user_path(path).managed_offline(dir.path());
+    loader
+        .config_apply(&ConfigView::new(
+            1,
+            json!({"embedding": {"provider": "openai-compatible",
+        "endpoint": endpoint.url, "model": "voyage-4"}}),
+            Default::default(),
+            vec![],
+            ConfigStatus::Active,
+        ))
+        .unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let module = Module::new(Runner::default(), Config::Files(loader), Some(db), None);
+    let db = module.inner.db.as_ref().unwrap();
+    db.with_connection(|conn| projects::hold(conn, PROJECT))
+        .unwrap();
+    upkeep::test_support::add_memory(db, PROJECT, "The lakeside library opens at nine.", "active");
+    let root = dir.path().to_str().unwrap();
+    let (held, _) = module.project_round(db, PROJECT, root, None).await;
+    assert_eq!(held.memories_embedded, 0);
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 0);
+
+    let managed = "pj-managed";
+    upkeep::test_support::add_memory(db, managed, "The team meeting starts at ten.", "active");
+    let (ordinary, _) = module.project_round(db, managed, root, None).await;
+    assert_eq!(ordinary.memories_embedded, 1);
+    assert_eq!(endpoint.connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

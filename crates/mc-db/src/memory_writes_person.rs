@@ -244,11 +244,39 @@ pub fn edit(
     change: &Edit,
 ) -> Result<Value, PersonError> {
     let tx = immediate(conn)?;
-    let memory = checked(&tx, owner, target)?;
-    if !memory.is_mutable() {
+    let decision = edit_in(&tx, owner, target, change, None)?;
+    tx.commit()?;
+    Ok(decision)
+}
+
+/// Apply a legacy correction. Its caller records the new copy stamps in this
+/// transaction, so retrying the import does not write the correction twice.
+/// Unlike an interactive edit, a legacy correction may also change status.
+pub fn edit_imported_in(
+    tx: &Transaction<'_>,
+    owner: &OwnerRef,
+    target: Target,
+    change: &Edit,
+    status: (&str, Option<i64>),
+) -> Result<Value, PersonError> {
+    edit_in(tx, owner, target, change, Some(status))
+}
+
+fn edit_in(
+    tx: &Transaction<'_>,
+    owner: &OwnerRef,
+    target: Target,
+    change: &Edit,
+    imported_state: Option<(&str, Option<i64>)>,
+) -> Result<Value, PersonError> {
+    let memory = checked(tx, owner, target)?;
+    let imported_status = imported_state.map(|(status, _)| status);
+    if !(memory.is_mutable()
+        || imported_status.is_some() && memory.superseded_by_memory_id.is_none())
+    {
         return Err(PersonError::Stale);
     }
-    let before = snapshot(&tx, target.id)?;
+    let before = snapshot(tx, target.id)?;
     let content = change.content.as_deref().unwrap_or(&memory.content);
     let category = change
         .category
@@ -257,7 +285,9 @@ pub fn edit(
     let importance = change
         .importance
         .map(|value| kept_importance(value, before["safetyCritical"].as_i64() == Some(1)));
-    if content == memory.content
+    // A legacy correction can change only the status or the end date.
+    if imported_state.is_none()
+        && content == memory.content
         && category.is_none_or(|(id, tag)| {
             (id, tag) == (memory.category_id.as_str(), memory.category.as_str())
         })
@@ -267,14 +297,24 @@ pub fn edit(
     }
     let hash = normalized_hash(content);
     let category_id = category.map_or(memory.category_id.as_str(), |(id, _)| id);
-    if live_duplicate(&tx, owner, category_id, &hash, target.id)?.is_some() {
+    if imported_status != Some("archived")
+        && live_duplicate(tx, owner, category_id, &hash, target.id)?.is_some()
+    {
         return Err(PersonError::Duplicate);
     }
-    let revision = bump(&tx, target)?;
+    let revision = bump(tx, target)?;
+    if let Some(status) = imported_status.filter(|status| *status == "archived") {
+        // Take an archive out of the live unique index before replacing its text.
+        tx.execute(
+            "UPDATE memories SET status=?2, updated_at=?3 WHERE id=?1",
+            params![target.id, status, now_ms()],
+        )?;
+        clear_derived(tx, target.id)?;
+    }
     if content != memory.content {
-        update_text_and_category(&tx, target.id, content, &hash, category)?;
+        update_text_and_category(tx, target.id, content, &hash, category)?;
     } else {
-        carry_evidence(&tx, target.id, target.revision, revision)?;
+        carry_evidence(tx, target.id, target.revision, revision)?;
         if let Some((id, tag)) = category {
             tx.execute(
                 "UPDATE memories SET category = ?2, origin_category = ?3, updated_at = ?4 WHERE id = ?1",
@@ -288,19 +328,35 @@ pub fn edit(
             params![target.id, importance, now_ms()],
         )?;
     }
-    let after = snapshot(&tx, target.id)?;
-    let decision = record(
-        &tx,
+    if let Some(status) =
+        imported_status.filter(|status| *status != "archived" && *status != memory.status)
+    {
+        tx.execute(
+            "UPDATE memories SET status=?2, updated_at=?3 WHERE id=?1",
+            params![target.id, status, now_ms()],
+        )?;
+    }
+    if let Some((_, expires_at)) = imported_state {
+        tx.execute(
+            "UPDATE memories SET expires_at=?2 WHERE id=?1 AND expires_at IS NOT ?2",
+            params![target.id, expires_at],
+        )?;
+    }
+    let after = snapshot(tx, target.id)?;
+    record(
+        tx,
         owner,
         "edit",
-        "person_edit",
+        if imported_status.is_some() {
+            "offline_move_edit"
+        } else {
+            "person_edit"
+        },
         &[Some(before)],
         &[Some(after)],
         &[target.id],
         json!([]),
-    )?;
-    tx.commit()?;
-    Ok(decision)
+    )
 }
 
 /// Archive a live memory, or restore an archived one.
@@ -665,6 +721,16 @@ pub fn delete(
     }
     let ids: Vec<_> = approval.rows.iter().map(|row| row.target.id).collect();
     purge_and_record(&tx, &owner.owner_id, &ids)?;
+    if !ids.is_empty() {
+        crate::side_chats::deleted(
+            &tx,
+            &[crate::side_chats::Scope::MemoryOwner {
+                level: &owner.level,
+                id: &owner.owner_id,
+            }],
+            super::now_ms(),
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -835,6 +901,17 @@ fn restore_columns(before: &Value, to: &Value) -> RestoreColumns {
     }
     if let Some(classified) = to.get("classifiedAt") {
         columns.push(("classified_at", number(classified.as_i64())));
+    }
+    // What was found out about a text comes back with that text. If the text
+    // stays the same, a check made since the change still holds.
+    if to["content"].is_string() && to["content"] != before["content"] {
+        if let Some(shareable) = to["shareable"].as_i64() {
+            columns.push(("shareable", Sql::Integer(shareable)));
+        }
+        if to["verificationStatus"].is_string() {
+            columns.push(("verification_status", text(&to["verificationStatus"])));
+            columns.push(("verified_at", number(to["verifiedAt"].as_i64())));
+        }
     }
     columns
 }

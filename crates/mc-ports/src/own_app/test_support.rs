@@ -10,6 +10,7 @@ pub struct Owner {
     calls: Mutex<Vec<(String, Value)>>,
     entries: AtomicUsize,
     read: Option<ReadPage>,
+    project: Option<String>,
 }
 
 impl Owner {
@@ -21,7 +22,14 @@ impl Owner {
             calls: Mutex::default(),
             entries: AtomicUsize::new(0),
             read: None,
+            project: None,
         }
+    }
+
+    /// Entorhinal knows every folder as this person's own project.
+    pub fn with_personal_project(mut self, id: &str) -> Self {
+        self.project = Some(id.to_owned());
+        self
     }
 
     pub fn with_transcript(mut self, read: ReadPage) -> Self {
@@ -39,7 +47,32 @@ impl Owner {
     }
 }
 
+/// How Entorhinal answers `context.project` for a folder of a person's own
+/// project: it names the project only to a read that asks for such folders,
+/// and marks it then.
+pub fn personal_project_reply(request: &Value, project: &str) -> Vec<u8> {
+    let mut reply = json!({"result":{
+        "project_id":null,"workspace_id":null,"domain":null,"via":"exact","members_digest":null,
+        "stamp":{"incarnation":"0123456789abcdef","generation":1,"logPosition":0}}});
+    if request["params"]["include_unmanaged"] == true {
+        reply["result"]["project_id"] = json!(project);
+        reply["result"]["unmanaged"] = json!(true);
+    }
+    serde_json::to_vec(&reply).unwrap()
+}
+
 impl RunnerClient for Owner {
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let project = self.project.as_ref()?;
+        (request["method"] == "context.project")
+            .then(|| Ok(personal_project_reply(&request, project)))
+    }
+
     async fn own_app_call(
         &self,
         method: &str,

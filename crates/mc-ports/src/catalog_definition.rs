@@ -210,6 +210,7 @@ pub struct CatalogConfig {
     /// fails.
     pub user_commands: bool,
     pub memory_enabled: bool,
+    pub local_project_memory: bool,
     pub dreamer_runnable: bool,
     pub caveman_text_compression: bool,
     pub language: Option<String>,
@@ -257,6 +258,9 @@ impl CatalogConfig {
         });
         if !self.smart_notes_enabled {
             resolved["smart_notes_enabled"] = json!(false);
+        }
+        if self.local_project_memory {
+            resolved["local_project_memory"] = json!(true);
         }
         if !self.user_commands {
             resolved["user_commands"] = json!(false);

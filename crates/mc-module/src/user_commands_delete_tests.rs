@@ -268,6 +268,133 @@ async fn ready_to_release<F: std::future::Future>(
 }
 
 #[tokio::test]
+async fn editing_archiving_and_nightly_cleanup_do_not_queue_a_side_chat() {
+    use crate::attribution::{Attribution, Purpose};
+    use mc_db::side_chats;
+
+    let owner = Owner::new();
+    let db = owner.module.store_db().unwrap();
+    let purpose = Purpose::dream("task", Some(PROJECT));
+    assert!(Attribution {
+        db,
+        purpose: &purpose,
+        deletion_fence: None
+    }
+    .record(&SessionRef::new("runner", "mock", "mc-dream:nightly:0.0")));
+    let mut conn = owner.conn();
+    let id = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "Views are immutable.",
+    );
+    let args = json!({"id": id, "content": "Views are immutable once offered.", "category": "swe:constraints", "importance": 70});
+    let (_, edit) = owner
+        .apply("project_memory_edit", project(), args, "edit")
+        .await;
+    assert_eq!(edit["outcome"], "applied");
+    let (_, archive) = owner
+        .apply(
+            "project_memory_archive",
+            project(),
+            json!({"ids":id.to_string()}),
+            "archive",
+        )
+        .await;
+    assert_eq!(archive["outcome"], "applied");
+
+    let id = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "An outdated view rule.",
+    );
+    let tx = conn.transaction().unwrap();
+    let current = crate::memory_writes::get_memory(&tx, id).unwrap().unwrap();
+    crate::memory_writes::archive(&tx, &current, Some("outdated")).unwrap();
+    tx.commit().unwrap();
+    assert!(side_chats::due(&conn, crate::memory_writes::now_ms(), 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn permanent_memory_delete_releases_only_the_selected_owners_nightly_chats() {
+    use crate::attribution::{Attribution, Purpose};
+    use mc_db::side_chats;
+
+    for (level, id, count) in [
+        ("project", PROJECT, 1),
+        ("workspace", "ws-1", 2),
+        ("global", "self", 1),
+    ] {
+        let owner = Owner::new();
+        let db = owner.module.store_db().unwrap();
+        let conn = owner.conn();
+        let command = DeleteCommand::seed(&conn, level);
+        conn.execute(
+            "INSERT INTO dream_task_runs(id, task,kind,level,owner_id,profile,started_at)
+            VALUES (1,'task','kind',?1,?2,'profile',10)",
+            rusqlite::params![level, id],
+        )
+        .unwrap();
+        let purpose = Purpose::dream("task", (level == "project").then_some(id));
+        let child = SessionRef::new("runner", "mock", "mc-dream:1-a.0:0.0");
+        assert!(Attribution {
+            db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&child));
+        let parent = SessionRef::new("runner", "mock", "chat");
+        let purpose = Purpose::summary(&parent, None, Some(PROJECT));
+        assert!(Attribution {
+            db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&SessionRef::new("runner", "mock", "chat:mc-summary:turn")));
+        let purpose = Purpose::dream("task", Some("other-project"));
+        assert!(Attribution {
+            db,
+            purpose: &purpose,
+            deletion_fence: None
+        }
+        .record(&SessionRef::new("runner", "mock", "mc-dream:2-a.0:0.0")));
+        let deleted_text = owner.memory_get(command.ids[0]).await["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!deleted_text.is_empty());
+        assert!(side_chats::due(&conn, crate::memory_writes::now_ms(), 10)
+            .unwrap()
+            .is_empty());
+        let params = command
+            .params(&owner, "deletes", &command.ids[..count])
+            .await;
+        assert_eq!(
+            owner.call("commands.run", params).await.unwrap()["outcome"],
+            "applied"
+        );
+        assert_eq!(count_rows(&conn, "memories"), (2 - count) as i64);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM memories WHERE content = ?1",
+                [&deleted_text],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let due = side_chats::due(&conn, crate::memory_writes::now_ms(), 10).unwrap();
+        assert_eq!(due.len(), 1, "{level}");
+        assert_eq!(due[0].chat, child, "{level}");
+    }
+}
+
+#[tokio::test]
 async fn a_held_check_joins_repeats_and_does_not_hold_other_work() {
     use std::{
         future::{poll_fn, Future},

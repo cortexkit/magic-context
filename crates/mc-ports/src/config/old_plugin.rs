@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+mod app_files;
 mod settings;
+pub use app_files::report_for_app_files;
 
 const SUMMARY: &str = "magic-context.summary";
 const DREAM: &str = "magic-context.dream";
@@ -49,6 +51,21 @@ pub struct Report {
     pub left: Vec<Left>,
 }
 
+impl Report {
+    pub fn leave_unreadable_project(&mut self, project_id: &str) {
+        // No settings can be carried over from a project file that couldn't be read.
+        let entry = Left {
+            setting: "project".into(),
+            reason: Reason::NoCounterpart,
+            project_id: valid_project_id(project_id).then(|| project_id.to_owned()),
+            value: None,
+        };
+        if !self.choices.left.contains(&entry) {
+            self.choices.left.push(entry);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum App {
@@ -74,7 +91,7 @@ impl App {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Manages {
     Context,
@@ -82,7 +99,7 @@ pub enum Manages {
     Nothing,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Loss {
     SmartNoteConditions,
@@ -93,7 +110,7 @@ pub enum Loss {
     PiTodoTool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
     Embedding,
@@ -236,13 +253,40 @@ pub enum Reason {
     FoldersDisagree,
 }
 
+/// A move must not present recovered settings as choices the person authored.
+pub fn parse_document(text: &str) -> Option<Value> {
+    let parsed = super::jsonc::parse(text);
+    parsed.issue.is_none().then(|| {
+        if parsed.value.is_object() {
+            parsed.value
+        } else {
+            json!({})
+        }
+    })
+}
+
 /// Report what was authored, not the plugin's schema-populated defaults.
 /// Project identifiers come from the caller, not from project directory paths.
 /// Several folders may share an ID; only settings those folders agree on
 /// are carried over, and settings that only one folder sets are not disputed.
 pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
-    let safety = SafeText::new(user, projects);
-    let (mut settings, settings_left) = settings::document(user, &safety);
+    report_for_apps(user, projects, &App::ALL)
+}
+
+/// Limit the app-specific choices to the apps being moved. Prompt settings
+/// are shared across apps, so project prompts are not duplicated by app.
+pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]) -> Report {
+    report_with_safety(user, projects, requested, &SafeText::new([user], projects))
+}
+
+fn report_with_safety(
+    user: &Value,
+    projects: &[Project<'_>],
+    requested: &[App],
+    safety: &SafeText<'_>,
+) -> Report {
+    let selected = App::ALL.into_iter().filter(|app| requested.contains(app));
+    let (mut settings, settings_left) = settings::document(user, safety);
     let profiles = user
         .get("profiles")
         .filter(|profiles| valid_profiles(profiles));
@@ -258,8 +302,8 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
     let mut apps = Vec::new();
     let mut nightly = Vec::new();
     let mut defaults = Vec::new();
-    for app in App::ALL {
-        let orders = orders(&base, app, &safety, &mut left);
+    for app in selected.clone() {
+        let orders = orders(&base, app, safety, &mut left);
         nightly.push(Nightly {
             app,
             on: nightly_on(&base),
@@ -275,17 +319,19 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
     let mut by_project = Vec::new();
     let mut by_prompt = BTreeMap::<&str, PromptAgreement>::new();
     let mut plugin = Plugin {
-        prompt: PluginPrompt::authored(user, &safety),
-        pi_subagent_extensions: safe_list(&user["pi"]["subagent_extensions"], &safety).and_then(
-            |list| {
+        prompt: PluginPrompt::authored(user, safety),
+        pi_subagent_extensions: requested
+            .contains(&App::Pi)
+            .then(|| safe_list(&user["pi"]["subagent_extensions"], safety))
+            .flatten()
+            .and_then(|list| {
                 list.iter()
                     .map(|entry| {
                         let trimmed = entry.trim();
                         (!trimmed.is_empty()).then(|| trimmed.to_owned())
                     })
                     .collect()
-            },
-        ),
+            }),
         projects: Vec::new(),
     };
     let mut projects: Vec<_> = projects.iter().collect();
@@ -301,7 +347,7 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
             });
             continue;
         };
-        let prompt = PluginPrompt::authored(project.settings, &safety);
+        let prompt = PluginPrompt::authored(project.settings, safety);
         if !prompt.is_empty() {
             let combined = by_prompt.entry(id).or_default();
             if let Some(value) = prompt.guidance {
@@ -318,11 +364,11 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
             profiles,
             profile_name(project.settings).or_else(|| profile_name(user)),
         );
-        for (app, default) in App::ALL.into_iter().zip(&defaults) {
+        for (app, default) in selected.clone().zip(&defaults) {
             let repo = project_models(project.settings, app);
             let mut effective = trusted.clone();
             merge(&mut effective, &repo);
-            let resolved = orders(&effective, app, &safety, &mut left);
+            let resolved = orders(&effective, app, safety, &mut left);
             let sources = Sources {
                 repo: &repo,
                 effective: &effective,
@@ -391,7 +437,7 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
             Manages::Context
         },
         summaries: user["historian"]["disable"] != true,
-        lost: losses(user),
+        lost: losses(user, requested),
         keys: keys(user),
         plugin: (!plugin.prompt.is_empty()
             || plugin.pi_subagent_extensions.is_some()
@@ -1032,7 +1078,7 @@ fn nightly_on(file: &Value) -> bool {
     })
 }
 
-fn losses(user: &Value) -> Vec<Loss> {
+fn losses(user: &Value, apps: &[App]) -> Vec<Loss> {
     let mut lost = Vec::new();
     let has = |pointers: &[&str]| pointers.iter().any(|path| user.pointer(path).is_some());
     if user["smart_notes"]["enabled"] != false
@@ -1096,7 +1142,7 @@ fn losses(user: &Value) -> Vec<Loss> {
     if own_tuning {
         lost.push(Loss::OwnTuning);
     }
-    if user["todowrite"]["enabled"] == true {
+    if apps.contains(&App::Pi) && user["todowrite"]["enabled"] == true {
         lost.push(Loss::PiTodoTool);
     }
     lost
@@ -1125,9 +1171,10 @@ fn keys(user: &Value) -> Vec<Key> {
 struct SafeText<'a>(Vec<&'a str>);
 
 impl<'a> SafeText<'a> {
-    fn new(user: &'a Value, projects: &[Project<'a>]) -> Self {
+    fn new(users: impl IntoIterator<Item = &'a Value>, projects: &[Project<'a>]) -> Self {
         Self(
-            std::iter::once(user)
+            users
+                .into_iter()
                 .chain(projects.iter().map(|project| project.settings))
                 .flat_map(|file| {
                     ["embedding", "rerank", "rerank_backend"]

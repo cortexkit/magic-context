@@ -337,6 +337,86 @@ pub fn own_app_setup_wait(
     .map(Option::flatten)
 }
 
+/// A report from one app cannot release another app's hold. A notice opens
+/// a closed app; Setup can also release a hold for its model entries.
+/// An unscheduled task can still be started by hand instead of at a tick.
+pub fn rearm_own_app_waits(
+    conn: &Connection,
+    harness: &str,
+    setup: bool,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE dream_schedules AS s SET next_due_at = ?3
+          WHERE s.level = 'project' AND s.last_status = 'waiting'
+            AND (s.next_due_at IS NULL OR s.next_due_at > ?3) AND trim(s.schedule) <> ''
+            AND (SELECT CASE WHEN ?2 OR json_extract(r.batches_json, '$[#-1].code') = 'app_closed'
+                             THEN json_extract(r.batches_json, '$[#-1].own_app_setup') END
+                   FROM dream_task_runs r
+                  WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                  ORDER BY r.id DESC LIMIT 1) = ?1",
+        params![harness, setup, now],
+    )
+}
+
+/// A model that a person has just chosen, or allowed to run without a known
+/// price, counts for every app. A closed app stays held: a changed setting
+/// doesn't open it.
+pub fn rearm_settings_waits(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE dream_schedules AS s SET next_due_at = ?1
+          WHERE s.level = 'project' AND s.last_status = 'waiting'
+            AND (s.next_due_at IS NULL OR s.next_due_at > ?1) AND trim(s.schedule) <> ''
+            AND (SELECT json_extract(r.batches_json, '$[#-1].own_app_setup') IS NOT NULL
+                        AND json_extract(r.batches_json, '$[#-1].code') IS NOT 'app_closed'
+                   FROM dream_task_runs r
+                  WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                  ORDER BY r.id DESC LIMIT 1)",
+        [now],
+    )
+}
+
+pub(super) fn closed_app_holds(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT DISTINCT (SELECT CASE WHEN json_extract(r.batches_json, '$[#-1].code') = 'app_closed'
+                                      THEN json_extract(r.batches_json, '$[#-1].own_app_setup') END
+                           FROM dream_task_runs r
+                          WHERE r.level = s.level AND r.owner_id = s.owner_id AND r.task = s.task
+                          ORDER BY r.id DESC LIMIT 1) AS app
+           FROM dream_schedules s WHERE s.level = 'project' AND trim(s.schedule) <> ''
+             AND s.last_status = 'waiting' AND s.next_due_at IS NULL AND app IS NOT NULL",
+    )?.query_map([], |row| row.get(0))?.collect()
+}
+
+fn deleted_app_chat_key(chat: &cortexkit_role_compaction::read::SessionRef) -> String {
+    format!(
+        "dreamer.app_chat_deleted.{}",
+        serde_json::json!([chat.harness, chat.session])
+    )
+}
+
+pub(super) fn app_chat_deleted(
+    conn: &Connection,
+    chat: &cortexkit_role_compaction::read::SessionRef,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM context_store_meta WHERE key = ?1)",
+        [deleted_app_chat_key(chat)],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn record_app_deletion(
+    conn: &Connection,
+    chat: &cortexkit_role_compaction::read::SessionRef,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO context_store_meta(key, value) VALUES (?1, '1')",
+        [deleted_app_chat_key(chat)],
+    )?;
+    Ok(())
+}
+
 /// [`settle`] the slot `due` was read at, in one conditional statement that
 /// names that slot: the owner, the task, the schedule and the due time it
 /// had. A slot is settled once: when it was settled since (a later round
@@ -1006,7 +1086,9 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
 /// Close every run a stopped process left open, keeping its applied work.
 pub fn close_interrupted(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE dream_task_runs SET ended_at = ?1, outcome = 'interrupted' WHERE ended_at IS NULL",
+        "UPDATE dream_task_runs SET ended_at = ?1, outcome = 'interrupted' WHERE ended_at IS NULL
+           AND CASE WHEN json_valid(batches_json)
+                    THEN json_extract(batches_json, '$[0].scheduled_run.own_app') IS NULL ELSE 1 END",
         [now],
     )
 }

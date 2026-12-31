@@ -1,0 +1,14 @@
+{
+  "method": "personal.task_model",
+  "params": {
+    "chat": "own-fixture-chat",
+    "task": "magic-context.summary",
+    "tried": [
+      {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic",
+        "sign_in": "si-fixture-anthropic"
+      }
+    ]
+  }
+}

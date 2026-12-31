@@ -2576,6 +2576,29 @@ async fn owner_commands_record_v12_samples() {
     check_sample_dir(&dir, &samples);
 }
 
+#[tokio::test]
+async fn owner_commands_record_v13_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v12"));
+    let (mut session, client, settings) = super::wrapup::ready();
+    session.chat_scope = Some(crate::route::ChatScope::from_stamp(
+        &crate::personal::tests::stamp(subc_protocol::scope::ScopeKind::Head, Some(true)),
+    ));
+    let preview = super::wrapup::preview_keep(&mut session, &client, &settings, None).await;
+    assert!(preview.available);
+    let body = serde_json::to_value(preview).unwrap();
+    assert!(samples
+        .insert(
+            "wrapup-preview-personal.json".into(),
+            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+        )
+        .is_none());
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V13_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v13"));
+    check_sample_dir(&dir, &samples);
+}
+
 async fn not_ready_sample() -> BTreeMap<String, String> {
     let mut samples = BTreeMap::new();
     // A chat in memory whose transcript read has not succeeded yet, run

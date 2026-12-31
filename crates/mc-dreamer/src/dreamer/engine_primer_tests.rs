@@ -251,6 +251,64 @@ fn client(children: &[Child]) -> Client {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_nightly_primer_cannot_copy_a_memory_deleted_while_its_child_was_running() {
+    use mc_db::side_chats::{self, Scope};
+    const DELETED: &str = "The Zephyr pilot account is tied to the mint environment.";
+    const ANSWER: &str =
+        r#"{"answer":"The Zephyr pilot account is tied to the mint environment."}"#;
+    let fixture = Fixture::new(1);
+    fixture.db.with_connection(|conn| conn.execute("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
+              VALUES(1,'project',?1,'swe:naming','NAMING',?2,'hash',1,1,1,1)", rusqlite::params![PROJECT,DELETED])).unwrap();
+    let mut client = client(&[Child::Answers]);
+    client.ends.lock().unwrap()[0] = Ends::Reply(ANSWER);
+    let db = Arc::clone(&fixture.db);
+    client.before_child_result = Some(Box::new(move |_| {
+        db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                tx.execute("DELETE FROM memories WHERE content=?1", [DELETED])
+                    .unwrap(),
+                1
+            );
+            side_chats::deleted(
+                &tx,
+                &[Scope::MemoryOwner {
+                    level: "project",
+                    id: PROJECT,
+                }],
+                now_ms(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        })
+    }));
+    let (asked, run) = fixture.night_with(client).await;
+    assert_eq!(asked, [1]);
+    let answer: String = fixture
+        .db
+        .with_connection(|conn| {
+            conn.query_row("SELECT answer FROM primers WHERE id=1", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap();
+    assert_eq!(answer, "It works.", "the new answer quotes deleted text");
+    assert_eq!(run.applied, 0);
+    assert_eq!(fixture.schedule().1, 0, "deletion is not a failed attempt");
+}
+
+#[test]
+fn only_mapping_and_classifying_have_independent_memory_writes() {
+    let mut independent: Vec<_> = crate::dreamer::tasks()
+        .iter()
+        .map(|task| task.kind())
+        .filter(|kind| independent_memory_writes(kind))
+        .collect();
+    independent.sort_unstable();
+    assert_eq!(independent, ["classify-memories", "map-memories"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_failing_primer_leaves_the_other_four_answered() {
     for (failing, kind, reason) in [
         (Child::Refused, "deferred", "the prompt is refused"),
@@ -387,7 +445,17 @@ async fn a_night_on_which_every_primer_failed_counts_as_failed() {
 
     // A child that looked and found nothing did its work.
     let fixture = Fixture::new(2);
+    let log = crate::test_log::capture();
     let (_, run) = fixture.night(&[Child::Refused, Child::Empty]).await;
+    let log = log.text();
+    let ended = log
+        .lines()
+        .find(|line| line.contains("a task run ended"))
+        .unwrap();
+    assert!(
+        ended.contains("the answers held nothing to save"),
+        "{ended}"
+    );
     assert_eq!(
         (run.outcome.as_str(), run.error.as_deref()),
         ("nothing_to_do", None)

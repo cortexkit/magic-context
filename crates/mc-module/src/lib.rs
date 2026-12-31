@@ -154,6 +154,7 @@ pub use mc_base::neutral;
 pub(crate) use mc_db::moved_numbers;
 pub use mc_view::mural;
 pub mod notes;
+mod personal;
 pub use mc_base::notice_cost_timing;
 pub use mc_view::{nudges, pass};
 pub mod pre_user;

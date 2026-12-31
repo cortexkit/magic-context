@@ -137,6 +137,7 @@ struct Evidence {
     fonso: bool,
     side: bool,
     local_state: bool,
+    managed_setup: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,6 +457,8 @@ impl<C: RunnerClient + Router> Module<C> {
             if ended > 0 {
                 forget_imports(&tx, Removal { id: &id, project: &project }, &computer)
                     .map_err(|error| error.to_string())?;
+                crate::app_read::project_removal::local::release_project_side_chats(&tx, &project)
+                    .map_err(|error| error.to_string())?;
             }
             tx.commit().map_err(|error| error.to_string())
         }).await.map_err(group_error)
@@ -522,6 +525,7 @@ impl<C: RunnerClient + Router> Module<C> {
         {
             evidence.owner(request, &key.runner, &key.harness)?;
             evidence.local_state = true;
+            evidence.managed_setup |= !setup.personal;
             evidence.preset(
                 Some(setup.preset),
                 format!("live {key:?} ({})", setup.preset.as_str()),

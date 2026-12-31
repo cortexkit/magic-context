@@ -64,6 +64,15 @@ pub struct SetupScope {
     pub agent_id: Option<String>,
 }
 
+pub(crate) enum PersonalNightlyChat {
+    Identified {
+        project: Option<String>,
+        folder: Option<String>,
+        at: i64,
+    },
+    Damaged,
+}
+
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
@@ -75,6 +84,8 @@ pub struct Durable {
     /// Anchored manual summary boundary, retained until summaries cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_target: Option<crate::session::wrapup::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_history: Option<crate::session::wrapup::History>,
     /// The cut the host requires even when a longer, independently owned
     /// wrap-up supplies the summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,8 +464,11 @@ pub fn store_needed_version() -> u32 {
         .map_or(8, |migration| migration.step.version)
 }
 
-pub(crate) fn serving_compatibility(conn: &Connection, found: u32) -> Compatibility {
-    schema_compat::compare(
+pub(crate) fn serving_compatibility(
+    conn: &Connection,
+    found: u32,
+) -> rusqlite::Result<Compatibility> {
+    schema_compat::compare_for_start(
         conn,
         schema_compat::SESSIONS,
         i64::from(found),
@@ -861,6 +875,22 @@ impl SessionsOpen {
         Self::read(path, false).map(Some)
     }
 
+    /// Whether the file holds a chat. A file from before its first start has
+    /// finished has no table of them yet.
+    pub(crate) fn has_chats(&self) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions')",
+            [],
+            |row| row.get(0),
+        ).and_then(|table: bool| {
+            if !table {
+                return Ok(false);
+            }
+            self.connection
+                .query_row("SELECT EXISTS (SELECT 1 FROM sessions)", [], |row| row.get(0))
+        })
+    }
+
     fn read(path: &Path, create: bool) -> Result<Self, StartupError> {
         let lease = open_store_lock(path, &store_lock_path(path)?, false, create)?;
         let connection = if create {
@@ -872,6 +902,7 @@ impl SessionsOpen {
             )
         }
         .map_err(sessions_error(path))?;
+        crate::sqlite_checkpoint::keep_found_log(&connection).map_err(sessions_error(path))?;
         #[cfg(test)]
         let connection =
             crate::harness_switch::rehearsal_tests::timing::attach_on_open(connection, path);
@@ -893,13 +924,22 @@ impl SessionsOpen {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_for_start(
+        let store = Self::open_for_start(
             path,
             SessionsOpen::existing(path).map_err(|error| error.to_string())?,
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
+    /// The store turned out to be usable. Until then a log that was there
+    /// before stays as it is, see [`crate::sqlite_checkpoint::keep_found_log`].
+    pub(crate) fn opened_for_good(&self) -> rusqlite::Result<()> {
+        crate::sqlite_checkpoint::merge_log_at_close(&self.lock())
+    }
+
+    /// The start calls [`Self::opened_for_good`] when it has read what it needs.
     pub(crate) fn open_for_start(
         path: &Path,
         prepared: Option<SessionsOpen>,
@@ -911,7 +951,9 @@ impl Store {
         // A retry can open a destination that already holds kept chats, and
         // an old store may be opened in its private migration copy. Preserve
         // the runner's decisions in both; ordinary starts still prune them.
-        Self::open_for_restore_typed(path).map_err(|error| error.to_string())
+        let store = Self::open_for_restore_typed(path).map_err(|error| error.to_string())?;
+        store.opened_for_good().map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
     pub(crate) fn open_for_restore_typed(path: &Path) -> Result<Self, StartupError> {
@@ -1333,6 +1375,71 @@ impl Store {
         Ok(ids)
     }
 
+    /// Include personal chats without a project: their observations are
+    /// still private. Only a store read failure stops the entire scan.
+    pub(crate) fn personal_nightly_chats(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<SessionRef, PersonalNightlyChat>> {
+        use rusqlite::types::ValueRef;
+
+        #[derive(Deserialize)]
+        struct SavedScope {
+            chat_scope: Option<crate::route::ChatScope>,
+            setup_scope: Option<SetupScope>,
+        }
+
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = conn.prepare(
+            "SELECT s.harness, s.session, s.state,
+                    coalesce((SELECT i.at_ms FROM app_read_message_index i
+                               WHERE i.runner = s.runner AND i.harness = s.harness AND i.session = s.session
+                               ORDER BY i.ordinal DESC LIMIT 1), 0)
+               FROM sessions s WHERE s.runner = ?1",
+        )?;
+        let owner = crate::route::PERSONAL_OWNER;
+        let mut rows = query.query([owner])?;
+        let mut chats = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let scope = match row.get_ref(2)? {
+                ValueRef::Text(text) if text.trim_ascii_start().starts_with(b"{") => {
+                    serde_json::from_slice::<SavedScope>(text).ok()
+                }
+                _ => None,
+            };
+            let chat = match scope {
+                None => PersonalNightlyChat::Damaged,
+                Some(SavedScope {
+                    chat_scope: Some(scope),
+                    setup_scope,
+                }) if scope.personal => match row.get_ref(3)? {
+                    ValueRef::Integer(at) => PersonalNightlyChat::Identified {
+                        project: scope.project_id,
+                        folder: setup_scope.and_then(|scope| {
+                            scope
+                                .workdir
+                                .or_else(|| scope.project.map(|project| project.root))
+                        }),
+                        at,
+                    },
+                    _ => PersonalNightlyChat::Damaged,
+                },
+                Some(_) => continue,
+            };
+            let key = SessionRef::new(owner, row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            chats.insert(key, chat);
+        }
+        Ok(chats)
+    }
+
+    pub(crate) fn known_chat_keys(&self) -> rusqlite::Result<mc_db::chat_sources::Keys> {
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = conn.prepare("SELECT DISTINCT harness, session FROM sessions")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     /// The state saved for `key`, `None` only when the store has no row of
     /// it. Whoever saves the chat's state later must have started from this
     /// answer, or from [`Self::restore_state`]'s.
@@ -1543,6 +1650,49 @@ impl Store {
     pub(crate) fn save_cold_stop(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
         self.fence(key)?;
         self.save_state(key, state, None, true, &[]).map(|_| ())
+    }
+
+    /// [`Self::save`] for the one writer that holds the chat's name itself.
+    /// The offline app move writes through the store that serves chats, whose
+    /// fence refuses every save of a chat while the move holds it.
+    pub(crate) fn save_held(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
+        self.save_state(key, state, None, false, &[]).map(|_| ())
+    }
+
+    /// Swap a staged offline copy into place, or reverse that swap. The
+    /// presence of the source state makes either replay a no-op after commit.
+    pub(crate) fn swap_held(
+        &self,
+        source: &SessionRef,
+        current: &SessionRef,
+        displaced: &str,
+        destination: &str,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3)",
+            params![source.runner, source.harness, source.session],
+            |row| row.get(0),
+        )?;
+        if exists {
+            tx.pragma_update(None, "defer_foreign_keys", true)?;
+            for table in session_tables(&tx)? {
+                let table = crate::move_batches::quoted(&table);
+                let sql = format!(
+                    "UPDATE {table} SET session=?4 WHERE runner=?1 AND harness=?2 AND session=?3"
+                );
+                tx.execute(
+                    &sql,
+                    params![current.runner, current.harness, current.session, displaced],
+                )?;
+                tx.execute(
+                    &sql,
+                    params![source.runner, source.harness, source.session, destination],
+                )?;
+            }
+        }
+        tx.commit()
     }
 
     /// False means the stored row no longer carries this move's receipt.

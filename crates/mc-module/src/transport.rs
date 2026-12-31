@@ -210,6 +210,8 @@ pub struct SharedConsumer {
     spend: CallOptions,
     cell: Arc<OnceCell<Arc<SubcConsumer>>>,
     runtime: crate::dreamer::runtime::OnRuntime,
+    /// The scopes of people's own chats, for the calls to their runner.
+    personal_scopes: Arc<std::sync::Mutex<HashMap<SessionRef, ScopeSelector>>>,
     chat_routes: Arc<route_ledger::Ledger>,
 }
 
@@ -223,8 +225,17 @@ impl SharedConsumer {
                 .expect("a valid capability"),
             cell: Arc::new(OnceCell::new()),
             runtime: Default::default(),
+            personal_scopes: Arc::default(),
             chat_routes: Arc::default(),
         }
+    }
+
+    fn personal_scope(&self, session: &SessionRef) -> Option<ScopeSelector> {
+        self.personal_scopes
+            .lock()
+            .expect("personal scopes")
+            .get(session)
+            .cloned()
     }
 
     /// What the service knows about a run of `ck restore`, or its refusal: it
@@ -422,8 +433,9 @@ impl SubcRunnerClient {
             .map_err(|error| ClientError::new(format!("{method} answer: {error}")))
     }
 
-    /// One call on the route to `session` for `role`: an unscoped route for
-    /// the session's own calls, or one opened under `scope`. The route goes to
+    /// One call on the route to `session` for `role`: the session's own route,
+    /// which names a scope only for a person's own chat, or one opened under
+    /// `scope`. The route goes to
     /// the module's tool-provider surface for the tool-provider role and to
     /// its management surface for every other role.
     async fn call_raw<P: Serialize>(
@@ -449,6 +461,13 @@ impl SubcRunnerClient {
         map_error: fn(&str, &subc_client_rs::CallError) -> ClientError,
         check: Option<crate::client::DispatchCheck>,
     ) -> Result<Vec<u8>, ClientError> {
+        let options = runner_options(
+            role,
+            scope
+                .is_none()
+                .then(|| self.consumer.personal_scope(session))
+                .flatten(),
+        );
         #[cfg(test)]
         if let Some(send) = self
             .test_runner_send
@@ -456,7 +475,7 @@ impl SubcRunnerClient {
             .filter(|_| role == LLM_RUNNER_ROLE && method == ops::SESSION_SEND)
         {
             check_dispatch(check.as_ref())?;
-            return send(session, scope)
+            return send(session, scope.or(options.scope))
                 .map(|reply| serde_json::to_vec(&json!({"result": reply})).unwrap())
                 .map_err(|error| map_error(method, &subc_client_rs::CallError::Module(error)));
         }
@@ -477,21 +496,6 @@ impl SubcRunnerClient {
         }
         let consumer = self.consumer().await.map_err(ClientError::new)?;
         let target = route_target(role.0, &session.runner);
-        let options = CallOptions {
-            timeout: RUNNER_CALL_TIMEOUT,
-            role_versions: Some(std::collections::BTreeMap::from([(
-                role.0.to_owned(),
-                role.1.to_owned(),
-            )])),
-            ..CallOptions::default()
-        };
-        let options = if role == LLM_RUNNER_ROLE {
-            options
-                .with_consumer_capability(cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER)
-                .expect("a valid capability")
-        } else {
-            options
-        };
         let identity = BindIdentity::new(session.harness.clone(), session.session.clone());
         let body = request_body(role.0, method, params);
         let reply = match scope {
@@ -538,6 +542,25 @@ impl SubcRunnerClient {
         }
         .map_err(|error| map_error(method, &error))?;
         Ok(reply)
+    }
+}
+
+fn runner_options(role: (&str, &str), scope: Option<ScopeSelector>) -> CallOptions {
+    let options = CallOptions {
+        scope,
+        timeout: RUNNER_CALL_TIMEOUT,
+        role_versions: Some(std::collections::BTreeMap::from([(
+            role.0.to_owned(),
+            role.1.to_owned(),
+        )])),
+        ..CallOptions::default()
+    };
+    if role == LLM_RUNNER_ROLE {
+        options
+            .with_consumer_capability(cortexkit_role_budget::SPEND_KEYS_EXHAUSTED_CONSUMER)
+            .expect("a valid capability")
+    } else {
+        options
     }
 }
 
@@ -773,6 +796,26 @@ impl SubcRunnerClient {
 impl RunnerClient for SubcRunnerClient {
     fn runner_setup(&self, runner: &str) {
         self.runner_capabilities.forget(runner);
+    }
+
+    fn runner_scope(&self, session: &SessionRef, scope: Option<&ChatScope>) {
+        let mut scopes = self
+            .consumer
+            .personal_scopes
+            .lock()
+            .expect("personal scopes");
+        // A chat that was moved here has no scope before its first Setup.
+        match scope.filter(|scope| scope.personal && !scope.scope_ref.is_empty()) {
+            Some(scope) => scopes.insert(
+                session.clone(),
+                ScopeSelector::new(
+                    scope.owner.clone(),
+                    scope.scope_ref.clone(),
+                    Some(scope.scope_epoch),
+                ),
+            ),
+            None => scopes.remove(session),
+        };
     }
 
     async fn note_chat_scope(&self, session: &SessionRef, scope: &ChatScope) {
@@ -2397,7 +2440,7 @@ enum AppAnswer {
 /// admission rather than judged as an app route.
 /// A harness switch refusal as the route answers it: an error frame with
 /// its code, message and detail.
-fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
+pub(crate) fn refusal_outcome(refusal: Refusal) -> HandlerOutcome {
     match refusal.detail {
         Some(detail) => HandlerOutcome::ErrorWithDetail {
             code: refusal.code,
@@ -3328,7 +3371,7 @@ impl Handler {
                     .module
                     .queue_setup(route.clone(), wire::params(params)?);
                 #[cfg(feature = "managed-settings")]
-                if setup.is_ok() {
+                if setup.is_ok() && !route.personal() {
                     if let (Some(handle), Some(project), Some(loader)) = (
                         _handle,
                         route.project.as_ref(),
@@ -3339,13 +3382,16 @@ impl Handler {
                 }
                 to_value(crate::module::SetupWait::answer(setup).await)
             }
-            ops::COMPACTION_NOTICE => to_value(self.module.notice(
+            ops::COMPACTION_NOTICE => to_value(self.module.notice_with_scope(
                 session,
                 decode_entry_notice(&session.session, body, params)?,
+                Some(route.personal()),
             )),
-            ops::COMPACTION_RIDE => {
-                to_value(self.module.ride(session, wire::params(params)?).await)
-            }
+            ops::COMPACTION_RIDE => to_value(
+                self.module
+                    .ride_with_scope(session, wire::params(params)?, Some(route.personal()))
+                    .await,
+            ),
             other => return Err(Refusal::unknown_method(other)),
         };
         answer.map_err(refusal)
@@ -3371,13 +3417,16 @@ impl Handler {
                     .or(route.workdir.as_deref());
                 let project = route.project.as_ref().map(|project| project.id.as_str());
                 #[cfg(feature = "managed-settings")]
-                if let (Some(handle), Some(id), Some(loader)) =
-                    (_handle, project, self.module.config().loader())
-                {
+                if let (Some(handle), Some(id), Some(loader)) = (
+                    _handle,
+                    project.filter(|_| !route.personal()),
+                    self.module.config().loader(),
+                ) {
                     loader.await_catalog_project_config(handle, id).await;
                 }
                 self.module
                     .catalog_for_route(route, root, project, &call.arguments)
+                    .await
                     .inspect_err(|error| {
                         // The message can quote the request, so it's cut.
                         let error: String = format!("{error:?}").chars().take(400).collect();
@@ -3799,6 +3848,11 @@ fn refusal(error: ModuleError) -> Refusal {
             Refusal::new(&error.code, error.message, None)
         }
         ModuleError::Gated(gated) => gated.refusal(),
+        ModuleError::LocalProjectUnavailable => Refusal::new(
+            "store_unavailable",
+            "Magic Context could not keep this project's memories local.",
+            None,
+        ),
         other => Refusal::new("internal", format!("{other:?}"), None),
     }
 }
@@ -4281,6 +4335,7 @@ impl ModuleHandler for Handler {
             agent_id: request
                 .scope
                 .as_ref()
+                .filter(|scope| !ChatScope::personal_stamp(scope))
                 .and_then(|scope| scope.attributes.agent_id.clone()),
         };
         let lab_scope = request.scope.as_ref().is_some_and(|scope| {
@@ -4291,11 +4346,12 @@ impl ModuleHandler for Handler {
             && request.call_mode == CallMode::Classic
             && route.session.harness != MODULE_LEVEL_HARNESS
             && !route.session.session.is_empty();
-        if let Some(scope) = request
-            .scope
-            .as_ref()
-            .filter(|scope| classic_chat && scope.kind == ScopeKind::Head && scope.owner_authorized)
-        {
+        if let Some(scope) = request.scope.as_ref().filter(|scope| {
+            classic_chat
+                && !route.personal()
+                && scope.kind == ScopeKind::Head
+                && scope.owner_authorized
+        }) {
             let scope = ScopeParent::new(scope.owner.clone(), &scope.scope_ref, scope.scope_epoch);
             self.program_routes.lock().expect("program routes").insert(
                 request.handle.channel,
@@ -4775,6 +4831,10 @@ mod tool_conformance_tests;
 #[cfg(test)]
 #[path = "transport_media_limits_tests.rs"]
 mod media_limits_tests;
+
+#[cfg(test)]
+#[path = "transport_runner_scope_tests.rs"]
+mod runner_scope_tests;
 
 #[cfg(test)]
 #[path = "agent_data/transport_tests.rs"]

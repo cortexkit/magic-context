@@ -4,9 +4,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cortexkit_restore::answer::codes;
-use cortexkit_restore::folder::{Handoff, Restored, RestoredStatus, REFUSED_NAME};
+use cortexkit_restore::folder::{
+    FolderError, Handoff, Refusal, Restored, RestoredStatus, REFUSED_NAME,
+};
 use cortexkit_restore::What;
-use mc_db::startup_error::{Damage, StartupError, StoreFile};
+use mc_db::startup_error::{Damage, Sign, StartupError, StoreFile};
 
 use crate::causes::{FONSO_NOT_MADE_HERE, KEPT_NOT_WRITTEN, STORE_UNREADABLE};
 use crate::{context_db, context_store_startup, storage_paths, store};
@@ -109,11 +111,42 @@ fn open_at_paths(
     sessions: &Path,
     now: impl FnOnce() -> i64,
 ) -> Result<Stores, StartupError> {
+    // Before `sessions.db` too: opening it already needs room on the disk.
+    context_store_startup::remove_import_leftovers(context)?;
+    let sessions_was_empty = context_store_startup::is_empty_file(sessions);
     let prepared = store::SessionsOpen::existing(sessions)?;
+    if context_store_startup::is_empty_file(context) {
+        // With a chat in `sessions.db`, `mc.db` has been in use, and its
+        // memories and summaries are gone. Without one it was never more than
+        // a first start's file, and the open below creates it again.
+        let has_chats = prepared
+            .as_ref()
+            .map_or(Ok(false), store::SessionsOpen::has_chats)
+            .map_err(|error| StoreFile::Sessions.sqlite(error, |error| error.to_string()))?;
+        if has_chats {
+            return Err(Damage {
+                store: StoreFile::Context,
+                sign: Sign::Empty,
+            }
+            .into());
+        }
+    }
     let db = context_store_startup::open(context)?;
     let sessions = store::Store::open_for_start(sessions, prepared)?;
+    if sessions_was_empty && holds_summaries(&db) {
+        tracing::warn!("ck-mc: sessions.db was empty although mc.db holds summaries of chats; each chat's state is read from its runner again");
+    }
     undone::settle(&db, now);
     Ok((db, sessions))
+}
+
+fn holds_summaries(db: &context_db::ContextDb) -> bool {
+    db.with_connection(|conn| {
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM compartments)", [], |row| {
+            row.get(0)
+        })
+    })
+    .unwrap_or(false)
 }
 
 pub(super) fn folder_of(context: &Path) -> &Path {
@@ -393,17 +426,33 @@ pub(super) fn finish_at(
             refuse_damage(&restored, code, damage)
         } else if keep::space::is_full(error.as_ref()) {
             tracing::warn!(%error, "ck-mc: there is not enough room to bring back the backup");
-            refusal(codes::NO_ROOM, &error, restored.refuse(codes::NO_ROOM)).into()
+            let mut refused = Refusal::new(codes::NO_ROOM);
+            if let Some(short) = error.downcast_ref::<keep::space::Shortfall>() {
+                refused = refused
+                    .with_value("needs_bytes", short.needs_bytes)
+                    .with_value("free_bytes", short.free_bytes);
+            }
+            refusal(codes::NO_ROOM, &error, restored.refuse_with(&refused)).into()
         } else {
-            refusal(code, &error, restored.refuse(code)).into()
+            refusal(code, &error, refuse(&restored, code)).into()
         }
+    })
+}
+
+/// Refuse with the cause beside the code, so that `ck` can tell the person why
+/// the old data stayed.
+fn refuse(restored: &Restored, code: &str) -> Result<(), FolderError> {
+    let refused = Refusal::new(code);
+    restored.refuse_with(&match crate::causes::of_restore(code) {
+        Some(causes) => refused.with_causes(&causes),
+        None => refused,
     })
 }
 
 fn refuse_damage(restored: &Restored, code: &str, damage: Damage) -> StartupError {
     // The refusal marker is needed to roll back the restore even when the
     // installed database is damaged. Do not write to the stores.
-    if let Err(error) = restored.refuse(code) {
+    if let Err(error) = refuse(restored, code) {
         tracing::warn!(%error, "ck-mc: could not write the restore refusal for a damaged store");
     }
     damage.into()

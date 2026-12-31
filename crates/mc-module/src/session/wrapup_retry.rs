@@ -157,6 +157,20 @@ impl Retry {
             || self.expires_ms.is_none_or(|expires| now >= expires)
     }
 
+    /// Keep the prompt steady through brief retries. A longer or indefinite
+    /// pause lets the person use the summaries that have already landed.
+    pub(super) fn releases_history(&self, now: i64) -> bool {
+        if !self.open(now) || (self.spent() && self.next.is_none()) {
+            return true;
+        }
+        self.next
+            .filter(|next| next.at_ms > now)
+            .is_some_and(|next| {
+                matches!(next.cause, Cause::Waiting(_))
+                    || next.at_ms.saturating_sub(now) >= 10 * 60_000
+            })
+    }
+
     pub(crate) fn pause_details(&self, now: i64) -> Option<PauseDetails> {
         self.paused(now).then(|| PauseDetails {
             tries: self.tries,
@@ -292,6 +306,10 @@ pub(crate) fn paused(failure_hold: bool, retry: Option<&Retry>, now: i64) -> boo
 
 impl Session {
     pub(crate) fn wrapup_retry_deadline(&self) -> Option<Deadline> {
+        self.summary_way().available().then_some(())?;
+        if !self.has_pending_publication() && self.own_app_wait_is_lasting() {
+            return None;
+        }
         self.wrapup_timer_ready.then_some(())?;
         // No timer while a run is in flight. A sent run clears the deadline
         // when it starts; a followed run leaves it as the restart left it
@@ -353,6 +371,7 @@ impl Session {
     pub(crate) fn stop_wrapup_retry(&mut self) {
         if self.wrapup_target.is_some() {
             self.wrapup_retry.get_or_insert_default().stop();
+            self.wrapup_waiting_history(crate::summary::account_wait::now_ms());
         }
     }
 
@@ -361,6 +380,7 @@ impl Session {
             return;
         }
         let publication = self.has_pending_publication();
+        let app_held = !publication && self.own_app_wait_is_lasting();
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
         // Once every summary is written, only the view is left to hand over.
@@ -369,7 +389,7 @@ impl Session {
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
-        if payer_paused || !retry.open(now) {
+        if app_held || payer_paused || !retry.open(now) {
             retry.next = None;
         } else if retry.next.is_none() {
             if publication {
@@ -398,6 +418,7 @@ impl Session {
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
         let payer_paused = self.payer_pauses_wrapup(now);
+        let app_held = self.own_app_wait_is_lasting();
         let Some(retry) = &mut self.wrapup_retry else {
             return;
         };
@@ -418,12 +439,15 @@ impl Session {
             retry.waits = 0;
         }
         retry.set_wait(wait, spend_limit);
-        if !payer_paused && (!retry.spent() || charged) {
+        if app_held {
+            retry.next = None;
+        } else if !payer_paused && (!retry.spent() || charged) {
             retry.arm_model(now, cause);
         }
+        self.wrapup_waiting_history(now);
     }
 
-    fn payer_pauses_wrapup(&self, now: i64) -> bool {
+    pub(super) fn payer_pauses_wrapup(&self, now: i64) -> bool {
         !self.wrapup_may_pass_lost_gate()
             && !matches!(
                 self.payer_gate(),
@@ -438,8 +462,13 @@ impl Session {
         }
         let wait = self.summarizer_wait();
         let spend_limit = self.spend_limit_hold();
+        let app_held = self.own_app_wait_is_lasting();
         if let Some(retry) = &mut self.wrapup_retry {
             retry.set_wait(wait, spend_limit);
+            if app_held {
+                retry.next = None;
+                return;
+            }
             if let (Some(next), Some((_, until)), Some(expires)) =
                 (&mut retry.next, wait, retry.expires_ms)
             {
@@ -535,5 +564,54 @@ impl Session {
             "ck-mc: wrap-up retry started"
         );
         Some(request)
+    }
+}
+
+#[cfg(test)]
+mod personal_guard_tests {
+    use super::*;
+    use crate::summary::account_wait::{AccountWait, SendKind, Waiting};
+
+    #[test]
+    fn personal_guard_closed_app_suppresses_an_armed_wrapup_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = crate::personal::tests::route(
+            dir.path(),
+            "wrapup",
+            true,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        let mut chat = Session::new(
+            &route,
+            &crate::personal::tests::head_setup(),
+            Features::NONE,
+            None,
+        );
+        chat.chat_scope = route.chat_scope.as_deref().cloned();
+        let mut retry = Retry::new(1_800_000_000_000);
+        retry.arm_fixture(1_800_000_000_000);
+        let deadline = retry.next().unwrap();
+        chat.wrapup_retry = Some(retry);
+        chat.wrapup_timer_ready = true;
+        assert_eq!(chat.wrapup_retry_deadline(), Some(deadline));
+
+        // Keep an armed retry in the fixture; the app-closed wait alone must hide it.
+        let wait = AccountWait::own_app_wait(
+            "opencode2",
+            "app_closed",
+            "the app is closed",
+            None,
+            SendKind::TurnOne,
+            1_800_000_000_000,
+        )
+        .unwrap();
+        chat.account_wait = Some(Waiting::new(wait, None));
+        assert_eq!(
+            chat.wrapup_retry_deadline(),
+            None,
+            "a closed app must not get a wrap-up timer"
+        );
+        assert!(chat.release_own_app_wait(false));
+        assert_eq!(chat.wrapup_retry_deadline(), Some(deadline));
     }
 }

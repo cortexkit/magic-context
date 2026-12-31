@@ -31,6 +31,7 @@ pub enum Kind {
     ProjectRoleElsewhere,
     RoleUnconfirmed,
     ChatDeleted,
+    InputDeleted,
     FolderRunStopped,
     DocsProposalPending,
 }
@@ -86,6 +87,7 @@ impl Kind {
                 "this computer could not confirm that it should do this nightly work."
             }
             Self::ChatDeleted => "a conversation this task used was deleted.",
+            Self::InputDeleted => "some of the data this task was working from was deleted.",
             Self::FolderRunStopped => "this task stopped before it could work on this folder.",
             Self::DocsProposalPending => {
                 "a suggested documentation update for another folder is still pending."
@@ -138,6 +140,7 @@ mod tests {
             ProjectRoleElsewhere,
             RoleUnconfirmed,
             ChatDeleted,
+            InputDeleted,
             FolderRunStopped,
             DocsProposalPending,
         ] {

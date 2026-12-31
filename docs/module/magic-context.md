@@ -44,6 +44,12 @@ Times are in the computer's time zone. These are the tasks of a software project
 
 **Which chats it covers.** Every chat you hold in CortexKit, whether it runs on CortexKit's own Model Runner or in OpenCode, Pi, Claude Code or Antigravity. Summaries and background work use models from your own accounts; AI Model Routing picks them.
 
+**The chats in your own OpenCode 2 and Pi.** When CortexKit's Setup has taken one of these apps over, Magic Context also looks after the chats that you start there yourself. They differ from a Fonso's chats in three ways:
+
+- *Models.* Summaries and nightly work for these chats run in that app, with its own sign-ins and models. While the app is closed, the work waits until you open it again. It never moves to another account.
+- *Privacy.* Fonsos can't search these chats or read their notes, and a project's nightly work doesn't read them.
+- *Memories.* Each folder has its own memories, and they stay on this computer. In a folder where a Fonso works, too, both use that project's memories.
+
 ## How to use it
 
 Magic Context starts with CortexKit and needs no setup. It looks after every chat from its first message.
@@ -58,7 +64,7 @@ The Alfonso app offers the last two as **Flush context** and **Summarize history
 
 If a model runner refuses a summary because the spending approval it started with no longer covers it (for example after a key or price change), Magic Context stops that summary instead of trying another model or repeating it under the old approval. The chat's summary state shows why and holds automatic summaries for ten minutes; after that, the next occasion starts a new request checked at today's cost. Running `/ctx-wrapup` yourself during those ten minutes starts that new request right away. A nightly task that meets the same refusal stops its run and continues at its next scheduled run.
 
-**Spending limits.** When a limit that you set in Spending Tracker is reached, summaries and nightly tasks go on with a model that costs nothing extra, if your settings allow one: a subscription within its allowance, or a model on this computer. Work that has already sent something to a model stays with that model. If there is no such model, or it is busy at the moment, the work waits. It never moves to another key that you pay for by use, also not after a restart, until the limit has started anew, has been removed, or has more room than before. Magic Context looks at the limit once an hour while something waits, and at once when you run `/ctx-wrapup` or switch the agent to another program. AI Model Routing and the program that runs the work (Model Runner or Third-Party Harnesses) have to support the models without extra cost; no version that was public on 29 December 2026 does. With those the work waits and tries again every hour.
+**Spending limits.** When a limit that you set in Spending Tracker is reached, summaries and nightly tasks go on with a model that costs nothing extra, if your settings allow one: a subscription within its allowance, or a model on this computer. Work that has already sent something to a model stays with that model. If there is no such model, or it is busy at the moment, the work waits. It never moves to another key that you pay for by use, also not after a restart, until the limit has started anew, has been removed, or has more room than before. Magic Context looks at the limit once an hour while something waits, and at once when you run `/ctx-wrapup` or switch the agent to another program. This needs AI Model Routing 0.1.5 or later, and support in the program that runs the work (Model Runner or Third-Party Harnesses), which no version had that was public on 30 December 2026. With those the work waits and tries again every hour.
 
 A limit also holds while Spending Tracker is away, for example during an update. A search by meaning that costs money then finds by words only, and says so. Summaries and nightly tasks wait: a nightly task goes on by itself, a summary with the next message in its chat. They can only wait when the program that runs them reports that Spending Tracker didn't answer. The versions that were public on 28 December 2026 don't report it yet, and with them a summary still goes ahead. Without a limit, or without Spending Tracker, nothing waits.
 
@@ -117,7 +123,7 @@ Some features depend on the chat, not the platform:
 
 ## When a database is damaged
 
-If Magic Context can't open a damaged database, it pauses and asks you to run `ck doctor` to see which file can't be read. The check doesn't change the file; keep it and don't delete it, because its contents may still be recoverable.
+If Magic Context can't open a damaged database, it pauses and asks you to run `ck doctor` to see which file can't be read. The check doesn't change the file; keep it and don't delete it, because its contents may still be recoverable. That also holds when you have no backup: then send a report with `ck doctor --issue`.
 
 ## Bring back a backup
 
@@ -162,6 +168,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 - *Memory packs.* A project's memory pack decides its memory categories and which maintenance tasks it can have. It is used only when it is trusted. `ck doctor` reports a refused pack; until it is trusted or replaced, no memories are saved for that project and no nightly tasks run. A chat's memories start with a line that names the categories of its pack. Two packs come with Magic Context: one for software projects and one for everything else.
 - *Apps.* On your computer, only the Alfonso app can read from Magic Context: the CortexKit service checks who asks, and other programs are refused. Your phone reads through its paired connection.
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
+  When you permanently delete a project, memory or chat, Magic Context asks the runner in the background to delete its own side chats that may contain the deleted data.
 
 A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent. While a project's settings file has a mistake in it, the project keeps the settings it had before, also after a restart.
 
@@ -771,7 +778,7 @@ Magic Context's commands are run in a chat or in the Alfonso app; it adds none t
 | --- | --- |
 | Context status (`/ctx-status`) | Shows context usage, queued drops and summary progress. |
 | Flush context (`/ctx-flush`) | Lands queued drops, routine cleanup and new context in one rebuild at the next request. Flush also brings changed memories into the chat, and its preview tells you how many. |
-| Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable; summaries appear on the next rebuild. |
+| Summarize history (`/ctx-wrapup`) | Summarizes older history with a model, keeping the newest N messages as they are (default 20). The original text stays recoverable. In your own OpenCode or Pi chat, the saved summaries land together as a flush when the wrap-up finishes, stops, or has to wait for more than a brief retry. A changed prompt, history change, context pressure, or an available explicit flush can bring them in sooner. In a Fonso’s chat, the summaries wait for the next rebuild or flush. |
 
 **On memories** (in the Alfonso app; the same five at each level: yours, a workspace's, a project's, an agent's):
 
@@ -812,12 +819,12 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | If you have a backup of your computer, for example from Time Machine, restore this file from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
 | The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. | The database of the old Magic Context plugin is damaged. CortexKit has its own and works without it. | If you want your old chats and memories, restore `context.db` from a backup of your computer and bring them over again. Otherwise nothing: the message ends when the file is gone. |
-| A part of Magic Context's stores on this disk is damaged. | Some pages of a store file can no longer be read. This usually happens because of a disk problem or a power loss. The rest of the store still works. | With the service stopped, restore the file from a backup, such as Time Machine. If you have no backup, send a report with `ck doctor --issue`. Check the disk with your system's own disk tool. |
+| Damaged database: mc.db (or sessions.db). It says "Unreadable database" when nothing in the file can be read. | A store file is damaged. This usually happens because of a disk problem or a power loss. | Run `ck restore` to choose a backup; it shows what would change first. Don't delete the file yourself: its contents may still be recoverable. If you have no backup, send a report with `ck doctor --issue`. Check the disk with your system's own disk tool. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
 | Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Do not delete the journal: it says which computer holds each moved chat. If you have a backup of your computer, for example from Time Machine, restore the data folder from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
 | Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix` and approve each change in your system's verification prompt. If it cannot ask, or says a change by hand is needed, remove group and other permissions yourself. |
 | Magic Context's backups and specimens take up more than 2 GB. | Backups, and copies of the stores kept for diagnosis ("specimens"), have piled up in the data folder. | Delete the ones you no longer need. |
-| Magic Context could not finish checking some of its files. | A file could not be read, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
+| Magic Context could not finish checking some of its files. | A file could not be read, a store lies behind a link, which the check doesn't follow, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
 | A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | The chat's Context pane names the reason. Trust the pack or choose another one. |
 | The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck hub status`. If it shows no hub, run `ck upgrade` to set one up. |
 | Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
@@ -833,6 +840,7 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | --- | --- |
 | The memory store could not be opened, so agents work without memory and history. | Run `ck doctor`. |
 | The session store could not be opened, so chats are not kept inside their context window. | Run `ck doctor`. |
+| Magic Context can't go on with any chat, because its database with memories, notes and summaries (or one of its databases) is damaged. | To choose a backup and see first what it would change, run `ck restore`. If you have no backup, send a report with `ck doctor --issue`. |
 | Memory sharing is paused: the joined computers recorded here don't match those in Fonsos and Projects. | Run `ck doctor`. |
 | The memory-sharing state could not be read from the memory store. | Run `ck doctor`. |
 | The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that the CortexKit service is running. Work resumes by itself when the bus is back. |

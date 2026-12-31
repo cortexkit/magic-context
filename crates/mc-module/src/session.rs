@@ -88,9 +88,11 @@ enum MediaTexts {
 #[derive(Clone)]
 pub struct Session {
     live_move_gate: Option<Arc<crate::agent_data::gate::Gate>>,
+    pub(crate) personal_background: Option<Arc<crate::personal::Background>>,
     build_move_hold: Option<crate::agent_data::Gated>,
     command_answers: Arc<Vec<crate::store::CommandAnswer>>,
     wrapup_target: Option<wrapup::Target>,
+    wrapup_history: Option<wrapup::History>,
     host_compaction: Option<host_compaction::Boundary>,
     prepared_view: Option<PreparedView>,
     management: crate::management::Management,
@@ -331,6 +333,7 @@ pub struct Session {
     stretch_check_pending: bool,
     /// A validated answer waiting for the context store to accept it.
     pending_publication: Option<Box<summarizer::PendingPublication>>,
+    summary_input_deleted: bool,
     /// The runner held a summarizer send back until an account has room:
     /// no summary run starts before the time it named. Kept in memory only.
     account_wait: Option<crate::summary::account_wait::Waiting>,
@@ -359,6 +362,7 @@ pub struct Session {
     setup_scope: Option<crate::store::SetupScope>,
     chat_scope: Option<crate::route::ChatScope>,
     chat_unscoped: Option<bool>,
+    scope_was_saved: bool,
     /// The baseline a view being published was built on; it replaces
     /// `baseline` once the runner takes the view.
     next_baseline: Option<Arc<Baseline>>,
@@ -961,6 +965,7 @@ struct HeadSummaries {
     from_days: Option<head::NewerDays>,
     through_sequence: i64,
     summaries_revision: u64,
+    visible_summaries: usize,
     /// The model whose tokenizer counted the newer summaries.
     model: String,
     newer: head::NewerSummaries,
@@ -975,7 +980,7 @@ impl HeadSummaries {
     fn for_base(
         cache: &mut Option<Self>,
         base: &Baseline,
-        summaries: &Summaries,
+        (summaries, visible): (&Summaries, usize),
         store: Option<(&ContextDb, &str, &str)>,
         model: &str,
         counter: crate::count::Counter,
@@ -987,13 +992,16 @@ impl HeadSummaries {
                     && kept.newer.days() == base.newer_days.as_ref()))
                 && kept.through_sequence == base.through_sequence
                 && kept.summaries_revision == summaries.revision()
+                && kept.visible_summaries == visible
                 && kept.model == model
         }) {
             return Ok(kept.newer.clone());
         }
         // Held in memory, unless no baseline the session keeps needed them.
+        let from =
+            summaries[..visible].partition_point(|row| row.sequence <= base.through_sequence);
         let newer_rows = summaries
-            .rows_after(base.through_sequence, store)
+            .rows(from..visible, store)
             .map_err(UnreadSummaries::Failed)?;
         if !newer_rows.missing.is_empty() {
             return Err(UnreadSummaries::Missing(newer_rows.missing));
@@ -1014,6 +1022,7 @@ impl HeadSummaries {
             from_days: base.newer_days.clone(),
             through_sequence: base.through_sequence,
             summaries_revision: summaries.revision(),
+            visible_summaries: visible,
             model: model.to_owned(),
             newer: newer.clone(),
         });
@@ -1046,6 +1055,10 @@ fn same(applied: &AppliedView, view: &View) -> bool {
 pub(crate) struct QuietCarry(Box<Session>);
 
 impl QuietCarry {
+    pub(crate) fn personal(&self) -> bool {
+        self.0.personal()
+    }
+
     /// The session's settings inputs, as [`Session::config_inputs`].
     pub(crate) fn config_inputs(&self) -> (Option<&str>, String, u64) {
         self.0.config_inputs()

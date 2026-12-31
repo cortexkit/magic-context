@@ -34,7 +34,54 @@ fn written() -> WriteOutcome {
         ],
         form_tokens: [Some(4), Some(3), Some(2), Some(1)],
         model: "provider/model".into(),
+        child: None,
     })
+}
+
+#[test]
+fn a_returned_stretch_cannot_store_text_from_a_deleted_project() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    use mc_db::side_chats::{self, Fence, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let sent = seed(&db, "original");
+    let head = SessionRef::new("runner", "harness", "session");
+    let child = SessionRef::new("runner", "harness", "session:mc-summary:stretch");
+    let scope = Scope::Project("pj-stretch");
+    let fence = db
+        .with_connection(|conn| Fence::capture(conn, &[scope]))
+        .unwrap();
+    let purpose = Purpose::summary(&head, None, Some("pj-stretch"));
+    assert!(Attribution {
+        db: &db,
+        purpose: &purpose,
+        deletion_fence: Some(&fence)
+    }
+    .record(&child));
+    let now = crate::memory_writes::now_ms();
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        side_chats::deleted(&tx, &[scope], now).unwrap();
+        tx.commit().unwrap();
+        assert!(side_chats::settled(conn, &side_chats::due(conn, now, 1).unwrap()[0]).unwrap());
+    });
+    const DELETED: &str = "Keep the Zephyr pilot account separate.";
+    let outcome = WriteOutcome::Written(Text {
+        forms: [Some(DELETED.into()), None, None, None],
+        form_tokens: [Some(8), None, None, None],
+        model: "provider/model".into(),
+        child: Some(Box::new(child.clone())),
+    });
+    assert!(!commit(&db, "harness", "session", &sent, &outcome, now).unwrap());
+    assert_eq!(row(&db).forms, sent.forms);
+    assert_eq!(row(&db).attempts, sent.attempts);
+    assert_eq!(
+        db.with_connection(|conn| side_chats::due(conn, now, 1))
+            .unwrap()[0]
+            .chat,
+        child
+    );
 }
 
 #[test]

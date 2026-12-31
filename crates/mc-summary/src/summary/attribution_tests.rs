@@ -22,6 +22,7 @@ struct Client {
     /// Each send's child, and the fact stored for it when the send arrived.
     seen: Mutex<Vec<(SessionRef, Option<Value>)>>,
     last_prompt: Mutex<String>,
+    erase_in_send: Option<&'static str>,
 }
 
 impl Client {
@@ -33,6 +34,7 @@ impl Client {
             db: Arc::clone(db),
             seen: Mutex::new(Vec::new()),
             last_prompt: Mutex::new(String::new()),
+            erase_in_send: None,
         }
     }
 }
@@ -93,6 +95,18 @@ impl RunnerClient for Client {
             .unwrap()
             .push((child.session.clone(), fact_of(&self.db, &child.session)));
         *self.last_prompt.lock().unwrap() = request.prompt.unwrap_or_default();
+        if let Some(project) = self.erase_in_send {
+            self.db.with_connection(|conn| {
+                erase_project_input(conn, project);
+                // The worker can drain the first release while session.send
+                // is still in flight and hasn't created the remote chat yet.
+                for release in
+                    mc_db::side_chats::due(conn, crate::memory_writes::now_ms(), 10).unwrap()
+                {
+                    assert!(mc_db::side_chats::settled(conn, &release).unwrap());
+                }
+            });
+        }
         let mut reply = SendReply::new(states::ACTIVE);
         reply.run_id = Some("run".into());
         Ok(reply)
@@ -135,6 +149,126 @@ fn store() -> (tempfile::TempDir, Arc<ContextDb>) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     (dir, db)
+}
+
+fn erase_project_input(conn: &mut rusqlite::Connection, project: &str) {
+    let tx = conn.transaction().unwrap();
+    tx.execute("DELETE FROM memories WHERE owner_id = ?1", [project])
+        .unwrap();
+    mc_db::side_chats::deleted(
+        &tx,
+        &[mc_db::side_chats::Scope::Project(project)],
+        crate::memory_writes::now_ms(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn a_child_whose_creation_fact_cannot_be_saved_is_not_sent() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| conn.execute_batch("CREATE TRIGGER reject_fact BEFORE INSERT ON attribution_facts BEGIN SELECT RAISE(FAIL, 'test cannot record a child'); END")).unwrap();
+    let client = Client::new(&db);
+    let result = run(&client, Some(&db), &account_wait_send_tests::job()).await;
+    assert!(
+        matches!(result, Err(SummaryError::Failed(message)) if message.contains("could not record the side chat"))
+    );
+    assert!(client.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_deletion_is_still_the_reason_after_a_wait_wraps_the_error() {
+    let refuted = SummaryError::InputDeleted
+        .interrupted_by_stop()
+        .interrupted_by_stop();
+    assert!(refuted.input_deleted());
+    assert_eq!(
+        crate::summary::telemetry::summary_error_class(&refuted),
+        "input_deleted"
+    );
+    let ordinary_stop = SummaryError::StoppedBeforeSend.interrupted_by_stop();
+    assert!(!ordinary_stop.input_deleted());
+    assert_eq!(
+        crate::summary::telemetry::summary_error_class(&ordinary_stop),
+        "stopped"
+    );
+}
+
+#[tokio::test]
+async fn deleted_summary_input_is_not_sent() {
+    check_send_across_deletion(false).await;
+}
+
+#[tokio::test]
+async fn a_summary_send_that_crosses_deletion_is_released_again() {
+    check_send_across_deletion(true).await;
+}
+
+async fn check_send_across_deletion(in_flight: bool) {
+    use mc_db::side_chats::{self, Fence, Scope};
+    const PROJECT: &str = "pj-delete-race";
+    const TEXT: &str = "The Zephyr pilot account uses mint project labels.";
+    let model = ModelRef::new("provider", "model");
+    let parent = SessionRef::new("runner", "pi", "head");
+    let purpose = crate::attribution::Purpose::summary(&parent, None, Some(PROJECT));
+    let child = Child {
+        session: SessionRef::new("runner", "pi", "head:mc-summary:delete-race"),
+        payer: crate::client::Payer::Unnamed,
+        project_root: None,
+    };
+    let (_dir, db) = store();
+    let mut client = Client::new(&db);
+    let fence = db.with_connection(|conn| {
+            conn.execute("INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
+                 VALUES(1,'project',?1,'swe:naming','NAMING',?2,'hash',1,1,1,1)", rusqlite::params![PROJECT,TEXT]).unwrap();
+            Fence::capture(conn, &[Scope::Project(PROJECT)]).unwrap()
+        });
+    let how = Model {
+        model: &model,
+        decision_id: "decision",
+        output_tokens: 1000,
+        system: "system",
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        continuation: false,
+        creates_child: true,
+        keep_child: false,
+        attribution: Some(crate::attribution::Attribution {
+            db: &db,
+            purpose: &purpose,
+            deletion_fence: Some(&fence),
+        }),
+        cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
+        plan: None,
+        send: SendKind::TurnOne,
+    };
+    if in_flight {
+        client.erase_in_send = Some(PROJECT);
+    } else {
+        db.with_connection(|conn| erase_project_input(conn, PROJECT));
+    }
+    let result = send_and_wait(&client, &child, "send", TEXT, &how, &mut None).await;
+    assert_eq!(
+        client.seen.lock().unwrap().len(),
+        usize::from(in_flight),
+        "a send must not begin after deletion"
+    );
+    if in_flight {
+        assert_eq!(client.last_prompt.lock().unwrap().as_str(), TEXT);
+    }
+    db.with_connection(|conn| {
+        let releases = side_chats::due(conn, crate::memory_writes::now_ms(), 10).unwrap();
+        assert_eq!(
+            releases.len(),
+            1,
+            "the erased input's child still needs release"
+        );
+        assert_eq!(releases[0].chat, child.session);
+    });
+    assert!(
+        matches!(result, Err(SummaryError::InputDeleted)),
+        "expected deletion refusal, got {:?}",
+        result.err()
+    );
 }
 
 #[tokio::test]
@@ -215,6 +349,7 @@ async fn a_second_send_to_the_same_child_adds_no_fact_and_keeps_the_first() {
         attribution: Some(crate::attribution::Attribution {
             db: &db,
             purpose: &purpose,
+            deletion_fence: None,
         }),
         keep_child: false,
         cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,

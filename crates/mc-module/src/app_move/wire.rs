@@ -4,12 +4,14 @@ use cortexkit_role_compaction::wire::Refusal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(super) const OPS: [&str; 6] = [
+pub(super) const OPS: [&str; 8] = [
     "app_move.start",
     "app_move.status",
     "app_move.look_again",
     "app_move.report",
+    "app_move.settings",
     "app_move.switched",
+    "app_move.went_back",
     "app_move.give_up",
 ];
 
@@ -18,6 +20,15 @@ pub(super) const OPS: [&str; 6] = [
 pub(super) enum App {
     Opencode2,
     Pi,
+}
+
+impl App {
+    pub fn harness(self) -> &'static str {
+        match self {
+            Self::Opencode2 => "opencode2",
+            Self::Pi => "pi",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +44,13 @@ pub(super) struct Start {
 #[serde(deny_unknown_fields)]
 pub(super) struct Id {
     pub move_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    pub apps: Vec<App>,
+    pub move_id: Option<String>,
 }
 
 const fn report_limit() -> u16 {
@@ -59,8 +77,12 @@ pub(super) enum Request {
     LookAgain(Id),
     #[serde(rename = "app_move.report")]
     Report(Page),
+    #[serde(rename = "app_move.settings")]
+    Settings(Settings),
     #[serde(rename = "app_move.switched")]
     Switched(Id),
+    #[serde(rename = "app_move.went_back")]
+    WentBack(Settings),
     #[serde(rename = "app_move.give_up")]
     GiveUp(Id),
 }
@@ -75,27 +97,33 @@ impl Request {
             }
         }
         let request: Self = serde_json::from_value(value).map_err(|_| invalid())?;
+        let apps_valid = |apps: &[App]| matches!(apps, [_]) || matches!(apps, [a, b] if a != b);
         let id = match &request {
             Self::Start(start) => {
-                if start.apps.is_empty()
-                    || (start.apps.len() == 2 && start.apps[0] == start.apps[1])
-                    || start.apps.len() > 2
-                {
+                if !apps_valid(&start.apps) {
                     return Err(invalid());
                 }
-                &start.move_id
+                Some(start.move_id.as_str())
+            }
+            Self::Settings(settings) | Self::WentBack(settings) => {
+                if !apps_valid(&settings.apps) {
+                    return Err(invalid());
+                }
+                settings.move_id.as_deref()
             }
             Self::Report(page) => {
                 if !(1..=500).contains(&page.limit) {
                     return Err(invalid());
                 }
-                &page.move_id
+                Some(page.move_id.as_str())
             }
             Self::Status(id) | Self::LookAgain(id) | Self::Switched(id) | Self::GiveUp(id) => {
-                &id.move_id
+                Some(id.move_id.as_str())
             }
         };
-        if id.is_empty() || id.len() > 256 || id.trim() != id || id.chars().any(char::is_control) {
+        if id.is_some_and(|id| {
+            id.is_empty() || id.len() > 256 || id.trim() != id || id.chars().any(char::is_control)
+        }) {
             return Err(invalid());
         }
         Ok(request)
@@ -181,6 +209,8 @@ pub(super) struct Status {
     pub started_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_back_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projects: Option<Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]

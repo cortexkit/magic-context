@@ -48,6 +48,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub mod keeper;
 #[path = "engine/pack_round.rs"]
 mod pack_round;
+mod personal;
+pub use pack_round::RECENT_CHAT_MS;
+pub use personal::ScheduleSeed;
 #[path = "engine/roots.rs"]
 mod roots;
 #[path = "engine/route_retry.rs"]
@@ -281,8 +284,8 @@ pub struct Engine {
     /// Names this process in the locks it holds.
     holder: String,
     pid: u32,
-    recovery: Mutex<StartupRecovery>,
-    tasks: Vec<Box<dyn Task>>,
+    recovery: Arc<Mutex<StartupRecovery>>,
+    tasks: Arc<Vec<Box<dyn Task>>>,
     projects: Mutex<HashMap<String, Project>>,
     roots: Mutex<roots::Registry>,
     /// Where the person's own tasks run ([`Task::global`]): the first project
@@ -306,7 +309,12 @@ pub struct Engine {
     /// workspace's.
     refused: Mutex<HashMap<String, String>>,
     /// Owners reserved in this process, and the task holding each reservation.
-    running: Mutex<HashMap<OwnerKey, String>>,
+    running: Arc<Mutex<HashMap<OwnerKey, String>>>,
+    project_only: bool,
+    app_holds_loaded: std::sync::OnceLock<()>,
+    closed_apps_waiting: Mutex<HashSet<String>>,
+    deleted_app_chats: Mutex<HashSet<cortexkit_role_compaction::read::SessionRef>>,
+    chat_sources: Mutex<Option<super::chat_filter::ReadSources>>,
     /// Consecutive routing readiness refusals for each owner's scheduled task.
     routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
     route_retries: Mutex<route_retry::RouteRetries>,
@@ -362,14 +370,19 @@ impl Engine {
         Self {
             holder: holder.into(),
             pid: std::process::id(),
-            recovery: Mutex::default(),
-            tasks,
+            recovery: Arc::default(),
+            tasks: Arc::new(tasks),
             projects: Mutex::default(),
             roots: Mutex::default(),
             global: Mutex::default(),
             workspaces: Mutex::default(),
             refused: Mutex::default(),
-            running: Mutex::default(),
+            running: Arc::default(),
+            project_only: false,
+            app_holds_loaded: std::sync::OnceLock::new(),
+            closed_apps_waiting: Mutex::default(),
+            deleted_app_chats: Mutex::default(),
+            chat_sources: Mutex::default(),
             routing_refusals: Mutex::default(),
             route_retries: Mutex::default(),
             checking: Mutex::default(),
@@ -387,6 +400,27 @@ impl Engine {
             .await
             .map(Arc::new);
         self.roots.lock().expect("dreamer roots").replace(answer);
+    }
+
+    pub fn set_chat_exclusions(&self, read: mc_db::chat_sources::ReadSources) {
+        *self.chat_sources.lock().expect("dreamer chat sources") = Some(read);
+    }
+
+    fn can_read_chat_sources(&self, kind: &str) -> bool {
+        if !matches!(
+            kind,
+            tasks::reflect_events::KIND
+                | tasks::refresh_primers::KIND
+                | tasks::review_user_memories::KIND
+        ) {
+            return true;
+        }
+        let source = self
+            .chat_sources
+            .lock()
+            .expect("dreamer chat sources")
+            .clone();
+        source.is_none_or(|read| read() != super::chat_filter::Sources::Unreadable)
     }
 
     /// The latest registry read, never an older answer from before an outage.
@@ -456,7 +490,7 @@ impl Engine {
         // Before a project's next keeper run: it can't start while an earlier
         // session of the project stands. One that can't be ended is tried
         // again each round and stops no other task.
-        if self.recover_keeper(db, now, &mut state.waiting).is_err() {
+        if !self.project_only && self.recover_keeper(db, now, &mut state.waiting).is_err() {
             state.failed(RecoveryFailure::Keeper);
         }
         true
@@ -534,7 +568,13 @@ impl Engine {
             .filter(|task| task["enabled"].as_bool().unwrap_or(true))
             .filter(|task| {
                 let kind = task["kind"].as_str().unwrap_or_default();
-                self.task(kind).is_some() && demand(kind).is_some()
+                self.task(kind).is_some()
+                    && demand(kind).is_some()
+                    && (!self.project_only
+                        || (!self.is_global(task)
+                            && !self.is_workspace(task)
+                            && !self.is_once(task)
+                            && kind != keeper::KIND))
             })
             .collect()
     }
@@ -611,7 +651,9 @@ impl Engine {
     /// `memory-replica` feature takes no lease ([`lease::ENABLED`]): the run
     /// gets none, and opens no watch.
     async fn take_leases(&self, owners: &[OwnerKey]) -> Result<Vec<Lease>, SkipReason> {
-        if !lease::ENABLED {
+        // A personal project does not leave this computer. Its shared process
+        // reservation and SQLite owner lock already exclude every other run.
+        if self.project_only || !lease::ENABLED {
             return Ok(Vec::new());
         }
         let mut held = Vec::new();
@@ -707,8 +749,9 @@ impl Engine {
         leases: &[Lease],
         write: PlanningWrite,
         failure_class: Option<&'static str>,
+        deletion_fence: &mc_db::side_chats::Fence,
     ) -> Result<usize, PlanningStop> {
-        if lease::ENABLED && leases.is_empty() {
+        if lease::ENABLED && !self.project_only && leases.is_empty() {
             return Err(PlanningStop::Other(
                 "lease_lost",
                 None,
@@ -727,6 +770,7 @@ impl Engine {
             run_id,
             gens: &gens,
             window: &window,
+            deletion_fence: Some((deletion_fence, false)),
         };
         match self.commit(db, &gate, write) {
             Gated::Written(recorded) => Ok(recorded),
@@ -771,6 +815,15 @@ impl Engine {
     ) -> Gated<T> {
         let stopped = std::cell::RefCell::new(None);
         let written = write_locked(db, gate.locks, &self.holder, |tx| {
+            if let Some((fence, independent_memories)) = gate.deletion_fence {
+                if !fence
+                    .permits(tx, independent_memories)
+                    .map_err(|error| error.to_string())?
+                {
+                    *stopped.borrow_mut() = Some(Gated::Refused(input_deleted()));
+                    return Err("the run's input was deleted".into());
+                }
+            }
             mc_db::replica_writer::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
                 .map_err(|error| error.to_string())?;
             let value = write(tx)?;
@@ -1781,6 +1834,9 @@ impl Engine {
             return;
         }
         let kind = declaration["kind"].as_str().unwrap_or_default().to_owned();
+        if !self.can_read_chat_sources(&kind) {
+            return;
+        }
         if kind == keeper::KIND && !self.keeper_listed(carrier, settings) {
             skip(SkipReason::new(
                 SkipKind::Disabled,
@@ -1869,6 +1925,23 @@ impl Engine {
             close(leases).await;
             return;
         }
+        if !self.project_only
+            && due.owner.level == "project"
+            && !matches!(
+                db.with_connection(|conn| {
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let run = restart::reconcile_own_app(&tx, &due, now_ms())?;
+                    tx.commit()?;
+                    Ok::<_, rusqlite::Error>(run)
+                }),
+                Ok(true)
+            )
+        {
+            self.unlock_owner(db, &due.owner);
+            close(leases).await;
+            return;
+        }
         // Starting it took time (a reader, the workspace's projects, the
         // roles, the lock): the project may have lost its pack meanwhile.
         if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
@@ -1902,6 +1975,30 @@ impl Engine {
                     close(leases).await;
                     return;
                 }
+            }
+        } else if self.project_only {
+            match db.with_connection(|conn| {
+                restart::start_own_app(
+                    conn,
+                    &due,
+                    &kind,
+                    &profile.name,
+                    now_ms(),
+                    (&self.holder, self.pid),
+                )
+            }) {
+                Ok(Some(id)) => {
+                    tell(db, &due.owner);
+                    db.with_connection(|conn| mc_db::closed_chats::mark_run(conn, id))
+                        .map(|_| id)
+                        .map_err(|error| error.to_string())
+                }
+                Ok(None) => {
+                    self.unlock_owner(db, &due.owner);
+                    close(leases).await;
+                    return;
+                }
+                Err(error) => Err(format!("recording the run failed: {error}")),
             }
         } else if let Some(approved_restart) = approved_restart {
             match run_all::begin_approved_run(
@@ -1953,6 +2050,9 @@ impl Engine {
             ),
         };
         close(leases).await;
+        if let Some(chat) = client.own_app_deleted_chat() {
+            self.record_app_deletion(db, chat);
+        }
         let next_due = self.finish_due(db, &due, run, &end, early_manual).await;
         if end.pre_admission_route_wait
             && end.outcome == "waiting"
@@ -2078,12 +2178,10 @@ impl Engine {
             "waiting" => {
                 let reason = end.error.clone().unwrap_or_default();
                 let last = end.batches.last();
-                if last.is_some_and(|batch| batch["own_app_setup"].is_string()) {
-                    Settled::OwnAppHold { reason }
-                } else if let Some(until) =
-                    last.and_then(|batch| batch["own_app_wait_until"].as_i64())
-                {
+                if let Some(until) = last.and_then(|batch| batch["own_app_wait_until"].as_i64()) {
                     Settled::OwnAppWait { until, reason }
+                } else if last.is_some_and(|batch| batch["own_app_setup"].is_string()) {
+                    Settled::OwnAppHold { reason }
                 } else {
                     Settled::Waiting {
                         until: end
@@ -2103,6 +2201,9 @@ impl Engine {
             "applied" => Settled::Ran { status: "applied" },
             "budget_stopped" => Settled::Ran {
                 status: "budget_stopped",
+            },
+            "cancelled" => Settled::Ran {
+                status: "cancelled",
             },
             // Another computer asked for the role and runs the task from
             // here: nothing failed.
@@ -2146,9 +2247,21 @@ impl Engine {
                 }
             }
         };
+        if let Some(batch) = end
+            .batches
+            .last()
+            .filter(|batch| batch["code"] == "app_closed")
+        {
+            if let Some(harness) = batch["own_app_setup"].as_str() {
+                self.closed_apps_waiting
+                    .lock()
+                    .expect("closed app waits")
+                    .insert(harness.to_owned());
+            }
+        }
         // After the settling, because what kept the store busy then would have
         // stopped this as well.
-        if end.panicked || end.outcome == "failed" {
+        if !self.project_only && (end.panicked || end.outcome == "failed") {
             self.free_keeper(db, &due.owner);
         }
         self.unlock_owner(db, &due.owner);
@@ -2177,8 +2290,13 @@ impl Engine {
         kind: &str,
         now: i64,
     ) -> Result<RunNowSlot, RunNowRefused> {
-        if !self.start(db, now) {
+        if !self.project_only && !self.start(db, now) {
             return Err(RunNowRefused::Recovering);
+        }
+        if !self.can_read_chat_sources(kind) {
+            return Err(RunNowRefused::Evidence(
+                "The chats this task can read could not be verified.".into(),
+            ));
         }
         // The admission a scheduled run takes: a project whose memory pack
         // was refused runs no nightly task. Such a project is also forgotten
@@ -2211,6 +2329,9 @@ impl Engine {
             .flatten()
             .find(|task| task["kind"].as_str() == Some(kind))
             .ok_or(RunNowRefused::NotDeclared)?;
+        if self.project_only && !self.declarations(&profile).contains(&declaration) {
+            return Err(RunNowRefused::NotDeclared);
+        }
         if !declaration["enabled"].as_bool().unwrap_or(true) {
             return Err(RunNowRefused::Disabled);
         }
@@ -2218,19 +2339,53 @@ impl Engine {
         let owner = OwnerKey::project(project);
         let slot = db
             .with_connection(|conn| {
-                let Some(due) = store::schedule_of(conn, &owner, task)?
-                    .filter(|due| !due.schedule.trim().is_empty())
-                else {
-                    return Ok::<_, rusqlite::Error>(None);
+                let due = match store::schedule_of(conn, &owner, task)? {
+                    Some(due) if !due.schedule.trim().is_empty() => due,
+                    _ if self.project_only && !personal::has_schedules(conn, &owner)? => {
+                        let seed = self
+                            .personal_seed(&profile, &settings)
+                            .expect("personal project");
+                        let Some((_, schedule)) = seed
+                            .definitions
+                            .iter()
+                            .find(|(id, schedule)| id == task && !schedule.trim().is_empty())
+                        else {
+                            return Ok(None);
+                        };
+                        let due = store::Due {
+                            owner: owner.clone(),
+                            task: task.to_owned(),
+                            schedule: schedule.clone(),
+                            next_due_at: super::cron::next_due(schedule, now).unwrap_or_default(),
+                            failures: 0,
+                            watermark: None,
+                        };
+                        return Ok(Some(RunNowSlot {
+                            due,
+                            retry: None,
+                            seed: Some(seed),
+                        }));
+                    }
+                    _ => return Ok::<_, rusqlite::Error>(None),
                 };
-                let retry = restart::pending_retry(conn, &due, kind)?;
-                Ok(Some(RunNowSlot { due, retry }))
+                let retry = if self.project_only {
+                    None
+                } else {
+                    restart::pending_retry(conn, &due, kind)?
+                };
+                Ok(Some(RunNowSlot {
+                    due,
+                    retry,
+                    seed: None,
+                }))
             })
             .map_err(|error| RunNowRefused::Store(error.to_string()))?
             .ok_or(RunNowRefused::NotScheduled)?;
-        self.task_roots(project, kind, &root)
-            .and_then(|roots| roots.check_evidence(declaration))
-            .map_err(|why| RunNowRefused::Evidence(why.technical))?;
+        if !self.project_only {
+            self.task_roots(project, kind, &root)
+                .and_then(|roots| roots.check_evidence(declaration))
+                .map_err(|why| RunNowRefused::Evidence(why.technical))?;
+        }
         let held = db
             .with_connection(|conn| store::lock_holder(conn, &owner, now))
             .map_err(|error| RunNowRefused::Store(error.to_string()))?;
@@ -2261,8 +2416,15 @@ impl Engine {
         approved: Option<&RunNowSlot>,
     ) -> Result<(String, i64), RunNowRefused> {
         let now = now_ms();
-        let RunNowSlot { due, retry } = self.run_now_check(db, project, kind, now)?;
-        if approved.is_some_and(|approved| approved.retry != retry) {
+        if self.project_only && !self.start(db, now) {
+            return Err(RunNowRefused::Recovering);
+        }
+        let RunNowSlot {
+            mut due,
+            retry,
+            seed,
+        } = self.run_now_check(db, project, kind, now)?;
+        if approved.is_some_and(|approved| approved.retry != retry || approved.seed != seed) {
             return Err(RunNowRefused::SlotChanged);
         }
         let (root, profile) = self
@@ -2284,7 +2446,8 @@ impl Engine {
         if !self.claim(std::slice::from_ref(&due.owner), &due.task) {
             return Err(RunNowRefused::Locked);
         }
-        let release = |engine: &Self| engine.release(std::slice::from_ref(&due.owner));
+        let claimed = due.owner.clone();
+        let release = |engine: &Self| engine.release(std::slice::from_ref(&claimed));
         match db.with_connection(|conn| {
             store::lock(
                 conn,
@@ -2312,16 +2475,60 @@ impl Engine {
             release(self);
             return Err(RunNowRefused::NotSeen);
         }
+        if let Some(seed) = seed {
+            let seeded = db.with_connection(|conn| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                if personal::has_schedules(&tx, &due.owner)? {
+                    return Ok(None);
+                }
+                Self::seed_definitions(&tx, &due.owner, &seed.definitions, now)?;
+                let slot = store::schedule_of(&tx, &due.owner, &due.task)?;
+                tx.commit()?;
+                Ok::<_, rusqlite::Error>(slot)
+            });
+            match seeded {
+                Ok(Some(slot)) => due = slot,
+                failed => {
+                    self.unlock_owner(db, &due.owner);
+                    release(self);
+                    return Err(match failed {
+                        Err(error) => RunNowRefused::Store(error.to_string()),
+                        _ => RunNowRefused::SlotChanged,
+                    });
+                }
+            }
+        }
         let run = db.with_connection(|conn| {
-            let run_id = restart::start_manual(
-                conn,
-                &due,
-                kind,
-                &profile.name,
-                now_ms(),
-                (&self.holder, self.pid),
-                retry,
-            )?;
+            let run_id = if self.project_only {
+                restart::start_own_app(
+                    conn,
+                    &due,
+                    kind,
+                    &profile.name,
+                    now_ms(),
+                    (&self.holder, self.pid),
+                )?
+            } else {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let may_run = restart::reconcile_own_app(&tx, &due, now_ms())?;
+                tx.commit()?;
+                if !may_run {
+                    return Ok(None);
+                }
+                restart::start_manual(
+                    conn,
+                    &due,
+                    kind,
+                    &profile.name,
+                    now_ms(),
+                    (&self.holder, self.pid),
+                    retry,
+                )?
+            };
             // As for a scheduled run: before the run reads anything, which
             // chats a retire had already closed, so its write gate can tell
             // one closed while it ran.
@@ -2370,7 +2577,12 @@ impl Engine {
                     .await
                     .ok()
                     .flatten();
-                match roots.reader(&*client, &kind, &declaration).await {
+                let reader = if client.own_app_harness().is_some() {
+                    Ok(None)
+                } else {
+                    roots.reader(&*client, &kind, &declaration).await
+                };
+                match reader {
                     Ok(reader) => {
                         match engine.take_leases(std::slice::from_ref(&due.owner)).await {
                             Ok(leases) => {
@@ -2406,6 +2618,9 @@ impl Engine {
                 }
             })
             .await;
+            if let Some(chat) = client.own_app_deleted_chat() {
+                engine.record_app_deletion(&db, chat);
+            }
             engine
                 .finish_due(&db, &due, Some(run_id), &end, now < due.next_due_at)
                 .await;
@@ -2489,13 +2704,7 @@ impl Engine {
             end.skip(reason);
             return end;
         }
-        let embedding = match (&owner, &self.embedding) {
-            (Owner::Project { root, id }, Some(source)) => source(root).map(|mut provider| {
-                provider.set_spend_project(Some(id));
-                provider
-            }),
-            _ => None,
-        };
+        let embedding = self.run_embedding(&owner);
         // Asked once per run, and not again within it whatever core answers:
         // a run without the guidance still curates.
         let guidance = if task.reads_guidance() {
@@ -2536,6 +2745,14 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|enabled| enabled(root, &due.owner.owner_id));
         let visibility_generation = crate::memory_profile::visibility::generation();
+        let deletion_fence = match nightly_deletion_fence(db, &due.owner) {
+            Ok(fence) => fence,
+            Err(error) => {
+                end.outcome = "failed".into();
+                end.error = Some(format!("reading nightly deletion generations: {error}"));
+                return end;
+            }
+        };
         let planned = if mural_off {
             end.error = Some("mural is not enabled".into());
             Ok(RunPlan::default())
@@ -2562,6 +2779,7 @@ impl Engine {
                             leases,
                             write,
                             task.planning_write_failure_class(),
+                            &deletion_fence,
                         )
                         .await
                     {
@@ -2583,14 +2801,12 @@ impl Engine {
                 };
                 written.and_then(|()| {
                     if !mural_off {
-                        batches.extend(task.plan_after_write(&context).map_err(|reason| {
-                            PlanningStop::Other("failed", Some("input"), reason)
-                        })?);
+                        batches.extend(task.plan_after_write(&context).map_err(evidence_stop)?);
                     }
                     Ok(batches)
                 })
             }
-            Err(reason) => Err(PlanningStop::Other("failed", Some("input"), reason)),
+            Err(reason) => Err(evidence_stop(reason)),
         };
         match batches {
             Ok(batches) if batches.is_empty() => {
@@ -2619,6 +2835,7 @@ impl Engine {
                     batches,
                     leases,
                     progress,
+                    &deletion_fence,
                     &mut end,
                 )
                 .await
@@ -2633,7 +2850,20 @@ impl Engine {
         // A run that did nothing says why; those texts are this program's own.
         // A failure's text can hold more and is logged where it happens.
         let nothing_done = match end.outcome.as_str() {
-            "nothing_to_do" | "skipped" => end.recorded_error().unwrap_or_default(),
+            "nothing_to_do" | "skipped" => end.recorded_error().unwrap_or_else(|| {
+                if end.batches.is_empty() {
+                    "".into()
+                } else {
+                    "the answers held nothing to save".into()
+                }
+            }),
+            // The code before the colon; the rest can be another program's text.
+            "waiting" => end
+                .error
+                .as_deref()
+                .and_then(|reason| reason.split(':').next())
+                .unwrap_or_default()
+                .into(),
             _ => Default::default(),
         };
         tracing::info!(
@@ -2694,6 +2924,7 @@ impl Engine {
         mut batches: Vec<Box<dyn Batch>>,
         leases: &[Lease],
         progress: &RootProgress,
+        deletion_fence: &mc_db::side_chats::Fence,
         end: &mut RunEnd,
     ) {
         // The pack that built these inputs may no longer be the one checked
@@ -2769,6 +3000,13 @@ impl Engine {
         let mut order: Vec<(usize, bool)> = (0..batches.len()).map(|at| (at, false)).collect();
         let mut next = 0;
         while let Some(&(at, again)) = order.get(next) {
+            if !db
+                .with_connection(|conn| deletion_fence.permits(conn, false))
+                .unwrap_or(false)
+            {
+                end.skip(input_deleted());
+                return;
+            }
             let index = next;
             next += 1;
             let batch = &batches[at];
@@ -2827,6 +3065,18 @@ impl Engine {
                 }
             };
             let dispatch = SendAuthority::new(authorize.clone(), leases, &gens, self.clock.clone());
+            if self.project_only
+                && !matches!(
+                    db.with_connection(|conn| {
+                        restart::before_own_app_question(conn, run_id, &self.holder)
+                    }),
+                    Ok(true)
+                )
+            {
+                end.outcome = "lock_lost".into();
+                end.error = Some("The app question could not be recorded before sending.".into());
+                return;
+            }
             let job = TaskRun {
                 demand,
                 run_id: &format!("{name}.{}", progress.batches + index),
@@ -2836,6 +3086,7 @@ impl Engine {
                 attribution: Some(crate::attribution::Attribution {
                     db,
                     purpose: &purpose,
+                    deletion_fence: Some(deletion_fence),
                 }),
             };
             // A panic is a failure of this batch's own, like a request the
@@ -3000,7 +3251,16 @@ impl Engine {
                 run_id,
                 gens: &gens,
                 window: &window,
+                deletion_fence: Some((deletion_fence, independent_memory_writes(demand.kind))),
             };
+            if result.is_err()
+                && !db
+                    .with_connection(|conn| deletion_fence.permits(conn, false))
+                    .unwrap_or(false)
+            {
+                end.skip(input_deleted());
+                return;
+            }
             let write_panicked = std::sync::atomic::AtomicBool::new(false);
             let write = |reply: Option<&TaskReply>| {
                 // The transaction of a write that panics rolls back.
@@ -3050,6 +3310,7 @@ impl Engine {
                 Err(TaskError::AccountWait {
                     wait,
                     usage,
+                    prior_failure,
                     pre_admission_no_model,
                 }) => {
                     end.pre_admission_route_wait = pre_admission_no_model;
@@ -3075,6 +3336,10 @@ impl Engine {
                             _ => wait.code.clone(),
                         }
                     });
+                    if let (Some(error), Some(prior)) = (&mut end.error, prior_failure) {
+                        use std::fmt::Write as _;
+                        let _ = write!(error, "; earlier attempt failed: {prior}");
+                    }
                     let (input, output) = record_usage(end, usage.as_deref());
                     let wait_until = if placement_hold {
                         crate::summary::placement::next_schedule_wait_ms(
@@ -3094,7 +3359,9 @@ impl Engine {
                             batch["own_app_setup"] = json!(app);
                         }
                     }
-                    if wait.own_app_unavailable() {
+                    if wait.own_app_unavailable()
+                        || (wait.own_app_setup().is_some() && !wait.own_app_lasting())
+                    {
                         if let Some(batch) = end.batches.last_mut() {
                             batch["own_app_wait_until"] = json!(wait.until_ms);
                         }
@@ -3119,6 +3386,7 @@ impl Engine {
                     let (input, output) = record_usage(end, usage.as_ref());
                     end.batches
                         .push(json!({"input_tokens": input, "output_tokens": output}));
+                    end.outcome = "cancelled".into();
                     return;
                 }
                 Err(TaskError::PackChanged(usage)) => {
@@ -3394,6 +3662,38 @@ struct Gate<'a> {
     run_id: i64,
     gens: &'a [(String, i64)],
     window: &'a (dyn Fn() -> Result<(), String> + Sync),
+    deletion_fence: Option<(&'a mc_db::side_chats::Fence, bool)>,
+}
+
+fn nightly_deletion_fence(
+    db: &ContextDb,
+    owner: &OwnerKey,
+) -> rusqlite::Result<mc_db::side_chats::Fence> {
+    use mc_db::side_chats::{Fence, Scope};
+    let mut scopes = vec![Scope::MemoryOwner {
+        level: &owner.level,
+        id: &owner.owner_id,
+    }];
+    if owner.level == "project" {
+        scopes.extend([
+            Scope::Project(&owner.owner_id),
+            Scope::ProjectNightly(&owner.owner_id),
+        ]);
+    }
+    db.with_connection(|conn| Fence::capture(conn, &scopes))
+}
+
+fn input_deleted() -> SkipReason {
+    SkipReason::new(
+        SkipKind::InputDeleted,
+        "a deletion invalidated the run's input",
+    )
+}
+
+fn independent_memory_writes(kind: &str) -> bool {
+    // These tasks apply only to the same live revision of each input memory;
+    // they do not merge or republish text from other memories in the batch.
+    matches!(kind, tasks::map_memories::KIND | tasks::classify::KIND)
 }
 
 type RefusedSlots = std::collections::BTreeMap<(String, String), (SkipReason, Vec<store::Due>)>;
@@ -3401,6 +3701,14 @@ type RefusedSlots = std::collections::BTreeMap<(String, String), (SkipReason, Ve
 enum PlanningStop {
     Skipped(SkipReason),
     Other(&'static str, Option<&'static str>, String),
+}
+
+fn evidence_stop(reason: String) -> PlanningStop {
+    if super::chat_filter::failure(&reason) {
+        PlanningStop::Other("waiting", None, reason)
+    } else {
+        PlanningStop::Other("failed", Some("input"), reason)
+    }
 }
 
 /// How a write the gate was asked for ended. Every outcome but `Written`
@@ -3517,6 +3825,7 @@ fn write_locked<T>(
 pub struct RunNowSlot {
     pub due: store::Due,
     pub retry: Option<i64>,
+    pub seed: Option<ScheduleSeed>,
 }
 
 enum DueStart {

@@ -263,7 +263,8 @@ async fn read_scope<C: RunnerClient + Router + Send + Sync + 'static>(
         }
         let read = inner.pack_follow.read();
         let from = keys.first().expect("a live session");
-        match memory_context::read_project(inner.client.as_ref(), from, &folder).await {
+        let personal = keys.iter().any(|key| module.personal_setup(key));
+        match memory_context::read_project(inner.client.as_ref(), from, &folder, personal).await {
             ContextAnswer::Answer(reply) if matches!(scope, Scope::Project(project) if reply.project_id.as_ref() == Some(project)) =>
             {
                 matched = Some((read, reply));
@@ -371,6 +372,9 @@ pub(super) fn load_saved<C: RunnerClient + Send + Sync + 'static>(
     agent: Option<&str>,
     session: &mut Session,
 ) {
+    if session.personal() {
+        return;
+    }
     let saved = inner
         .store
         .as_ref()
@@ -414,8 +418,12 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     worker: &tokio::sync::mpsc::WeakUnboundedSender<Job>,
 ) {
     let at_setup = setup.is_some();
+    let personal = route.personal();
+    if personal && (!session.personal() || session.memory_context_agent().is_some()) {
+        session.forget_memory_context();
+    }
     let first = session.memory_context_unread();
-    if !session.has_memory_context() {
+    if !session.has_memory_context() && !personal {
         load_saved(inner, route.agent_id.as_deref(), session);
     }
     let first_read = first
@@ -459,10 +467,8 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
     // belongs to, so its first memory call after a restart asks as a Setup
     // would; without the answer the call would be refused.
     let summarizer = setup.map_or_else(|| session.features().summarizer, |it| it.summarizer);
-    let fleet_agent = route
-        .agent_id
-        .as_deref()
-        .filter(|_| stamped.is_none() && summarizer);
+    let route_agent = route.agent_id.as_deref().filter(|_| !personal);
+    let fleet_agent = route_agent.filter(|_| stamped.is_none() && summarizer);
     if folder.is_none() && !at_setup && fleet_agent.is_none() {
         return;
     }
@@ -477,7 +483,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
             .insert(route.session.clone());
     }
     let read = inner.pack_follow.read();
-    let lookup_agent = route.agent_id.as_deref().filter(|agent| {
+    let lookup_agent = route_agent.filter(|agent| {
         session.memory_context_agent() != Some(*agent)
             || session
                 .current_memory_context()
@@ -487,8 +493,13 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         async {
             match folder.as_deref() {
                 Some(folder) => {
-                    memory_context::read_project(inner.client.as_ref(), &route.session, folder)
-                        .await
+                    memory_context::read_project(
+                        inner.client.as_ref(),
+                        &route.session,
+                        folder,
+                        personal,
+                    )
+                    .await
                 }
                 None => ContextAnswer::NotAnswering,
             }
@@ -565,7 +576,7 @@ pub(super) async fn ensure<C: RunnerClient + Send + Sync + 'static>(
         if lookup_agent.is_some() {
             session.note_memory_context_agent(lookup_agent);
         }
-        session.apply_project_context(read, outcome, stamped);
+        session.apply_project_context(read, outcome, stamped.filter(|_| !personal));
     };
     if let Some(load) = load {
         match start_load(inner, load, &context).await {
@@ -640,7 +651,7 @@ pub(super) async fn of_stored_chat<C: RunnerClient + Send + Sync + 'static>(
         return Ok(Some(context));
     }
     // No chat has used this pack since the module started: load it now.
-    let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root).await;
+    let answer = memory_context::read_project(inner.client.as_ref(), chat, &own.root, false).await;
     let (fresh, load) = project::prepare(answer, Some(&own.id));
     let loaded = match load {
         Some(load) => match start_load(inner, load, &fresh).await {
@@ -676,9 +687,11 @@ pub(super) async fn nightly<C: RunnerClient + Send + Sync + 'static>(
     inner: &Inner<C>,
     project_id: &str,
     folder: &str,
+    personal: bool,
 ) -> Nightly {
     let identity = SessionRef::new("magic-context", "magic-context", "dreamer-project-pack");
-    let answer = memory_context::read_project(inner.client.as_ref(), &identity, folder).await;
+    let answer =
+        memory_context::read_project(inner.client.as_ref(), &identity, folder, personal).await;
     match &answer {
         ContextAnswer::Answer(reply) if reply.project_id.as_deref() == Some(project_id) => {}
         ContextAnswer::Answer(_) => return Nightly::WrongProject,
