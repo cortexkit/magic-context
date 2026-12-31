@@ -32,6 +32,90 @@ const DONE: Stage = Stage::Done(OldStream {
 });
 
 #[test]
+fn a_kept_memory_with_an_unsent_edit_keeps_its_link_to_an_unknown_memory() {
+    use mc_db::shared_store::{SqliteStore, TableProjection};
+    use mc_share::{
+        store::{Credit, Store, Update},
+        Change, Content, Entropy,
+    };
+
+    let f = Fixture::new();
+    let undo = db(&f.undo);
+    memory(
+        &undo,
+        1,
+        ("global", "global"),
+        "Kept only from the undo store",
+        2,
+    );
+    undo.execute_batch(
+        "UPDATE memories SET global_id = 'link-source' WHERE id = 1;
+        DELETE FROM replica_outbox;",
+    )
+    .unwrap();
+    drop(undo);
+    set_stage(&f.undo, DONE);
+    set_stage(&f.backup, DONE);
+
+    let undo = Arc::new(ContextDb::open(&f.undo.join("mc.db")).unwrap());
+    let original = mc_db::shared_changes::test_support::shared_versions(&undo)
+        .into_iter()
+        .next()
+        .unwrap();
+    let Content::Body { fields } = original.content() else {
+        panic!("expected a memory body");
+    };
+    let mut fields = fields.clone();
+    fields.insert("overrides_memory_id".into(), "link-target".into());
+    let rank = original
+        .rank()
+        .advance(
+            Change::Agent,
+            1_798_000_000_000,
+            Entropy {
+                actor: 1,
+                last: 2,
+                tie: 3,
+            },
+        )
+        .unwrap();
+    let arrival = original.edit_body(rank, fields).unwrap();
+    SqliteStore::new(undo.clone())
+        .with_winner_hook(TableProjection::new("restoring-computer".into()))
+        .apply(Update::Merge {
+            source: Some(Credit::Message(1)),
+            versions: vec![arrival],
+            carried: vec![],
+        })
+        .unwrap();
+    undo.with_connection(|conn| {
+        let target = conn.query_row(
+            "SELECT target_global_id FROM replica_pending_links WHERE field = 'overrides_memory_id'",
+            [], |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(target, "link-target");
+        conn.execute("UPDATE memories SET importance = 55, revision = revision + 65536", [])
+            .unwrap();
+    });
+    drop(undo);
+
+    let (restored, _) = f.finish();
+    let restored = Arc::new(restored);
+    SqliteStore::new(restored.clone())
+        .settle_local(200)
+        .unwrap();
+    let body = mc_db::shared_changes::test_support::shared_versions(&restored)
+        .into_iter()
+        .find(|version| version.id() == "link-source")
+        .unwrap();
+    let Content::Body { fields } = body.content() else {
+        panic!("expected the edited memory body");
+    };
+    assert_eq!(fields["importance"], 55);
+    assert_eq!(fields["overrides_memory_id"], "link-target");
+}
+
+#[test]
 fn keeps_sharing_rows_for_every_pair_of_stages() {
     for backup in [Stage::Legacy, Stage::Converting, DONE] {
         for kept in [Stage::Legacy, Stage::Converting, DONE] {

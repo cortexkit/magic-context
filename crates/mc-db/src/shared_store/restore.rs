@@ -3,7 +3,10 @@
 use mc_share::store::Row;
 use rusqlite::{params, Connection, Transaction};
 
-use crate::context_migrations::replica_schema::Table;
+use crate::{
+    context_migrations::replica_schema::Table,
+    replica_projection::{local_memory, pend, write_pending_link},
+};
 
 use super::{change_over, display, records, TableProjection, WinnerHook};
 
@@ -27,6 +30,9 @@ pub fn carry(
     next_seq: u64,
     has_versions: bool,
 ) -> rusqlite::Result<()> {
+    if let Some(local) = local {
+        carry_waiting_links(tx, id, local)?;
+    }
     if !has_versions {
         return change_over::convert_kept(tx, undo, id, next_seq);
     }
@@ -81,6 +87,39 @@ pub fn carry(
             hook.finish(tx)?;
         }
     }
+    Ok(())
+}
+
+/// The memory's next version is built from the tables. If they lacked the
+/// links whose target isn't here yet, it would remove them on every computer.
+fn carry_waiting_links(tx: &Transaction<'_>, id: &str, local: i64) -> rusqlite::Result<()> {
+    let links = tx
+        .prepare_cached(
+            "SELECT p.field, p.target_global_id, p.detail
+               FROM import_source.replica_pending_links p
+               JOIN import_source.memories m ON m.id = p.local_id
+              WHERE p.kind = 'memory' AND m.global_id = ?1",
+        )?
+        .query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    // The backup can hold a target that was missing before the restore.
+    tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;
+    for (field, target, detail) in links {
+        match local_memory(tx, &target)? {
+            Some(target) => write_pending_link(tx, local, target, &field, detail.as_deref())?,
+            None => pend(tx, local, &field, &target, detail.as_deref())?,
+        }
+    }
+    tx.execute("DELETE FROM replica_applying", [])?;
     Ok(())
 }
 
