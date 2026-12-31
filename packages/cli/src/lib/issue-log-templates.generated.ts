@@ -679,6 +679,7 @@ const TEMPLATE_DATA = [
 "ck-mc: prepare for an agent-data cut was refused; sessions are unfrozen and the jobs held for them run now",
 "ck-mc: retire: the session store could not be read before a decision; the chat is decided at a later check",
 "ck-mc: session: a refused request does not fit after its ride either; checking whether a summary can start",
+"ck-mc: session: the person's settings changed who compacts this chat; asking the runner to set it up again",
 "historian deferred: exact ordinals not ready (ordinal warm-up still running); a later pass starts it again",
 "prefix trim: boundary \x01; pass=priced; no in-pass trim applied (boundary absent from immutable source order)",
 "[shadow] skipped duplicate \x01 batch for \x01; the same content was submitted within the one-hour provider budget",

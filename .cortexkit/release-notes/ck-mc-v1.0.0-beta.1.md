@@ -18,7 +18,7 @@ For your own OpenCode and Pi, which stay as they are until CortexKit's Setup off
 
 - **A small model of your own can write the summaries.** An answer that is right but in a simpler form counts now.
 - **A failed summary is tried again,** after 15 minutes and then less and less often. Until now it could wait for ever when only one model was available. The side panel says so.
-- **A project's own settings file counts there,** as with the old plugin: memory or Magic Context switched off, or a higher threshold.
+- **A project's own settings file counts there,** as with the old plugin: memory or Magic Context switched off, or a higher threshold. A chat that already exists follows with its next message.
 - **A move that can't start yet leaves no chat behind.** It says why, and goes on where it stopped.
 
 ## The change-over
