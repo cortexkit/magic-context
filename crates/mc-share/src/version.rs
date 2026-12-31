@@ -19,6 +19,9 @@ pub enum Content {
     /// Full replicated columns and links, including unresolved target ids.
     Body {
         /// The row adapter owns the field names. The core relays all of them.
+        /// A writer names every field it knows, empty ones as null. A reader
+        /// keeps what it has for a field that is left out, so computers that
+        /// knew different earlier versions would show different rows.
         #[serde(flatten)]
         fields: Map<String, Value>,
     },

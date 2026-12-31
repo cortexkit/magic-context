@@ -26,6 +26,11 @@ pub const MESSAGE_ROWS: usize = 64;
 /// Preferred size for a part before falling back to one large record.
 pub const TARGET_PART: usize = 90_000;
 /// Version of the section layout and the meaning of its required fields.
+///
+/// Raise it for every new kind of content, too. A reader of the same format
+/// takes an unknown kind for damage: it drops the whole message with the other
+/// rows in it, and tells the other computers it needn't be kept. Under a higher
+/// number it carries the message unopened until it is updated.
 pub const FORMAT: u16 = 1;
 /// Maximum provider overhead. Even an incompressible, maximum-size mailbox
 /// envelope still fits in a part after base64 and another seal of this size.
