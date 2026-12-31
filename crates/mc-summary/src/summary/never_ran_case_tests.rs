@@ -1155,17 +1155,23 @@ mod vault_wait {
     }
 }
 
-/// Every answer that Model Runner recorded after a restore and after its undo
-/// (`testdata/broca-restore-outcomes-v1`), taken as the answer to a request of
+/// Every answer that Model Runner recorded after a restore, after its undo and
+/// after a second restore of the same backup
+/// (`testdata/broca-restore-outcomes-v2`), taken as the answer to a request of
 /// ours: none of them leads to the same work being sent a second time, and none
 /// counts as proof that nothing ran.
 #[tokio::test(start_paused = true)]
 async fn no_answer_recorded_after_a_restore_or_its_undo_sends_the_work_again() {
-    const OUTCOMES: &str = include_str!("../../testdata/broca-restore-outcomes-v1/outcomes.json");
-    let steps: serde_json::Map<String, serde_json::Value> = serde_json::from_str(OUTCOMES).unwrap();
+    type Steps = serde_json::Map<String, serde_json::Value>;
+    let recorded_steps = [
+        include_str!("../../testdata/broca-restore-outcomes-v2/once/outcomes.json"),
+        include_str!("../../testdata/broca-restore-outcomes-v2/again/outcomes.json"),
+    ]
+    .map(|text| serde_json::from_str::<Steps>(text).unwrap());
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    for row in steps
-        .values()
+    for row in recorded_steps
+        .iter()
+        .flat_map(Steps::values)
         .flat_map(|chats| chats.as_object().unwrap().values())
         .flat_map(|rows| rows.as_array().unwrap())
         .filter(|row| row["caller"] == "owner")
@@ -1223,8 +1229,8 @@ async fn no_answer_recorded_after_a_restore_or_its_undo_sends_the_work_again() {
         }
     }
     let count = |answer: &str| seen.get(answer).copied().unwrap_or_default();
-    assert_eq!(count("session.send_status finished"), 26, "{seen:?}");
-    assert_eq!(count("session.send outcome_unknown"), 28, "{seen:?}");
-    assert_eq!(count("run.result interrupted"), 6, "{seen:?}");
-    assert_eq!(count("run.result unknown_run"), 28, "{seen:?}");
+    assert_eq!(count("session.send_status finished"), 74, "{seen:?}");
+    assert_eq!(count("session.send outcome_unknown"), 84, "{seen:?}");
+    assert_eq!(count("run.result interrupted"), 18, "{seen:?}");
+    assert_eq!(count("run.result unknown_run"), 70, "{seen:?}");
 }
