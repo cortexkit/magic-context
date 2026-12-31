@@ -31,8 +31,8 @@ pub(crate) enum Reset {
 /// the main file once SQLite checkpoints the affected pages; an open reader can
 /// delay that. This is not a condition for completing the logical removal.
 pub(crate) fn reset_erased_context(path: &std::path::Path) {
-    if let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-    {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if let Ok(conn) = crate::sqlite_checkpoint::open_context(path, flags) {
         if conn.busy_timeout(Duration::ZERO).is_ok() {
             let _ = try_reset(&conn);
         }
