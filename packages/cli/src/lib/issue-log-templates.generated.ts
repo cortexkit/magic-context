@@ -2697,6 +2697,7 @@ const TEMPLATE_DATA = [
 "ck-mc: dreamer: skipped a project task in a workspace",
 "ck-mc: history stretch check could not read its input",
 "ck-mc: memory pack: install acknowledgement was stale",
+"ck-mc: released side chats that may hold deleted text",
 "ck-mc: replica: acknowledging a stream message failed",
 "ck-mc: session: reading summaries for the apps failed",
 "ck-mc: session: saving the reminder identifier failed",
