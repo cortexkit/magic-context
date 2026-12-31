@@ -630,16 +630,18 @@ fn project_removal_hides_only_listed_copies_and_an_edit_can_share_the_body_again
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])
             .unwrap();
-        note_removal(
-            &tx,
-            &MEMORIES,
-            local,
-            &["a".into(), "c".into()],
-            &"a".repeat(32),
-        )
-        .unwrap();
+        crate::shared_store::hide_target(&tx, local, "m").unwrap();
         memory_writes::person::purge_replica_tombstone(&tx, local).unwrap();
         tx.execute("DELETE FROM replica_applying", []).unwrap();
+        crate::shared_store::overwriting(&tx, || {
+            crate::shared_store::erase_reviewed(
+                &tx,
+                "m",
+                &"a".repeat(32),
+                &["a".into(), "c".into()],
+            )
+        })
+        .unwrap();
         tx.commit().unwrap();
     });
     let removal = a.winner("m");

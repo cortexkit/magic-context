@@ -32,6 +32,7 @@ use super::super::{
 use super::*;
 
 mod nats_test;
+mod peer_erasure;
 use crate::{
     context_db::ContextDb,
     replica::{
@@ -140,6 +141,8 @@ struct Network {
     hang: AtomicBool,
     fail_next: AtomicBool,
     failed_at: Mutex<Option<Instant>>,
+    refuse_publish: Mutex<Option<Vec<u8>>>,
+    refused_publish: Mutex<Option<Vec<u8>>>,
 }
 
 impl Network {
@@ -156,6 +159,8 @@ impl Network {
             hang: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
             failed_at: Mutex::default(),
+            refuse_publish: Mutex::default(),
+            refused_publish: Mutex::default(),
         })
     }
 
@@ -223,6 +228,18 @@ impl Session for FakeSession {
     ) -> Result<Published, Unavailable> {
         self.0.before_request().await?;
         self.0.publishes.fetch_add(1, SeqCst);
+        let deletion = self.0.refuse_publish.lock().unwrap().take();
+        if let Some(deletion) = deletion {
+            *self.0.refused_publish.lock().unwrap() = Some(bytes.to_vec());
+            self.0
+                .data
+                .lock()
+                .await
+                .publish("peer", "peer-delete", &deletion)
+                .await?;
+            self.0.arrivals.send_modify(|value| *value += 1);
+            return Ok(Published::Conflict);
+        }
         let result = self.0.data.lock().await.publish(box_id, id, bytes).await;
         self.0.arrivals.send_modify(|value| *value += 1);
         result

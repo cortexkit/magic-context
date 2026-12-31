@@ -72,15 +72,6 @@ pub fn mailbox_position(conn: &Connection) -> rusqlite::Result<u64> {
 /// under the same id. A newer winner means no work remains for this removal.
 pub fn removal_pending(conn: &Connection, id: &str, removal: &str) -> rusqlite::Result<bool> {
     let row = records::get_row(conn, id)?;
-    if conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM shared_changes WHERE global_id = ?1
-          AND change = 'remove' AND json_extract(computers, '$.removal_id') = ?2)",
-        )?
-        .query_row(params![id, removal], |r| r.get::<_, bool>(0))?
-    {
-        return Ok(true);
-    }
     Ok(row.winner().is_some_and(|version| {
         matches!(version.content(), mc_share::Content::Removed { extra, .. }
             if extra.get("removal_id").and_then(serde_json::Value::as_str) == Some(removal))

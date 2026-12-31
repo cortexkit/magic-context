@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{Connection, Transaction};
 
 use crate::context_migrations::replica_schema::{
     any_changed, row_role, shared_metadata, Child, Table, CAPTURING, CHILDREN, MEMORIES, NOW_MS,
@@ -164,32 +164,6 @@ pub fn commit_agent(tx: Transaction<'_>, named: bool) -> rusqlite::Result<()> {
         crate::replica_writer::unname_writer(&tx)?;
     }
     tx.commit()
-}
-
-/// A reviewed removal is scoped to its roster, unlike an ordinary DELETE.
-/// Record it before the caller purges with capture suppressed by `replica_applying`.
-pub fn note_removal(
-    tx: &Transaction<'_>,
-    table: &Table,
-    local_id: i64,
-    computers: &[String],
-    removal_id: &str,
-) -> rusqlite::Result<()> {
-    if installed(tx)? {
-        let computers =
-            serde_json::json!({"computers": computers, "removal_id": removal_id}).to_string();
-        let sql = format!("INSERT INTO shared_changes(global_id, row_kind, local_id, revision, change, computers, noted_at)
-            SELECT global_id, '{}', id, revision, 'remove', ?2, {NOW_MS} FROM {} WHERE id = ?1", table.kind, table.name);
-        tx.prepare_cached(&sql)?
-            .execute(params![local_id, computers])?;
-        if table.kind == MEMORIES.kind {
-            let global: String = tx
-                .prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?
-                .query_row([local_id], |r| r.get(0))?;
-            crate::shared_store::hide_target(tx, local_id, &global)?;
-        }
-    }
-    Ok(())
 }
 
 fn note(table: &Table, row: &str, change: &str, person: &str, from: &str) -> String {

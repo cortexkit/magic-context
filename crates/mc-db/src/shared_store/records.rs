@@ -1,7 +1,7 @@
 use mc_share::{
     store::{Credit, RememberedMessage, Row, State},
     wire::Carried,
-    Rank, Version,
+    Content, Rank, Version,
 };
 use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
 use rusqlite::{
@@ -160,7 +160,8 @@ pub(crate) fn write_row(
         change = change.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
         row.changed_at = change;
     }
-    conn.prepare_cached(
+    let write = || {
+        conn.prepare_cached(
         "INSERT INTO shared_rows(id, shared_rank, shared_body, credit_number, credit_file, private_rank, private_body, changed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET shared_rank = excluded.shared_rank, shared_body = excluded.shared_body,
@@ -171,7 +172,30 @@ pub(crate) fn write_row(
         id, shared.map(|rank| rank.to_sortable()), row.shared.as_ref().map(freeze).transpose()?,
         number, file, row.private.as_ref().map(|v| v.rank().to_sortable()),
         row.private.as_ref().map(freeze).transpose()?, ordered(row.changed_at),
-    ])?;
+    ])
+    };
+    // Both settling a local delete and merging a remote one can replace
+    // compressed text. A tombstone that does not replace a body needs no PRAGMA.
+    let erased = row
+        .winner()
+        .is_some_and(|winner| winner.content().is_deleted())
+        && [
+            (&before.shared, &row.shared),
+            (&before.private, &row.private),
+        ]
+        .into_iter()
+        .any(|(old, new)| {
+            old != new
+                && old
+                    .as_ref()
+                    .is_some_and(|version| matches!(version.content(), Content::Body { .. }))
+        });
+    if erased {
+        super::overwriting(conn, write)?;
+        super::erasure::invalidate_publication(conn)?;
+    } else {
+        write()?;
+    }
     Ok(change)
 }
 

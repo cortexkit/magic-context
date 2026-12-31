@@ -82,8 +82,9 @@ pub(super) fn finish_rows(
     }
     if !identities.is_empty() {
         let next = next_old_sequence(undo);
+        let has_versions = mc_db::shared_store::restore::has_versions(undo)?;
         for (id, local) in identities {
-            mc_db::shared_store::restore::carry(tx, undo, &id, Some(local), next)?;
+            mc_db::shared_store::restore::carry(tx, undo, &id, Some(local), next, has_versions)?;
         }
     }
     Ok(())
@@ -96,18 +97,23 @@ pub(super) struct ProjectCopy<'a> {
 }
 
 fn next_old_sequence(undo: &Connection) -> u64 {
-    undo.query_row(
-        "SELECT COALESCE((SELECT last_seq FROM shared_change_over),
-                    (SELECT stream_seq FROM replica_state WHERE id = 1), 0) + 1",
-        [],
-        |r| r.get::<_, u32>(0),
-    )
-    .map(u64::from)
-    .unwrap_or(0)
+    use rusqlite::OptionalExtension;
+    let converted = change_over::started(undo).ok() == Some(true);
+    let read = if converted {
+        "SELECT last_seq FROM shared_change_over WHERE singleton = 1"
+    } else {
+        "SELECT stream_seq FROM replica_state WHERE id = 1"
+    };
+    undo.query_row(read, [], |r| r.get::<_, u32>(0))
+        .optional()
+        .map(|seq| u64::from(seq.unwrap_or(0)) + 1)
+        .unwrap_or(0)
 }
 
 pub(super) fn pending_removals(tx: &Transaction<'_>, undo: &Connection) -> rusqlite::Result<()> {
-    if !matches!(change_over::stage(tx)?, Stage::Done(_)) {
+    if !matches!(change_over::stage(tx)?, Stage::Done(_))
+        || !mc_db::shared_store::restore::has_versions(undo)?
+    {
         return Ok(());
     }
     let ids = tx.prepare_cached("SELECT r.global_id, r.kind, r.deleted_at
@@ -116,7 +122,7 @@ pub(super) fn pending_removals(tx: &Transaction<'_>, undo: &Connection) -> rusql
           AND NOT EXISTS (SELECT 1 FROM import_source.memories WHERE global_id = r.global_id)
           AND NOT EXISTS (SELECT 1 FROM import_source.primers WHERE global_id = r.global_id)
           AND NOT EXISTS (SELECT 1 FROM import_source.memory_observations WHERE global_id = r.global_id)
-          AND (EXISTS (SELECT 1 FROM import_source.shared_changes WHERE global_id = r.global_id AND change IN ('delete', 'remove'))
+          AND (EXISTS (SELECT 1 FROM import_source.shared_changes WHERE global_id = r.global_id AND change = 'delete')
                OR (r.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM import_source.shared_rows WHERE id = r.global_id)))")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -126,7 +132,7 @@ pub(super) fn pending_removals(tx: &Transaction<'_>, undo: &Connection) -> rusql
             "INSERT INTO main.replica_ids(global_id, kind, deleted_at) VALUES (?1, ?2, ?3)",
         )?
         .execute(params![id, kind, deleted])?;
-        mc_db::shared_store::restore::carry(tx, undo, &id, None, next)?;
+        mc_db::shared_store::restore::carry(tx, undo, &id, None, next, true)?;
     }
     Ok(())
 }

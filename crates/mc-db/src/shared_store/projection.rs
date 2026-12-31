@@ -207,16 +207,24 @@ impl Batch {
             let Some(local) = local_row(tx, table, version.id())? else {
                 continue;
             };
-            self.owner(tx, table, local)?;
-            if table.kind == MEMORIES.kind {
-                self.facts.extend(fact_of(tx, local)?);
-                hide_target(tx, local, version.id())?;
-                memory_writes::person::purge_replica_tombstone(tx, local)?;
-                tx.prepare_cached("DELETE FROM replica_derived WHERE local_id = ?1")?
-                    .execute([local])?;
+            let mut purge = || -> rusqlite::Result<()> {
+                self.owner(tx, table, local)?;
+                if table.kind == MEMORIES.kind {
+                    self.facts.extend(fact_of(tx, local)?);
+                    hide_target(tx, local, version.id())?;
+                    memory_writes::person::purge_replica_tombstone(tx, local)?;
+                    tx.prepare_cached("DELETE FROM replica_derived WHERE local_id = ?1")?
+                        .execute([local])?;
+                } else {
+                    tx.prepare_cached(&format!("DELETE FROM {} WHERE id = ?1", table.name))?
+                        .execute([local])?;
+                }
+                Ok(())
+            };
+            if version.content().is_deleted() {
+                super::overwriting(tx, purge)?;
             } else {
-                tx.prepare_cached(&format!("DELETE FROM {} WHERE id = ?1", table.name))?
-                    .execute([local])?;
+                purge()?;
             }
             tx.prepare_cached(
                 "DELETE FROM replica_pending_links WHERE kind = ?1 AND local_id = ?2",

@@ -62,6 +62,83 @@ fn keeps_sharing_rows_for_every_pair_of_stages() {
 }
 
 #[test]
+fn a_real_126_undo_store_keeps_its_unsent_edit_in_a_converted_backup() {
+    let f = Fixture::new();
+    let undo = db(&f.undo);
+    memory(
+        &undo,
+        1,
+        ("global", "global"),
+        "Waiting edit from schema 126",
+        2,
+    );
+    undo.execute_batch("UPDATE memories SET global_id = 'legacy-kept' WHERE id = 1;
+        INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+            VALUES ('legacy-kept', 'memory', 1, 4, 3);
+        DELETE FROM replica_outbox;
+        INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor)
+            VALUES ('memory', 1, 'legacy-kept', 5, 4, 'update', 2, 'ck-mc');").unwrap();
+    drop(undo);
+    let old_path = f.undo.join("mc.db");
+    mc_db::context_db::rewind_127_for_tests(&old_path);
+    assert_eq!(
+        mc_db::context_db::live_schema_version(&db(&f.undo)).unwrap(),
+        126
+    );
+    assert!(!mc_db::shared_store::restore::has_versions(&db(&f.undo)).unwrap());
+    set_stage(&f.backup, DONE);
+
+    let (restored, _) = f.finish();
+    assert_eq!(
+        mc_db::context_db::live_schema_version(&db(&f.undo)).unwrap(),
+        126
+    );
+    assert_eq!(
+        mc_db::shared_changes::test_support::shared_versions(&restored).len(),
+        1
+    );
+    let assert_kept = |conn: &Connection| {
+        let (text, uncredited): (String, bool) = conn.query_row(
+            "SELECT content, credit_number IS NULL AND credit_file IS NULL
+             FROM memories JOIN shared_rows ON global_id = shared_rows.id WHERE global_id = 'legacy-kept'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(text, "Waiting edit from schema 126");
+        assert!(uncredited);
+    };
+    restored.with_connection(|conn| {
+        assert_kept(conn);
+
+        // Startup upgrades supported older sources on private copies. Also
+        // use the original file to exercise the path with no version tables.
+        let uri = crate::sqlite_checkpoint::immutable_uri(&old_path).unwrap();
+        let original = crate::sqlite_checkpoint::immutable(&old_path).unwrap();
+        conn.execute("ATTACH ?1 AS import_source", [uri]).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = tx
+            .query_row(
+                "SELECT id FROM memories WHERE global_id = 'legacy-kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        tx.execute("DELETE FROM shared_rows WHERE id = 'legacy-kept'", [])
+            .unwrap();
+        super::super::sharing::finish_rows(
+            &tx,
+            Some(&original),
+            &crate::context_migrations::replica_schema::MEMORIES,
+            std::iter::once(local),
+            2,
+        )
+        .unwrap();
+        assert_kept(&tx);
+        tx.rollback().unwrap();
+        conn.execute("DETACH import_source", []).unwrap();
+    });
+}
+
+#[test]
 fn kept_notes_leave_the_visible_edit_or_delete_in_place_until_settled() {
     use mc_db::shared_changes::test_support::TransitionHub;
 

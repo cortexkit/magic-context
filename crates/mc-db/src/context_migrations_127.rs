@@ -74,7 +74,6 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             run_id INTEGER,
             lease_created INTEGER,
             lease_number INTEGER,
-            computers TEXT,
             noted_at INTEGER NOT NULL
          );
           CREATE INDEX shared_changes_row ON shared_changes(global_id, sequence);

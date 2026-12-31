@@ -178,6 +178,94 @@ fn converted_permanent_erasure_overwrites_the_bodies_and_beats_a_later_ordinary_
 }
 
 #[test]
+fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
+    use crate::memory_writes::person::{purge_approved, ReviewedDelete};
+    use std::fmt::Write as _;
+
+    let f = Fixture::new();
+    let prefix = "Neither a conversion stop nor settling should keep this text.";
+    let mut text = prefix.to_owned();
+    let mut word = 42u64;
+    // Force overflow pages. Reusing the SQLite cell for a tombstone can
+    // overwrite part of a short blob even with secure deletion disabled.
+    for _ in 0..2048 {
+        word ^= word << 13;
+        word ^= word >> 7;
+        word ^= word << 17;
+        write!(text, " {word:016x}").unwrap();
+    }
+    f.settled(1, "old.first", &text);
+    f.settled(2, "old.second", "Unrelated next page");
+    f.sql("UPDATE memories SET level = 'project', owner_id = 'p' WHERE id = 1; DELETE FROM replica_outbox;");
+    f.begin();
+    while f.value::<i64>("SELECT count(*) FROM shared_rows") == 0 {
+        assert!(!convert(&f.db, 1).unwrap().finished);
+    }
+    assert_eq!(f.value::<String>("SELECT id FROM shared_rows"), "old.first");
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
+        tx.commit().unwrap();
+    });
+    f.complete();
+    assert!(matches!(
+        f.version("old.first").content(),
+        Content::Body { .. }
+    ));
+    let compressed: Vec<u8> = f.value(
+        "SELECT COALESCE(shared_body, private_body) FROM shared_rows WHERE id = 'old.first'",
+    );
+    f.sql("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA secure_delete=OFF;");
+    let before = std::fs::read(&f.db.path).unwrap();
+    let mut markers: Vec<&[u8]> = compressed
+        .chunks_exact(96)
+        .step_by(11)
+        .filter(|chunk| before.windows(chunk.len()).any(|raw| raw == *chunk))
+        .collect();
+    assert!(
+        markers.len() > 8,
+        "the compressed body spans multiple pages"
+    );
+    markers.push(prefix.as_bytes());
+    SqliteStore::new(f.db.clone()).settle_local(200).unwrap();
+    assert!(f.version("old.first").content().is_deleted());
+    assert_erased(&f, &markers);
+}
+
+#[test]
+fn incoming_permanent_delete_overwrites_the_projected_text_and_compressed_body() {
+    use mc_share::store::Credit;
+
+    let f = Fixture::new();
+    let text = "An incoming final deletion must overwrite this remote copy.";
+    f.settled(1, "old.remote", text);
+    f.begin();
+    f.complete();
+    let compressed: Vec<u8> = f.value("SELECT substr(shared_body, 9) FROM shared_rows");
+    f.sql("VACUUM; PRAGMA secure_delete=OFF;");
+    let mut store = SqliteStore::new(f.db.clone())
+        .with_winner_hook(crate::shared_store::TableProjection::new("b".into()));
+    store
+        .apply(Update::Merge {
+            source: Some(Credit::File("a-file".into())),
+            versions: vec![Version::deleted("old.remote".into())],
+            carried: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 0);
+    assert_erased(&f, &[text.as_bytes(), &compressed]);
+}
+
+fn assert_erased(f: &Fixture, original: &[&[u8]]) {
+    f.sql("PRAGMA wal_checkpoint(TRUNCATE);");
+    let bytes = std::fs::read(&f.db.path).unwrap();
+    for erased in original {
+        assert!(!erased.is_empty());
+        assert!(!bytes.windows(erased.len()).any(|window| window == *erased));
+    }
+}
+
+#[test]
 fn conversion_carries_the_receipt_and_roster_of_a_waiting_legacy_removal() {
     let f = Fixture::new();
     f.sql("INSERT INTO replica_ids(kind, global_id, revision, seq) VALUES('memory', 'old.removal', 5, 3);
@@ -281,25 +369,12 @@ fn notes_raise_old_versions_but_new_inserts_wait_for_ordinary_settling() {
     let f = Fixture::new();
     f.settled(1, "old.person", "Old text.");
     f.settled(2, "old.deleted", "Delete me.");
-    f.settled(3, "old.removed", "Only removed here.");
     f.begin();
     f.sql(
         "UPDATE memories SET content='Person now',revision=131072 WHERE id=1;
            UPDATE memories SET importance=11 WHERE id=1;
            DELETE FROM memories WHERE id=2;",
     );
-    f.db.with_connection(|conn| {
-        let tx = conn.transaction().unwrap();
-        shared_changes::note_removal(&tx, &schema::MEMORIES, 3, &["box".into()], &"a".repeat(32))
-            .unwrap();
-        tx.execute_batch(
-            "INSERT INTO replica_applying VALUES(1); DELETE FROM memories WHERE id=3;
-                          UPDATE replica_ids SET local_id=NULL WHERE global_id='old.removed';
-                          DELETE FROM replica_applying",
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    });
     f.memory(4, None, "Created after begin.");
     let new_id: String = f.value("SELECT global_id FROM memories WHERE id=4");
     f.complete();
@@ -309,14 +384,11 @@ fn notes_raise_old_versions_but_new_inserts_wait_for_ordinary_settling() {
         matches!(edit.content(), Content::Body { fields } if fields["content"] == "Person now")
     );
     assert!(f.version("old.deleted").content().is_deleted());
-    assert!(
-        matches!(f.version("old.removed").content(), Content::Removed { computers, .. } if computers == &["box"])
-    );
     assert_eq!(
         f.value::<String>("SELECT global_id FROM shared_changes"),
         new_id
     );
-    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 3);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 2);
     SqliteStore::new(f.db.clone()).settle_local(1).unwrap();
     assert_eq!(f.version(&new_id).id(), new_id);
 }

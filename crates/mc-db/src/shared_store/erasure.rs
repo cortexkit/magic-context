@@ -14,11 +14,23 @@ pub fn erasure_generation(conn: &Connection) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
+pub(super) fn invalidate_publication(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO context_store_meta(key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+    )?
+    .execute([GENERATION])?;
+    Ok(())
+}
+
 pub fn overwriting<T>(
     conn: &Connection,
     erase: impl FnOnce() -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
     let before: i64 = conn.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+    if before == 1 {
+        return erase();
+    }
     conn.pragma_update(None, "secure_delete", 1)?;
     let result = erase();
     let restored = conn.pragma_update(None, "secure_delete", before);
@@ -96,10 +108,8 @@ fn replace(tx: &Connection, version: Version) -> rusqlite::Result<()> {
         .execute([&id])?;
     tx.prepare_cached("DELETE FROM replica_passed WHERE global_id = ?1")?
         .execute([&id])?;
-    tx.prepare_cached(
-        "INSERT INTO context_store_meta(key, value) VALUES (?1, '1')
-         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-    )?
-    .execute([GENERATION])?;
+    if !deleted {
+        invalidate_publication(tx)?;
+    }
     Ok(())
 }

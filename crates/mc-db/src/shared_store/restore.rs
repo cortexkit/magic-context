@@ -7,6 +7,14 @@ use crate::context_migrations::replica_schema::Table;
 
 use super::{change_over, display, records, TableProjection, WinnerHook};
 
+pub fn has_versions(undo: &Connection) -> rusqlite::Result<bool> {
+    undo.prepare_cached(
+        "SELECT count(*) = 2 FROM sqlite_schema
+          WHERE type = 'table' AND name IN ('shared_rows', 'shared_changes')",
+    )?
+    .query_row([], |row| row.get(0))
+}
+
 /// Copy a version without the undo store's mailbox or file credit.
 /// If the undo store had a later pending edit, keep the already-copied visible
 /// row. The sharing task will build its next version above the restored rank
@@ -17,7 +25,11 @@ pub fn carry(
     id: &str,
     local: Option<i64>,
     next_seq: u64,
+    has_versions: bool,
 ) -> rusqlite::Result<()> {
+    if !has_versions {
+        return change_over::convert_kept(tx, undo, id, next_seq);
+    }
     let source = records::load_row(
         tx,
         "SELECT shared_rank, shared_body, NULL, NULL, private_rank, private_body, changed
@@ -26,9 +38,9 @@ pub fn carry(
     )?;
     let notes = tx.prepare_cached(
         "INSERT INTO main.shared_changes(global_id, row_kind, local_id, revision, change, actor,
-                   run_id, lease_created, lease_number, noted_at, computers)
+                   run_id, lease_created, lease_number, noted_at)
          SELECT global_id, row_kind, COALESCE(?2, local_id), revision, change, actor,
-                run_id, lease_created, lease_number, noted_at, computers
+                run_id, lease_created, lease_number, noted_at
             FROM import_source.shared_changes WHERE global_id = ?1 ORDER BY sequence",
     )?.execute(params![id, local])?;
     if source.winner().is_none() {

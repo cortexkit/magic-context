@@ -448,7 +448,6 @@ fn convert_row(
     }
     let last = notes.last();
     let delete = row.deleted || notes.iter().any(|note| note.change == "delete");
-    let removed = last.filter(|note| note.change == "remove");
     let location = last
         .map(|note| (note.kind.as_str(), note.local_id))
         .or_else(|| row.local.map(|local| (row.kind.as_str(), local)));
@@ -456,8 +455,6 @@ fn convert_row(
         Content::Deleted {
             extra: Default::default(),
         }
-    } else if let Some(note) = removed {
-        note.removed()?
     } else if let Some((kind, local)) = location {
         match shared_changes::build_body(tx, kind, local, None) {
             Ok(Some(fields)) => Content::Body { fields },

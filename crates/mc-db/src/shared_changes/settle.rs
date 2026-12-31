@@ -35,35 +35,12 @@ pub(crate) struct Note {
     actor: Option<String>,
     lease: Option<Lease>,
     noted_at: i64,
-    computers: Option<String>,
-}
-
-impl Note {
-    pub(crate) fn removed(&self) -> rusqlite::Result<Content> {
-        #[derive(serde::Deserialize)]
-        struct Removal {
-            computers: Vec<String>,
-            removal_id: String,
-        }
-        let removal: Removal = serde_json::from_str(
-            self.computers
-                .as_deref()
-                .ok_or(rusqlite::Error::InvalidQuery)?,
-        )
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        Ok(Content::Removed {
-            computers: removal.computers,
-            extra: [("removal_id".into(), removal.removal_id.into())]
-                .into_iter()
-                .collect(),
-        })
-    }
 }
 
 pub(crate) fn read_notes(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Note>> {
     conn.prepare_cached(
         "SELECT row_kind, local_id, revision, change, actor,
-                               lease_created, lease_number, noted_at, computers
+                               lease_created, lease_number, noted_at
                           FROM shared_changes WHERE global_id = ?1 ORDER BY sequence",
     )?
     .query_map([id], |r| {
@@ -82,7 +59,6 @@ pub(crate) fn read_notes(conn: &Connection, id: &str) -> rusqlite::Result<Vec<No
                 })
             }),
             noted_at: r.get(7)?,
-            computers: r.get(8)?,
         })
     })?
     .collect()
@@ -103,7 +79,6 @@ fn advance(rank: Rank, note: &Note, now: i64, entropy: Entropy) -> Option<Rank> 
     let moved = note.change == "move";
     let change = match (note.change.as_str(), note.actor.as_deref(), note.lease) {
         ("delete", _, _) => Change::Delete,
-        ("remove", _, _) => Change::Removal,
         (_, Some("person"), _) => Change::Person,
         (_, Some("agent"), _) => Change::Agent,
         (_, Some("dreamer"), Some(lease)) if moved => Change::NightlyMove {
@@ -135,10 +110,7 @@ pub(crate) fn advance_notes(
         if rank == Rank::DELETED {
             break;
         }
-        if note.actor.is_none()
-            && person == Some(note.revision)
-            && !matches!(note.change.as_str(), "delete" | "remove")
-        {
+        if note.actor.is_none() && person == Some(note.revision) && note.change != "delete" {
             if note.change == "move" {
                 rank.moves = rank
                     .moves
@@ -243,17 +215,6 @@ pub(crate) fn settle_with_policy(
                 );
                 counter = reidentify(tx, last, id, counter, now, entropy()?, fleet)?;
             }
-        } else if last.change == "remove" {
-            let version = Version::new(id.clone(), rank, last.removed()?)
-                .ok_or(rusqlite::Error::InvalidQuery)?;
-            let mut row = before.clone();
-            let export = before
-                .shared
-                .as_ref()
-                .is_some_and(|prior| may_leave(tx, prior, fleet))
-                && may_leave(tx, &version, fleet);
-            row.local(version, export);
-            counter = records::write_row(tx, id, &before, &mut row, counter)?;
         } else if let Some(fields) =
             build_body(tx, &last.kind, last.local_id, previous.filter(|_| !held))?
         {
