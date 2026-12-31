@@ -60,7 +60,7 @@ pub fn erase(tx: &Connection, id: &str) -> rusqlite::Result<()> {
             .query_row([id], |r| r.get(0))?,
     };
     if replace_now {
-        overwriting(tx, || replace(tx, Version::deleted(id.to_owned())))?;
+        replace(tx, Version::deleted(id.to_owned()))?;
     }
     Ok(())
 }
