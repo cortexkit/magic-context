@@ -244,6 +244,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             preset,
             management,
             asked,
+            host_can_compact: request.host_can_compact,
+            catalog: None,
             personal: route.personal(),
             view_seen: Arc::clone(&view_seen),
             live,
@@ -288,17 +290,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Ok(QueuedSetup { wait, answer })
     }
 
-    /// How a person's own chat is managed now: as its last Setup decided, and
-    /// before any Setup of this process as the settings of `folder` say.
+    /// How a person's own chat is managed under the settings of `folder` as
+    /// they are now. The chat itself follows a change only with its next
+    /// message, but its window must show the change at once.
     pub(crate) fn managed_as(
         &self,
         session: &SessionRef,
         folder: Option<&str>,
     ) -> crate::management::Management {
+        let asked = crate::management::personal(&self.inner.config, folder);
         let set_up = self.inner.set_up.lock().expect("setup sessions");
-        let held = set_up.get(session).map(|setup| setup.management);
-        drop(set_up);
-        held.unwrap_or_else(|| crate::management::personal(&self.inner.config, folder))
+        match set_up.get(session) {
+            Some(setup) => asked.negotiate(setup.host_can_compact),
+            None => asked,
+        }
     }
 
     /// Whether a notice or ride (`kind`) with `conditions` belongs to the

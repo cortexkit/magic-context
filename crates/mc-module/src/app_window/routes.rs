@@ -338,6 +338,12 @@ mod tests {
         };
 
         assert_eq!(status().await["manages"], "context");
+        std::fs::create_dir(root.path().join(".cortexkit")).unwrap();
+        let project = root.path().join(".cortexkit/magic-context.jsonc");
+        rewrite_config(&project, r#"{"enabled":false}"#, 1);
+        assert_eq!(status().await["manages"], "nothing");
+        rewrite_config(&project, "{}", 2);
+        assert_eq!(status().await["manages"], "context");
         rewrite_config(&user, r#"{"enabled":false}"#, 1);
         let off = status().await;
         assert_eq!(off["manages"], "nothing");
@@ -352,12 +358,15 @@ mod tests {
             assert!(off[part].is_null(), "{part}: {off}");
         }
 
-        // From the first Setup on, the chat is what that Setup made of it.
+        // A switch shows at once. The chat follows with its next message, and
+        // the person looks at the window before that.
         rewrite_config(&user, "{}", 2);
         set_up(Some(true));
-        rewrite_config(&user, r#"{"compaction":{"enabled":false}}"#, 3);
+        rewrite_config(&project, r#"{"enabled":false}"#, 3);
+        assert_eq!(status().await["manages"], "nothing");
+        rewrite_config(&project, "{}", 4);
         assert_eq!(status().await["manages"], "context");
-        set_up(Some(true));
+        rewrite_config(&user, r#"{"compaction":{"enabled":false}}"#, 3);
         let head = status().await;
         assert_eq!(head["manages"], "head");
         assert!(head["summaries"].is_null() && head["queue"].is_null());

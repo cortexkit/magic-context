@@ -284,6 +284,11 @@ struct SetUp {
     /// managed, and what they asked for. A notice compares it with the
     /// settings as they are then.
     asked: Option<(Option<String>, crate::management::Management)>,
+    /// Whether the app said at that Setup that it can compact by itself.
+    host_can_compact: Option<bool>,
+    /// How many tools, and whether any instructions, the last logged
+    /// `tool.catalog` answer held for a person's own chat.
+    catalog: Option<(usize, bool)>,
     personal: bool,
     view_seen: Arc<AtomicBool>,
     live: watch::Sender<()>,

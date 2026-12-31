@@ -58,11 +58,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 } else {
                     arguments
                 };
-            return crate::catalog::catalog_answer_for_management(
-                arguments,
-                &config,
-                crate::management::personal(&self.inner.config, project_root),
-            );
+            let management = crate::management::personal(&self.inner.config, project_root);
+            let answer =
+                crate::catalog::catalog_answer_for_management(arguments, &config, management)?;
+            self.log_personal_catalog(route, management, &answer);
+            return Ok(answer);
         }
         let config = self.catalog_config_for_project(project_root, project_id);
         let management = self
@@ -74,6 +74,40 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .map(|setup| setup.management)
             .unwrap_or_else(|| self.configured_management(project_root, project_id));
         crate::catalog::catalog_answer_for_management(arguments, &config, management)
+    }
+
+    /// The app registers these tools itself and can keep an older list, so
+    /// the log says what this module last answered. An app asks again and
+    /// again; only a changed answer gets a line, and the first after a Setup.
+    fn log_personal_catalog(
+        &self,
+        route: &Route,
+        management: crate::management::Management,
+        answer: &[u8],
+    ) {
+        let Ok(answer) = serde_json::from_slice::<Value>(answer) else {
+            return;
+        };
+        let held = (
+            answer["tools"].as_array().map_or(0, Vec::len),
+            answer["system_text"]["text"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+        );
+        let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+        if let Some(setup) = set_up.get_mut(&route.session) {
+            if setup.catalog.replace(held) == Some(held) {
+                return;
+            }
+        }
+        drop(set_up);
+        tracing::info!(
+            session = %route.session.session,
+            tool_count = %held.0,
+            instructions = %held.1,
+            ?management,
+            "ck-mc: tool.catalog: answered for a person's own chat"
+        );
     }
 
     pub(crate) fn personal_catalog_config(

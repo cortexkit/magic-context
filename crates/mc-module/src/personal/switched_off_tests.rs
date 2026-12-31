@@ -152,6 +152,29 @@ async fn the_tools_follow_the_folders_file_at_once() {
     assert_eq!(catalog().await, (Vec::new(), String::new()));
 }
 
+#[tokio::test]
+async fn a_changed_tool_list_is_logged_once() {
+    let fixture = Fixture::new();
+    fixture.project(ON, 1);
+    fixture.setup("own", true, Some(true));
+    let personal = route(fixture.dir.path(), "own", true, ScopeKind::Head);
+    let root = fixture.dir.path().to_str();
+    let arguments = json!({"preset":"head","params":{"compacting":true}});
+    let line = "tool.catalog: answered for a person's own chat";
+    let ask = async || {
+        let answer =
+            fixture
+                .module
+                .catalog_for_route(&personal, root, Some("pj-lakeside"), &arguments);
+        let (answer, log) = crate::test_log::logged_async(answer).await;
+        answer.unwrap();
+        log.matches(line).count()
+    };
+    assert_eq!((ask().await, ask().await), (1, 0));
+    fixture.project(OFF, 2);
+    assert_eq!((ask().await, ask().await), (1, 0));
+}
+
 /// The first request already follows the file: a chat in a project with memory
 /// off must not start with that project's memories.
 #[tokio::test]
