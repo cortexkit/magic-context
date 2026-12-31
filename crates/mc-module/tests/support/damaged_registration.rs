@@ -131,9 +131,9 @@ async fn assert_damaged(file: &str, damage: impl FnOnce(&Path), code: &str, earl
     .unwrap_or_else(|_| panic!("ck-mc did not register:\n{}", fixture.captured_logs()));
     assert_eq!(health["status"], "failing", "{file}: {health}");
     let summary = if file == "mc.db" {
-        "Magic Context can't go on with any chat, because the database with its memories, notes and summaries is damaged. To choose a backup and see first what it would change, run `ck restore`. If you have no backup, send a report with `ck doctor --issue`."
+        "Magic Context can't go on with any chat, because its database with memories, notes and summaries is damaged. If you have no backup, send a report. To choose a backup, run `ck restore`."
     } else {
-        "Magic Context can't go on with any chat, because one of its databases is damaged. To choose a backup and see first what it would change, run `ck restore`. If you have no backup, send a report with `ck doctor --issue`."
+        "Magic Context can't go on with any chat, because one of its databases is damaged. If you have no backup, send a report. To choose a backup, run `ck restore`."
     };
     assert_eq!(health["summary"], summary);
     let detail = health["detail"].as_str().unwrap();
