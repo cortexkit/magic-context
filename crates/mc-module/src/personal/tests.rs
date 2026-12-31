@@ -129,8 +129,14 @@ impl RunnerClient for Runner {
         }
         self.registry_calls.fetch_add(1, Ordering::Relaxed);
         let project_id = &body["params"]["project_id"];
+        // A folder without a drive isn't absolute on Windows.
+        let root = if cfg!(windows) {
+            "C:\\lakeside"
+        } else {
+            "/lakeside"
+        };
         let result = match self.registry.load(Ordering::Relaxed) {
-            1 => json!({"project_id":project_id,"unmanaged":true,"root":"/lakeside"}),
+            1 => json!({"project_id":project_id,"unmanaged":true,"root":root}),
             2 => json!({"project_id":project_id,"unmanaged":false}),
             3 => return std::future::pending().await,
             _ => return None,

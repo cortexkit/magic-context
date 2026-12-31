@@ -176,9 +176,12 @@ async fn unreadable_chat_scopes_leave_managed_nightly_work_waiting() {
             .with_leases(SampleLeases::granting()),
     );
 
-    let store = f.fixture.dir.path().join("sessions.db");
-    let unavailable = f.fixture.dir.path().join("unavailable.db");
-    std::fs::rename(&store, &unavailable).unwrap();
+    // Windows refuses to move a database that is open, so take away what the
+    // read of the chats needs instead of the file.
+    let store = rusqlite::Connection::open(f.fixture.dir.path().join("sessions.db")).unwrap();
+    store
+        .execute_batch("ALTER TABLE app_read_message_index RENAME TO away")
+        .unwrap();
     assert!(module.personal_nightly_chats().await.is_none());
     assert!(!Box::pin(module.dreamer_round(db, &engine, &f.settings, f.now)).await);
     assert!(
@@ -191,7 +194,9 @@ async fn unreadable_chat_scopes_leave_managed_nightly_work_waiting() {
         .unwrap();
     assert_eq!(slot.next_due_at, f.now);
 
-    std::fs::rename(&unavailable, &store).unwrap();
+    store
+        .execute_batch("ALTER TABLE away RENAME TO app_read_message_index")
+        .unwrap();
     f.round(&module, &engine, f.now).await;
     assert_eq!(
         f.runs
