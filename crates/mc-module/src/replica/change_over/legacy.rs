@@ -743,6 +743,50 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn before_the_change_over_too_archiving_a_memory_archives_its_hidden_copies() {
+        use crate::memory_writes::person::{set_status, OwnerRef, Status, Target};
+        use crate::replica::{
+            hub::InMemoryHub,
+            test_support::{memory, Computer},
+        };
+
+        let hub = InMemoryHub::new();
+        let a = Computer::new(&hub, 1);
+        let b = Computer::new(&hub, 2);
+        memory(&a, "pj-a", "The same fact on two computers.");
+        memory(&b, "pj-a", "The same fact on two computers.");
+        for _ in 0..3 {
+            a.sync().await;
+            b.sync().await;
+        }
+        assert_eq!((a.live().len(), b.live().len()), (1, 1));
+        a.db.with_connection(|conn| {
+            let target = conn
+                .query_row(
+                    "SELECT id, revision FROM memories WHERE status = 'active'",
+                    [],
+                    |r| {
+                        Ok(Target {
+                            id: r.get(0)?,
+                            revision: r.get(1)?,
+                        })
+                    },
+                )
+                .unwrap();
+            let owner = OwnerRef {
+                level: "project".into(),
+                owner_id: "pj-a".into(),
+            };
+            set_status(conn, &owner, &[target], Status::Archive).unwrap();
+        });
+        for _ in 0..3 {
+            a.sync().await;
+            b.sync().await;
+        }
+        assert_eq!((a.live().len(), b.live().len()), (0, 0));
+    }
+
     #[test]
     fn silence_keeps_the_grace_and_a_new_stream_or_hub_restarts_it() {
         let first = remember(None, "home", None, DAY);

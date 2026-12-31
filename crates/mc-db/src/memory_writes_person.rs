@@ -442,6 +442,7 @@ pub fn set_status(
             Status::Archive => {
                 archive(&tx, &memory, None)?;
                 clear_derived(&tx, target.id)?;
+                super::archive_copies(&tx, target.id, true)?;
             }
             Status::Restore => {
                 if live_duplicate(
@@ -684,12 +685,18 @@ pub fn purge_approved(tx: &Transaction<'_>, approval: ReviewedDelete<'_>) -> rus
             |_| Ok(()),
         )?;
     }
-    purge_and_record(tx, approval.project, approval.ids)
+    purge_and_record(tx, approval.project, approval.ids, &[])
 }
 
-fn purge_and_record(tx: &Transaction<'_>, owner: &str, ids: &[i64]) -> rusqlite::Result<()> {
+/// `copies` go with the memories the person chose. Only those are reported.
+fn purge_and_record(
+    tx: &Transaction<'_>,
+    owner: &str,
+    ids: &[i64],
+    copies: &[i64],
+) -> rusqlite::Result<()> {
     crate::shared_store::overwriting(tx, || {
-        for id in ids {
+        for id in ids.iter().chain(copies) {
             let global = if crate::shared_store::change_over::started(tx)? {
                 tx.prepare_cached("SELECT global_id FROM memories WHERE id = ?1")?
                     .query_row([id], |r| r.get::<_, Option<String>>(0))
@@ -734,7 +741,15 @@ pub fn delete(
         }
     }
     let ids: Vec<_> = approval.rows.iter().map(|row| row.target.id).collect();
-    purge_and_record(&tx, &owner.owner_id, &ids)?;
+    let mut copies = Vec::new();
+    for id in &ids {
+        for (copy, _) in super::hidden_copies(&tx, *id)? {
+            if !ids.contains(&copy) {
+                copies.push(copy);
+            }
+        }
+    }
+    purge_and_record(&tx, &owner.owner_id, &ids, &copies)?;
     if !ids.is_empty() {
         crate::side_chats::deleted(
             &tx,

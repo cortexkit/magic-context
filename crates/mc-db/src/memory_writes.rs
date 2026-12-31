@@ -682,6 +682,87 @@ pub fn archive(tx: &Transaction, memory: &MemoryRow, reason: Option<&str>) -> ru
     Ok(())
 }
 
+/// The copies of a memory's fact that are hidden behind it: saved under other
+/// ids, usually on other computers. The next one is shown when this one isn't.
+pub(crate) fn hidden_copies(
+    conn: &Connection,
+    id: i64,
+) -> rusqlite::Result<Vec<(i64, Option<String>)>> {
+    conn.prepare_cached(
+        "SELECT copy.id, d.status FROM replica_derived d
+           JOIN memories copy ON copy.id = d.local_id
+           JOIN memories m ON m.id = d.survivor
+          WHERE d.survivor = ?1 AND copy.id <> m.id
+            AND (copy.level, copy.owner_id, copy.category, copy.normalized_hash)
+              = (m.level, m.owner_id, m.category, m.normalized_hash)
+            AND (d.status IS NULL OR d.status IN ('active', 'permanent'))
+          ORDER BY copy.id",
+    )?
+    .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// Archive the copies hidden behind memory `id`, which the person or an agent
+/// archives in this transaction. Otherwise the same text would come up again
+/// under another id. The capture names each change after the same writer.
+/// Nightly work must not call this: its archives are decided id by id.
+pub fn archive_copies(tx: &Transaction, id: i64, by_person: bool) -> rusqlite::Result<()> {
+    for (copy, status) in hidden_copies(tx, id)? {
+        let before = history_snapshot(tx, copy)?;
+        let revision: i64 =
+            tx.query_row("SELECT revision FROM memories WHERE id = ?1", [copy], |r| {
+                r.get(0)
+            })?;
+        let revision = if by_person {
+            person::next_person(revision)
+        } else {
+            revision + 1
+        };
+        // The table says archived already, for the copy that was shown. Now
+        // that is its own state, with the successor it had itself.
+        tx.execute(
+            "UPDATE memories SET revision = ?2, updated_at = ?3, superseded_by_memory_id =
+                 (SELECT superseded_by FROM replica_derived WHERE local_id = ?1)
+              WHERE id = ?1",
+            params![copy, revision, now_ms()],
+        )?;
+        tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [copy])?;
+        clear_derived(tx, copy)?;
+        let after = history_snapshot(tx, copy)?;
+        let key = decision_key();
+        crate::replica_projection::record_replacement(
+            tx,
+            crate::replica_projection::Replacement {
+                local: copy,
+                key: &key,
+                before: before.as_ref(),
+                after: after.as_ref(),
+                previous_text: "",
+                status_before_archive: Some(status.as_deref().unwrap_or("active")),
+                reason: "archived with the shown copy of the same memory",
+                evidence: json!({"copyOf": id}),
+            },
+        )?;
+        // The journal is what marks a memory as changed by the person. A body
+        // carries that mark, so it has to go with the person's rank.
+        crate::replica_projection::record_journal(
+            tx,
+            after
+                .as_ref()
+                .and_then(|after| after["projectPath"].as_str())
+                .unwrap_or_default(),
+            &key,
+            if by_person {
+                "person_archive"
+            } else {
+                "ctx_memory_archive"
+            },
+            json!({"state": "applied", "reason": "archive", "memoryId": copy, "copyOf": id}),
+        )?;
+    }
+    Ok(())
+}
+
 /// Insert a live memory written under `category` (a tag) in `project`, filed
 /// where `new_row` says, ending when its [`NewRow::expiry`] says.
 #[allow(clippy::too_many_arguments)]
@@ -1334,6 +1415,7 @@ pub fn mutate_in(
             for source in &sources {
                 archive(&tx, source, reason)?;
                 clear_derived(&tx, source.id)?;
+                archive_copies(&tx, source.id, false)?;
             }
         }
         Operation::Merge => {
@@ -1399,6 +1481,7 @@ pub fn mutate_in(
                         params![source.id, survivor.id, now_ms()],
                     )?;
                     clear_derived(&tx, source.id)?;
+                    archive_copies(&tx, source.id, false)?;
                     tx.execute(
                         "INSERT OR IGNORE INTO memory_successor_links(source_id, successor_id, decision_key) VALUES (?1, ?2, ?3)",
                         params![source.id, survivor.id, key],
