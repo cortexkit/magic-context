@@ -528,10 +528,18 @@ async fn audit_fallback_never_ran_cannot_erase_a_paid_failure() {
     let mut results = vec![bad];
     results.extend(vec![handover("nothing_written"); 3]);
     let client = Client::new(vec![active()], results);
+    let log = crate::test_log::capture();
     let error = run(&client, None, &account_wait_send_tests::job())
         .await
         .err()
         .unwrap();
+    let log = log.text();
+    let left: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("gave no summary"))
+        .collect();
+    assert_eq!(left.len(), 1, "{log}");
+    assert!(left[0].contains("first model failed"), "{}", left[0]);
     assert_eq!(
         *client.reports.lock().unwrap(),
         [Outcome::Failed, Outcome::Cancelled]

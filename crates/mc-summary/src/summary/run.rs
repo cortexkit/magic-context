@@ -815,11 +815,13 @@ async fn run_inner<C: RunnerClient + Router>(
                 return Err(error.interrupted_by_stop());
             }
             Err(Failure::NotSent(error)) => {
+                log_model_left(job, &answer, &error);
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 failure = Some(error);
                 continue;
             }
             Err(Failure::Failed(error)) => {
+                log_model_left(job, &answer, &error);
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
                 paid_failure = Some(error);
                 continue;
@@ -884,6 +886,22 @@ async fn run_inner<C: RunnerClient + Router>(
             || TIMED_OUT.into(),
         )),
     }
+}
+
+/// The next model can cost many times as much, and once it has written the
+/// summary nothing else says why it was asked.
+fn log_model_left(
+    job: &Request,
+    answer: &cortexkit_role_routing::select::SelectAnswer,
+    error: &str,
+) {
+    tracing::info!(target: "mc_module::summary::run",
+        session = %job.session.session,
+        model = %answer.route.route_key(),
+        decision_id = %answer.decision_id,
+        %error,
+        "ck-mc: session: a summary model gave no summary; the next one is asked"
+    );
 }
 
 fn with_person_ending(mut error: String, wait: Option<&AccountWait>) -> String {
