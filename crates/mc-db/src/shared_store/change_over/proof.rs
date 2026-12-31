@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 
-use super::{legacy::Remembered, PROOF_START, PROVED};
+use super::{legacy::Remembered, FACTS, PROOF_START, PROVED};
 
 fn schema_cookie(conn: &Connection) -> rusqlite::Result<i64> {
     conn.pragma_query_value(None, "schema_version", |row| row.get(0))
@@ -32,6 +32,15 @@ pub(super) fn covered_id(conn: &Connection, row: &Remembered) -> rusqlite::Resul
                            ORDER BY sequence LIMIT 1) IS 'insert')",
     )?
     .query_row(params![row.id, row.unsettled_identity()], |r| r.get(0))
+}
+
+/// Every row has its version now, so the copies of a fact can be compared.
+pub(super) fn covered(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE shared_change_over SET phase = ?1, local_after = NULL",
+        [FACTS],
+    )?;
+    Ok(())
 }
 
 pub(super) fn complete(conn: &Connection) -> rusqlite::Result<()> {

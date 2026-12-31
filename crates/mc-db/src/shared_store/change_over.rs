@@ -12,8 +12,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 
 use crate::{
-    context_db::ContextDb,
+    context_db::{Change, ContextDb},
     context_migrations::{replica_schema as schema, shared_memories_127},
+    replica_projection::{fact_of, settle_fact},
     schema_compat, shared_changes,
 };
 use shared_changes::{ProjectEligibility, BATCH_ROWS};
@@ -77,7 +78,8 @@ pub fn first_run(conn: &Connection, now_ms: i64) -> rusqlite::Result<i64> {
 const VERSION_PHASE: i64 = 3;
 const PROOF_START: i64 = 4;
 const PROOF_IDS: i64 = 7;
-const PROVED: i64 = 8;
+const FACTS: i64 = 8;
+const PROVED: i64 = 9;
 // Leave room for SQLite to commit the work, including any WAL checkpoint.
 const PAGE_WORK: Duration = Duration::from_millis(20);
 
@@ -220,6 +222,7 @@ pub fn convert_with_policy(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let start = Instant::now();
+    let mut changed = Vec::new();
     let finished = write(db, |tx| {
         let deadline = Instant::now() + PAGE_WORK;
         let limit = limit.min(BATCH_ROWS);
@@ -238,6 +241,9 @@ pub fn convert_with_policy(
         if phase < VERSION_PHASE || (PROOF_START..PROOF_IDS).contains(&phase) {
             identify_page(tx, phase, limit, deadline)?;
             return Ok(false);
+        }
+        if phase == FACTS {
+            return settle_facts(tx, limit, deadline, &mut changed);
         }
         if phase == PROVED {
             return Ok(true);
@@ -276,11 +282,14 @@ pub fn convert_with_policy(
             if phase == VERSION_PHASE {
                 proof::start(tx)?;
             } else {
-                proof::complete(tx)?;
+                proof::covered(tx)?;
             }
         }
-        Ok(rows.is_empty() && phase == PROOF_IDS)
+        Ok(false)
     })?;
+    for change in changed {
+        db.changed(change);
+    }
     Ok(Progress {
         finished,
         pause: start.elapsed().max(Duration::from_millis(10)),
@@ -358,6 +367,45 @@ fn identify_page(
             [VERSION_PHASE, PROOF_IDS])?;
     }
     Ok(())
+}
+
+/// Choose anew which copy of a fact is shown. The old stream preferred a copy
+/// it had delivered; computers that only share versions take the lowest id.
+/// Returns whether the walk over all hidden copies is complete.
+fn settle_facts(
+    tx: &Transaction<'_>,
+    limit: usize,
+    deadline: Instant,
+    changed: &mut Vec<Change>,
+) -> rusqlite::Result<bool> {
+    let hidden = tx
+        .prepare_cached(
+            "SELECT local_id FROM replica_derived
+              WHERE local_id > COALESCE((SELECT local_after FROM shared_change_over), -1)
+              ORDER BY local_id LIMIT ?1",
+        )?
+        .query_map([limit as i64], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hidden.is_empty() {
+        proof::complete(tx)?;
+        return Ok(true);
+    }
+    tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])?;
+    let mut last = None;
+    for local in hidden {
+        if let Some(fact) = fact_of(tx, local)? {
+            if settle_fact(tx, &fact, true)? {
+                changed.push(fact.change());
+            }
+        }
+        last = Some(local);
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    tx.execute("DELETE FROM replica_applying", [])?;
+    tx.execute("UPDATE shared_change_over SET local_after = ?1", [last])?;
+    Ok(false)
 }
 
 /// Certify the committed coverage proof. `None` means the caller must keep

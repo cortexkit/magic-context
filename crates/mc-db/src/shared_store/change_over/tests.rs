@@ -97,6 +97,82 @@ impl Fixture {
 }
 
 #[test]
+fn conversion_shows_the_same_copy_of_a_fact_as_a_new_computer() {
+    let old = Fixture::new();
+    old.settled(1, "z.settled", "One shared fact.");
+    old.memory(2, Some("a.waiting"), "One other fact.");
+    old.sql(
+        "INSERT INTO replica_ids(kind, global_id, local_id) VALUES ('memory', 'a.waiting', 2);
+         UPDATE memories SET status = 'archived', superseded_by_memory_id = 1,
+             content = (SELECT content FROM memories WHERE id = 1),
+             normalized_hash = (SELECT normalized_hash FROM memories WHERE id = 1) WHERE id = 2;
+         INSERT INTO replica_derived(local_id, survivor, status) VALUES (2, 1, 'active');",
+    );
+    assert_eq!(
+        old.value::<String>("SELECT global_id FROM memories WHERE status = 'active'"),
+        "z.settled"
+    );
+    old.begin();
+    old.complete();
+    let versions = [old.version("a.waiting"), old.version("z.settled")];
+    for version in &versions {
+        assert!(
+            matches!(version.content(), Content::Body { fields } if fields["status"] == "active")
+        );
+    }
+
+    let new = Fixture::new();
+    new.begin();
+    new.complete();
+    SqliteStore::new(new.db.clone())
+        .with_winner_hook(crate::shared_store::TableProjection::new("new".into()))
+        .apply(Update::Merge {
+            source: None,
+            versions: versions.to_vec(),
+            carried: vec![],
+        })
+        .unwrap();
+    let live = "SELECT global_id FROM memories WHERE status = 'active'";
+    assert_eq!(new.value::<String>(live), "a.waiting");
+    assert_eq!(old.value::<String>(live), new.value::<String>(live));
+}
+
+#[test]
+fn many_hidden_copies_are_settled_in_pages_and_across_a_stop() {
+    let f = Fixture::new();
+    for n in 0..5 {
+        let (shown, hidden) = (n * 2 + 1, n * 2 + 2);
+        f.settled(shown, &format!("z.{n}"), &format!("Fact {n}."));
+        f.memory(hidden, Some(&format!("a.{n}")), &format!("Copy {n}."));
+        f.sql(&format!(
+            "INSERT INTO replica_ids(kind, global_id, local_id) VALUES ('memory', 'a.{n}', {hidden});
+             UPDATE memories SET status = 'archived', superseded_by_memory_id = {shown},
+                 content = (SELECT content FROM memories WHERE id = {shown}),
+                 normalized_hash = (SELECT normalized_hash FROM memories WHERE id = {shown}) WHERE id = {hidden};
+             INSERT INTO replica_derived(local_id, survivor, status) VALUES ({hidden}, {shown}, 'active');"
+        ));
+    }
+    f.begin();
+    let copies = "SELECT count(*) FROM memories WHERE status = 'active' AND global_id GLOB 'a.*'";
+    let mut pages = Vec::new();
+    while !convert(&f.db, 2).unwrap().finished {
+        pages.push(f.value::<i64>(copies));
+        // Each page commits its place, so a stop anywhere goes on from there.
+        assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_applying"), 0);
+    }
+    assert!(pages.windows(2).all(|page| page[1] - page[0] <= 2));
+    assert!(pages.contains(&2) && pages.contains(&4), "{pages:?}");
+    assert!(finish(&f.db).unwrap().is_some());
+    assert_eq!(f.value::<i64>(copies), 5);
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories WHERE status = 'active'"),
+        5
+    );
+    // Which copy is shown is worked out here and is no change to share.
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
+}
+
+#[test]
 fn converted_permanent_erasure_overwrites_the_bodies_and_beats_a_later_ordinary_rank() {
     use crate::memory_writes::person::{purge_approved, ReviewedDelete};
     use mc_share::{
