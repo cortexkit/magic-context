@@ -1102,7 +1102,13 @@ fn a_restore_without_room_for_an_older_store_is_refused_before_it_copies() {
     let error = error.expect("there is no room for a copy");
     assert!(error.contains("no_room"), "{error}");
     let refused = fs::read_to_string(f.backup.join("restored-refused.json")).unwrap();
-    assert_eq!(refused, r#"{"code":"no_room"}"#);
+    let refused: serde_json::Value = serde_json::from_str(&refused).unwrap();
+    assert_eq!(refused["code"], "no_room");
+    assert_eq!(refused["values"]["free_bytes"], 1_000);
+    assert!(
+        refused["values"]["needs_bytes"].as_u64() > Some(1_000),
+        "{refused}"
+    );
     assert_eq!(files(&f.undo), before);
     assert!(fs::read_dir(&f.backup).unwrap().all(|entry| {
         let name = entry.unwrap().file_name();
@@ -1151,9 +1157,10 @@ fn missing_undo_folder_refuses_before_opening_either_store() {
         .expect("an absent undo folder must refuse");
     assert!(error.contains(crate::causes::KEPT_NOT_WRITTEN), "{error}");
     let mut after = files(&f.backup);
+    let refused = after.remove("restored-refused.json").unwrap();
     assert_eq!(
-        after.remove("restored-refused.json").unwrap(),
-        br#"{"code":"kept_not_written"}"#,
+        serde_json::from_slice::<serde_json::Value>(&refused).unwrap(),
+        json!({"code": "kept_not_written", "causes": [{"code": "kept_not_written", "group": "disk"}]}),
     );
     assert_eq!(after, before);
 }

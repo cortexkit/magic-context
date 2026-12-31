@@ -79,6 +79,19 @@ const RESTORED_FONSO_NOT_MADE_HERE: Definition = Definition::new(
     "A Fonso on this computer came from the computer of the backup, so that backup can’t be brought back here.",
 );
 
+/// What a code of this module's own in a refused restore means. `ck` has its
+/// own words for the codes of the restore contract, so those give none.
+pub fn of_restore(code: &str) -> Option<Causes> {
+    [
+        RESTORED_STORE_UNREADABLE,
+        RESTORED_KEPT_NOT_WRITTEN,
+        RESTORED_FONSO_NOT_MADE_HERE,
+    ]
+    .into_iter()
+    .find(|definition| definition.code == code)
+    .map(|definition| Causes::from(entry(definition).0))
+}
+
 pub fn project_without_chats(project: Option<&str>) -> Entry {
     let Entry(mut cause) = entry(PROJECT_WITHOUT_CHATS);
     // A caller can supply any text here. Only a project id belongs in the

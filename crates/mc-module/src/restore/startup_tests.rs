@@ -98,6 +98,16 @@ impl Fixture {
             }
         );
         assert!(self.marker().exists());
+        // Only this module's list says what its own codes mean.
+        let own = [STORE_UNREADABLE, "kept_not_written", "fonso_not_made_here"];
+        let refused: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(self.dir().join(cortexkit_restore::folder::REFUSED_NAME)).unwrap(),
+        )
+        .unwrap();
+        let causes = own
+            .contains(&expected)
+            .then(|| serde_json::json!([{"code": expected, "group": "disk"}]));
+        assert_eq!(refused.get("causes"), causes.as_ref(), "{refused}");
     }
 }
 
