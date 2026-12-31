@@ -25,6 +25,10 @@ printf '%s\\n' "$FAKE_LSOF_PID"
 exit "\${FAKE_LSOF_EXIT:-1}"
 `);
 
+// The probe leaves out its own process, so a fixed number fails whenever the
+// test happens to run under it.
+const holder = String(process.pid + 1);
+
 const plan = {
     session: "ses_lost",
     project: "git:p",
@@ -117,16 +121,16 @@ test("a preview calls the engine without --apply and without probing holders", (
 });
 
 test("apply refuses while a host holds the stores and never calls the engine", () => {
-    process.env.FAKE_LSOF_PID = "4242";
+    process.env.FAKE_LSOF_PID = holder;
     process.env.FAKE_LSOF_EXIT = "0";
     expect(run({ apply: true })).toBe(2);
     expect(lines.join("\n")).toContain("repair_files_in_use");
-    expect(lines.join("\n")).toContain("database holder (PID 4242)");
+    expect(lines.join("\n")).toContain(`database holder (PID ${holder})`);
     expect(engineArgs()).toBeNull();
 });
 
 test("apply --live repairs named sessions while a host holds the stores", () => {
-    process.env.FAKE_LSOF_PID = "4242";
+    process.env.FAKE_LSOF_PID = holder;
     process.env.FAKE_LSOF_EXIT = "0";
     process.env.FAKE_REPORT = JSON.stringify({
         status: "repaired",

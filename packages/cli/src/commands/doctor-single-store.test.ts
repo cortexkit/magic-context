@@ -123,11 +123,13 @@ function called() {
 }
 
 test("preflight refuses a fake lsof holder before calling the engine", () => {
-    process.env.FAKE_LSOF_PID = "424242";
+    // Never this test's own process, which the probe leaves out.
+    const holder = String(process.pid + 1);
+    process.env.FAKE_LSOF_PID = holder;
     process.env.FAKE_LSOF_EXIT = "0";
     expect(run()).toBe(2);
     expect(output()).toContain("single_store_files_in_use");
-    expect(output()).toContain("database holder (PID 424242)");
+    expect(output()).toContain(`database holder (PID ${holder})`);
     expect(output()).toContain("ck stop magic-context");
     expect(called()).toBe(false);
 });
