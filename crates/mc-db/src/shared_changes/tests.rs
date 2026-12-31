@@ -20,6 +20,7 @@ use crate::{
 use super::*;
 
 mod chunks;
+mod concurrent;
 mod copies;
 mod generated;
 mod person;

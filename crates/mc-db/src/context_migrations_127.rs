@@ -244,4 +244,57 @@ mod tests {
             .unwrap()
             .with_connection(|conn| verify(conn, true));
     }
+
+    #[test]
+    #[ignore = "measures the additive step on a realistic synthetic store"]
+    fn migration_127_on_63000_memories_leaves_the_store_usable_for_126() {
+        use std::{fs, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc.db");
+        let mut old = seed_126(&path, false);
+        old.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO replica_applying VALUES(1);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<63000)
+               INSERT INTO memories(id,global_id,content,normalized_hash,level,owner_id,category,
+                                    origin_category,importance,first_seen_at,last_seen_at,created_at,updated_at,status)
+               SELECT i,printf('legacy.m%06d',i), 'An invented rule about a project ' || lower(hex(randomblob(700))),
+                      printf('hash:%d',i),'global','global','swe:architecture','ARCHITECTURE',10,1,1,1,1,'active' FROM n;
+             INSERT INTO replica_ids(kind,global_id,local_id,revision,seq)
+               SELECT 'memory',global_id,id,1,id FROM memories;
+             DELETE FROM replica_applying;
+             COMMIT;",
+        ).unwrap();
+        let before = fs::metadata(&path).unwrap().len();
+        let start = Instant::now();
+        assert_eq!(
+            upgrade_through(&mut old, i64::from(PLUGIN_SCHEMA_VERSION), VERSION as u32).unwrap(),
+            VERSION
+        );
+        let elapsed = start.elapsed();
+        let after = fs::metadata(&path).unwrap().len();
+        verify(&old, false);
+        assert_eq!(
+            schema_compat::compare_for_start(&old, schema_compat::CONTEXT, VERSION, 126).unwrap(),
+            Compatibility::AheadUsable
+        );
+        old.execute("UPDATE memories SET importance = 55 WHERE id = 63000", [])
+            .unwrap();
+        assert_eq!(
+            old.query_row(
+                "SELECT count(*) FROM replica_outbox WHERE kind = 'memory' AND local_id = 63000",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            old.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            63_000
+        );
+        eprintln!("migration 127: 63,000 synthetic legacy rows, {before} bytes before, {after} bytes after, additive step {elapsed:?}; 126 fence and legacy write succeeded");
+    }
 }

@@ -36,7 +36,7 @@ fn opened(dir: tempfile::TempDir, name: &str) -> Computer {
     }
 }
 
-fn computer(name: &str) -> Computer {
+pub(super) fn computer(name: &str) -> Computer {
     thread_local! { static TEMPLATE: OnceCell<tempfile::TempDir> = const { OnceCell::new() }; }
     TEMPLATE.with(|template| {
         let template = template.get_or_init(|| {
