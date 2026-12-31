@@ -79,7 +79,7 @@ impl SqliteStore {
                    CROSS JOIN {PENDING_INDEX} ON shared_rows.id = json_extract(denied.value, '$[0]')
                    WHERE {PENDING} AND hex(shared_rank) = json_extract(denied.value, '$[1]')),
                 (SELECT count(*) FROM {held})");
-            conn.prepare_cached(&sql)?.query_row([denied], |row| Ok(SharingCounts {
+            conn.prepare_cached(&sql)?.query_row([denied.as_str()], |row| Ok(SharingCounts {
                 waiting: size(row, 0)?,
                 undisplayed: size(row, 1)?,
             }))
