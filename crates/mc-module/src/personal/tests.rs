@@ -84,6 +84,7 @@ pub(crate) struct Runner {
     registry_calls: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "memory-replica")]
 impl Runner {
     pub(crate) fn managing_projects() -> Self {
         Self {
