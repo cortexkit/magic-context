@@ -3597,12 +3597,13 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
         ) -> crate::summary::two_pass::turn_two::Outcome {
             use crate::summary::two_pass::turn_two::{recover_at_setup, recover_live, run_live};
             match kind {
-                SecondTurn::New => run_live(client, db, job, stops, authority).await,
+                // Each is large, and starting the task would copy all of them.
+                SecondTurn::New => Box::pin(run_live(client, db, job, stops, authority)).await,
                 SecondTurn::Saved { payer_wake: false } => {
-                    recover_live(client, db, job, stops, authority).await
+                    Box::pin(recover_live(client, db, job, stops, authority)).await
                 }
                 SecondTurn::Saved { payer_wake: true } => {
-                    recover_at_setup(client, db, job, stops, authority).await
+                    Box::pin(recover_at_setup(client, db, job, stops, authority)).await
                 }
             }
         }

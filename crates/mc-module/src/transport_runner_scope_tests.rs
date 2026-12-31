@@ -84,3 +84,19 @@ fn the_runner_route_is_opened_under_the_named_scope() {
         assert_eq!(runner_options(role, None).scope, None);
     }
 }
+
+/// Every caller up to a chat's worker embeds this future once for each place
+/// it calls from. With the SDK's own inside, a debug build of the worker needed
+/// more than the 8 MiB of stack that its threads have.
+#[test]
+fn a_call_to_a_runner_is_a_small_future() {
+    let client = SubcRunnerClient::new(
+        "unused-connection".into(),
+        Arc::new(crate::child_scopes::ChildScopes::new("size")),
+    );
+    let session = SessionRef::new("runner", "host", "chat");
+    let params = json!({});
+    let call = client.call_raw(&session, LLM_RUNNER_ROLE, ops::SESSION_SEND, &params, None);
+    let size = std::mem::size_of_val(&call);
+    assert!(size < 16 * 1024, "{size} bytes");
+}

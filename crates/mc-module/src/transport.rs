@@ -299,7 +299,7 @@ impl SharedConsumer {
         }
         let this = self.clone();
         self.runtime
-            .run(async move {
+            .run(Box::pin(async move {
                 this.cell
                     .get_or_try_init(|| async {
                         SubcConsumer::connect(&this.connection_file, ConsumerOptions::default())
@@ -308,7 +308,7 @@ impl SharedConsumer {
                     })
                     .await
                     .map(|_| ())
-            })
+            }))
             .await
             .map_err(|error| format!("connect interrupted: {error}"))?
             .map_err(|error| format!("connect: {error:?}"))?;
@@ -337,8 +337,11 @@ impl RunnerConsumer<'_> {
         F: std::future::Future<Output = Result<T, subc_client_rs::CallError>> + Send + 'static,
         T: Send + 'static,
     {
+        // The SDK's calls are large futures. Without the box, every caller up
+        // to a chat's worker holds one for each place it calls from, and a
+        // debug build needs several megabytes of stack for that.
         self.runtime
-            .run(operation(Arc::clone(self.consumer)))
+            .run(Box::pin(operation(Arc::clone(self.consumer))))
             .await
             .map_err(|error| subc_client_rs::CallError::OutcomeUnknown(Box::new(error)))?
     }
