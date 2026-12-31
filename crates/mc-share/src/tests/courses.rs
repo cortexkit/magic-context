@@ -4,7 +4,7 @@ pub(crate) use super::body;
 pub(super) use super::entropy;
 
 use super::{
-    memory_hub::{Answer, MemoryHub},
+    memory_hub::{Answer, MailboxImage, MemoryHub},
     run, Keys, SimTime,
 };
 use crate::{
@@ -1422,6 +1422,90 @@ fn ordinary_opaque_successors_keep_credits_without_resending() {
         assert_eq!(a.store.rows["x"].credit, old_credit);
         assert!(hub.mailbox.messages.is_empty());
     }
+}
+
+/// A computer that has read `rows` from the mailbox, and seen a full set it
+/// has no key for. Then only the full-set stream is put back to the image
+/// from before both. Also returns the mailbox without the last row.
+fn put_back_below_the_mailbox(
+    rows: &[Version],
+    time: &mut SimTime,
+) -> (MemoryHub, Node, MailboxImage) {
+    let mut hub = MemoryHub::new(1, 8_000_000, 8_000_000);
+    let mut a = Node::new("a", Keys::new([1]));
+    drain(&mut hub, time, &mut [&mut a]);
+    let files = hub.files.clone();
+    let (last, earlier) = rows.split_last().unwrap();
+    for row in earlier {
+        a.put(row.clone(), true);
+    }
+    drain(&mut hub, time, &mut [&mut a]);
+    let mailbox = hub.mailbox.clone();
+    a.put(last.clone(), true);
+    drain(&mut hub, time, &mut [&mut a]);
+    fixture_successor(&mut hub, "without-a-key-here", 2, Vec::new());
+    drain(&mut hub, time, &mut [&mut a]);
+    assert!(a
+        .store
+        .rows
+        .values()
+        .all(|row| matches!(row.credit, Some(Credit::Message(_)))));
+    hub.restore_files(files);
+    (hub, a, mailbox)
+}
+
+fn step_until(
+    hub: &mut MemoryHub,
+    node: &mut Node,
+    time: &mut SimTime,
+    position: impl Fn(u64) -> bool,
+) {
+    for _ in 0..50 {
+        if position(node.store.state().unwrap().position.number) {
+            return;
+        }
+        node.step(hub, time);
+    }
+    panic!("the reader never got to that position");
+}
+
+#[test]
+fn a_mailbox_put_back_while_it_is_reread_cannot_keep_the_credit_of_a_lost_message() {
+    let mut time = SimTime::seed(33);
+    let first = body("first", Rank::default(), "still in the mailbox", &[]);
+    let edit = body("edit", Rank::default(), "only in the lost message", &[]);
+    let (mut hub, mut a, mailbox) = put_back_below_the_mailbox(&[first, edit.clone()], &mut time);
+    // Its position is a message that the older mailbox has, too. Nothing but
+    // the missing credit can show that the one after it is gone.
+    step_until(&mut hub, &mut a, &mut time, |number| number == 1);
+    hub.restore_mailbox(mailbox);
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert!(hub.mailbox.messages.values().any(|message| {
+        run(wire::open_message(&a.keys, &message.bytes))
+            .is_ok_and(|versions| versions.contains(&edit))
+    }));
+}
+
+#[test]
+fn rereading_an_intact_mailbox_sends_nothing_again() {
+    let mut time = SimTime::seed(34);
+    let rows: Vec<_> = (0..1_000)
+        .map(|n| body(&format!("row-{n:04}"), Rank::default(), "sent once", &[]))
+        .collect();
+    let (mut hub, mut a, _) = put_back_below_the_mailbox(&rows, &mut time);
+    let accepted = hub.accepted.len();
+    assert!(hub.mailbox.messages.len() > 3);
+
+    // It went back, and no row counts as sent until it is read again.
+    step_until(&mut hub, &mut a, &mut time, |number| number == 0);
+    assert_eq!(a.store.pending(rows.len()).unwrap().len(), rows.len());
+    // A new start in the middle must not send the rest either.
+    step_until(&mut hub, &mut a, &mut time, |number| number == 2);
+    assert!(a.store.has_pending().unwrap());
+    a.stop();
+    drain(&mut hub, &mut time, &mut [&mut a]);
+    assert!(!a.store.has_pending().unwrap());
+    assert_eq!(hub.accepted.len(), accepted);
 }
 
 #[test]

@@ -183,6 +183,10 @@ impl Engine {
                 state.position = current.head.position();
                 self.restart_reader = true;
                 reread_suffix = true;
+                // The position was the only witness for the messages after the
+                // file. If the mailbox is put back again before they are all
+                // reread, nothing else would show that their credit is gone.
+                reconcile(store, &current.file.file, at, true)?;
             }
             state.line = Some(current.head.line.clone());
             state.inaccessible = None;
