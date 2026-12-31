@@ -82,7 +82,7 @@ async fn run(seed: u64) {
     }
     memory(other, "pj-a", "Created while other computers were offline.");
 
-    let remove = || {
+    let remove = |settled: bool| {
         other.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
             let id: i64 = tx
@@ -92,9 +92,13 @@ async fn run(seed: u64) {
                     |row| row.get(0),
                 )
                 .unwrap();
-            let digest = removal::settled_digest(&tx, "memory", id, &removed)
-                .unwrap()
-                .unwrap();
+            let digest = removal::content_digest(&tx, "memory", id).unwrap().unwrap();
+            assert_eq!(
+                removal::settled_digest(&tx, "memory", id, &removed)
+                    .unwrap()
+                    .as_deref(),
+                settled.then_some(digest.as_str())
+            );
             let box_id = box_of(peer as u8 + 1);
             assert_eq!(
                 removal::delete_reviewed(
@@ -110,13 +114,13 @@ async fn run(seed: u64) {
                     }
                 )
                 .unwrap(),
-                Some(true)
+                Some(settled)
             );
             tx.commit().unwrap();
         });
     };
     if remove_before_begin {
-        remove();
+        remove(true);
     }
 
     let mut candidates = Vec::new();
@@ -133,7 +137,7 @@ async fn run(seed: u64) {
         )
         .unwrap();
         if index == peer && !remove_before_begin {
-            remove();
+            remove(false);
         }
         let steps = 1 + choose(&mut random, 8);
         for _ in 0..steps {
@@ -157,6 +161,11 @@ async fn run(seed: u64) {
         candidates.extend(pending_versions(db.clone()));
         next.join(db.clone(), box_of(index as u8 + 1));
         next.rest();
+        if index == peer && !remove_before_begin {
+            remove(true);
+            candidates.extend(pending_versions(db.clone()));
+            next.rest();
+        }
     }
 
     let mut reference = std::collections::BTreeMap::new();

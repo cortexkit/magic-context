@@ -270,7 +270,13 @@ async fn measure_change_over(computers: usize, rows_per_computer: i64) {
                 }
                 if activity == 0 { break; }
             }
-        }).await.expect("both legacy stores should catch up");
+        }).await.unwrap_or_else(|_| {
+            let progress: Vec<_> = nodes.iter().map(|(node, _, _, _, replica)| (
+                replica.position().unwrap(),
+                node.count("SELECT count(*) FROM replica_outbox"),
+            )).collect();
+            panic!("legacy stores did not catch up; (position, outbox records) per computer: {progress:?}");
+        });
         let legacy = admin.get_stream(STREAM).await.unwrap();
         let tail = legacy.cached_info().state.last_sequence;
         let rows = rows_per_computer * computers as i64;
@@ -305,7 +311,15 @@ async fn measure_change_over(computers: usize, rows_per_computer: i64) {
                     && node.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL OR credit_number IS NOT NULL") == rows) { break; }
                 tokio::time::sleep(millis(5)).await;
             }
-        }).await.expect("all mailbox stores should credit every row");
+        }).await.unwrap_or_else(|_| {
+            let progress: Vec<_> = running.iter().map(|(node, _)| (
+                node.count("SELECT count(*) FROM shared_rows"),
+                node.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL OR credit_number IS NOT NULL"),
+                node.trace.steps.load(SeqCst),
+                node.trace.idle.load(SeqCst),
+            )).collect();
+            panic!("mailbox stores did not credit {rows} rows; (versions, credited, steps, idle) per computer: {progress:?}");
+        });
         let after = proxy.traffic();
         let (wait, writes) = writer.finish();
         eprintln!("{computers} scoped stores with {rows_per_computer} original rows each: legacy {:?}; seal to convergence {:?}; module publishes and API requests {}, outgoing bytes {}, incoming bytes {}, writer longest wait {wait:?} over {writes} writes", cut - start, cut.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2);

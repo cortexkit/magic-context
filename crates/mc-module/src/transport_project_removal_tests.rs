@@ -164,6 +164,15 @@ async fn removal_review_uses_the_durable_stage_and_not_the_abandoned_outbox() {
     use mc_db::shared_store::change_over::{begin, convert_with_policy, finish, OldStream};
 
     let fixture = removal_fixture();
+    let context = fixture.context();
+    context
+        .execute_batch(&format!(
+            "DELETE FROM memories WHERE level = 'project' AND owner_id = '{PROJECT}'
+           AND global_id IS NOT 'portable.m2';
+         DELETE FROM memory_observations WHERE project_id = '{PROJECT}';
+         DELETE FROM primers WHERE project_path = '{PROJECT}';"
+        ))
+        .unwrap();
     let handler = removal_handler(&fixture, State::On);
     let caller = desktop(&handler).await;
     let check = |reply: &Value, count: u64| {
@@ -198,7 +207,6 @@ async fn removal_review_uses_the_durable_stage_and_not_the_abandoned_outbox() {
     hub.join(db, COMPUTER.to_owned());
     hub.rest();
 
-    let context = fixture.context();
     context.execute_batch("UPDATE replica_ids SET seq = NULL WHERE global_id = 'portable.m2';
         INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor, state)
             SELECT 'memory', id, global_id, 99, 98, 'update', 1, 'fixture', 'pending' FROM memories WHERE global_id = 'portable.m2';").unwrap();
