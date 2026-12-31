@@ -13,6 +13,7 @@ use subc_protocol::{scope::ScopeKind, Principal, RouteTarget};
 
 const STATUS: &str = "chat.status";
 const KNOWN: &str = "chat.known";
+use crate::management::Management;
 use crate::module::chat_erase::{KnownRequest, Request as EraseRequest, METHOD as ERASE};
 
 #[derive(Clone)]
@@ -20,6 +21,8 @@ struct PersonalRoute {
     harness: String,
     chat: Option<SessionRef>,
     project: Option<String>,
+    /// The chat's folder: its settings say how the chat is managed.
+    folder: Option<String>,
 }
 
 fn personal_owner(request: &RouteBindRequest) -> Option<PersonalRoute> {
@@ -44,6 +47,7 @@ fn personal_owner(request: &RouteBindRequest) -> Option<PersonalRoute> {
         chat,
         harness,
         project: scope.project_id.clone(),
+        folder: scope.workdir.clone(),
     })
 }
 
@@ -146,6 +150,7 @@ mod tests {
                     harness: "opencode2".into(),
                     chat: None,
                     project: None,
+                    folder: None,
                 },
             ),
         );
@@ -283,6 +288,84 @@ mod tests {
         }
     }
 
+    /// The app's window must not show a switched-off chat as looked after.
+    #[tokio::test]
+    async fn a_chats_status_says_who_shortens_it() {
+        use crate::config::{test_support::rewrite_config, Config, Loader};
+        use crate::personal::tests::{head_setup, route, stamp};
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user.jsonc");
+        let client = super::super::SubcRunnerClient::new(
+            root.path().join("unused.sock"),
+            std::sync::Arc::new(crate::child_scopes::ChildScopes::new(crate::MODULE_ID)),
+        );
+        let context =
+            crate::context_db::ContextDb::create_for_tests(&root.path().join("context.db"))
+                .unwrap();
+        let handler = Handler::new(crate::module::Module::new(
+            client,
+            Config::Files(Loader::with_user_path(user.clone())),
+            Some(context),
+            Some(crate::store::Store::open(&root.path().join("sessions.db")).unwrap()),
+        ));
+        let mut bind = RouteBindRequest::new(
+            RouteHandle::detached(1, 1),
+            RouteTarget::ManagementSurface {
+                module_id: crate::MODULE_ID.into(),
+            },
+            subc_protocol::BindIdentity::new("opencode2", "own-chat"),
+        )
+        .with_call_mode(CallMode::Classic);
+        bind.principal = Some(crate::personal::tests::owner());
+        let folder = root.path().to_str().unwrap().to_owned();
+        bind.scope = Some(stamp(ScopeKind::Head, Some(true)).with_workdir(Some(folder)));
+        let window = personal_owner(&bind).unwrap();
+        let status = async || {
+            handler
+                .window_answer(
+                    STATUS,
+                    window.clone(),
+                    br#"{"method":"chat.status","params":{}}"#,
+                )
+                .await
+                .unwrap()
+        };
+        let set_up = |host_can_compact| {
+            let mut request = head_setup();
+            request.host_can_compact = host_can_compact;
+            let chat = route(root.path(), "own-chat", true, ScopeKind::Head);
+            handler.module.setup(chat, request).unwrap();
+        };
+
+        assert_eq!(status().await["manages"], "context");
+        rewrite_config(&user, r#"{"enabled":false}"#, 1);
+        let off = status().await;
+        assert_eq!(off["manages"], "nothing");
+        for part in [
+            "usage",
+            "summaries",
+            "queue",
+            "memories",
+            "notes",
+            "nightly",
+        ] {
+            assert!(off[part].is_null(), "{part}: {off}");
+        }
+
+        // From the first Setup on, the chat is what that Setup made of it.
+        rewrite_config(&user, "{}", 2);
+        set_up(Some(true));
+        rewrite_config(&user, r#"{"compaction":{"enabled":false}}"#, 3);
+        assert_eq!(status().await["manages"], "context");
+        set_up(Some(true));
+        let head = status().await;
+        assert_eq!(head["manages"], "head");
+        assert!(head["summaries"].is_null() && head["queue"].is_null());
+        assert!(head["memories"].is_object() && head["notes"].is_object());
+        set_up(None);
+        assert_eq!(status().await["manages"], "context");
+    }
+
     #[test]
     fn personal_window_refuses_commands_that_would_open_an_approval_card() {
         let key = SessionRef::new(PERSONAL_OWNER, "pi", "fixture-chat");
@@ -411,7 +494,14 @@ impl Handler {
         match (method, route.chat) {
             (STATUS, Some(key)) => {
                 crate::app_read::object(&params, &[])?;
+                let management = self.module.managed_as(&key, route.folder.as_deref());
+                if management == Management::Nothing {
+                    return Ok(super::status::switched_off());
+                }
                 let mut status = self.module.app_read().chat_status(key).await?;
+                if management == Management::HeadOnly {
+                    super::status::host_compacts(&mut status);
+                }
                 let personal = self
                     .module
                     .nightly_personal_projects(crate::summary::account_wait::now_ms())

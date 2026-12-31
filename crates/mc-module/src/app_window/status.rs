@@ -88,7 +88,7 @@ impl Replica {
         Ok(json!({
             "schema": 1,
             "as_of_ms": now,
-            "manages": manages(key),
+            "manages": "context",
             "usage": usage,
             "parts": parts,
             "summaries": {
@@ -192,8 +192,34 @@ impl Replica {
     }
 }
 
-fn manages(_key: &SessionRef) -> &'static str {
-    "context"
+/// A chat for which Magic Context is switched off. Numbers from before would
+/// look as if it still looked after the chat.
+pub(super) fn switched_off() -> Value {
+    json!({
+        "schema": 1,
+        "as_of_ms": summarizer::status_now(),
+        "manages": "nothing",
+        "usage": null,
+        "parts": [],
+        "summaries": null,
+        "queue": null,
+        "memories": null,
+        "notes": null,
+        "nightly": null,
+        "problems": [],
+    })
+}
+
+/// A chat that gets memories, project documents and the profile, while its
+/// app shortens it: it has no summaries, no threshold, and nothing queued
+/// with `ctx_reduce`.
+pub(super) fn host_compacts(status: &mut Value) {
+    status["manages"] = json!("head");
+    status["summaries"] = Value::Null;
+    status["queue"] = Value::Null;
+    if let Some(usage) = status["usage"].as_object_mut() {
+        usage.insert("threshold".into(), Value::Null);
+    }
 }
 
 fn usage(meta: &Value, breakdown: &Value) -> Value {

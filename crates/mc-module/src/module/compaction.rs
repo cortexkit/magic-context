@@ -288,6 +288,19 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Ok(QueuedSetup { wait, answer })
     }
 
+    /// How a person's own chat is managed now: as its last Setup decided, and
+    /// before any Setup of this process as the settings of `folder` say.
+    pub(crate) fn managed_as(
+        &self,
+        session: &SessionRef,
+        folder: Option<&str>,
+    ) -> crate::management::Management {
+        let set_up = self.inner.set_up.lock().expect("setup sessions");
+        let held = set_up.get(session).map(|setup| setup.management);
+        drop(set_up);
+        held.unwrap_or_else(|| crate::management::personal(&self.inner.config, folder))
+    }
+
     /// Whether a notice or ride (`kind`) with `conditions` belongs to the
     /// statement epoch of the session's newest Setup, as `set_up` records
     /// it, checked as the statement arrives, before anything else (see the
