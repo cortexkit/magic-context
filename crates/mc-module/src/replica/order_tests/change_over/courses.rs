@@ -12,11 +12,14 @@ fn choose(state: &mut u64, count: usize) -> usize {
 async fn run(seed: u64) {
     let mut random = seed;
     let hub = InMemoryHub::new();
-    let size = 2 + choose(&mut random, 3);
+    let size = 2 + choose(&mut random, 4);
     let computers: Vec<_> = (1..=size).map(|id| Computer::new(&hub, id as u8)).collect();
     let author = choose(&mut random, size);
     let peer = (author + 1) % size;
-    let first = choose(&mut random, size);
+    let mut order: Vec<_> = (0..size).collect();
+    for last in (1..size).rev() {
+        order.swap(last, choose(&mut random, last + 1));
+    }
     let initiator = &computers[author];
     let other = &computers[peer];
     for text in [
@@ -118,8 +121,7 @@ async fn run(seed: u64) {
 
     let mut candidates = Vec::new();
     let mut next = TransitionHub::new(seed);
-    for offset in 0..size {
-        let index = (first + offset) % size;
+    for index in order {
         let computer = &computers[index];
         let db = &computer.db;
         begin(

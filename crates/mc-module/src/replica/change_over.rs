@@ -189,6 +189,10 @@ struct FirstRun {
 }
 
 impl FirstRun {
+    fn can_begin(self, now: i64) -> bool {
+        self.local == 0 || now.saturating_sub(self.local) >= DAY
+    }
+
     fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
         let local = db_change::first_run(conn, crate::memory_writes::now_ms())?;
         // Zero only means there is no local format to roll back to. The
@@ -360,6 +364,21 @@ mod tests {
         assert!(may_seal(false, true, start, start));
         assert!(!may_seal(false, false, start, start + GRACE - 1));
         assert!(may_seal(false, false, start, start + GRACE));
+    }
+
+    #[test]
+    fn the_day_to_undo_applies_even_when_the_fleet_is_already_ready() {
+        let first = FirstRun {
+            local: 5 * DAY,
+            hub: 5 * DAY,
+        };
+        assert!(!first.can_begin(6 * DAY - 1));
+        assert!(first.can_begin(6 * DAY));
+        assert!(FirstRun {
+            local: 0,
+            hub: 5 * DAY
+        }
+        .can_begin(5 * DAY));
     }
 
     #[tokio::test(start_paused = true)]

@@ -9,7 +9,7 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::context_db::ContextDb;
 
-use super::{busy, floor, DbRetry, FirstRun, Health, Management, DAY, GRACE, INTERVAL};
+use super::{busy, floor, DbRetry, FirstRun, Health, Management, GRACE, INTERVAL};
 use crate::replica::{
     apply::UNREAD,
     hub::StreamInfo,
@@ -255,7 +255,7 @@ impl Legacy {
             return false;
         }
         let now = crate::memory_writes::now_ms();
-        if self.first.local != 0 && now.saturating_sub(self.first.local) < DAY {
+        if !self.first.can_begin(now) {
             return false;
         }
         let (Some(tail), Some(seen), Some(hub)) = (&self.tail, &self.seen, hub) else {
@@ -430,6 +430,7 @@ fn same_tail(tail: &Tail, expected: OldStream) -> bool {
 mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
+    use super::super::DAY;
     use super::*;
     use crate::replica::{
         hub::{Ack, HubMessage},

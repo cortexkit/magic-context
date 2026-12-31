@@ -3,6 +3,7 @@ use std::sync::{
     Arc,
 };
 
+use super::super::DAY;
 use super::*;
 use crate::replica::{
     epochs::UnknownEpochs,
