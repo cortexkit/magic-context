@@ -920,7 +920,7 @@ impl Live {
                     begin = async {
                         rollout.poll(replica, *wire, stream.1, &admission, &self.health).await;
                         if rollout.next() <= Instant::now() { return false; }
-                        rollout.begin_if_ready(replica, *wire, stream.1, &admission, &self.health).await
+                        rollout.begin_if_ready(replica, *wire, stream.1, &admission, &self.health, &self.epoch_wake).await
                     } => begin,
                 };
                 if begin {
@@ -946,7 +946,7 @@ impl Live {
                     if let Some((rollout, _)) = rollout.as_ref() {
                         if rollout.draining() {
                             if !rollout.has_tail() { return Ok(None); }
-                            return replica.drain_round(&admission).await;
+                            return replica.drain_round(&admission, rollout.missing_key_cutoff()).await;
                         }
                     }
                     replica.round(&self.hub_gate, stream.1).await

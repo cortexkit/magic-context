@@ -136,6 +136,14 @@ pub struct Following {
     pub pending: u64,
 }
 
+/// A stream-info reply used to prove an exact legacy cutoff.
+#[cfg(feature = "memory-replica")]
+pub struct RolloutInfo {
+    pub info: StreamInfo,
+    pub messages: u64,
+    pub sealed: bool,
+}
+
 /// The JetStream calls [`NatsHub`] makes.
 #[async_trait]
 pub trait HubStream: Send + Sync {
@@ -154,7 +162,7 @@ pub trait HubStream: Send + Sync {
 
     /// Stream info for the rollout. An unanswered request is not absence.
     #[cfg(feature = "memory-replica")]
-    async fn rollout_info(&self, _name: &str) -> Result<Option<(StreamInfo, u64)>, Fault> {
+    async fn rollout_info(&self, _name: &str) -> Result<Option<RolloutInfo>, Fault> {
         Err(Fault::Failed("stream detection is unavailable".into()))
     }
 
@@ -651,12 +659,16 @@ impl HubStream for JetStream {
     }
 
     #[cfg(feature = "memory-replica")]
-    async fn rollout_info(&self, name: &str) -> Result<Option<(StreamInfo, u64)>, Fault> {
+    async fn rollout_info(&self, name: &str) -> Result<Option<RolloutInfo>, Fault> {
         use jetstream::{context::GetStreamErrorKind, ErrorCode};
         match self.context.get_stream(name).await {
             Ok(stream) => {
                 let info = stream.cached_info();
-                Ok(Some((stream_info(info), info.state.messages)))
+                Ok(Some(RolloutInfo {
+                    info: stream_info(info),
+                    messages: info.state.messages,
+                    sealed: info.config.sealed,
+                }))
             }
             Err(error)
                 if matches!(error.kind(), GetStreamErrorKind::JetStream(reply)

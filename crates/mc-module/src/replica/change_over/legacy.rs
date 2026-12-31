@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use cortexkit_bus_naming::federation::HUB_MEMORY_BOX_STREAM;
+use futures_util::FutureExt as _;
 use mc_db::shared_store::change_over::{self as db_change, OldStream};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::{sync::Notify, time::Instant};
 
 use crate::context_db::ContextDb;
 
@@ -13,7 +14,7 @@ use crate::replica::{
     apply::UNREAD,
     hub::StreamInfo,
     hub_gate::Admission,
-    nats::{HubStream, STREAM},
+    nats::{HubStream, RolloutInfo, STREAM},
     Replica,
 };
 
@@ -38,6 +39,7 @@ pub(in crate::replica) struct Legacy {
     loaded: bool,
     dirty: bool,
     tail: Option<Tail>,
+    final_reread: Option<(Seen, OldStream)>,
     look_at: Instant,
     db_at: Instant,
     db_retry: DbRetry,
@@ -52,6 +54,7 @@ impl Legacy {
             loaded: false,
             dirty: false,
             tail: None,
+            final_reread: None,
             look_at: Instant::now(),
             db_at: Instant::now(),
             db_retry: DbRetry::default(),
@@ -62,6 +65,7 @@ impl Legacy {
     pub(in crate::replica) fn connected(&mut self) {
         self.look_at = Instant::now();
         self.tail = None;
+        self.final_reread = None;
         self.management.wake();
     }
 
@@ -102,6 +106,7 @@ impl Legacy {
                 Ok(seen) => {
                     self.seen = seen;
                     self.loaded = true;
+                    self.look_at = Instant::now();
                     self.db_retry.recovered(health);
                 }
                 Err(error) => self.retry(health, error),
@@ -140,7 +145,10 @@ impl Legacy {
             && self.management.capability().await == Some(true)
             && admission.boundary().await.is_ok()
         {
-            new_and_empty = matches!(wire.rollout_info(STREAM).await, Ok(Some((_, 0))));
+            new_and_empty = matches!(
+                wire.rollout_info(STREAM).await,
+                Ok(Some(RolloutInfo { messages: 0, .. }))
+            );
         }
         health.set_draining(self.draining());
         if self
@@ -173,7 +181,10 @@ impl Legacy {
                     );
                 }
                 Ok(self.first.local == 0
-                    && matches!(wire.rollout_info(STREAM).await, Ok(Some((_, 0)))))
+                    && matches!(
+                        wire.rollout_info(STREAM).await,
+                        Ok(Some(RolloutInfo { messages: 0, .. }))
+                    ))
             }
             Ok(Some(_)) => {
                 // Remember the mailbox immediately, even when the sealed
@@ -185,12 +196,14 @@ impl Legacy {
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .map(|(info, _)| info.created.as_str());
+                    .map(|reply| reply.info.created.as_str());
                 let seen = remember(self.seen.as_ref(), hub, created, at);
                 self.save_seen(db, seen)?;
-                self.tail = old
-                    .ok()
-                    .map(|old| old.map_or(Tail::Removed, |(info, _)| Tail::Present(info)));
+                self.tail = match old {
+                    Ok(Some(reply)) if reply.sealed => Some(Tail::Present(reply.info)),
+                    Ok(None) => Some(Tail::Removed),
+                    _ => None,
+                };
                 Ok(false)
             }
         }
@@ -217,6 +230,18 @@ impl Legacy {
         self.tail.is_some()
     }
 
+    pub(in crate::replica) fn missing_key_cutoff(&self) -> Option<u64> {
+        self.cutoff_at(crate::memory_writes::now_ms())
+    }
+
+    fn cutoff_at(&self, now: i64) -> Option<u64> {
+        let Tail::Present(info) = self.tail.as_ref()? else {
+            return None;
+        };
+        let seen = self.seen.as_ref()?;
+        (now.saturating_sub(seen.at) >= GRACE).then_some(info.last_seq)
+    }
+
     pub(in crate::replica) async fn begin_if_ready(
         &mut self,
         replica: &Replica,
@@ -224,6 +249,7 @@ impl Legacy {
         hub: Option<&str>,
         admission: &Admission<'_>,
         health: &Health,
+        epoch_wake: &Notify,
     ) -> bool {
         if !self.loaded || self.dirty || Instant::now() < self.db_at {
             return false;
@@ -244,6 +270,19 @@ impl Legacy {
                 return false;
             }
         };
+        if matches!(tail, Tail::Present(_)) && old.gap {
+            let proof = (seen.clone(), old);
+            if self.final_reread.as_ref() != Some(&proof) {
+                // There may be more missing-key records now than there were
+                // before the tail was reached. Sweep them all with today's keys.
+                self.final_reread = Some(proof);
+                replica.reset_rereads();
+                return false;
+            }
+            if !replica.rereads_exhausted() {
+                return false;
+            }
+        }
         // A move after the last scheduled look must not turn a new hub with
         // an open legacy stream into a conversion of the previous hub's tail.
         if self.management.capability().await != Some(true) || admission.boundary().await.is_err() {
@@ -285,6 +324,13 @@ impl Legacy {
         if admission.checkpoint().await.is_err() {
             return false;
         }
+        if old.gap
+            && matches!(self.tail, Some(Tail::Present(_)))
+            && epoch_wake.notified().now_or_never().is_some()
+        {
+            replica.reset_rereads();
+            return false;
+        }
         match begin(&replica.db, old) {
             Ok(()) => {
                 self.db_retry.recovered(health);
@@ -314,6 +360,10 @@ impl Legacy {
         self.look_at = self.look_at.min(self.db_at);
     }
 }
+
+#[cfg(test)]
+#[path = "missing_keys_tests.rs"]
+mod missing_keys_tests;
 
 #[derive(Debug)]
 enum BeginError {
@@ -359,14 +409,13 @@ fn remember(last: Option<&Seen>, hub: &str, created: Option<&str>, now: i64) -> 
 
 fn ready(db: &ContextDb, tail: &Tail, expired: bool) -> rusqlite::Result<Option<OldStream>> {
     db.with_connection(|conn| {
-        let (position, created, held, reread): (u64, Option<String>, bool, bool) = conn.query_row(&format!(
-            "SELECT stream_seq, stream_created, held_epoch IS NOT NULL,
+        let (position, created, reread): (u64, Option<String>, bool) = conn.query_row(&format!(
+            "SELECT stream_seq, stream_created,
              EXISTS(SELECT 1 FROM replica_restore) OR EXISTS(SELECT 1 FROM replica_rejects WHERE {UNREAD})
-             FROM replica_state WHERE id = 1"), [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+             FROM replica_state WHERE id = 1"), [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         let Tail::Present(info) = tail else { return Ok(Some(OldStream { last_seq: position, gap: true })); };
         if created.as_deref() != Some(&info.created) { return Ok(None); }
-        let gap = position < info.last_seq || reread;
-        Ok((!gap || expired && (position >= info.last_seq || held)).then_some(OldStream { last_seq: info.last_seq, gap }))
+        Ok((position >= info.last_seq && (!reread || expired)).then_some(OldStream { last_seq: info.last_seq, gap: reread }))
     })
 }
 
@@ -387,7 +436,7 @@ mod tests {
         nats::{Fault, Following},
     };
 
-    type ProbeReply = Result<Option<(StreamInfo, u64)>, Fault>;
+    type ProbeReply = Result<Option<RolloutInfo>, Fault>;
 
     struct Wire(Mutex<VecDeque<(&'static str, ProbeReply)>>);
 
@@ -434,19 +483,22 @@ mod tests {
                 )),
             )
         };
-        let found = |name| {
-            Ok(Some((
-                StreamInfo {
+        let found = |name, sealed| {
+            Ok(Some(RolloutInfo {
+                info: StreamInfo {
                     created: name,
                     last_seq: 7,
                     space: Default::default(),
                 },
-                7,
-            )))
+                messages: 7,
+                sealed,
+            }))
         };
         let wire = Wire(Mutex::new(VecDeque::from([
-            (HUB_MEMORY_BOX_STREAM, found("box".into())),
-            (STREAM, found("old".into())),
+            (HUB_MEMORY_BOX_STREAM, found("box".into(), false)),
+            (STREAM, found("old".into(), true)),
+            (HUB_MEMORY_BOX_STREAM, found("box".into(), false)),
+            (STREAM, found("old".into(), false)),
             (
                 HUB_MEMORY_BOX_STREAM,
                 Err(Fault::Failed("timed out".into())),
@@ -459,6 +511,12 @@ mod tests {
         assert!(!legacy.probe(&db, &wire, "home").await.unwrap());
         assert!(legacy.draining());
         assert!(legacy.has_tail());
+        legacy.probe(&db, &wire, "home").await.unwrap();
+        assert!(legacy.draining());
+        assert!(
+            !legacy.has_tail(),
+            "an open stream cannot supply a sealed cutoff"
+        );
         let seen = legacy.seen.clone();
         drop(legacy);
         drop(db);
@@ -499,7 +557,7 @@ mod tests {
         let admission = Admission::ungated();
         let calls = hub.publish_calls();
         memory(&newer, "pj-a", "Written during the read-only drain.");
-        newer.replica.drain_round(&admission).await.unwrap();
+        newer.replica.drain_round(&admission, None).await.unwrap();
         assert_eq!(
             hub.publish_calls(),
             calls,
@@ -534,7 +592,7 @@ mod tests {
             .live()
             .contains(&"Written on an older computer weeks later.".to_owned()));
         let calls = hub.publish_calls();
-        older.replica.drain_round(&admission).await.unwrap();
+        older.replica.drain_round(&admission, None).await.unwrap();
         assert_eq!(hub.publish_calls(), calls);
         convert(&older);
         next.join(older.db.clone(), box_of(2));
@@ -601,10 +659,8 @@ mod tests {
         assert_eq!(ready(&db, &tail, false).unwrap(), None);
         assert_eq!(
             ready(&db, &tail, true).unwrap(),
-            Some(OldStream {
-                last_seq: 7,
-                gap: true
-            })
+            None,
+            "the deadline does not waive reading the tail"
         );
         assert_eq!(
             ready(&db, &Tail::Removed, false).unwrap(),
@@ -665,14 +721,14 @@ mod tests {
         let observed = Instant::now();
         let expired = || observed.elapsed().as_millis() >= GRACE as u128;
         for node in [&late, &missing] {
-            assert!(node.replica.drain_round(&admission).await.is_err());
+            assert!(node.replica.drain_round(&admission, None).await.is_err());
             assert_eq!(ready(&node.db, &tail, expired()).unwrap(), None);
         }
 
         tokio::time::advance(Duration::from_secs(13 * 24 * 3600)).await;
         late_vault.receive(2);
         late.replica.reset_rereads();
-        late.replica.drain_round(&admission).await.unwrap();
+        late.replica.drain_round(&admission, None).await.unwrap();
         assert_eq!(late.live(), ["Only the next key opens this."]);
         assert_eq!(
             ready(&late.db, &tail, expired()).unwrap(),
@@ -683,6 +739,12 @@ mod tests {
         );
         assert_eq!(ready(&missing.db, &tail, expired()).unwrap(), None);
         tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+        assert_eq!(ready(&missing.db, &tail, expired()).unwrap(), None);
+        missing
+            .replica
+            .drain_round(&admission, Some(info.last_seq))
+            .await
+            .unwrap();
         assert_eq!(
             ready(&missing.db, &tail, expired()).unwrap(),
             Some(OldStream {

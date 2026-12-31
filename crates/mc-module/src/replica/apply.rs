@@ -122,6 +122,35 @@ pub(super) const UNREAD: &str = "(reason GLOB 'unread by ck-mc *: *'
                   'invalid project removal tombstone',
                   'inconsistent project removal tombstone'))";
 
+#[derive(Clone, Copy)]
+pub(super) enum ReadMode {
+    Follow,
+    #[cfg(feature = "memory-replica")]
+    Drain {
+        cutoff: Option<u64>,
+    },
+}
+
+impl ReadMode {
+    fn draining(self) -> bool {
+        match self {
+            Self::Follow => false,
+            #[cfg(feature = "memory-replica")]
+            Self::Drain { .. } => true,
+        }
+    }
+
+    fn can_pass_missing_key(self, sequence: u64) -> bool {
+        #[cfg(not(feature = "memory-replica"))]
+        let _ = sequence;
+        match self {
+            Self::Follow => false,
+            #[cfg(feature = "memory-replica")]
+            Self::Drain { cutoff } => cutoff.is_some_and(|cutoff| sequence <= cutoff),
+        }
+    }
+}
+
 /// `reason`, marked with the build that couldn't read the message. The mark
 /// is part of the text, because a record holds nothing else that could tell
 /// a later build to read the message again.
@@ -147,25 +176,25 @@ impl Replica {
         &self,
         admission: &Admission<'_>,
     ) -> Result<usize, RoundError> {
-        self.follow_with_rereads(admission, false).await
+        self.follow_with_rereads(admission, ReadMode::Follow).await
     }
 
     pub(super) async fn follow_with_rereads(
         &self,
         admission: &Admission<'_>,
-        draining: bool,
+        mode: ReadMode,
     ) -> Result<usize, RoundError> {
         self.require_legacy()?;
         admission.boundary().await?;
         if self.hub.starts_consumer(self.position()?).await {
             self.check_stream(admission).await?;
         }
-        if self.restore(admission, draining).await? {
+        if self.restore(admission, mode).await? {
             admission.boundary().await?;
         } else {
             admission.checkpoint().await?;
         }
-        let reread = self.reread(admission, draining).await?;
+        let reread = self.reread(admission, mode.draining()).await?;
         let after = self.position()?;
         let messages = self
             .hub
@@ -176,7 +205,7 @@ impl Replica {
             return Ok(reread);
         }
         for batch in batches(&messages) {
-            self.apply_batch(admission, batch).await?;
+            self.apply_batch(admission, batch, mode).await?;
         }
         Ok(messages.len())
     }
@@ -186,6 +215,7 @@ impl Replica {
         &self,
         admission: &Admission<'_>,
         messages: &[HubMessage],
+        mode: ReadMode,
     ) -> Result<(), RoundError> {
         let (openings, mut auth_failure) = self.open(admission, messages).await?;
         for (message, opening) in messages.iter().zip(openings) {
@@ -204,6 +234,22 @@ impl Replica {
                     Ok(Incoming::Removal(body, reviewed_writer))
                 }
                 Opening::Skip(rejection) => Err(rejection),
+                Opening::Hold {
+                    missing: Some(epoch),
+                    ..
+                } if mode.can_pass_missing_key(message.seq) => {
+                    // Advancing the position and leaving a reread record must
+                    // commit together. Other kinds of refusals still hold.
+                    self.reset_rereads();
+                    Err(Rejection {
+                        reason: unread(&format!(
+                            "the vault still doesn't hold epoch {epoch}'s key"
+                        )),
+                        global_id: serde_json::from_slice::<Envelope>(&message.payload)
+                            .ok()
+                            .map(|envelope| envelope.global_id),
+                    })
+                }
                 Opening::Hold {
                     why,
                     alert,
@@ -493,7 +539,7 @@ impl Replica {
 
     /// Read again, by sequence, each message queued to be read again
     /// ([`reconcile`]), and apply it if it still decides its row.
-    async fn restore(&self, admission: &Admission<'_>, draining: bool) -> Result<bool, RoundError> {
+    async fn restore(&self, admission: &Admission<'_>, mode: ReadMode) -> Result<bool, RoundError> {
         let (queued, restore_held): (Vec<(String, u64)>, bool) = self
             .db
             .with_connection(|conn| {
@@ -543,6 +589,12 @@ impl Replica {
                 (
                     _,
                     Opening::Hold {
+                        missing: Some(_), ..
+                    },
+                ) if mode.can_pass_missing_key(seq) => continue,
+                (
+                    _,
+                    Opening::Hold {
                         why,
                         alert,
                         missing,
@@ -558,7 +610,7 @@ impl Replica {
                     .map_err(|error| format!("applying {seq} again: {error}"))?,
                 // Keep the unresolved row and its sequence for conversion's
                 // fallback rank if they cannot be recovered before the deadline.
-                (_, _) if draining => continue,
+                (_, _) if mode.draining() => continue,
                 (_, opening) => {
                     let why = match opening {
                         Opening::Skip(rejection) => rejection.reason,
@@ -695,6 +747,7 @@ impl Replica {
                     }
                     // The message no longer opens, or doesn't open now. Its
                     // record names what was found when it did, so it stays.
+                    Opening::Hold { missing: None, .. } if draining => return Ok(read),
                     Opening::Skip(_) | Opening::Hold { .. } => None,
                 };
                 if let Some(body) = body {
