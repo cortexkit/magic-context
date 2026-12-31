@@ -524,6 +524,26 @@ async fn the_real_mac_list_keeps_the_embedding_identity_and_wire_bytes() {
     assert!(fake.params("models.catalog").is_empty());
 }
 
+/// On a computer without a graphics card the engine's default runs on the
+/// processor. It serves without a named model and with one.
+#[tokio::test]
+async fn a_computer_without_a_graphics_card_embeds_on_its_processor() {
+    const LIST: &str = include_str!("../../testdata/synapse-no-graphics-card-v1/models-list.json");
+    let list: Value = serde_json::from_str(LIST).unwrap();
+    let rows = &list["response"]["result"]["models"];
+    for model in ["", "bekko-embedding-a25m"] {
+        let fake = Fake::serving(rows.as_array().unwrap().clone());
+        let provider = resolve(json!({"embedding": {"model": model}}), json!({}))
+            .unwrap()
+            .with_synapse_link(&Link::over(Arc::clone(&fake)))
+            .unbound();
+        assert!(provider.embed_query("where is the parser").await.is_some());
+        let request = &fake.params("embed.query")[0];
+        assert_eq!(request["model"], "bekko-embedding-a25m-cpu");
+        assert_eq!(request["required_fingerprint"], rows[0]["fingerprints"][0]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_explicit_missing_embedding_model_never_uses_the_marked_default() {
     let fake = Fake::serving(lanes(DEFAULT_MODEL, [true; 4]));

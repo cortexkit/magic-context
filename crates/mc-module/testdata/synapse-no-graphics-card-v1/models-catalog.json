@@ -1,0 +1,134 @@
+{
+  "request": {
+    "method": "models.catalog",
+    "params": {
+      "runnable_here": true,
+      "task": "embed"
+    }
+  },
+  "response": {
+    "result": {
+      "catalog_revision": 2,
+      "models": [
+        {
+          "backends": [
+            {
+              "backend": "metal",
+              "fingerprint": "85b0988a4ffc341deb87b5a4449bda95f52b7440df357dfdd6523b77b23a4fa5",
+              "installed": false,
+              "lane_id": "bekko-embedding-a25m-metal",
+              "reason": "not_supported_on_platform",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "cuda",
+              "fingerprint": "56b878feebe43c882885225d21b61597511f5da275d36146ac4cc64e6de25bda",
+              "installed": false,
+              "lane_id": "bekko-embedding-a25m-cuda",
+              "reason": "driver_missing",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "vulkan",
+              "causes": [
+                {
+                  "code": "engine_part_missing",
+                  "group": "update"
+                }
+              ],
+              "fingerprint": "a406b1468f256d960ff1a81382245818db03441cffee171b05fa3235e8911085",
+              "installed": false,
+              "lane_id": "bekko-embedding-a25m-vulkan",
+              "reason": "worker_missing",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "cpu",
+              "fingerprint": "721d12cee144da5944fd85db4a8613ec1fb3200b897f47f3a6a8e205e02b5c2c",
+              "installed": true,
+              "lane_id": "bekko-embedding-a25m-cpu",
+              "reason": null,
+              "runnable": true,
+              "self_check": {
+                "checked_at_ms": null,
+                "reason": null,
+                "state": "pending"
+              }
+            }
+          ],
+          "default_for_task": true,
+          "description": "Text embeddings in 50 languages, with an 8192-token context and 384-dimensional vectors.",
+          "download_bytes": 171363826,
+          "id": "bekko-embedding-a25m",
+          "install_state": "installed",
+          "languages": [
+            "af",
+            "ar",
+            "az",
+            "bg",
+            "bn",
+            "ca",
+            "cs",
+            "da",
+            "de",
+            "el",
+            "en",
+            "es",
+            "et",
+            "eu",
+            "fa",
+            "fi",
+            "fr",
+            "he",
+            "hi",
+            "hr",
+            "hu",
+            "id",
+            "it",
+            "ja",
+            "jv",
+            "ko",
+            "ky",
+            "lt",
+            "lv",
+            "mk",
+            "ms",
+            "nl",
+            "no",
+            "pl",
+            "pt",
+            "ro",
+            "ru",
+            "sk",
+            "sl",
+            "sq",
+            "sr",
+            "sv",
+            "sw",
+            "te",
+            "th",
+            "tl",
+            "tr",
+            "uk",
+            "vi",
+            "zh"
+          ],
+          "manifest_digest": "f5afe39efcad44d33de60b05677e30b95e9496fe1ba66937fc2252481a7c0a3a",
+          "name": "Bekko Embedding A25M",
+          "publisher": "hotchpotch",
+          "suited_for": [
+            "text"
+          ],
+          "task": "embed",
+          "upstream": {
+            "hf_repo": "hotchpotch/bekko-embedding-v1-a25m",
+            "revision": "44f0b8af0f487acd0ccf1a7cb7ae7a29a6dfc09c"
+          }
+        }
+      ]
+    }
+  }
+}

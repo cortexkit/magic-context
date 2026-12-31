@@ -1,0 +1,30 @@
+{
+  "backends": [
+    {
+      "backend": "metal",
+      "reason": "not_supported_on_platform",
+      "runnable": false
+    },
+    {
+      "backend": "ane",
+      "reason": "not_supported_on_platform",
+      "runnable": false
+    },
+    {
+      "backend": "cuda",
+      "reason": "driver_missing",
+      "runnable": false
+    },
+    {
+      "backend": "vulkan",
+      "reason": "worker_missing",
+      "runnable": false
+    },
+    {
+      "backend": "cpu",
+      "reason": null,
+      "runnable": true
+    }
+  ],
+  "usable": true
+}

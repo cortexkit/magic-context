@@ -1,0 +1,45 @@
+{
+  "request": {
+    "method": "models.list",
+    "params": {}
+  },
+  "response": {
+    "result": {
+      "alias_rows": [],
+      "models": [
+        {
+          "certified": false,
+          "default_for_task": "embed",
+          "device_class": "cpu",
+          "fingerprints": [
+            "721d12cee144da5944fd85db4a8613ec1fb3200b897f47f3a6a8e205e02b5c2c"
+          ],
+          "inline_budget": {
+            "max_items": 64,
+            "max_tokens": 8192
+          },
+          "max_tokens": 8192,
+          "max_tokens_source": "catalog_unloaded",
+          "model_id": "bekko-embedding-a25m-cpu",
+          "recommended_batch": {
+            "rows": 8,
+            "token_budget": 3072
+          },
+          "self_check": {
+            "checked_at_ms": null,
+            "reason": null,
+            "state": "pending"
+          },
+          "serving_admission": "enabled",
+          "state": "unloaded",
+          "suited_for": [
+            "text"
+          ],
+          "task": "embed"
+        }
+      ],
+      "module_generation": 1,
+      "table_epoch": 2
+    }
+  }
+}

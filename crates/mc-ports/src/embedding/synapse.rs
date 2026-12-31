@@ -54,7 +54,7 @@ use crate::client::RunnerClient;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 
 /// A model's lane suffixes, in the order ck-mc prefers them.
-pub const LANE_ORDER: [&str; 4] = ["ane", "metal", "cuda", "vulkan"];
+pub const LANE_ORDER: [&str; 5] = ["ane", "metal", "cuda", "vulkan", "cpu"];
 /// What a search query is prefixed with, for both Synapse embedding models.
 /// Stored documents get no prefix.
 pub const QUERY_INSTRUCTION: &str = "Instruct: Given a question about a software project, retrieve the saved memories and conversation history that answer it\nQuery: ";
