@@ -135,6 +135,80 @@ fn two_files() -> (MemoryHub, SimTime, Node, Version, Version) {
     (hub, time, writer, first, second)
 }
 
+pub(crate) fn file_covers_two_mail_arrivals() -> (MemoryHub, SimTime, Node) {
+    let mut hub = hub();
+    let mut time = SimTime::seed(17);
+    let mut writer = Node::new("writer", Keys::new([1]));
+    writer.put(
+        body("first", Rank::default(), "First shared memory.", &[]),
+        true,
+    );
+    drain(&mut hub, &mut time, &mut [&mut writer]);
+    for (days, id) in [(1, "second"), (2, "third")] {
+        time.clock += days * DAY;
+        writer.put(body(id, Rank::default(), "New shared memory.", &[]), true);
+        drain(&mut hub, &mut time, &mut [&mut writer]);
+    }
+    time.clock += 4 * DAY;
+    drain(&mut hub, &mut time, &mut [&mut writer]);
+    let (_, head) = open_head(&hub, &writer.keys);
+    assert_eq!(head.at, 2);
+    assert!(head.previous.is_some());
+    (hub, time, writer)
+}
+
+#[test]
+fn one_quiet_week_lists_parts_only_at_hourly_checks() {
+    let (mut hub, mut time, mut writer, _, _) = two_files();
+    time.clock += 8 * DAY;
+    drain(&mut hub, &mut time, &mut [&mut writer]);
+    let token = hub.files.head.as_ref().unwrap().number;
+    assert!(open_head(&hub, &writer.keys).1.previous.is_none());
+    let lists = hub.part_lists;
+    let requests = hub.operations;
+    for _ in 0..7 * 24 * 4 {
+        time.clock += DAY / (24 * 4);
+        match writer.step(&mut hub, &mut time) {
+            Activity::Progress => assert_eq!(writer.step(&mut hub, &mut time), Activity::Idle),
+            Activity::Idle => {}
+            other => panic!("a quiet hub should be idle, not {other:?}"),
+        }
+    }
+    // The regular and idle-transition checks each list the current parts;
+    // the age check adds only one list each hour, not one for every wake.
+    assert_eq!(hub.part_lists - lists, 3 * 7 * 24);
+    assert_eq!(hub.files.head.as_ref().unwrap().number, token);
+    eprintln!(
+        "quiet week: {} requests, {} part lists, no head update",
+        hub.operations - requests,
+        hub.part_lists - lists
+    );
+}
+
+#[test]
+fn an_elective_full_set_delays_age_cleanup_even_during_its_random_pause() {
+    let (mut hub, mut time, mut writer, _, _) = two_files();
+    let (file, head) = open_head(&hub, &writer.keys);
+    let previous = head.previous.as_ref().unwrap();
+    let part = PartName {
+        file: previous.file.clone(),
+        index: 0,
+    };
+    run(hub.purge_mailbox(head.at)).unwrap();
+    let token = hub.files.head.as_ref().unwrap().number;
+    time.clock += 8 * DAY;
+    writer.keys.0.insert(2);
+    writer.engine.check_now();
+    assert_eq!(writer.step(&mut hub, &mut time), Activity::Progress);
+    assert!(matches!(
+        writer.step(&mut hub, &mut time),
+        Activity::WaitUntil(_)
+    ));
+    assert_eq!(hub.files.head.as_ref().unwrap().number, token);
+    assert!(hub.files.parts.contains_key(&part));
+    assert_eq!(open_head(&hub, &writer.keys).0, file);
+}
+
 #[test]
 fn aged_parts_cleanup_keeps_exactly_the_current_file_and_a_late_reader_catches_up() {
     let (mut hub, mut time, mut writer, first, second) = two_files();

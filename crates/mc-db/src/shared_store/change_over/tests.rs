@@ -312,7 +312,7 @@ fn a_kept_body_with_no_known_position_claims_no_legacy_rank() {
 }
 
 #[test]
-fn beta1_probe_a_confirmed_delete_erases_the_already_converted_body_before_returning() {
+fn a_confirmed_delete_erases_the_already_converted_body_before_returning() {
     use crate::memory_writes::person::{purge_approved, ReviewedDelete};
 
     let f = Fixture::new();

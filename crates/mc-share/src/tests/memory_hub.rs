@@ -60,6 +60,10 @@ pub struct MemoryHub {
     #[cfg(test)]
     pub(super) part_read_budget: Option<usize>,
     pub(super) after_file_space: Option<fn(&mut Self)>,
+    #[cfg(test)]
+    pub(crate) after_part_read: Option<fn(&mut Self, &PartName)>,
+    #[cfg(test)]
+    pub(super) part_lists: usize,
     pub(crate) uploads: usize,
     pub(super) mailbox_purges: Vec<u64>,
     incarnation: u64,
@@ -92,6 +96,10 @@ impl MemoryHub {
             #[cfg(test)]
             part_read_budget: None,
             after_file_space: None,
+            #[cfg(test)]
+            after_part_read: None,
+            #[cfg(test)]
+            part_lists: 0,
             uploads: 0,
             mailbox_purges: Vec::new(),
             incarnation: 0,
@@ -328,14 +336,19 @@ impl Session for MemoryHub {
             }
             *budget -= 1;
         }
-        self.result(
-            self.files.parts.get(name).map(|(_, bytes)| bytes.clone()),
-            None,
-        )
-        .await
+        let found = self.files.parts.get(name).map(|(_, bytes)| bytes.clone());
+        #[cfg(test)]
+        if let Some(after) = self.after_part_read.take() {
+            after(self, name);
+        }
+        self.result(found, None).await
     }
 
     async fn list_parts(&mut self) -> Result<Vec<PartName>, Unavailable> {
+        #[cfg(test)]
+        {
+            self.part_lists += 1;
+        }
         self.result(self.files.parts.keys().cloned().collect(), None)
             .await
     }

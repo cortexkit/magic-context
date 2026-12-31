@@ -1172,6 +1172,100 @@ fn chat_writer(db: Arc<ContextDb>, samples: usize) -> std::thread::JoinHandle<Ch
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "release measurement of receiving 63,000 rows beside ten writes per second"]
+async fn measure_release_receive_with_a_chat_write_every_hundred_ms() {
+    use std::{sync::mpsc, time::Instant as Wall};
+
+    LocalSet::new().run_until(async {
+        const ROWS: u64 = 63_000;
+        let network = Network::new();
+        let provisioning = Wall::now();
+        provision_measured_file(&network, ROWS, None).await;
+        eprintln!("release receive: prepared {ROWS} fixture rows in {:?}", provisioning.elapsed());
+        let (reader, mut live) = Node::new("reader", vec![1]);
+        let checkpoint = Arc::new(super::super::checkpoint::Checkpoint::default());
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let captured = samples.clone();
+        let pace = checkpoint.clone();
+        live.checkpoint = checkpoint.clone();
+        live.store = live.store.with_write_checkpoint(move |sample| {
+            captured.lock().unwrap().push(sample);
+            pace.after_write(sample.work + sample.commit)
+        });
+        let pause = checkpoint.clone();
+        live.store = live.store.with_busy_pause(move |delay| pause.pause(delay));
+
+        let (end, finish_chat) = mpsc::channel();
+        let chat_db = reader.db.clone();
+        let chat = std::thread::spawn(move || {
+            crate::thread_protection::protect_or_abort("sharing contention test writer");
+            let mut deadline = Wall::now();
+            let mut count = 0;
+            let mut wait = Duration::ZERO;
+            loop {
+                let start = Wall::now();
+                chat_db.with_connection(|conn| {
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                    wait = wait.max(start.elapsed());
+                    tx.execute("INSERT INTO context_store_meta(key,value) VALUES ('chat-progress',?1)
+                                ON CONFLICT(key) DO UPDATE SET value = excluded.value", [count]).unwrap();
+                    tx.commit().unwrap();
+                });
+                count += 1;
+                deadline += millis(100);
+                if finish_chat.recv_timeout(deadline.saturating_duration_since(Wall::now())) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return (count, wait);
+                }
+                deadline = deadline.max(Wall::now());
+            }
+        });
+        let progress = rusqlite::Connection::open_with_flags(
+            reader._dir.path().join("context.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        let started = Wall::now();
+        let (owner, stopped) = super::super::spawn_owner(live, login(network, "reader"), tokio::runtime::Handle::current()).unwrap();
+        let mut previous = 0;
+        let mut advanced = started;
+        let mut marks = [None; 3];
+        loop {
+            let credited = progress.query_row("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+            for (i, count) in [1, ROWS / 2, ROWS].into_iter().enumerate() {
+                if credited >= count && marks[i].is_none() {
+                    let elapsed = started.elapsed();
+                    marks[i] = Some(elapsed);
+                    eprintln!("release receive: {count} credits reached after {elapsed:?}");
+                }
+            }
+            if credited == ROWS {
+                break;
+            }
+            if credited != previous {
+                previous = credited;
+                advanced = Wall::now();
+            }
+            assert!(advanced.elapsed() < seconds(60), "no progress at {previous} credited rows"); // timing-ok: This measurement's watchdog bounds time without receiving rows.
+            tokio::time::sleep(millis(100)).await; // timing-ok: Observe progress without competing for the writer connection.
+        }
+        let pacing = checkpoint.waited();
+        end.send(()).unwrap();
+        let (chat_count, chat_wait) = chat.join().unwrap();
+        eprintln!("release receive: {chat_count} chat writes; longest lock wait {chat_wait:?}");
+        {
+            let samples = samples.lock().unwrap();
+            let work: Duration = samples.iter().map(|sample| sample.work).sum();
+            let commit: Duration = samples.iter().map(|sample| sample.commit).sum();
+            eprintln!("release receive: {} sharing transactions: {work:?} work, {commit:?} commit; {pacing:?} checkpoint wait", samples.len());
+        }
+        checkpoint.stop();
+        reader.stop.send_replace(true);
+        let _ = tokio::time::timeout(seconds(5), stopped).await.unwrap();
+        owner.join().unwrap();
+        assert_eq!(reader.count("SELECT count(*) FROM memories"), ROWS as i64);
+    }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "contention measurement over 63,000 projected rows"]
 async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
     use std::time::Instant as Wall;

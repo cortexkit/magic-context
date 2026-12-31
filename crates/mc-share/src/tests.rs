@@ -8,6 +8,8 @@ mod scheduler;
 
 #[cfg(feature = "test-support")]
 pub use memory_hub::MemoryHub as FakeHub;
+#[cfg(test)]
+pub(crate) use memory_hub::MemoryHub;
 
 use std::{
     collections::BTreeSet,

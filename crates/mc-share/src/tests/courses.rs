@@ -14,7 +14,7 @@ use crate::{
     *,
 };
 
-mod age;
+pub(crate) mod age;
 
 pub(crate) struct Node {
     pub(crate) engine: Engine,
@@ -132,7 +132,7 @@ pub(super) fn open_head(hub: &MemoryHub, keys: &Keys) -> (String, wire::Head) {
 }
 
 #[test]
-fn beta1_probe_a_quiet_mailbox_covers_an_edit_before_the_public_two_week_limit() {
+fn a_quiet_mailbox_covers_and_expires_edits_before_two_weeks() {
     let mut hub = hub();
     let mut time = SimTime::seed(11);
     let mut node = Node::new("writer", Keys::new([1]));

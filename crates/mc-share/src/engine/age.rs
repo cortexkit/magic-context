@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl Current {
     pub(super) fn aged(&self, now: i64) -> bool {
         now.saturating_sub(self.head.written_at) >= MAX_FILE_AGE
@@ -81,9 +84,7 @@ impl Engine {
         // be present but unreadable.
         let checked = self.check(hub, store, seal, now, true).await?;
         let state = store.state()?;
-        let safe = checked.token == view.token
-            && checked.mailbox.created == current.head.created
-            && checked.mailbox.last == mailbox.last
+        let safe = checked.mailbox.created == current.head.created
             && state.line.as_deref() == Some(&current.head.line)
             && state.recovery.is_none()
             && !state.damaged_file;
