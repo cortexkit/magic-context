@@ -119,8 +119,8 @@ fn late_notice(
 /// force, and the stamps say so: the late one is older still, not a second
 /// request the runner rendered with a view it had replaced. It must be
 /// stale like the first, and must not make ck-mc disregard the runner's
-/// view versions (`prompt_views_untrusted`), which lasts until the next
-/// Setup and lets every later reading under a replaced view count.
+/// view versions (`prompt_views_untrusted`), which would let the next
+/// readings under a replaced view count.
 #[tokio::test]
 async fn review_a_late_reading_under_a_replaced_view_keeps_view_versions_trusted() {
     let (mut session, client, settings) = worker();

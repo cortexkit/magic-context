@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS unreadable_states_chat ON unreadable_states(runner, h
 /// at 0 beside a cut and a baseline would let the next view be built without
 /// the earlier edits. If one can't be read, all start afresh, and Setup reads
 /// the view back from the runner.
-const VIEW: [&str; 11] = [
+const VIEW: [&str; 12] = [
     "version",
     "newest_applied",
     "unconfirmed",
@@ -47,6 +47,7 @@ const VIEW: [&str; 11] = [
     "reading_stale",
     "ignored_reading",
     "prompt_views_untrusted",
+    "late_readings",
     "spent_reading",
 ];
 

@@ -215,16 +215,18 @@ pub struct Session {
     reading_stale: bool,
     /// The stale reading last ignored that was older than `newest_applied`:
     /// its prompt size, the view version it named, and the `newest_applied`
-    /// it was judged against. With one request in flight, a runner sends at
-    /// most one distinct such reading per view it applies, repeated in that
-    /// request's notices.
+    /// it was judged against.
     ignored_reading: Option<(u64, u64, u64)>,
-    /// The runner sent a second, different reading older than the view it
-    /// still applies: it named a view it had already replaced for a request
-    /// it sent later. Its view versions can't be trusted, and ignoring every
+    /// The runner sent more different readings older than the view it applies
+    /// than can be late ones: it names a view it had already replaced for
+    /// requests it sends now. Its view versions can't be trusted, and ignoring every
     /// such reading would switch off every pressure decision for good, so
-    /// until the next Setup readings are judged as if they named no view.
+    /// until one names the applied view, or a Setup, readings are judged as if
+    /// they named no view.
     prompt_views_untrusted: bool,
+    /// The different readings ignored since `ignored_reading`'s applied view
+    /// took force: prompt size and the view each named.
+    late_readings: Vec<(u64, u64)>,
     /// The prompt sizes from before the newest view: the one it was built on,
     /// and one ignored as older than it. A reading that names no view is
     /// judged against them (see the `spent_reading` module).

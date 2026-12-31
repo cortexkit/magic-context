@@ -164,9 +164,14 @@ pub struct Durable {
     #[serde(default)]
     pub ignored_reading: Option<(u64, u64, u64)>,
     /// The runner named views it had already replaced; its view versions
-    /// are ignored until the next Setup.
+    /// are ignored until a reading names the applied view, or a Setup.
     #[serde(default)]
     pub prompt_views_untrusted: bool,
+    /// The different readings ignored under that applied view, with the view
+    /// each named. Left out while there are none, so rows saved before it
+    /// existed don't change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_readings: Vec<(u64, u64)>,
     /// The prompt size the newest view was built on, so a restart doesn't
     /// take a repeat of it, from before any request under that view was
     /// measured, for new pressure. Left out of the saved text while there is

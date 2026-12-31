@@ -30,6 +30,11 @@ pub(super) struct HeadSources {
     docs: Option<(String, crate::project_docs::DocsState)>,
 }
 
+/// How many different readings from before the applied view are ignored: the
+/// two that [`Session::judge_reading`] names, and one more for a notice that
+/// waited longer.
+const MAX_LATE_READINGS: usize = 3;
+
 impl Session {
     pub(super) fn confirmed_thinking_edits(&self) -> Option<lanes::Edited> {
         // Accepted views can wait for the next step. Until the runner says
@@ -281,14 +286,19 @@ impl Session {
     /// alone; the views stay unconfirmed until the runner applies or refuses
     /// them, or Setup offers them again.
     ///
-    /// Repeats of the reading last ignored stay ignored. A different reading
-    /// older than the same applied view means the runner named a replaced
-    /// view for a request it sent later; from then until the next Setup its
-    /// view versions are disregarded (`prompt_views_untrusted`): its readings
-    /// are judged as if they named no view, and that reading counts. A
-    /// reading stale only against an accepted view is never part of that
-    /// check: the view a reading names is right there, and only the runner's
-    /// applying of accepted views can be at fault.
+    /// More than one reading from before the applied view can arrive: a
+    /// notice on its way when the view took force still carries the reading
+    /// of the request before, and the request in flight brings its own after
+    /// that. So up to [`MAX_LATE_READINGS`] different ones are ignored, with
+    /// all their repeats. One more means that the runner names a replaced view for
+    /// requests it sends now. From then on its view versions are disregarded
+    /// (`prompt_views_untrusted`): its readings are judged as if they named no
+    /// view, and that reading counts. Every late reading would then build a
+    /// view of its own, so the first reading that names the applied view, or
+    /// a Setup, restores the trust. A reading stale only against an accepted
+    /// view is never part of that check: the view a reading names is right
+    /// there, and only the runner's applying of accepted views can be at
+    /// fault.
     ///
     /// The stored conditions keep the last reading that was current, not the
     /// stale one, so the apps keep showing the usage they showed rather than
@@ -301,6 +311,19 @@ impl Session {
         applied_view: Option<&AppliedView>,
     ) {
         self.reading_stale = false;
+        if self.prompt_views_untrusted
+            && self
+                .conditions
+                .last_prompt_view
+                .is_some_and(|view| view > 0 && view >= self.newest_applied)
+        {
+            self.prompt_views_untrusted = false;
+            tracing::info!(
+                session = %self.key.session,
+                applied_view = %self.newest_applied,
+                "ck-mc: session: a reading named the applied view again, so the runner's view versions count again"
+            );
+        }
         if let Some(tokens) = self.unversioned_reading() {
             self.judge_spent_reading(previous, tokens, applied_view);
             return;
@@ -319,12 +342,22 @@ impl Session {
             return;
         }
         if view < applied {
-            if let Some((ignored_tokens, ignored_view, _)) = self
-                .ignored_reading
-                .filter(|ignored| ignored.2 == applied && (ignored.0, ignored.1) != (tokens, view))
+            let last = self.ignored_reading.filter(|last| last.2 == applied);
+            match last {
+                // A state saved before all of them were kept holds only this one.
+                Some((tokens, view, _)) if self.late_readings.is_empty() => {
+                    self.late_readings.push((tokens, view));
+                }
+                Some(_) => {}
+                None => self.late_readings.clear(),
+            }
+            let known = self.late_readings.contains(&(tokens, view));
+            if let Some((ignored_tokens, ignored_view, _)) =
+                last.filter(|_| !known && self.late_readings.len() >= MAX_LATE_READINGS)
             {
                 self.prompt_views_untrusted = true;
                 self.ignored_reading = None;
+                self.late_readings.clear();
                 tracing::warn!(
                     session = %self.key.session,
                     applied_view = %applied,
@@ -332,9 +365,12 @@ impl Session {
                     view_version = %view,
                     %ignored_tokens,
                     %ignored_view,
-                    "ck-mc: session: a second stale reading named a replaced view; readings count whatever view they name until the next Setup"
+                    "ck-mc: session: too many different readings named a replaced view; readings count whatever view they name until one names the applied view"
                 );
                 return;
+            }
+            if !known {
+                self.late_readings.push((tokens, view));
             }
             self.ignored_reading = Some((tokens, view, applied));
         }

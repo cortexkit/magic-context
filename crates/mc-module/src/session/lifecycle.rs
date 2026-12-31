@@ -105,6 +105,7 @@ impl Session {
             reading_stale: false,
             ignored_reading: None,
             prompt_views_untrusted: false,
+            late_readings: Vec::new(),
             spent_reading: None,
             queued: BTreeSet::new(),
             reclaim_bookmark: 0,
@@ -732,6 +733,7 @@ impl Session {
             reading_stale: self.reading_stale,
             ignored_reading: self.ignored_reading,
             prompt_views_untrusted: self.prompt_views_untrusted,
+            late_readings: self.late_readings.clone(),
             spent_reading: self.spent_reading,
             notes: self.notes.clone(),
             queued: self.queued.clone(),
@@ -809,6 +811,7 @@ impl Session {
         self.reading_stale = durable.reading_stale;
         self.ignored_reading = durable.ignored_reading;
         self.prompt_views_untrusted = durable.prompt_views_untrusted;
+        self.late_readings = durable.late_readings;
         self.spent_reading = durable.spent_reading;
         self.notes = durable.notes;
         self.queued = durable.queued;
@@ -1188,6 +1191,7 @@ impl Session {
         self.reading_stale = false;
         self.ignored_reading = None;
         self.prompt_views_untrusted = false;
+        self.late_readings.clear();
         self.child_harness = request.child_harness.clone();
         self.view_anchor = request.view_anchor == Some(true);
         self.undeliverable_reminders.clear();

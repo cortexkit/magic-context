@@ -531,8 +531,8 @@ async fn spent_witness_a_notice_before_setup_after_a_restart_builds_on_the_spent
 }
 
 /// A runner that named a view it had already replaced has its view versions
-/// disregarded until the next Setup: its readings are then judged as if they
-/// named no view (`Session::prompt_views_untrusted`). Such a runner's repeat
+/// disregarded for a while: its readings are then judged as if they named no
+/// view (`Session::prompt_views_untrusted`). Such a runner's repeat
 /// of the reading the newest view was built on is the same measurement as a
 /// repeat from a runner that names no view, and must build nothing either.
 #[tokio::test]

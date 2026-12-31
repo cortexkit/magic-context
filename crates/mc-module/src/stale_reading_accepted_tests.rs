@@ -242,8 +242,8 @@ async fn stale_accepted_a_ride_view_counts_until_its_answer_is_lost() {
 /// warns or makes ck-mc stop trusting the views the runner names. Once the
 /// runner applies view 19, a reading under view 18 is older than the view
 /// it applies, and the check for a runner naming replaced views starts
-/// afresh from it: the first is ignored, a different second one is the
-/// fault that check is for.
+/// afresh from it: a few late ones are ignored, one more is the fault that
+/// check is for.
 #[tokio::test]
 async fn stale_accepted_the_reading_in_flight_is_excused_with_its_repeats() {
     let logs = capture();
@@ -273,15 +273,18 @@ async fn stale_accepted_the_reading_in_flight_is_excused_with_its_repeats() {
     assert!(session.reading_stale);
     assert!(!session.prompt_views_untrusted);
     assert_eq!(offered(&client), vec![nineteen.clone()]);
-    assert!(!logs.text().contains("a second stale reading"));
-
-    // Control: a different reading under view 18 while the runner applies
-    // view 19 still shows the runner at fault.
-    let request = reading(&session, &client, 5, HIGH + 1_000, 18, &nineteen);
-    session.notice(&client, &settings, request).await;
-    assert!(session.prompt_views_untrusted);
-    assert!(!session.reading_stale);
-    assert_eq!(logs.text().matches("a second stale reading").count(), 1);
+    // Control: readings under view 18 that never end while the runner
+    // applies view 19 still show the runner at fault.
+    for (seq, more, trusted) in [(5, 1_000, true), (6, 2_000, true), (7, 3_000, false)] {
+        let request = reading(&session, &client, seq, HIGH + more, 18, &nineteen);
+        session.notice(&client, &settings, request).await;
+        assert_eq!(session.prompt_views_untrusted, !trusted, "notice {seq}");
+        assert_eq!(session.reading_stale, trusted, "notice {seq}");
+    }
+    assert_eq!(
+        logs.text().matches("too many different readings").count(),
+        1
+    );
 }
 
 /// The runner accepted view 19 between a tool's answer and the request that

@@ -413,27 +413,72 @@ fn stale_an_over_limit_ride_sizes_its_emergency_drop_from_its_own_estimate() {
     );
 }
 
-/// The in-flight request's reading may repeat, and stays ignored. A
-/// different reading that still names a view the runner replaced was
-/// measured on a request sent later: the runner is at fault. ck-mc warns
-/// once, counts its readings whatever view they name, and judges them again
-/// after the next Setup.
+/// When a view takes force, a notice already on its way still carries the
+/// reading of the request before, and the request in flight brings another
+/// one after that. Neither builds another view.
 #[tokio::test]
-async fn stale_a_second_different_stale_reading_distrusts_the_runner_until_setup() {
+async fn stale_two_late_readings_after_a_view_build_nothing() {
+    let (mut session, client, settings, applied) = under_view_two().await;
+    for (seq, prompt) in [(2, EXECUTE), (3, EXECUTE + 4_000)] {
+        let request = reading(&session, &client, seq, prompt, Some(1), Some(&applied));
+        session.notice(&client, &settings, request).await;
+        assert!(session.reading_stale, "{prompt}");
+    }
+    assert!(!session.prompt_views_untrusted);
+    assert!(client.offered.lock().unwrap().is_empty());
+
+    // They survive a restart, or the third one would be the first again.
+    let (mut restored, _, _, _, _) = fixture();
+    restored.restore(session.durable());
+    assert_eq!(restored.late_readings, [(EXECUTE, 1), (EXECUTE + 4_000, 1)]);
+}
+
+/// Every view has late readings of its own. Those of the view before don't
+/// use up what the next one may ignore.
+#[tokio::test]
+async fn stale_late_readings_are_counted_for_each_view() {
+    let (mut session, client, settings, mut applied) = under_view_two().await;
+    let mut seq = 1;
+    for replaced in 1..=3 {
+        for more in [0, 4_000] {
+            seq += 1;
+            let prompt = EXECUTE + replaced * 100 + more;
+            let request = reading(
+                &session,
+                &client,
+                seq,
+                prompt,
+                Some(replaced),
+                Some(&applied),
+            );
+            session.notice(&client, &settings, request).await;
+            assert!(session.reading_stale, "{more} under view {replaced}");
+            assert!(!session.prompt_views_untrusted);
+        }
+        applied = take_views(&mut session, 1);
+    }
+    assert!(client.offered.lock().unwrap().is_empty());
+}
+
+/// The readings from before the applied view may repeat, and stay ignored.
+/// One more different reading that still names the replaced view was measured
+/// on a request sent later: the runner is at fault. ck-mc warns once and
+/// counts its readings whatever view they name. It judges them again after a
+/// reading that names the applied view, or after a Setup.
+#[tokio::test]
+async fn stale_too_many_different_stale_readings_distrust_the_runner_for_a_while() {
     let output = crate::test_log::capture();
 
     let (mut session, client, settings, applied) = under_view_two().await;
-    for seq in [2, 3] {
-        let request = reading(&session, &client, seq, EXECUTE, Some(1), Some(&applied));
+    for (seq, more) in [(2, 0), (3, 0), (4, 1_000), (5, 2_000), (6, 0), (7, 1_000)] {
+        let prompt = EXECUTE + more;
+        let request = reading(&session, &client, seq, prompt, Some(1), Some(&applied));
         session.notice(&client, &settings, request).await;
-        assert!(
-            session.reading_stale,
-            "a repeat of the ignored reading counted"
-        );
+        assert!(session.reading_stale, "reading {seq} counted");
     }
     assert!(client.offered.lock().unwrap().is_empty());
 
-    for (seq, prompt) in [(4, EXECUTE + 1_000), (5, EXECUTE + 2_000)] {
+    for (seq, prompt) in [(8, EXECUTE + 3_000), (9, EXECUTE + 4_000)] {
         let request = reading(&session, &client, seq, prompt, Some(1), Some(&applied));
         session.notice(&client, &settings, request).await;
         assert!(!session.reading_stale, "{prompt}");
@@ -446,11 +491,22 @@ async fn stale_a_second_different_stale_reading_distrusts_the_runner_until_setup
     );
     let logs = output.text();
     assert_eq!(
-        logs.matches("a second stale reading").count(),
+        logs.matches("too many different readings").count(),
         1,
         "exactly one warning: {logs}"
     );
     assert!(logs.contains("WARN"), "{logs}");
+
+    let mut trusted = session.clone();
+    let request = reading(&trusted, &client, 10, 1_000, Some(2), Some(&applied));
+    trusted.notice(&client, &settings, request).await;
+    assert!(!trusted.prompt_views_untrusted);
+    let request = reading(&trusted, &client, 11, EXECUTE, Some(1), Some(&applied));
+    trusted.notice(&client, &settings, request).await;
+    assert!(
+        trusted.reading_stale,
+        "once a reading named the applied view, one under a replaced view is ignored again"
+    );
 
     let (_, _, route, request, _) = fixture();
     let mut setup = request;
@@ -491,6 +547,7 @@ async fn stale_judgement_survives_a_restart() {
         "reading_stale",
         "ignored_reading",
         "prompt_views_untrusted",
+        "late_readings",
     ] {
         fields.remove(field);
     }
