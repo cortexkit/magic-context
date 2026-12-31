@@ -968,6 +968,117 @@ fn expired_session_cas_cannot_reuse_a_restored_head_number() {
 }
 
 #[test]
+fn a_full_set_larger_than_one_session_resumes_from_its_proved_parts() {
+    let (mut hub, keys, mut time, file, _) = short_session_file();
+    let mut reader = Node::new("reader", keys);
+    for index in 0..file.parts {
+        // A new connection and runner have only the already committed store.
+        // No real time passes, and no session serves more than one file part.
+        hub.part_read_budget = Some(1);
+        reader.stop();
+        let activity = reader.step(&mut hub, &mut time);
+        assert_eq!(
+            activity,
+            Activity::Progress,
+            "accepted part {index} should reset a retry pause"
+        );
+        let credited = reader
+            .store
+            .rows
+            .values()
+            .filter(|row| {
+                matches!(
+                    &row.credit, Some(Credit::File(id)) if id == &file.file,
+                )
+            })
+            .count();
+        assert_eq!(
+            credited,
+            index as usize + 1,
+            "only the parts this computer opened can credit a row"
+        );
+    }
+    let state = reader.store.state().unwrap();
+    assert_eq!(state.merged, Some(file));
+    assert_eq!(state.merging, None);
+}
+
+#[test]
+fn a_replaced_head_cannot_reuse_the_progress_of_its_old_bytes() {
+    let (mut hub, keys, mut time, file, mut head) = short_session_file();
+    let mut reader = Node::new("reader", keys.clone());
+    hub.part_read_budget = Some(1);
+    assert_eq!(reader.step(&mut hub, &mut time), Activity::Progress);
+    assert!(reader.store.rows.contains_key("row-0"));
+    assert!(!reader.store.rows.contains_key("row-1"));
+
+    // A restore can reuse the stream sequence and file name. The later
+    // authenticated head is not evidence that we finished part zero of it.
+    head.written_at += 1;
+    hub.files.head.as_mut().unwrap().bytes =
+        run(wire::encode_head(&keys, 1, &file.file, &head)).unwrap();
+    hub.part_read_budget = Some(1);
+    reader.stop();
+    assert_eq!(reader.step(&mut hub, &mut time), Activity::Progress);
+    assert!(
+        !reader.store.rows.contains_key("row-1"),
+        "the session must reread the first part after a different head"
+    );
+}
+
+fn short_session_file() -> (MemoryHub, Keys, SimTime, FileRef, wire::Head) {
+    let mut hub = hub();
+    let keys = Keys::new([1]);
+    let mut time = SimTime::seed(617);
+    let mut source = Node::new("writer", keys.clone());
+    drain(&mut hub, &mut time, &mut [&mut source]);
+    let (_, mut head) = open_head(&hub, &keys);
+    let file = FileRef {
+        file: "many-short-sessions".into(),
+        parts: 4,
+    };
+    head.parts = file.parts;
+    head.rows = u64::from(file.parts);
+    let expected = hub.files.head.as_ref().map(|head| head.number);
+    for index in 0..file.parts {
+        let version = body(
+            &format!("row-{index}"),
+            Rank::default(),
+            "part from hub",
+            &[],
+        );
+        let part = run(wire::encode_part(
+            &keys,
+            1,
+            &file.file,
+            index,
+            &Part {
+                versions: vec![version],
+                carried: Vec::new(),
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(hub.upload(
+                &PartName {
+                    file: file.file.clone(),
+                    index
+                },
+                &part
+            ))
+            .unwrap(),
+            Published::Accepted(_)
+        ));
+    }
+    let encoded = run(wire::encode_head(&keys, 1, &file.file, &head)).unwrap();
+    assert!(matches!(
+        run(hub.replace_head(expected, &encoded)).unwrap(),
+        Published::Accepted(_)
+    ));
+    (hub, keys, time, file, head)
+}
+
+#[test]
 fn inaccessible_head_stays_unmerged_and_can_be_read_on_key_arrival() {
     let mut hub = hub();
     let mut time = SimTime::seed(18);

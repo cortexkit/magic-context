@@ -98,7 +98,10 @@ impl Incoming {
                 // Leave room for flushes from the winner hook and for the
                 // final envelope bookkeeping before releasing the writer.
                 let budget = if store.write_checkpoint.is_some() {
-                    budget.with_deadline(began, Duration::from_millis(20))
+                    let work = Duration::from_millis(20);
+                    #[cfg(test)]
+                    let work = store.receive_work.unwrap_or(work);
+                    budget.with_deadline(began, work)
                 } else {
                     budget
                 };
@@ -106,6 +109,8 @@ impl Incoming {
                 let mut end_at = offset;
                 let mut rows = 0;
                 let mut undisplayed = Vec::new();
+                // Transaction setup alone can spend the budget. Advance one
+                // whole row before checking it, or this part can never finish.
                 loop {
                     let start_at = end_at;
                     let id = self.versions[start_at].id();

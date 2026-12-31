@@ -142,6 +142,9 @@ pub struct State {
     /// File whose credit updates may be only partly committed. After an
     /// interrupted merge, an opaque head cannot validate that partial credit.
     pub merging: Option<FileRef>,
+    /// The next part of that merge. Older stores can resume from part zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_progress: Option<FileMergeProgress>,
     /// The observed base and mailbox in a recovery attempt; persists across
     /// stops so a repeated check does not reset a partially reread suffix.
     pub recovery: Option<Recovery>,
@@ -156,6 +159,16 @@ pub struct State {
     pub damaged_file: bool,
     /// Upload and fenced cleanup could not make space for the next file.
     pub file_full: bool,
+}
+
+/// Local evidence for an interrupted full-set merge. It is not sent to peers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMergeProgress {
+    pub(crate) mailbox_created: u64,
+    pub(crate) head_number: u64,
+    pub(crate) head_digest: String,
+    pub(crate) next_part: u32,
+    pub(crate) damaged: bool,
 }
 
 /// A clear head witness retained while waiting for an unavailable key.

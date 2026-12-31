@@ -398,7 +398,6 @@ async fn observe(
             new.completed_stages != old.completed_stages
                 || new.stored != old.stored
                 || new.credited != old.credited
-                || new.phase == "idle" && old.phase != "idle"
         }) {
             last_movement = now;
         }

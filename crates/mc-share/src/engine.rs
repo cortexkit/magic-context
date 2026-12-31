@@ -125,6 +125,8 @@ pub struct Engine {
     trimmed_on_refusal: Option<(u64, wire::Position)>,
     flight: Option<Flight>,
     restart_reader: bool,
+    merge_advanced: bool,
+    failure_reason: Option<&'static str>,
 }
 
 impl Engine {
@@ -143,6 +145,8 @@ impl Engine {
             trimmed_on_refusal: None,
             flight: None,
             restart_reader: true,
+            merge_advanced: false,
+            failure_reason: None,
         }
     }
 
@@ -159,6 +163,11 @@ impl Engine {
         self.checked_at = None;
     }
 
+    /// A retry reason that contains no row data, meaningful until the next step.
+    pub fn failure_reason(&self) -> Option<&'static str> {
+        self.failure_reason
+    }
+
     /// Check, read, send or advance a full-set write. The caller runs this
     /// again after progress, an external notification, or the next wake-up.
     pub async fn step(
@@ -168,11 +177,17 @@ impl Engine {
         seal: &impl Seal,
         rt: &mut impl Runtime,
     ) -> Activity {
+        self.merge_advanced = false;
+        self.failure_reason = None;
         let session = if let Some(session) = self.session {
             session
         } else {
-            let Ok(session) = hub.connect().await else {
-                return Activity::Retry;
+            let session = match hub.connect().await {
+                Ok(session) => session,
+                Err(error) => {
+                    self.failure_reason = Some(Interrupted::from(error).description());
+                    return Activity::Retry;
+                }
             };
             self.session = Some(session);
             self.check_now();
@@ -185,6 +200,7 @@ impl Engine {
             }
             Ok(activity) => activity,
             Err(error) => {
+                self.failure_reason = Some(error.description());
                 if matches!(error, Interrupted::SessionOver) {
                     self.session = None;
                     self.view = None;
@@ -197,7 +213,12 @@ impl Engine {
                 }
                 self.restart_reader = true;
                 self.check_now();
-                Activity::Retry
+                if self.merge_advanced {
+                    self.check_at_idle = true;
+                    Activity::Progress
+                } else {
+                    Activity::Retry
+                }
             }
         }
     }
@@ -442,13 +463,26 @@ fn id(rt: &mut impl Runtime) -> String {
 #[derive(Clone, Copy, Debug)]
 enum Interrupted {
     Retry,
+    Reason(&'static str),
     SessionOver,
+}
+
+impl Interrupted {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Retry => "the shared-memory engine could not finish a step",
+            Self::Reason(reason) => reason,
+            Self::SessionOver => "the hub session ended before the operation finished",
+        }
+    }
 }
 
 impl From<crate::hub::Unavailable> for Interrupted {
     fn from(error: crate::hub::Unavailable) -> Self {
         match error {
-            crate::hub::Unavailable::NoAnswer => Self::Retry,
+            crate::hub::Unavailable::NoAnswer => {
+                Self::Reason("the hub did not answer the shared-memory operation")
+            }
             crate::hub::Unavailable::SessionOver => Self::SessionOver,
         }
     }
@@ -456,6 +490,6 @@ impl From<crate::hub::Unavailable> for Interrupted {
 
 impl From<crate::store::Unavailable> for Interrupted {
     fn from(_: crate::store::Unavailable) -> Self {
-        Self::Retry
+        Self::Reason("the local shared-memory store did not finish the operation")
     }
 }

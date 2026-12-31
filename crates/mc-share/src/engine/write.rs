@@ -126,6 +126,7 @@ impl Engine {
                     (Published::Accepted(_), _) => {
                         let mut local = store.state()?;
                         local.merging = Some(file.clone());
+                        local.merge_progress = None;
                         store.apply(Update::State(local))?;
                         let mut after = None;
                         loop {
@@ -157,6 +158,7 @@ impl Engine {
                         local.position = head.position();
                         local.merged = Some(file);
                         local.merging = None;
+                        local.merge_progress = None;
                         local.recovery = None;
                         local.opaque_rewind = None;
                         local.inaccessible = None;

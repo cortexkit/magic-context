@@ -54,6 +54,34 @@ fn a_post_commit_checkpoint_releases_the_shared_connection_before_it_can_stop() 
     });
 }
 
+#[test]
+fn receive_spends_at_least_one_row_even_when_setup_has_spent_its_budget() {
+    let dir = TempDir::new().unwrap();
+    let mut store = fresh(&database(&dir)).with_write_checkpoint(|_| Ok(()));
+    // At the first row the setup budget is already over without using a
+    // wall-clock sleep or depending on the machine's speed.
+    store.receive_work = Some(std::time::Duration::ZERO);
+    store
+        .apply(Update::Merge {
+            source: Some(Credit::File("proved".into())),
+            versions: vec![version("first", 1), version("second", 2)],
+            carried: vec![],
+        })
+        .unwrap();
+    assert_eq!(*store.incoming_sizes.borrow(), [1, 1]);
+    assert_eq!(
+        store
+            .db
+            .with_connection(|conn| conn.query_row(
+                "SELECT count(*) FROM shared_rows WHERE credit_file = 'proved'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ))
+            .unwrap(),
+        2
+    );
+}
+
 fn database(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("mc.db")
 }

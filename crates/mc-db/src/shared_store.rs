@@ -150,6 +150,8 @@ pub struct SqliteStore {
     #[cfg(test)]
     batch_rows: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
+    receive_work: Option<Duration>,
+    #[cfg(test)]
     stop_after_chunks: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     incoming_sizes: std::cell::RefCell<Vec<usize>>,
@@ -191,6 +193,8 @@ impl SqliteStore {
             timed_reads: Default::default(),
             #[cfg(test)]
             batch_rows: Default::default(),
+            #[cfg(test)]
+            receive_work: None,
             #[cfg(test)]
             stop_after_chunks: Default::default(),
             #[cfg(test)]

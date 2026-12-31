@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::{
     hub::{Message, PartName},
-    store::{Credit, HeadSeen, Recovery, RememberedMessage, State},
+    store::{Credit, FileMergeProgress, HeadSeen, Recovery, RememberedMessage, State},
     wire::{Carried, Position},
 };
 
@@ -116,6 +116,7 @@ impl Engine {
                 state.line = numbers.as_ref().map(|head| head.line.clone());
                 state.merged = None;
                 state.merging = None;
+                state.merge_progress = None;
                 state.recovery = None;
                 state.opaque_rewind = Some(recovery);
                 self.flight = None;
@@ -149,12 +150,12 @@ impl Engine {
                 || (!state.damaged_file
                     && (verify_parts || !all_parts_present(hub, &current.file).await?));
             if remerged {
-                state.merging = Some(current.file.clone());
-                store.apply(Update::State(state.clone()))?;
-                state.damaged_file =
-                    merge_file(hub, store, seal, current, reset || changed_line).await?;
+                state.damaged_file = self
+                    .merge_file(hub, store, seal, &view, &mut state, reset || changed_line)
+                    .await?;
                 state.merged = Some(current.file.clone());
                 state.merging = None;
+                state.merge_progress = None;
             }
             if state.damaged_file && remerged && state.position.number >= mailbox.first {
                 // A damaged checkpoint is no longer a substitute for its
@@ -187,6 +188,7 @@ impl Engine {
             reconcile(store, "", 0, true)?;
             state.merged = None;
             state.merging = None;
+            state.merge_progress = None;
             state.line = None;
             state.damaged_file = false;
         }
@@ -333,84 +335,139 @@ async fn apply_message(
     Ok(())
 }
 
-async fn load_file(
+async fn load_part(
     hub: &mut impl Session,
     store: &mut impl Store,
     seal: &impl Seal,
     file: &FileRef,
+    index: u32,
     source: Option<Credit>,
 ) -> Result<bool, Interrupted> {
-    let mut damaged = false;
-    for index in 0..file.parts {
-        let Some(bytes) = hub
-            .part(&PartName {
-                file: file.file.clone(),
-                index,
-            })
-            .await?
-        else {
-            damaged = true;
-            continue;
-        };
-        match wire::open_part(seal, file, index, &bytes).await {
-            Ok(part) => {
-                // The store validates the whole part before projecting its
-                // first chunk, even when it needs multiple write transactions.
-                if !part.versions.is_empty() {
-                    store.apply(Update::Merge {
+    let Some(bytes) = hub
+        .part(&PartName {
+            file: file.file.clone(),
+            index,
+        })
+        .await
+        .map_err(|error| match error {
+            crate::hub::Unavailable::NoAnswer => {
+                Interrupted::Reason("the hub did not return a part of the full set")
+            }
+            crate::hub::Unavailable::SessionOver => Interrupted::SessionOver,
+        })?
+    else {
+        return Ok(true);
+    };
+    match wire::open_part(seal, file, index, &bytes).await {
+        Ok(part) => {
+            // Validate the part before projecting its first chunk, even
+            // when it needs more than one write transaction.
+            if !part.versions.is_empty() {
+                store
+                    .apply(Update::Merge {
                         source: source.clone(),
                         versions: part.versions,
                         carried: Vec::new(),
+                    })
+                    .map_err(|_| {
+                        Interrupted::Reason(
+                            "the local store did not finish merging a part of the full set",
+                        )
                     })?;
-                }
-                for message in part.carried {
-                    merge_carried(
-                        store,
-                        seal,
-                        RememberedMessage {
-                            message,
-                            source: source.clone(),
-                            opened: false,
-                        },
-                        source.clone(),
-                    )
-                    .await?;
-                }
             }
-            Err(wire::Error::MissingKey | wire::Error::Unsupported) if source.is_none() => {
-                damaged = true;
+            for message in part.carried {
+                merge_carried(
+                    store,
+                    seal,
+                    RememberedMessage {
+                        message,
+                        source: source.clone(),
+                        opened: false,
+                    },
+                    source.clone(),
+                )
+                .await?;
             }
-            Err(wire::Error::Unavailable | wire::Error::MissingKey | wire::Error::Unsupported) => {
-                return Err(Interrupted::Retry)
-            }
-            Err(_) => damaged = true,
+            Ok(false)
         }
+        Err(wire::Error::MissingKey | wire::Error::Unsupported) if source.is_none() => Ok(true),
+        Err(wire::Error::Unavailable | wire::Error::MissingKey | wire::Error::Unsupported) => Err(
+            Interrupted::Reason("a part of the full set could not be opened yet"),
+        ),
+        Err(_) => Ok(true),
     }
-    Ok(damaged)
 }
 
-async fn merge_file(
-    hub: &mut impl Session,
-    store: &mut impl Store,
-    seal: &impl Seal,
-    current: &Current,
-    reset: bool,
-) -> Result<bool, Interrupted> {
-    let source = Some(Credit::File(current.file.file.clone()));
-    let damaged = load_file(hub, store, seal, &current.file, source).await?;
-    if damaged {
-        if hub.head().await?.as_ref() != Some(&current.stored) {
-            return Err(Interrupted::Retry);
+impl Engine {
+    async fn merge_file(
+        &mut self,
+        hub: &mut impl Session,
+        store: &mut impl Store,
+        seal: &impl Seal,
+        view: &View,
+        state: &mut State,
+        reset: bool,
+    ) -> Result<bool, Interrupted> {
+        let current = view
+            .current
+            .as_ref()
+            .expect("only a readable head is merged");
+        let mut progress = FileMergeProgress {
+            mailbox_created: view.mailbox.created,
+            head_number: current.stored.number,
+            head_digest: wire::digest(&current.stored.bytes),
+            next_part: 0,
+            damaged: false,
+        };
+        if let Some(old) = state.merge_progress.as_ref().filter(|old| {
+            state.merging.as_ref() == Some(&current.file)
+                && old.mailbox_created == progress.mailbox_created
+                && old.head_number == progress.head_number
+                && old.head_digest == progress.head_digest
+                && old.next_part <= current.file.parts
+        }) {
+            progress = old.clone();
+        } else {
+            state.merging = Some(current.file.clone());
+            state.merge_progress = Some(progress.clone());
+            store.apply(Update::State(state.clone()))?;
         }
-        if let Some(previous) = &current.head.previous {
-            load_file(hub, store, seal, previous, None).await?;
+
+        let source = Some(Credit::File(current.file.file.clone()));
+        for index in progress.next_part..current.file.parts {
+            progress.damaged |=
+                load_part(hub, store, seal, &current.file, index, source.clone()).await?;
+            // A restart may repeat at most the interrupted part. Persist its
+            // result only after all its versions and carried copies commit.
+            progress.next_part = index + 1;
+            state.merge_progress = Some(progress.clone());
+            let saved = store.apply(Update::State(state.clone()));
+            // A post-commit pause can be interrupted even though the cursor
+            // is durable. A failed BEGIN, on the other hand, made no progress.
+            self.merge_advanced |= saved.is_ok()
+                || store
+                    .state()
+                    .ok()
+                    .and_then(|state| state.merge_progress)
+                    .as_ref()
+                    == Some(&progress);
+            saved?;
         }
+        if progress.damaged {
+            if hub.head().await?.as_ref() != Some(&current.stored) {
+                return Err(Interrupted::Retry);
+            }
+            if let Some(previous) = &current.head.previous {
+                for index in 0..previous.parts {
+                    load_part(hub, store, seal, previous, index, None).await?;
+                }
+            }
+        } else {
+            store.apply(Update::ConfirmSettled(current.head.settled.clone()))?;
+        }
+        reconcile(store, &current.file.file, current.head.at, reset)?;
+        Ok(progress.damaged)
     }
-    if !damaged {
-        store.apply(Update::ConfirmSettled(current.head.settled.clone()))?;
-    }
-    reconcile(store, &current.file.file, current.head.at, reset)?;
-    Ok(damaged)
 }
 
 pub(super) fn reconcile(

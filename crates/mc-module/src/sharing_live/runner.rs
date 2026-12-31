@@ -424,10 +424,8 @@ impl Live {
                     clock.now_ms(),
                     time.elapsed().saturating_sub(paced),
                 );
-                if activity == Activity::Retry {
-                    reporter.round(&Err(
-                        "the shared-memory engine could not finish a step".into()
-                    ));
+                if let Some(reason) = engine.failure_reason() {
+                    reporter.round(&Err(reason.into()));
                 } else {
                     reporter.round(&Ok(Some(0)));
                 }

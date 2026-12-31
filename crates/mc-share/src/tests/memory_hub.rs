@@ -56,6 +56,8 @@ pub struct MemoryHub {
     pub(super) after_head: Option<fn(&mut Self)>,
     pub(super) before_publish: Option<fn(&mut Self)>,
     pub(super) before_replace: Option<fn(&mut Self)>,
+    #[cfg(test)]
+    pub(super) part_read_budget: Option<usize>,
     pub(super) after_file_space: Option<fn(&mut Self)>,
     pub(crate) uploads: usize,
     pub(super) mailbox_purges: Vec<u64>,
@@ -85,6 +87,8 @@ impl MemoryHub {
             after_head: None,
             before_publish: None,
             before_replace: None,
+            #[cfg(test)]
+            part_read_budget: None,
             after_file_space: None,
             uploads: 0,
             mailbox_purges: Vec::new(),
@@ -307,6 +311,14 @@ impl Session for MemoryHub {
     }
 
     async fn part(&mut self, name: &PartName) -> Result<Option<Vec<u8>>, Unavailable> {
+        #[cfg(test)]
+        if let Some(budget) = self.part_read_budget.as_mut() {
+            if *budget == 0 {
+                self.disconnect();
+                return Err(Unavailable::SessionOver);
+            }
+            *budget -= 1;
+        }
         self.result(
             self.files.parts.get(name).map(|(_, bytes)| bytes.clone()),
             None,
