@@ -77,7 +77,7 @@ pub(crate) fn setup(preset: &str) -> SetupRequest {
 
 #[derive(Default)]
 pub(crate) struct Runner {
-    views: Arc<Mutex<Vec<Value>>>,
+    pub(crate) views: Arc<Mutex<Vec<Value>>>,
     pub(crate) sends: Mutex<Vec<SendRequest>>,
     chat_scopes: Mutex<Vec<String>>,
     registry: AtomicU8,
@@ -168,7 +168,7 @@ impl Router for Runner {
     }
 }
 
-fn database(root: &Path) -> ContextDb {
+pub(crate) fn database(root: &Path) -> ContextDb {
     ContextDb::create_for_tests(&root.join("mc.db")).unwrap()
 }
 
@@ -270,13 +270,10 @@ async fn personal_chat_reports_project_threshold_and_reloads_it_on_the_next_noti
     module.setup(route, setup).unwrap();
 
     let assert_threshold = async |seq, expected| {
-        // The first look is before any notice: Setup alone reads the file.
-        if seq > 0 {
-            assert_eq!(
-                module.notice(&chat, NoticeRequest::new(seq, conditions.clone())),
-                Ok(NoticeAnswer::Received)
-            );
-        }
+        assert_eq!(
+            module.notice(&chat, NoticeRequest::new(seq, conditions.clone())),
+            Ok(NoticeAnswer::Received)
+        );
         module.idle(&chat).await.unwrap();
         let meta = module
             .app_read()
@@ -290,7 +287,6 @@ async fn personal_chat_reports_project_threshold_and_reloads_it_on_the_next_noti
         assert_eq!(threshold["percentage"].as_f64(), Some(expected), "{meta}");
         assert_eq!(threshold["source"], "project_percentage", "{meta}");
     };
-    assert_threshold(0, 75.0).await;
     assert_threshold(1, 75.0).await;
     crate::config::test_support::rewrite_config(
         &project_path,

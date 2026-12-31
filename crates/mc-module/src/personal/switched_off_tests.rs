@@ -1,7 +1,7 @@
 //! A person's settings switch Magic Context on and off for their own chats,
 //! also for a chat whose app is opened again without a new Setup.
 
-use super::tests::{head_setup, route, Runner};
+use super::tests::{database, head_setup, route, Runner};
 use crate::config::{test_support::rewrite_config, Config, Loader};
 use crate::module::Module;
 use cortexkit_role_compaction::{
@@ -150,4 +150,40 @@ async fn the_tools_follow_the_folders_file_at_once() {
 
     fixture.project(OFF, 3);
     assert_eq!(catalog().await, (Vec::new(), String::new()));
+}
+
+/// The first request already follows the file: a chat in a project with memory
+/// off must not start with that project's memories.
+#[tokio::test]
+async fn a_new_chats_first_view_follows_the_folders_file() {
+    for (file, shown) in [("{}", true), (r#"{"memory":{"enabled":false}}"#, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let text = "The lakeside build runs at noon.";
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,
+                     first_seen_at,created_at,updated_at,last_seen_at)
+                 VALUES ('project','pj-lakeside','swe:architecture','ARCHITECTURE',?1,?2,1,1,1,1)",
+                rusqlite::params![text, crate::memory_writes::normalized_hash(text)],
+            )
+            .unwrap();
+        });
+        std::fs::create_dir(dir.path().join(".cortexkit")).unwrap();
+        rewrite_config(&dir.path().join(".cortexkit/magic-context.jsonc"), file, 1);
+        let runner = Runner::default();
+        let views = runner.views.clone();
+        let module = Module::new(
+            runner,
+            Config::Files(Loader::with_user_path(dir.path().join("user.jsonc"))),
+            Some(db),
+            Some(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap()),
+        );
+        let route = route(dir.path(), "first", true, ScopeKind::Head);
+        let chat = route.session.clone();
+        module.setup(route, head_setup()).unwrap();
+        module.idle_foreground(&chat).await.unwrap();
+        let sent = json!(*views.lock().unwrap()).to_string();
+        assert_eq!(sent.contains("lakeside build"), shown, "{file}: {sent}");
+    }
 }

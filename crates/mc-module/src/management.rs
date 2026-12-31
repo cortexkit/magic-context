@@ -33,7 +33,7 @@ impl Management {
     }
 
     /// `host_compacts` may only answer a runner that offered it. A chat that
-    /// is switched off gets `ready` from any other runner, and no view.
+    /// is switched off gets `ready` from any other runner, and no new view.
     pub(crate) fn answer(self, host_can_compact: Option<bool>) -> SetupAnswer {
         if self.managed() || host_can_compact != Some(true) {
             SetupAnswer::Ready

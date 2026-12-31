@@ -855,10 +855,10 @@ async fn compaction_undo_v1_a_setup_without_a_view_offers_one_when_the_read_back
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A runner that got `ready` for a switched-off chat goes on applying the last
-/// view, so the chat takes it back once, and only when the runner says so.
+/// Without a view of ours a runner that can't compact would send the whole
+/// history, so a switched-off chat never takes its last view back.
 #[tokio::test]
-async fn switched_off_takes_its_view_back_once() {
+async fn switched_off_sends_no_view() {
     use crate::management::Management;
     let dir = scratch("switched-off-view");
     let entries = transcript();
@@ -870,33 +870,24 @@ async fn switched_off_takes_its_view_back_once() {
     setup.applied_view = session.latest.as_ref().map(View::applied);
     session.take_management(Management::Nothing);
     let before = client.offered.lock().unwrap().len();
-
-    setup.host_can_compact = Some(true);
-    session
-        .setup(&client, &settings, &route, &setup, features)
-        .await;
+    for host_can_compact in [Some(true), None] {
+        setup.host_can_compact = host_can_compact;
+        session
+            .setup(&client, &settings, &route, &setup, features)
+            .await;
+        session.notice(&client, &settings, sample(UNDO)).await;
+        for edits in [
+            Vec::new(),
+            vec![EditOp::Drop {
+                mid: mid(20),
+                part: Some("0".into()),
+            }],
+        ] {
+            let view = session.seal_unchecked(edits);
+            assert!(!session.publish(&client, view).await);
+        }
+    }
     assert!(offered_since(&client, before).is_empty());
-
-    setup.host_can_compact = None;
-    session
-        .setup(&client, &settings, &route, &setup, features)
-        .await;
-    let offered = offered_since(&client, before);
-    assert_eq!(offered.len(), 1);
-    assert!(offered[0].edits.is_empty());
-    assert_eq!(offered[0].version, 3);
-
-    setup.applied_view = Some(offered[0].applied());
-    session
-        .setup(&client, &settings, &route, &setup, features)
-        .await;
-    session.notice(&client, &settings, sample(UNDO)).await;
-    let full = session.seal_unchecked(vec![EditOp::Drop {
-        mid: mid(20),
-        part: Some("0".into()),
-    }]);
-    assert!(!session.publish(&client, full).await);
-    assert_eq!(offered_since(&client, before).len(), 1);
     drop(session);
     std::fs::remove_dir_all(dir).unwrap();
 }
