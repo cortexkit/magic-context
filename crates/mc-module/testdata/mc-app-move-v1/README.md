@@ -47,6 +47,9 @@ project file is omitted and appears as `project`/`no_counterpart` in `choices.le
 there were no settings that could be carried over from that file. No key,
 token, or `{env:…}` or `{file:…}` reference is returned; a vault entry's name can
 appear as a structured reference in `report.settings`.
+Without a shared file, each requested app uses its own legacy file; shared
+conflicts appear in `report.left`, with the more restrictive value in the
+required `manages` and `summaries` fields.
 
 To regenerate, set `MC_APP_MOVE_SAMPLES_OUT` to the absolute path of
 `recorded.json` and run the `move_records_the_handlers_replies_and_refusals`

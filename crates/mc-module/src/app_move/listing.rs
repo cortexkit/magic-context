@@ -15,6 +15,10 @@ use super::state::{self, encode, now, Move};
 use super::units::{self, Info, Key, Unit};
 use super::wire::App;
 
+#[cfg(test)]
+#[path = "listing_tests.rs"]
+mod tests;
+
 pub(super) fn feeds(apps: &[App]) -> Vec<Feed> {
     apps.iter()
         .map(|app| match app {
@@ -202,26 +206,43 @@ fn project_mark(conn: &Connection, key: &str, folders: &[String]) -> rusqlite::R
 
 fn chat_mark(conn: &Connection, app: &str, session: &str) -> rusqlite::Result<String> {
     let mut digest = Sha256::new();
-    for (table, mark, extra) in [
-        ("compartments", "max(id)", ""),
-        ("notes", "max(updated_at)", "AND type='session'"),
-        ("pending_ops", "max(id),max(queued_at)", ""),
-        ("message_history_source", "max(updated_at)", ""),
+    let harness = "AND (harness=?2 OR (?2='opencode2' AND harness='opencode'))";
+    // Include copied rows even when they are updated in place.
+    // Do not hash identities that an older schema randomly assigns while its
+    // private snapshot is upgraded; those do not enter the copy.
+    // Source rows track search text edits; FTS text without a source row is a
+    // derived leftover and does not start another copy.
+    for (table, columns, scoped, extra, order) in [
+        ("compartments", "*", true, "", "id"),
+        ("compartment_events", "*", true, "", "id"),
+        ("compartment_chunk_embeddings", "*", true, "", "id"),
+        ("compartment_score_revisions", "*", false, "", "id"),
+        ("compartment_score_selections", "*", false, "", "sequence"),
+        ("compartment_history_versions", "version,rewrite_version,seeded", false, "", "session_id"),
+        ("tags", "*", false, "", "id"),
+        ("pending_ops", "*", true, "", "id"),
+        ("session_meta", "harness,is_subagent", false, "", "harness"),
+        ("session_meta_chunks", "*", false, "", "column_name,chunk"),
+        ("notes", "id,harness,anchor_ordinal,anchor_block_id,status,content,surface_condition,created_at,updated_at,last_checked_at,
+          ready_at,ready_reason,compiled_provider,compiled_config,compiled_at,compile_status,
+          compiled_check,manifest_json,check_hash,check_cron,check_version,check_status,check_failure_count,
+          check_network_failure_count,check_quarantined_until,check_next_due_at,check_compiled_at,
+          check_false_since_at,check_last_liveness_at,policy_version", true, "AND type='session'", "id"),
+        ("message_history_source", "*", false, "", "harness,message_ordinal,message_id"),
+        ("message_history_index", "*", true, "", "harness"),
+        ("message_fts_rowid_map", "*", false, "", "message_ordinal,fts_rowid"),
     ] {
+        let scope = if scoped { harness } else { "AND ?2 IS NOT NULL" };
         let sql = format!(
-            "SELECT count(*),{mark} FROM {table} WHERE session_id=?1
-                           AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) {extra}"
+            "SELECT {columns} FROM {table} WHERE session_id=?1 {scope} {extra} ORDER BY {order}"
         );
-        conn.prepare_cached(&sql)?
-            .query_row(params![session, app], |r| hash_row(&mut digest, r))?;
-    }
-    // Applying a drop changes an existing tag, not its SQLite id. The
-    // pending operation may already be gone by the next comparison.
-    let mut statement = conn.prepare_cached("SELECT id,harness,tag_number,status,drop_mode FROM tags
-        WHERE session_id=?1 AND (harness=?2 OR (?2='opencode2' AND harness='opencode')) ORDER BY id")?;
-    let mut rows = statement.query(params![session, app])?;
-    while let Some(row) = rows.next()? {
-        hash_row(&mut digest, row)?;
+        digest.update(table.as_bytes());
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![session, app])?;
+        while let Some(row) = rows.next()? {
+            digest.update([0xff]);
+            hash_row(&mut digest, row)?;
+        }
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -254,6 +275,7 @@ pub(super) fn reconcile(path: &Path, record: &Move, planned: Vec<Unit>) -> rusql
                 }
                 unit.target = old.target.filter(|target| target != &unit.key.source);
                 unit.receipt = old.receipt;
+                unit.info.replacement = old.info.replacement;
                 unit.info.old_rows_changed = !same_rows
                     || old.info.old_rows_changed
                     || old.info.location != unit.info.location;

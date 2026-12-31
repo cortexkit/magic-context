@@ -597,7 +597,7 @@ impl Session {
         // view in one document, before the runner can receive the view. A
         // call whose answer was lost counts as delivered: the runner may
         // hold the view, and the next notice offers it again if it doesn't.
-        let (delivered, durable) = self.publish_recorded(client, view).await;
+        let (delivered, durable, host_refusal) = self.publish_recorded(client, view).await;
         if delivered {
             return Ok(reply);
         }
@@ -611,6 +611,10 @@ impl Session {
         // pre-run decision, including refusal history and app state, rather
         // than saving the ordinary pass's repeated-refusal penalties.
         self.install_command_snapshot(before);
+        // The rejected edits go away, but the app's own compaction did happen.
+        if let Some(refusal) = &host_refusal {
+            self.take_host_refusal(refusal);
+        }
         self.version = self.version.max(version);
         answer.answer = RunReply::new("failed");
         answer.stored_at = wall_now();
@@ -623,6 +627,9 @@ impl Session {
             if let Some(mut durable) = durable {
                 durable.move_floor.clone_from(&self.move_floor);
                 self.restore(durable);
+                if let Some(refusal) = &host_refusal {
+                    self.take_host_refusal(refusal);
+                }
             } else {
                 Arc::make_mut(&mut self.command_answers).pop();
             }

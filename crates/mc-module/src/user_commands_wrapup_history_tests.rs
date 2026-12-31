@@ -70,6 +70,78 @@ async fn first_wrapup_result(session: &mut Session, client: &Client, settings: &
 }
 
 #[tokio::test]
+async fn refused_wrapup_release_keeps_the_new_host_compaction_floor() {
+    let (mut session, client, settings) = chat(true, BELOW);
+    first_wrapup_result(&mut session, &client, &settings).await;
+    session.stop_wrapup_retry();
+    *client.refuse.lock().unwrap() = true;
+    *client.refusal.lock().unwrap() = Some(ViewRefusal::CutBeforeHostCompaction {
+        compacted_through: "m23".into(),
+    });
+    session.offer_released_wrapup(&client, &settings).await;
+    assert_eq!(history_changes(&client), ["m4"]);
+    assert!(
+        session.latest.is_none(),
+        "the runner refused the offered view"
+    );
+    let durable = serde_json::to_value(session.durable()).unwrap();
+    assert_eq!(
+        durable["host_compaction"]["mid"], "m23",
+        "rolling back the refused view must keep the app's own new boundary"
+    );
+    assert!(session
+        .wrapup_target
+        .as_ref()
+        .is_some_and(|target| target.host));
+    assert!(session.wrapup_retry.is_some());
+    assert!(session.wrapup_timer_ready);
+}
+
+#[tokio::test]
+async fn wrapup_changes_history_once_after_a_retry_succeeds() {
+    let (mut session, client, settings) = chat(true, BELOW);
+    first_wrapup_result(&mut session, &client, &settings).await;
+    assert!(session.pending_wrapup_summary(&settings).is_some());
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err("transient provider failure".to_owned().into()),
+            crate::summary::account_wait::now_ms(),
+        )
+        .await;
+    session.offer_released_wrapup(&client, &settings).await;
+    assert!(session.wrapup_target.is_some());
+    let retry = session.wrapup_retry.as_ref().unwrap().next().unwrap();
+    assert!(session
+        .fire_wrapup_retry(&settings, retry, retry.at_ms)
+        .is_some());
+    publish(&mut session, &client, &settings, 5, 23).await;
+    session.offer_released_wrapup(&client, &settings).await;
+    assert!(session.wrapup_target.is_none());
+    assert_eq!(history_changes(&client), ["m22"]);
+}
+
+#[tokio::test]
+async fn wrapup_releases_a_short_retry_when_the_chat_needs_the_room() {
+    let (mut session, client, settings) = chat(true, BELOW);
+    first_wrapup_result(&mut session, &client, &settings).await;
+    assert!(session.pending_wrapup_summary(&settings).is_some());
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err("transient provider failure".to_owned().into()),
+            crate::summary::account_wait::now_ms(),
+        )
+        .await;
+    assert!(history_changes(&client).is_empty());
+    session.conditions.last_prompt_tokens = Some(99_000);
+    session.offer_released_wrapup(&client, &settings).await;
+    assert_eq!(history_changes(&client), ["m4"]);
+}
+
+#[tokio::test]
 async fn wrapup_history_expiry_does_not_release_the_saved_summaries() {
     let (mut session, client, settings) = chat(true, BELOW);
     first_wrapup_result(&mut session, &client, &settings).await;
@@ -217,7 +289,11 @@ async fn wrapup_history_changes_across_runs_and_notices() {
                 .await;
         }
         session.offer_released_wrapup(&client, &settings).await;
-        let expected = [format!("m{}", ends[runs - 1] - 1)];
+        let expected = if ending == "fail" {
+            Vec::new()
+        } else {
+            vec![format!("m{}", ends[runs - 1] - 1)]
+        };
         assert_eq!(history_changes(&client), expected, "{prompt} {ending}");
         append(&mut session, &client, &settings, runs as u64, prompt).await;
         assert_eq!(history_changes(&client), expected);
@@ -362,24 +438,22 @@ async fn wrapup_history_restart_recovers_a_final_summary_saved_before_its_view()
 }
 
 #[tokio::test]
-async fn wrapup_history_a_short_pause_does_not_flush_until_stop() {
+async fn wrapup_history_keeps_short_pauses_hidden_and_releases_at_ten_minutes() {
     use crate::summary::account_wait::now_ms;
 
     let (mut session, client, settings) = chat(true, BELOW);
     first_wrapup_result(&mut session, &client, &settings).await;
     let now = now_ms();
     let mut retry = serde_json::to_value(session.wrapup_retry.take().unwrap()).unwrap();
-    retry["next"] = json!({"at_ms": now + 30_000, "cause": "failure"});
-    session.wrapup_retry = serde_json::from_value(retry).unwrap();
-    session.wrapup_waiting_history(now);
-    session.offer_released_wrapup(&client, &settings).await;
-    assert!(history_changes(&client).is_empty());
-    assert_eq!(
-        session.wrapup_visible_summaries(),
-        1,
-        "an ordinary rebuild could take it"
-    );
-    session.stop_wrapup_retry();
+    for minutes in [1, 5, 10] {
+        retry["next"] = json!({"at_ms": now + minutes * 60_000, "cause": "failure"});
+        session.wrapup_retry = serde_json::from_value(retry.clone()).unwrap();
+        session.wrapup_waiting_history(now);
+        assert_eq!(
+            session.wrapup_visible_summaries(),
+            usize::from(minutes == 10)
+        );
+    }
     session.offer_released_wrapup(&client, &settings).await;
     assert_eq!(history_changes(&client), ["m4"]);
 }

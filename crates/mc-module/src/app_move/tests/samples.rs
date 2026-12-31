@@ -100,6 +100,20 @@ async fn record_settings(samples: &mut BTreeMap<&str, Value>) {
     assert_eq!(ready["projects"][0]["folders"], json!([folder]));
     ready["projects"][0]["folders"] = json!(["/synthetic/clockwork"]);
     samples.insert("settings.ready", ready);
+
+    std::fs::remove_file(user).unwrap();
+    settings::write(
+        &f.dir.path().join("xdg/opencode/magic-context.json"),
+        r#"{"enabled":true,"historian":{"opencode":{"model":"studio/oc-summary"}}}"#,
+    );
+    settings::write(
+        &f.dir.path().join(".pi/agent/magic-context.jsonc"),
+        r#"{"enabled":false,"historian":{"pi":{"model":"studio/pi-summary"}}}"#,
+    );
+    samples.insert(
+        "settings.legacy_conflict",
+        settings::settings(&engine, &apps, None).await,
+    );
 }
 
 #[tokio::test]

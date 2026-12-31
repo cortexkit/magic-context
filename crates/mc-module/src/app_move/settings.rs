@@ -39,19 +39,11 @@ impl UserPaths {
         }
     }
 
-    fn candidates(&self, apps: &[App]) -> impl Iterator<Item = PathBuf> + '_ {
-        // The shared file wins. Before the old locations were consolidated,
-        // only the requested apps' own legacy files can stand in for it.
-        [
-            self.shared.as_deref(),
-            self.opencode
-                .as_deref()
-                .filter(|_| apps.contains(&App::Opencode2)),
-            self.pi.as_deref().filter(|_| apps.contains(&App::Pi)),
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|dir| [dir.join(JSONC), dir.join("magic-context.json")])
+    fn legacy(&self, app: App) -> Option<&Path> {
+        match app {
+            App::Opencode2 => self.opencode.as_deref(),
+            App::Pi => self.pi.as_deref(),
+        }
     }
 }
 
@@ -60,6 +52,24 @@ impl UserPaths {
 enum Unreadable {
     NotJson,
     NoAccess,
+}
+
+fn first_file(dir: Option<&Path>) -> Result<Option<Value>, Value> {
+    for path in dir
+        .into_iter()
+        .flat_map(|dir| [dir.join(JSONC), dir.join("magic-context.json")])
+    {
+        match read(&path) {
+            Ok(Some(user)) => return Ok(Some(user)),
+            Ok(None) => (),
+            Err(reason) => {
+                return Err(json!({"report": null, "unreadable": {
+                    "file": path.to_string_lossy(), "reason": reason
+                }}))
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn read(path: &Path) -> Result<Option<Value>, Unreadable> {
@@ -124,18 +134,30 @@ impl Engine {
         // The daemon cannot know the app process's MAGIC_CONTEXT_CONFIG_PATH.
         // The installer may already have written magic-context.module.jsonc;
         // only the standalone plugin's filenames belong in this report.
-        for path in paths.candidates(&request.apps) {
-            match read(&path) {
-                Ok(Some(user)) => return Ok(answer(&user, &folders, &request.apps)),
-                Ok(None) => continue,
-                Err(reason) => {
-                    return Ok(json!({"report": null, "unreadable": {
-                        "file": path.to_string_lossy(), "reason": reason
-                    }}));
+        let shared = match first_file(paths.shared.as_deref()) {
+            Ok(file) => file,
+            Err(answer) => return Ok(answer),
+        };
+        let mut files = Vec::new();
+        for app in &request.apps {
+            let file = if shared.is_none() {
+                match first_file(paths.legacy(*app)) {
+                    Ok(file) => file,
+                    Err(answer) => return Ok(answer),
                 }
-            }
+            } else {
+                None
+            };
+            let app = match app {
+                App::Opencode2 => old_plugin::App::Opencode2,
+                App::Pi => old_plugin::App::Pi,
+            };
+            files.push((app, file));
         }
-        Ok(json!({"report": null}))
+        Ok(report(shared.as_ref(), &files, &folders).map_or_else(
+            || json!({"report": null}),
+            |report| answer(report, &folders),
+        ))
     }
 }
 
@@ -174,8 +196,7 @@ fn move_folders(path: &Path, id: &str) -> Result<Vec<(String, String)>, Refusal>
         .collect())
 }
 
-fn answer(user: &Value, folders: &[(String, String)], apps: &[App]) -> Value {
-    let report = report(user, folders, apps);
+fn answer(report: old_plugin::Report, folders: &[(String, String)]) -> Value {
     let named: BTreeSet<_> = report
         .choices
         .projects
@@ -214,7 +235,11 @@ fn answer(user: &Value, folders: &[(String, String)], apps: &[App]) -> Value {
     answer
 }
 
-fn report(user: &Value, folders: &[(String, String)], apps: &[App]) -> old_plugin::Report {
+fn report(
+    shared: Option<&Value>,
+    users: &[(old_plugin::App, Option<Value>)],
+    folders: &[(String, String)],
+) -> Option<old_plugin::Report> {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
     for (folder, id) in folders.iter().take(MAX_PROJECT_FILES) {
@@ -224,6 +249,13 @@ fn report(user: &Value, folders: &[(String, String)], apps: &[App]) -> old_plugi
             Err(_) => unreadable.push(id),
         }
     }
+    if shared.is_none()
+        && users.iter().all(|(_, file)| file.is_none())
+        && files.is_empty()
+        && unreadable.is_empty()
+    {
+        return None;
+    }
     let projects: Vec<_> = files
         .iter()
         .map(|(folder, id, settings)| Project {
@@ -232,16 +264,18 @@ fn report(user: &Value, folders: &[(String, String)], apps: &[App]) -> old_plugi
             settings,
         })
         .collect();
-    let requested: Vec<_> = apps
-        .iter()
-        .map(|app| match app {
-            App::Opencode2 => old_plugin::App::Opencode2,
-            App::Pi => old_plugin::App::Pi,
-        })
-        .collect();
-    let mut report = old_plugin::report_for_apps(user, &projects, &requested);
+    let mut report = if let Some(user) = shared {
+        let requested: Vec<_> = users.iter().map(|(app, _)| *app).collect();
+        old_plugin::report_for_apps(user, &projects, &requested)
+    } else {
+        let users: Vec<_> = users
+            .iter()
+            .map(|(app, file)| (*app, file.as_ref()))
+            .collect();
+        old_plugin::report_for_app_files(&users, &projects)
+    };
     for id in unreadable {
         report.leave_unreadable_project(id);
     }
-    report
+    Some(report)
 }

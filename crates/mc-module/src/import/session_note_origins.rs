@@ -11,6 +11,14 @@ pub(super) const TABLE: &str = "app_move_session_notes";
 // must not resurrect it. A new wording in the source is a different copy.
 pub(crate) const SOURCE_KEY_SQL: &str = "json_array(id,content,created_at)";
 
+pub(crate) fn rename(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE mc_import_origins SET namespace=?2 WHERE namespace=?1 AND source_table=?3",
+        params![from, to, TABLE],
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Writer<'a> {
     target: &'a str,

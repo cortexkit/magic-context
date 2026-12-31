@@ -157,15 +157,18 @@ impl Retry {
             || self.expires_ms.is_none_or(|expires| now >= expires)
     }
 
-    /// A pause releases saved history. Only a pause of at least a minute or
-    /// one with no automatic retry asks for the personal flush as well.
-    pub(super) fn history_pause(&self, now: i64) -> Option<bool> {
+    /// Keep the prompt steady through brief retries. A longer or indefinite
+    /// pause lets the person use the summaries that have already landed.
+    pub(super) fn releases_history(&self, now: i64) -> bool {
         if !self.open(now) || (self.spent() && self.next.is_none()) {
-            return Some(true);
+            return true;
         }
-        self.next.filter(|next| next.at_ms > now).map(|next| {
-            matches!(next.cause, Cause::Waiting(_)) || next.at_ms.saturating_sub(now) >= 60_000
-        })
+        self.next
+            .filter(|next| next.at_ms > now)
+            .is_some_and(|next| {
+                matches!(next.cause, Cause::Waiting(_))
+                    || next.at_ms.saturating_sub(now) >= 10 * 60_000
+            })
     }
 
     pub(crate) fn pause_details(&self, now: i64) -> Option<PauseDetails> {

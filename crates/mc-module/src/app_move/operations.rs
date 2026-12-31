@@ -89,7 +89,7 @@ impl Engine {
                 let id = request.move_id;
                 let record = require(&read, &id)?;
                 if record.state() == "switched" {
-                    return reply(&read, &id, false);
+                    return reply(&read, &id, true);
                 }
                 ready(record.state())?;
                 if record.totals.switch_checked_at().is_none() {
@@ -114,7 +114,7 @@ impl Engine {
                         ));
                     }
                 }
-                reply(&conn, &id, false)
+                reply(&conn, &id, true)
             }
             Request::WentBack(mut request) => {
                 request.apps.sort_unstable();

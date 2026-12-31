@@ -52,6 +52,8 @@ pub(super) struct Info {
     pub switched_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_chat: Option<SwitchedChat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<super::replacement::Replacement>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -181,6 +183,16 @@ pub(super) fn next_chat(conn: &Connection, id: &str) -> rusqlite::Result<Option<
 pub(super) fn chat_targets(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Unit>> {
     conn.prepare(&format!("SELECT {COLUMNS} FROM app_move_units WHERE move_id=?1 AND kind='chat' AND target IS NOT NULL ORDER BY app,source_key"))?
         .query_map([id], decode)?.collect()
+}
+
+pub(super) fn closed_replacements(conn: &Connection) -> rusqlite::Result<Vec<(String, Unit)>> {
+    conn.prepare(&format!(
+        "SELECT {COLUMNS},move_id FROM app_move_units
+        WHERE kind='chat' AND json_type(counts,'$.replacement')='object'
+          AND move_id IN (SELECT move_id FROM app_moves WHERE state='switched')"
+    ))?
+    .query_map([], |row| Ok((row.get(10)?, decode(row)?)))?
+    .collect()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

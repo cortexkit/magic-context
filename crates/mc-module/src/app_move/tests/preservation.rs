@@ -114,6 +114,36 @@ async fn give_up_ignores_new_and_changed_vectors_in_a_managed_project() {
 }
 
 #[tokio::test]
+async fn a_commit_only_project_does_not_need_an_import_unit() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    let key = f.seed_one(&old, "managed", 1);
+    old.execute("DELETE FROM memories WHERE id=1", []).unwrap();
+    old.execute(
+        "INSERT INTO git_commits(sha,project_path,short_sha,message,committed_at,indexed_at)
+         VALUES ('c1',?1,'c1','Paint the lanterns',1,1)",
+        [&key],
+    )
+    .unwrap();
+    drop(old);
+
+    let engine = f.engine();
+    start(&engine).await;
+    let completed = run(&engine).await;
+    assert_eq!(completed["state"], "ready", "{completed}");
+    assert_eq!(completed["projects"]["total"], 0);
+    assert_eq!(
+        count(&f.dest(), "SELECT count(*) FROM git_commits WHERE sha='c1'"),
+        0
+    );
+    assert!(!completed["account"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["kind"] == "commit"));
+}
+
+#[tokio::test]
 async fn a_second_move_after_give_up_brings_the_vectors_of_commits_again() {
     let f = Fixture::new();
     let old = f.legacy();

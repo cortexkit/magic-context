@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+mod app_files;
 mod settings;
+pub use app_files::report_for_app_files;
 
 const SUMMARY: &str = "magic-context.summary";
 const DREAM: &str = "magic-context.dream";
@@ -89,7 +91,7 @@ impl App {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Manages {
     Context,
@@ -97,7 +99,7 @@ pub enum Manages {
     Nothing,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Loss {
     SmartNoteConditions,
@@ -108,7 +110,7 @@ pub enum Loss {
     PiTodoTool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
     Embedding,
@@ -274,9 +276,17 @@ pub fn report(user: &Value, projects: &[Project<'_>]) -> Report {
 /// Limit the app-specific choices to the apps being moved. Prompt settings
 /// are shared across apps, so project prompts are not duplicated by app.
 pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]) -> Report {
+    report_with_safety(user, projects, requested, &SafeText::new([user], projects))
+}
+
+fn report_with_safety(
+    user: &Value,
+    projects: &[Project<'_>],
+    requested: &[App],
+    safety: &SafeText<'_>,
+) -> Report {
     let selected = App::ALL.into_iter().filter(|app| requested.contains(app));
-    let safety = SafeText::new(user, projects);
-    let (mut settings, settings_left) = settings::document(user, &safety);
+    let (mut settings, settings_left) = settings::document(user, safety);
     let profiles = user
         .get("profiles")
         .filter(|profiles| valid_profiles(profiles));
@@ -293,7 +303,7 @@ pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]
     let mut nightly = Vec::new();
     let mut defaults = Vec::new();
     for app in selected.clone() {
-        let orders = orders(&base, app, &safety, &mut left);
+        let orders = orders(&base, app, safety, &mut left);
         nightly.push(Nightly {
             app,
             on: nightly_on(&base),
@@ -309,10 +319,10 @@ pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]
     let mut by_project = Vec::new();
     let mut by_prompt = BTreeMap::<&str, PromptAgreement>::new();
     let mut plugin = Plugin {
-        prompt: PluginPrompt::authored(user, &safety),
+        prompt: PluginPrompt::authored(user, safety),
         pi_subagent_extensions: requested
             .contains(&App::Pi)
-            .then(|| safe_list(&user["pi"]["subagent_extensions"], &safety))
+            .then(|| safe_list(&user["pi"]["subagent_extensions"], safety))
             .flatten()
             .and_then(|list| {
                 list.iter()
@@ -337,7 +347,7 @@ pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]
             });
             continue;
         };
-        let prompt = PluginPrompt::authored(project.settings, &safety);
+        let prompt = PluginPrompt::authored(project.settings, safety);
         if !prompt.is_empty() {
             let combined = by_prompt.entry(id).or_default();
             if let Some(value) = prompt.guidance {
@@ -358,7 +368,7 @@ pub fn report_for_apps(user: &Value, projects: &[Project<'_>], requested: &[App]
             let repo = project_models(project.settings, app);
             let mut effective = trusted.clone();
             merge(&mut effective, &repo);
-            let resolved = orders(&effective, app, &safety, &mut left);
+            let resolved = orders(&effective, app, safety, &mut left);
             let sources = Sources {
                 repo: &repo,
                 effective: &effective,
@@ -1161,9 +1171,10 @@ fn keys(user: &Value) -> Vec<Key> {
 struct SafeText<'a>(Vec<&'a str>);
 
 impl<'a> SafeText<'a> {
-    fn new(user: &'a Value, projects: &[Project<'a>]) -> Self {
+    fn new(users: impl IntoIterator<Item = &'a Value>, projects: &[Project<'a>]) -> Self {
         Self(
-            std::iter::once(user)
+            users
+                .into_iter()
                 .chain(projects.iter().map(|project| project.settings))
                 .flat_map(|file| {
                     ["embedding", "rerank", "rerank_backend"]

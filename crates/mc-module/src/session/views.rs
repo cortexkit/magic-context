@@ -631,6 +631,7 @@ impl Session {
         client: &C,
         settings: &Settings,
     ) {
+        self.release_paused_wrapup_for_pressure(settings);
         if !self.take_wrapup_flush() || self.flush_reason(settings).is_some() {
             return;
         }
@@ -638,16 +639,22 @@ impl Session {
         crate::build_timing::begin(&self.key);
         let (view, _) = self.build_as(settings, None, false, None, true, BuildCause::WrapupRelease);
         crate::build_timing::built("notice", view.as_ref());
+        let mut host_refusal = None;
         if let Some(view) = view {
             self.app_cause = "explicit_flush".into();
-            if self.publish(client, view).await {
+            let (delivered, _, refusal) = self.publish_recorded(client, view).await;
+            if delivered {
                 return;
             }
+            host_refusal = refusal;
         }
         // A refused flush doesn't keep the edits it tried, or ask again for
         // the same history. A later permitted view can still carry it.
         let version = self.version;
         self.install_command_snapshot(before);
+        if let Some(refusal) = &host_refusal {
+            self.take_host_refusal(refusal);
+        }
         self.version = self.version.max(version);
     }
 

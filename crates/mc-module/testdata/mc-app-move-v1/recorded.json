@@ -241,6 +241,68 @@
       "summaries": true
     }
   },
+  "settings.legacy_conflict": {
+    "report": {
+      "choices": {
+        "apps": [
+          {
+            "app": "opencode2",
+            "choices": [
+              {
+                "consumer": "magic-context.summary",
+                "order": [
+                  {
+                    "model": "studio/oc-summary"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "app": "pi",
+            "choices": [
+              {
+                "consumer": "magic-context.summary",
+                "order": [
+                  {
+                    "model": "studio/pi-summary"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "left": [],
+        "projects": [],
+        "version": 1
+      },
+      "keys": [],
+      "left": [
+        {
+          "reason": "folders_disagree",
+          "setting": "enabled"
+        }
+      ],
+      "lost": [
+        "local_embedding"
+      ],
+      "manages": "nothing",
+      "nightly": [
+        {
+          "app": "opencode2",
+          "model": "chat_model",
+          "on": false
+        },
+        {
+          "app": "pi",
+          "model": "chat_model",
+          "on": false
+        }
+      ],
+      "settings": {},
+      "summaries": true
+    }
+  },
   "settings.none": {
     "report": null
   },

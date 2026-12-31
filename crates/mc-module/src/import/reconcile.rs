@@ -81,14 +81,27 @@ pub(super) fn compare(
     }
     let target = &origin.destination_key;
     let current = destination_fields(tx, key.table, target)?;
+    let old_stamp = source_stamp(tx, key.table, row)?;
+    if proof.source_stamp.is_none() {
+        // A saved import without a source stamp cannot tell which side changed.
+        // Equal memory text lets us record both stamps without overwriting local status.
+        let equal = same_legacy_copy(tx, key.table, row, target)?;
+        if equal {
+            proof.source_stamp = old_stamp;
+            proof.stamp = destination_stamp(tx, key.table, target)?;
+            proof.destination_fields = current;
+        }
+        let result = if equal { "brought" } else { "moved_before" };
+        proof.comparison = Some((owner.id.into(), result.into()));
+        return key.save_proof(tx, prior, &proof);
+    }
     let unchanged = current.is_some()
         && if proof.destination_fields.is_some() {
             current == proof.destination_fields
         } else {
             destination_stamp(tx, key.table, target)? == proof.stamp
         };
-    let old_stamp = source_stamp(tx, key.table, row)?;
-    let source_changed = proof.source_stamp.is_none() || old_stamp != proof.source_stamp;
+    let source_changed = old_stamp != proof.source_stamp;
     let result = match (source_changed, unchanged) {
         (false, _) => {
             if current.is_some() {
@@ -112,6 +125,40 @@ pub(super) fn compare(
     };
     proof.comparison = Some((owner.id.into(), result.into()));
     key.save_proof(tx, prior, &proof)
+}
+
+fn same_legacy_copy(
+    tx: &Transaction<'_>,
+    table: &str,
+    row: i64,
+    target: &str,
+) -> rusqlite::Result<bool> {
+    let (table, fields): (&str, &[&str]) = match table {
+        "memories" | "user_memories" => ("memories", &["content"]),
+        "notes" => ("notes", &["type", "status", "content", "surface_condition"]),
+        "primers" => (
+            "primers",
+            &[
+                "question",
+                "answer",
+                "status",
+                "total_support",
+                "last_observed_at",
+                "answer_refreshed_at",
+            ],
+        ),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let same = fields
+        .iter()
+        .map(|column| format!("old.{column} IS here.{column}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    tx.prepare_cached(&format!(
+        "SELECT EXISTS (SELECT 1 FROM import_source.{table} AS old, main.{table} AS here
+          WHERE old.id=?1 AND here.id=CAST(?2 AS INTEGER) AND {same})"
+    ))?
+    .query_row(params![row, target], |r| r.get(0))
 }
 
 fn amend(

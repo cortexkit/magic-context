@@ -100,6 +100,71 @@ fn stores(f: &Fixture) -> Vec<Option<Vec<u8>>> {
 }
 
 #[tokio::test]
+async fn reports_project_settings_without_a_user_file() {
+    let f = Fixture::new();
+    drop(f.legacy());
+    let (engine, _) = engine(&f);
+    let project = f.folder("paper");
+    write(
+        &project_file(&project),
+        r#"{"dreamer":{"pi":{"model":"studio/project"}}}"#,
+    );
+    start(&engine).await;
+    save_projects(&f, [(project, FIRST_PROJECT)]);
+    set_state(&f, "ready");
+
+    let answer = settings(&engine, &["pi"], Some(ID)).await;
+    assert!(
+        answer["report"]["choices"]["projects"]
+            .as_array()
+            .is_some_and(|projects| projects
+                .iter()
+                .any(|entry| entry["project_id"] == FIRST_PROJECT)),
+        "the old plugin applied this project's model without a user file: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn combined_settings_keep_each_apps_model_and_report_shared_conflicts() {
+    let f = Fixture::new();
+    let (engine, _) = engine(&f);
+    write(
+        &f.dir.path().join("xdg/opencode/magic-context.json"),
+        r#"{"enabled":true,"compaction":{"enabled":true},"memory":{"enabled":true},"historian":{"disable":false,"opencode":{"model":"studio/oc-summary"}}}"#,
+    );
+    write(
+        &f.dir.path().join(".pi/agent/magic-context.jsonc"),
+        r#"{"enabled":false,"compaction":{"enabled":false},"memory":{"enabled":false},"historian":{"disable":true,"pi":{"model":"studio/pi-summary"}}}"#,
+    );
+    let answer = settings(&engine, &["opencode2", "pi"], None).await;
+    assert!(answer.to_string().contains("studio/oc-summary"), "{answer}");
+    assert!(
+        answer.to_string().contains("studio/pi-summary"),
+        "Pi used its own file, but the combined report read only OpenCode's: {answer}"
+    );
+    let report = &answer["report"];
+    assert_eq!(report["manages"], "nothing");
+    assert_eq!(report["summaries"], false);
+    assert!(report["settings"]["memory"].get("enabled").is_none());
+    let left = report["left"].as_array().unwrap();
+    for setting in [
+        "enabled",
+        "compaction.enabled",
+        "historian.disable",
+        "memory.enabled",
+    ] {
+        assert!(
+            left.contains(&json!({"setting": setting, "reason":"folders_disagree"})),
+            "{report}"
+        );
+    }
+    let only_oc = settings(&engine, &["opencode2"], None).await;
+    assert_eq!(only_oc["report"]["manages"], "context");
+    assert_eq!(only_oc["report"]["summaries"], true);
+    assert!(!only_oc.to_string().contains("folders_disagree"));
+}
+
+#[tokio::test]
 async fn settings_do_not_write_files_or_stores_or_call_another_module() {
     let f = Fixture::new();
     drop(f.legacy());
@@ -289,9 +354,17 @@ async fn settings_read_the_shared_file_then_only_requested_legacy_locations() {
         settings(&engine, &["pi"], None).await["report"]["manages"],
         "nothing"
     );
-    assert_eq!(
-        settings(&engine, &["pi", "opencode2"], None).await["report"]["manages"],
-        "head"
+    let both = settings(&engine, &["pi", "opencode2"], None).await;
+    assert_eq!(both["report"]["manages"], "nothing");
+    assert!(
+        both["report"]["left"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["setting"] == "enabled" && entry["reason"] == "folders_disagree"
+            }),
+        "{both}"
     );
     write(&user.with_extension("json"), "{}");
     assert_eq!(

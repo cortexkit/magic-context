@@ -32,6 +32,7 @@ pub(super) struct ImportHold {
     owner: Option<String>,
     durable: Option<String>,
     requested: Option<String>,
+    replacement_previous: Option<String>,
 }
 
 impl ImportHold {
@@ -39,6 +40,7 @@ impl ImportHold {
         self.durable
             .iter()
             .chain(&self.requested)
+            .chain(&self.replacement_previous)
             .map(String::as_str)
     }
 
@@ -93,10 +95,11 @@ impl Gate {
         key: &str,
         claim: ImportClaim,
     ) -> Option<(ImportGuard, PendingChange)> {
-        let hold = ImportHold {
+        let mut hold = ImportHold {
             owner: Some(key.to_owned()),
             durable: claim.durable,
             requested: Some(claim.requested),
+            replacement_previous: None,
         };
         if hold.ids().any(|id| self.retired(id).is_some()) {
             return None;
@@ -121,6 +124,10 @@ impl Gate {
         {
             return None;
         }
+        hold.replacement_previous = index
+            .imports
+            .get(&source)
+            .and_then(|previous| previous.replacement_previous.clone());
         let names = import_names(&source, &hold).collect();
         index.imports.insert(source.clone(), hold);
         self.any.store(true, super::Ordering::Release);
@@ -136,6 +143,15 @@ impl Gate {
     }
 
     pub(crate) fn load_orphan_import(&self, source: ChatName, target: String) {
+        self.load_orphan_replacement(source, target, None);
+    }
+
+    pub(crate) fn load_orphan_replacement(
+        &self,
+        source: ChatName,
+        target: String,
+        previous: Option<String>,
+    ) {
         let mut index = self.index.write().expect("agent-data gate");
         index.imports.insert(
             source,
@@ -143,6 +159,7 @@ impl Gate {
                 owner: None,
                 durable: Some(target),
                 requested: None,
+                replacement_previous: previous,
             },
         );
         self.any.store(true, super::Ordering::Release);
@@ -177,13 +194,24 @@ impl ImportGuard {
     /// The new record owns any subsequent partial rows. Its predecessor's
     /// destination no longer carries partial rows and can now be served.
     pub(crate) fn recorded(&self) {
+        self.record(false);
+    }
+
+    pub(crate) fn recorded_replacement(&self) {
+        self.record(true);
+    }
+
+    fn record(&self, reversible: bool) {
         let mut index = self.gate.index.write().expect("agent-data gate");
         let hold = index
             .imports
             .get_mut(&self.source)
             .expect("owned import hold");
         let before = std::mem::replace(&mut hold.durable, hold.requested.take());
-        let released = before.filter(|old| hold.durable.as_ref() != Some(old));
+        let mut released = before.filter(|old| hold.durable.as_ref() != Some(old));
+        if reversible {
+            hold.replacement_previous = released.take().or(hold.replacement_previous.take());
+        }
         drop(index);
         if let Some(id) = released {
             self.gate.switch_changed(vec![(String::new(), id)]);

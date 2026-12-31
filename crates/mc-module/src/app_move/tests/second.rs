@@ -195,6 +195,72 @@ async fn the_open_chats_memory_watch_reports_the_second_moves_new_memory() {
 }
 
 #[tokio::test]
+async fn receipts_without_source_stamps_keep_present_memories_and_record_equal_copies() {
+    let f = Fixture::new();
+    let old = f.legacy();
+    f.seed_one(&old, "managed", 1);
+    f.seed_one(&old, "another-managed", 2);
+    drop(old);
+    let engine = f.engine();
+    move_to_ready(&engine, ID, false).await;
+    switch(&engine, ID).await;
+
+    let dest = f.dest();
+    dest.execute(
+        "UPDATE memories SET status='archived' WHERE content='managed'",
+        [],
+    )
+    .unwrap();
+    let revisions = count(&dest, "SELECT sum(revision) FROM memories");
+    dest.execute(
+        "UPDATE mc_import_origins
+         SET app_move_copy=json_remove(app_move_copy,'$.source_stamp','$.destination_fields')
+         WHERE source_table='memories'",
+        [],
+    )
+    .unwrap();
+    let old = Connection::open(&f.old).unwrap();
+    edit_old(&old, 2, "A different version with no common baseline");
+    drop(old);
+    let ready = move_to_ready(&engine, "mv_old_receipt", false).await;
+    assert_eq!(
+        count(&dest, "SELECT sum(revision) FROM memories"),
+        revisions,
+        "keep both present revisions"
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memories WHERE content='managed' AND status='archived'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM memories WHERE content='another-managed' AND status='active'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM mc_import_origins
+         WHERE source_table='memories' AND json_extract(app_move_copy,'$.source_stamp') IS NOT NULL
+             AND json_extract(app_move_copy,'$.destination_fields') IS NOT NULL"
+        ),
+        1
+    );
+    assert!(
+        ready["left"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"memory","reason":"moved_before","count":1})),
+        "{ready}"
+    );
+}
+
+#[tokio::test]
 async fn second_move_amends_earlier_ids_and_keeps_cortexkit_corrections() {
     use crate::memory_writes::{mutate, Change, Operation, Writer};
 

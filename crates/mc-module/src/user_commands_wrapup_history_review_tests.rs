@@ -329,7 +329,7 @@ async fn wrapup_history_an_ordinary_view_keeps_the_unshown_summary_indicator() {
 }
 
 #[tokio::test]
-async fn wrapup_history_a_notice_admits_a_brief_pause_without_asking_for_a_flush() {
+async fn wrapup_history_a_notice_keeps_summaries_hidden_through_a_brief_pause() {
     let (mut session, client, settings) = chat(true, BELOW);
     first_wrapup_result(&mut session, &client, &settings).await;
     let now = crate::summary::account_wait::now_ms();
@@ -339,5 +339,5 @@ async fn wrapup_history_a_notice_admits_a_brief_pause_without_asking_for_a_flush
     assert_eq!(session.wrapup_visible_summaries(), 0);
     append(&mut session, &client, &settings, 1, BELOW).await;
     assert!(!session.wrapup_flush_pending());
-    assert_eq!(history_changes(&client), ["m4"], "the notice's first-head rebuild can now use a saved summary even though the retry did not ask for a flush");
+    assert!(history_changes(&client).is_empty());
 }

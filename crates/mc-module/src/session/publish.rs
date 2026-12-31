@@ -22,7 +22,7 @@ impl Session {
         &mut self,
         client: &C,
         view: View,
-    ) -> (bool, Option<crate::store::Durable>) {
+    ) -> (bool, Option<crate::store::Durable>, Option<ViewRefusal>) {
         if !self.mode_allows_view(&view)
             || self.suspended
             || self.transcript_behind.is_some()
@@ -31,7 +31,7 @@ impl Session {
         {
             self.next_pressure_pass = None;
             crate::build_timing::saved("notice", &self.key, Some(view.version));
-            return (false, None);
+            return (false, None, None);
         }
         self.accept(view.clone());
         self.refresh_witness();
@@ -41,7 +41,7 @@ impl Session {
         if let Err(error) = saved {
             tracing::warn!(%error, "ck-mc: session: failed to save view state");
             self.roll_back(view.version, false, None);
-            return (false, None);
+            return (false, None, None);
         }
         let request = ApplyViewRequest::new(view.clone());
         let handed_over_ms = user_commands::wall_now();
@@ -55,7 +55,7 @@ impl Session {
                 self.diagnostic_view_accepted();
                 self.log_view_accepted(&view, None);
                 self.app_view_status(view.version, "accepted");
-                return (true, Some(durable));
+                return (true, Some(durable), None);
             }
             Ok(ApplyViewAnswer::Refused { refusal }) => {
                 if !matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. })
@@ -69,6 +69,9 @@ impl Session {
                     );
                 }
                 self.roll_back_refused(&view, view.version, &refusal);
+                if matches!(refusal, ViewRefusal::CutBeforeHostCompaction { .. }) {
+                    return (false, Some(durable), Some(refusal));
+                }
             }
             // An answer the contract may add later leaves the outcome
             // unknown (compaction contract W1.5): the view is not sent again,
@@ -103,7 +106,7 @@ impl Session {
                     ) = accepted_reclaim;
                     self.prune_kept_parts();
                 }
-                return (delivered, Some(durable));
+                return (delivered, Some(durable), None);
             }
             // The request may have reached the runner, but no answer came
             // back, so the runner may hold the view. Rolling it back would
@@ -128,14 +131,14 @@ impl Session {
                     pending.handed_over_ms = Some(handed_over_ms);
                 }
                 self.reoffer_pending = true;
-                return (true, Some(durable));
+                return (true, Some(durable), None);
             }
             Err(error) => {
                 self.runner_call_failed("session.apply_view", &error);
                 self.roll_back(view.version, false, None);
             }
         }
-        (false, Some(durable))
+        (false, Some(durable), None)
     }
 
     /// A view handed over before ck-mc restarted, or one whose

@@ -162,10 +162,8 @@ impl Session {
                 || self.own_app_wait_is_lasting()
                 || self.payer_pauses_wrapup(now)
                 || !self.summary_way().available();
-            if waiting {
+            if waiting || retry.is_some_and(|retry| retry.releases_history(now)) {
                 self.release_wrapup_history(true);
-            } else if let Some(flush) = retry.and_then(|retry| retry.history_pause(now)) {
-                self.release_wrapup_history(flush);
             }
         }
     }
@@ -179,6 +177,20 @@ impl Session {
             && self
                 .wrapup_history
                 .is_some_and(|history| history.pending_flush)
+    }
+
+    pub(super) fn release_paused_wrapup_for_pressure(&mut self, settings: &Settings) {
+        if self.personal()
+            && !self.summarizing
+            && self
+                .wrapup_retry
+                .as_ref()
+                .and_then(wrapup_retry::Retry::next)
+                .is_some()
+            && (self.refused_request_over() || pass::in_force_band(&self.pressure(), settings))
+        {
+            self.release_wrapup_history(true);
+        }
     }
 
     pub(super) fn take_wrapup_flush(&mut self) -> bool {

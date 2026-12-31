@@ -577,6 +577,50 @@ fn one_chat(f: &Fixture) -> (Connection, PathBuf) {
 }
 
 #[tokio::test]
+async fn second_look_brings_summary_edited_in_place() {
+    let f = Fixture::new();
+    let (old, folder) = one_chat(&f);
+    summary(
+        &old,
+        "opencode2",
+        "sample",
+        1,
+        (1, "m1"),
+        (1, "m1"),
+        "Original summary",
+    );
+    drop(old);
+    responder(&f, move |lists, method, params| {
+        lists.answer(method, params, |_, _| {
+            (folder.to_string_lossy().into(), numbered(3))
+        })
+    });
+    let engine = f.engine();
+    start(&engine).await;
+    assert_eq!(run(&engine).await["state"], "ready");
+    let old = Connection::open(&f.old).unwrap();
+    old.execute(
+        "UPDATE compartments SET p1='Corrected tier' WHERE session_id='sample'",
+        [],
+    )
+    .unwrap();
+    drop(old);
+
+    ask(&engine, "look_again").await;
+    let completed = run(&engine).await;
+    assert_eq!(completed["state"], "ready", "{completed}");
+    assert_eq!(tally(&completed, "summary"), (1, 1, 0));
+    assert_eq!(
+        count(
+            &f.dest(),
+            "SELECT count(*) FROM compartments WHERE p1='Corrected tier'"
+        ),
+        1,
+        "the account says the summary was moved but the corrected text never arrived"
+    );
+}
+
+#[tokio::test]
 async fn copied_counts_do_not_close_a_chat_account_when_a_destination_row_is_missing() {
     let f = Fixture::new();
     let (old, folder) = one_chat(&f);
@@ -1487,14 +1531,14 @@ async fn unopened_chat_is_only_taken_again_when_its_old_rows_changed() {
             &f.dest(),
             "SELECT count(*) FROM compartments WHERE session_id='own-opencode2-sample'"
         ),
-        2
+        1
     );
-    assert_eq!(count(&f.dest(), "SELECT count(*) FROM app_move_units WHERE move_id='mv_synthetic' AND kind='chat' AND target='own-opencode2-sample' AND json_extract(saved_result,'$.summaries')=2"), 1);
+    assert_eq!(count(&f.dest(), "SELECT count(*) FROM app_move_units WHERE move_id='mv_synthetic' AND kind='chat' AND target='own-opencode2-sample' AND json_extract(saved_result,'$.summaries')=1"), 1);
     let dest = f.dest();
     assert_eq!(
         count(
             &dest,
-            "SELECT count(*) FROM notes WHERE content IN ('Unedited work note','Better draft')"
+            "SELECT count(*) FROM notes WHERE content IN ('Unedited work note','Early draft')"
         ),
         2
     );
@@ -1594,7 +1638,24 @@ async fn second_move_respects_local_deletion_and_edit_of_first_move_session_note
 }
 
 #[tokio::test]
-async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
+async fn giving_up_a_recopy_keeps_the_earlier_chat_at_every_checkpoint() {
+    for stop in [
+        Some("target"),
+        Some("context_copied"),
+        Some("state"),
+        Some("before_checkpoint"),
+        Some("context_swapped"),
+        Some("sessions_swapped"),
+        None,
+    ] {
+        Box::pin(give_up_recopy_at(stop, None)).await;
+    }
+    for stop in ["context_reverted", "sessions_reverted"] {
+        Box::pin(give_up_recopy_at(None, Some(stop))).await;
+    }
+}
+
+async fn give_up_recopy_at(stop: Option<&'static str>, undo_stop: Option<&'static str>) {
     let f = Fixture::new();
     let (old, folder) = one_chat(&f);
     summary(
@@ -1607,6 +1668,12 @@ async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
         "Earlier work",
     );
     session_note(&old, "sample", "Keep an eye on the roof", 1);
+    old.execute(
+        "INSERT INTO message_history_fts(session_id,message_ordinal,message_id,role,content)
+                 VALUES ('sample',1,'m1','user','original indexed text')",
+        [],
+    )
+    .unwrap();
     drop(old);
     let released = Arc::new(Mutex::new(Vec::new()));
     responder(&f, {
@@ -1626,6 +1693,9 @@ async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
     ask(&engine, "look_again").await;
     assert!(run(&engine).await["checked_at_ms"].is_number());
     ask(&engine, "switched").await;
+    let key = SessionRef::new(personal::RUNNER, "opencode2", "own-opencode2-sample");
+    let before = serde_json::to_value(f.store.read_state(&key).unwrap().unwrap()).unwrap();
+    assert_eq!(before["move_floor"]["mid"], "m1");
 
     let old = Connection::open(&f.old).unwrap();
     summary(
@@ -1637,6 +1707,11 @@ async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
         (2, "m2"),
         "More work in the old plugin",
     );
+    old.execute(
+        "UPDATE message_history_fts SET content='new indexed text' WHERE session_id='sample'",
+        [],
+    )
+    .unwrap();
     drop(old);
     let run_move = |id| {
         let engine = &engine;
@@ -1655,45 +1730,131 @@ async fn giving_up_an_interrupted_recopy_forgets_its_incomplete_chat() {
                 .clone()
         }
     };
-    *f.fake.interrupted.lock().unwrap() = Some("before_checkpoint");
+    *f.fake.interrupted.lock().unwrap() = stop;
     let second = run_move("interrupted").await;
-    assert_eq!(second["state"], "failed", "{second}");
+    assert_eq!(
+        second["state"],
+        if stop.is_some() { "failed" } else { "ready" },
+        "{stop:?}: {second}"
+    );
     let dest = f.dest();
-    assert_eq!(count(&dest, "SELECT count(*) FROM app_move_units WHERE move_id='interrupted' AND kind='chat' AND state='copying' AND saved_result IS NULL"), 1);
-    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 2);
-    assert_eq!(count(&dest, "SELECT count(*) FROM mc_import_origins WHERE source_table='app_move_session_notes' AND app_move_id='interrupted'"), 1);
+    let swapped = matches!(stop, Some("context_swapped" | "sessions_swapped") | None);
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM compartments WHERE session_id='own-opencode2-sample'"
+        ),
+        if swapped { 2 } else { 1 },
+        "{stop:?}"
+    );
+    assert_eq!(
+        f.fake.journal.gate().import_held("opencode2", &key.session),
+        swapped,
+        "{stop:?}"
+    );
+    let restarted = Journal::in_memory();
+    super::super::replacement::restore_holds(&dest, restarted.gate()).unwrap();
+    assert_eq!(
+        restarted.gate().import_held("opencode2", &key.session),
+        swapped,
+        "{stop:?}"
+    );
+    let floor = serde_json::to_value(f.store.read_state(&key).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        floor["move_floor"]["mid"],
+        if matches!(stop, Some("sessions_swapped") | None) {
+            "m2"
+        } else {
+            "m1"
+        }
+    );
+    if stop == Some("context_swapped") {
+        // The worker can repair the saved view even before the installer
+        // retries its failed move or asks to give it up.
+        engine.resume().await;
+        let floor = serde_json::to_value(f.store.read_state(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(floor["move_floor"]["mid"], "m2");
+        assert!(f.fake.journal.gate().import_held("opencode2", &key.session));
+    }
 
+    *f.fake.interrupted.lock().unwrap() = undo_stop;
     request(&engine, "give_up", json!({"move_id":"interrupted"}))
         .await
         .unwrap();
     engine.resume().await;
+    if let Some(undo_stop) = undo_stop {
+        let failed = request(&engine, "status", json!({"move_id":"interrupted"}))
+            .await
+            .unwrap();
+        assert_eq!(failed["move"]["state"], "failed", "{failed}");
+        assert!(f.fake.journal.gate().import_held("opencode2", &key.session));
+        let restarted = Journal::in_memory();
+        super::super::replacement::restore_holds(&dest, restarted.gate()).unwrap();
+        assert!(restarted.gate().import_held("opencode2", &key.session));
+        let floor = serde_json::to_value(f.store.read_state(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            floor["move_floor"]["mid"],
+            if undo_stop == "context_reverted" {
+                "m2"
+            } else {
+                "m1"
+            }
+        );
+        request(&engine, "give_up", json!({"move_id":"interrupted"}))
+            .await
+            .unwrap();
+        engine.resume().await;
+    }
     let gave_up = request(&engine, "status", json!({"move_id":"interrupted"}))
         .await
         .unwrap();
     assert_eq!(gave_up["move"]["state"], "given_up", "{gave_up}");
+    assert!(released.lock().unwrap().is_empty());
+    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 1);
+    assert_eq!(count(&dest, "SELECT count(*) FROM notes"), 1);
+    assert_eq!(count(&dest, "SELECT count(*) FROM message_history_fts WHERE session_id='own-opencode2-sample' AND content='original indexed text'"), 1);
+    assert_eq!(count(&dest, "SELECT count(*) FROM message_history_fts"), 1);
     assert_eq!(
-        *released.lock().unwrap(),
-        vec![json!(["own-opencode2-sample"])]
+        count(&dest, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
     );
-    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 0);
-    assert_eq!(count(&dest, "SELECT count(*) FROM notes"), 0);
     assert_eq!(
         count(
             &dest,
             "SELECT count(*) FROM mc_import_origins WHERE source_table='app_move_session_notes'"
         ),
-        0
+        1
     );
-    let key = SessionRef::new(personal::RUNNER, "opencode2", "own-opencode2-sample");
-    assert!(f.store.read_state(&key).unwrap().is_none());
-    assert!(super::super::units::switched_chats(&dest)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        serde_json::to_value(f.store.read_state(&key).unwrap().unwrap()).unwrap(),
+        before
+    );
+    assert!(!f.fake.journal.gate().import_held("opencode2", &key.session));
+    assert_eq!(super::super::units::switched_chats(&dest).unwrap().len(), 1);
 
     let third = run_move("copy_whole_again").await;
     assert_eq!(third["state"], "ready", "{third}");
     assert_eq!(tally(&third, "summary"), (2, 2, 0));
-    assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 2);
+    assert_eq!(
+        count(
+            &dest,
+            "SELECT count(*) FROM compartments WHERE session_id='own-opencode2-sample'"
+        ),
+        2
+    );
+    if stop.is_none() && undo_stop.is_none() {
+        request(&engine, "look_again", json!({"move_id":"copy_whole_again"}))
+            .await
+            .unwrap();
+        engine.resume().await;
+        request(&engine, "switched", json!({"move_id":"copy_whole_again"}))
+            .await
+            .unwrap();
+        engine.resume().await;
+        assert!(!f.fake.journal.gate().import_held("opencode2", &key.session));
+        assert_eq!(count(&dest, "SELECT count(*) FROM compartments"), 2);
+        assert_eq!(count(&dest, "SELECT count(*) FROM notes"), 1);
+    }
 }
 
 fn numbered(through: u64) -> Vec<Value> {

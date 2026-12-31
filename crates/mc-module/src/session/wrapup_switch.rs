@@ -311,9 +311,9 @@ impl Session {
         // A `ctx_keep` waiting for the next rebuild lands in this one.
         let kept = self.ready_keep(false).cloned();
         let (view, _) = self.build(settings, None, true, kept.as_ref());
-        let (delivered, saved) = match view {
+        let (delivered, saved, _) = match view {
             Some(view) => self.publish_recorded(client, view).await,
-            None => (false, None),
+            None => (false, None, None),
         };
         if !delivered {
             // Only the switch asked for this rebuild. Left due, the fold

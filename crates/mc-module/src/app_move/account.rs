@@ -13,6 +13,8 @@ use super::state::{self, Move, Totals};
 use super::units::{self, Ensure, Key, Unit};
 use super::wire::{AccountRow, Left, Problem};
 
+// Git commits are an index, not data: the module reads them from the repository
+// itself as soon as a chat runs there.
 const KINDS: [&str; 7] = [
     "chat",
     "summary",

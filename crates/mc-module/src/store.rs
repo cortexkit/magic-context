@@ -1659,6 +1659,42 @@ impl Store {
         self.save_state(key, state, None, false, &[]).map(|_| ())
     }
 
+    /// Swap a staged offline copy into place, or reverse that swap. The
+    /// presence of the source state makes either replay a no-op after commit.
+    pub(crate) fn swap_held(
+        &self,
+        source: &SessionRef,
+        current: &SessionRef,
+        displaced: &str,
+        destination: &str,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3)",
+            params![source.runner, source.harness, source.session],
+            |row| row.get(0),
+        )?;
+        if exists {
+            tx.pragma_update(None, "defer_foreign_keys", true)?;
+            for table in session_tables(&tx)? {
+                let table = crate::move_batches::quoted(&table);
+                let sql = format!(
+                    "UPDATE {table} SET session=?4 WHERE runner=?1 AND harness=?2 AND session=?3"
+                );
+                tx.execute(
+                    &sql,
+                    params![current.runner, current.harness, current.session, displaced],
+                )?;
+                tx.execute(
+                    &sql,
+                    params![source.runner, source.harness, source.session, destination],
+                )?;
+            }
+        }
+        tx.commit()
+    }
+
     /// False means the stored row no longer carries this move's receipt.
     /// Neither the saved state nor its text references changed.
     pub(crate) fn save_for_move(&self, key: &SessionRef, state: &Durable) -> Result<bool, String> {

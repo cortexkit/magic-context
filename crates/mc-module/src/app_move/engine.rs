@@ -124,24 +124,9 @@ impl Engine {
         let db = module.import_context()?;
         let store = module.app_move_store()?;
         let old = crate::storage_paths::old_context_db_path().ok()?;
-        db.with_connection(|conn| {
-            if let Some(id) = state::open_id(conn)? {
-                for unit in super::units::chat_targets(conn, &id)? {
-                    if let Some(target) = unit
-                        .target
-                        .filter(|target| unit.state == "copying" && target != &unit.key.source)
-                    {
-                        module
-                            .journal()
-                            .gate()
-                            .load_orphan_import(super::chats::hold_name(&unit.key), target);
-                    }
-                }
-            }
-            Ok::<_, rusqlite::Error>(())
-        })
-        .map_err(super::database)
-        .ok()?;
+        db.with_connection(|conn| super::replacement::restore_holds(conn, module.journal().gate()))
+            .map_err(super::database)
+            .ok()?;
         let background = module.personal_background();
         let mut engine = Self::new(db, store, old, Arc::new(Production(module)));
         engine.background = background;
@@ -187,6 +172,16 @@ impl Engine {
         let _worker = self.work.lock().await;
         let mut prepared: Option<(Observed, Arc<PreparedCopy>)> = None;
         let path = self.db.path.clone();
+        if let Err(error) = retry(|| {
+            super::replacement::settle_replacements(&path, &self.store, self.backend.clone())
+        })
+        .await
+        {
+            let _ = super::internal(format_args!(
+                "could not recover offline chat replacements ({})",
+                error.code
+            ));
+        }
         let mut span: Option<(String, String, Instant)> = None;
         loop {
             let record = retry(|| {
@@ -474,7 +469,7 @@ impl Engine {
             &self.db.path,
             &record.id,
             self.store.clone(),
-            self.backend.as_ref(),
+            self.backend.clone(),
         )
         .await?;
         let (path, id) = (self.db.path.clone(), record.id.clone());
