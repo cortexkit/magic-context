@@ -21,6 +21,7 @@ use super::*;
 mod missing_guards;
 #[path = "moved_personal.rs"]
 mod moved_personal;
+mod replacement_guards;
 
 macro_rules! recorded {
     ($name:literal) => {

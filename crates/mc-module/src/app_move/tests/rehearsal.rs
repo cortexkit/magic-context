@@ -572,7 +572,17 @@ async fn the_rehearsal_of_a_second_move_adds_only_what_the_old_plugin_changed() 
     let rows = |at: &Value, table: &str| at["tables"][table].as_i64().unwrap();
     let (first, second) = (&report["destination_ready"], &report["second"]);
     assert_eq!(rows(first, "notes"), 1);
-    assert_eq!(rows(&second["destination"], "notes"), 2, "{second}");
+    assert!(
+        second["account"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { *entry == json!({"kind":"note","old":2,"brought":2,"left":0}) }),
+        "{}",
+        second["account"]
+    );
+    // The raw count includes one note in the backup and two in the new copy.
+    assert_eq!(rows(&second["destination"], "notes"), 3);
     assert_eq!(
         rows(&second["destination"], "memories"),
         rows(first, "memories")

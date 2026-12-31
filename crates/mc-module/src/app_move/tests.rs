@@ -68,6 +68,7 @@ struct Fake {
     removed: Mutex<Vec<String>>,
     removal_reply: Mutex<Option<Removed>>,
     busy_checkpoint: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_chat_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     listing_refused: AtomicBool,
     personal: Mutex<Option<Arc<PersonalCall>>>,
     interrupted: Mutex<Option<&'static str>>,
@@ -104,6 +105,12 @@ impl Personal for Fake {
     }
 
     fn chat_checkpoint(&self, stage: &str) -> Result<(), Refusal> {
+        if stage == "before_checkpoint" {
+            let action = self.before_chat_commit.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+        }
         let mut interrupted = self.interrupted.lock().unwrap();
         if *interrupted == Some(stage) {
             interrupted.take();
@@ -213,6 +220,7 @@ impl Fixture {
             removed: Mutex::default(),
             removal_reply: Mutex::default(),
             busy_checkpoint: Mutex::default(),
+            before_chat_commit: Mutex::default(),
             listing_refused: AtomicBool::default(),
             personal: Mutex::default(),
             interrupted: Mutex::default(),
