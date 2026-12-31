@@ -218,8 +218,11 @@ fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
     f.sql("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA secure_delete=OFF;");
     let before = std::fs::read(&f.db.path).unwrap();
     let mut markers: Vec<&[u8]> = compressed
-        .chunks_exact(96)
+        .as_chunks::<96>()
+        .0
+        .iter()
         .step_by(11)
+        .map(|chunk| chunk.as_slice())
         .filter(|chunk| before.windows(chunk.len()).any(|raw| raw == *chunk))
         .collect();
     assert!(
