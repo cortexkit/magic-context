@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, describe, expect, it, mock, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import {
     casChannel2NudgeState,
@@ -46,6 +46,7 @@ function createOpenCodeAssistantTail(sessionId: string, finish: string): Databas
 }
 
 afterEach(() => {
+    setSystemTime();
     for (const db of openCodeDbs.splice(0)) {
         db.close();
     }
@@ -198,9 +199,8 @@ describe("maybeDeliverChannel2", () => {
         useTempDataHome("ch2-cache-heal-");
         const db = openDatabase()!;
         setChannel2NudgeState(db, "ses-cache-heal", "claimed");
-        db.prepare(
-            "UPDATE session_meta SET channel2_nudge_claimed_at = ? WHERE session_id = ?",
-        ).run(Date.now() - 11 * 60_000, "ses-cache-heal");
+        // Past the claim's lifetime, when an open handle is checked again.
+        setSystemTime(Date.now() + 11 * 60_000);
 
         const cached = openDatabase()!;
 
@@ -511,9 +511,8 @@ describe("maybeDeliverChannel2", () => {
         expect(getChannel2NudgeState(db, sessionId)).toBe("claimed");
         expect(getChannel2NudgeClaimedAt(db, sessionId)).toBeGreaterThan(0);
 
-        db.prepare(
-            "UPDATE session_meta SET channel2_nudge_claimed_at = ? WHERE session_id = ?",
-        ).run(Date.now() - 11 * 60_000, sessionId);
+        // Past the claim's lifetime, when an open handle is checked again.
+        setSystemTime(Date.now() + 11 * 60_000);
 
         const cached = openDatabase()!;
         expect(cached).toBe(db);

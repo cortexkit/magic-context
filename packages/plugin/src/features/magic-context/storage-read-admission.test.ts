@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { closeDatabase, openDatabase } from "./storage-db";
 import { getOrCreateSessionMeta } from "./storage-meta-session";
 import { ensureSessionMetaRow } from "./storage-meta-shared";
 
+const CLAIM_LIFETIME_MS = 10 * 60_000;
 const roots: string[] = [];
 function fixture() {
     const root = createTestTempDirFromPath(join(tmpdir(), "mc-read-admission-"));
@@ -19,6 +20,7 @@ function fixture() {
     return { db, path };
 }
 afterEach(() => {
+    setSystemTime();
     closeDatabase();
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -27,6 +29,8 @@ describe("read-only hot context opens", () => {
     it("cached opens do not attempt a writer when no lease is stale", () => {
         const { db, path } = fixture();
         ensureSessionMetaRow(db, "fresh");
+        // Late enough that the open handle is checked again.
+        setSystemTime(Date.now() + CLAIM_LIFETIME_MS);
         db.prepare(
             "UPDATE session_meta SET channel2_nudge_state = 'claimed', channel2_nudge_claimed_at = ? WHERE session_id = 'fresh'",
         ).run(Date.now());
@@ -81,6 +85,7 @@ describe("read-only hot context opens", () => {
     it("cached opens heal legacy and expired claims while preserving fresh claims", () => {
         const { db, path } = fixture();
         for (const id of ["legacy", "expired", "fresh"]) ensureSessionMetaRow(db, id);
+        setSystemTime(Date.now() + CLAIM_LIFETIME_MS);
         const update = db.prepare(
             "UPDATE session_meta SET channel2_nudge_state = 'claimed', channel2_nudge_claimed_at = ?, channel2_nudge_claim_token = ? WHERE session_id = ?",
         );
@@ -103,6 +108,30 @@ describe("read-only hot context opens", () => {
             },
             { session_id: "legacy", channel2_nudge_state: "", channel2_nudge_claim_token: "" },
         ]);
+    });
+
+    it("an open handle is checked once per claim lifetime, and again when the clock went back", () => {
+        const { db, path } = fixture();
+        ensureSessionMetaRow(db, "wedged");
+        const start = Date.now();
+        const wedge = db.prepare(
+            "UPDATE session_meta SET channel2_nudge_state = 'claimed', channel2_nudge_claimed_at = 0 WHERE session_id = 'wedged'",
+        );
+        const state = db.prepare(
+            "SELECT channel2_nudge_state AS state FROM session_meta WHERE session_id = 'wedged'",
+        );
+        const afterOpenAt = (time: number) => {
+            wedge.run();
+            setSystemTime(time);
+            openDatabase(path);
+            return (state.get() as { state: string }).state;
+        };
+        expect(afterOpenAt(start + 1000)).toBe("claimed");
+        expect(afterOpenAt(start + CLAIM_LIFETIME_MS - 1000)).toBe("claimed");
+        expect(afterOpenAt(start + CLAIM_LIFETIME_MS + 1000)).toBe("");
+        // That check starts the next lifetime.
+        expect(afterOpenAt(start + CLAIM_LIFETIME_MS + 2000)).toBe("claimed");
+        expect(afterOpenAt(start - 60_000)).toBe("");
     });
 
     it("ensuring a missing row keeps defaults and does not replace an existing row", () => {

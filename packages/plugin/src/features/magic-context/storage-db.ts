@@ -2830,7 +2830,11 @@ CREATE INDEX IF NOT EXISTS idx_dream_queue_pending ON dream_queue(started_at, en
 const CHANNEL2_CLAIM_TTL_MS = 10 * 60_000;
 const channel2HealStatements = new WeakMap<
     Database,
-    { stale: ReturnType<Database["prepare"]>; heal: ReturnType<Database["prepare"]> }
+    {
+        stale: ReturnType<Database["prepare"]>;
+        heal: ReturnType<Database["prepare"]>;
+        checkedAt: number;
+    }
 >();
 
 /**
@@ -2842,12 +2846,21 @@ const channel2HealStatements = new WeakMap<
  * claimed_at lease timestamp is the liveness boundary: only old/legacy claims are
  * reaped to the empty, re-armable state; fresh claims are left alone so boot
  * recovery never steals an in-flight delivery.
+ *
+ * No index covers the check, so it reads all of session_meta on the main
+ * thread. openDatabase runs it for an open handle too, many times a minute, so
+ * each handle is checked at most once per claim lifetime.
  */
 function healWedgedChannel2Claims(db: Database): void {
     try {
-        const staleBefore = Date.now() - CHANNEL2_CLAIM_TTL_MS;
+        const now = Date.now();
+        const staleBefore = now - CHANNEL2_CLAIM_TTL_MS;
         let statements = channel2HealStatements.get(db);
-        if (!statements) {
+        if (statements) {
+            const age = now - statements.checkedAt;
+            // A negative age means that the clock was set back.
+            if (age >= 0 && age < CHANNEL2_CLAIM_TTL_MS) return;
+        } else {
             const predicate =
                 "channel2_nudge_state = 'claimed' AND (channel2_nudge_claimed_at IS NULL OR channel2_nudge_claimed_at = 0 OR channel2_nudge_claimed_at <= ?)";
             statements = {
@@ -2855,11 +2868,13 @@ function healWedgedChannel2Claims(db: Database): void {
                 heal: db.prepare(
                     `UPDATE session_meta SET channel2_nudge_state = '', channel2_nudge_claimed_at = 0, channel2_nudge_claim_token = '' WHERE ${predicate}`,
                 ),
+                checkedAt: now,
             };
             channel2HealStatements.set(db, statements);
         }
-        // An UPDATE with no matches still acquires the shared writer lock. Keep
-        // checking leases on every open, but admit a writer only for real work.
+        statements.checkedAt = now;
+        // An UPDATE with no matches still acquires the shared writer lock, so
+        // admit a writer only for real work.
         // The UPDATE repeats the predicate because another host may renew a
         // claim between this read and writer admission.
         if (statements.stale.get(staleBefore)) statements.heal.run(staleBefore);
