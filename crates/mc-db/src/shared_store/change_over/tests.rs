@@ -142,6 +142,7 @@ fn converted_permanent_erasure_overwrites_the_bodies_and_beats_a_later_ordinary_
     assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_changes"), 0);
     assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows WHERE private_body IS NOT NULL OR oversize_rank IS NOT NULL"), 0);
     assert_eq!(f.version("old.permanent").rank(), Rank::DELETED);
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_ids WHERE global_id = 'old.permanent' AND local_id IS NULL AND deleted_at IS NOT NULL"), 1);
     f.sql("PRAGMA wal_checkpoint(TRUNCATE);");
     let bytes = std::fs::read(&f.db.path).unwrap();
     for erased in [
@@ -175,6 +176,58 @@ fn converted_permanent_erasure_overwrites_the_bodies_and_beats_a_later_ordinary_
         })
         .unwrap();
     assert_eq!(f.value::<i64>("SELECT count(*) FROM memories"), 0);
+
+    f.memory(2, Some("old.never-shared"), "Created in a personal project");
+    f.sql("UPDATE memories SET level = 'project', owner_id = 'p' WHERE id = 2;");
+    store().settle_local(200).unwrap();
+    assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows WHERE id = 'old.never-shared' AND shared_rank IS NULL AND private_rank IS NOT NULL"), 1);
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[2])).unwrap();
+        tx.commit().unwrap();
+    });
+    assert!(f.version("old.never-shared").content().is_deleted());
+    assert!(store()
+        .pending(200)
+        .unwrap()
+        .iter()
+        .all(|version| version.id() != "old.never-shared"));
+}
+
+#[test]
+fn a_kept_body_with_no_known_position_claims_no_legacy_rank() {
+    let undo = Fixture::new();
+    undo.settled(
+        1,
+        "old.unknown-position",
+        "A body with a recorded remote revision.",
+    );
+    let backup = Fixture::new();
+    backup.settled(
+        1,
+        "old.unknown-position",
+        "A body with a recorded remote revision.",
+    );
+    backup.begin();
+    backup.complete();
+    assert!(backup.version("old.unknown-position").rank().person > Stamp::default());
+    backup.sql("DELETE FROM shared_rows WHERE id = 'old.unknown-position';");
+
+    undo.db.with_connection(|source| {
+        backup.db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            convert_kept(&tx, source, "old.unknown-position", 0).unwrap();
+            tx.commit().unwrap();
+        })
+    });
+    let version = backup.version("old.unknown-position");
+    assert_eq!(
+        version.rank(),
+        Rank {
+            tie: version.rank().tie,
+            ..Rank::default()
+        }
+    );
 }
 
 #[test]

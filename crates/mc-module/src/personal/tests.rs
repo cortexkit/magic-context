@@ -680,7 +680,15 @@ async fn personal_unmanaged_memory_is_never_sent_until_the_registry_says_managed
     );
 
     registry.registry.store(2, Ordering::Relaxed);
+    let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal = woke.clone();
+    home.db
+        .wake_on_sharing_registry_changes(move || signal.store(true, Ordering::SeqCst));
     projects::recheck_on_managed_setup(&home.db, PROJECT).unwrap();
+    assert!(
+        woke.load(Ordering::SeqCst),
+        "managed setup must wake sharing before another registry refresh"
+    );
     checks.refresh(&home.db, &registry, PROJECT).await;
     home.sync().await;
     other.sync().await;

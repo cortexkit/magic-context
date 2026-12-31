@@ -62,6 +62,124 @@ fn keeps_sharing_rows_for_every_pair_of_stages() {
 }
 
 #[test]
+fn a_kept_memory_without_an_identity_settles_as_the_persons_edit() {
+    let f = Fixture::new();
+    let undo = db(&f.undo);
+    memory(
+        &undo,
+        1,
+        ("global", "global"),
+        "An unshared personal edit",
+        2,
+    );
+    undo.execute(
+        "UPDATE memories SET source_type = 'person' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    assert!(undo
+        .query_row("SELECT global_id IS NULL FROM memories", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
+    drop(undo);
+    set_stage(&f.backup, DONE);
+
+    let (restored, _) = f.finish();
+    restored.with_connection(|conn| {
+        let (id, actor) = conn.query_row("SELECT m.global_id, n.actor FROM memories m
+            LEFT JOIN shared_changes n ON n.global_id = m.global_id WHERE m.content = 'An unshared personal edit'", [],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).unwrap();
+        assert!(id.is_some(), "a newly kept memory must get an identity");
+        assert_eq!(actor.as_deref(), Some("person"));
+    });
+    let restored = Arc::new(restored);
+    mc_db::shared_store::SqliteStore::new(restored.clone())
+        .settle_local(200)
+        .unwrap();
+    let versions = mc_db::shared_changes::test_support::shared_versions(&restored);
+    assert_eq!(versions.len(), 1);
+    assert_ne!(versions[0].rank().person, Default::default());
+}
+
+#[test]
+fn a_kept_private_winner_is_projected_without_replacing_the_shared_body() {
+    let f = Fixture::new();
+    let undo = db(&f.undo);
+    memory(&undo, 1, ("project", "p"), "The last shared body", 2);
+    undo.execute_batch(
+        "UPDATE memories SET global_id = 'kept-private' WHERE id = 1;
+        INSERT INTO replica_ids(global_id, kind, local_id, revision, seq)
+            VALUES ('kept-private', 'memory', 1, 4, 3);
+        DELETE FROM replica_outbox;",
+    )
+    .unwrap();
+    drop(undo);
+    set_stage(&f.undo, DONE);
+    set_stage(&f.backup, DONE);
+    let undo = Arc::new(ContextDb::open(&f.undo.join("mc.db")).unwrap());
+    undo.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO context_store_meta(key, value)
+        VALUES ('ck_mc_local_project:p', 'unchecked');
+        UPDATE memories SET content = 'The private winner', revision = revision + 65536;",
+        )
+        .unwrap()
+    });
+    mc_db::shared_store::SqliteStore::new(undo.clone())
+        .settle_local(200)
+        .unwrap();
+    let versions = |conn: &Connection| {
+        conn.query_row(
+            "SELECT shared_body, private_body, credit_number IS NULL AND credit_file IS NULL
+        FROM shared_rows WHERE id = 'kept-private'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Option<Vec<u8>>>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let (shared, private, _) = undo.with_connection(|conn| versions(conn));
+    assert!(shared.is_some() && private.is_some());
+    // Simulate a stale display cache, not another pending edit.
+    undo.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO replica_applying VALUES (1);
+        UPDATE memories SET content = 'Stale displayed body'; DELETE FROM replica_applying;",
+        )
+        .unwrap()
+    });
+    drop(undo);
+
+    let (restored, _) = f.finish();
+    restored.with_connection(|conn| {
+        let (next_shared, next_private, uncredited) = versions(conn);
+        assert!(
+            next_private == private,
+            "the restored private winner must stay private"
+        );
+        assert!(
+            next_shared == shared,
+            "the shared body must not change to the private winner"
+        );
+        assert!(uncredited);
+        assert_eq!(
+            conn.query_row(
+                "SELECT content FROM memories WHERE global_id = 'kept-private'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "The private winner"
+        );
+    });
+}
+
+#[test]
 fn a_real_126_undo_store_keeps_its_unsent_edit_in_a_converted_backup() {
     let f = Fixture::new();
     let undo = db(&f.undo);
@@ -264,25 +382,41 @@ fn restore_resumes_after_each_backup_conversion_commit() {
         );
         set_stage(&f.undo, DONE);
         let commits = Cell::new(0);
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f.open(&BTreeSet::new(), |boundary| {
-                if boundary == Boundary::Kept(Kept::Sharing) {
-                    commits.set(commits.get() + 1);
-                    if commits.get() == stop_at {
-                        std::panic::panic_any(Kept::Sharing);
-                    }
+        let placed = ContextDb::open(&f.backup.join("mc.db")).unwrap();
+        let undo = db(&f.undo);
+        let stopped = super::super::sharing::prepare_backup(
+            &placed,
+            Some(&undo),
+            &|| {
+                if commits.get() >= stop_at {
+                    Err(crate::restore::startup::Stopped)
+                } else {
+                    Ok(())
                 }
-            })
-            .unwrap()
-        }));
+            },
+            &|boundary| {
+                assert_eq!(boundary, Kept::Sharing);
+                commits.set(commits.get() + 1);
+            },
+        );
+        drop(undo);
+        drop(placed);
         let (restored, _) = match stopped {
-            Ok(stores) => {
-                drop(stores);
+            Ok(()) => {
                 assert!(commits.get() > 2);
+                assert!(
+                    commits.get() < stop_at,
+                    "a requested stop must not finish the conversion"
+                );
                 return;
             }
             Err(error) => {
-                assert_eq!(error.downcast_ref::<Kept>(), Some(&Kept::Sharing));
+                assert!(error.is::<crate::restore::startup::Stopped>(), "{error}");
+                assert_eq!(
+                    commits.get(),
+                    stop_at,
+                    "no conversion page may commit after the stop"
+                );
                 assert!(f.backup.join("format-floor.json").is_file());
                 let placed = db(&f.backup);
                 let count: i64 = placed

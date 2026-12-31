@@ -395,6 +395,47 @@ async fn permanent_memory_delete_releases_only_the_selected_owners_nightly_chats
 }
 
 #[tokio::test]
+async fn converted_single_memory_delete_resets_the_log_after_commit() {
+    use mc_db::shared_store::change_over::{begin, convert, finish, OldStream};
+
+    let owner = Owner::new();
+    let db = owner.module.store_db().unwrap();
+    let conn = owner.conn();
+    let command = DeleteCommand::seed(&conn, "global");
+    begin(
+        db,
+        OldStream {
+            last_seq: 0,
+            gap: true,
+        },
+    )
+    .unwrap();
+    while !convert(db, 200).unwrap().finished {}
+    assert!(finish(db).unwrap().is_some());
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+        INSERT INTO context_store_meta(key, value) VALUES ('wal-test-frame', 'before approval');",
+        )
+        .unwrap()
+    });
+    let log = db.path.with_extension("db-wal");
+    assert!(std::fs::metadata(&log).unwrap().len() > 0);
+
+    let params = command.params(&owner, "wal-reset", &command.ids[..1]).await;
+    assert_eq!(
+        owner.call("commands.run", params).await.unwrap()["outcome"],
+        "applied"
+    );
+    assert!(row(&conn, command.ids[0]).is_none());
+    assert_eq!(
+        std::fs::metadata(log).unwrap().len(),
+        0,
+        "the permanent delete must attempt a WAL reset after committing"
+    );
+}
+
+#[tokio::test]
 async fn a_held_check_joins_repeats_and_does_not_hold_other_work() {
     use std::{
         future::{poll_fn, Future},

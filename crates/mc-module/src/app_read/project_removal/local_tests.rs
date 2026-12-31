@@ -762,6 +762,111 @@ fn local_project_removal_ignores_memory_retry_metadata_but_keeps_changed_evidenc
 }
 
 #[test]
+fn converted_person_project_removal_erases_answers_and_observations_and_resets_the_log() {
+    use mc_db::shared_store::change_over::{begin, convert_with_policy, finish, OldStream};
+
+    let f = Fixture::new();
+    f.execute("INSERT INTO primers(id, global_id, project_path, question, answer, created_at, updated_at, last_observed_at)
+        VALUES (1, 'kept-answer', 'pj-removal', 'What?', 'Erase the reviewed answer.', 1, 1, 1);
+        INSERT INTO memory_observations(id, global_id, project_id, session_id, content, created_at)
+        VALUES (1, 'kept-observation', 'pj-removal', 'chat', 'Erase the reviewed observation.', 1);
+        INSERT INTO replica_ids(kind, global_id, local_id, revision, seq)
+        VALUES ('primer', 'kept-answer', 1, 2, 1), ('observation', 'kept-observation', 1, 2, 2);
+        DELETE FROM replica_outbox;");
+    begin(
+        &f.db,
+        OldStream {
+            last_seq: 2,
+            gap: false,
+        },
+    )
+    .unwrap();
+    while !convert_with_policy(&f.db, 200, Some(&|_, _| Ok(true)))
+        .unwrap()
+        .finished
+    {}
+    assert!(finish(&f.db).unwrap().is_some());
+    f.execute(
+        "UPDATE shared_rows SET credit_file = 'reviewed-file';
+        VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;",
+    );
+    let bodies = f.db.with_connection(|conn| {
+        conn.prepare("SELECT substr(shared_body,9) FROM shared_rows ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    });
+    assert_eq!(bodies.len(), 2);
+    let original = std::fs::read(&f.db.path).unwrap();
+    for blob in &bodies {
+        assert!(original.windows(blob.len()).any(|raw| raw == blob));
+    }
+    let reviewed = review(&f.db, None, PROJECT, COMPUTER, State::On, NOW).unwrap();
+    let id = "owner:erase-project-versions";
+    f.db.with_connection(|conn| {
+        let groups: Vec<_> = reviewed_groups(
+            conn,
+            PROJECT,
+            COMPUTER,
+            reviewed["review_digest"].as_str().unwrap(),
+            NOW + 1,
+        )
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|group| matches!(group.group.as_str(), "answers_shared" | "memories_shared"))
+        .collect();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.items.len() == 1));
+        let tx = conn.transaction().unwrap();
+        stage_person(&tx, id, COMPUTER, &groups).unwrap();
+        tx.commit().unwrap();
+    });
+    let log = f.db.path.with_extension("db-wal");
+    assert!(std::fs::metadata(&log).unwrap().len() > 0);
+    assert!(apply_person(
+        &f.db,
+        Removal {
+            id,
+            project: PROJECT
+        },
+        COMPUTER
+    )
+    .unwrap()
+    .is_empty());
+    f.db.with_connection(|conn| {
+        for id in ["kept-answer", "kept-observation"] {
+            let rank: Vec<u8> = conn
+                .query_row(
+                    "SELECT shared_rank FROM shared_rows WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                rank,
+                mc_share::Rank::DELETED.to_sortable(),
+                "{id} still has its old version"
+            );
+        }
+    });
+    assert_eq!(
+        std::fs::metadata(log).unwrap().len(),
+        0,
+        "the erasure must attempt a WAL reset after committing"
+    );
+    let final_bytes = std::fs::read(&f.db.path).unwrap();
+    for marker in bodies.iter().map(Vec::as_slice).chain([
+        b"Erase the reviewed answer.".as_slice(),
+        b"Erase the reviewed observation.".as_slice(),
+    ]) {
+        assert!(!final_bytes.windows(marker.len()).any(|raw| raw == marker));
+    }
+}
+
+#[test]
 fn local_project_removal_deletes_consumed_observations_not_the_promoted_memory() {
     use crate::memory_writes::person;
 

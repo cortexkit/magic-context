@@ -625,7 +625,7 @@ fn project_removal_hides_only_listed_copies_and_an_edit_can_share_the_body_again
     let mut b = Computer::new("b");
     let mut c = Computer::new("c");
     b.merge([start.clone()]);
-    c.merge([start]);
+    c.merge([start.clone()]);
     a.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO replica_applying(applying) VALUES (1)", [])
@@ -646,6 +646,26 @@ fn project_removal_hides_only_listed_copies_and_an_edit_can_share_the_body_again
     });
     let removal = a.winner("m");
     assert!(matches!(removal.content(), Content::Removed { .. }));
+    for bad_id in ["a".repeat(31), "g".repeat(32)] {
+        let mut d = Computer::new("d");
+        d.merge([start.clone()]);
+        let bad_receipt = Version::new(
+            "m".into(),
+            removal.rank(),
+            Content::Removed {
+                computers: vec!["d".into()],
+                extra: [("removal_id".into(), json!(bad_id))].into_iter().collect(),
+            },
+        )
+        .unwrap();
+        d.merge([bad_receipt]);
+        assert_eq!(d.value::<i64>("SELECT count(*) FROM memories"), 0);
+        assert_eq!(
+            d.value::<i64>("SELECT count(*) FROM project_removal_tombstones"),
+            0,
+            "a malformed receipt id must not produce an applied row"
+        );
+    }
     b.merge([removal.clone()]);
     c.merge([removal]);
     assert_eq!(b.value::<i64>("SELECT count(*) FROM memories"), 1);

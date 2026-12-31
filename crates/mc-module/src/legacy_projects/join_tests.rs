@@ -162,6 +162,13 @@ fn fleet_join_crossing_change_over_moves_rows_without_old_cleanup() {
         if before_begin == 0 {
             while !convert(&db, 1).unwrap().finished {}
             assert!(finish(&db).unwrap().is_some());
+            db.with_connection(|conn| {
+                conn.execute("DELETE FROM replica_outbox WHERE kind = 'memory' AND local_id =
+                    (SELECT id FROM memories WHERE owner_id = ?1 ORDER BY id LIMIT 1)", [OLD]).unwrap();
+                conn.execute("INSERT INTO replica_outbox(kind,local_id,global_id,level,owner,revision,base_revision,change,created_at,actor)
+                    SELECT 'memory',id,'old-waiting-snapshot','project',owner_id,revision,revision,'update',1,'ck-mc'
+                    FROM memories WHERE owner_id = ?1 ORDER BY id LIMIT 1", [OLD]).unwrap();
+            });
         }
         while let joins::Step::Moved { .. } =
             db.with_connection(|conn| movement.step(conn, 1)).unwrap()
@@ -177,6 +184,17 @@ fn fleet_join_crossing_change_over_moves_rows_without_old_cleanup() {
                 2
             );
             assert!(joins::applied(conn, &stamp).unwrap());
+            if before_begin == 0 {
+                assert_eq!(
+                    count(
+                        conn,
+                        "SELECT count(*) FROM replica_outbox WHERE global_id = ?1",
+                        "old-waiting-snapshot"
+                    ),
+                    1,
+                    "moving live rows must not retire an old-format snapshot"
+                );
+            }
         });
     }
 }

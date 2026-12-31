@@ -119,6 +119,85 @@ fn workspace_head_retire_deletes_only_its_owned_memories_and_staged_work() {
 }
 
 #[test]
+fn converted_retire_overwrites_the_agent_memory_and_chat_observation_versions() {
+    use crate::context_db::ContextDb;
+    use mc_db::shared_store::{change_over, SqliteStore};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let mut conn = seeded(dir.path());
+    let target = everything(HARNESS, GONE);
+    let db = Arc::new(ContextDb::open(&path).unwrap());
+    change_over::begin(
+        &db,
+        change_over::OldStream {
+            last_seq: 0,
+            gap: true,
+        },
+    )
+    .unwrap();
+    while !change_over::convert(&db, 200).unwrap().finished {}
+    assert!(change_over::finish(&db).unwrap().is_some());
+    let memory = "The retired Fonso's stored memory must be overwritten.";
+    let observation = "The retired chat's stored observation must be overwritten.";
+    conn.execute("INSERT INTO memories(id,global_id,level,owner_id,category,origin_category,content,normalized_hash,
+        first_seen_at,created_at,updated_at,last_seen_at) VALUES
+        (901,'retired-memory','agent',?1,'swe:architecture','ARCHITECTURE',?2,'h901',1,1,1,1)", params![target.agent, memory]).unwrap();
+    conn.execute(
+        "INSERT INTO memory_observations(id,global_id,session_id,project_id,content,created_at)
+        VALUES (901,'retired-observation',?1,'pj-retire',?2,1)",
+        params![GONE, observation],
+    )
+    .unwrap();
+    SqliteStore::new(db.clone()).settle_local(200).unwrap();
+    drop(db);
+
+    let compressed = |id| {
+        conn.query_row(
+            "SELECT substr(COALESCE(private_body,shared_body),9) FROM shared_rows WHERE id = ?1",
+            [id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let old_memory = compressed("retired-memory");
+    let old_observation = compressed("retired-observation");
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for blob in [&old_memory, &old_observation] {
+        assert!(original.windows(blob.len()).any(|raw| raw == blob));
+    }
+    delete_session(&mut conn, target).unwrap();
+    for id in ["retired-memory", "retired-observation"] {
+        let rank: Vec<u8> = conn
+            .query_row(
+                "SELECT COALESCE(private_rank,shared_rank) FROM shared_rows WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rank,
+            mc_share::Rank::DELETED.to_sortable(),
+            "{id} still has its old version"
+        );
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let final_bytes = std::fs::read(path).unwrap();
+    for marker in [
+        memory.as_bytes(),
+        observation.as_bytes(),
+        &old_memory,
+        &old_observation,
+    ] {
+        assert!(!final_bytes.windows(marker.len()).any(|raw| raw == marker));
+    }
+}
+
+#[test]
 fn workspace_head_retire_keeps_shared_save_and_historian_records() {
     use crate::memory_levels::{Authority, Owner};
     use crate::memory_writes::{save_at, SaveLevel, Writer};
