@@ -1148,6 +1148,11 @@ async fn automatic_search_caps_the_deadline_sent_to_synapse() {
     assert_eq!(calls[0]["deadline_ms"], 200);
 }
 
+/// A computer without a graphics card: the question's form, groups and their
+/// time, refused texts, and the default model that isn't there yet.
+#[path = "synapse_processor_tests.rs"]
+mod processor;
+
 /// Batch jobs read against Synapse's recorded replies.
 #[path = "synapse_jobs_tests.rs"]
 mod jobs;

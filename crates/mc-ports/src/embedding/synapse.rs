@@ -1,9 +1,10 @@
 //! Embeddings from a Synapse module: the provider behind `embedding.provider`
 //! `synapse`, `local` and unset.
 //!
-//! Synapse serves each embedding model on one lane per GPU backend:
+//! Synapse serves each embedding model on one lane per backend:
 //! `<model>-ane` and `<model>-metal` on Apple, `<model>-cuda` and
-//! `<model>-vulkan` on Linux and Windows. Each lane has its own fingerprint,
+//! `<model>-vulkan` on Linux and Windows, and `<model>-cpu` for a small model
+//! that runs on the processor. Each lane has its own fingerprint,
 //! and vectors from two lanes live in different spaces. With no model set,
 //! ck-mc pins the lane marked `default_for_task: "embed"` in `models.list`.
 //! For a configured model, it chooses the first enabled lane in the order
@@ -18,11 +19,14 @@
 //! are never compared with each other.
 //!
 //! Every request names the lane and its fingerprint (`required_fingerprint`),
-//! and a reply that carries another fingerprint is refused. Queries get the
-//! Qwen3 instruction ([`QUERY_INSTRUCTION`]); documents are sent as they are,
-//! since Synapse adds no prefix of its own. Each input is cut to fit the
-//! lane's token limit before it is sent: Synapse refuses a longer input
-//! (`sequence_too_long`) instead of cutting it.
+//! and a reply that carries another fingerprint is refused. A query goes in
+//! the form the lane's model was trained with: the `query_template` of its
+//! row in `models.list`, without one the instruction Qwen3 wants
+//! ([`QUERY_INSTRUCTION`]) for its lanes, and the plain question for every
+//! other lane. Documents are sent as they are, since Synapse adds no prefix
+//! of its own. Each input is cut to fit the lane's token limit before it is
+//! sent: Synapse refuses a longer input (`sequence_too_long`) instead of
+//! cutting it.
 //!
 //! When no lane serves (no Synapse module, no supported GPU, the model not
 //! downloaded, no default marked, or no lane admits requests), search uses words
@@ -55,15 +59,28 @@ use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCau
 
 /// A model's lane suffixes, in the order ck-mc prefers them.
 pub const LANE_ORDER: [&str; 5] = ["ane", "metal", "cuda", "vulkan", "cpu"];
-/// What a search query is prefixed with, for both Synapse embedding models.
-/// Stored documents get no prefix.
-pub const QUERY_INSTRUCTION: &str = "Instruct: Given a question about a software project, retrieve the saved memories and conversation history that answer it\nQuery: ";
+/// What a search is for, as a model that takes an instruction is told it.
+macro_rules! task {
+    () => {
+        "Given a question about a software project, retrieve the saved memories and conversation history that answer it"
+    };
+}
+const TASK: &str = task!();
+/// What a search query is prefixed with on a Qwen3 lane whose row in
+/// `models.list` has no `query_template`. Stored documents get no prefix.
+pub const QUERY_INSTRUCTION: &str = concat!("Instruct: ", task!(), "\nQuery: ");
+/// The lanes whose questions carry [`QUERY_INSTRUCTION`] when an engine names
+/// no template. Every other lane then gets the plain question.
+const QWEN3_EMBEDDING: &str = "qwen3-embedding-";
+/// Families whose tokenizers work on bytes: each of their tokens covers at
+/// least one byte of the text ([`Lane::weight`]).
+const BYTE_LEVEL: [&str; 2] = [QWEN3_EMBEDDING, "gte-"];
 /// While no lane serves, the catalog is listed at most this often.
 const RELIST_AFTER: Duration = Duration::from_secs(60);
 /// The longest one `models.list` call may take.
 const CATALOG_DEADLINE: Duration = Duration::from_secs(5);
-/// A lane's input limit when its catalog row names none: both Synapse
-/// embedding models take 8,192 tokens.
+/// A lane's input limit when its catalog row names none: every embedding
+/// model Synapse has so far takes 8,192 tokens.
 const DEFAULT_MAX_TOKENS: u64 = 8_192;
 /// Tokens of the limit left for the start and end tokens the model adds.
 const SPECIAL_TOKENS: u64 = 16;
@@ -159,8 +176,8 @@ impl<C: RunnerClient + Send + Sync + 'static> Call for Client<C> {
 pub struct Link {
     call: Arc<dyn Call>,
     choices: Mutex<HashMap<(String, String), Choice>>,
-    /// Failures already logged, by method and code, so a module that fails
-    /// the same way again doesn't log on every search.
+    /// Failures already logged, by method and code, and lanes whose template
+    /// is unusable, so the same failure doesn't log on every search.
     logged: Mutex<HashSet<String>>,
 }
 
@@ -456,6 +473,25 @@ impl Link {
                 %method,
                 %code,
                 "ck-mc: a Synapse method for embeddings failed; that request falls back to words only"
+            );
+        }
+    }
+
+    /// Log, once for each lane, that the engine's template for questions can't
+    /// be used.
+    fn note_broken_template(&self, module: &str, lane: &Lane) {
+        let key = format!("query_template:{module}:{}", lane.id);
+        if self
+            .logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key)
+        {
+            tracing::warn!(
+                target: "mc_module::embedding::synapse",
+                lane_id = %lane.id,
+                %module,
+                "ck-mc: the Synapse module's query_template for a lane has no place for the question; questions go to it without a template"
             );
         }
     }
@@ -808,6 +844,40 @@ struct Lane {
     max_tokens: u64,
     /// Texts per `embed.batch` call.
     batch: usize,
+    question: Question,
+}
+
+/// The form a lane's model wants a search question in. Only questions use
+/// it, so it is no part of the vectors' identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Question {
+    before: String,
+    after: String,
+    /// The engine's template has no place for the question, so the question
+    /// goes plain.
+    broken: bool,
+}
+
+impl Question {
+    fn of(row: &Value, lane: &str) -> Self {
+        let plain = |before: &str, broken| Self {
+            before: before.to_owned(),
+            after: String::new(),
+            broken,
+        };
+        match &row["query_template"] {
+            Value::Null if lane.starts_with(QWEN3_EMBEDDING) => plain(QUERY_INSTRUCTION, false),
+            Value::Null => plain("", false),
+            template => match template.as_str().and_then(|text| text.split_once("{text}")) {
+                Some((before, after)) => Self {
+                    before: before.replace("{task}", TASK),
+                    after: after.replace("{task}", TASK),
+                    broken: false,
+                },
+                None => plain("", true),
+            },
+        }
+    }
 }
 
 impl Lane {
@@ -846,6 +916,7 @@ impl Lane {
             batch: batch.map_or(DEFAULT_BATCH, |rows| {
                 rows.clamp(1, MAX_BATCH as u64) as usize
             }),
+            question: Question::of(row, id),
         })
     }
 
@@ -853,11 +924,60 @@ impl Lane {
         identity(&self.id, &self.fingerprint)
     }
 
-    /// The most bytes one input may have. Both models' tokenizers are
-    /// byte-level, so every token covers at least one byte, and an input of
-    /// this many bytes stays within the lane's limit whatever its text.
-    fn input_bytes(&self) -> usize {
-        self.max_tokens.saturating_sub(SPECIAL_TOKENS).max(1) as usize
+    fn byte_level(&self) -> bool {
+        BYTE_LEVEL.iter().any(|family| self.id.starts_with(family))
+    }
+
+    /// The most `text` can cost in tokens, whatever is in it, without the
+    /// start and end tokens. A byte-level tokenizer (Qwen3, GTE) makes at most
+    /// one token of each byte. Bekko's comes from Gemma 2 and does so too,
+    /// except that a line break is a token of its own and the text behind it,
+    /// like the text at the start, gets a mark in front that can be one more
+    /// token. Lines of digits really cost that much. A family not known here
+    /// is counted the careful way as well.
+    fn weight(&self, text: &str) -> usize {
+        text.len()
+            + if self.byte_level() {
+                0
+            } else {
+                text.matches('\n').count()
+            }
+    }
+
+    /// The most an input may weigh ([`Self::weight`]) to stay within the
+    /// lane's token limit.
+    fn input_limit(&self) -> usize {
+        let start_mark = u64::from(!self.byte_level());
+        self.max_tokens
+            .saturating_sub(SPECIAL_TOKENS + start_mark)
+            .max(1) as usize
+    }
+
+    /// Cut `text` at a character boundary to weigh at most `limit`, keeping
+    /// its start.
+    fn cut(&self, text: &mut String, limit: usize) {
+        if self.weight(text) <= limit {
+            return;
+        }
+        let mut weight = 0;
+        let end = text
+            .char_indices()
+            .find(|(at, char)| {
+                weight += self.weight(&text[*at..at + char.len_utf8()]);
+                weight > limit
+            })
+            .map_or(text.len(), |(at, _)| at);
+        text.truncate(end);
+    }
+
+    /// The text sent for a search question: the model's form around the
+    /// question. Only the question is cut to fit.
+    fn asked(&self, query: &str) -> String {
+        let Question { before, after, .. } = &self.question;
+        let mut query = if query.trim().is_empty() { " " } else { query }.to_owned();
+        let form = self.weight(before) + self.weight(after);
+        self.cut(&mut query, self.input_limit().saturating_sub(form));
+        format!("{before}{query}{after}")
     }
 
     /// Name the lane, its fingerprint and its table epoch in a request.
@@ -996,18 +1116,6 @@ fn vector(row: &Value) -> Option<Vec<f32>> {
         .map(|value| value.as_f64().map(|value| value as f32))
         .collect::<Option<_>>()?;
     (!vector.is_empty() && vector.iter().all(|value| value.is_finite())).then_some(vector)
-}
-
-/// Cut `input` to at most `limit` bytes at a character boundary, keeping
-/// its start.
-fn cap_bytes(input: &mut String, limit: usize) {
-    if input.len() > limit {
-        let mut end = limit;
-        while end > 0 && !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        input.truncate(end);
-    }
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -1203,7 +1311,7 @@ impl Synapse {
 
     /// The size history is chunked to: `embedding.max_input_tokens` or the
     /// default, at most what fits the lane. Chunks are sized at about four
-    /// bytes a token and must stay within [`Lane::input_bytes`].
+    /// bytes a token and must stay within [`Lane::input_limit`].
     pub fn chunk_max_input_tokens(&self) -> u64 {
         let limit = self
             .bound_now()
@@ -1222,7 +1330,7 @@ impl Synapse {
         self.query_timeout
     }
 
-    /// Embed a search query, with [`QUERY_INSTRUCTION`] in front, within
+    /// Embed a search query, in the form the lane's model wants, within
     /// `timeout`, and a word on how it ended (as
     /// [`super::Provider::embed_search_query_traced`]).
     pub async fn query(&self, query: &str, timeout: Duration) -> (Option<Vec<f32>>, &'static str) {
@@ -1238,14 +1346,12 @@ impl Synapse {
         let deadline = Instant::now() + timeout;
         let work = async {
             let (link, lane) = self.bound_lane().await.map_err(Failure::Unavailable)?;
-            let mut text = format!(
-                "{QUERY_INSTRUCTION}{}",
-                if query.trim().is_empty() { " " } else { query }
-            );
-            cap_bytes(&mut text, lane.input_bytes());
+            if lane.question.broken {
+                link.note_broken_template(&self.module, &lane);
+            }
             let mut params = json!({
                 "id": "query",
-                "text": text,
+                "text": lane.asked(query),
                 "purpose": "query",
                 "deadline_ms": timeout.as_millis() as u64,
             });
@@ -1294,7 +1400,7 @@ impl Synapse {
                 .iter()
                 .map(|text| {
                     let mut input = if text.trim().is_empty() { " " } else { text }.to_owned();
-                    cap_bytes(&mut input, lane.input_bytes());
+                    lane.cut(&mut input, lane.input_limit());
                     input
                 })
                 .collect();
