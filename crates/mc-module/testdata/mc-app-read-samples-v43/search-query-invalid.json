@@ -1,0 +1,28 @@
+{
+  "name": "search-query-invalid",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "query": "",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-hits"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "query"
+      },
+      "message": "Invalid query."
+    }
+  }
+}

@@ -1146,6 +1146,32 @@ pub(super) fn with_tagged_stamp(live: &mut Value, tagged: &Value) {
     *live = tagged.clone();
 }
 
+/// Give the tasks of a live `dreamer.status` the titles and descriptions they
+/// have in the sample `name` of set `version`. The published sets keep the
+/// words they were recorded with, while the module's words can change; every
+/// other member must still be the same. A task has words in both or neither.
+fn with_tagged_task_words(testdata: &std::path::Path, version: &str, name: &str, live: &mut Value) {
+    let path = testdata
+        .join(format!("mc-app-read-samples-{version}"))
+        .join(name);
+    let tagged: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let tagged = tagged["response"]["result"]["tasks"].as_array().unwrap();
+    let live = live["tasks"].as_array_mut().unwrap();
+    assert_eq!(live.len(), tagged.len(), "{name}");
+    for (task, tagged) in live.iter_mut().zip(tagged) {
+        for member in ["title", "description"] {
+            assert_eq!(
+                task.get(member).is_some(),
+                tagged.get(member).is_some(),
+                "{name}: {member}"
+            );
+            if let Some(words) = tagged.get(member) {
+                task[member] = words.clone();
+            }
+        }
+    }
+}
+
 fn check_samples_v21(testdata: &std::path::Path, search: Vec<u8>) {
     let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v20"));
     // Search is the only v20 sample whose bytes may differ in v21.
@@ -1487,6 +1513,9 @@ fn samples_v27() {
         // An app pinned to v26 reads the new body: without the new members
         // it is the v26 body.
         super::without_dreamer_included(&method, &mut result);
+        if method == "dreamer.status" {
+            with_tagged_task_words(&testdata, "v27", name, &mut result);
+        }
         let mut prior = result.clone();
         super::without_v27_members(&method, &mut prior);
         assert_eq!(prior, sample["response"]["result"], "{name}");
@@ -1652,7 +1681,8 @@ fn samples_v30() {
         {
             continue;
         }
-        let result = sample_dreamer_status(&mut replica, &sample["request"]["params"]);
+        let mut result = sample_dreamer_status(&mut replica, &sample["request"]["params"]);
+        with_tagged_task_words(&testdata, "v30", name, &mut result);
         let mut prior = result.clone();
         assert_eq!(
             prior.as_object_mut().unwrap().remove("included"),

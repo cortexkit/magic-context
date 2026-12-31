@@ -30,8 +30,14 @@ async fn dreamer_run_all_preview_is_read_only_and_refuses_a_running_project() {
     let preview = owner.preview(RUN_ALL, project(), json!({})).await.unwrap();
     assert_eq!(version(), before);
     assert_eq!(preview["available"], true);
-    assert_eq!(preview["facts"][0]["label"], "Classify memories");
-    assert_eq!(preview["facts"][1]["label"], "Shorten memory cues");
+    assert_eq!(
+        preview["facts"][0]["label"],
+        "Rate how important memories are"
+    );
+    assert_eq!(
+        preview["facts"][1]["label"],
+        "Write notes for the picture of memories"
+    );
     conn.execute(
         "INSERT INTO dream_locks(level,owner_id,holder,task,acquired_at,expires_at)
          VALUES ('project',?1,'other-run','swe:keeper',1,4102444800000)",
@@ -104,9 +110,12 @@ async fn dreamer_run_all_preview_names_the_retry_and_expires_if_its_journal_chan
     let preview = owner.preview(RUN_ALL, project(), json!({})).await.unwrap();
     assert_eq!(
         preview["facts"][0]["label"],
-        "Classify memories (continues with remaining budget)"
+        "Rate how important memories are (continues)"
     );
-    assert_eq!(preview["facts"][1]["label"], "Shorten memory cues");
+    assert_eq!(
+        preview["facts"][1]["label"],
+        "Write notes for the picture of memories"
+    );
     conn.execute("UPDATE dream_task_runs SET batches_json = json_remove(batches_json, '$[0].scheduled_run.resume_at') WHERE id = ?1", [prior]).unwrap();
     let stale = owner
         .run(
@@ -162,7 +171,7 @@ async fn dreamer_run_all_samples_from_the_handler() {
     .collect();
     let output = std::env::var_os("MC_DREAMER_RUN_ALL_SAMPLES").map(std::path::PathBuf::from);
     let checked = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/mc-user-commands-dreamer-run-all-v1");
+        .join("testdata/mc-user-commands-dreamer-run-all-v2");
     check_sample_bytes(
         output.as_deref().unwrap_or(&checked),
         &samples,

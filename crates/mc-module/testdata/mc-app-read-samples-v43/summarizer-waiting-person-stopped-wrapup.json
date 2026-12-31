@@ -1,0 +1,38 @@
+{
+  "name": "summarizer-waiting-person-stopped-wrapup",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "on": "person",
+          "state": "waiting",
+          "unsummarized_messages": 30,
+          "unsummarized_tokens": 3200,
+          "wrapup": {
+            "done_messages": 40,
+            "runs_done": 2,
+            "started_ms": 1799999960000,
+            "total_messages": 70
+          }
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:7300257e16a952c55854b42a28ac8df635893cd120dfd064e172c1bc578e570d"
+    }
+  }
+}

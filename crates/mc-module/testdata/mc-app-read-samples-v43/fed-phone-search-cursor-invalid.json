@@ -1,0 +1,34 @@
+{
+  "name": "fed-phone-search-cursor-invalid",
+  "request": {
+    "method": "context.search",
+    "params": {
+      "cursor": "mca2:345fb5b61f27bf1bec180bf9e0ad5a7ee920556ab516126b9235758c8141f8bf:50",
+      "query": "lantern",
+      "scope": {
+        "session": {
+          "harness": "opencode2",
+          "runner": "thalamus-harness",
+          "session": "s-pages"
+        }
+      },
+      "sources": [
+        "message"
+      ]
+    }
+  },
+  "response": {
+    "error": {
+      "code": "cursor_invalid",
+      "message": "Search changed; restart the search."
+    }
+  },
+  "route": {
+    "harness": "fed-phone:sample-device",
+    "principal": "reserved:callosum",
+    "target": {
+      "kind": "management_surface",
+      "module_id": "magic-context"
+    }
+  }
+}

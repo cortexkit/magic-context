@@ -138,11 +138,11 @@ async fn user_commands_describe_omits_status_and_preserves_flush_and_wrapup() {
             .map(|command| serde_json::to_vec(command).unwrap())
             .collect::<Vec<_>>()
     };
-    let v12 = serde_json::from_str(include_str!(
-        "../testdata/mc-user-commands-samples-v12/describe.json"
+    let recorded = serde_json::from_str(include_str!(
+        "../testdata/mc-user-commands-samples-v14/describe.json"
     ))
     .unwrap();
-    assert_eq!(session_commands(&described), session_commands(&v12));
+    assert_eq!(session_commands(&described), session_commands(&recorded));
 }
 
 async fn status_refusal() -> Value {

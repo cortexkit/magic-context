@@ -148,80 +148,82 @@ pub fn scheduled_kinds() -> impl Iterator<Item = &'static str> {
 }
 
 /// How the apps name each task kind to the person, in English: a short
-/// title and one sentence on what a run does. The module's own wording, so
-/// every app shows the same; the app read `dreamer.status` adds both to a
-/// task whose kind is listed here. A kind with a default schedule, or one
-/// the dreamer runs, must have an entry (a test checks both lists).
+/// title and one sentence on what a run does. The app read `dreamer.status`
+/// adds both to a task whose kind is listed here. A kind with a default
+/// schedule, or one the dreamer runs, must have an entry (a test checks both
+/// lists). A task has one name everywhere, so a kind with settings has the
+/// title and the description of its settings group, word for word; a test in
+/// `mc-module`, which sees both, compares them.
 const TASK_WORDS: &[(&str, &str, &str)] = &[
     (
         "keeper",
         "Memory keeper",
-        "Reviews eligible project memories against current evidence.",
+        "Checks the project's memories against its code, its history and each other, and corrects, merges or archives what is out of date. Changes it isn't very sure of become proposals.",
     ),
     (
         "map-memories",
-        "Map memories to files",
-        "Finds the files each memory is about, so a later check knows what to read.",
+        "Link memories to files",
+        "Finds the files each memory is about, so that a later check knows what to read.",
     ),
     (
         "verify",
-        "Check recent memories",
-        "Reads the code behind memories that are new or whose files changed, and corrects or retires the ones that are no longer true.",
+        "Check new and changed memories",
+        "Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.",
     ),
     (
         "verify-broad",
-        "Check all memories",
-        "The weekly full check: every memory is read against the code, not only the recent ones.",
+        "Check all memories against the project",
+        "The full check: every memory is read against the project, not only the ones that are new or whose files changed.",
     ),
     (
         "curate",
-        "Tidy memories",
-        "Merges memories that say the same thing and retires those a newer memory replaced.",
+        "Tidy up memories",
+        "Merges memories that say the same thing, shortens long ones and archives those that add nothing.",
     ),
     (
         "curate-workspace",
-        "Tidy workspace memories",
-        "The same tidy-up for the memories shared by every project of the workspace.",
+        "Tidy up workspace memories",
+        "Tidies the memories that all projects of a workspace share: merges repeats, shortens long ones and archives those that add nothing.",
     ),
     (
         "lift-workspace",
-        "Share with the workspace",
-        "Moves a memory that holds for every project of the workspace to the workspace's memories.",
+        "Share memories with the workspace",
+        "Moves memories that hold for every project of the workspace to the workspace's memories.",
     ),
     (
         "compress-cues",
-        "Shorten memory cues",
-        "Writes the short cue of each memory that the memory mural shows.",
+        "Write notes for the picture of memories",
+        "Writes a short note on each memory, for the picture of the memories that didn't fit into the chat.",
     ),
     (
         "classify-memories",
-        "Classify memories",
-        "Sets each new memory's kind and importance, which decide where it appears in the prompt.",
+        "Rate how important memories are",
+        "Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.",
     ),
     (
         "reflect-events",
         "Learn from corrections",
-        "Reads the day's work for moments where the person corrected the agent, and proposes memories from them.",
+        "Looks for mistakes and corrections that came up on several days, and saves what to do better as a memory.",
     ),
     (
         "review-user-memories",
-        "Review notes about the person",
-        "Checks what was noted about how the person works and keeps what recurs.",
+        "Review what is known about you",
+        "Checks what was noted about how you work and keeps what recurs as a memory.",
     ),
     (
         "promote-primers",
-        "Write primers",
-        "Turns a question that keeps coming up into a stored answer.",
+        "Collect repeated questions",
+        "Finds questions that came up on several days, so that they get a stored answer.",
     ),
     (
         "refresh-primers",
-        "Refresh primers",
-        "Checks stored answers against the project and rewrites the ones that are out of date.",
+        "Update answers to repeated questions",
+        "Collects questions that keep coming up, writes their answers from the project and updates the ones that are out of date.",
     ),
     (
         "maintain-docs",
-        "Maintain project documents",
-        "Proposes updates to the project's architecture and structure documents when the code has moved on.",
+        "Suggest changes to project documents",
+        "Suggests changes to the project's ARCHITECTURE.md and STRUCTURE.md when the code has moved on.",
     ),
 ];
 

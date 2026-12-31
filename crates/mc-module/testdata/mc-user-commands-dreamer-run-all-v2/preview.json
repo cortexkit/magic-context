@@ -1,0 +1,15 @@
+{
+  "available": true,
+  "effect": "Checks 2 nightly tasks for work and runs them as scheduled using the models chosen for nightly work.",
+  "facts": [
+    {
+      "label": "Rate how important memories are",
+      "state": "ready"
+    },
+    {
+      "label": "Write notes for the picture of memories",
+      "state": "ready"
+    }
+  ],
+  "version": "9d46773f7f962948dea5e57ca0480d9dbaa63a02e722ffe700ddd73842d85731"
+}

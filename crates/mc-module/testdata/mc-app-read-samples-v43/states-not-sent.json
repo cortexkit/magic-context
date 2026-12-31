@@ -1,0 +1,92 @@
+{
+  "name": "states-not-sent",
+  "request": {
+    "method": "context.states",
+    "params": {
+      "message_ids": [
+        "completed-reply",
+        "cut-reply"
+      ],
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s-not-sent"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "compartments": [],
+      "messages": [
+        {
+          "compartment_id": null,
+          "dropped_parts": [],
+          "items": [
+            {
+              "kind": "text",
+              "part_ref": {
+                "part_key": "answer"
+              },
+              "source": "runner",
+              "state": "live",
+              "tokens": 6
+            }
+          ],
+          "message_id": "completed-reply",
+          "outside_reason": null,
+          "parts": {
+            "dropped": 0,
+            "stamped": 0,
+            "tagged": 1
+          },
+          "split": null,
+          "stamped_parts": [],
+          "state": "raw"
+        },
+        {
+          "compartment_id": null,
+          "dropped_parts": [],
+          "items": [
+            {
+              "kind": "tool",
+              "not_sent": true,
+              "part_ref": {
+                "part_key": "never-ran"
+              },
+              "source": "counted",
+              "state": "live",
+              "tokens": 0,
+              "tool": "read"
+            },
+            {
+              "kind": "text",
+              "not_sent": true,
+              "part_ref": {
+                "part_key": "unused-tail"
+              },
+              "source": "counted",
+              "state": "live",
+              "tokens": 0
+            }
+          ],
+          "message_id": "cut-reply",
+          "outside_reason": null,
+          "parts": {
+            "dropped": 0,
+            "stamped": 0,
+            "tagged": 0
+          },
+          "split": null,
+          "stamped_parts": [],
+          "state": "raw"
+        }
+      ],
+      "moved_from_standalone": false,
+      "op": "context.states",
+      "schema": 1,
+      "state": "ready",
+      "version": "mca1:f09d9672e5fb99968eb183a3e15cc6b1d1fe6bf5e1b364fc4a1ce2797c4e4630"
+    }
+  }
+}

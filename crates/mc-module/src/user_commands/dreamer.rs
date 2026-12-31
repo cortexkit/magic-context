@@ -88,7 +88,7 @@ fn review_1201_bad_lab_spec_names_the_requested_command() {
 }
 
 /// A task kind as a person reads it: the title the app read `dreamer.status`
-/// shows on the task's row (`compress-cues` is "Shorten memory cues"), so a
+/// shows on the task's row (`classify-memories` is "Rate how important memories are"), so a
 /// person who picks a task to run finds it under the name they already know.
 /// A kind without a title is spelled out from its name instead
 /// (`some-kind` is "Some kind"), so a label is never blank.
@@ -102,6 +102,18 @@ pub(crate) fn task_title(kind: &str) -> String {
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// One task in the preview of [`RUN_ALL`]. A task that was interrupted goes on
+/// from there.
+pub(crate) fn task_fact(kind: &str, continues: bool) -> Fact {
+    let title = task_title(kind);
+    let label = if continues {
+        format!("{title} (continues)")
+    } else {
+        title
+    };
+    Fact::new(label, FactValue::state("ready"))
 }
 
 const RECOVERING: &str = "Nightly maintenance is still recovering. Try again shortly.";
@@ -287,13 +299,8 @@ where
             .tasks
             .iter()
             .map(|(task, kind)| {
-                let title = task_title(kind);
-                let label = if approved.restarts.contains_key(task) {
-                    format!("{title} (continues with remaining budget)")
-                } else {
-                    title
-                };
-                Fact::new(label, FactValue::state("ready"))
+                let continues = approved.restarts.contains_key(task);
+                task_fact(kind, continues)
             })
             .collect(),
     );

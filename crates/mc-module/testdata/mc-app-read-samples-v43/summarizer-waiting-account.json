@@ -1,0 +1,33 @@
+{
+  "name": "summarizer-waiting-account",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "on": "account",
+          "state": "waiting",
+          "unsummarized_messages": 30,
+          "unsummarized_tokens": 3200,
+          "until_ms": 1800000060000
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:431968b6cb705720570cf921990aebfee5c824ee36fafbc0a588a97c22f24d18"
+    }
+  }
+}

@@ -4,8 +4,10 @@
 use std::collections::BTreeSet;
 
 use serde_json::Value;
+use subc_client_rs::config::{Layer, LayerValue, ValidationContext};
 
 use crate::config::review::catalog_value;
+use crate::dreamer::engine::task_words;
 
 /// The settings right below `node`, map entries and union branches included.
 fn children(node: &Value) -> Vec<(String, &Value)> {
@@ -65,6 +67,122 @@ fn titles_and_descriptions_use_words_a_person_knows() {
             assert!(!ours.is_match(text), "{path}: {member}: {text}");
         }
     });
+    for kind in task_kinds() {
+        let (title, description) = task_words(kind).unwrap();
+        for text in [title, description] {
+            assert!(!ours.is_match(text), "{kind}: {text}");
+        }
+    }
+}
+
+/// Settings leaves out a setting marked as hidden. A group with nothing else
+/// in it would be an empty heading, so it must be marked as well. The keys
+/// stay valid for the files that have them.
+#[test]
+fn a_group_with_only_hidden_settings_is_hidden_too() {
+    let hidden = |node: &Value| node["x-ck-hidden"] == true;
+    let mut found = Vec::new();
+    visit("", catalog_value(), &mut |path, node| {
+        let Some(settings) = node["properties"].as_object() else {
+            return;
+        };
+        if settings.values().all(hidden) {
+            assert!(hidden(node), "{path} would be an empty heading");
+            found.push(path.to_owned());
+        }
+    });
+    assert_eq!(found, ["/dreamer/tasks/lift-workspace"]);
+
+    let file = serde_json::json!({
+        "dreamer": {"tasks": {"lift-workspace": {"schedule": "0 4 * * *"}}}
+    });
+    crate::config::review::schema()
+        .review_tuple(
+            &[LayerValue::new(Layer::User, file)],
+            &ValidationContext::new(crate::MODULE_ID, None),
+        )
+        .expect("a file with the hidden key is valid");
+}
+
+/// Every kind the module schedules or runs.
+fn task_kinds() -> BTreeSet<&'static str> {
+    crate::dreamer::engine::scheduled_kinds()
+        .chain(crate::dreamer::tasks().iter().map(|task| task.kind()))
+        .collect()
+}
+
+/// A person reads a nightly task's name in Settings, in the Dreamer tab, in
+/// the command that runs it and in AI Model Routing. It is one task, so it
+/// has one name.
+#[test]
+fn a_nightly_task_has_the_same_words_in_settings_and_in_the_dreamer_tab() {
+    let settings = catalog_value()
+        .pointer("/properties/dreamer/properties/tasks/properties")
+        .and_then(Value::as_object)
+        .unwrap();
+    let mut without_settings = Vec::new();
+    for kind in task_kinds() {
+        let words = task_words(kind).unwrap();
+        match settings.get(kind) {
+            Some(task) => {
+                assert_eq!(
+                    words,
+                    (text(task, "title"), text(task, "description")),
+                    "{kind}"
+                );
+            }
+            None => without_settings.push(kind),
+        }
+    }
+    // The module doesn't run this kind itself: `refresh-primers` collects the
+    // questions first. The kind still has a default schedule, so it has words.
+    assert_eq!(without_settings, ["promote-primers"]);
+    assert!(settings.keys().all(|kind| task_words(kind).is_some()));
+}
+
+/// The apps' command list names the tasks too, and its contract limits how
+/// long a label may be. One label that is too long makes the whole list
+/// invalid, and then no command of this module is offered. The installed packs
+/// decide which tasks the list has, so every kind is checked here.
+#[test]
+fn every_task_name_is_a_valid_label_of_the_commands() {
+    use crate::user_commands::dreamer::{task_fact, task_title};
+    use cortexkit_role_user_commands::{Arg, ArgKind, ChoiceOption};
+
+    for kind in task_kinds() {
+        let mut task = Arg::new("task", ArgKind::Choice, "Task");
+        task.options = Some(vec![ChoiceOption::new(kind, task_title(kind))]);
+        task.check()
+            .unwrap_or_else(|error| panic!("{kind}: {error:?}"));
+        for continues in [false, true] {
+            task_fact(kind, continues)
+                .check()
+                .unwrap_or_else(|error| panic!("{kind}, continues: {continues}: {error:?}"));
+        }
+    }
+    assert!(!crate::user_commands::describe().commands.is_empty());
+}
+
+/// The manual's table of nightly tasks repeats the same words.
+#[test]
+fn the_manuals_table_of_nightly_tasks_has_their_words() {
+    let page = std::fs::read_to_string("../../docs/module/magic-context.md").unwrap();
+    let words: BTreeSet<_> = task_kinds()
+        .into_iter()
+        .map(|kind| task_words(kind).unwrap())
+        .collect();
+    let rows: Vec<_> = page
+        .lines()
+        .skip_while(|line| *line != "| Task | Runs by default | What it does |")
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .collect();
+    assert!(rows.len() >= 9, "{rows:?}");
+    for row in rows {
+        let row = row.replace('`', "");
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert!(words.contains(&(cells[0], cells[2])), "{row}");
+    }
 }
 
 /// A number without its unit makes a person guess, and Settings shows the

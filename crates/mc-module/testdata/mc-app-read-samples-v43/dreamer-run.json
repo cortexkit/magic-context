@@ -1,0 +1,146 @@
+{
+  "name": "dreamer-run",
+  "request": {
+    "method": "dreamer.run",
+    "params": {
+      "id": 2
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "op": "dreamer.run",
+      "run": {
+        "applied": 1,
+        "batches": [
+          {
+            "child_session": "ck-dream-2.0",
+            "model": "anthropic/claude-haiku-4-5",
+            "runner": "thalamus-harness",
+            "tokens": {
+              "input": 3000,
+              "output": 500
+            }
+          },
+          {
+            "child_session": "ck-dream-2.1",
+            "model": "openai/gpt-5-mini",
+            "runner": "thalamus-harness",
+            "tokens": {
+              "input": 2400,
+              "output": 300
+            }
+          }
+        ],
+        "changed_memories": [
+          {
+            "action": "rewritten",
+            "id": 3
+          }
+        ],
+        "changed_memory_ids": [
+          3
+        ],
+        "changes": {
+          "archived": 0,
+          "merged": 0,
+          "written": 1
+        },
+        "dropped": [
+          {
+            "kind": "changed",
+            "memory_id": 4,
+            "reason": "memory 4 changed after the batch read it (revision 1, now 2)",
+            "summary": "It changed after the dreamer read it."
+          },
+          {
+            "kind": "gone",
+            "memory_id": 7,
+            "reason": "memory 7 is no longer a live memory of the project",
+            "summary": "It is no longer an active memory here."
+          },
+          {
+            "kind": "protected",
+            "memory_id": 9,
+            "reason": "memory 9 is protected (safety-critical, permanent, a policy, or the person's own) and is never archived",
+            "summary": "It is protected, so the dreamer never changes it."
+          },
+          {
+            "kind": "not_covered",
+            "memory_id": 10,
+            "reason": "memory 10 is filed under naming, which verify does not cover",
+            "summary": "This task does not handle memories of this kind."
+          },
+          {
+            "kind": "unproven",
+            "memory_id": 12,
+            "reason": "memory 12: an archive or rewrite needs cites for the code's evidence",
+            "summary": "The dreamer did not have enough evidence for the change."
+          },
+          {
+            "kind": "loses_meaning",
+            "memory_id": 13,
+            "reason": "memory 13: the update drops more than half the text without consolidation=\"true\"",
+            "summary": "The new text would have dropped or reversed part of the memory."
+          },
+          {
+            "kind": "duplicate",
+            "memory_id": 14,
+            "reason": "memory 14: the update's text is already memory 15",
+            "summary": "The new text would repeat another memory."
+          },
+          {
+            "kind": "nothing_to_do",
+            "memory_id": 16,
+            "reason": "memory 16 already has a cue for its current text",
+            "summary": "Nothing needed to change."
+          },
+          {
+            "kind": "unreadable",
+            "memory_id": 17,
+            "reason": "memory 17 is not in this batch",
+            "summary": "The dreamer's proposal was incomplete or could not be read."
+          },
+          {
+            "kind": "no_undo",
+            "memory_id": 18,
+            "reason": "memory 18 holds a row the undo history can't record",
+            "summary": "The change could not be recorded for undo, so it was not made."
+          },
+          {
+            "kind": "deferred",
+            "reason": "memories [19, 20]: the provider refused this request; retry after other batches: provider returned 400",
+            "summary": "The model provider refused the request. The dreamer tries again later."
+          },
+          {
+            "kind": "unsuitable_text",
+            "memory_id": 21,
+            "reason": "memory 21: cue refused (leaked-id), rejection 1 of 3",
+            "summary": "The new text did not follow the writing rules."
+          },
+          {
+            "reason": "memory #22 left unsorted"
+          }
+        ],
+        "duration_ms": 90000,
+        "ended_at": 1700003690000,
+        "id": 2,
+        "kind": "classify-memories",
+        "models": [
+          "anthropic/claude-haiku-4-5",
+          "openai/gpt-5-mini"
+        ],
+        "outcome": "applied",
+        "project": "pj-sample",
+        "proposed": 3,
+        "started_at": 1700003600000,
+        "task": "swe:classify-memories",
+        "tokens": {
+          "input": 5400,
+          "output": 800
+        }
+      },
+      "schema": 1
+    }
+  }
+}

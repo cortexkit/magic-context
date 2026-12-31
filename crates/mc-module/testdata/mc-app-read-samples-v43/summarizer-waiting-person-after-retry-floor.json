@@ -1,0 +1,32 @@
+{
+  "name": "summarizer-waiting-person-after-retry-floor",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "on": "person",
+          "state": "waiting",
+          "unsummarized_messages": 30,
+          "unsummarized_tokens": 3200
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:3ee9738a1d45a5ed19cad17b98ee71a17340ea21835e218b5c200a56892abf53"
+    }
+  }
+}

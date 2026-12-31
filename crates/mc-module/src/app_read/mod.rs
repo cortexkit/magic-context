@@ -2004,6 +2004,8 @@ mod samples_v17_tests;
 mod samples_v18_tests;
 #[cfg(test)]
 mod samples_v41_tests;
+#[cfg(test)]
+mod samples_v43_tests;
 
 #[cfg(test)]
 mod cache_why_tests;

@@ -1,0 +1,47 @@
+{
+  "name": "memories-page-workspace-2",
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "cursor": "mcc1.WyJtZW1vcmllcy5wYWdlIiwiNmRlMTEyNmQwYTIxNTNkMyIsWyJzd2U6cHJvamVjdC1ydWxlcyIsNTAsMTcwMDAwMDAwMDkwMyw5MDNdXQ",
+      "level": "workspace",
+      "limit": 2,
+      "owner": "studio"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "level": "workspace",
+      "memories": [
+        {
+          "category": "swe:project-rules",
+          "content": "Tag a release only after its checks are green.",
+          "created_at": 1700000000901,
+          "first_seen_at": 1700000000901,
+          "id": 901,
+          "importance": 50,
+          "last_seen_at": 1700000000901,
+          "level": "workspace",
+          "owner": "studio",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "project": "pj-sample",
+            "session": "s",
+            "type": "historian"
+          },
+          "status": "active",
+          "text_changed_at": null,
+          "updated_at": 1700000000901
+        }
+      ],
+      "op": "memories.page",
+      "owner": "studio",
+      "schema": 1
+    }
+  }
+}

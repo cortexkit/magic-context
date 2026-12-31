@@ -1,0 +1,31 @@
+{
+  "name": "summarizer-idle",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "summarizer",
+      "session": {
+        "harness": "opencode2",
+        "runner": "thalamus-harness",
+        "session": "s"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "session_data.read",
+      "row": {
+        "summarizer": {
+          "state": "idle",
+          "unsummarized_messages": 30,
+          "unsummarized_tokens": 3200
+        }
+      },
+      "schema": 1,
+      "section": "summarizer",
+      "state": "ready",
+      "version": "mca1:c49ba02be37d1c71539bc822c0a4d8cdf28ab163c0b0f49960b1e53ba9f5edcc"
+    }
+  }
+}

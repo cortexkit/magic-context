@@ -1,0 +1,47 @@
+{
+  "name": "memories-page-workspace-search",
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "workspace",
+      "owner": "studio",
+      "status": "all",
+      "text": "library"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "level": "workspace",
+      "memories": [
+        {
+          "category": "swe:naming",
+          "content": "Call the shared folder Library in text for people.",
+          "created_at": 1700000000904,
+          "first_seen_at": 1700000000904,
+          "id": 904,
+          "importance": 50,
+          "last_seen_at": 1700000000904,
+          "level": "workspace",
+          "owner": "studio",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "project": "pj-sample",
+            "session": "s",
+            "type": "historian"
+          },
+          "status": "archived",
+          "text_changed_at": null,
+          "updated_at": 1700000000904
+        }
+      ],
+      "op": "memories.page",
+      "owner": "studio",
+      "schema": 1
+    }
+  }
+}

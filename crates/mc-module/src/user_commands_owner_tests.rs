@@ -1520,7 +1520,7 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
         .unwrap();
     assert_eq!(
         shorten["effect"],
-        "Runs the task \"Shorten memory cues\" for this project now; it counts as the task's scheduled run.",
+        "Runs the task \"Write notes for the picture of memories\" for this project now; it counts as the task's scheduled run.",
         "{shorten}"
     );
     let unlocked = watch_dreamer_unlock(&owner);
@@ -1530,7 +1530,7 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
     assert_ne!(preview["version"], locked["version"]);
     assert_eq!(
         preview["effect"],
-        "Runs the task \"Classify memories\" for this project now; it counts as the task's scheduled run."
+        "Runs the task \"Rate how important memories are\" for this project now; it counts as the task's scheduled run."
     );
     assert_eq!(answer["outcome"], "started");
     let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
@@ -2508,11 +2508,11 @@ fn owner_commands_check_frozen_session_samples() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn owner_commands_record_v12_samples() {
+async fn owner_commands_record_v14_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     // Generate each reply from its current handler, then check below that no
     // case of the released set before is missing.
-    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v11"));
+    let previous = recorded_samples(&testdata.join("mc-user-commands-samples-v13"));
     let mut samples = BTreeMap::new();
     let mut handler_samples = real_handler_samples().await;
     handler_samples.extend(archive_left_alone_samples().await);
@@ -2558,28 +2558,27 @@ async fn owner_commands_record_v12_samples() {
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
         assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
     }
-    let mut names: std::collections::BTreeSet<_> = previous.keys().cloned().collect();
-    names.extend([
-        "flush-preview-new-summaries-and-memory.json".into(),
-        "flush-preview-new-summaries-memory-and-drops.json".into(),
-    ]);
+    let (name, bytes) = personal_wrapup_sample().await;
+    assert!(samples.insert(name, bytes).is_none());
     assert_eq!(
-        samples
-            .keys()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>(),
-        names
+        samples.keys().collect::<Vec<_>>(),
+        previous.keys().collect::<Vec<_>>()
     );
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V12_DIR")
+    // The set differs from the one before only where a nightly task is named.
+    let changed: Vec<_> = samples
+        .iter()
+        .filter(|(name, bytes)| previous[*name] != **bytes)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(changed, ["describe.json", "dreamer-run-now-preview.json"]);
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V14_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v12"));
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v14"));
     check_sample_dir(&dir, &samples);
 }
 
-#[tokio::test]
-async fn owner_commands_record_v13_samples() {
-    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v12"));
+/// What a personal chat's wrap-up preview says about its summaries.
+async fn personal_wrapup_sample() -> (String, String) {
     let (mut session, client, settings) = super::wrapup::ready();
     session.chat_scope = Some(crate::route::ChatScope::from_stamp(
         &crate::personal::tests::stamp(subc_protocol::scope::ScopeKind::Head, Some(true)),
@@ -2587,16 +2586,10 @@ async fn owner_commands_record_v13_samples() {
     let preview = super::wrapup::preview_keep(&mut session, &client, &settings, None).await;
     assert!(preview.available);
     let body = serde_json::to_value(preview).unwrap();
-    assert!(samples
-        .insert(
-            "wrapup-preview-personal.json".into(),
-            format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
-        )
-        .is_none());
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V13_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v13"));
-    check_sample_dir(&dir, &samples);
+    (
+        "wrapup-preview-personal.json".into(),
+        format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+    )
 }
 
 async fn not_ready_sample() -> BTreeMap<String, String> {
@@ -2623,7 +2616,7 @@ async fn not_ready_sample() -> BTreeMap<String, String> {
 }
 
 #[test]
-fn owner_commands_check_frozen_v8_to_v11_samples() {
+fn owner_commands_check_frozen_v8_to_v13_samples() {
     let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     for version in [8, 9, 10] {
         let dir = testdata.join(format!("mc-user-commands-samples-v{version}"));
@@ -2643,4 +2636,17 @@ fn owner_commands_check_frozen_v8_to_v11_samples() {
     let samples = recorded_samples(&dir);
     assert_eq!(samples.len(), 70);
     check_sample_bytes(&dir, &samples, false);
+    // v12 adds two flush previews, and v13 only a personal chat's wrap-up.
+    let v12 = testdata.join("mc-user-commands-samples-v12");
+    let v12_samples = recorded_samples(&v12);
+    assert!(samples.keys().all(|name| v12_samples.contains_key(name)));
+    assert_eq!(v12_samples.len(), 72);
+    check_sample_bytes(&v12, &v12_samples, false);
+    let v13 = testdata.join("mc-user-commands-samples-v13");
+    let v13_samples = recorded_samples(&v13);
+    for (name, bytes) in &v12_samples {
+        assert_eq!(&v13_samples[name], bytes, "{name}");
+    }
+    assert_eq!(v13_samples.len(), 73);
+    check_sample_bytes(&v13, &v13_samples, false);
 }

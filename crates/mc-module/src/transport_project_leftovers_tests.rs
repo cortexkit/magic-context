@@ -992,7 +992,7 @@ async fn leftovers_command_samples_from_the_handler() {
     ]);
     let output = std::env::var_os("MC_LEFTOVERS_DELETE_SAMPLES").map(std::path::PathBuf::from);
     let checked = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/mc-user-commands-leftovers-delete-v1");
+        .join("testdata/mc-user-commands-leftovers-delete-v2");
     if let Some(output) = &output {
         fs::create_dir_all(output).unwrap();
     }

@@ -1,0 +1,26 @@
+{
+  "name": "head-section-stretches",
+  "request": {
+    "method": "context.head_section",
+    "params": {
+      "section": 0,
+      "session": {
+        "harness": "test",
+        "runner": "runner",
+        "session": "incremental"
+      },
+      "slot": "baseline",
+      "view": 2
+    }
+  },
+  "response": {
+    "result": {
+      "offset": 0,
+      "part": "text",
+      "section": 0,
+      "slot": "baseline",
+      "text": "<session-history>\n## 1-14 · 1970-01-01\nThe first stretch kept the request prefix stable.\n\n## 96-135 · 1970-01-01\n- 96: Work 96\n- 97: Work 97\n- 98: Work 98\n- 99: Work 99\n- 100: Work 100\n- 101: Work 101\n- 102: Work 102\n- 103: Work 103\n- 104: Work 104\n- 105: Work 105\n- 106: Work 106\n- 107: Work 107\n- 108: Work 108\n- 109: Work 109\n- 110: Work 110\n- 111: Work 111\n- 112: Work 112\n- 113: Work 113\n- 114: Work 114\n- 115: Work 115\n- 116: Work 116\n- 117: Work 117\n- 118: Work 118\n- 119: Work 119\n- 120: Work 120\n- 121: Work 121\n- 122: Work 122\n- 123: Work 123\n- 124: Work 124\n- 125: Work 125\n- 126: Work 126\n- 127: Work 127\n- 128: Work 128\n- 129: Work 129\n- 130: Work 130\n- 131: Work 131\n- 132: Work 132\n- 133: Work 133\n- 134: Work 134\n- 135: Work 135\n\n## 136-136 · 1970-01-01 · Work 136\nReviewed.\n\n## 137-137 · 1970-01-01 · Work 137\nBudget review.\n\n## 138-138 · 1970-01-01 · Work 138\nBudget review.\n\n## 139-139 · 1970-01-01 · Work 139\nBudget review.\n\n## 140-140 · 1970-01-01 · Work 140\nRecent work earns the budget.\n\n## 141-141 · 1970-01-01 · Work 141\nRecent work earns the budget.\n\n## 142-142 · 1970-01-01 · Work 142\nRecent work earns the budget.\n\n## 143-143 · 1970-01-01 · Work 143\nRecent work earns the budget and keeps the useful details.\n\n## 144-144 · 1970-01-01 · Work 144\nRecent work earns the budget and keeps the useful details.\n</session-history>",
+      "view": 2
+    }
+  }
+}

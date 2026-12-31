@@ -146,8 +146,8 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
         json!({
             "task": "swe:classify-memories",
             "kind": "classify-memories",
-            "title": "Classify memories",
-            "description": "Sets each new memory's kind and importance, which decide where it appears in the prompt.",
+            "title": "Rate how important memories are",
+            "description": "Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.",
             "enabled": true,
             "schedule": {"every": "day", "at": "06:00", "time_zone": ZONE},
             "next_due_at": FUTURE,
@@ -161,8 +161,8 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
         json!({
             "task": "swe:compress-cues",
             "kind": "compress-cues",
-            "title": "Shorten memory cues",
-            "description": "Writes the short cue of each memory that the memory mural shows.",
+            "title": "Write notes for the picture of memories",
+            "description": "Writes a short note on each memory, for the picture of the memories that didn't fit into the chat.",
             "enabled": true,
             "schedule": {"cron": "15 */2 * * *", "time_zone": ZONE},
             "next_due_at": 1_700_010_000_000_i64,

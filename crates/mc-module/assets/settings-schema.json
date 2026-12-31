@@ -237,7 +237,7 @@
       "default": 0.15,
       "minimum": 0.05,
       "maximum": 0.5,
-      "title": "Share for summaries of older history",
+      "title": "Share of the context for summaries of older history",
       "description": "How much room the summaries of older history get, as a share of the window up to the point where context is reduced, 0.05 to 0.5.",
       "x-ck-level": "expert",
       "x-ck-guards": false,
@@ -283,8 +283,8 @@
           "default": 4000,
           "minimum": 500,
           "maximum": 1000000,
-          "title": "Memories in a chat (tokens)",
-          "description": "How much room memories get at the start of a chat, 500 to 1,000,000 tokens. What is known about you gets a fixed 4,000 on top. Your own, the workspace's and the project's memories share the total, which never takes more than the share for summaries of older history.",
+          "title": "Room for memories in a chat (tokens)",
+          "description": "How much room memories get at the start of a chat, 500 to 1,000,000 tokens. What is known about you gets a fixed 4,000 on top. Your own, the workspace's and the project's memories share the total, which never takes more than the share of the context for summaries of older history.",
           "x-ck-level": "advanced",
           "x-ck-guards": false,
           "x-ck-apply": "live",
@@ -402,7 +402,7 @@
               "default": 2000,
               "minimum": 100,
               "maximum": 20000,
-              "title": "Searchable commits per project",
+              "title": "Most searchable commits per project",
               "description": "Commits kept per project, oldest evicted first, 100 to 20,000.",
               "x-ck-shown-when": {
                 "setting": "/memory/git_commit_indexing/enabled",
@@ -471,7 +471,7 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "title": "Show more memories as a picture",
+          "title": "Show models more memories as a picture",
           "description": "Models that read images get a picture with short notes on the project memories that didn't fit into the chat as text.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
@@ -1559,7 +1559,7 @@
     "keep_subagents": {
       "type": "boolean",
       "default": false,
-      "title": "Keep the chats that write summaries",
+      "title": "Keep the chats in which summaries are written",
       "description": "Keep the side chats in which summaries were written, so that you can look at them, instead of deleting them when they are no longer needed.",
       "x-ck-level": "expert",
       "x-ck-guards": false,
@@ -1572,8 +1572,8 @@
       "type": "string",
       "default": "30m",
       "pattern": "^(off|[1-9][0-9]*[mh])$",
-      "title": "Tell Fonsos and workers the time every",
-      "description": "How often they are told the time: \"off\", or a whole number of minutes or hours such as \"30m\" or \"1h\".",
+      "title": "How often Fonsos and workers are told the time",
+      "description": "A whole number of minutes or hours such as \"30m\" or \"1h\", or \"off\" for never.",
       "x-ck-level": "simple",
       "x-ck-guards": false,
       "x-ck-apply": "live",
@@ -1778,7 +1778,7 @@
               "description": "Search by words only."
             }
           ],
-          "title": "Search by meaning uses",
+          "title": "Service for search by meaning",
           "description": "Who makes search by meaning possible: the Local AI Engine, an OpenAI-compatible endpoint, or off (search by words only).",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
@@ -2227,7 +2227,7 @@
           "default": 20,
           "minimum": 1,
           "maximum": 20,
-          "title": "Results that are sorted",
+          "title": "Most results that are sorted",
           "description": "How many of a search's best results the hosted service gets at most, 1 to 20.",
           "x-ck-shown-when": {
             "setting": "/rerank_backend/provider",
@@ -2546,7 +2546,7 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 6 * * *",
-                  "title": "Rate memories: schedule",
+                  "title": "Rate how important memories are: schedule",
                   "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
@@ -2556,7 +2556,7 @@
                   ]
                 }
               },
-              "title": "Rate memories",
+              "title": "Rate how important memories are",
               "description": "Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
@@ -2571,7 +2571,7 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 4 * * *",
-                  "title": "Write short notes for the picture of memories: schedule",
+                  "title": "Write notes for the picture of memories: schedule",
                   "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
@@ -2581,8 +2581,8 @@
                   ]
                 }
               },
-              "title": "Write short notes for the picture of memories",
-              "description": "Writes the short notes that the picture shows.",
+              "title": "Write notes for the picture of memories",
+              "description": "Writes a short note on each memory, for the picture of the memories that didn't fit into the chat.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2632,7 +2632,7 @@
                 }
               },
               "title": "Tidy up workspace memories",
-              "description": "The same tidy-up for the memories that all projects of a workspace share.",
+              "description": "Tidies the memories that all projects of a workspace share: merges repeats, shortens long ones and archives those that add nothing.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2743,7 +2743,7 @@
                 }
               },
               "title": "Memory keeper",
-              "description": "Review eligible project memories against current evidence.",
+              "description": "Checks the project's memories against its code, its history and each other, and corrects, merges or archives what is out of date. Changes it isn't very sure of become proposals.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": ["user"]
@@ -2757,6 +2757,7 @@
                   "default": "",
                   "title": "Share memories with the workspace: schedule",
                   "description": "Has no effect: the task runs by itself, once for each project of a workspace.",
+                  "x-ck-hidden": true,
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2767,6 +2768,7 @@
               },
               "title": "Share memories with the workspace",
               "description": "Moves memories that hold for every project of the workspace to the workspace's memories.",
+              "x-ck-hidden": true,
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2780,7 +2782,7 @@
                 "schedule": {
                   "type": "string",
                   "default": "30 5 * * *",
-                  "title": "Suggest changes to documents: schedule",
+                  "title": "Suggest changes to project documents: schedule",
                   "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
@@ -2790,7 +2792,7 @@
                   ]
                 }
               },
-              "title": "Suggest changes to documents",
+              "title": "Suggest changes to project documents",
               "description": "Suggests changes to the project's ARCHITECTURE.md and STRUCTURE.md when the code has moved on.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
@@ -2866,7 +2868,7 @@
                 }
               },
               "title": "Update answers to repeated questions",
-              "description": "Checks the stored answers to repeated questions against the project and rewrites the ones that are out of date.",
+              "description": "Collects questions that keep coming up, writes their answers from the project and updates the ones that are out of date.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2905,7 +2907,7 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 3 * * *",
-                  "title": "Check memories against the project: schedule",
+                  "title": "Check new and changed memories: schedule",
                   "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
@@ -2915,7 +2917,7 @@
                   ]
                 }
               },
-              "title": "Check memories against the project",
+              "title": "Check new and changed memories",
               "description": "Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",

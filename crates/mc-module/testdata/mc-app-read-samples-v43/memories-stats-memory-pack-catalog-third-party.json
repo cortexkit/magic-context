@@ -1,0 +1,37 @@
+{
+  "name": "memories-stats-memory-pack-catalog-third-party",
+  "request": {
+    "method": "memories.stats",
+    "params": {
+      "level": "project",
+      "owner": "pj-pack-report"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "by_category": {},
+      "level": "project",
+      "memory_packs": {
+        "project": {
+          "name": "@example/project-memory",
+          "origin": "catalog",
+          "publisher": {
+            "scope": "@example"
+          },
+          "state": "chosen",
+          "version": "1.0.0"
+        }
+      },
+      "memory_sharing": {
+        "reason": "disabled",
+        "state": "off",
+        "waiting_changes": 0
+      },
+      "op": "memories.stats",
+      "owner": "pj-pack-report",
+      "schema": 1,
+      "total": 0
+    }
+  }
+}

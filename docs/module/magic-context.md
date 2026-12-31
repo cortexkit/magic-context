@@ -27,18 +27,17 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 
 | Task | Runs by default | What it does |
 | --- | --- | --- |
-| Review memories | daily, 02:00 | The memory keeper reads memories against the code, the git history and each other. It corrects, merges or retires what is no longer true: by itself when it is very sure, otherwise as a proposal. |
-| Tidy memories | Sundays, 04:00 | Merges memories that say the same thing and retires those a newer memory replaced. |
-| Tidy workspace memories | Sundays, 04:00 | The same tidy-up for the memories shared by every project of the workspace. |
-| Shorten memory cues | daily, 04:00 | Writes a few words for each memory, for the picture of memories: one image that shows the memories there was no room for as text. |
-| Classify memories | daily, 06:00 | Sets each new memory's kind and importance, which decide where it appears in the prompt. |
-| Learn from corrections | daily, 05:00 | Reads the day's work for moments where the person corrected the agent, and proposes memories from them. |
-| Review notes about the person | daily, 03:00 | Checks what was noted about how the person works and keeps what recurs. |
-| Write primers | daily, 03:00 | Turns a question that keeps coming up into a stored answer. |
-| Refresh primers | daily, 03:00 | Checks stored answers against the project and rewrites the ones that are out of date. |
-| Maintain project documents | daily, 05:30 | Proposes updates to the project's architecture and structure documents when the code has moved on. |
+| Memory keeper | daily, 02:00 | Checks the project's memories against its code, its history and each other, and corrects, merges or archives what is out of date. Changes it isn't very sure of become proposals. |
+| Tidy up memories | Sundays, 04:00 | Merges memories that say the same thing, shortens long ones and archives those that add nothing. |
+| Tidy up workspace memories | Sundays, 04:00 | Tidies the memories that all projects of a workspace share: merges repeats, shortens long ones and archives those that add nothing. |
+| Write notes for the picture of memories | daily, 04:00 | Writes a short note on each memory, for the picture of the memories that didn't fit into the chat. |
+| Rate how important memories are | daily, 06:00 | Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all. |
+| Learn from corrections | daily, 05:00 | Looks for mistakes and corrections that came up on several days, and saves what to do better as a memory. |
+| Review what is known about you | daily, 03:00 | Checks what was noted about how you work and keeps what recurs as a memory. |
+| Update answers to repeated questions | daily, 03:00 | Collects questions that keep coming up, writes their answers from the project and updates the ones that are out of date. |
+| Suggest changes to project documents | daily, 05:30 | Suggests changes to the project's `ARCHITECTURE.md` and `STRUCTURE.md` when the code has moved on. |
 
-Times are in the computer's time zone. These are the tasks of a software project; the project's memory pack, a small package that says what is worth remembering and which tasks run, decides which ones it has. Every schedule except "Write primers" is a setting; an empty schedule switches a task off.
+Times are in the computer's time zone. These are the tasks of a software project; the project's memory pack, a small package that says what is worth remembering and which tasks run, decides which ones it has. Every schedule is a setting; an empty one switches the task off.
 
 **It shares memory between your computers.** When you have joined your computers into one group (your fleet), memories written on one appear on the others. They travel encrypted, and only your own computers hold the keys.
 
@@ -230,7 +229,7 @@ Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/history_budget_percentage`
 
-**Share for summaries of older history.** How much room the summaries of older history get, as a share of the window up to the point where context is reduced, 0.05 to 0.5.
+**Share of the context for summaries of older history.** How much room the summaries of older history get, as a share of the window up to the point where context is reduced, 0.05 to 0.5.
 
 Default: `0.15`. Set by: you, a workspace or a project. Level: Expert.
 
@@ -252,7 +251,7 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
-**Memories in a chat (tokens).** How much room memories get at the start of a chat, 500 to 1,000,000 tokens. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the share for summaries of older history ([`/history_budget_percentage`](#/history_budget_percentage)). The Simulator tab under Memories shows what fits.
+**Room for memories in a chat (tokens).** How much room memories get at the start of a chat, 500 to 1,000,000 tokens. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the share of the context for summaries of older history ([`/history_budget_percentage`](#/history_budget_percentage)). The Simulator tab under Memories shows what fits.
 
 Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 
@@ -296,7 +295,7 @@ Default: `365`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/git_commit_indexing/max_commits`
 
-**Searchable commits per project.** Commits kept per project, oldest evicted first, 100 to 20,000.
+**Most searchable commits per project.** Commits kept per project, oldest evicted first, 100 to 20,000.
 
 Default: `2000`. Set by: you, a workspace or a project. Level: Advanced.
 
@@ -316,7 +315,7 @@ Default: on. Set by: you or a project. Level: Simple.
 
 ### `/mural/enabled`
 
-**Show more memories as a picture.** Models that read images get a picture with short notes on the project memories that didn't fit into the chat as text.
+**Show models more memories as a picture.** Models that read images get a picture with short notes on the project memories that didn't fit into the chat as text.
 
 Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
@@ -362,13 +361,13 @@ Default: empty. Set by: you. Level: Simple.
 
 ### `/keep_subagents`
 
-**Keep the chats that write summaries.** Keep the side chats in which summaries were written, so that you can look at them, instead of deleting them when they are no longer needed.
+**Keep the chats in which summaries are written.** Keep the side chats in which summaries were written, so that you can look at them, instead of deleting them when they are no longer needed.
 
 Default: off. Set by: you. Level: Expert.
 
 ### `/clock_note`
 
-**Tell Fonsos and workers the time every.** How often they are told the time: "off", or a whole number of minutes or hours such as "30m" or "1h".
+**How often Fonsos and workers are told the time.** A whole number of minutes or hours such as "30m" or "1h", or "off" for never.
 
 Default: `"30m"`. Set by: you. Level: Simple.
 
@@ -446,7 +445,7 @@ Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding/provider`
 
-**Search by meaning uses.** Who makes search by meaning possible: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
+**Service for search by meaning.** Who makes search by meaning possible: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
 
 Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you. Level: Advanced.
 
@@ -542,7 +541,7 @@ Default: `1500`. Set by: you. Level: Expert.
 
 ### `/rerank/top_n`
 
-**Results that are sorted.** How many of a search's best results the hosted service gets at most, 1 to 20.
+**Most results that are sorted.** How many of a search's best results the hosted service gets at most, 1 to 20.
 
 Default: `20`. Set by: you. Level: Expert.
 
@@ -630,21 +629,21 @@ When Magic Context starts, it removes from your settings file the settings of an
 
 ### `/dreamer/tasks/classify-memories`
 
-**Rate memories.** Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.
+**Rate how important memories are.** Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.
 
 ### `/dreamer/tasks/classify-memories/schedule`
 
-**Rate memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
+**Rate how important memories are: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 6 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/compress-cues`
 
-**Write short notes for the picture of memories.** Writes the short notes that the picture shows.
+**Write notes for the picture of memories.** Writes a short note on each memory, for the picture of the memories that didn't fit into the chat.
 
 ### `/dreamer/tasks/compress-cues/schedule`
 
-**Write short notes for the picture of memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
+**Write notes for the picture of memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 4 * * *"`. Set by: you. Level: Advanced.
 
@@ -660,7 +659,7 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/curate-workspace`
 
-**Tidy up workspace memories.** The same tidy-up for the memories that all projects of a workspace share.
+**Tidy up workspace memories.** Tidies the memories that all projects of a workspace share: merges repeats, shortens long ones and archives those that add nothing.
 
 ### `/dreamer/tasks/curate-workspace/schedule`
 
@@ -670,7 +669,7 @@ Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/keeper`
 
-**Memory keeper.** Review eligible project memories against current evidence.
+**Memory keeper.** Checks the project's memories against its code, its history and each other, and corrects, merges or archives what is out of date. Changes it isn't very sure of become proposals.
 
 ### `/dreamer/tasks/keeper/projects`
 
@@ -696,21 +695,21 @@ Default: `"0 2 * * *"`. Set by: you. Level: Expert.
 
 ### `/dreamer/tasks/lift-workspace`
 
-**Share memories with the workspace.** Moves memories that hold for every project of the workspace to the workspace's memories.
+**Share memories with the workspace.** Moves memories that hold for every project of the workspace to the workspace's memories. It runs by itself, once for each project of a workspace. It has nothing to set, so the Settings screen doesn't show it.
 
 ### `/dreamer/tasks/lift-workspace/schedule`
 
-**Share memories with the workspace: schedule.** Has no effect: the task runs by itself, once for each project of a workspace.
+**Share memories with the workspace: schedule.** Has no effect: the task runs by itself, once for each project of a workspace. A file that has this key stays valid, and the Settings screen doesn't show it.
 
 Default: empty. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/maintain-docs`
 
-**Suggest changes to documents.** Suggests changes to the project's `ARCHITECTURE.md` and `STRUCTURE.md` when the code has moved on.
+**Suggest changes to project documents.** Suggests changes to the project's `ARCHITECTURE.md` and `STRUCTURE.md` when the code has moved on.
 
 ### `/dreamer/tasks/maintain-docs/schedule`
 
-**Suggest changes to documents: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
+**Suggest changes to project documents: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"30 5 * * *"`. Set by: you. Level: Advanced.
 
@@ -736,7 +735,7 @@ Default: `"0 5 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/refresh-primers`
 
-**Update answers to repeated questions.** Checks the stored answers to repeated questions against the project and rewrites the ones that are out of date.
+**Update answers to repeated questions.** Collects questions that keep coming up, writes their answers from the project and updates the ones that are out of date.
 
 ### `/dreamer/tasks/refresh-primers/schedule`
 
@@ -756,11 +755,11 @@ Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/verify`
 
-**Check memories against the project.** Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.
+**Check new and changed memories.** Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.
 
 ### `/dreamer/tasks/verify/schedule`
 
-**Check memories against the project: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
+**Check new and changed memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 

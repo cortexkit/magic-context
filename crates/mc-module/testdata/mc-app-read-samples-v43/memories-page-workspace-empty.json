@@ -1,0 +1,20 @@
+{
+  "name": "memories-page-workspace-empty",
+  "request": {
+    "method": "memories.page",
+    "params": {
+      "level": "workspace",
+      "owner": "unknown"
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "level": "workspace",
+      "memories": [],
+      "op": "memories.page",
+      "owner": "unknown",
+      "schema": 1
+    }
+  }
+}
