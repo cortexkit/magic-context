@@ -71,8 +71,12 @@ impl Fixture {
     }
 
     fn complete(&self) -> OldStream {
+        self.complete_with_policy(None)
+    }
+
+    fn complete_with_policy(&self, fleet: Option<&ProjectEligibility>) -> OldStream {
         for _ in 0..3 {
-            while !convert(&self.db, 1).unwrap().finished {}
+            while !convert_with_policy(&self.db, 1, fleet).unwrap().finished {}
             if let Some(old) = finish(&self.db).unwrap() {
                 return old;
             }
@@ -268,12 +272,91 @@ fn beta1_probe_a_confirmed_delete_erases_the_already_converted_body_before_retur
 }
 
 #[test]
-fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
+fn a_conversion_delete_reaches_a_peer_with_or_without_a_restart() {
+    use crate::{
+        memory_writes::person::{purge_approved, ReviewedDelete},
+        shared_changes::test_support::TransitionHub,
+    };
+
+    let policy: &ProjectEligibility = &|_, _| Ok(true);
+    for (page_committed, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+        let project_memory = || {
+            let f = Fixture::new();
+            f.settled(1, "old.first", "An invented memory on both computers.");
+            f.sql("UPDATE memories SET level = 'project', owner_id = 'p' WHERE id = 1; DELETE FROM replica_outbox;");
+            f
+        };
+        let mut f = project_memory();
+        f.settled(2, "old.second", "The unrelated next page.");
+        f.begin();
+        if page_committed {
+            while f.value::<i64>("SELECT count(*) FROM shared_rows WHERE id = 'old.first'") == 0 {
+                assert!(
+                    !convert_with_policy(&f.db, 1, Some(policy))
+                        .unwrap()
+                        .finished
+                );
+            }
+        }
+        f.db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
+            tx.commit().unwrap();
+        });
+        if restart {
+            let Fixture { db, _dir } = f;
+            drop(db);
+            let db = Arc::new(ContextDb::open(&_dir.path().join("mc.db")).unwrap());
+            f = Fixture { db, _dir };
+        }
+        assert!(f.db.with_connection(|conn| converting(conn)).unwrap());
+        assert_eq!(
+            f.value::<i64>("SELECT count(*) FROM memories WHERE id = 1"),
+            0
+        );
+        assert_eq!(
+            f.value::<i64>("SELECT count(*) FROM shared_changes WHERE global_id = 'old.first' AND change = 'delete'"),
+            i64::from(!page_committed),
+        );
+        if page_committed {
+            assert!(f.version("old.first").content().is_deleted());
+        } else {
+            assert_eq!(
+                f.value::<i64>("SELECT count(*) FROM shared_rows WHERE id = 'old.first'"),
+                0
+            );
+        }
+
+        let peer = project_memory();
+        peer.begin();
+        peer.complete_with_policy(Some(policy));
+        let mut hub = TransitionHub::new(1);
+        hub.join(peer.db.clone(), "peer".into());
+        hub.rest();
+        assert_eq!(
+            peer.value::<i64>("SELECT count(*) FROM memories WHERE id = 1"),
+            1
+        );
+
+        f.complete_with_policy(Some(policy));
+        assert!(f.version("old.first").content().is_deleted());
+        hub.join(f.db.clone(), "source".into());
+        hub.rest();
+        assert!(peer.version("old.first").content().is_deleted());
+        assert_eq!(
+            peer.value::<i64>("SELECT count(*) FROM memories WHERE id = 1"),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_delete_between_conversion_pages_overwrites_the_old_body_at_commit() {
     use crate::memory_writes::person::{purge_approved, ReviewedDelete};
     use std::fmt::Write as _;
 
     let f = Fixture::new();
-    let prefix = "Neither a conversion stop nor settling should keep this text.";
+    let prefix = "A confirmed delete should not leave this text during conversion.";
     let mut text = prefix.to_owned();
     let mut word = 42u64;
     // Force overflow pages. Reusing the SQLite cell for a tombstone can
@@ -292,12 +375,6 @@ fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
         assert!(!convert(&f.db, 1).unwrap().finished);
     }
     assert_eq!(f.value::<String>("SELECT id FROM shared_rows"), "old.first");
-    f.db.with_connection(|conn| {
-        let tx = conn.transaction().unwrap();
-        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
-        tx.commit().unwrap();
-    });
-    f.complete();
     assert!(matches!(
         f.version("old.first").content(),
         Content::Body { .. }
@@ -320,7 +397,11 @@ fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
         "the compressed body spans multiple pages"
     );
     markers.push(prefix.as_bytes());
-    SqliteStore::new(f.db.clone()).settle_local(200).unwrap();
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
+        tx.commit().unwrap();
+    });
     assert!(f.version("old.first").content().is_deleted());
     assert_erased(&f, &markers);
 }

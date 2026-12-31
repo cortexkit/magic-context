@@ -42,8 +42,25 @@ pub fn overwriting<T>(
 /// Replace the stored body in the same transaction that erases its table row.
 /// The caller enables secure deletion before removing the table row itself.
 pub fn erase(tx: &Connection, id: &str) -> rusqlite::Result<()> {
-    if change_over::started(tx)? && matches!(change_over::stage(tx)?, change_over::Stage::Done(_)) {
-        replace(tx, Version::deleted(id.to_owned()))?;
+    use change_over::Stage;
+
+    if !change_over::started(tx)? {
+        return Ok(());
+    }
+    let replace_now = match change_over::stage(tx)? {
+        Stage::Legacy => false,
+        Stage::Done(_) => true,
+        // An unconverted row still needs its delete note: the converter will
+        // make its tombstone when it reaches that id.
+        Stage::Converting => tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM shared_rows WHERE id = ?1
+                    AND (shared_rank IS NOT NULL OR private_rank IS NOT NULL))",
+            )?
+            .query_row([id], |r| r.get(0))?,
+    };
+    if replace_now {
+        overwriting(tx, || replace(tx, Version::deleted(id.to_owned())))?;
     }
     Ok(())
 }

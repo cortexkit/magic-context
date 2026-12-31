@@ -11,7 +11,7 @@ use crate::context_migrations::replica_schema::{
 
 mod body;
 mod settle;
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(test)]
 mod tests;
