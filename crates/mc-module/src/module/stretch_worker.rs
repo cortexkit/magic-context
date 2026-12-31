@@ -421,10 +421,12 @@ impl Worker {
                                 _ = live.changed() => return Event::Abandoned,
                                 outcome = stop_sessions.track(
                                     &owner, crate::stop_session::Kind::SuperSummary, None,
+                                    // Starting a task copies all of it, several times in a
+                                    // debug build, so the write itself goes onto the heap.
                                     async {
                                         match &app {
-                                            Some(app) => child::run(app.as_ref(), &db, &request, telemetry).await,
-                                            None => child::run(client.as_ref(), &db, &request, telemetry).await,
+                                            Some(app) => Box::pin(child::run(app.as_ref(), &db, &request, telemetry)).await,
+                                            None => Box::pin(child::run(client.as_ref(), &db, &request, telemetry)).await,
                                         }
                                     },
                                 ) => outcome,

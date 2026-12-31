@@ -704,7 +704,7 @@ jobs:
       # whole job in the middle of the build, with no message but exit code 143.
       - name: Add swap space for the build
         run: |
-          sudo fallocate -l 8G /swap-build
+          sudo fallocate -l 12G /swap-build
           sudo chmod 600 /swap-build
           sudo mkswap /swap-build
           sudo swapon /swap-build
@@ -720,6 +720,8 @@ jobs:
       - name: Test release features natively
         env:
           MC_REQUIRE_NATS_SERVER: "1"
+          # The debug info alone would push the build past memory and swap.
+          CARGO_PROFILE_CI_TEST_DEBUG: "0"
         run: bash scripts/ci/rust-mc-module-native-test.sh aarch64-unknown-linux-gnu
 
   rust-clippy:

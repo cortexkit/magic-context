@@ -426,11 +426,13 @@ mod tests {
         assert_eq!(count("SELECT count(*) FROM dream_schedules"), 0);
         assert!(module.inner.client.calls().is_empty());
 
-        std::fs::write(
-            config_path,
+        // The file's time decides whether it's read again, and two writes in a
+        // row can get the same one.
+        crate::config::test_support::rewrite_config(
+            &config_path,
             r#"{"dreamer":{"enabled":true,"tasks":{"curate":{"schedule":"0 5 * * *"}}}}"#,
-        )
-        .unwrap();
+            1,
+        );
         module.personal_dreamer_round(db, now).await;
         assert!(count("SELECT count(*) FROM dream_schedules") > 0);
         assert_eq!(

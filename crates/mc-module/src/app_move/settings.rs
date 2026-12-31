@@ -35,7 +35,7 @@ impl UserPaths {
         Self {
             shared: config.as_ref().map(|dir| dir.join("cortexkit")),
             opencode: config.as_ref().map(|dir| dir.join("opencode")),
-            pi: home.map(|dir| dir.join(".pi/agent")),
+            pi: home.map(|dir| dir.join(".pi").join("agent")),
         }
     }
 
