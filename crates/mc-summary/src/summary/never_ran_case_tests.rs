@@ -1146,3 +1146,77 @@ mod vault_wait {
         assert_eq!(named_send_run(&ended), None);
     }
 }
+
+/// Every answer that Model Runner recorded after a restore and after its undo
+/// (`testdata/broca-restore-outcomes-v1`), taken as the answer to a request of
+/// ours: none of them leads to the same work being sent a second time, and none
+/// counts as proof that nothing ran.
+#[tokio::test(start_paused = true)]
+async fn no_answer_recorded_after_a_restore_or_its_undo_sends_the_work_again() {
+    const OUTCOMES: &str = include_str!("../../testdata/broca-restore-outcomes-v1/outcomes.json");
+    let steps: serde_json::Map<String, serde_json::Value> = serde_json::from_str(OUTCOMES).unwrap();
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for row in steps
+        .values()
+        .flat_map(|chats| chats.as_object().unwrap().values())
+        .flat_map(|rows| rows.as_array().unwrap())
+        .filter(|row| row["caller"] == "owner")
+    {
+        let body: serde_json::Value = serde_json::from_str(row["body"].as_str().unwrap()).unwrap();
+        let refused = row["frame"] == "error";
+        let refusal = || {
+            let text = |member: &str| body[member].as_str().unwrap().to_owned();
+            let mut error = ClientError::refused(text("code"), text("message"));
+            error.detail = body.get("detail").cloned();
+            error
+        };
+        let client = || match (row["method"].as_str().unwrap(), refused) {
+            ("session.send", true) => {
+                let mut client = Client::new(vec![active()], vec![]);
+                client.refuse_first = Some(refusal());
+                Some(client)
+            }
+            ("run.result", true) => {
+                let mut client = Client::new(vec![active()], vec![]);
+                client.first_result_refusal = Some(refusal());
+                Some(client)
+            }
+            ("session.send" | "session.send_status" | "send.status", false) => {
+                let reply: SendReply = serde_json::from_value(body["result"].clone()).unwrap();
+                let run = reply.run_id.clone().unwrap_or_default();
+                Some(Client::new(
+                    vec![reply],
+                    vec![RunResult::new(run, states::COMPLETED)],
+                ))
+            }
+            ("run.result", false) => {
+                let result = serde_json::from_value(body["result"].clone()).unwrap();
+                Some(Client::new(vec![active()], vec![result]))
+            }
+            _ => None,
+        };
+        // The runner says so itself when a chat is being moved: nothing was taken.
+        let moving = body["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("session_"));
+        for kind in SEND_KINDS {
+            let Some(client) = client() else { break };
+            let (reply, observed) = recorded(&client, kind).await;
+            assert_eq!(client.sends.lock().unwrap().len(), 1, "{kind:?} {row}");
+            assert!(reply.is_err(), "{kind:?} {row}: {reply:?}");
+            assert!(moving || !observed.never_delivered, "{kind:?} {row}");
+        }
+        if client().is_some() {
+            let word = |member: &str| body.pointer(member).and_then(|word| word.as_str());
+            let end = word("/code").or(word("/result/state")).unwrap();
+            *seen
+                .entry(format!("{} {end}", row["method"].as_str().unwrap()))
+                .or_default() += 1;
+        }
+    }
+    let count = |answer: &str| seen.get(answer).copied().unwrap_or_default();
+    assert_eq!(count("session.send_status finished"), 26, "{seen:?}");
+    assert_eq!(count("session.send outcome_unknown"), 28, "{seen:?}");
+    assert_eq!(count("run.result interrupted"), 6, "{seen:?}");
+    assert_eq!(count("run.result unknown_run"), 28, "{seen:?}");
+}
