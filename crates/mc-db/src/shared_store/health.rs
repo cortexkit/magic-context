@@ -19,9 +19,8 @@ impl SqliteStore {
         after: Option<&str>,
         count: usize,
     ) -> Result<Option<String>, Unavailable> {
-        self.read(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            if !shared_changes::installed(&tx)? {
+        self.read(|tx| {
+            if !shared_changes::installed(tx)? {
                 return Ok(None);
             }
             let seek = seek("id", after);
@@ -37,7 +36,7 @@ impl SqliteStore {
                 let id: String = row.get(0)?;
                 let rank: [u8; 64] = row.get(1)?;
                 if ineligible.get(&id) != Some(&rank) {
-                    if self.eligible_pending(&tx, &mut body, &id)?.is_some() {
+                    if self.eligible_pending(tx, &mut body, &id)?.is_some() {
                         ineligible.remove(&id);
                     } else {
                         ineligible.insert(id.clone(), rank);
