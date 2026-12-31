@@ -337,8 +337,8 @@ pub fn own_app_setup_wait(
     .map(Option::flatten)
 }
 
-/// A report from one app cannot release another app's hold. Only a closed
-/// app needs no settings change, so a notice can release just that hold.
+/// A report from one app cannot release another app's hold. A notice opens
+/// a closed app; Setup can also release a hold for its model entries.
 /// An unscheduled task can still be started by hand instead of at a tick.
 pub fn rearm_own_app_waits(
     conn: &Connection,
@@ -349,7 +349,7 @@ pub fn rearm_own_app_waits(
     conn.execute(
         "UPDATE dream_schedules AS s SET next_due_at = ?3
           WHERE s.level = 'project' AND s.last_status = 'waiting'
-            AND s.next_due_at IS NULL AND trim(s.schedule) <> ''
+            AND (s.next_due_at IS NULL OR s.next_due_at > ?3) AND trim(s.schedule) <> ''
             AND (SELECT CASE WHEN ?2 OR json_extract(r.batches_json, '$[#-1].code') = 'app_closed'
                              THEN json_extract(r.batches_json, '$[#-1].own_app_setup') END
                    FROM dream_task_runs r
@@ -366,7 +366,7 @@ pub fn rearm_settings_waits(conn: &Connection, now: i64) -> rusqlite::Result<usi
     conn.execute(
         "UPDATE dream_schedules AS s SET next_due_at = ?1
           WHERE s.level = 'project' AND s.last_status = 'waiting'
-            AND s.next_due_at IS NULL AND trim(s.schedule) <> ''
+            AND (s.next_due_at IS NULL OR s.next_due_at > ?1) AND trim(s.schedule) <> ''
             AND (SELECT json_extract(r.batches_json, '$[#-1].own_app_setup') IS NOT NULL
                         AND json_extract(r.batches_json, '$[#-1].code') IS NOT 'app_closed'
                    FROM dream_task_runs r

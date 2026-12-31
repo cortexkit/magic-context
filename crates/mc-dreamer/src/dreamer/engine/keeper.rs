@@ -531,6 +531,7 @@ impl Engine {
                 wait,
                 usage,
                 pre_admission_no_model,
+                ..
             }) => {
                 end.pre_admission_route_wait = pre_admission_no_model;
                 let placement_hold = wait.is_placement_changed();

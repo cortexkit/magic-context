@@ -20,6 +20,7 @@ fn task_error_placement(error: &TaskError) -> AccountWait {
         wait,
         usage,
         pre_admission_no_model,
+        ..
     } = error
     else {
         panic!("expected TaskError::AccountWait, got {error:?}");

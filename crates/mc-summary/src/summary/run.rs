@@ -540,6 +540,20 @@ async fn run_inner<C: RunnerClient + Router>(
             match tokio::time::timeout_at(deadline, client.select(select.clone())).await {
                 Ok(Ok(answer)) if tokio::time::Instant::now() < deadline => answer,
                 Ok(Ok(_)) | Err(_) => break,
+                Ok(Err(error)) if error.code == "tried_out" && app.is_some() => {
+                    let wait = AccountWait::own_app_selection(
+                        app.expect("a refusal from the app"),
+                        &error,
+                        SendKind::TurnOne,
+                    )
+                    .expect("an exhausted app holds the work")
+                    .after_app_exhaustion(app_account_wait);
+                    return Err(match paid_failure {
+                        Some(error) => SummaryError::PaidThenWait { error, wait },
+                        None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                        None => SummaryError::AccountWait(wait),
+                    });
+                }
                 Ok(Err(_)) if app_account_wait.is_some() => break,
                 Ok(Err(error)) if spend_limit.is_some() && paid_failure.is_none() => {
                     // Routing's own time for the other routes only moves the
@@ -684,14 +698,14 @@ async fn run_inner<C: RunnerClient + Router>(
                 if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
             {
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
-                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                app_account_wait = Some(wait.earliest_app_retry(app_account_wait));
                 continue;
             }
             Err(Failure::PaidThenWait { error, wait })
                 if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
             {
                 reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
-                app_account_wait = Some(wait.or_sooner(app_account_wait));
+                app_account_wait = Some(wait.earliest_app_retry(app_account_wait));
                 paid_failure = Some(error);
                 continue;
             }
@@ -735,6 +749,22 @@ async fn run_inner<C: RunnerClient + Router>(
                     Some(error) => SummaryError::PaidThenWait { error, wait },
                     None => SummaryError::AccountWait(wait),
                 });
+            }
+            Err(Failure::NeverRan(wait) | Failure::AccountWait(wait))
+                if wait.code == "tried_out" && wait.own_app_lasting() =>
+            {
+                let wait = wait.after_app_exhaustion(app_account_wait);
+                return Err(match paid_failure {
+                    Some(error) => SummaryError::PaidThenWait { error, wait },
+                    None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                    None => SummaryError::AccountWait(wait),
+                });
+            }
+            Err(Failure::PaidThenWait { error, wait })
+                if wait.code == "tried_out" && wait.own_app_lasting() =>
+            {
+                let wait = wait.after_app_exhaustion(app_account_wait);
+                return Err(SummaryError::PaidThenWait { error, wait });
             }
             Err(Failure::AccountWait(wait)) => (wait, None),
             Err(Failure::NeverRan(wait)) if wait.is_placement_changed() => {

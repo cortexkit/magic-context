@@ -1,6 +1,23 @@
 use super::*;
 use crate::store::PersonalNightlyChat;
 
+fn report_damaged_scope(chat: &SessionRef) {
+    use std::{collections::HashSet, sync::LazyLock};
+
+    static REPORTED: LazyLock<Mutex<HashSet<SessionRef>>> = LazyLock::new(Mutex::default);
+    let first = REPORTED
+        .lock()
+        .expect("damaged scope reports")
+        .insert(chat.clone());
+    if first {
+        tracing::warn!(
+            harness = %chat.harness,
+            session = %chat.session,
+            "ck-mc: nightly work treats a chat with unreadable saved scope as personal"
+        );
+    }
+}
+
 impl<C: RunnerClient + Router> Module<C> {
     pub(super) fn protect_dreamer_chat_sources(&self, engine: &crate::dreamer::engine::Engine) {
         engine.set_chat_exclusions(Self::chat_source_reader(&self.inner, false));
@@ -89,19 +106,29 @@ impl<C: RunnerClient + Router> Module<C> {
             Some(store) => store.personal_nightly_chats().ok()?,
             None => HashMap::new(),
         };
+        for (chat, scope) in &chats {
+            if matches!(scope, PersonalNightlyChat::Damaged) {
+                report_damaged_scope(chat);
+            }
+        }
         let projects = inner.session_projects.lock().expect("session projects");
         let activity = inner.personal_activity.lock().expect("personal activity");
         for (chat, personal) in &setups {
+            let saved_at = match chats.get(chat) {
+                Some(PersonalNightlyChat::Damaged) => continue,
+                Some(PersonalNightlyChat::Identified { at, .. }) => *at,
+                None => 0,
+            };
             if *personal {
                 let project = projects.get(chat);
                 let at = activity
                     .get(chat)
                     .copied()
                     .unwrap_or_default()
-                    .max(chats.get(chat).map_or(0, |saved| saved.at));
+                    .max(saved_at);
                 chats.insert(
                     chat.clone(),
-                    PersonalNightlyChat {
+                    PersonalNightlyChat::Identified {
                         project: project.map(|project| project.id.clone()),
                         folder: project.map(|project| project.root.clone()),
                         at,
@@ -125,7 +152,10 @@ impl<C: RunnerClient + Router> Module<C> {
         let Some(chats) = self.personal_nightly_chats().await else {
             return;
         };
-        let projects = self.nightly_personal_projects(now).await;
+        let Some(projects) = self.nightly_personal_projects_from(&chats, now) else {
+            return;
+        };
+        let cutoff = now.saturating_sub(crate::dreamer::engine::RECENT_CHAT_MS);
         let mut candidates: HashMap<String, (i64, SessionRef, String)> = HashMap::new();
         let allowed = |chat: &SessionRef| {
             self.inner
@@ -134,7 +164,12 @@ impl<C: RunnerClient + Router> Module<C> {
                 .available()
         };
         for (chat, scope) in chats {
-            let (Some(project), Some(folder)) = (scope.project, scope.folder) else {
+            let PersonalNightlyChat::Identified {
+                project: Some(project),
+                folder: Some(folder),
+                at,
+            } = scope
+            else {
                 continue;
             };
             if !allowed(&chat)
@@ -147,7 +182,11 @@ impl<C: RunnerClient + Router> Module<C> {
             let at = db.with_connection(|conn| conn.query_row(
                 "SELECT coalesce(max(updated_at),0) FROM session_projects WHERE project_path = ?1 AND harness = ?2 AND session_id = ?3",
                 rusqlite::params![project, chat.harness, chat.session], |row| row.get::<_, i64>(0),
-            )).map_or(scope.at, |at| at.max(scope.at));
+            )).map_or(at, |recorded| recorded.max(at));
+            // An idle personal project stays out of the managed round too.
+            if at < cutoff {
+                continue;
+            }
             if candidates.get(&project).is_none_or(|(last, prior, _)| {
                 (at, &chat.harness, &chat.session) > (*last, &prior.harness, &prior.session)
             }) {
@@ -253,6 +292,80 @@ mod tests {
                     rusqlite::params![id, project_id, text, crate::memory_writes::normalized_hash(&text)]).unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    async fn nightly_app_work_requires_a_chat_used_in_the_last_fourteen_days() {
+        use mc_ports::own_app::test_support::Owner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let now = now_ms();
+        let cutoff = now - crate::dreamer::engine::RECENT_CHAT_MS;
+        seed_nightly_chats(dir.path(), &db, &store, now);
+        let owner = Owner::new(|method, _| {
+            assert_eq!(method, "personal.task_model");
+            Ok(
+                serde_json::json!({"result":{"none":{"code":"cost_unknown","message":"no price","retryable":false}}}),
+            )
+        });
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"dreamer":{"enabled":true,"tasks":{"curate":{"schedule":"0 5 * * *"}}}}"#,
+        )
+        .unwrap();
+        let module = Module::new(
+            owner,
+            Config::Files(crate::config::Loader::with_user_path(config_path)),
+            Some(db),
+            Some(store),
+        );
+        let db = module.inner.db.as_ref().unwrap();
+        assert_eq!(
+            module.nightly_personal_projects(now).await.unwrap().len(),
+            1
+        );
+        Box::pin(module.personal_dreamer_round(db, now)).await;
+        db.with_connection(|conn| {
+            conn.execute("UPDATE session_projects SET updated_at=?1", [cutoff - 1])
+                .unwrap();
+            // Only curate is due once both chats have gone idle.
+            assert_eq!(
+                conn.execute(
+                    "UPDATE dream_schedules SET next_due_at=?1 WHERE task='swe:curate'",
+                    [now],
+                )
+                .unwrap(),
+                1
+            );
+        });
+        let engine = module.inner.app_dreamer.as_ref().unwrap();
+        let round = || async {
+            Box::pin(module.personal_dreamer_round(db, now)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !engine.is_idle_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            module.inner.client.calls().len()
+        };
+        assert_eq!(
+            round().await,
+            0,
+            "an idle project asked the app for a model"
+        );
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE session_projects SET updated_at=?1 WHERE session_id='newest'",
+                [cutoff],
+            )
+            .unwrap();
+        });
+        assert_eq!(round().await, 1, "a chat at the cutoff must still qualify");
     }
 
     #[tokio::test]
@@ -438,6 +551,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_chosen_in_the_settings_starts_the_held_nightly_task_again() {
+        Box::pin(rearm_nightly_hold("cost_unknown", &[], Wake::Settings)).await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_app_models_wait_for_routing_change() {
+        Box::pin(rearm_nightly_hold("tried_out", &[], Wake::Settings)).await;
+    }
+
+    #[tokio::test]
+    async fn the_owning_apps_setup_releases_exhaustion_without_erasing_the_paid_failure() {
+        Box::pin(rearm_nightly_hold("tried_out", &["paid"], Wake::AppSetup)).await;
+    }
+
+    #[tokio::test]
+    async fn exhaustion_keeps_the_app_retry_timer_but_can_wake_earlier() {
+        for wake in [Wake::AppSetup, Wake::Settings] {
+            Box::pin(rearm_nightly_hold("tried_out", &["paid", "timed"], wake)).await;
+        }
+    }
+
+    enum Wake {
+        Settings,
+        AppSetup,
+    }
+
+    async fn rearm_nightly_hold(code: &'static str, prior: &'static [&'static str], wake: Wake) {
         use mc_ports::own_app::test_support::Owner;
         use serde_json::json;
 
@@ -446,11 +585,36 @@ mod tests {
         let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
         let now = now_ms();
         seed_nightly_chats(dir.path(), &db, &store, now);
-        let owner = Owner::new(|method, _| {
-            assert_eq!(method, "personal.task_model");
-            Ok(
-                json!({"result":{"none":{"code":"cost_unknown","message":"no price","retryable":false}}}),
-            )
+        let mut sign_in = String::new();
+        let owner = Owner::new(move |method, params| {
+            Ok(match method {
+                "personal.task_model" => {
+                    let tried = params["tried"].as_array().unwrap().len();
+                    match prior.get(tried) {
+                        Some(entry) => {
+                            json!({"result":{"choice":{"provider":"test","model":"model",
+                            "sign_in":entry,"context":400_000,"output":4_000,"source":"configured"}}})
+                        }
+                        None => {
+                            json!({"result":{"none":{"code":code,"message":"no model","retryable":false}}})
+                        }
+                    }
+                }
+                "personal.task_run" => {
+                    sign_in = params["entry"]["sign_in"].as_str().unwrap().to_owned();
+                    json!({"result":{"task_id":params["task_id"],"state":"running"}})
+                }
+                "personal.task_result" if sign_in == "paid" => {
+                    json!({"result":{"task_id":params["task_id"],"state":"done","text":"not a curate list",
+                        "cut":false,"usage":{"input":123,"output":4}}})
+                }
+                "personal.task_result" if sign_in == "timed" => {
+                    json!({"result":{"task_id":params["task_id"],"state":"failed","started":"no",
+                        "code":"limit","message":"retry after the quota resets","retry_after_ms":90_000}})
+                }
+                "personal.task_end" => json!({"result":{"ended":true}}),
+                other => panic!("unexpected call {other}"),
+            })
         });
         let config_path = dir.path().join("config.json");
         std::fs::write(
@@ -477,7 +641,7 @@ mod tests {
             })
         };
         let round = || async {
-            module.personal_dreamer_round(db, now_ms()).await;
+            Box::pin(module.personal_dreamer_round(db, now_ms())).await;
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !engine.is_idle_for_tests() {
                     tokio::task::yield_now().await;
@@ -485,7 +649,13 @@ mod tests {
             })
             .await
             .unwrap();
-            module.inner.client.calls().len()
+            module
+                .inner
+                .client
+                .calls()
+                .iter()
+                .filter(|(method, _)| method == "personal.task_model")
+                .count()
         };
         round().await;
         db.with_connection(|conn| {
@@ -495,18 +665,53 @@ mod tests {
             )
             .unwrap()
         });
-        assert_eq!(round().await, 1);
-        assert_eq!(next_due(), None);
-        assert_eq!(round().await, 1);
+        let selects = prior.len() + 1;
+        assert_eq!(round().await, selects);
+        let due = next_due();
+        let (status, error, input): (String, String, i64) = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT s.last_status, s.last_error, r.input_tokens FROM dream_schedules s
+                 JOIN dream_task_runs r ON r.owner_id=s.owner_id AND r.task=s.task
+                 WHERE s.task='swe:curate' ORDER BY r.id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        });
+        assert_eq!(status, "waiting");
+        if prior.contains(&"timed") {
+            assert!(error.starts_with("limit:"), "{error}");
+            assert!((now_ms()..=now_ms() + 90_000).contains(&due.unwrap()));
+        } else {
+            assert!(error.starts_with(code), "{error}");
+            assert_eq!(due, None);
+        }
+        if prior.contains(&"paid") {
+            assert!(
+                error.contains("curate list missing complete root element"),
+                "{error}"
+            );
+            assert_eq!(input, 123);
+        }
+        assert_eq!(round().await, selects);
 
-        module.routing_changed(now_ms());
+        match wake {
+            Wake::Settings => module.routing_changed(now_ms()),
+            Wake::AppSetup => {
+                engine.app_activity(db, "pi", true, now_ms());
+                engine.app_activity(db, "opencode2", false, now_ms());
+                assert_eq!(next_due(), due);
+                engine.app_activity(db, "opencode2", true, now_ms());
+            }
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while next_due().is_none() {
+            while next_due() == due {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(round().await, 2);
+        assert_eq!(round().await, 2 * selects);
+        assert_eq!(round().await, 2 * selects);
     }
 }

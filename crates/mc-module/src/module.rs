@@ -184,7 +184,6 @@ struct Inner<C> {
     agent_data: crate::agent_data::Service,
     /// Each session's project, from its Setup route's scope.
     session_projects: Arc<Mutex<HashMap<SessionRef, crate::route::Project>>>,
-    saved_personal_projects: tokio::sync::OnceCell<HashMap<SessionRef, String>>,
     project_checks: Arc<crate::personal::projects::Checks>,
     /// Projects with recent activity: folder and the last Setup or notice
     /// time, keyed by project id. Upkeep runs for these.
@@ -718,7 +717,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 stop_sessions: Arc::default(),
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
-                saved_personal_projects: tokio::sync::OnceCell::new(),
                 project_checks: Default::default(),
                 active_projects: Mutex::new(HashMap::new()),
                 upkeep_wake: upkeep::WakeProjects::default(),

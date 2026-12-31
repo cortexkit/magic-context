@@ -1347,6 +1347,7 @@ async fn a_hold_of_all_models_makes_a_nightly_fallback_wait_after_a_paid_failure
             wait,
             usage: Some(usage),
             pre_admission_no_model: false,
+            prior_failure: None,
         } = error
         else {
             panic!("expected a nightly wait carrying the first route's usage, got {error:?}");
@@ -1737,6 +1738,7 @@ async fn a_paid_failure_does_not_hide_the_limit_when_nightly_selects_run_out() {
         wait,
         usage: Some(usage),
         pre_admission_no_model: false,
+        prior_failure: None,
     } = error
     else {
         panic!("expected a spending hold with the first route's usage, got {error:?}");

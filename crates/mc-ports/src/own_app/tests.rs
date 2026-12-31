@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use super::{test_support::Owner, *};
+use crate::client::OUTCOME_UNKNOWN;
 use cortexkit_role_llm_runner::run::{states, Finish};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/own-tasks-v1");
@@ -159,7 +160,7 @@ fn recorded_failures_and_refusals_keep_their_meanings() {
         ("overloaded", NEVER_STARTED),
         ("timed_out", FAILED_CLASS),
         ("app_closed", NEVER_STARTED),
-        ("interrupted", FAILED_CLASS),
+        ("interrupted", OUTCOME_UNKNOWN),
         ("ended", "cancelled"),
         ("failed", FAILED_CLASS),
         ("chat_deleted", FAILED_CLASS),
@@ -169,8 +170,14 @@ fn recorded_failures_and_refusals_keep_their_meanings() {
     for (row, (code, class)) in cases.as_array().unwrap().iter().zip(expected) {
         let result = wire::answer::<TaskReply>(wire::RESULT, row["reply"].clone())
             .unwrap()
-            .result()
-            .unwrap();
+            .result();
+        if class == OUTCOME_UNKNOWN {
+            let error = result.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some(OUTCOME_UNKNOWN));
+            assert!(error.outcome_unknown);
+            continue;
+        }
+        let result = result.unwrap();
         if code == "ended" {
             assert_eq!(result.state, class);
         } else {

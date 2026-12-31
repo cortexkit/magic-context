@@ -2178,12 +2178,10 @@ impl Engine {
             "waiting" => {
                 let reason = end.error.clone().unwrap_or_default();
                 let last = end.batches.last();
-                if last.is_some_and(|batch| batch["own_app_setup"].is_string()) {
-                    Settled::OwnAppHold { reason }
-                } else if let Some(until) =
-                    last.and_then(|batch| batch["own_app_wait_until"].as_i64())
-                {
+                if let Some(until) = last.and_then(|batch| batch["own_app_wait_until"].as_i64()) {
                     Settled::OwnAppWait { until, reason }
+                } else if last.is_some_and(|batch| batch["own_app_setup"].is_string()) {
+                    Settled::OwnAppHold { reason }
                 } else {
                     Settled::Waiting {
                         until: end
@@ -3312,6 +3310,7 @@ impl Engine {
                 Err(TaskError::AccountWait {
                     wait,
                     usage,
+                    prior_failure,
                     pre_admission_no_model,
                 }) => {
                     end.pre_admission_route_wait = pre_admission_no_model;
@@ -3337,6 +3336,10 @@ impl Engine {
                             _ => wait.code.clone(),
                         }
                     });
+                    if let (Some(error), Some(prior)) = (&mut end.error, prior_failure) {
+                        use std::fmt::Write as _;
+                        let _ = write!(error, "; earlier attempt failed: {prior}");
+                    }
                     let (input, output) = record_usage(end, usage.as_deref());
                     let wait_until = if placement_hold {
                         crate::summary::placement::next_schedule_wait_ms(
@@ -3356,7 +3359,9 @@ impl Engine {
                             batch["own_app_setup"] = json!(app);
                         }
                     }
-                    if wait.own_app_unavailable() {
+                    if wait.own_app_unavailable()
+                        || (wait.own_app_setup().is_some() && !wait.own_app_lasting())
+                    {
                         if let Some(batch) = end.batches.last_mut() {
                             batch["own_app_wait_until"] = json!(wait.until_ms);
                         }

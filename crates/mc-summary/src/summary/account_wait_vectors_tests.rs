@@ -255,3 +255,30 @@ fn account_wait_vectors_account_move_errors_wait_by_the_contract_members() {
         assert_eq!(wait(name, NOW), wait("before", NOW), "{name}");
     }
 }
+#[test]
+fn exhausted_app_entries_keep_the_earliest_reported_timer() {
+    let wait = |code, seconds| {
+        AccountWait::own_app_wait(
+            "pi",
+            code,
+            "fixture refusal",
+            seconds,
+            SendKind::Dream,
+            1_000,
+        )
+        .unwrap()
+    };
+
+    let first = wait("limit", Some(90.0));
+    let second = wait("sign_in", Some(180.0));
+    let retry = second.earliest_app_retry(Some(first));
+    let exhausted = wait("tried_out", None).after_app_exhaustion(Some(retry));
+    assert_eq!(exhausted.code, "limit");
+    assert_eq!(exhausted.until_ms, 91_000);
+    assert_eq!(exhausted.own_app_setup(), Some("pi"));
+    assert_eq!(exhausted.own_app_notice(), None);
+
+    let exhausted = wait("tried_out", None).after_app_exhaustion(Some(wait("limit", None)));
+    assert_eq!(exhausted.code, "tried_out");
+    assert!(exhausted.own_app_lasting());
+}

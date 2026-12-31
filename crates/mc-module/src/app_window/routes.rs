@@ -415,7 +415,12 @@ impl Handler {
                 let personal = self
                     .module
                     .nightly_personal_projects(crate::summary::account_wait::now_ms())
-                    .await;
+                    .await
+                    .ok_or_else(|| Refusal::new(
+                        "unavailable",
+                        "Magic Context could not read which app owns the project's chats. Try again shortly.",
+                        None,
+                    ))?;
                 if let Some(project) = route.project.filter(|project| personal.contains(project)) {
                     let on = self
                         .module

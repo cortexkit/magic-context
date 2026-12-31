@@ -181,10 +181,12 @@ impl TaskReply {
 /// Why a run ended without a usable reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskError {
-    /// Routing or the runner named a time to ask again. Not a failure.
+    /// Routing or the runner said to wait. The refusal itself is not a failure.
     AccountWait {
         wait: AccountWait,
         usage: Option<Box<StepUsage>>,
+        /// A model failed before the app ran out of entries to try.
+        prior_failure: Option<Box<str>>,
         /// The first unpinned route selection found no available model.
         pre_admission_no_model: bool,
     },
@@ -214,6 +216,7 @@ impl TaskError {
         Self::AccountWait {
             wait,
             usage,
+            prior_failure: None,
             pre_admission_no_model: false,
         }
     }
@@ -504,12 +507,20 @@ async fn run_inner<C: RunnerClient + Router>(
                     if app.is_some() && error.code == "chat_deleted" {
                         return Err(TaskError::Cancelled(total));
                     }
+                    let mut app_selection_wait = app.and_then(|app| {
+                        AccountWait::own_app_selection(app, &error, SendKind::Dream)
+                    });
+                    if let Some(wait) = app_selection_wait.take_if(|wait| wait.code == "tried_out")
+                    {
+                        return Err(TaskError::AccountWait {
+                            wait: wait.after_app_exhaustion(app_account_wait),
+                            usage: total.map(Box::new),
+                            prior_failure: paid_failure.map(String::into_boxed_str),
+                            pre_admission_no_model: false,
+                        });
+                    }
                     if paid_failure.is_none() {
-                        if let Some(wait) = app_account_wait.take().or_else(|| {
-                            app.and_then(|app| {
-                                AccountWait::own_app_selection(app, &error, SendKind::Dream)
-                            })
-                        }) {
+                        if let Some(wait) = app_account_wait.take().or(app_selection_wait) {
                             return Err(TaskError::account_wait(wait, total.map(Box::new)));
                         }
                     }
@@ -538,6 +549,7 @@ async fn run_inner<C: RunnerClient + Router>(
                             return Err(TaskError::AccountWait {
                                 wait,
                                 usage: total.map(Box::new),
+                                prior_failure: None,
                                 pre_admission_no_model,
                             });
                         }
@@ -1418,6 +1430,24 @@ async fn run_inner<C: RunnerClient + Router>(
                         }
                     }
                 }
+                Err(SummaryError::PaidThenWait { error, wait })
+                    if wait.code == "tried_out" && wait.own_app_lasting() =>
+                {
+                    client.child_done(&child).await;
+                    report(Outcome::Failed, &reports).await;
+                    return Err(TaskError::AccountWait {
+                        wait: wait.after_app_exhaustion(app_account_wait),
+                        usage: batch_usage(usage).map(Box::new),
+                        prior_failure: Some(error.into_boxed_str()),
+                        pre_admission_no_model: false,
+                    });
+                }
+                Err(SummaryError::PaidThenWait { error, wait })
+                    if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") =>
+                {
+                    paid_failure = Some(error);
+                    break Err(AttemptError::Wait(wait));
+                }
                 Err(
                     SummaryError::AccountWait(wait)
                     | SummaryError::NeverRan(wait)
@@ -1522,6 +1552,14 @@ async fn run_inner<C: RunnerClient + Router>(
                 if app.is_some() && wait.code == "chat_deleted" {
                     return Err(TaskError::Cancelled(total));
                 }
+                if wait.code == "tried_out" && wait.own_app_lasting() {
+                    return Err(TaskError::AccountWait {
+                        wait: wait.after_app_exhaustion(app_account_wait),
+                        usage: total.map(Box::new),
+                        prior_failure: paid_failure.map(String::into_boxed_str),
+                        pre_admission_no_model: false,
+                    });
+                }
                 if app.is_some() && wait.code == "model_unavailable_now" {
                     if fresh_app_selections >= 3 {
                         return Err(TaskError::account_wait(wait, total.map(Box::new)));
@@ -1532,7 +1570,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 if app.is_some() && matches!(wait.code.as_str(), "limit" | "sign_in") {
                     reselect.exclude(mc_ports::own_app::exclusion_key(&answer));
-                    app_account_wait = Some(wait.or_sooner(app_account_wait));
+                    app_account_wait = Some(wait.earliest_app_retry(app_account_wait));
                     continue;
                 }
                 // A spend limit on an earlier model does not permit a new

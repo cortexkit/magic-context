@@ -199,14 +199,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let Some((db, engine)) = self.inner.db.as_ref().zip(self.inner.app_dreamer.as_ref()) else {
             return Err(crate::user_commands::owner::unavailable_error());
         };
-        let scope = self
+        let Some(crate::store::PersonalNightlyChat::Identified {
+            project: Some(scoped_project),
+            folder: Some(folder),
+            ..
+        }) = self
             .personal_nightly_chats()
             .await
             .and_then(|mut chats| chats.remove(chat))
-            .filter(|scope| scope.project.as_deref() == Some(project))
-            .ok_or_else(crate::personal::setup_required)?;
-        let folder = scope.folder.ok_or_else(crate::personal::setup_required)?;
-        if engine.app_chat_deleted(db, chat) {
+        else {
+            return Err(crate::personal::setup_required());
+        };
+        if scoped_project != project || engine.app_chat_deleted(db, chat) {
             return Err(crate::personal::setup_required());
         }
         let profile = self
@@ -431,6 +435,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let personal = self
                     .nightly_personal_projects(now_ms())
                     .await
+                    .ok_or_else(|| subc_protocol::ErrorBody::new(
+                        "unavailable",
+                        "Magic Context could not read which app owns the project's chats. Try again shortly.",
+                    ))?
                     .contains(project_id);
                 if !crate::personal::way(personal, crate::personal::Work::Nightly).agents() {
                     return Err(subc_protocol::ErrorBody::new(

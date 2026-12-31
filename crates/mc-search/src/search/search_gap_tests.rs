@@ -37,6 +37,43 @@ fn gap(first: u64, through: u64, reason: Reason) -> Gap {
 }
 
 #[tokio::test]
+async fn disconnect_leaves_a_sealed_gap_for_the_next_setup() {
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::new(4);
+    seal(&f, 1, 2, "missing");
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    worker.idle(&f.key).await.unwrap();
+    let skipped = (4, vec![gap(1, 2, Reason::Missing)], vec![3, 4]);
+    assert_eq!(index_state(&f), skipped);
+    let reads = f.client.reads.load(Ordering::SeqCst);
+
+    f.client.restore_sealed_parts();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.client.pause.lock().unwrap() = Some(release.clone());
+    let open = Arc::new(AtomicBool::new(true));
+    let connected = open.clone();
+    let admit: Arc<Admit> = Arc::new(move || connected.load(Ordering::SeqCst));
+    worker.mark_when(&f.key, f.client.mark(None), true, admit.clone());
+    tokio::time::timeout(Duration::from_secs(5), f.client.started.notified())
+        .await
+        .expect("the indexer reached the gap read");
+    open.store(false, Ordering::SeqCst);
+    release.add_permits(2);
+    worker.idle(&f.key).await.unwrap();
+    assert_eq!(f.client.reads.load(Ordering::SeqCst), reads + 1);
+    assert_eq!(index_state(&f), skipped);
+
+    *f.client.pause.lock().unwrap() = None;
+    open.store(true, Ordering::SeqCst);
+    worker.mark_when(&f.key, f.client.mark(None), true, admit);
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(4);
+    assert!(index_state(&f).1.is_empty());
+}
+
+#[tokio::test]
 async fn each_lasting_reason_skips_a_part_and_indexes_the_next_one() {
     for (code, reason) in [
         ("missing", Reason::Missing),
@@ -409,8 +446,13 @@ async fn a_restored_page_cannot_supply_an_entry_beyond_the_recorded_range() {
     let f = Fixture::new(5);
     let range = gap(2, 3, Reason::Missing);
     let limits = f.client.mark(None).limits;
-    let page = read_gap_page(f.client.as_ref(), &f.key, limits, range, 2)
+    let reader = BatchReader {
+        client: f.client.as_ref(),
+        admit: None,
+    };
+    let page = read_gap_page(&reader, &f.key, limits, range, 2)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
         page.iter().map(|entry| entry.ordinal).collect::<Vec<_>>(),
@@ -418,8 +460,9 @@ async fn a_restored_page_cannot_supply_an_entry_beyond_the_recorded_range() {
     );
     // Even when the read's limit would allow a third row, a contiguous page
     // ending at 4 must not be handed to the writer for repair of 2 through 3.
-    assert!(read_gap_page(f.client.as_ref(), &f.key, limits, range, 3)
+    assert!(read_gap_page(&reader, &f.key, limits, range, 3)
         .await
+        .unwrap()
         .is_none());
     assert_eq!(
         f.client.read_ranges.lock().unwrap().as_slice(),

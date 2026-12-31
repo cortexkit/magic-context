@@ -64,10 +64,13 @@ pub struct SetupScope {
     pub agent_id: Option<String>,
 }
 
-pub(crate) struct PersonalNightlyChat {
-    pub(crate) project: Option<String>,
-    pub(crate) folder: Option<String>,
-    pub(crate) at: i64,
+pub(crate) enum PersonalNightlyChat {
+    Identified {
+        project: Option<String>,
+        folder: Option<String>,
+        at: i64,
+    },
+    Damaged,
 }
 
 /// What a session keeps across a restart.
@@ -1372,71 +1375,61 @@ impl Store {
         Ok(ids)
     }
 
-    /// Read personal Setup scopes for nightly admission without holding up
-    /// chat saves on the serving connection.
-    pub(crate) fn personal_project_scopes(
-        &self,
-    ) -> rusqlite::Result<std::collections::HashMap<SessionRef, String>> {
-        let conn =
-            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut query = conn.prepare(
-            "SELECT harness, session FROM sessions WHERE runner = ?1 AND
-             CASE WHEN json_valid(state) THEN json_type(state, '$.chat_scope.personal') = 'true' ELSE 0 END",
-        )?;
-        let mut projects = std::collections::HashMap::new();
-        let owner = crate::route::PERSONAL_OWNER;
-        for key in query.query_map([owner], |row| {
-            Ok(SessionRef::new(
-                owner,
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-            ))
-        })? {
-            let key = key?;
-            let Ok(Some(state)) = saved_state::read(&conn, &key) else {
-                continue;
-            };
-            if let Some(project) = state
-                .chat_scope
-                .filter(|scope| scope.personal)
-                .and_then(|scope| scope.project_id)
-            {
-                projects.insert(key, project);
-            }
-        }
-        Ok(projects)
-    }
-
     /// Include personal chats without a project: their observations are
-    /// still private. An unreadable row prevents a privacy-sensitive round
-    /// from treating a missing chat as managed.
+    /// still private. Only a store read failure stops the entire scan.
     pub(crate) fn personal_nightly_chats(
         &self,
     ) -> rusqlite::Result<std::collections::HashMap<SessionRef, PersonalNightlyChat>> {
+        use rusqlite::types::ValueRef;
+
+        #[derive(Deserialize)]
+        struct SavedScope {
+            chat_scope: Option<crate::route::ChatScope>,
+            setup_scope: Option<SetupScope>,
+        }
+
         let conn =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut query = conn.prepare(
-            "SELECT s.harness, s.session, json_extract(s.state, '$.chat_scope.project_id'),
-                    coalesce(json_extract(s.state, '$.setup_scope.workdir'),
-                             json_extract(s.state, '$.setup_scope.project.root')),
+            "SELECT s.harness, s.session, s.state,
                     coalesce((SELECT i.at_ms FROM app_read_message_index i
                                WHERE i.runner = s.runner AND i.harness = s.harness AND i.session = s.session
                                ORDER BY i.ordinal DESC LIMIT 1), 0)
-               FROM sessions s
-              WHERE s.runner = ?1 AND json_type(s.state, '$.chat_scope.personal') = 'true'",
+               FROM sessions s WHERE s.runner = ?1",
         )?;
         let owner = crate::route::PERSONAL_OWNER;
-        let rows = query.query_map([owner], |row| {
-            Ok((
-                SessionRef::new(owner, row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                PersonalNightlyChat {
-                    project: row.get(2)?,
-                    folder: row.get(3)?,
-                    at: row.get(4)?,
+        let mut rows = query.query([owner])?;
+        let mut chats = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let scope = match row.get_ref(2)? {
+                ValueRef::Text(text) if text.trim_ascii_start().starts_with(b"{") => {
+                    serde_json::from_slice::<SavedScope>(text).ok()
+                }
+                _ => None,
+            };
+            let chat = match scope {
+                None => PersonalNightlyChat::Damaged,
+                Some(SavedScope {
+                    chat_scope: Some(scope),
+                    setup_scope,
+                }) if scope.personal => match row.get_ref(3)? {
+                    ValueRef::Integer(at) => PersonalNightlyChat::Identified {
+                        project: scope.project_id,
+                        folder: setup_scope.and_then(|scope| {
+                            scope
+                                .workdir
+                                .or_else(|| scope.project.map(|project| project.root))
+                        }),
+                        at,
+                    },
+                    _ => PersonalNightlyChat::Damaged,
                 },
-            ))
-        })?;
-        rows.collect()
+                Some(_) => continue,
+            };
+            let key = SessionRef::new(owner, row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            chats.insert(key, chat);
+        }
+        Ok(chats)
     }
 
     pub(crate) fn known_chat_keys(&self) -> rusqlite::Result<mc_db::chat_sources::Keys> {

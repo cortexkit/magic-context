@@ -40,6 +40,10 @@ pub struct NoModel {
 struct AppHold {
     harness: String,
     code: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retry_reported: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wake_on_setup: bool,
 }
 
 impl NoModel {
@@ -87,7 +91,7 @@ impl NoModel {
         })
     }
 
-    pub(super) fn own_app(harness: &str, code: &str, message: &str) -> Self {
+    pub(super) fn own_app(harness: &str, code: &str, message: &str, retry_reported: bool) -> Self {
         Self {
             message: one_line(message),
             waits: true,
@@ -95,12 +99,28 @@ impl NoModel {
             app: Some(Box::new(AppHold {
                 harness: harness.to_owned(),
                 code: code.to_owned(),
+                retry_reported,
+                wake_on_setup: false,
             })),
         }
     }
 
     pub(super) fn own_app_harness(&self) -> Option<&str> {
         Some(&self.app.as_ref()?.harness)
+    }
+
+    pub(super) fn app_retry_reported(&self) -> bool {
+        self.app.as_ref().is_some_and(|app| app.retry_reported)
+    }
+
+    pub(super) fn wake_on_app_setup(&self) -> bool {
+        self.app.as_ref().is_some_and(|app| app.wake_on_setup)
+    }
+
+    pub(super) fn allow_app_setup_wake(&mut self) {
+        if let Some(app) = &mut self.app {
+            app.wake_on_setup = true;
+        }
     }
 
     pub(super) fn own_app_message(&self) -> Option<&str> {
