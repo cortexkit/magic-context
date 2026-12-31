@@ -171,6 +171,30 @@ fn waiting(
     .collect()
 }
 
+/// When the person made the change that raised `own`. A change by anybody but
+/// a nightly run with a lease joins the waiting outbox row and replaces its
+/// time, but history keeps each one's.
+fn persons_time(
+    conn: &Connection,
+    row: &Remembered,
+    local: i64,
+    own: &Own,
+) -> rusqlite::Result<Option<i64>> {
+    if row.kind != replica_schema::MEMORIES.kind {
+        return Ok(None);
+    }
+    conn.prepare_cached(
+        "SELECT h.applied_at FROM memory_history h
+           JOIN memory_journal j ON j.decision_key = h.decision_key
+          WHERE h.memory_id = ?1 AND j.operation LIKE 'person\\_%' ESCAPE '\\'
+            AND h.applied_at <= ?2 AND json_valid(h.after_json)
+            AND json_extract(h.after_json, '$.snapshot.revision') >> 16 = ?3
+          ORDER BY h.applied_at DESC LIMIT 1",
+    )?
+    .query_row(params![local, own.at, own.revision >> 16], |r| r.get(0))
+    .optional()
+}
+
 pub(super) fn rank(
     conn: &Connection,
     row: &Remembered,
@@ -199,7 +223,12 @@ pub(super) fn rank(
     // A lost send can remain while its deciding body is queued for reread.
     // But someone may have edited again since then; a waiting edit that can
     // still win describes the visible body, not the abandoned send.
-    let waiting = waiting(conn, row, local, restore.is_some())?;
+    let mut waiting = waiting(conn, row, local, restore.is_some())?;
+    if let Some(own) = waiting.iter_mut().find(|own| own.by_person()) {
+        if let Some(at) = persons_time(conn, row, local, own)? {
+            own.at = at;
+        }
+    }
     if let Some(seq) = restore.filter(|_| waiting.is_empty()) {
         return Ok(fallback(old_rank(revision, row.seq.unwrap_or(seq), tie)));
     }

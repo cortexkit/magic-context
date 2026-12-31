@@ -243,3 +243,39 @@ fn converting_the_same_waiting_edit_again_does_not_undo_what_was_built_on_it() {
         assert_eq!(fleet.value::<i64>("SELECT importance FROM memories"), 99);
     }
 }
+
+#[test]
+fn the_persons_waiting_edit_keeps_its_time_under_a_later_automatic_change() {
+    use crate::memory_writes::person::{edit, Edit, OwnerRef, Target};
+
+    let a = settled_before("The old rule.");
+    a.db.with_connection(|conn| {
+        edit(
+            conn,
+            &OwnerRef {
+                level: "global".into(),
+                owner_id: "global".into(),
+            },
+            Target {
+                id: 1,
+                revision: 65539,
+            },
+            &Edit {
+                content: Some("The earlier rule of the person.".into()),
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+    });
+    a.sql(&format!(
+        "UPDATE memory_history SET applied_at = {EARLIER};
+         UPDATE replica_outbox SET created_at = {EARLIER};
+         UPDATE memories SET verified_at = 5;"
+    ));
+    assert!(a.value::<i64>("SELECT max(created_at) FROM replica_outbox") > EARLIER);
+    let b = settled_before("The old rule.");
+    queued_edit(&b, "The later rule of the person.", true, LATER);
+    let a = moved(a);
+    assert_eq!(a.1.rank().person.millis(), EARLIER as u64);
+    assert_eq!(agreed(a, moved(b)), "The later rule of the person.");
+}
