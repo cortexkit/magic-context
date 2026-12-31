@@ -1100,10 +1100,13 @@ impl SummaryError {
     }
 
     /// Set when the run ended because routing had no model for it. A run that
-    /// asked a model and then found no other ended because of that model.
+    /// asked a model and then found no other ended because of that model. A
+    /// person's own app is different: it says `tried_out` only after every
+    /// model of the round was asked, so that is why the chat waits.
     pub fn no_model(&self) -> Option<&NoModel> {
         match self.bookkeeping() {
             Self::AccountWait(wait) | Self::NeverRan(wait) => wait.no_model.as_deref(),
+            Self::PaidThenWait { wait, .. } if wait.app_tried_out() => wait.no_model.as_deref(),
             Self::NoModel { refusal, .. } => Some(refusal),
             _ => None,
         }

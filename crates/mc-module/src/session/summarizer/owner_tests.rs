@@ -229,6 +229,54 @@ async fn each_round_without_a_usable_summary_waits_longer_until_one_works() {
     assert_eq!(failed_round(&mut session).await, 15);
 }
 
+/// The app's window shows this row. An open wrap-up must not hide that no
+/// model is at work, or a person waits for a summary that nobody writes.
+#[tokio::test]
+async fn a_round_without_a_usable_summary_says_so_also_in_a_wrapup() {
+    let client = crate::personal::tests::Runner::default();
+    let settings = Settings::default();
+    for paid in [false, true] {
+        for wrapup in [false, true] {
+            let mut session = fixture(1_000, false);
+            session.summarizing = true;
+            session.wrapup_attempt = wrapup;
+            if wrapup {
+                session.wrapup_target = Some(crate::session::wrapup::Target {
+                    until: 26,
+                    last_mid: "m25".into(),
+                    switch: false,
+                    host: false,
+                });
+            }
+            let now = account_wait::now_ms();
+            let message = "No sign-in is left to try.";
+            let wait = AccountWait::own_app_wait(
+                "opencode2",
+                "tried_out",
+                message,
+                None,
+                SendKind::TurnOne,
+                now,
+            )
+            .unwrap();
+            let error = if paid {
+                run::SummaryError::PaidThenWait {
+                    error: "invalid turn-one reply".into(),
+                    wait,
+                }
+            } else {
+                run::SummaryError::NeverRan(wait)
+            };
+            session
+                .summary_finished(&client, &settings, Err(error), now)
+                .await;
+            let row = session.summarizer_projection().row(now)["summarizer"].clone();
+            assert_eq!(row["state"], "waiting", "{paid} {wrapup}: {row}");
+            assert_eq!(row["cause"]["code"], "tried_out", "{paid} {wrapup}: {row}");
+        }
+    }
+}
+
 #[test]
 fn stretch_probe_agrees_with_ordinary_automatic_admission_and_leaves_state_unchanged() {
     let settings = Settings::default();
