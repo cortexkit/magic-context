@@ -28,7 +28,7 @@
 //! sent: Synapse refuses a longer input (`sequence_too_long`) instead of
 //! cutting it.
 //!
-//! When no lane serves (no Synapse module, no supported GPU, the model not
+//! When no lane serves (no Synapse module, no model that runs here, the model not
 //! downloaded, no default marked, or no lane admits requests), search uses words
 //! only. The cause is logged once, and again when it changes, with what fixes
 //! it. ck-mc never downloads a model. While no lane serves, the catalog is
@@ -56,7 +56,9 @@ use super::{DocumentsFailure, SearchFailure};
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 use crate::client::RunnerClient;
-use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
+use crate::synapse_catalog::{
+    self as catalog_diagnostics, Cause as DiagnosticCause, MissingDefault,
+};
 
 /// A model's lane suffixes, in the order ck-mc prefers them.
 pub const LANE_ORDER: [&str; 5] = ["ane", "metal", "cuda", "vulkan", "cpu"];
@@ -358,15 +360,25 @@ impl Link {
                             }
                         }
                         Missing::Default => {
-                            let cause = if catalog_diagnostics::unmarked(rows) {
+                            if catalog_diagnostics::unmarked(rows) {
                                 catalog_diagnostics::report_unmarked(module);
-                                Cause::Unmarked
+                                choice.record(module, Cause::Unmarked);
                             } else {
-                                Cause::NoDefault
-                            };
-                            choice.record(module, cause);
+                                self.diagnose(
+                                    module,
+                                    model,
+                                    json!({"task": "embed", "runnable_here": true}),
+                                    choice,
+                                    |reply| Cause::without_default(reply.as_ref()),
+                                );
+                            }
                         }
-                        Missing::Unadmitted(family) => self.diagnose(module, model, family, choice),
+                        Missing::Unadmitted(family) => {
+                            let family = family.to_owned();
+                            self.diagnose(module, model, json!({}), choice, |reply| {
+                                Cause::without_lane(reply.as_ref(), family)
+                            });
+                        }
                     }
                     Err(reason)
                 }
@@ -374,10 +386,19 @@ impl Link {
         })
     }
 
-    /// Lookup the cause without holding up a word-only search. The choice
-    /// owns the task and aborts it on drop; the task must not keep the link
-    /// alive or log after a newer list or pin supersedes its result.
-    fn diagnose(self: &Arc<Self>, module: &str, model: &str, family: &str, choice: &mut Choice) {
+    /// Lookup the cause in the module's `models.catalog`, asked with `params`,
+    /// without holding up a word-only search. `cause` reads the reply, `None`
+    /// when there is none. The choice owns the task and aborts it on drop; the
+    /// task must not keep the link alive or log after a newer list or pin
+    /// supersedes its result.
+    fn diagnose(
+        self: &Arc<Self>,
+        module: &str,
+        model: &str,
+        params: Value,
+        choice: &mut Choice,
+        cause: impl FnOnce(Option<Value>) -> Cause + Send + 'static,
+    ) {
         if choice
             .diagnostic
             .as_ref()
@@ -389,13 +410,13 @@ impl Link {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            choice.record(module, Cause::NoLane(family.to_owned(), None));
+            choice.record(module, cause(None));
             return;
         };
         let link = Arc::downgrade(self);
         let call = Arc::clone(&self.call);
         let listed = choice.listed;
-        let (module, model, family) = (module.to_owned(), model.to_owned(), family.to_owned());
+        let (module, model) = (module.to_owned(), model.to_owned());
         choice.diagnostic = Some(runtime.spawn(async move {
             let started = Instant::now();
             if let Some(link) = link.upgrade() {
@@ -405,22 +426,13 @@ impl Link {
             } else {
                 return;
             }
-            let diagnostic = catalog_diagnostics::diagnose(
-                async {
-                    call.call(&module, "models.catalog", json!({}), CATALOG_DEADLINE)
-                        .await
-                },
-                started + CATALOG_DEADLINE,
-                &family,
-                &LANE_ORDER,
-            )
-            .await;
+            let request = async {
+                call.call(&module, "models.catalog", params, CATALOG_DEADLINE)
+                    .await
+            };
+            let reply = catalog_diagnostics::answered(request, started + CATALOG_DEADLINE).await;
             if let Some(link) = link.upgrade() {
-                let cause = match diagnostic {
-                    DiagnosticCause::General(state) => Cause::NoLane(family, state),
-                    DiagnosticCause::NotInstalled => Cause::NotInstalled(family),
-                    DiagnosticCause::NoBackend(reasons) => Cause::NoBackend(Some(reasons)),
-                };
+                let cause = cause(reply);
                 link.with_choice(&module, &model, |choice| {
                     if choice.listed == listed && choice.lane.is_none() {
                         choice.record(&module, cause);
@@ -771,10 +783,13 @@ enum End {
 enum Cause {
     /// No Synapse module by that id answers, or ck-mc can't reach the daemon.
     NoModule,
-    /// Synapse supports no GPU on this machine; the diagnostic may say why.
+    /// No model of Synapse runs on this computer; the diagnostic may say why.
     NoBackend(Option<String>),
-    /// `model_not_installed`: the model was never downloaded.
+    /// `model_not_installed`, or the catalog names a default model that was
+    /// never downloaded.
     NotInstalled(String),
+    /// The default model is being downloaded now.
+    Downloading(String),
     /// An explicit `embedding.model` does not appear in the serving catalog.
     ConfiguredNotInstalled(String),
     NoDefault,
@@ -795,6 +810,27 @@ impl Cause {
         }
     }
 
+    /// Why no row of `models.list` is the default, from the catalog of what
+    /// this computer can run. Synapse lists only downloaded models, so on a
+    /// new computer the default is missing there.
+    fn without_default(reply: Option<&Value>) -> Self {
+        match reply.and_then(|reply| catalog_diagnostics::missing_default(reply, "embed")) {
+            Some(MissingDefault::Download(model)) => Self::NotInstalled(model),
+            Some(MissingDefault::Downloading(model)) => Self::Downloading(model),
+            Some(MissingDefault::NothingRuns) => Self::NoBackend(None),
+            None => Self::NoDefault,
+        }
+    }
+
+    /// Why no lane of `family` admits requests.
+    fn without_lane(reply: Option<&Value>, family: String) -> Self {
+        match catalog_diagnostics::explain(reply, &family, &LANE_ORDER) {
+            DiagnosticCause::General(state) => Self::NoLane(family, state),
+            DiagnosticCause::NotInstalled => Self::NotInstalled(family),
+            DiagnosticCause::NoBackend(reasons) => Self::NoBackend(Some(reasons)),
+        }
+    }
+
     /// Log the cause with what fixes it.
     fn log(&self, module: &str) {
         match self {
@@ -807,13 +843,19 @@ impl Cause {
                 target: "mc_module::embedding::synapse",
                 %module,
                 backends = reasons.as_deref().map(catalog_diagnostics::log_backends),
-                "ck-mc: semantic search is off: the Synapse module has no supported GPU on this machine, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
+                "ck-mc: semantic search is off: the Synapse module has no model that can run on this computer, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
             Self::NotInstalled(model) => tracing::info!(
                 target: "mc_module::embedding::synapse",
                 %module,
                 %model,
                 "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download <model>`"
+            ),
+            Self::Downloading(model) => tracing::info!(
+                target: "mc_module::embedding::synapse",
+                %module,
+                %model,
+                "ck-mc: semantic search is off: the Synapse module's default embedding model is being downloaded, so search uses words only until it is there"
             ),
             Self::ConfiguredNotInstalled(model) => tracing::info!(
                 target: "mc_module::embedding::synapse",

@@ -554,3 +554,99 @@ async fn a_batch_of_commits_ends_while_its_lease_holds() {
     );
     assert!(start.elapsed() < Duration::from_secs(5 * 60));
 }
+
+/// Search with no default lane listed, and give the lookup in the catalog a
+/// chance to end.
+async fn search_without_default(link: &Arc<Link>) {
+    assert_eq!(
+        linked(link).embed_search_query_traced("query").await,
+        (None, "unavailable")
+    );
+    tokio::task::yield_now().await;
+}
+
+/// The model rows of the recorded catalog are changed as the case says; the
+/// line that names the cause comes once, and nothing is asked again within a
+/// minute.
+#[tokio::test(start_paused = true)]
+async fn a_missing_default_is_explained_from_what_this_computer_can_run() {
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut catalog = catalog();
+        change(&mut catalog["result"]["models"]);
+        Some(catalog)
+    };
+    let missing = |models: &mut Value| models[0]["install_state"] = json!("not_installed");
+    let download = "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck synapse models download <model>` module=synapse model=bekko-embedding-a25m";
+    let downloading = "ck-mc: semantic search is off: the Synapse module's default embedding model is being downloaded, so search uses words only until it is there module=synapse model=bekko-embedding-a25m";
+    let nothing_runs = "ck-mc: semantic search is off: the Synapse module has no model that can run on this computer, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse";
+    let no_default = "ck-mc: the Synapse module lists no default embedding model, so search uses words only module=synapse";
+    for (case, details, line) in [
+        ("not downloaded", changed(&missing), download),
+        (
+            "being downloaded",
+            changed(&|models| {
+                missing(models);
+                models[0]["download_job_id"] = json!("job-1");
+            }),
+            downloading,
+        ),
+        (
+            "nothing runs",
+            changed(&|models| *models = json!([])),
+            nothing_runs,
+        ),
+        (
+            "listed, but none of its backends runs",
+            changed(&|models| {
+                for backend in models[0]["backends"].as_array_mut().unwrap() {
+                    backend["runnable"] = json!(false);
+                }
+            }),
+            nothing_runs,
+        ),
+        (
+            "no default among them",
+            changed(&|models| models[0]["default_for_task"] = json!(false)),
+            no_default,
+        ),
+        // Synapse before 0.1.0-alpha.10 may refuse the question.
+        ("no answer", None, no_default),
+    ] {
+        let output = crate::test_log::capture();
+        let fake = Fake::serving(Vec::new());
+        *fake.details.lock().unwrap() = details;
+        let link = Link::over(Arc::clone(&fake));
+        for _ in 0..3 {
+            search_without_default(&link).await;
+        }
+        assert_eq!(
+            fake.params("models.catalog"),
+            [json!({"task": "embed", "runnable_here": true})],
+            "{case}"
+        );
+        tokio::time::advance(RELIST_AFTER).await;
+        search_without_default(&link).await;
+        assert_eq!(fake.params("models.catalog").len(), 2, "{case}");
+        let text = output.text();
+        assert_eq!(output.count(line), 1, "{case}: {text}");
+        assert_eq!(text.matches("ck-mc:").count(), 1, "{case}: {text}");
+        if line == downloading {
+            assert!(!text.contains("ck synapse"), "{text}");
+        }
+    }
+}
+
+/// Once the default is downloaded it is listed, and search uses it.
+#[tokio::test(start_paused = true)]
+async fn a_downloaded_default_is_used_within_a_minute() {
+    let fake = Fake::serving(Vec::new());
+    let mut details = catalog();
+    details["result"]["models"][0]["download_job_id"] = json!("job-1");
+    *fake.details.lock().unwrap() = Some(details);
+    let link = Link::over(Arc::clone(&fake));
+    search_without_default(&link).await;
+    *fake.catalog.lock().unwrap() = Some(vec![row()]);
+    tokio::time::advance(RELIST_AFTER).await;
+    assert!(linked(&link).embed_search_query("query").await.is_some());
+    assert_eq!(fake.params("embed.query")[0]["model"], BEKKO);
+}

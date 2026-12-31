@@ -141,7 +141,8 @@ impl Fake {
                 None => Err(Refusal::new("unknown_module")),
             },
             "models.catalog" => {
-                assert_eq!(*params, json!({}));
+                let runnable = json!({"task": "embed", "runnable_here": true});
+                assert!([json!({}), runnable].contains(params), "{params}");
                 self.details
                     .lock()
                     .unwrap()
@@ -878,7 +879,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
     // Within the minute the catalog is not asked again.
     assert_eq!(fake.params("models.list").len(), 2);
 
-    // A GPU-less machine: the lane is listed but refuses.
+    // Nothing of the engine runs here: the lane is listed but refuses.
     *fake.catalog.lock().unwrap() = Some(lanes(DEFAULT_MODEL, [true; 4]));
     for _ in 0..2 {
         fake.refuse("embed.query", Refusal::new("backend_unavailable"));
@@ -886,8 +887,8 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
         search().await;
         search().await;
     }
-    let no_gpu = "the Synapse module has no supported GPU on this machine, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse";
-    assert_eq!(output.count(no_gpu), 1, "{}", output.text());
+    let nothing_runs = "the Synapse module has no model that can run on this computer, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse";
+    assert_eq!(output.count(nothing_runs), 1, "{}", output.text());
 
     // The model not downloaded.
     fake.refuse("embed.query", Refusal::new("model_not_installed"));

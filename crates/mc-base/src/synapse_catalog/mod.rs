@@ -1,5 +1,5 @@
-//! Explain why a successful `models.list` has no admitted lane, using the
-//! same module's `models.catalog`.
+//! Explain why a successful `models.list` has no admitted lane or no default,
+//! using the same module's `models.catalog`.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -110,25 +110,80 @@ pub async fn diagnose<E>(
     model: &str,
     order: &[&str],
 ) -> Cause {
-    if Instant::now() < deadline {
-        if let Ok(Ok(reply)) = tokio::time::timeout_at(deadline, request).await {
-            if let Some(cause) = from_catalog(&reply, model, order) {
-                return cause;
-            }
-        }
-    }
-    Cause::General(None)
+    explain(answered(request, deadline).await.as_ref(), model, order)
 }
 
-fn from_catalog(reply: &Value, model: &str, order: &[&str]) -> Option<Cause> {
+/// The catalog `request` brings by `deadline`, unless the lookup failed.
+pub async fn answered<E>(
+    request: impl Future<Output = Result<Value, E>>,
+    deadline: Instant,
+) -> Option<Value> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let reply = tokio::time::timeout_at(deadline, request).await;
+    reply.ok()?.ok()
+}
+
+/// [`diagnose`] for a catalog already read.
+pub fn explain(reply: Option<&Value>, model: &str, order: &[&str]) -> Cause {
+    reply
+        .and_then(|reply| from_catalog(reply, model, order))
+        .unwrap_or(Cause::General(None))
+}
+
+/// Why a task has no default lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingDefault {
+    /// The default model for this computer, not downloaded yet.
+    Download(String),
+    Downloading(String),
+    /// No model of the task runs on this computer.
+    NothingRuns,
+}
+
+/// What the catalog of the models that run on this computer says about the
+/// `task`'s default. A catalog row marks a default with `true`, where a row of
+/// `models.list` names the task ([`default_row`]). `None` when the reply
+/// explains nothing: an error, no default among the rows, or one that is
+/// downloaded already.
+pub fn missing_default(reply: &Value, task: &str) -> Option<MissingDefault> {
+    let mut rows = models(reply)?
+        .iter()
+        .filter(|row| row["task"].as_str().is_none_or(|of| of == task) && runs(row))
+        .peekable();
+    if rows.peek().is_none() {
+        return Some(MissingDefault::NothingRuns);
+    }
+    let default = rows.find(|row| row["default_for_task"] == true)?;
+    let id = default["id"].as_str()?.to_owned();
+    if default["download_job_id"].is_string() {
+        Some(MissingDefault::Downloading(id))
+    } else if default["install_state"] == "installed" {
+        None
+    } else {
+        Some(MissingDefault::Download(id))
+    }
+}
+
+/// Whether one of the model's backends runs on this computer.
+fn runs(row: &Value) -> bool {
+    row["backends"]
+        .as_array()
+        .is_none_or(|backends| backends.iter().any(|backend| backend["runnable"] == true))
+}
+
+/// The model rows of a `models.catalog` reply, unless it carries an error.
+fn models(reply: &Value) -> Option<&Vec<Value>> {
     let body = reply.get("result").unwrap_or(reply);
     if reply.get("error").is_some() || body.get("error").is_some() {
         return None;
     }
-    let entry = body["models"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["id"] == model)?;
+    body["models"].as_array()
+}
+
+fn from_catalog(reply: &Value, model: &str, order: &[&str]) -> Option<Cause> {
+    let entry = models(reply)?.iter().find(|entry| entry["id"] == model)?;
     match entry["install_state"].as_str()? {
         "not_installed" => return Some(Cause::NotInstalled),
         "installed" => {}
