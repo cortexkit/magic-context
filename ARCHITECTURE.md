@@ -203,3 +203,7 @@ Compaction off (`compaction.enabled: false`, user config, restart required) keep
 ## Further reading
 
 Subsystem detail lives in `docs/architecture/`: the Rust module (`rust-module.md`), the OpenCode 2 adapter (`opencode-2.md`), Pi (`pi.md`), reclaim lanes (`reclaim.md`), the historian (`historian.md`), memory and search (`memory-and-search.md`), nudges, calibration, diagnostics, the dreamer's tasks and storage.
+
+## Stepping aside for CortexKit's new plugin
+
+CortexKit's Setup can take over OpenCode 2 or Pi (not OpenCode 1 or OMP). It says so in a record the plugin only reads (`cortexkit/setup/own-apps/<app>.json` under the data home, parsed by `src/shared/own-app-record.ts`), and each process keeps the first answer it read. A record applies only if it names the app's config directory and the `magic-context` part; an unreadable or invalid one is ignored. While it says `moving` (an expiring state), the plugin does not start, and where Magic Context is enabled with compaction on it refuses model requests; CLI commands stop without checking or changing anything. Once it says `new_plugin`, the plugin does nothing and marks in the process that it stepped aside, so the new plugin can act, and CLI setup and doctor leave that app alone.
