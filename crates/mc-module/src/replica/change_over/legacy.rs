@@ -47,6 +47,17 @@ pub(in crate::replica) struct Legacy {
 }
 
 impl Legacy {
+    #[cfg(test)]
+    pub(in crate::replica) fn fixture(first: i64, management: Management) -> Self {
+        Self::new(
+            FirstRun {
+                local: first,
+                hub: first,
+            },
+            management,
+        )
+    }
+
     pub(super) fn new(first: FirstRun, management: Management) -> Self {
         Self {
             first,
@@ -121,7 +132,8 @@ impl Legacy {
                         let before = self.seen.clone();
                         match self.probe(&replica.db, wire, hub).await {
                             Ok(empty) => {
-                                new_and_empty = self.first.local == 0 && empty;
+                                // The probe reports emptiness only for a newly created store.
+                                new_and_empty = empty;
                                 if self.seen.is_some() {
                                     replica.reset_rereads();
                                 }
@@ -365,6 +377,10 @@ impl Legacy {
 #[path = "missing_keys_tests.rs"]
 mod missing_keys_tests;
 
+#[cfg(test)]
+#[path = "fences_tests.rs"]
+mod fences_tests;
+
 #[derive(Debug)]
 enum BeginError {
     Floor(std::io::Error),
@@ -500,6 +516,8 @@ mod tests {
             (STREAM, found("old".into(), true)),
             (HUB_MEMORY_BOX_STREAM, found("box".into(), false)),
             (STREAM, found("old".into(), false)),
+            (HUB_MEMORY_BOX_STREAM, found("box".into(), false)),
+            (STREAM, Err(Fault::Failed("old stream was silent".into()))),
             (
                 HUB_MEMORY_BOX_STREAM,
                 Err(Fault::Failed("timed out".into())),
@@ -517,6 +535,12 @@ mod tests {
         assert!(
             !legacy.has_tail(),
             "an open stream cannot supply a sealed cutoff"
+        );
+        legacy.probe(&db, &wire, "home").await.unwrap();
+        assert!(legacy.draining());
+        assert!(
+            !legacy.has_tail(),
+            "silence does not prove that the old stream was removed"
         );
         let seen = legacy.seen.clone();
         drop(legacy);
@@ -693,6 +717,15 @@ mod tests {
                 last_seq: 7,
                 gap: true
             })
+        );
+        db.with_connection(|conn| {
+            conn.execute_batch("UPDATE replica_state SET stream_created = 'replacement';")
+        })
+        .unwrap();
+        assert_eq!(
+            ready(&db, &tail, true).unwrap(),
+            None,
+            "a matching number from another stream is not a cutoff"
         );
     }
 

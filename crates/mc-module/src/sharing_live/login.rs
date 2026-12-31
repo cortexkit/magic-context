@@ -141,6 +141,27 @@ impl LocalLogin {
     }
 }
 
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_login_refusals_delay_the_next_real_open_up_to_five_minutes() {
+        let mut login = LocalLogin::new(crate::transport::SharedConsumer::to(
+            "unused-test-bus".into(),
+        ));
+        for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+            let refusal = Refusal::NotGranted;
+            assert_eq!(login.refused(refusal.clone()), refusal);
+            let pause = Duration::from_secs(seconds);
+            assert_eq!(login.retry_at(), Some(Instant::now() + pause));
+            tokio::time::advance(pause - Duration::from_millis(1)).await;
+            assert!(matches!(login.candidate().await, Err(Refusal::NotGranted)));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 impl LoginSource for LocalLogin {
     type Transport = NatsHub;
 

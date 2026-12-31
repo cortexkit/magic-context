@@ -374,6 +374,114 @@ async fn until_named(phase: &str, mut done: impl FnMut() -> bool) {
     assert!(done(), "{phase}");
 }
 
+fn staged_rollout(
+    script: &crate::replica::change_over::ScriptedManagement,
+    gap: bool,
+) -> super::super::runner::Rollout {
+    super::super::runner::Rollout {
+        management: script.manager(),
+        old: mc_db::shared_store::change_over::OldStream { last_seq: 71, gap },
+        health: Arc::default(),
+        hub: Some("one".into()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_live_head_keeps_the_legacy_sequence_but_does_not_certify_a_gap() {
+    use crate::replica::change_over::{ScriptedCall, ScriptedManagement};
+
+    LocalSet::new()
+        .run_until(async {
+            for gap in [true, false] {
+                let network = Network::new();
+                let (node, mut live) = Node::new("writer", vec![1]);
+                node.insert("pending");
+                let script = ScriptedManagement::new([Some(true)], [ScriptedCall::ReadNotHub]);
+                live.rollout = Some(staged_rollout(&script, gap));
+                let task =
+                    task::spawn_local(live.run(login(network.clone(), "writer"), TestClock::new()));
+                until(|| {
+                    node.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL")
+                        == 1
+                })
+                .await;
+                let stored = network.data.lock().await.head().await.unwrap().unwrap();
+                let seal = VaultSeal::new(node.vault.clone());
+                let (_, head) = mc_share::wire::open_head(&seal, &stored.bytes)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    head.old_stream,
+                    Some(serde_json::json!({"last_seq":71,"complete":!gap}))
+                );
+                node.stop.send_replace(true);
+                task.await.unwrap();
+                script.assert_consumed();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retention_deadline_only_uses_a_head_with_complete_old_stream_evidence() {
+    use crate::replica::change_over::{ScriptedCall, ScriptedManagement};
+
+    LocalSet::new()
+        .run_until(async {
+            let seal = crate::memory_writes::now_ms() - 100 * 24 * 60 * 60 * 1000;
+            for complete in [false, true] {
+                let network = Network::new();
+                provision_measured_file(
+                    &network,
+                    1,
+                    Some(serde_json::json!({"last_seq":71,"complete":complete})),
+                )
+                .await;
+                let (node, mut live) = Node::new("reader", vec![1]);
+                let mut replies = vec![ScriptedCall::ReadChanged(seal)];
+                if complete {
+                    replies.extend([ScriptedCall::ReadChanged(seal), ScriptedCall::Delete]);
+                }
+                let script = ScriptedManagement::new([Some(true)], replies);
+                let rollout = staged_rollout(&script, true);
+                let health = rollout.health.clone();
+                live.rollout = Some(rollout);
+                let task = task::spawn_local(live.run(login(network, "reader"), TestClock::new()));
+                until(|| node.trace.idle.load(SeqCst)).await;
+                let mut metrics = serde_json::json!({});
+                health.rollout_metrics(&mut metrics);
+                assert_eq!(metrics["shared_change_over_hub"].is_string(), !complete);
+                node.stop.send_replace(true);
+                task.await.unwrap();
+                script.assert_consumed();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_converted_computer_never_dials_the_mailbox_without_an_advertisement() {
+    use crate::replica::change_over::ScriptedManagement;
+
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, mut live) = Node::new("reader", vec![1]);
+            let script = ScriptedManagement::new([Some(false)], []);
+            live.rollout = Some(staged_rollout(&script, true));
+            let state = live.sharing.clone();
+            let task =
+                task::spawn_local(live.run(login(network.clone(), "reader"), TestClock::new()));
+            until(|| state.get() == crate::replica::sharing::State::AwaitingMailbox).await;
+            assert_eq!(network.connects.load(SeqCst), 0);
+            assert_eq!(network.requests.load(SeqCst), 0);
+            node.stop.send_replace(true);
+            task.await.unwrap();
+            script.assert_consumed();
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_idle_hour_does_not_poll_and_an_echo_does_not_spin() {
     LocalSet::new()
@@ -851,8 +959,11 @@ fn insert_bulk(node: &Node, rows: i64) {
     ).unwrap());
 }
 
-#[cfg(target_os = "linux")]
-async fn provision_measured_file(network: &Network, rows: u64) {
+async fn provision_measured_file(
+    network: &Network,
+    rows: u64,
+    old_stream: Option<serde_json::Value>,
+) {
     use mc_share::{
         wire::{self, Head, Part},
         Content, Rank, Version,
@@ -925,7 +1036,7 @@ async fn provision_measured_file(network: &Network, rows: u64) {
         previous: None,
         settled: Vec::new(),
         written_at: TestClock::new().now_ms(),
-        old_stream: None,
+        old_stream,
         extra: Default::default(),
     };
     let bytes = wire::encode_head(&seal, 1, file, &head).await.unwrap();
@@ -985,7 +1096,7 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
         let network = Network::new();
         // Build the input before starting the timer and the unrelated chat
         // writer. The receiver still opens and installs every wire part.
-        provision_measured_file(&network, ROWS).await;
+        provision_measured_file(&network, ROWS, None).await;
 
         let (reader, mut replica) = Node::new("reader", vec![1]);
         let pauses = Arc::new(super::super::checkpoint::Checkpoint::default());

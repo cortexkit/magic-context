@@ -3,6 +3,10 @@
 mod control;
 mod floor;
 mod legacy;
+#[cfg(test)]
+mod scripted;
+#[cfg(test)]
+pub(crate) use scripted::{ScriptedCall, ScriptedManagement};
 
 use std::{sync::Arc, time::Duration};
 
@@ -34,6 +38,8 @@ pub(crate) struct Management {
     error: Option<String>,
     advertised: bool,
     retention_due: Option<i64>,
+    #[cfg(test)]
+    script: Option<ScriptedManagement>,
 }
 
 impl Management {
@@ -45,6 +51,8 @@ impl Management {
             error: None,
             advertised: false,
             retention_due: None,
+            #[cfg(test)]
+            script: None,
         }
     }
 
@@ -65,8 +73,23 @@ impl Management {
     }
 
     async fn capability(&self) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return script.capability();
+        }
         let consumer = self.consumer.get().await.ok()?;
         control::capable(consumer).await.ok()
+    }
+
+    async fn management_client(&self) -> Result<ManagementClient, String> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(ManagementClient::Script(script.clone()));
+        }
+        self.consumer
+            .get()
+            .await
+            .map(|consumer| ManagementClient::Bus(Arc::clone(consumer)))
     }
 
     /// Ask this machine, not some other computer that happens to be the hub.
@@ -92,10 +115,10 @@ impl Management {
             }
             None => return false,
         }
-        let Ok(consumer) = self.consumer.get().await.map(Arc::clone) else {
+        let Ok(consumer) = self.management_client().await else {
             return false;
         };
-        let mut reply = control::call(&consumer, control::Step::Read).await;
+        let mut reply = consumer.call(control::Step::Read).await;
         let request_seal = matches!(reply, control::Answer::State(control::State::Old))
             && may_seal(
                 changed_here,
@@ -104,7 +127,7 @@ impl Management {
                 crate::memory_writes::now_ms(),
             );
         if request_seal {
-            reply = control::call(&consumer, control::Step::ChangeOver).await;
+            reply = consumer.call(control::Step::ChangeOver).await;
         }
         let sealed = request_seal
             && matches!(
@@ -121,10 +144,10 @@ impl Management {
         };
         if !complete {
             health.set_rollout_note(Some(RETAINED));
-        } else if let Ok(consumer) = self.consumer.get().await.map(Arc::clone) {
+        } else if let Ok(consumer) = self.management_client().await {
             // A head read on the old installation cannot authorize deletion
             // after this Message Bus has reported a different change-over.
-            let current = control::call(&consumer, control::Step::Read).await;
+            let current = consumer.call(control::Step::Read).await;
             if current
                 != control::Answer::State(control::State::Changed {
                     changed_at_ms: sealed_at,
@@ -134,7 +157,7 @@ impl Management {
                 self.retention_due = None;
                 return;
             }
-            let reply = control::call(&consumer, control::Step::DeleteOld).await;
+            let reply = consumer.call(control::Step::DeleteOld).await;
             self.handle(reply, health);
         }
     }
@@ -187,6 +210,22 @@ impl Management {
         }
         self.next = Instant::now() + self.pause;
         self.pause = (self.pause * 2).min(INTERVAL);
+    }
+}
+
+enum ManagementClient {
+    Bus(Arc<subc_client_rs::SubcConsumer>),
+    #[cfg(test)]
+    Script(ScriptedManagement),
+}
+
+impl ManagementClient {
+    async fn call(&self, step: control::Step) -> control::Answer {
+        match self {
+            Self::Bus(consumer) => control::call(consumer, step).await,
+            #[cfg(test)]
+            Self::Script(script) => script.call(step),
+        }
     }
 }
 
@@ -383,6 +422,65 @@ mod tests {
         assert!(may_seal(false, true, start, start));
         assert!(!may_seal(false, false, start, start + GRACE - 1));
         assert!(may_seal(false, false, start, start + GRACE));
+        assert!(!may_seal(false, false, 0, start + GRACE));
+        assert!(!may_seal(false, false, -1, start + GRACE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retention_does_not_authorize_deletion_before_ninety_days() {
+        let now = crate::memory_writes::now_ms();
+        let script = ScriptedManagement::new(
+            [Some(true), Some(true)],
+            [
+                ScriptedCall::ReadChanged(now - 89 * DAY),
+                ScriptedCall::ReadChanged(now - 90 * DAY),
+            ],
+        );
+        let mut manager = script.manager();
+        let health = Health::default();
+        manager.poll(true, false, 0, &health).await;
+        assert!(!manager.retention_due());
+        manager.retire(true, &health).await;
+        manager.wake();
+        manager.poll(true, false, 0, &health).await;
+        assert!(manager.retention_due());
+        script.assert_consumed();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deletion_rechecks_the_seal_identity_after_reading_the_head() {
+        let seal = crate::memory_writes::now_ms() - 100 * DAY;
+        for unchanged in [false, true] {
+            let mut replies = vec![
+                ScriptedCall::ReadChanged(seal),
+                ScriptedCall::ReadChanged(seal + i64::from(!unchanged)),
+            ];
+            replies.extend(unchanged.then_some(ScriptedCall::Delete));
+            let script = ScriptedManagement::new([Some(true)], replies);
+            let mut manager = script.manager();
+            let health = Health::default();
+            manager.poll(true, false, 0, &health).await;
+            assert!(manager.retention_due());
+            manager.retire(true, &health).await;
+            assert!(!manager.retention_due());
+            script.assert_consumed();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_explicit_capability_loss_revokes_the_previous_advertisement() {
+        let script = ScriptedManagement::new(
+            [Some(true), None, Some(false), None],
+            [ScriptedCall::ReadNotHub],
+        );
+        let mut manager = script.manager();
+        let health = Health::default();
+        for advertised in [true, true, false, false] {
+            manager.wake();
+            manager.poll(false, false, 0, &health).await;
+            assert_eq!(manager.allows_mailbox(), advertised);
+        }
+        script.assert_consumed();
     }
 
     #[test]

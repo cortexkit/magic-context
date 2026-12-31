@@ -40,6 +40,10 @@ struct Server {
     unanswered_info: Mutex<Option<Arc<Notify>>>,
     publishes: AtomicUsize,
     closed: AtomicUsize,
+    #[cfg(feature = "memory-replica")]
+    rollout: AtomicBool,
+    #[cfg(feature = "memory-replica")]
+    get_calls: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -60,6 +64,10 @@ impl Server {
             unanswered_info: Mutex::default(),
             publishes: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
+            #[cfg(feature = "memory-replica")]
+            rollout: AtomicBool::new(false),
+            #[cfg(feature = "memory-replica")]
+            get_calls: AtomicUsize::new(0),
         })
     }
 
@@ -142,6 +150,8 @@ impl HubStream for Stream {
     }
 
     async fn get(&self, seq: u64) -> Result<Option<HubMessage>, Fault> {
+        #[cfg(feature = "memory-replica")]
+        self.0.get_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .0
             .state
@@ -167,6 +177,33 @@ impl HubStream for Stream {
                 quiet_since: Instant::now(),
             }),
         })
+    }
+
+    #[cfg(feature = "memory-replica")]
+    async fn rollout_info(&self, stream: &str) -> Result<Option<super::nats::RolloutInfo>, Fault> {
+        use super::nats::{RolloutInfo, STREAM};
+        use cortexkit_bus_naming::federation::HUB_MEMORY_BOX_STREAM;
+
+        if !self.0.rollout.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match stream {
+            STREAM => Ok(Some(RolloutInfo {
+                info: self.info().await?,
+                messages: self.0.messages() as u64,
+                sealed: true,
+            })),
+            HUB_MEMORY_BOX_STREAM => Ok(Some(RolloutInfo {
+                info: StreamInfo {
+                    created: "the live test mailbox".into(),
+                    last_seq: 0,
+                    space: Default::default(),
+                },
+                messages: 0,
+                sealed: false,
+            })),
+            _ => panic!("unexpected rollout stream {stream}"),
+        }
     }
 }
 
@@ -513,6 +550,88 @@ async fn other_computer_shares(server: &Arc<Server>, db: &Arc<ContextDb>) {
         box_of(2),
     );
     while replica.run_round().await.unwrap() > 0 {}
+}
+
+#[cfg(feature = "memory-replica")]
+fn live_rollout(server: &Arc<Server>, db: &Arc<ContextDb>) -> (Live, super::change_over::Legacy) {
+    use super::change_over::{Legacy, ScriptedCall, ScriptedManagement};
+
+    let fake = Fake::new(server, vec![]);
+    let live = live_with_status(
+        &fake,
+        db,
+        &Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(HubGate::new(TestMoveStatus::new(true))),
+    );
+    let script = ScriptedManagement::new([Some(true), Some(true)], [ScriptedCall::ReadNotHub]);
+    // On the first day of a capable install, the task can drain but must
+    // leave the database format untouched so an undo is still possible.
+    let rollout = Legacy::fixture(crate::memory_writes::now_ms(), script.manager());
+    (live, rollout)
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn change_over_live_loop_drains_but_never_attempts_an_old_send() {
+    let server = Server::new();
+    let (writer, _writer_dir) = store();
+    remember(&writer, "From the old hub before the seal.");
+    other_computer_shares(&server, &writer).await;
+    let calls = server.publishes.load(Ordering::SeqCst);
+    server.rollout.store(true, Ordering::SeqCst);
+    server.full.store(true, Ordering::SeqCst);
+    let (db, _dir) = store();
+    remember(&db, "This must stay pending during the drain.");
+    let (live, mut rollout) = live_rollout(&server, &db);
+    let (stop, receiver) = watch::channel(false);
+    let running = tokio::spawn(async move { live.run_rollout(receiver, Some(&mut rollout)).await });
+    until(|| memories(&db) == 2).await;
+    // Let the catch-up complete; an ordinary round would attempt to send
+    // the local memory even though the sealed stream refuses it.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    stop.send_replace(true);
+    running.await.unwrap();
+    assert_eq!(server.publishes.load(Ordering::SeqCst), calls);
+    assert_eq!(outbox(&db), ["pending"]);
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn change_over_live_loop_reopens_rereads_when_a_key_arrives_while_idle() {
+    let server = Server::new();
+    let (writer, _writer_dir) = store();
+    remember(&writer, "Recover this row when the key arrives.");
+    let source = Replica::new(
+        writer,
+        Arc::new(NatsHub::new(server.other_stream())),
+        TestSealer::new(KEY, 2),
+        box_of(2),
+    );
+    while source.run_round().await.unwrap() > 0 {}
+    server.rollout.store(true, Ordering::SeqCst);
+    let (db, _dir) = store();
+    db.with_connection(|conn| conn.execute_batch(
+        "UPDATE replica_state SET stream_seq=1,stream_created='the live test stream';
+         INSERT INTO replica_rejects(stream_seq,subject,reason,recorded_at) VALUES (1,'memory','unread by ck-mc old: unknown body',1);"
+    )).unwrap();
+    let (mut live, mut rollout) = live_rollout(&server, &db);
+    let key = live.epoch_wake.clone();
+    let vault = Vault::new(&[1], ("fleet_epoch_unavailable", "transient"));
+    live.sealer = vault.clone();
+    let before = server.get_calls.load(Ordering::SeqCst);
+    let (stop, receiver) = watch::channel(false);
+    let running = tokio::spawn(async move { live.run_rollout(receiver, Some(&mut rollout)).await });
+    until(|| server.get_calls.load(Ordering::SeqCst) >= before + 2).await;
+    assert_eq!(memories(&db), 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    vault.receive(2);
+    key.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), until(|| memories(&db) == 1))
+        .await
+        .expect("the idle loop must reopen the previous unread row on key notification");
+    stop.send_replace(true);
+    running.await.unwrap();
 }
 
 #[test]

@@ -205,3 +205,121 @@ async fn expired_key_holds_leave_gaps_but_never_cut_off_readable_messages() {
     assert_eq!(late.texts(missing), ["4"]);
     assert_eq!(absent.texts(missing), ["2", "4"]);
 }
+
+fn unread_at_tail(node: &Computer, tail: &StreamInfo, unread: &[u64]) {
+    node.db.with_connection(|conn| {
+        conn.execute("UPDATE replica_state SET stream_seq=?1,stream_created=?2 WHERE id=1", rusqlite::params![tail.last_seq as i64,tail.created]).unwrap();
+        for sequence in unread {
+            conn.execute("INSERT INTO replica_rejects(stream_seq,subject,reason,recorded_at) VALUES(?1,'memory','unread by ck-mc old: unknown body',1)", [*sequence as i64]).unwrap();
+        }
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disappeared_message_keeps_its_gap_without_stopping_the_reread() {
+    let hub = InMemoryHub::new();
+    body(&hub, 1, "gone", 1, "The hub discarded this.").await;
+    body(&hub, 1, "later", 1, "The next unread row still opens.").await;
+    hub.forget(1);
+    let node = Computer::new(&hub, 2);
+    let tail = hub.info().await.unwrap();
+    unread_at_tail(&node, &tail, &[1, 2]);
+    node.replica
+        .drain_round(&Admission::ungated(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(node.live(), ["The next unread row still opens."]);
+    assert_eq!(
+        node.texts(&format!(
+            "SELECT CAST(stream_seq AS TEXT) FROM replica_rejects WHERE {UNREAD}"
+        )),
+        ["1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_missing_key_does_not_stop_later_restore_or_reread() {
+    let hub = InMemoryHub::new();
+    body(&hub, 3, "missing", 1, "Still waiting for the key.").await;
+    body(&hub, 1, "later", 1, "Read past the unopened row.").await;
+    let mut node = Computer::new(&hub, 2);
+    node.with_vault(&hub, 2, Vault::new(&[1], REFUSAL), Arc::new(UnknownEpochs));
+    unread_at_tail(&node, &hub.info().await.unwrap(), &[1, 2]);
+    node.db
+        .with_connection(|conn| {
+            conn.execute_batch("INSERT INTO replica_restore VALUES('missing',1),('later',2)")
+        })
+        .unwrap();
+    node.replica
+        .drain_round(&Admission::ungated(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(node.live(), ["Read past the unopened row."]);
+    assert_eq!(
+        node.texts("SELECT global_id FROM replica_restore"),
+        ["missing"]
+    );
+    assert_eq!(
+        node.texts(&format!(
+            "SELECT CAST(stream_seq AS TEXT) FROM replica_rejects WHERE {UNREAD}"
+        )),
+        ["1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_names_the_wrong_row_stays_as_gap_evidence() {
+    let hub = InMemoryHub::new();
+    body(
+        &hub,
+        1,
+        "other",
+        1,
+        "The subject did not restore the expected row.",
+    )
+    .await;
+    body(&hub, 1, "later", 1, "This restore does name the right row.").await;
+    let node = Computer::new(&hub, 2);
+    unread_at_tail(&node, &hub.info().await.unwrap(), &[]);
+    node.db
+        .with_connection(|conn| {
+            conn.execute_batch("INSERT INTO replica_restore VALUES('wanted',1),('later',2)")
+        })
+        .unwrap();
+    node.replica
+        .drain_round(&Admission::ungated(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.texts("SELECT global_id FROM replica_restore"),
+        ["wanted"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unread_message_beyond_the_closed_cutoff_cannot_be_passed() {
+    let hub = InMemoryHub::new();
+    body(
+        &hub,
+        3,
+        "sealed",
+        1,
+        "The missing key in the sealed prefix.",
+    )
+    .await;
+    body(&hub, 4, "after", 1, "This message is outside the cutoff.").await;
+    let mut node = Computer::new(&hub, 2);
+    node.with_vault(&hub, 2, Vault::new(&[1], REFUSAL), Arc::new(UnknownEpochs));
+    assert!(node
+        .replica
+        .drain_round(&Admission::ungated(), Some(1))
+        .await
+        .is_err());
+    assert_eq!(node.replica.position().unwrap(), 1);
+    assert_eq!(
+        node.texts(&format!(
+            "SELECT CAST(stream_seq AS TEXT) FROM replica_rejects WHERE {UNREAD}"
+        )),
+        ["1"]
+    );
+}
