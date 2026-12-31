@@ -22,6 +22,9 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
 pub(crate) const DEFAULT_MODEL: &str = "qwen3-embedding-0.6b";
 
+/// Counts a text's tokens.
+type Count = fn(&str) -> usize;
+
 /// A Synapse module named `module`. `models.list` answers with `catalog`
 /// (refused as an unregistered module is while it is `None`); each vector
 /// is `[bytes of the text, 1]`, so a test can tell which text it came from.
@@ -46,6 +49,17 @@ pub(crate) struct Fake {
     job: Mutex<Option<Value>>,
     /// The replies `embed.result` gives, in order, for a scripted job.
     results: Mutex<VecDeque<Result<Value, Refusal>>>,
+    /// How long the next `embed.batch` calls take, in order; none left is no
+    /// time at all.
+    batch_times: Mutex<VecDeque<Duration>>,
+    /// The `embed.batch` call that is refused, counted from the first, and the
+    /// code it is refused with.
+    refuse_at: Mutex<Option<(usize, &'static str)>>,
+    /// How many tokens a text has. `embed.batch` refuses the whole batch for
+    /// the first text over 8,192, as Synapse does.
+    tokens: Mutex<Option<Count>>,
+    /// That refusal doesn't name the item.
+    nameless: Mutex<bool>,
     /// Every call, as (module, method, params, when).
     calls: Mutex<Vec<(String, String, Value, Instant)>>,
 }
@@ -64,6 +78,10 @@ impl Fake {
             jobs: Mutex::default(),
             job: Mutex::default(),
             results: Mutex::default(),
+            batch_times: Mutex::default(),
+            refuse_at: Mutex::default(),
+            tokens: Mutex::default(),
+            nameless: Mutex::default(),
             calls: Mutex::default(),
         })
     }
@@ -138,6 +156,25 @@ impl Fake {
             "embed.batch" => {
                 if let Some(job) = &*self.job.lock().unwrap() {
                     return Ok(job.clone());
+                }
+                if let Some(tokens) = *self.tokens.lock().unwrap() {
+                    let items = params["items"].as_array().unwrap();
+                    let count = |item: &Value| tokens(item["text"].as_str().unwrap());
+                    if let Some(item) = items.iter().find(|item| count(item) > 8192) {
+                        // The engine puts this refusal in the reply's
+                        // `result.error`, with the item's id in `details`.
+                        let mut details = json!({"max_tokens": 8192, "tokens": count(item)});
+                        if !*self.nameless.lock().unwrap() {
+                            details["item_id"] = item["id"].clone();
+                        }
+                        return Ok(json!({"result": {"error": {
+                            "class": "permanent",
+                            "code": "sequence_too_long",
+                            "details": details,
+                            "message": "too long",
+                            "safe_to_retry_same_request": false,
+                        }}}));
+                    }
                 }
                 let rows: Vec<Value> = params["items"]
                     .as_array()
@@ -241,10 +278,25 @@ impl RunnerClient for Fake {
                 assert_eq!(timeout, CATALOG_DEADLINE);
                 *self.details_delay.lock().unwrap()
             }
+            "embed.batch" => self
+                .batch_times
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default(),
             _ => Duration::ZERO,
         };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+        let calls = self.params("embed.batch").len();
+        if let Some((_, code)) = self
+            .refuse_at
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| method == "embed.batch" && *at == calls)
+        {
+            return Err(Refusal::new(code));
         }
         let queued = self
             .refusals
@@ -778,6 +830,7 @@ async fn model_loading_is_waited_out_within_the_timeout() {
     let loading = Refusal {
         code: "model_loading".into(),
         retry_after: Some(Duration::from_millis(20)),
+        item: None,
     };
     fake.refuse("embed.query", loading.clone());
     fake.refuse("embed.query", loading.clone());
@@ -789,6 +842,7 @@ async fn model_loading_is_waited_out_within_the_timeout() {
         Refusal {
             code: "model_loading".into(),
             retry_after: Some(Duration::from_secs(60)),
+            item: None,
         },
     );
     let short =

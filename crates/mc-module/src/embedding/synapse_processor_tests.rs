@@ -169,3 +169,311 @@ async fn a_template_changes_neither_the_vectors_identity_nor_a_stored_text() {
     }
     assert_eq!(ids[0], ids[1]);
 }
+
+#[tokio::test]
+async fn a_group_ends_at_the_recommended_texts_or_tokens() {
+    let budget = |policy: Value| row_with("recommended_batch", policy);
+    let long = |tokens: usize| "x".repeat(tokens * 4);
+    for (row, texts, groups) in [
+        (row(), texts(10), vec![8, 2]),
+        // Four texts of 1,024 tokens: three are exactly the budget.
+        (row(), vec![long(1024); 4], vec![3, 1]),
+        // A text above the budget goes alone.
+        (
+            budget(json!({"rows": 8, "token_budget": 100})),
+            vec![long(10), long(1000), long(10), long(10)],
+            vec![1, 1, 2],
+        ),
+        // Without a number of tokens only the number of texts counts.
+        (budget(json!({"rows": 3})), vec![long(1024); 4], vec![3, 1]),
+        (budget(json!(4)), vec![long(2000); 5], vec![4, 1]),
+    ] {
+        let (fake, provider) = serving(row);
+        let vectors = provider.embed_documents(&texts).await.unwrap();
+        assert_eq!(group_sizes(&fake), groups);
+        for (vector, text) in vectors.iter().zip(&texts) {
+            assert_eq!(vector.as_ref().unwrap()[0], text.len() as f32);
+        }
+    }
+}
+
+/// Four groups of 119 seconds: far more than one group may take, and all of
+/// them count.
+#[tokio::test(start_paused = true)]
+async fn each_group_on_a_processor_has_two_minutes_of_its_own() {
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[119; 4]);
+    let start = Instant::now();
+    let vectors = provider.embed_documents(&texts(32)).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(4 * 119));
+    assert_eq!(made(&vectors), [true; 32]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_on_a_graphics_card_has_thirty_seconds() {
+    for class in [json!("metal"), Value::Null] {
+        let (fake, provider) = serving(row_with("device_class", class));
+        *fake.batch_times.lock().unwrap() = seconds(&[29, 29, 31]);
+        let start = Instant::now();
+        let vectors = provider.embed_documents(&texts(24)).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(29 + 29 + 30));
+        assert_eq!(
+            made(&vectors),
+            [[true; 16].as_slice(), &[false; 8]].concat()
+        );
+    }
+}
+
+/// The second of three groups takes too long, or fails. The first one's
+/// vectors come back and the third isn't tried.
+#[tokio::test(start_paused = true)]
+async fn finished_groups_survive_the_group_that_ends_the_call() {
+    for failure in [None, Some("engine_failed"), Some("backend_unavailable")] {
+        let (fake, provider) = serving(row());
+        match failure {
+            Some(code) => *fake.refuse_at.lock().unwrap() = Some((2, code)),
+            None => *fake.batch_times.lock().unwrap() = seconds(&[1, 121, 1]),
+        }
+        let vectors = provider.embed_documents(&texts(24)).await.unwrap();
+        assert_eq!(
+            made(&vectors),
+            [[true; 8].as_slice(), &[false; 16]].concat()
+        );
+        assert_eq!(fake.params("embed.batch").len(), 2, "{failure:?}");
+    }
+}
+
+/// When the first group is the one that fails there is nothing to return.
+#[tokio::test(start_paused = true)]
+async fn a_call_without_a_single_vector_fails() {
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[121]);
+    assert_eq!(
+        provider.try_embed_documents(&texts(24)).await,
+        Err(DocumentsFailure::Failed)
+    );
+    assert_eq!(fake.params("embed.batch").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_group_starts_once_the_callers_time_is_over() {
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[80; 4]);
+    let start = Instant::now();
+    let until = start + Duration::from_secs(90);
+    let vectors = provider
+        .embed_documents_until(&texts(32), until)
+        .await
+        .unwrap();
+    // The second group began in time and was let finish.
+    assert_eq!(start.elapsed(), Duration::from_secs(160));
+    assert_eq!(
+        made(&vectors),
+        [[true; 16].as_slice(), &[false; 16]].concat()
+    );
+    // A caller whose time is already over still gets one group.
+    let vectors = provider.embed_documents_until(&texts(16), until).await;
+    assert_eq!(
+        made(&vectors.unwrap()),
+        [[true; 8].as_slice(), &[false; 8]].concat()
+    );
+}
+
+/// Requests to an endpoint stop for five minutes after three failures. A
+/// processor that needs its time isn't treated so: every call is made, and
+/// searches go on.
+#[tokio::test(start_paused = true)]
+async fn a_slow_processor_is_asked_again_every_time() {
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[121; 6]);
+    for calls in 1..=6 {
+        assert!(provider.embed_documents(&texts(1)).await.is_none());
+        assert_eq!(fake.params("embed.batch").len(), calls);
+    }
+    assert!(provider.embed_search_query("where is it").await.is_some());
+    assert!(provider.embed_documents(&texts(1)).await.is_some());
+}
+
+/// The most tokens the small model's tokenizer makes of `text`: a line break
+/// is one, the text behind it and at the start gets a mark in front, and
+/// digits are one each. With the start and end tokens.
+fn worst_case(text: &str) -> usize {
+    let marks = text.split('\n').filter(|line| !line.is_empty()).count();
+    2 + marks + text.len()
+}
+
+fn too_long(text: &str) -> usize {
+    if text.starts_with("too long") {
+        9_000
+    } else {
+        text.len()
+    }
+}
+
+fn add_memories(db: &ContextDb, contents: &[String]) {
+    for content in contents {
+        upkeep::test_support::add_memory(db, "pj", content, "active");
+    }
+}
+
+/// The contents of the memories without a vector.
+fn unembedded(db: &ContextDb) -> Vec<String> {
+    db.with_connection(|conn| {
+        conn.prepare(
+            "SELECT content FROM memories WHERE id NOT IN (SELECT memory_id FROM memory_embeddings) ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    })
+}
+
+fn plan(provider: Provider) -> Plan {
+    Plan {
+        memory: true,
+        embedding: Some(provider),
+        git: None,
+    }
+}
+
+/// Twelve thousand tokens in eight thousand bytes, if line breaks didn't
+/// count when the text is cut.
+#[tokio::test]
+async fn a_memory_of_short_lines_of_digits_fits_the_small_model() {
+    let digits = "1\n".repeat(5_000);
+    for (id, bytes) in [(BEKKO, 5_450), ("gte-modernbert-base-metal", 8_176)] {
+        let (_dir, db) = database();
+        add_memories(&db, &[digits.clone(), "behind it".into()]);
+        let (fake, provider) = serving(templated(id, Value::Null));
+        if id == BEKKO {
+            *fake.tokens.lock().unwrap() = Some(worst_case);
+        }
+        upkeep::run_project(&db, "pj", Path::new("."), &plan(provider), &|| 1).await;
+        assert_eq!(unembedded(&db), [""; 0]);
+        let text = fake.params("embed.batch")[0]["items"][0]["text"].clone();
+        let text = text.as_str().unwrap();
+        // As much of the text as the limit takes, and no more.
+        assert_eq!(text.len(), bytes, "{id}");
+        assert!(digits.starts_with(text));
+    }
+}
+
+/// A text the engine won't take is the text's fault. The others of its group
+/// get their vectors at once when the refusal names it. When it doesn't, the
+/// texts go one at a time once nothing else of the page is left.
+#[tokio::test]
+async fn a_refused_memory_leaves_the_ones_behind_it_with_their_vectors() {
+    for (nameless, rounds) in [(false, 1), (true, 2)] {
+        let (_dir, db) = database();
+        add_memories(&db, &["too long to embed".into()]);
+        add_memories(&db, &texts(20));
+        let (fake, provider) = serving(row());
+        *fake.tokens.lock().unwrap() = Some(too_long);
+        *fake.nameless.lock().unwrap() = nameless;
+        for round in 1..=rounds {
+            assert!(unembedded(&db).len() > 1, "before round {round}");
+            upkeep::run_project(&db, "pj", Path::new("."), &plan(provider.clone()), &|| 1).await;
+        }
+        assert_eq!(
+            unembedded(&db),
+            ["too long to embed"],
+            "nameless: {nameless}"
+        );
+        if !nameless {
+            // Refused once, sent again without it, then the other groups.
+            assert_eq!(group_sizes(&fake), [8, 7, 8, 5]);
+        }
+        assert!(provider.serving_model_id().is_some(), "the lane is fine");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_of_refused_texts_is_a_refusal_and_not_a_failure() {
+    let (fake, provider) = serving(row());
+    *fake.tokens.lock().unwrap() = Some(too_long);
+    let refused = vec!["too long a".to_owned(), "too long b".to_owned()];
+    assert_eq!(
+        provider.try_embed_documents(&refused).await,
+        Err(DocumentsFailure::Refused)
+    );
+    // Another failure in the same call says more than the refusal.
+    let mut later = texts(16);
+    later[..8].fill("too long".into());
+    *fake.nameless.lock().unwrap() = true;
+    *fake.refuse_at.lock().unwrap() = Some((fake.params("embed.batch").len() + 2, "engine_failed"));
+    assert_eq!(
+        provider.try_embed_documents(&later).await,
+        Err(DocumentsFailure::Failed)
+    );
+}
+
+/// 5,000 memories on a slow processor: the round ends one group after its
+/// minute, with everything saved that was made.
+#[tokio::test(start_paused = true)]
+async fn a_round_of_memories_ends_one_group_after_its_time() {
+    let (_dir, db) = database();
+    add_memories(&db, &texts(100));
+    let (fake, provider) = serving(row());
+    *fake.batch_times.lock().unwrap() = seconds(&[50; 20]);
+    let start = Instant::now();
+    let report = upkeep::run_project(&db, "pj", Path::new("."), &plan(provider), &|| 1).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(100));
+    assert_eq!(report.memories_embedded, 16);
+    assert!(
+        report.memory_backlog,
+        "the rest goes on after a short pause"
+    );
+}
+
+/// The lease of a sweep lasts five minutes and is renewed between batches of
+/// 16 commits. A batch that a slow processor would work on for longer stops
+/// while the lease still holds.
+#[tokio::test(start_paused = true)]
+async fn a_batch_of_commits_ends_while_its_lease_holds() {
+    let (dir, db) = database();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    git(&["init", "-q"]);
+    for index in 0..16 {
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("commit {index}"),
+        ]);
+    }
+    let (fake, provider) = serving(row_with("recommended_batch", json!(1)));
+    *fake.batch_times.lock().unwrap() = seconds(&[119; 16]);
+    let start = Instant::now();
+    let wall = crate::memory_writes::now_ms();
+    let clock = || wall + start.elapsed().as_millis() as i64;
+    let plan = Plan {
+        git: Some(upkeep::GitIndexing {
+            since_days: 30,
+            max_commits: 100,
+        }),
+        ..plan(provider)
+    };
+    let report = upkeep::run_project(&db, "pj", &repo, &plan, &clock).await;
+    assert!(
+        matches!(
+            report.sweep,
+            Some(upkeep::Sweep::Indexed { embedded: 2, .. })
+        ),
+        "{report:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5 * 60));
+}

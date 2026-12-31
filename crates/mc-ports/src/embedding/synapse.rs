@@ -43,6 +43,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -51,7 +52,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::SearchFailure;
+use super::{DocumentsFailure, SearchFailure};
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 use crate::client::RunnerClient;
@@ -87,6 +88,10 @@ const SPECIAL_TOKENS: u64 = 16;
 /// Texts per `embed.batch` call when the lane's row recommends no number.
 const DEFAULT_BATCH: usize = 16;
 const MAX_BATCH: usize = 64;
+/// How long one group of texts may take on a lane that runs on the processor.
+/// Such a lane does about a thousand tokens a second when the computer is
+/// idle, and less beside other work.
+const PROCESSOR_GROUP_TIME: Duration = Duration::from_secs(120);
 /// How long a `model_loading` refusal that names no wait is waited out.
 const LOADING_WAIT: Duration = Duration::from_millis(250);
 /// How long to wait before asking `embed.result` again for a batch job's
@@ -116,13 +121,19 @@ const LANE_GONE: [&str; 9] = [
     "remote_deployment_changed",
 ];
 
+/// Refusals of what one text of a request carries. The lane is fine, and the
+/// other texts pass without that one.
+const TEXT_REFUSED: [&str; 1] = ["sequence_too_long"];
+
 /// A Synapse call that got no usable answer: the module's refusal code, or a
 /// fixed one such as `missing_synapse` when ck-mc couldn't reach the module,
-/// and how long to wait before trying again when the refusal says so.
+/// how long to wait before trying again when the refusal says so, and the
+/// item of a batch it is about when it names one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub code: String,
     pub retry_after: Option<Duration>,
+    pub item: Option<String>,
 }
 
 impl Refusal {
@@ -130,14 +141,17 @@ impl Refusal {
         Self {
             code: code.into(),
             retry_after: None,
+            item: None,
         }
     }
 
-    /// A refusal whose error `detail` may carry `retry_after_ms`.
+    /// A refusal whose error `detail` may carry `retry_after_ms` and
+    /// `item_id`.
     pub fn from_detail(code: impl Into<String>, detail: Option<&Value>) -> Self {
         Self {
             code: code.into(),
             retry_after: detail.and_then(retry_after),
+            item: detail.and_then(item),
         }
     }
 }
@@ -147,6 +161,10 @@ fn retry_after(value: &Value) -> Option<Duration> {
         .get("retry_after_ms")
         .and_then(Value::as_u64)
         .map(Duration::from_millis)
+}
+
+fn item(detail: &Value) -> Option<String> {
+    detail.get("item_id")?.as_str().map(str::to_owned)
 }
 
 type Answer = Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send>>;
@@ -586,6 +604,8 @@ impl Link {
             Failure::Unavailable(SearchFailure::Unavailable)
         } else if refusal.code == "deadline_exceeded" {
             Failure::TimedOut
+        } else if TEXT_REFUSED.contains(&refusal.code.as_str()) {
+            Failure::Refused(refusal.item.clone())
         } else {
             Failure::Failed
         }
@@ -844,6 +864,11 @@ struct Lane {
     max_tokens: u64,
     /// Texts per `embed.batch` call.
     batch: usize,
+    /// About how many tokens one `embed.batch` call should carry, when the
+    /// lane's row says so.
+    batch_tokens: Option<u64>,
+    /// The lane runs on the processor.
+    processor: bool,
     question: Question,
 }
 
@@ -901,9 +926,12 @@ impl Lane {
         {
             return None;
         }
-        let batch = match &row["recommended_batch"] {
-            Value::Object(policy) => policy.get("rows").and_then(crate::config::integer),
-            value => crate::config::integer(value),
+        let (batch, batch_tokens) = match &row["recommended_batch"] {
+            Value::Object(policy) => {
+                let number = |key| policy.get(key).and_then(crate::config::integer);
+                (number("rows"), number("token_budget"))
+            }
+            value => (crate::config::integer(value), None),
         };
         Some(Self {
             id: id.to_owned(),
@@ -916,6 +944,8 @@ impl Lane {
             batch: batch.map_or(DEFAULT_BATCH, |rows| {
                 rows.clamp(1, MAX_BATCH as u64) as usize
             }),
+            batch_tokens: batch_tokens.filter(|tokens| *tokens > 0),
+            processor: row["device_class"].as_str() == Some("cpu"),
             question: Question::of(row, id),
         })
     }
@@ -978,6 +1008,34 @@ impl Lane {
         let form = self.weight(before) + self.weight(after);
         self.cut(&mut query, self.input_limit().saturating_sub(form));
         format!("{before}{query}{after}")
+    }
+
+    /// How `inputs` are divided over `embed.batch` calls: a group ends at the
+    /// number of texts or of tokens the lane recommends, whichever comes
+    /// first. A text larger than the recommended tokens goes alone.
+    fn groups(&self, inputs: &[String]) -> Vec<Range<usize>> {
+        let budget = self.batch_tokens.unwrap_or(u64::MAX);
+        let mut groups = Vec::new();
+        let (mut start, mut tokens) = (0, 0_u64);
+        for (index, input) in inputs.iter().enumerate() {
+            let more = crate::tokens::bytes(input.len() as u64);
+            if index > start && (index - start == self.batch || tokens + more > budget) {
+                groups.push(start..index);
+                (start, tokens) = (index, 0);
+            }
+            tokens += more;
+        }
+        groups.push(start..inputs.len());
+        groups
+    }
+
+    /// How long one group may take; `usual` on a graphics card.
+    fn group_time(&self, usual: Duration) -> Duration {
+        if self.processor {
+            usual.max(PROCESSOR_GROUP_TIME)
+        } else {
+            usual
+        }
     }
 
     /// Name the lane, its fingerprint and its table epoch in a request.
@@ -1087,6 +1145,7 @@ fn body(reply: Value) -> Result<Value, Refusal> {
         return Err(Refusal {
             code: code.to_owned(),
             retry_after: retry_after(error).or_else(|| error.get("detail").and_then(retry_after)),
+            item: error.get("details").and_then(item),
         });
     }
     let Value::Object(members) = &mut body else {
@@ -1159,6 +1218,9 @@ enum Failure {
     Unavailable(SearchFailure),
     TimedOut,
     Failed,
+    /// The lane won't take one of the texts ([`TEXT_REFUSED`]): the item, when
+    /// the refusal names it.
+    Refused(Option<String>),
     /// An answer with no usable vector.
     Unusable,
 }
@@ -1168,7 +1230,7 @@ impl Failure {
         match self {
             Self::Unavailable(_) => "unavailable",
             Self::TimedOut => "timeout",
-            Self::Failed => "failed",
+            Self::Failed | Self::Refused(_) => "failed",
             Self::Unusable => "unusable",
         }
     }
@@ -1177,7 +1239,7 @@ impl Failure {
         match self {
             Self::Unavailable(reason) => reason,
             Self::TimedOut => SearchFailure::TimedOut,
-            Self::Failed | Self::Unusable => SearchFailure::Failed,
+            Self::Failed | Self::Refused(_) | Self::Unusable => SearchFailure::Failed,
         }
     }
 }
@@ -1386,90 +1448,158 @@ impl Synapse {
         }
     }
 
-    /// Embed stored texts as they are, one slot per text in order: `None`
-    /// when a request failed, a `None` slot when only that text's vector
-    /// came back unusable, or when a batch job ended before it gave one.
-    pub(crate) async fn documents(&self, texts: &[String]) -> Option<Vec<Option<Vec<f32>>>> {
+    /// Embed stored texts as they are, one slot per text in order.
+    ///
+    /// The texts go in groups ([`Lane::groups`]), each with a time limit of
+    /// its own, so a slow lane loses at most the group it is working on. The
+    /// first group that fails or runs out of time ends the call, and no group
+    /// starts once `until` has passed. The vectors made by then are returned;
+    /// a `None` slot is a text to embed on a later run. A text the lane
+    /// refuses costs only itself its vector when the refusal names it, and
+    /// its group otherwise.
+    ///
+    /// When not one text got a vector, a failure is an error, and so is a
+    /// refusal: the caller can then send the texts one by one.
+    pub(crate) async fn documents(
+        &self,
+        texts: &[String],
+        until: Option<Instant>,
+    ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         if texts.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        let deadline = Instant::now() + self.fetch_timeout;
-        let work = async {
-            let (link, lane) = self.bound_lane().await.map_err(Failure::Unavailable)?;
-            let inputs: Vec<String> = texts
-                .iter()
-                .map(|text| {
-                    let mut input = if text.trim().is_empty() { " " } else { text }.to_owned();
-                    lane.cut(&mut input, lane.input_limit());
-                    input
-                })
-                .collect();
-            let mut slots: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
-            for (page, texts) in inputs.chunks(lane.batch).enumerate() {
-                let start = page * lane.batch;
-                let ids: Vec<String> = (start..start + texts.len())
-                    .map(|index| format!("item:{index}"))
-                    .collect();
-                let hashes: Vec<String> = texts.iter().map(|text| sha256_hex(text)).collect();
-                let key = request_key(&lane, &ids, &hashes);
-                let items: Vec<Value> = ids
-                    .iter()
-                    .zip(texts)
-                    .zip(&hashes)
-                    .map(|((id, text), hash)| json!({"id": id, "text": text, "content_sha256": hash}))
-                    .collect();
-                let mut params = json!({"items": items, "request_key": key, "purpose": "passage"});
-                lane.constrain(&mut params);
-                let reply = link
-                    .send(
-                        &self.module,
-                        &self.model,
-                        &lane,
-                        "embed.batch",
-                        &params,
-                        deadline,
-                    )
-                    .await?;
-                let (found, end) = match reply["job_id"].as_str() {
-                    Some(job) => {
-                        let pages = link
-                            .results(&self.module, &self.model, &lane, job, deadline)
-                            .await?;
-                        (pages.rows, pages.end)
-                    }
-                    None => (rows(&reply).cloned().ok_or(Failure::Unusable)?, End::Done),
-                };
-                for row in found {
-                    let index = row["id"]
-                        .as_str()
-                        .and_then(|id| ids.iter().position(|known| known == id))
-                        .ok_or(Failure::Unusable)?;
-                    slots[start + index] = vector(&row);
-                }
-                // A job that ran out of time or failed ends the request, as
-                // a refused batch does, but the vectors read so far are kept:
-                // the texts without one are embedded on a later run. A job
-                // Synapse no longer knows ends only itself.
-                match end {
-                    End::Done | End::Gone => {}
-                    End::OutOfTime => break,
-                    End::Failed(failure) if slots.iter().all(Option::is_none) => {
-                        return Err(failure)
-                    }
-                    End::Failed(_) => break,
-                }
-            }
-            // One lane gives one width; a reply mixing widths is not used.
-            let mut widths = slots.iter().flatten().map(Vec::len);
-            let first = widths.next();
-            if widths.any(|width| Some(width) != first) {
-                return Err(Failure::Unusable);
-            }
-            Ok(slots)
+        let Ok(Ok((link, lane))) =
+            tokio::time::timeout(self.fetch_timeout, self.bound_lane()).await
+        else {
+            return Err(DocumentsFailure::Failed);
         };
-        match tokio::time::timeout(self.fetch_timeout, work).await {
-            Ok(Ok(slots)) => Some(slots),
-            _ => None,
+        let inputs: Vec<String> = texts
+            .iter()
+            .map(|text| {
+                let mut input = if text.trim().is_empty() { " " } else { text }.to_owned();
+                lane.cut(&mut input, lane.input_limit());
+                input
+            })
+            .collect();
+        let mut slots: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+        let (mut refused, mut failed) = (false, false);
+        'groups: for group in lane.groups(&inputs) {
+            if group.start > 0 && until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+            let deadline = Instant::now() + lane.group_time(self.fetch_timeout);
+            let mut sent: Vec<usize> = group.collect();
+            loop {
+                let batch = self.batch(&link, &lane, &inputs, &sent, deadline);
+                let (found, ended) = match tokio::time::timeout_at(deadline, batch).await {
+                    Ok(Ok(answer)) => answer,
+                    Ok(Err(failure)) => (Vec::new(), Some(failure)),
+                    Err(_) => (Vec::new(), Some(Failure::TimedOut)),
+                };
+                for (index, vector) in found {
+                    slots[index] = vector;
+                }
+                match ended {
+                    None => break,
+                    Some(Failure::Refused(item)) => {
+                        refused = true;
+                        let named = item
+                            .and_then(|item| sent.iter().position(|index| item_id(*index) == item));
+                        match named {
+                            Some(at) if sent.len() > 1 => sent.remove(at),
+                            _ => break,
+                        };
+                    }
+                    Some(_) => {
+                        failed = true;
+                        break 'groups;
+                    }
+                }
+            }
+        }
+        // One lane gives one width; a reply mixing widths is not used.
+        let mut widths = slots.iter().flatten().map(Vec::len);
+        let first = widths.next();
+        if widths.any(|width| Some(width) != first) {
+            return Err(DocumentsFailure::Failed);
+        }
+        match first {
+            None if failed => Err(DocumentsFailure::Failed),
+            None if refused => Err(DocumentsFailure::Refused),
+            _ => Ok(slots),
         }
     }
+
+    /// One `embed.batch` call with the texts of `inputs` that `sent` counts
+    /// up, and its job's pages when Synapse makes it a job: each text's
+    /// vector, `None` when it was unusable, and how the batch ended when that
+    /// was early.
+    async fn batch(
+        &self,
+        link: &Link,
+        lane: &Lane,
+        inputs: &[String],
+        sent: &[usize],
+        deadline: Instant,
+    ) -> Result<(Vec<Embedded>, Option<Failure>), Failure> {
+        let ids: Vec<String> = sent.iter().map(|index| item_id(*index)).collect();
+        let hashes: Vec<String> = sent
+            .iter()
+            .map(|index| sha256_hex(&inputs[*index]))
+            .collect();
+        let key = request_key(lane, &ids, &hashes);
+        let items: Vec<Value> = ids
+            .iter()
+            .zip(sent)
+            .zip(&hashes)
+            .map(|((id, index), hash)| {
+                json!({"id": id, "text": inputs[*index], "content_sha256": hash})
+            })
+            .collect();
+        let mut params = json!({"items": items, "request_key": key, "purpose": "passage"});
+        lane.constrain(&mut params);
+        let reply = link
+            .send(
+                &self.module,
+                &self.model,
+                lane,
+                "embed.batch",
+                &params,
+                deadline,
+            )
+            .await?;
+        let (rows, end) = match reply["job_id"].as_str() {
+            Some(job) => {
+                let pages = link
+                    .results(&self.module, &self.model, lane, job, deadline)
+                    .await?;
+                (pages.rows, pages.end)
+            }
+            None => (rows(&reply).cloned().ok_or(Failure::Unusable)?, End::Done),
+        };
+        let found = rows
+            .iter()
+            .map(|row| {
+                let id = row["id"].as_str()?;
+                let at = ids.iter().position(|known| known == id)?;
+                Some((sent[at], vector(row)))
+            })
+            .collect::<Option<_>>()
+            .ok_or(Failure::Unusable)?;
+        // A job Synapse no longer knows ends only itself.
+        let ended = match end {
+            End::Done | End::Gone => None,
+            End::OutOfTime => Some(Failure::TimedOut),
+            End::Failed(failure) => Some(failure),
+        };
+        Ok((found, ended))
+    }
+}
+
+/// A text's place in a call, and its vector when that was usable.
+type Embedded = (usize, Option<Vec<f32>>);
+
+/// The name a text goes by in a batch: its place in the call.
+fn item_id(index: usize) -> String {
+    format!("item:{index}")
 }

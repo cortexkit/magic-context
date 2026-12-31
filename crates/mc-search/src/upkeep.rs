@@ -76,6 +76,8 @@ const COMMIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// and is renewed after each embedding batch, well inside its five minutes.
 const SWEEP_COOLDOWN_MS: i64 = 10 * 60_000;
 const LEASE_TTL_MS: i64 = 5 * 60_000;
+/// How long a batch of commits may go on starting requests: half the lease.
+const COMMIT_BATCH_TIME: Duration = Duration::from_millis(LEASE_TTL_MS as u64 / 2);
 /// A folder that is not a repository, or has no commits yet, is probed again
 /// after a day instead of failing the same way every run.
 const NON_INDEXABLE_REPROBE_MS: i64 = 24 * 60 * 60_000;
@@ -377,13 +379,16 @@ async fn embed_memories(
         Provider::Http(_) => HTTP_MEMORY_PAGE,
         Provider::Synapse(_) => MEMORY_PAGE,
     };
+    // A page is many requests on a slow processor, and only the one under way
+    // may outlast the round.
+    let until = tokio::time::Instant::now() + MEMORY_DRAIN_DEADLINE;
     drain_memories(
         db,
         project,
         &Asked::of(provider),
         page_size,
         Moment::now,
-        |texts| async move { provider.try_embed_documents(&texts).await },
+        |texts| async move { provider.embed_documents_until(&texts, until).await },
     )
     .await
 }
@@ -924,9 +929,16 @@ async fn embed_commits(
 ) -> usize {
     let asked = Asked::of(provider);
     let model_id = asked.model_id.as_str();
-    let deadline = Instant::now() + COMMIT_DRAIN_DEADLINE;
+    let now = tokio::time::Instant::now;
+    let deadline = now() + COMMIT_DRAIN_DEADLINE;
     let mut splits = Splits::new(db, &asked, crate::memory_writes::now_ms());
-    let embed = |texts: Vec<String>| async move { provider.try_embed_documents(&texts).await };
+    let embed = |texts: Vec<String>| async move {
+        // The lease is renewed between batches, so a batch must end while it
+        // still holds, even when its last request takes the two minutes a
+        // processor may need.
+        let until = deadline.min(now() + COMMIT_BATCH_TIME);
+        provider.embed_documents_until(&texts, until).await
+    };
     let holds_lease = || {
         let renewed = db.with_connection(|conn| renew_lease(conn, project, holder, clock()));
         matches!(renewed, Ok(true))
@@ -935,7 +947,7 @@ async fn embed_commits(
     // isn't read again in this round.
     let mut after = COMMIT_RESUME.get(db, project, &asked.sent_as);
     let (mut total, mut read_any) = (0, false);
-    while total < COMMIT_DRAIN_MAX && Instant::now() < deadline {
+    while total < COMMIT_DRAIN_MAX && now() < deadline {
         let rows = db.with_connection(|conn| -> rusqlite::Result<Vec<(String, String, i64)>> {
             let (time, sha) = after.clone().unzip();
             let mut statement = conn.prepare(
@@ -970,11 +982,11 @@ async fn embed_commits(
             texts,
             &mut splits,
             crate::memory_writes::now_ms(),
-            || Instant::now() < deadline && holds_lease(),
+            || now() < deadline && holds_lease(),
             &embed,
         )
         .await;
-        let now = clock();
+        let saved_at = clock();
         let saved = db.with_connection(|conn| -> rusqlite::Result<usize> {
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut saved = 0;
@@ -992,7 +1004,7 @@ async fn embed_commits(
                             sha,
                             encode(&vector),
                             model_id,
-                            now
+                            saved_at
                         ])?;
                     }
                 }

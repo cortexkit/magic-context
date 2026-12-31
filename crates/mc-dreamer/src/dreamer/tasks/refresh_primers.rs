@@ -60,6 +60,9 @@ const NO_ORIENTATION: &str = "none";
 /// What a child whose completed reply holds no usable answer is told, once,
 /// after why the reply can't be read ([`TaskInput::reformat`]).
 pub(crate) const REFORMAT: &str = "Reply with only the JSON object `{\"answer\": \"...\"}`, `{\"answer\": \"\"}` when you could not find the code, and nothing else.";
+/// How long a run goes on starting groups of questions to embed. The ones left
+/// cluster by their text, and get their vectors on a later run.
+const EMBED_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// The action a task declaration names writing an answer by.
 const ACTION: &str = "set-primer-answer";
 
@@ -446,7 +449,8 @@ impl Task for RefreshPrimers {
                     .iter()
                     .map(|(_, question)| question.clone())
                     .collect();
-                match provider.embed_documents(&questions).await {
+                let until = tokio::time::Instant::now() + EMBED_TIME;
+                match provider.embed_documents_until(&questions, until).await.ok() {
                     Some(made) => {
                         vectors = missing
                             .iter()

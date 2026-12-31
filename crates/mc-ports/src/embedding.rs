@@ -369,19 +369,31 @@ impl Provider {
         self.try_embed_documents(texts).await.ok()
     }
 
-    /// [`Self::embed_documents`], with why the whole request failed. A Synapse
-    /// module never refuses a request for its texts: each is cut to a length
-    /// its lane always takes.
+    /// [`Self::embed_documents`], with why the whole request failed.
     pub async fn try_embed_documents(
         &self,
         texts: &[String],
     ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         match self {
             Self::Http(http) => http.embed_documents(texts).await,
-            Self::Synapse(provider) => provider
-                .documents(texts)
-                .await
-                .ok_or(DocumentsFailure::Failed),
+            Self::Synapse(provider) => provider.documents(texts, None).await,
+        }
+    }
+
+    /// [`Self::try_embed_documents`] for a caller whose round ends at `until`.
+    /// A Synapse module gets the texts in groups, and none starts after
+    /// `until`: the texts left then have a `None` slot. The group already
+    /// running finishes, so what it cost isn't lost, and that can take as long
+    /// as one group may (two minutes on a processor). An endpoint gets all
+    /// texts in one request with its own time limit, whatever `until` says.
+    pub async fn embed_documents_until(
+        &self,
+        texts: &[String],
+        until: tokio::time::Instant,
+    ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
+        match self {
+            Self::Http(http) => http.embed_documents(texts).await,
+            Self::Synapse(provider) => provider.documents(texts, Some(until)).await,
         }
     }
 }
