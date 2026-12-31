@@ -231,6 +231,43 @@ fn a_kept_body_with_no_known_position_claims_no_legacy_rank() {
 }
 
 #[test]
+fn beta1_probe_a_confirmed_delete_erases_the_already_converted_body_before_returning() {
+    use crate::memory_writes::person::{purge_approved, ReviewedDelete};
+
+    let f = Fixture::new();
+    f.settled(1, "old.first", "My invented memory to delete.");
+    f.settled(2, "old.second", "The unrelated next page.");
+    f.sql("UPDATE memories SET level = 'project', owner_id = 'p' WHERE id = 1; DELETE FROM replica_outbox;");
+    f.begin();
+    while f.value::<i64>("SELECT count(*) FROM shared_rows") == 0 {
+        assert!(
+            !convert_with_policy(&f.db, 1, Some(&|_, _| Ok(true)))
+                .unwrap()
+                .finished
+        );
+    }
+    assert_eq!(f.value::<String>("SELECT id FROM shared_rows"), "old.first");
+    assert!(matches!(
+        f.version("old.first").content(),
+        Content::Body { .. }
+    ));
+
+    f.db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        purge_approved(&tx, ReviewedDelete::from_approved_review("p", &[1])).unwrap();
+        tx.commit().unwrap();
+    });
+    assert_eq!(
+        f.value::<i64>("SELECT count(*) FROM memories WHERE id = 1"),
+        0
+    );
+    assert!(
+        f.version("old.first").content().is_deleted(),
+        "after the approved delete committed, the already-converted version still has a body",
+    );
+}
+
+#[test]
 fn settling_a_delete_between_conversion_pages_overwrites_the_old_body() {
     use crate::memory_writes::person::{purge_approved, ReviewedDelete};
     use std::fmt::Write as _;

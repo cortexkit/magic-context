@@ -130,6 +130,40 @@ pub(super) fn open_head(hub: &MemoryHub, keys: &Keys) -> (String, wire::Head) {
 }
 
 #[test]
+fn beta1_probe_a_quiet_mailbox_covers_an_edit_before_the_public_two_week_limit() {
+    let mut hub = hub();
+    let mut time = SimTime::seed(11);
+    let mut node = Node::new("writer", Keys::new([1]));
+    drain(&mut hub, &mut time, &mut [&mut node]);
+    let (_, initial_head) = open_head(&hub, &node.keys);
+
+    node.put(
+        body("one-edit", Rank::default(), "Use the green folder.", &[]),
+        true,
+    );
+    drain(&mut hub, &mut time, &mut [&mut node]);
+    let sent = run(hub.mailbox()).unwrap().last;
+    assert!(
+        sent > initial_head.at,
+        "the edit was sent after the first cut"
+    );
+    assert!(run(hub.message(sent)).unwrap().is_some());
+
+    for _ in 0..15 {
+        time.clock += 24 * 60 * 60 * 1000;
+        drain(&mut hub, &mut time, &mut [&mut node]);
+    }
+
+    let (_, head) = open_head(&hub, &node.keys);
+    assert!(
+        head.at >= sent,
+        "after 15 days online, the full set still covers sequence {} but the edit was sent at {sent}",
+        head.at,
+    );
+    assert!(run(hub.message(sent)).unwrap().is_none());
+}
+
+#[test]
 fn a_slow_clock_keeps_entropy_and_advances_logical_milliseconds() {
     let clock = SimTime::seed(1).clock;
     let fast = rank(Rank::default(), Change::Automatic, clock + 18_000_000, 0);
