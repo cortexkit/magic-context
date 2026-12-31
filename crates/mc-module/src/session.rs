@@ -339,6 +339,9 @@ pub struct Session {
     account_wait: Option<crate::summary::account_wait::Waiting>,
     /// Consecutive routing readiness refusals, forgotten on restart.
     routing_not_ready_streak: u8,
+    /// Summary rounds in a row in which no model of the person's own app
+    /// brought a result. Each one makes the next wait longer.
+    app_rounds_without_result: u8,
     /// What the summary run in flight changed when it started, so a run the
     /// runner refuses for an account can give it back.
     run_start: Option<RunStart>,

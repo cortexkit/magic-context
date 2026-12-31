@@ -225,6 +225,33 @@ async fn an_interrupted_app_summary_that_never_started_can_try_another_entry() {
     assert_eq!(sign_ins, ["fixture/account:one", "fixture/account:two"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_model_that_answers_with_the_xml_itself_writes_the_summary() {
+    let mut text = String::new();
+    let owner = Arc::new(
+        Owner::new(move |method, params| {
+            Ok(match method {
+                "personal.task_model" => choice(),
+                "personal.task_run" => {
+                    text = mc_mock_runner::child::summarize(
+                        params["messages"][0]["text"].as_str().unwrap(),
+                    );
+                    json!({"result":{"task_id":params["task_id"],"state":"running"}})
+                }
+                "personal.task_result" => {
+                    json!({"result":{"task_id":params["task_id"],"state":"done","text":text,"cut":false}})
+                }
+                "personal.task_end" => json!({"result":{"ended":true}}),
+                other => panic!("unexpected call {other}"),
+            })
+        })
+        .with_transcript(transcript()),
+    );
+    let job = job();
+    let result = run::run_tracked(&app(&owner, &job), None, &job, None).await;
+    assert!(matches!(result, Ok(Some(_))));
+}
+
 async fn interrupted_summary(
     started: Value,
 ) -> (Result<Option<Summarized>, SummaryError>, Vec<String>) {
@@ -288,7 +315,7 @@ async fn overload_retries_twice_and_only_then_excludes_the_entry() {
     let result = run::run_tracked(&app, None, &job, None).await;
     assert!(matches!(result,
         Err(SummaryError::NeverRan(wait) | SummaryError::PaidThenWait { wait, .. })
-            if wait.code == "tried_out" && wait.own_app_lasting()));
+            if wait.app_tried_out() && !wait.own_app_lasting()));
     // Both pauses must happen. Sampled backoffs would use different jitter
     // from the sleeps in the run; their documented bounds don't depend on it.
     assert!(before.elapsed() >= std::time::Duration::from_secs(8));
@@ -329,7 +356,7 @@ async fn a_known_failure_can_run_the_same_range_later_with_a_new_task_id() {
         assert!(matches!(
             run::run_tracked(&app(&owner, &job), None, &job, None).await,
             Err(SummaryError::PaidThenWait { error, wait })
-                if error.contains("fixture failure") && wait.code == "tried_out" && wait.own_app_lasting()
+                if error.contains("fixture failure") && wait.app_tried_out() && !wait.own_app_lasting()
         ));
     }
     let all = owner.calls();

@@ -1042,6 +1042,7 @@ impl Session {
             .is_some_and(|notice| setup || notice)
         {
             self.account_wait = None;
+            self.app_rounds_without_result = 0;
             self.set_no_model(None);
             return true;
         }
@@ -1313,6 +1314,16 @@ impl Session {
                 self.routing_not_ready_streak = self.routing_not_ready_streak.saturating_add(1);
             }
             _ => self.routing_not_ready_streak = 0,
+        }
+        match &mut result {
+            Err(
+                run::SummaryError::NeverRan(wait) | run::SummaryError::PaidThenWait { wait, .. },
+            ) if wait.app_tried_out() => {
+                wait.back_off_app_round(self.app_rounds_without_result);
+                self.app_rounds_without_result = self.app_rounds_without_result.saturating_add(1);
+            }
+            Ok(Some(_)) => self.app_rounds_without_result = 0,
+            _ => {}
         }
         match &mut result {
             Err(run::SummaryError::AccountWait(wait)) if session_stopped => {

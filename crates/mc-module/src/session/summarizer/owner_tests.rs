@@ -171,6 +171,64 @@ fn an_own_app_hold_blocks_emergency_summaries_until_setup_releases_it() {
     assert!(session.account_wait_admits_at(96.0, now + 60_000).is_some());
 }
 
+/// A model that never writes a usable summary is asked less and less often,
+/// and it is asked again by itself.
+#[tokio::test]
+async fn each_round_without_a_usable_summary_waits_longer_until_one_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = crate::personal::tests::route(
+        dir.path(),
+        "rounds",
+        true,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    let mut session = Session::new(
+        &route,
+        &crate::personal::tests::setup("head"),
+        crate::preset::features("head").unwrap(),
+        None,
+    );
+    session.remember_chat_scope(&route);
+    let client = crate::personal::tests::Runner::default();
+    let settings = Settings::default();
+    let failed_round = async |session: &mut Session| {
+        let now = account_wait::now_ms();
+        let wait = AccountWait::own_app_wait(
+            "opencode2",
+            "tried_out",
+            "No sign-in is left to try.",
+            None,
+            SendKind::TurnOne,
+            now,
+        )
+        .unwrap();
+        let error = "invalid turn-one reply".into();
+        let result = Err(run::SummaryError::PaidThenWait { error, wait });
+        session
+            .summary_finished(&client, &settings, result, now)
+            .await;
+        let refusal = &session.account_wait.as_ref().unwrap().refusal;
+        (refusal.until_ms - refusal.at_ms) / account_wait::MIN_WAIT_MS
+    };
+    for minutes in [15, 30, 60, 120, 240, 360, 360] {
+        assert_eq!(failed_round(&mut session).await, minutes);
+    }
+    let until = session.account_wait.as_ref().unwrap().refusal.until_ms;
+    assert!(session.account_wait_admits_at(70.0, until - 1).is_none());
+    assert!(session.account_wait_admits_at(70.0, until).is_some());
+
+    // The person changed something in the app.
+    assert!(session.release_own_app_wait(true));
+    assert!(session.account_wait.is_none());
+    assert_eq!(failed_round(&mut session).await, 15);
+    assert_eq!(failed_round(&mut session).await, 30);
+    // A model served a summary.
+    session
+        .summary_finished(&client, &settings, Ok(Some(pending().result)), 0)
+        .await;
+    assert_eq!(failed_round(&mut session).await, 15);
+}
+
 #[test]
 fn stretch_probe_agrees_with_ordinary_automatic_admission_and_leaves_state_unchanged() {
     let settings = Settings::default();

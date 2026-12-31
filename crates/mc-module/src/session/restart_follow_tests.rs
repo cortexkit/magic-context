@@ -1366,7 +1366,7 @@ fn changed_fields(before: &Session, after: &Session) -> Vec<&'static str> {
             seq, summaries, summaries_unread, damaged_summaries_from, reverted_summaries, revert_delete_failed, baseline, summarizing, open_refusal,
             refusal_unjudged, refusal_summary_due,
             following_restart, saved_turn_two_asked, stretch_check_pending, pending_publication, summary_input_deleted, account_wait,
-            routing_not_ready_streak, run_start, last_served_ms, fold_due, project, workdir,
+            routing_not_ready_streak, app_rounds_without_result, run_start, last_served_ms, fold_due, project, workdir,
             agent_id, setup_scope, chat_scope, chat_unscoped, scope_was_saved, next_baseline, next_flush, caveman, next_caveman, next_covered,
             refused_once, transcript_retry, head_stale, marker_possible, lost_view_due,
             lost_view_offers, lost_view_offer, nudges, reduce_reminder_plan, clock_note, cut,
@@ -1419,6 +1419,7 @@ async fn a_give_up_changes_nothing_in_the_chats_state_whatever_ended_it() {
             session.app.failures = 2;
             session.drain.spent = 600;
             session.routing_not_ready_streak = 3;
+            session.app_rounds_without_result = 2;
             session.account_wait = Some(crate::summary::account_wait::Waiting::new(
                 wait_until(run::now_ms() + 60_000),
                 None,
@@ -2057,6 +2058,7 @@ fn final_sent_snapshot(session: &Session) -> serde_json::Value {
         "reservation": format!("{:?}", session.reservation),
         "wrapup_attempt": session.wrapup_attempt,
         "routing_not_ready_streak": session.routing_not_ready_streak,
+        "app_rounds_without_result": session.app_rounds_without_result,
         "last_served_ms": session.last_served_ms,
         "summarizer_wait": session.summarizer_wait(),
         "wrapup_retry_deadline": format!("{:?}", session.wrapup_retry_deadline()),

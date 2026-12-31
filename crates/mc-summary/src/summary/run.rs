@@ -550,7 +550,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     .after_app_exhaustion(app_account_wait);
                     return Err(match paid_failure {
                         Some(error) => SummaryError::PaidThenWait { error, wait },
-                        None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                        None if wait.app_tried_out() => SummaryError::NeverRan(wait),
                         None => SummaryError::AccountWait(wait),
                     });
                 }
@@ -750,19 +750,15 @@ async fn run_inner<C: RunnerClient + Router>(
                     None => SummaryError::AccountWait(wait),
                 });
             }
-            Err(Failure::NeverRan(wait) | Failure::AccountWait(wait))
-                if wait.code == "tried_out" && wait.own_app_lasting() =>
-            {
+            Err(Failure::NeverRan(wait) | Failure::AccountWait(wait)) if wait.app_tried_out() => {
                 let wait = wait.after_app_exhaustion(app_account_wait);
                 return Err(match paid_failure {
                     Some(error) => SummaryError::PaidThenWait { error, wait },
-                    None if wait.own_app_lasting() => SummaryError::NeverRan(wait),
+                    None if wait.app_tried_out() => SummaryError::NeverRan(wait),
                     None => SummaryError::AccountWait(wait),
                 });
             }
-            Err(Failure::PaidThenWait { error, wait })
-                if wait.code == "tried_out" && wait.own_app_lasting() =>
-            {
+            Err(Failure::PaidThenWait { error, wait }) if wait.app_tried_out() => {
                 let wait = wait.after_app_exhaustion(app_account_wait);
                 return Err(SummaryError::PaidThenWait { error, wait });
             }

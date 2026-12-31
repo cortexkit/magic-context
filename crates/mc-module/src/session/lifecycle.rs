@@ -152,6 +152,7 @@ impl Session {
             summary_input_deleted: false,
             account_wait: None,
             routing_not_ready_streak: 0,
+            app_rounds_without_result: 0,
             run_start: None,
             last_served_ms: 0,
             fold_due: false,

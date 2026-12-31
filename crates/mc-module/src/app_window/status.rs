@@ -243,9 +243,22 @@ fn parts(breakdown: &Value) -> Vec<Value> {
 
 fn summary_wait(row: &Value) -> (Value, Vec<Value>) {
     let cause = &row["cause"];
-    if cause["code"] == "no_model" {
+    // Without a model that works the chat keeps growing, so the person has to
+    // know. The causes' own messages can name paths and accounts; they stay out.
+    let no_model = match cause["code"].as_str() {
+        Some("no_model") => Some("No model is available for summaries."),
+        Some("cost_unknown") => Some("No model is chosen for summaries."),
+        Some("not_runnable" | "tools_unsupported") => {
+            Some("The model chosen for summaries can't be used in this app.")
+        }
+        Some("tried_out") => {
+            Some("No model could write the last summary. Magic Context tries again by itself.")
+        }
+        _ => None,
+    };
+    if let Some(text) = no_model {
         return (
-            json!({"code":"no_model", "text":"No model is available for summaries."}),
+            json!({"code":cause["code"], "text":text}),
             vec![
                 json!({"code":"summaries_waiting", "text":"New summaries wait for a model. The chat keeps growing until then."}),
             ],
@@ -287,17 +300,20 @@ fn nightly(desktop: &Value) -> Value {
     let failing: Vec<_> = tasks
         .filter_map(|task| {
             let last = &task["last"];
-            let (code, text) = if matches!(last["status"].as_str(), Some("waiting" | "failed"))
-                && last["error"].as_str().is_some_and(|error| {
-                    error == "cost_unknown" || error.starts_with("cost_unknown:")
-                }) {
-                ("cost_unknown", "No model is chosen for nightly work.")
-            } else {
-                match last["status"].as_str()? {
-                    "waiting" => ("waiting", "Nightly work is waiting to run."),
-                    "failed" => ("failed", "The last run of this nightly task failed."),
-                    _ => return None,
+            let cause = last["error"]
+                .as_str()
+                .and_then(|error| error.split(':').next());
+            let (code, text) = match (last["status"].as_str()?, cause) {
+                ("waiting" | "failed", Some("cost_unknown")) => {
+                    ("cost_unknown", "No model is chosen for nightly work.")
                 }
+                ("waiting", Some("tried_out")) => (
+                    "tried_out",
+                    "No model could do this nightly task. It tries again the next night.",
+                ),
+                ("waiting", _) => ("waiting", "Nightly work is waiting to run."),
+                ("failed", _) => ("failed", "The last run of this nightly task failed."),
+                _ => return None,
             };
             Some(json!({"task": task_name(task)?, "code":code, "text":text}))
         })

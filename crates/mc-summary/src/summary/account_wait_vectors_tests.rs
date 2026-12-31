@@ -280,5 +280,32 @@ fn exhausted_app_entries_keep_the_earliest_reported_timer() {
 
     let exhausted = wait("tried_out", None).after_app_exhaustion(Some(wait("limit", None)));
     assert_eq!(exhausted.code, "tried_out");
-    assert!(exhausted.own_app_lasting());
+    assert_eq!(exhausted.until_ms, 1_000 + 15 * MIN_WAIT_MS);
+    assert_eq!(exhausted.own_app_setup(), Some("pi"));
+}
+
+/// Nothing left in one round says nothing about the next, so only a missing
+/// setting or a closed app waits without a time.
+#[test]
+fn a_round_without_a_result_ends_and_the_next_waits_are_longer() {
+    let wait = |code| {
+        AccountWait::own_app_wait("pi", code, "fixture", None, SendKind::TurnOne, 1_000).unwrap()
+    };
+    let mut round = wait("tried_out");
+    assert!(round.app_tried_out() && !round.own_app_lasting());
+    let mut minutes = Vec::new();
+    for earlier in [0, 1, 2, 3, 4, 5, u8::MAX] {
+        round.back_off_app_round(earlier);
+        minutes.push((round.until_ms - 1_000) / MIN_WAIT_MS);
+    }
+    assert_eq!(minutes, [15, 30, 60, 120, 240, 360, 360]);
+    for code in [
+        "cost_unknown",
+        "not_runnable",
+        "tools_unsupported",
+        "app_closed",
+    ] {
+        assert!(wait(code).own_app_lasting(), "{code}");
+        assert!(!wait(code).app_tried_out(), "{code}");
+    }
 }

@@ -3341,7 +3341,10 @@ impl Engine {
                         let _ = write!(error, "; earlier attempt failed: {prior}");
                     }
                     let (input, output) = record_usage(end, usage.as_deref());
-                    let wait_until = if placement_hold {
+                    // When every model of the person's app failed, the same
+                    // round again tonight would most likely pay for the same
+                    // failures. The next night tries once more.
+                    let wait_until = if placement_hold || wait.app_tried_out() {
                         crate::summary::placement::next_schedule_wait_ms(
                             &due.schedule,
                             wait.until_ms,
@@ -3363,7 +3366,7 @@ impl Engine {
                         || (wait.own_app_setup().is_some() && !wait.own_app_lasting())
                     {
                         if let Some(batch) = end.batches.last_mut() {
-                            batch["own_app_wait_until"] = json!(wait.until_ms);
+                            batch["own_app_wait_until"] = json!(wait_until);
                         }
                     }
                     return;

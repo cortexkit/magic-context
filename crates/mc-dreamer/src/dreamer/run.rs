@@ -1430,9 +1430,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         }
                     }
                 }
-                Err(SummaryError::PaidThenWait { error, wait })
-                    if wait.code == "tried_out" && wait.own_app_lasting() =>
-                {
+                Err(SummaryError::PaidThenWait { error, wait }) if wait.app_tried_out() => {
                     client.child_done(&child).await;
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::AccountWait {
@@ -1552,7 +1550,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 if app.is_some() && wait.code == "chat_deleted" {
                     return Err(TaskError::Cancelled(total));
                 }
-                if wait.code == "tried_out" && wait.own_app_lasting() {
+                if wait.app_tried_out() {
                     return Err(TaskError::AccountWait {
                         wait: wait.after_app_exhaustion(app_account_wait),
                         usage: total.map(Box::new),

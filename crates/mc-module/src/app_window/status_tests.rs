@@ -53,16 +53,39 @@ fn chat_status_waits_and_nightly_failures_do_not_forward_diagnostics() {
         json!({"code":"no_model", "text":"No model is available for summaries."})
     );
     assert_eq!(problems[0]["code"], "summaries_waiting");
+    for (code, text) in [
+        ("cost_unknown", "No model is chosen for summaries."),
+        (
+            "not_runnable",
+            "The model chosen for summaries can't be used in this app.",
+        ),
+        (
+            "tried_out",
+            "No model could write the last summary. Magic Context tries again by itself.",
+        ),
+    ] {
+        let (waiting, problems) = summary_wait(&json!({"state":"waiting", "on":"capacity",
+            "until_ms":5, "cause":{"code":code, "message":"account at /private/path"}}));
+        assert_eq!(waiting, json!({"code":code, "text":text}));
+        assert_eq!(problems[0]["code"], "summaries_waiting", "{code}");
+    }
+    let offline = json!({"state":"waiting", "on":"capacity", "cause":{"code":"offline"}});
+    assert_eq!(summary_wait(&offline).0["code"], "capacity");
+    assert!(summary_wait(&offline).1.is_empty());
     let projected = nightly(&json!({"enabled":true,"included":true,
         "lock":{"task":"swe:keeper", "run_id":1},
         "tasks":[{"task":"swe:keeper","kind":"keeper","enabled":true,"next_due_at":55},
-                 {"task":"swe:curate","kind":"curate","enabled":true,"last":{"status":"waiting","at":44,"error":"cost_unknown: private path"}}]
+                 {"task":"swe:curate","kind":"curate","enabled":true,"last":{"status":"waiting","at":44,"error":"cost_unknown: private path"}},
+                 {"task":"swe:verify","kind":"verify","enabled":true,"last":{"status":"waiting","at":43,"error":"tried_out: private path"}}]
     }));
     assert_eq!(
         projected,
         json!({"on":true,"next_run_ms":55,"last_run_ms":44,
             "running":{"task":"keeper","done":null,"total":null},"failing":[{
                 "task":"curate","code":"cost_unknown","text":"No model is chosen for nightly work."
+            },{
+                "task":"verify","code":"tried_out",
+                "text":"No model could do this nightly task. It tries again the next night."
             }]
         })
     );

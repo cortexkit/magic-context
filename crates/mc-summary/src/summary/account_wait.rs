@@ -80,6 +80,9 @@ const MAX_REFUSED_ROUTES: usize = 4;
 /// failure ever counted to slow it down.
 pub const MIN_WAIT_MS: i64 = 60 * 1000;
 const NIGHTLY_APP_WAIT_MS: i64 = 15 * MIN_WAIT_MS;
+/// The first wait after a round in which no model of a person's own app
+/// brought a result.
+const APP_ROUND_WAIT_MS: i64 = 15 * MIN_WAIT_MS;
 
 /// Which summarizer send met the refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,8 +294,9 @@ impl AccountWait {
         }
     }
 
-    /// An exhausted app has no timer of its own. If an earlier entry named
-    /// one, keep it, but let a setup or settings change release it sooner.
+    /// The app's refusal only says that this round has no model left. If an
+    /// earlier entry named a time to retry, that time counts, but let a setup
+    /// or settings change release the wait sooner.
     pub fn after_app_exhaustion(self, retry: Option<Self>) -> Self {
         let Some(mut retry) = retry.filter(Self::app_retry_reported) else {
             return self;
@@ -334,8 +338,11 @@ impl AccountWait {
         now_ms: i64,
     ) -> Option<Self> {
         let (cause, until_ms) = match code {
-            "cost_unknown" | "not_runnable" | "tried_out" | "tools_unsupported" | "not_found"
+            "cost_unknown" | "not_runnable" | "tools_unsupported" | "not_found"
             | "chat_deleted" => (Cause::NoRoute, i64::MAX),
+            // Every entry was tried in this round. The next round starts with
+            // all of them again, so this wait must end by itself.
+            "tried_out" => (Cause::NoRoute, now_ms.saturating_add(APP_ROUND_WAIT_MS)),
             "app_closed" => (Cause::AppClosed, i64::MAX),
             "limit" => (Cause::AccountLimit, until(now_ms, retry_after_secs, None)),
             "sign_in" => (Cause::SignIn, until(now_ms, retry_after_secs, None)),
@@ -502,6 +509,27 @@ impl AccountWait {
             .saturating_mul(2_i64.saturating_pow(u32::from(prior_refusals)))
             .min(MAX_RETRY_HINT.as_millis() as i64);
         self.until_ms = self.at_ms.saturating_add(backed_off);
+    }
+
+    /// Wait twice as long after each further round without a result, up to
+    /// [`MAX_WAIT_MS`]. A model that never writes a usable summary is asked,
+    /// and possibly paid for, less and less often.
+    pub fn back_off_app_round(&mut self, earlier_rounds: u8) {
+        self.until_ms = self.at_ms.saturating_add(
+            APP_ROUND_WAIT_MS
+                .saturating_mul(2_i64.saturating_pow(u32::from(earlier_rounds)))
+                .min(MAX_WAIT_MS),
+        );
+    }
+
+    /// Whether this waits because no model of the app was left to try.
+    pub fn app_tried_out(&self) -> bool {
+        self.code == "tried_out"
+            && self
+                .no_model
+                .as_deref()
+                .and_then(NoModel::own_app_harness)
+                .is_some()
     }
 
     /// Routing can refuse before any child starts. A stated recovery time

@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_app_models_wait_for_routing_change() {
+    async fn exhausted_app_models_wait_for_the_next_night_or_a_routing_change() {
         Box::pin(rearm_nightly_hold("tried_out", &[], Wake::Settings)).await;
     }
 
@@ -686,7 +686,10 @@ mod tests {
             assert!((now_ms()..=now_ms() + 90_000).contains(&due.unwrap()));
         } else {
             assert!(error.starts_with(code), "{error}");
-            assert_eq!(due, None);
+            // A missing setting waits until somebody changes it. A night
+            // without a result is only over: the next one tries again.
+            let next_night = mc_base::cron::next_due("0 5 * * *", now_ms());
+            assert_eq!(due, next_night.filter(|_| code == "tried_out"));
         }
         if prior.contains(&"paid") {
             assert!(
