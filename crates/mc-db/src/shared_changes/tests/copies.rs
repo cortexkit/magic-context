@@ -39,14 +39,16 @@ fn with_copies(name: &str) -> Computer {
 }
 
 fn shown(node: &Computer) -> (i64, i64) {
-    node.db.with_connection(|conn| {
-        conn.query_row(
-            "SELECT id, revision FROM memories WHERE global_id = 'a' AND status = 'active'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-    })
+    node.db.with_connection(|conn| shown_in(conn))
+}
+
+fn shown_in(conn: &Connection) -> (i64, i64) {
+    conn.query_row(
+        "SELECT id, revision FROM memories WHERE global_id = 'a' AND status = 'active'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
 }
 
 /// What a computer shows that receives every version of this one.
@@ -126,6 +128,37 @@ fn archiving_a_memory_archives_the_copies_hidden_behind_it() {
 }
 
 #[test]
+fn merging_a_memory_archives_the_copies_hidden_behind_it() {
+    let here = with_copies("here");
+    let other = here.value("SELECT id FROM memories WHERE global_id = 'other'");
+    here.db.with_connection(|conn| {
+        let writer = Writer {
+            harness: "oc2",
+            session: "session",
+            project: "p",
+            authority: None,
+            line: None,
+        };
+        let merge = memory_writes::Change {
+            operation: Operation::Merge,
+            targets: &[shown_in(conn), (other, 1)],
+            content: Some("Both facts in one."),
+            category: None,
+            reason: None,
+        };
+        memory_writes::mutate(conn, &writer, &merge).unwrap();
+    });
+    for id in ["b", "c"] {
+        let version = here.winner(id);
+        assert_eq!(fields(&version)["status"], "archived", "{id}");
+        assert_ne!(version.rank().agent.packed(), 0, "{id}");
+    }
+    assert_eq!(texts(&here), "Both facts in one.");
+    // That computer hasn't received the merged memory.
+    assert_eq!(elsewhere(&here).value::<i64>(LIVE), 0);
+}
+
+#[test]
 fn deleting_a_memory_for_good_deletes_the_copies_hidden_behind_it() {
     let here = with_copies("here");
     let (id, _) = shown(&here);
@@ -154,6 +187,190 @@ fn deleting_a_memory_for_good_deletes_the_copies_hidden_behind_it() {
         elsewhere(&here).value::<i64>("SELECT count(*) FROM memories"),
         1
     );
+}
+
+const OLD: &str = "The same fact, saved on three computers.";
+const NEW: &str = "The fact, corrected.";
+
+/// Change the shown memory the way a person's or an agent's command does.
+fn change(node: &Computer, by_person: bool, text: Option<&str>, category: Option<(&str, &str)>) {
+    let (id, revision) = shown(node);
+    node.db.with_connection(|conn| {
+        if by_person {
+            let edit = person::Edit {
+                content: text.map(str::to_owned),
+                category: category.map(|(id, tag)| (id.to_owned(), tag.to_owned())),
+                importance: None,
+            };
+            person::edit(conn, &owner(), Target { id, revision }, &edit).unwrap();
+        } else {
+            let writer = Writer {
+                harness: "oc2",
+                session: "session",
+                project: "p",
+                authority: None,
+                line: None,
+            };
+            let change = memory_writes::Change {
+                operation: Operation::Update,
+                targets: &[(id, revision)],
+                content: text.or(Some(OLD)),
+                category: category.map(|(_, tag)| tag),
+                reason: None,
+            };
+            memory_writes::mutate(conn, &writer, &change).unwrap();
+        }
+    });
+}
+
+/// The live texts, without the unrelated memory.
+fn texts(node: &Computer) -> String {
+    node.value(
+        "SELECT COALESCE(group_concat(content, ' | '), '') FROM
+           (SELECT content FROM memories WHERE status IN ('active', 'permanent')
+               AND global_id <> 'other' ORDER BY content, id)",
+    )
+}
+
+/// `text` is shown once, here and on a computer that receives everything, and
+/// each of `copies` is archived with the changed memory as its successor.
+fn shown_once(node: &Computer, text: &str, copies: &[&str], by_person: bool, case: &str) {
+    for id in copies {
+        let version = node.winner(id);
+        let fields = fields(&version);
+        assert_eq!(fields["status"], "archived", "{case}: {id}");
+        assert_eq!(fields["superseded_by_memory_id"], "a", "{case}: {id}");
+        assert_eq!(
+            fields.contains_key("person_edited"),
+            by_person,
+            "{case}: {id}"
+        );
+        let rank = version.rank();
+        let stamps = (rank.person.packed() != 0, rank.agent.packed() != 0);
+        assert_eq!(stamps, (by_person, !by_person), "{case}: {id}");
+    }
+    assert_eq!(texts(node), text, "{case}: here");
+    let mut peer = with_copies("peer");
+    peer.merge(
+        ["a", "b", "c", "other"]
+            .iter()
+            .chain(copies)
+            .map(|id| node.winner(id)),
+    );
+    assert_eq!(texts(&peer), text, "{case}: elsewhere");
+}
+
+#[test]
+fn changing_a_memory_archives_the_copies_of_the_text_it_had() {
+    let category = ("swe:constraints", "CONSTRAINTS");
+    for by_person in [true, false] {
+        for (text, category) in [
+            (Some(NEW), None),
+            (None, Some(category)),
+            (Some(NEW), Some(category)),
+        ] {
+            let here = with_copies("here");
+            change(&here, by_person, text, category);
+            let case = format!("person {by_person}, {text:?}, {category:?}");
+            shown_once(&here, text.unwrap_or(OLD), &["b", "c"], by_person, &case);
+        }
+    }
+}
+
+#[test]
+fn a_change_that_keeps_the_text_leaves_its_copies_hidden() {
+    let here = with_copies("here");
+    let (id, revision) = shown(&here);
+    here.db.with_connection(|conn| {
+        let edit = person::Edit {
+            importance: Some(80),
+            // Only the spaces differ, so it is the same fact.
+            content: Some(format!("{OLD} ")),
+            ..person::Edit::default()
+        };
+        person::edit(conn, &owner(), Target { id, revision }, &edit).unwrap();
+    });
+    assert_eq!(fields(&here.winner("b"))["status"], "active");
+    assert_eq!(fields(&here.winner("c"))["status"], "permanent");
+    assert_eq!(here.value::<i64>("SELECT count(*) FROM replica_derived"), 2);
+    assert_eq!(here.value::<i64>(LIVE), 2);
+}
+
+#[test]
+fn a_text_that_comes_back_is_shown_once() {
+    for by_undo in [true, false] {
+        let here = with_copies("here");
+        change(&here, true, Some(NEW), None);
+        here.store.settle_local(200).unwrap();
+        let (id, revision) = shown(&here);
+        if by_undo {
+            here.db.with_connection(|conn| {
+                let entry = person::entry(conn, id, revision).unwrap().unwrap();
+                person::undo(conn, &owner(), Target { id, revision }, &entry).unwrap();
+            });
+        } else {
+            change(&here, true, Some(OLD), None);
+        }
+        shown_once(&here, OLD, &["b", "c"], true, &format!("undo {by_undo}"));
+    }
+}
+
+#[test]
+fn undoing_a_change_archives_the_copies_of_the_text_it_takes_away() {
+    let mut here = with_copies("here");
+    change(&here, true, Some(NEW), None);
+    here.store.settle_local(200).unwrap();
+    let (id, revision) = shown(&here);
+    // Another computer saved the corrected text, too, and it hides here.
+    let author = Computer::new("d");
+    author.memory("d", NEW);
+    here.merge([author.winner("d")]);
+    assert_eq!(texts(&here), NEW);
+    here.db.with_connection(|conn| {
+        let entry = person::entry(conn, id, revision).unwrap().unwrap();
+        person::undo(conn, &owner(), Target { id, revision }, &entry).unwrap();
+    });
+    shown_once(&here, OLD, &["b", "c", "d"], true, "undo");
+}
+
+#[test]
+fn undoing_a_run_archives_the_copies_a_memory_leaves_behind() {
+    // The run created the memory, or moved it here from the global level.
+    for created in [true, false] {
+        let here = with_copies("here");
+        let (id, revision) = shown(&here);
+        here.db.with_connection(|conn| {
+            let mut to = memory_writes::history_snapshot(conn, id).unwrap().unwrap();
+            to["level"] = "global".into();
+            to["projectPath"] = "self".into();
+            let plan = person::RunUndo {
+                restore: vec![(Target { id, revision }, (!created).then_some(to))],
+                ..person::RunUndo::default()
+            };
+            let owner = if created { owner() } else { person::global() };
+            person::undo_run(conn, &owner, 1, &plan).unwrap();
+        });
+        for id in ["b", "c"] {
+            assert_eq!(fields(&here.winner(id))["status"], "archived");
+        }
+        let shown = if created { "" } else { OLD };
+        assert_eq!(texts(&here), shown, "created {created}");
+        assert_eq!(texts(&elsewhere(&here)), shown, "created {created}");
+    }
+}
+
+#[test]
+fn nightly_work_changes_only_the_copy_it_decided_on() {
+    let here = with_copies("here");
+    here.night(
+        &format!(
+            "UPDATE memories SET content = '{NEW}', normalized_hash = '{}' WHERE global_id = 'a'",
+            normalized_hash(NEW)
+        ),
+        7,
+    );
+    here.store.settle_local(200).unwrap();
+    assert_eq!(texts(&here), format!("{NEW} | {OLD}"));
 }
 
 #[test]

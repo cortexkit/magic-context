@@ -586,10 +586,6 @@ pub fn accept(
     )
     .map_err(display)?
     .ok_or("Error: The proposal could not be recorded; nothing was changed.")?;
-    if matches!(verdict.kind, Kind::Retire | Kind::Merge) {
-        // An agent archives it by accepting, as with its own tool.
-        mc_db::memory_writes::archive_copies(&tx, memory, false).map_err(display)?;
-    }
     if let Some(siblings) = siblings {
         siblings.reopen(&tx, Some(number)).map_err(display)?;
     }

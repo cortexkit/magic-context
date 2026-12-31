@@ -649,9 +649,11 @@ mod tests {
         use crate::memory_writes::person::{edit, Edit, OwnerRef, Target};
         computer.db.with_connection(|conn| {
             let (id, revision) = conn
-                .query_row("SELECT id, revision FROM memories", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .query_row(
+                    "SELECT id, revision FROM memories WHERE status = 'active'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap();
             edit(
                 conn,
@@ -785,6 +787,65 @@ mod tests {
             b.sync().await;
         }
         assert_eq!((a.live().len(), b.live().len()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn before_the_change_over_too_a_corrected_memory_replaces_its_hidden_copies() {
+        use crate::memory_writes::{self, Change, Operation, Writer};
+        use crate::replica::{
+            hub::InMemoryHub,
+            test_support::{memory, Computer},
+        };
+
+        for by_person in [true, false] {
+            let hub = InMemoryHub::new();
+            let a = Computer::new(&hub, 1);
+            let b = Computer::new(&hub, 2);
+            memory(&a, "pj-a", "Deploy on Mondays.");
+            memory(&b, "pj-a", "Deploy on Mondays.");
+            for _ in 0..3 {
+                a.sync().await;
+                b.sync().await;
+            }
+            assert_eq!((a.live().len(), b.live().len()), (1, 1));
+            if by_person {
+                person_edits(&a, "Deploy on Tuesdays.");
+            } else {
+                a.db.with_connection(|conn| {
+                    let target = conn
+                        .query_row(
+                            "SELECT id, revision FROM memories WHERE status = 'active'",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    let writer = Writer {
+                        harness: "oc2",
+                        session: "session",
+                        project: "pj-a",
+                        authority: None,
+                        line: None,
+                    };
+                    let change = Change {
+                        operation: Operation::Update,
+                        targets: &[target],
+                        content: Some("Deploy on Tuesdays."),
+                        category: None,
+                        reason: None,
+                    };
+                    memory_writes::mutate(conn, &writer, &change).unwrap();
+                });
+            }
+            for _ in 0..3 {
+                a.sync().await;
+                b.sync().await;
+            }
+            assert_eq!(
+                [a.live(), b.live()],
+                [["Deploy on Tuesdays."], ["Deploy on Tuesdays."]],
+                "by the person: {by_person}"
+            );
+        }
     }
 
     #[test]

@@ -705,6 +705,74 @@ fn accepting_merge_text_replaces_the_survivors_text_and_vector() {
     assert_eq!(f.history_count(), 2);
 }
 
+/// Another computer saved memory `shown` as well: memory 3 is hidden behind it.
+fn hide_copy_behind(f: &Fixture, shown: i64) {
+    f.memory(3, "swe:naming", "Copy");
+    f.execute(
+        "UPDATE memories SET (status, superseded_by_memory_id, category, origin_category, content,
+                              normalized_hash) =
+             (SELECT 'archived', id, category, origin_category, content, normalized_hash
+                FROM memories WHERE id=?1) WHERE id=3",
+        [shown],
+    );
+    f.execute(
+        "INSERT INTO replica_derived(local_id,survivor,status) VALUES (3,?1,'active')",
+        [shown],
+    );
+}
+
+#[test]
+fn an_accepted_change_takes_hidden_copies_along_but_the_keepers_own_does_not() {
+    let with_text = |mut vote: Value| {
+        vote["new_text"] = json!("New text");
+        vote
+    };
+    // The memory with a hidden copy, and where that copy then leads.
+    for (vote, shown, leads_to) in [
+        (text(2, "rewrite", 95, "New text"), 2, Some(2)),
+        (with_text(into(1, 2, 95)), 2, Some(2)),
+        (into(1, 2, 95), 1, None),
+        (verdict(1, "retire", 95), 1, None),
+    ] {
+        for accepted in [true, false] {
+            let f = Fixture::new();
+            f.memory(1, "swe:architecture", "Source");
+            f.memory(2, "swe:constraints", "Shown text");
+            hide_copy_behind(&f, shown);
+            let v: Verdict = serde_json::from_value(vote.clone()).unwrap();
+            atomic(&f.db, |tx| {
+                let change = Change {
+                    verdict: &v,
+                    key: "one-change",
+                    project: PROJECT,
+                    evidence: json!({}),
+                    today: today(),
+                    now: NOW,
+                    writer: if accepted {
+                        Writer::Accept
+                    } else {
+                        Writer::Keeper
+                    },
+                };
+                assert!(write_change(tx, change).unwrap().is_some());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(f.row(shown).revision, 2, "one change, one new revision");
+            // As long as it only counts as hidden, the copy comes up again.
+            assert_eq!(
+                f.scalar::<i64>("SELECT count(*) FROM replica_derived", []),
+                i64::from(!accepted),
+                "{vote}, accepted {accepted}"
+            );
+            if accepted {
+                assert_eq!(f.row(3).status, "archived");
+                assert_eq!(f.row(3).superseded_by_memory_id, leads_to, "{vote}");
+            }
+        }
+    }
+}
+
 #[test]
 fn fan_in_is_atomic_and_its_proposals_record_post_group_revisions() {
     for (a, b, c) in [(1, 2, 3), (3, 2, 1)] {

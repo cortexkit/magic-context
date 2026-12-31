@@ -303,6 +303,11 @@ fn edit_in(
         return Err(PersonError::Duplicate);
     }
     let revision = bump(tx, target)?;
+    if imported_status != Some("archived") {
+        super::archive_outdated_copies(tx, &memory, category_id, content, true)?;
+    } else if memory.is_mutable() {
+        super::archive_copies(tx, target.id, true, None)?;
+    }
     if let Some(status) = imported_status.filter(|status| *status == "archived") {
         // Take an archive out of the live unique index before replacing its text.
         tx.execute(
@@ -442,7 +447,7 @@ pub fn set_status(
             Status::Archive => {
                 archive(&tx, &memory, None)?;
                 clear_derived(&tx, target.id)?;
-                super::archive_copies(&tx, target.id, true)?;
+                super::archive_copies(&tx, target.id, true, None)?;
             }
             Status::Restore => {
                 if live_duplicate(
@@ -1170,6 +1175,23 @@ fn restore_all(
             && live_duplicate(tx, owner, &plan.category_id, &plan.hash, memory.id)?.is_some()
         {
             return Err(PersonError::Duplicate);
+        }
+        // The shown text goes away from here, or the memory itself does.
+        let stays = plan.live
+            && to.is_none_or(|to| {
+                let same = |field: &str, now: &str| to[field].as_str().is_none_or(|to| to == now);
+                (same("content", &memory.content) || plan.hash == memory.normalized_hash)
+                    && same("categoryId", &memory.category_id)
+                    && same("level", &memory.level)
+                    && same("projectPath", &memory.owner_id)
+            });
+        if memory.is_mutable() && !stays {
+            let successor = if plan.live {
+                Some(memory.id)
+            } else {
+                to.and_then(|to| to["supersededByMemoryId"].as_i64())
+            };
+            super::archive_copies(tx, memory.id, true, successor)?;
         }
         restore_row(tx, &memory, to, revision, columns)?;
         before.push(Some(old));

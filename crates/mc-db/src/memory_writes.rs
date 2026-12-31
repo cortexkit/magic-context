@@ -702,12 +702,40 @@ pub(crate) fn hidden_copies(
     .collect()
 }
 
+/// Before the shown `memory` takes another text or category: archive the
+/// copies hidden behind it, with `memory` as their successor. Otherwise the
+/// old text would come up again beside the new one. For the person and for
+/// agents only, like [`archive_copies`].
+pub fn archive_outdated_copies(
+    tx: &Transaction,
+    memory: &MemoryRow,
+    category_id: &str,
+    content: &str,
+    by_person: bool,
+) -> rusqlite::Result<()> {
+    let same_text = content == memory.content || normalized_hash(content) == memory.normalized_hash;
+    if !memory.is_mutable() || (same_text && category_id == memory.category_id) {
+        return Ok(());
+    }
+    archive_copies(tx, memory.id, by_person, Some(memory.id))
+}
+
 /// Archive the copies hidden behind memory `id`, which the person or an agent
-/// archives in this transaction. Otherwise the same text would come up again
-/// under another id. The capture names each change after the same writer.
-/// Nightly work must not call this: its archives are decided id by id.
-pub fn archive_copies(tx: &Transaction, id: i64, by_person: bool) -> rusqlite::Result<()> {
+/// archives or changes in this transaction. Otherwise the same text would come
+/// up again under another id. Each copy's change counts as the same writer's.
+/// The copies point to `successor`; without one they keep their own.
+/// Nightly work must not call this: its changes are decided id by id.
+pub fn archive_copies(
+    tx: &Transaction,
+    id: i64,
+    by_person: bool,
+    successor: Option<i64>,
+) -> rusqlite::Result<()> {
     for (copy, status) in hidden_copies(tx, id)? {
+        if successor == Some(copy) {
+            // It is the one to show from now on.
+            continue;
+        }
         let before = history_snapshot(tx, copy)?;
         let revision: i64 =
             tx.query_row("SELECT revision FROM memories WHERE id = ?1", [copy], |r| {
@@ -727,9 +755,18 @@ pub fn archive_copies(tx: &Transaction, id: i64, by_person: bool) -> rusqlite::R
             params![copy, revision, now_ms()],
         )?;
         tx.execute("DELETE FROM replica_derived WHERE local_id = ?1", [copy])?;
+        let key = decision_key();
+        if let Some(successor) = successor {
+            // Not in the update above: the hidden row can already name this
+            // successor, and an update that changes nothing isn't captured.
+            tx.execute(
+                "UPDATE memories SET superseded_by_memory_id = ?2 WHERE id = ?1",
+                params![copy, successor],
+            )?;
+            crate::replica_projection::successor(tx, copy, successor, &key)?;
+        }
         clear_derived(tx, copy)?;
         let after = history_snapshot(tx, copy)?;
-        let key = decision_key();
         crate::replica_projection::record_replacement(
             tx,
             crate::replica_projection::Replacement {
@@ -739,7 +776,11 @@ pub fn archive_copies(tx: &Transaction, id: i64, by_person: bool) -> rusqlite::R
                 after: after.as_ref(),
                 previous_text: "",
                 status_before_archive: Some(status.as_deref().unwrap_or("active")),
-                reason: "archived with the shown copy of the same memory",
+                reason: if successor == Some(id) {
+                    "archived because the shown copy of the same memory was changed"
+                } else {
+                    "archived with the shown copy of the same memory"
+                },
                 evidence: json!({"copyOf": id}),
             },
         )?;
@@ -1399,6 +1440,7 @@ pub fn mutate_in(
     match operation {
         Operation::Update => {
             let content = content.expect("checked");
+            archive_outdated_copies(&tx, &first, &category_id, content, false)?;
             update_text_and_category(
                 &tx,
                 first.id,
@@ -1415,7 +1457,7 @@ pub fn mutate_in(
             for source in &sources {
                 archive(&tx, source, reason)?;
                 clear_derived(&tx, source.id)?;
-                archive_copies(&tx, source.id, false)?;
+                archive_copies(&tx, source.id, false, None)?;
             }
         }
         Operation::Merge => {
@@ -1481,7 +1523,7 @@ pub fn mutate_in(
                         params![source.id, survivor.id, now_ms()],
                     )?;
                     clear_derived(&tx, source.id)?;
-                    archive_copies(&tx, source.id, false)?;
+                    archive_copies(&tx, source.id, false, None)?;
                     tx.execute(
                         "INSERT OR IGNORE INTO memory_successor_links(source_id, successor_id, decision_key) VALUES (?1, ?2, ?3)",
                         params![source.id, survivor.id, key],

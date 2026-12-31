@@ -18,8 +18,8 @@ use super::until::PRIOR_EXPIRY;
 use crate::context_db::ContextDb;
 use crate::memory_profile::visibility::Reader;
 use crate::memory_writes::{
-    archive, get_memory, history_json, history_snapshot, normalized_hash, record_history,
-    update_content, History,
+    archive, archive_copies, archive_outdated_copies, get_memory, history_json, history_snapshot,
+    normalized_hash, record_history, update_content, History, MemoryRow,
 };
 use crate::summary::two_pass::envelope::end_of_date_ms;
 
@@ -788,11 +788,21 @@ pub fn write_change(
     for id in &ids {
         tx.execute("UPDATE memories SET revision=revision+1 WHERE id=?1", [id])?;
     }
+    // An agent that accepts a proposal changes the memory like with its own
+    // tool, so the hidden copies follow. The keeper itself changes only the
+    // memory it decided on.
+    let replaces = |memory: &MemoryRow| match (new_text, &change.writer) {
+        (Some(text), Writer::Accept) => {
+            archive_outdated_copies(tx, memory, &memory.category_id, text, false)
+        }
+        _ => Ok(()),
+    };
     match verdict.kind {
         Kind::Retire => archive(tx, &source, Some(&verdict.note))?,
         Kind::Merge => {
             let id = verdict.into.ok_or(rusqlite::Error::InvalidQuery)?;
             let survivor = get_memory(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            replaces(&survivor)?;
             merge::apply(
                 tx,
                 &source,
@@ -806,10 +816,15 @@ pub fn write_change(
         }
         Kind::Rewrite | Kind::Shorten => {
             let text = new_text.ok_or(rusqlite::Error::InvalidQuery)?;
+            replaces(&source)?;
             update_content(tx, source.id, text, &normalized_hash(text))?;
         }
         Kind::End => set_end(tx, verdict, source.metadata_json.as_deref())?,
         Kind::Keep | Kind::Unsure => return Err(rusqlite::Error::InvalidQuery),
+    }
+    if matches!(change.writer, Writer::Accept) && matches!(verdict.kind, Kind::Retire | Kind::Merge)
+    {
+        archive_copies(tx, source.id, false, None)?;
     }
     for id in &ids {
         tx.execute(
