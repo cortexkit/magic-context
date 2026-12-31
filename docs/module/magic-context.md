@@ -192,6 +192,8 @@ Settings apply as soon as they are saved; no restart is needed. Each setting bel
 
 **A project's file from the 0.49 plugin keeps working.** Settings that this version doesn't know, or that it takes in another form, are left out; the rest counts. `ck config status` names what isn't used and why. Three settings that could be a single number need the new form: `"execute_threshold_percentage": {"default": 65}`, `"keep_reasoning_tokens": {"default": 10000}` and `"protected_tokens": {"kind": "tokens", "tokens": 20000}`. The plugin reads the first two in this form as well, but not the third.
 
+For your own OpenCode 2 and Pi chats, Magic Context reads the project's file on top of your own settings and accepts both the settings format from the 0.49 plugin and the newer format. The project can turn off memory or Magic Context for those chats, and it can raise your execute threshold but never lower it.
+
 Some settings, such as the execute threshold, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
 Several settings mention the *history head*: the block at the very start of every request in which Magic Context places the summaries of older history, the project's memories and its architecture documents.

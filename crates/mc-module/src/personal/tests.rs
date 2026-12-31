@@ -202,6 +202,100 @@ fn personal_stamp_decodes_only_true_and_rejects_malformed_binds() {
 }
 
 #[tokio::test]
+async fn personal_chat_reports_project_threshold_and_reloads_it_on_the_next_notice() {
+    use cortexkit_role_compaction::notice::{Conditions, NoticeAnswer, NoticeRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".cortexkit")).unwrap();
+    let project_path = root.join(".cortexkit/magic-context.jsonc");
+    std::fs::write(&project_path, r#"{"execute_threshold_percentage":75}"#).unwrap();
+    let loader = crate::config::Loader::with_user_path(root.join("user.jsonc"));
+    #[cfg(feature = "managed-settings")]
+    let loader = {
+        use subc_client_rs::config::{
+            ConfigLayer, ConfigLayerSnapshot, ConfigStatus, ConfigView, Layer,
+        };
+        let loader = loader.managed_offline(root);
+        let user = json!({"execute_threshold_percentage":{"default":85}});
+        loader
+            .config_apply(&ConfigView::new(
+                1,
+                user.clone(),
+                [("/execute_threshold_percentage/default".into(), Layer::User)].into(),
+                vec![],
+                ConfigStatus::Active,
+            ))
+            .unwrap();
+        let mut view = ConfigView::new(
+            0,
+            user,
+            Default::default(),
+            vec![ConfigLayerSnapshot::file(
+                crate::MODULE_ID,
+                ConfigLayer::Project,
+                project_path.to_string_lossy(),
+                Some(br#"{"execute_threshold_percentage":{"default":90}}"#.to_vec()),
+            )],
+            ConfigStatus::Unstamped,
+        );
+        view.project_id = Some(PROJECT.into());
+        loader.config_apply(&view).unwrap();
+        loader
+    };
+    let store = crate::store::Store::open(&root.join("sessions.db")).unwrap();
+    let config = crate::config::Config::Files(loader);
+    #[cfg(feature = "managed-settings")]
+    assert_eq!(
+        config
+            .resolve_for_project(root.to_str(), Some(PROJECT), "fixture/model", 99_000)
+            .execute_threshold_percentage,
+        90.0,
+        "the daemon view must disagree with the file"
+    );
+    let module = Module::new(Runner::default(), config, None, Some(store));
+    let mut route = route(root, "project-threshold", true, ScopeKind::Head);
+    let workdir = root.join("nested");
+    std::fs::create_dir(&workdir).unwrap();
+    route.workdir = Some(workdir.to_str().unwrap().into());
+    let chat = route.session.clone();
+    let setup = head_setup();
+    let conditions = Conditions::new(
+        setup.model.clone(),
+        setup.context_window,
+        setup.output_reserve,
+        setup.rules.clone(),
+    );
+    module.setup(route, setup).unwrap();
+
+    let assert_threshold = async |seq, expected| {
+        assert_eq!(
+            module.notice(&chat, NoticeRequest::new(seq, conditions.clone())),
+            Ok(NoticeAnswer::Received)
+        );
+        module.idle(&chat).await.unwrap();
+        let meta = module
+            .app_read()
+            .read(
+                "session_data.read",
+                json!({"session":chat,"section":"meta"}),
+            )
+            .await
+            .unwrap();
+        let threshold = &meta["row"]["execute_threshold"];
+        assert_eq!(threshold["percentage"].as_f64(), Some(expected), "{meta}");
+        assert_eq!(threshold["source"], "project_percentage", "{meta}");
+    };
+    assert_threshold(1, 75.0).await;
+    crate::config::test_support::rewrite_config(
+        &project_path,
+        r#"{"execute_threshold_percentage":{"default":80}}"#,
+        1,
+    );
+    assert_threshold(2, 80.0).await;
+}
+
+#[tokio::test]
 async fn only_personal_setup_resumes_the_disconnected_app() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

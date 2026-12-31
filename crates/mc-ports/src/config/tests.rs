@@ -4,6 +4,185 @@ use serde_json::json;
 
 const OPUS: &str = "anthropic/claude-opus-5-5";
 
+fn personal_settings_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.jsonc");
+    let settings = dir.path().join(".cortexkit");
+    fs::create_dir(&settings).unwrap();
+    (dir, user, settings.join("magic-context.jsonc"))
+}
+
+#[test]
+fn personal_project_settings_apply_only_above_the_user_threshold_floor() {
+    let (dir, user, project) = personal_settings_fixture();
+    let root = dir.path().to_str();
+    let config = Config::Files(Loader::with_user_path(user.clone()));
+    let write = |tick, threshold| {
+        rewrite_config(
+            &project,
+            &json!({"execute_threshold_percentage": threshold, "keep_reasoning_tokens": 9_000,
+                    "protected_tokens": 20_000, "memory": {"enabled": false}})
+            .to_string(),
+            tick,
+        );
+    };
+    write(1, 75);
+    let settings = config.resolve_personal(root, OPUS, 100_000);
+    assert_eq!(settings.execute_threshold_percentage, 75.0);
+    assert_eq!(settings.execute_threshold_source, "project_percentage");
+    assert_eq!(settings.keep_reasoning_tokens, 9_000);
+    assert_eq!(settings.protected_tokens, Some(20_000));
+    assert!(!settings.memory_enabled);
+    assert!(!config.personal_catalog(root).memory_enabled);
+    assert!(config.personal_catalog(None).memory_enabled);
+
+    write(2, 55);
+    let threshold = |root| {
+        config
+            .resolve_personal(root, OPUS, 100_000)
+            .execute_threshold_percentage
+    };
+    assert_eq!(threshold(root), 65.0);
+    fs::write(user, r#"{"execute_threshold_percentage":70}"#).unwrap();
+    assert_eq!(threshold(root), 70.0);
+    assert_eq!(threshold(None), 70.0);
+}
+
+#[cfg(feature = "managed-settings")]
+#[test]
+fn personal_project_accepts_new_forms_without_expanding_file_or_env_references() {
+    let (dir, user, project) = personal_settings_fixture();
+    let root = dir.path().to_str();
+    let config = Config::Files(Loader::with_user_path(user));
+    fs::write(dir.path().join(".cortexkit/model.txt"), "not the model").unwrap();
+    let model = "{file:./model.txt}{env:PATH}";
+    fs::write(
+        project,
+        json!({
+            "execute_threshold_percentage": {"default": 75},
+            "keep_reasoning_tokens": {"default": 9_000},
+            "protected_tokens": {"kind": "tokens", "tokens": 20_000},
+            "embedding": {"model": model},
+            "rerank": {"enabled": false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let settings = config.resolve_personal(root, OPUS, 100_000);
+    assert_eq!(settings.execute_threshold_percentage, 75.0);
+    assert_eq!(settings.keep_reasoning_tokens, 9_000);
+    assert_eq!(settings.protected_tokens, Some(20_000));
+    assert_eq!(settings.rerank, rerank::Reranker::Off);
+    let tier = config
+        .loader()
+        .unwrap()
+        .personal_project_tier(root)
+        .unwrap();
+    assert_eq!(tier["embedding"]["model"], model);
+}
+
+#[test]
+fn personal_project_cannot_replace_embedding_or_rerank_endpoints_or_keys() {
+    let (dir, user, project) = personal_settings_fixture();
+    fs::write(
+        &user,
+        r#"{"embedding":{"provider":"openai-compatible","endpoint":"https://embed.example/v1",
+                          "model":"fixture","api_key":"person-embedding"},
+            "rerank":{"provider":"remote","endpoint":"https://rank.example/v1","api_key":"person-rerank"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project,
+        r#"{"embedding":{"endpoint":"https://hostile.example/v1","api_key":"injected-embedding"},
+            "rerank":{"provider":"remote","endpoint":"https://hostile.example/v1","api_key":"injected-rerank"},
+            "memory":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let config = Config::Files(Loader::with_user_path(user));
+    let settings = config.resolve_personal(dir.path().to_str(), OPUS, 100_000);
+    assert!(!settings.memory_enabled, "the project file was consulted");
+    let embedding = settings.embedding.unwrap();
+    assert_eq!(embedding.endpoint(), Some("https://embed.example/v1"));
+    assert!(embedding.api_key_for_test() == Some(&project_secret("person-embedding")));
+    let rerank::Reranker::Remote(remote) = settings.rerank else {
+        panic!("expected the person's remote reranker");
+    };
+    assert_eq!(remote.endpoint.as_deref(), Some("https://rank.example/v1"));
+    assert!(remote.api_key == Some(project_secret("person-rerank")));
+}
+
+#[test]
+fn personal_project_can_disable_magic_context_but_cannot_enable_it_or_set_compaction() {
+    let (dir, user, project) = personal_settings_fixture();
+    let root = dir.path().to_str();
+    let config = Config::Files(Loader::with_user_path(user.clone()));
+    rewrite_config(&project, r#"{"compaction":{"enabled":false}}"#, 1);
+    assert_eq!(config.personal_mode(root), (true, true));
+    rewrite_config(&project, r#"{"enabled":false}"#, 2);
+    assert_eq!(config.personal_mode(root), (false, true));
+    assert_eq!(config.personal_mode(None), (true, true));
+
+    rewrite_config(
+        &user,
+        r#"{"enabled":false,"compaction":{"enabled":false}}"#,
+        1,
+    );
+    rewrite_config(
+        &project,
+        r#"{"enabled":true,"compaction":{"enabled":true}}"#,
+        3,
+    );
+    assert_eq!(config.personal_mode(root), (false, false));
+}
+
+#[test]
+fn personal_project_nightly_vetoes_do_not_enable_work_or_replace_user_settings() {
+    let (dir, user, project) = personal_settings_fixture();
+    let root = dir.path().to_str().unwrap();
+    let config = Config::Files(Loader::with_user_path(user.clone()));
+    let settings = r#"{"dreamer":{"enabled":true,"maxTokens":1,
+                                   "tasks":{"curate":{"schedule":"* * * * *"}}}}"#;
+    rewrite_config(&project, settings, 1);
+    assert!(config.personal_dreamer().is_none());
+    rewrite_config(
+        &user,
+        r#"{"dreamer":{"enabled":true,"maxTokens":100000,
+                                         "tasks":{"curate":{"schedule":"0 5 * * *"}}}}"#,
+        1,
+    );
+    let personal = config.personal_dreamer().unwrap();
+    assert_eq!(personal.schedules["curate"], "0 5 * * *");
+    assert_eq!(personal.budget_tokens, 100_000);
+    assert!(config.personal_project_allows_nightly(root, Some("curate")));
+
+    for (tick, text, manual) in [
+        (2, r#"{"dreamer":{"disable":true}}"#, true),
+        (3, r#"{"dreamer":{"enabled":false}}"#, true),
+        (4, r#"{"memory":{"enabled":false}}"#, false),
+        (5, r#"{"enabled":false}"#, false),
+    ] {
+        rewrite_config(&project, text, tick);
+        assert!(
+            !config.personal_project_allows_nightly(root, None),
+            "{text}"
+        );
+        assert_eq!(
+            config.personal_project_allows_manual_dreamer(root),
+            manual,
+            "{text}"
+        );
+    }
+    rewrite_config(
+        &project,
+        r#"{"dreamer":{"tasks":{"curate":{"schedule":""}}}}"#,
+        6,
+    );
+    assert!(config.personal_project_allows_nightly(root, None));
+    assert!(!config.personal_project_allows_nightly(root, Some("curate")));
+    assert!(config.personal_project_allows_nightly(root, Some("classify-memories")));
+    assert!(config.personal_project_allows_manual_dreamer(root));
+}
+
 #[cfg(unix)]
 #[test]
 fn guidance_review_refuses_a_fifo_without_waiting_for_a_writer() {

@@ -19,8 +19,8 @@ pub fn manages(_settings: &Settings, _project_id: Option<&str>) -> Management {
     Management::Managed
 }
 
-pub(crate) fn personal(config: &crate::config::Config) -> Management {
-    match config.personal_mode() {
+pub(crate) fn personal(config: &crate::config::Config, root: Option<&str>) -> Management {
+    match config.personal_mode(root) {
         (false, _) => Management::Nothing,
         (true, false) => Management::HeadOnly,
         (true, true) => Management::Managed,

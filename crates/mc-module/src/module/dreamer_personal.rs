@@ -193,6 +193,8 @@ impl<C: RunnerClient + Router> Module<C> {
                 candidates.insert(project, (at, chat, folder));
             }
         }
+        let config = &self.inner.config;
+        candidates.retain(|_, (_, _, folder)| config.personal_project_allows_nightly(folder, None));
         if candidates.is_empty()
             || !crate::restore::settle_undone(db, || now)
             || !engine.start(db, now)
@@ -214,7 +216,14 @@ impl<C: RunnerClient + Router> Module<C> {
             }
         }
         targets.retain(|_, chat| allowed(chat));
-        engine.tick_personal(db, &self.inner.client, &settings, now, &targets);
+        engine.tick_personal(
+            db,
+            &self.inner.client,
+            &settings,
+            now,
+            &targets,
+            |root, kind| config.personal_project_allows_nightly(root, Some(kind)),
+        );
     }
 
     pub(super) async fn personal_dreamer_profile(
@@ -366,6 +375,71 @@ mod tests {
             .unwrap();
         });
         assert_eq!(round().await, 1, "a chat at the cutoff must still qualify");
+    }
+
+    #[tokio::test]
+    async fn personal_project_veto_leaves_a_due_task_alone_without_blocking_its_peer() {
+        use mc_ports::own_app::test_support::Owner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let now = now_ms();
+        seed_nightly_chats(dir.path(), &db, &store, now);
+        let owner = Owner::new(|method, params| {
+            assert_eq!(method, "personal.task_model");
+            assert_eq!(params["task"], "magic-context.dream.curate");
+            Ok(
+                serde_json::json!({"result":{"none":{"code":"cost_unknown","message":"no price","retryable":false}}}),
+            )
+        });
+        let user = dir.path().join("user.jsonc");
+        std::fs::write(&user, r#"{"dreamer":{"enabled":true}}"#).unwrap();
+        let settings = dir.path().join(".cortexkit");
+        std::fs::create_dir(&settings).unwrap();
+        let project = settings.join("magic-context.jsonc");
+        let module = Module::new(
+            owner,
+            Config::Files(crate::config::Loader::with_user_path(user)),
+            Some(db),
+            Some(store),
+        );
+        let db = module.inner.db.as_ref().unwrap();
+        Box::pin(module.personal_dreamer_round(db, now)).await;
+        db.with_connection(|conn| {
+            assert_eq!(conn.execute(
+                "UPDATE dream_schedules SET next_due_at=?1 WHERE task IN ('swe:classify-memories','swe:curate')",
+                [now],
+            ).unwrap(), 2);
+        });
+        let engine = module.inner.app_dreamer.as_ref().unwrap();
+        let round = async || {
+            Box::pin(module.personal_dreamer_round(db, now)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !engine.is_idle_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        crate::config::test_support::rewrite_config(&project, r#"{"memory":{"enabled":false}}"#, 1);
+        round().await;
+        assert!(module.inner.client.calls().is_empty());
+
+        crate::config::test_support::rewrite_config(
+            &project,
+            r#"{"dreamer":{"tasks":{"classify-memories":{"schedule":""}}}}"#,
+            2,
+        );
+        round().await;
+        assert_eq!(module.inner.client.calls().len(), 1);
+        let blocked: (i64, i64) = db.with_connection(|conn| conn.query_row(
+            "SELECT next_due_at,(SELECT count(*) FROM dream_task_runs WHERE task='swe:classify-memories')
+                FROM dream_schedules WHERE task='swe:classify-memories'", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )).unwrap();
+        assert_eq!(blocked, (now, 0));
     }
 
     #[tokio::test]

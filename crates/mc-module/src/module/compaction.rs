@@ -175,7 +175,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .saturating_sub(request.output_reserve),
         );
         let desired = if route.personal() {
-            crate::management::personal(&self.inner.config)
+            crate::management::personal(
+                &self.inner.config,
+                crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
+            )
         } else {
             crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str()))
         };

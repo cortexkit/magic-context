@@ -1434,15 +1434,15 @@ async fn personal_nightly_cancellation_leaves_the_next_slot_and_does_not_open_a_
     assert!(db
         .with_connection(|conn| store::lock(conn, &owner, "other-process", task, now, now + 60_000))
         .unwrap());
-    engine.tick_personal(&db, &client, &settings, now, &targets);
+    engine.tick_personal(&db, &client, &settings, now, &targets, |_, _| true);
     while !engine.running.lock().unwrap().is_empty() {
         tokio::task::yield_now().await;
     }
     assert!(client.calls().is_empty());
     db.with_connection(|conn| store::unlock(conn, &owner, "other-process"))
         .unwrap();
-    engine.tick_personal(&db, &client, &settings, now, &targets);
-    engine.tick_personal(&db, &client, &settings, now, &targets);
+    engine.tick_personal(&db, &client, &settings, now, &targets, |_, _| true);
+    engine.tick_personal(&db, &client, &settings, now, &targets, |_, _| true);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !engine.running.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
@@ -1460,7 +1460,14 @@ async fn personal_nightly_cancellation_leaves_the_next_slot_and_does_not_open_a_
         .unwrap();
     assert_eq!(due.failures, 0);
     assert!(due.next_due_at > now);
-    engine.tick_personal(&db, &client, &settings, due.next_due_at, &targets);
+    engine.tick_personal(
+        &db,
+        &client,
+        &settings,
+        due.next_due_at,
+        &targets,
+        |_, _| true,
+    );
     assert!(engine.running.lock().unwrap().is_empty());
     assert_eq!(client.calls().len(), 1);
     let alternate = [(
@@ -1469,7 +1476,14 @@ async fn personal_nightly_cancellation_leaves_the_next_slot_and_does_not_open_a_
     )]
     .into_iter()
     .collect();
-    engine.tick_personal(&db, &client, &settings, due.next_due_at, &alternate);
+    engine.tick_personal(
+        &db,
+        &client,
+        &settings,
+        due.next_due_at,
+        &alternate,
+        |_, _| true,
+    );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !engine.running.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;

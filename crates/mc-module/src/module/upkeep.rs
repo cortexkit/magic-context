@@ -187,7 +187,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .unwrap_or(true);
         let personal = held || self.personal_projects().contains(id);
         let settings = if personal {
-            self.inner.config.resolve_personal("", 0)
+            self.inner.config.resolve_personal(Some(root), "", 0)
         } else {
             self.inner
                 .config

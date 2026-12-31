@@ -194,46 +194,57 @@ impl Config {
 
     /// Personal retrieval can use the person's own key, not a credential from
     /// a managed settings view, even when both chats share the same project.
-    pub fn resolve_personal(&self, model_key: &str, usable: u64) -> Settings {
+    pub fn resolve_personal(
+        &self,
+        project_root: Option<&str>,
+        model_key: &str,
+        usable: u64,
+    ) -> Settings {
         let settings = match self {
             Self::Fixed(_) => self.resolve_for_project(None, None, model_key, usable),
-            Self::Files(loader) => loader.resolve_tiers(
-                Tiers {
-                    user: loader.user_file_tier(),
-                    overlays: [None, None],
-                },
-                None,
-                model_key,
-                usable,
-            ),
+            Self::Files(loader) => {
+                loader.resolve_tiers(loader.personal_tiers(project_root), None, model_key, usable)
+            }
         };
         settings.with_spending_owner(crate::spend::Owner::personal())
     }
 
-    pub fn personal_mode(&self) -> (bool, bool) {
+    pub fn personal_mode(&self, project_root: Option<&str>) -> (bool, bool) {
         match self {
             Self::Fixed(_) => (true, true),
             Self::Files(loader) => {
-                loader.with_cached_file(loader.user_path(), &mut config_warning, |value| {
-                    let off = |path| {
-                        value
-                            .as_ref()
-                            .and_then(|value| value.pointer(path))
-                            .and_then(Value::as_bool)
-                            == Some(false)
-                    };
-                    (!off("/enabled"), !off("/compaction/enabled"))
-                })
+                let (enabled, compaction) =
+                    loader.with_cached_file(loader.user_path(), &mut config_warning, |value| {
+                        match value {
+                            Some(user) => (
+                                !setting_is_off(&user, "/enabled"),
+                                !setting_is_off(&user, "/compaction/enabled"),
+                            ),
+                            None => (true, true),
+                        }
+                    });
+                let enabled = enabled
+                    && loader
+                        .personal_project_tier(project_root)
+                        .is_none_or(|project| !setting_is_off(&project, "/enabled"));
+                (enabled, compaction)
             }
         }
     }
 
-    pub fn personal_catalog(&self) -> crate::catalog_definition::CatalogConfig {
+    pub fn personal_catalog(
+        &self,
+        project_root: Option<&str>,
+    ) -> crate::catalog_definition::CatalogConfig {
         match self {
             Self::Fixed(_) => catalog_metadata(None, &[]),
             Self::Files(loader) => {
-                let user = loader.user_file_tier();
-                catalog_config(user.as_ref().map(UserTier::value), &[], loader.user_path())
+                let tiers = loader.personal_tiers(project_root);
+                catalog_config(
+                    tiers.user.as_ref().map(UserTier::value),
+                    &tiers.overlays.iter().flatten().collect::<Vec<_>>(),
+                    loader.user_path(),
+                )
             }
         }
     }
@@ -392,6 +403,35 @@ impl Config {
                 .then(|| read_dreamer_settings(Some(UserTier::from_file(value, path).value())))
         })?;
         Some(Self::project_only_dreamer(settings))
+    }
+
+    /// A project may veto scheduled work, but cannot supply a model or a schedule.
+    pub fn personal_project_allows_nightly(&self, root: &str, kind: Option<&str>) -> bool {
+        let project = self
+            .loader()
+            .and_then(|loader| loader.personal_project_tier(Some(root)));
+        project.is_none_or(|project| {
+            project_allows_memory_work(&project)
+                && dreamer_enabled(Some(&project))
+                && !setting_is_off(&project, "/dreamer/enabled")
+                && kind
+                    .and_then(|kind| {
+                        project
+                            .pointer("/dreamer/tasks")?
+                            .get(kind)?
+                            .get("schedule")
+                    })
+                    .and_then(Value::as_str)
+                    .is_none_or(|schedule| !schedule.trim().is_empty())
+        })
+    }
+
+    /// Manual work does not require the project to allow scheduled work.
+    pub fn personal_project_allows_manual_dreamer(&self, root: &str) -> bool {
+        self.loader()
+            .and_then(|loader| loader.personal_project_tier(Some(root)))
+            .as_ref()
+            .is_none_or(project_allows_memory_work)
     }
 
     /// Explicit commands use the person's own settings without enabling a round.
@@ -764,6 +804,14 @@ fn dreamer_enabled(user: Option<&Value>) -> bool {
         != Some(true)
 }
 
+fn setting_is_off(tier: &Value, path: &str) -> bool {
+    tier.pointer(path).and_then(Value::as_bool) == Some(false)
+}
+
+fn project_allows_memory_work(project: &Value) -> bool {
+    !setting_is_off(project, "/enabled") && !setting_is_off(project, "/memory/enabled")
+}
+
 #[derive(Default)]
 struct Cached {
     initialized: bool,
@@ -924,6 +972,28 @@ impl Loader {
             register_vault_keys(user.as_ref(), &self.vault);
             user
         })
+    }
+
+    /// The local project file is the only overlay for a personal chat.
+    /// Do not expand repository-supplied strings or ask the daemon for tiers.
+    fn personal_project_tier(&self, root: Option<&str>) -> Option<Value> {
+        let path = detect_config_file(&Path::new(root?).join(".cortexkit"));
+        let mut value = self.read(&path)?;
+        // The general embedding resolver accepts a project's literal key.
+        // Personal chats must keep using only the person's own credential.
+        if let Some(embedding) = value.get_mut("embedding").and_then(Value::as_object_mut) {
+            embedding.remove("api_key");
+        }
+        #[cfg(feature = "managed-settings")]
+        let value = UserTier::from_managed(value).into_value();
+        Some(value)
+    }
+
+    fn personal_tiers(&self, root: Option<&str>) -> Tiers {
+        Tiers {
+            user: self.user_file_tier(),
+            overlays: [None, self.personal_project_tier(root)],
+        }
     }
 
     pub fn resolve(&self, project_root: Option<&Path>, model_key: &str, usable: u64) -> Settings {

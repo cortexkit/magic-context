@@ -34,7 +34,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         arguments: &Value,
     ) -> Result<Vec<u8>, crate::catalog::CatalogError> {
         if route.personal() {
-            let mut config = self.personal_catalog_config(route);
+            let mut config = self.personal_catalog_config(route, project_root);
             if !route.personal_worker() {
                 if self.hold_personal_project(route).is_err() {
                     config.local_project_memory = true;
@@ -61,7 +61,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             return crate::catalog::catalog_answer_for_management(
                 arguments,
                 &config,
-                crate::management::personal(&self.inner.config),
+                crate::management::personal(&self.inner.config, project_root),
             );
         }
         let config = self.catalog_config_for_project(project_root, project_id);
@@ -76,8 +76,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         crate::catalog::catalog_answer_for_management(arguments, &config, management)
     }
 
-    pub(crate) fn personal_catalog_config(&self, route: &Route) -> crate::catalog::CatalogConfig {
-        let mut config = self.inner.config.personal_catalog();
+    pub(crate) fn personal_catalog_config(
+        &self,
+        route: &Route,
+        root: Option<&str>,
+    ) -> crate::catalog::CatalogConfig {
+        let mut config = self.inner.config.personal_catalog(root);
         config.local_project_memory = self.local_project_memory(route);
         config
     }
@@ -164,7 +168,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 } else {
                     preset
                 },
-                crate::management::personal(&self.inner.config).managed(),
+                crate::management::personal(
+                    &self.inner.config,
+                    crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
+                )
+                .managed(),
             )
         } else {
             (preset, compacting)

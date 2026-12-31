@@ -161,6 +161,7 @@ impl Engine {
         settings: &Settings,
         now: i64,
         targets: &HashMap<String, SessionRef>,
+        allows: impl Fn(&str, &str) -> bool,
     ) {
         debug_assert!(self.project_only);
         if targets.is_empty() || !self.start(db, now) {
@@ -200,7 +201,10 @@ impl Engine {
             else {
                 continue;
             };
-            if !self.claim(std::slice::from_ref(&due.owner), &due.task) {
+            // A local veto leaves the person's schedule intact and does not
+            // claim the project ahead of another due task.
+            if !allows(&seen.root, kind) || !self.claim(std::slice::from_ref(&due.owner), &due.task)
+            {
                 continue;
             }
             let engine = self.clone();

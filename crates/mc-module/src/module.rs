@@ -674,11 +674,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             Arc::new(
                 engine
                     .for_personal_projects()
-                    .with_embedding(Arc::new(move |_| {
-                        settings.resolve_personal("", 0).embedding
+                    .with_embedding(Arc::new(move |root| {
+                        settings.resolve_personal(Some(root), "", 0).embedding
                     }))
-                    .with_mural_enabled(Arc::new(move |_, _| {
-                        mural_settings.resolve_personal("", 0).mural_enabled
+                    .with_mural_enabled(Arc::new(move |root, _| {
+                        mural_settings
+                            .resolve_personal(Some(root), "", 0)
+                            .mural_enabled
                     })),
             )
         });
@@ -1563,7 +1565,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let (root, model_key, usable) = session.config_inputs_for(incoming);
                         let project = session.config_project_id();
                         if session.personal() {
-                            inner.config.resolve_personal(&model_key, usable)
+                            inner.config.resolve_personal(root, &model_key, usable)
                         } else {
                             inner
                                 .config
@@ -1578,7 +1580,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         Some(carry) => {
                             let (root, model_key, usable) = carry.config_inputs();
                             if carry.personal() {
-                                inner.config.resolve_personal(&model_key, usable)
+                                inner.config.resolve_personal(root, &model_key, usable)
                             } else {
                                 let project = carry.config_project_id();
                                 inner
@@ -1594,7 +1596,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 } = &job
                 {
                     settings = if owner.is_personal() {
-                        let (_, model, usable) = session.as_ref().map_or_else(
+                        let (root, model, usable) = session.as_ref().map_or_else(
                             || {
                                 carry
                                     .as_ref()
@@ -1602,7 +1604,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             },
                             Session::config_inputs,
                         );
-                        inner.config.resolve_personal(&model, usable)
+                        inner.config.resolve_personal(root, &model, usable)
                     } else {
                         settings.with_spending_owner(owner.clone())
                     };
@@ -2546,9 +2548,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         let project = session.config_project_id();
                         let (settings, config, personal_mode) = if route.personal() {
                             (
-                                inner.config.resolve_personal(&model, usable),
-                                inner.config.personal_catalog(),
-                                Some(crate::management::personal(&inner.config)),
+                                inner.config.resolve_personal(root, &model, usable),
+                                inner.config.personal_catalog(root),
+                                Some(crate::management::personal(&inner.config, root)),
                             )
                         } else {
                             (
@@ -3660,15 +3662,12 @@ fn start_second_turn<C: RunnerClient + Router + Send + Sync + 'static>(
 }
 
 fn route_settings(config: &Config, route: &Route, model_key: &str, usable: u64) -> Settings {
+    let root = crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref());
     if route.personal() {
-        return config.resolve_personal(model_key, usable);
+        return config.resolve_personal(root, model_key, usable);
     }
     config.resolve_for_project(
-        route
-            .project
-            .as_ref()
-            .map(|project| project.root.as_str())
-            .or(route.workdir.as_deref()),
+        root,
         route.project.as_ref().map(|project| project.id.as_str()),
         model_key,
         usable,

@@ -103,11 +103,12 @@ impl Handler {
         tool: &crate::catalog::ToolDefinition,
         expected: &str,
     ) -> Refusal {
+        let root = crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref());
         let config = if route.personal() {
-            self.module.personal_catalog_config(route)
+            self.module.personal_catalog_config(route, root)
         } else {
             self.module.catalog_config_for_project(
-                crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
+                root,
                 route.project.as_ref().map(|project| project.id.as_str()),
             )
         };

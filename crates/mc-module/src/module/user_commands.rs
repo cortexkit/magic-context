@@ -213,6 +213,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         if scoped_project != project || engine.app_chat_deleted(db, chat) {
             return Err(crate::personal::setup_required());
         }
+        if !self
+            .inner
+            .config
+            .personal_project_allows_manual_dreamer(&folder)
+        {
+            return Err(crate::user_commands::owner::unavailable_error());
+        }
         let profile = self
             .personal_dreamer_profile(chat, project, &folder)
             .await
