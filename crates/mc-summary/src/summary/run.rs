@@ -3180,8 +3180,8 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             break Ok(run_id.to_owned());
         } else if reply.state == send_states::FINISHED {
             // After a backup was brought back, the runner can't tell whether
-            // words that still waited in it have run since. They may have, so
-            // the same work isn't asked for and paid for again.
+            // a message that still waited in it has run since. It may have,
+            // so the same work isn't asked for and paid for again.
             if let Some(observed) = reported.as_deref_mut() {
                 observed.queued_request = None;
             }
