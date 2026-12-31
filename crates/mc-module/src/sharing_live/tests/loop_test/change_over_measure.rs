@@ -452,16 +452,6 @@ async fn check_stream(admin: &jetstream::Context, stream: &str) {
 }
 
 pub(super) async fn measure(computer_count: usize, rows: i64) {
-    use tracing_subscriber::{filter::Targets, prelude::*};
-
-    let _ = tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .with(
-            Targets::new()
-                .with_target("mc_db::shared_store", tracing::Level::DEBUG)
-                .with_target("mc_module::replica::live", tracing::Level::WARN),
-        )
-        .try_init();
     let Some(binary) = test_support::executable() else {
         return;
     };
