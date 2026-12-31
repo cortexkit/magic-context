@@ -15,14 +15,17 @@ use crate::summary::reply_object;
 pub const FORMAT_INSTRUCTION: &str = r#"Reply with exactly one JSON object with a result object. On turn one use {"result":{"step":"turn_one","xml":"the complete compartment XML"}}. On turn two use {"result":{"step":"turn_two","decisions":[],"scores":[]}} with the decisions and scores described in the system contract. Do not call tools."#;
 
 /// The summary XML of a first-turn reply: one JSON object whose `result`
-/// has `step: "turn_one"` and a string `xml`. Unknown fields are ignored;
-/// anything else is no reply (`parseEnabledTurnOne`).
+/// has `step: "turn_one"` and a string `xml`. Unknown fields are ignored. A
+/// reply that is the XML without the object counts too
+/// ([`reply_object::bare_xml`]); anything else is no reply.
 pub fn parse_reply(text: &str) -> Option<String> {
     parse_reply_for_model(text, None)
 }
 
 pub fn parse_reply_for_model(text: &str, model: Option<&str>) -> Option<String> {
-    let reply = reply_object::read(text).ok()?;
+    let Ok(reply) = reply_object::read(text) else {
+        return reply_object::bare_xml(text, model).map(str::to_owned);
+    };
     let result = reply.fields.get("result")?;
     if result.get("step")?.as_str()? != "turn_one" {
         return None;
@@ -706,7 +709,26 @@ mod tests {
             Some(complete_xml)
         );
         assert!(parse_reply(&format!("{{}}{text}")).is_none());
+        // The XML alone counts too, without the text around it.
+        assert_eq!(
+            parse_reply(complete_xml).as_deref(),
+            Some(complete_xml.trim_end())
+        );
         let wrong_step = text.replace("turn_one", "turn_two");
         assert!(parse_reply(wrong_step.strip_suffix('}').unwrap()).is_none());
+    }
+
+    /// A small local model's real answer, with a made-up person's chat.
+    #[test]
+    fn a_recorded_reply_of_bare_xml_is_a_summary() {
+        let text = include_str!("../../../testdata/turn-one-bare-xml.txt");
+        let xml = parse_reply(text).unwrap();
+        let output = crate::summary::validate::parse_compartment_output(&xml).unwrap();
+        let ranges: Vec<_> = output
+            .compartments
+            .iter()
+            .map(|compartment| (compartment.start_message, compartment.end_message))
+            .collect();
+        assert_eq!(ranges, [(29, 64)]);
     }
 }

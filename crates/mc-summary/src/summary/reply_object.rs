@@ -18,20 +18,46 @@ pub(super) struct ReplyObject {
 
 impl ReplyObject {
     pub fn log_recovery(&self, model: Option<&str>) {
-        if let Some(model) =
-            model.filter(|_| self.frame || self.trailing_text || self.missing_braces)
-        {
-            let rules: Vec<_> = [
-                (self.frame, "code_frame"),
-                (self.trailing_text, "trailing_text"),
-                (self.missing_braces, "missing_closing_braces"),
-            ]
-            .into_iter()
-            .filter_map(|(used, name)| used.then_some(name))
-            .collect();
-            tracing::info!(target: "mc_module::summary::reply_object", %model, rules = ?rules, "ck-mc: historian: recovered JSON reply framing");
-        }
+        let rules: Vec<_> = [
+            (self.frame, "code_frame"),
+            (self.trailing_text, "trailing_text"),
+            (self.missing_braces, "missing_closing_braces"),
+        ]
+        .into_iter()
+        .filter_map(|(used, name)| used.then_some(name))
+        .collect();
+        log_rules(&rules, model);
     }
+}
+
+fn log_rules(rules: &[&str], model: Option<&str>) {
+    if let Some(model) = model.filter(|_| !rules.is_empty()) {
+        tracing::info!(target: "mc_module::summary::reply_object", %model, rules = ?rules, "ck-mc: historian: recovered JSON reply framing");
+    }
+}
+
+/// The summary XML of a reply that is the XML itself. The system prompt
+/// describes the XML at length and only the end of the question asks for a
+/// JSON object around it, so a small model can leave the object out. Text
+/// around the XML is dropped. The XML must be complete, and its content is
+/// checked afterwards like that of any other reply.
+pub(super) fn bare_xml<'a>(text: &'a str, model: Option<&str>) -> Option<&'a str> {
+    let mut body = text.trim_start();
+    // Some local servers leave the model's thinking in the answer, and the
+    // thinking may mention the XML's own tags.
+    if let Some(thinking) = body.strip_prefix("<think>") {
+        body = thinking.split_once("</think>")?.1.trim_start();
+    }
+    // In a JSON object that can't be read, the XML is an escaped string.
+    let unframed = body.strip_prefix("```json").unwrap_or(body).trim_start();
+    if unframed.starts_with('{') {
+        return None;
+    }
+    const END: &str = "</output>";
+    let xml = &body[body.find("<output>")?..];
+    let xml = &xml[..xml.rfind(END)? + END.len()];
+    log_rules(&["bare_xml"], model);
+    Some(xml)
 }
 
 pub(super) fn read(text: &str) -> Result<ReplyObject, Error> {
@@ -248,6 +274,44 @@ pub mod tests {
             r#"{"a":"bad \u12""#,
         ] {
             assert_eq!(read(text).unwrap_err(), Error::Unparseable, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn finds_the_xml_of_a_reply_without_the_json_object() {
+        let xml = "<output>\n<compartments/>\n</output>";
+        for text in [
+            xml.to_owned(),
+            format!("\n```xml\n{xml}\n```\n"),
+            format!("Here is the summary:\n\n{xml}\n\nLet me know if it helps."),
+            format!("<think>I start with <output> and close {{it}}.</output></think>\n{xml}"),
+        ] {
+            assert_eq!(bare_xml(&text, None), Some(xml), "{text:?}");
+        }
+        let nested = "<output><p1>It printed </output> twice.</p1></output>";
+        assert_eq!(bare_xml(nested, None), Some(nested));
+
+        let log = crate::test_log::capture();
+        bare_xml(xml, Some("test-model")).unwrap();
+        assert!(log
+            .text()
+            .contains(r#"model=test-model rules=["bare_xml"]"#));
+        assert_eq!(log.count("recovered JSON reply framing"), 1);
+    }
+
+    #[test]
+    fn takes_no_xml_that_was_cut_short_or_is_part_of_a_broken_json_object() {
+        for text in [
+            "",
+            "I can't summarize this.",
+            "<output>\n<compartments>",
+            "<compartments/></output>",
+            "</output> and then <output>",
+            "<think>only <output></output>",
+            r#"{"result":{"step":"turn_one","xml":"<output>\n</output>""#,
+            "```json\n{\"result\":{\"xml\":\"<output>\\n</output>\"\n```",
+        ] {
+            assert_eq!(bare_xml(text, None), None, "{text:?}");
         }
     }
 
