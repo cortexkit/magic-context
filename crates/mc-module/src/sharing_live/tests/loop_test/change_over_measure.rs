@@ -472,8 +472,9 @@ pub(super) async fn measure(computer_count: usize, rows: i64) {
         for (index, times) in phases.iter().enumerate() {
             eprintln!("computer {} sampled phase times at 250ms resolution: {times:?}", index + 1);
         }
-        // The empty mailbox may attract a candidate from every computer.
-        // Once it has a valid head no computer needs another full set here.
+        // Each computer may try to install the first snapshot. Once one
+        // wins, the others can open that snapshot and exchange the few
+        // remaining edits as mail rather than writing another snapshot.
         assert!((1..=computer_count).contains(&sums.0), "too many full-set upload identities: {:?}", sums.0);
         assert!(writes > 0);
         check_stream(&admin, HUB_MEMORY_BOX_STREAM).await;
