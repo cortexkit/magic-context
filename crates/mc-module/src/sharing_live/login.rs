@@ -28,23 +28,7 @@ pub(super) trait HubLogin: Send + Sync + 'static {
 }
 
 /// A session may disappear during authentication. Dropping its await drops
-/// only the join handle, not the credential work on the module's runtime.
-#[cfg(test)]
-pub(super) fn auth_on_module<F, Request>(
-    runtime: Handle,
-    authenticate: F,
-) -> async_nats::ConnectOptions
-where
-    F: Fn(Vec<u8>) -> Request + Send + Sync + 'static,
-    Request: Future<Output = Result<async_nats::Auth, async_nats::AuthError>> + Send + 'static,
-{
-    let authenticate = Arc::new(authenticate);
-    async_nats::ConnectOptions::with_auth_callback(move |nonce| {
-        let authenticate = authenticate.clone();
-        on_module(&runtime, async move { authenticate(nonce).await })
-    })
-}
-
+/// only the join handle, not the work on the module's runtime.
 #[cfg(test)]
 fn on_module(
     runtime: &Handle,

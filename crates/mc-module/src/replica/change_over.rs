@@ -15,7 +15,7 @@ use super::{
     health::Health,
     hub_gate::HubGate,
     live::{unless_stopped, Live},
-    sharing::{Sharing, State},
+    sharing::State,
 };
 
 const DAY: i64 = 86_400_000;
