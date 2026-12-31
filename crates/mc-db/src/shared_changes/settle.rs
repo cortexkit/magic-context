@@ -1,4 +1,7 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, PoisonError},
+};
 
 use mc_share::{Change, Content, Entropy, Lease, Rank, Version};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -178,6 +181,21 @@ pub(crate) fn settle_with_policy(
             Some(version) => is_undisplayed(tx, version)?,
             None => false,
         };
+        if held
+            && !notes
+                .iter()
+                .any(|note| note.actor.as_deref() == Some("person"))
+        {
+            // Whoever wrote these changes only saw the older text shown here.
+            // A version built on it would replace the newer one everywhere,
+            // so only the person may do that.
+            log_dropped(id, last.actor.as_deref());
+            processed += 1;
+            if budget.full(processed) {
+                break;
+            }
+            continue;
+        }
         if last.kind == "memory" {
             if let Some(Content::Body { fields }) = previous.filter(|_| !held).map(Version::content)
             {
@@ -261,6 +279,20 @@ pub(crate) fn settle_with_policy(
         rows: processed,
         changed,
     })
+}
+
+/// Log a dropped change to a memory whose newest version this release can't
+/// display, once per row and start. A nightly run would repeat it every night.
+fn log_dropped(id: &str, actor: Option<&str>) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if logged.insert(id.to_owned()) {
+        tracing::warn!(
+            global_id = id,
+            actor = actor.unwrap_or("automatic"),
+            "ck-mc: shared memories: dropped a change to a memory whose newest version this release cannot display"
+        );
+    }
 }
 
 fn reidentify(

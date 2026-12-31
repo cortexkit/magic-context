@@ -417,7 +417,7 @@ fn a_constraint_rolls_back_only_that_projection_then_the_next_winner_writes_in_f
 }
 
 #[test]
-fn someone_editing_the_row_builds_from_what_is_displayed_not_the_held_body() {
+fn the_person_editing_the_row_builds_from_what_is_displayed_not_the_held_body() {
     let author = Computer::new("author");
     author.memory("m", "visible fact");
     let old = author.winner("m");
@@ -437,6 +437,56 @@ fn someone_editing_the_row_builds_from_what_is_displayed_not_the_held_body() {
     assert_eq!(fields(&own)["level"], "project");
     assert!(!fields(&own).contains_key("future_member"));
     assert_eq!(peer.value::<i64>("SELECT count(*) FROM shared_rows WHERE undisplayed_rank IS NOT NULL OR received_rank IS NOT NULL"), 0);
+}
+
+#[test]
+fn only_the_person_replaces_a_version_this_release_cannot_show() {
+    let author = Computer::new("author");
+    author.memory("m", "The old rule.");
+    let old = author.winner("m");
+    let held = edited(&old, |fields| {
+        fields.insert("status".into(), json!("a later state"));
+        fields.insert("content".into(), json!("The newer rule."));
+    });
+    let mut peer = Computer::new("peer");
+    peer.merge([old]);
+    peer.merge([held.clone()]);
+    let named = |actor: &str| {
+        peer.db.with_connection(|conn| {
+            let tx = conn.transaction().unwrap();
+            replica_writer::name_writer(&tx, actor, None, &[]).unwrap();
+            tx.execute("UPDATE memories SET importance = importance + 1", [])
+                .unwrap();
+            replica_writer::unname_writer(&tx).unwrap();
+            tx.commit().unwrap();
+        });
+    };
+    type Work<'a> = (&'a str, &'a dyn Fn());
+    let works: [Work<'_>; 5] = [
+        ("nightly", &|| {
+            peer.night("UPDATE memories SET importance = 70", 7)
+        }),
+        ("nightly without a lease", &|| named("dreamer")),
+        ("agent", &|| named("agent")),
+        ("automatic", &|| {
+            peer.sql("UPDATE memories SET verified_at = 5")
+        }),
+        ("automatic delete", &|| peer.sql("DELETE FROM memories")),
+    ];
+    for (who, work) in works {
+        work();
+        assert_eq!(peer.winner("m"), held, "{who}");
+        assert_eq!(
+            peer.value::<i64>("SELECT count(*) FROM shared_changes"),
+            0,
+            "{who}"
+        );
+    }
+    // The version is still held, so a release that can display its state will.
+    assert_eq!(
+        peer.value::<i64>("SELECT count(*) FROM shared_rows WHERE undisplayed_rank IS NOT NULL"),
+        1
+    );
 }
 
 #[test]
