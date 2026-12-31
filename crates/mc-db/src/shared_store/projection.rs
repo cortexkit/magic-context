@@ -317,6 +317,19 @@ impl WinnerHook for TableProjection {
         Ok(())
     }
 
+    fn clear_unreadable(&self, tx: &Transaction<'_>, new: &Version) -> rusqlite::Result<()> {
+        // Archived while it is empty, so it cannot clash with a live fact.
+        for sql in [
+            "UPDATE memories SET content = '', metadata_json = NULL, merged_from = NULL,
+                 status = 'archived' WHERE global_id = ?1",
+            "UPDATE memory_observations SET content = '' WHERE global_id = ?1",
+            "UPDATE primers SET question = '', answer = '' WHERE global_id = ?1",
+        ] {
+            tx.prepare_cached(sql)?.execute([new.id()])?;
+        }
+        Ok(())
+    }
+
     fn placement_changed(&self, tx: &Transaction<'_>, version: &Version) -> rusqlite::Result<()> {
         if let Some(local) = local_row(tx, &MEMORIES, version.id())? {
             self.batch().facts.extend(fact_of(tx, local)?);

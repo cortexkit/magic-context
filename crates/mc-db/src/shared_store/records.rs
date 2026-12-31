@@ -1,3 +1,8 @@
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, PoisonError},
+};
+
 use mc_share::{
     store::{Credit, RememberedMessage, Row, State},
     wire::Carried,
@@ -12,6 +17,27 @@ use rusqlite::{
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::{ordered, unsigned, STATE};
+
+/// The stored bytes themselves are wrong, for example text that isn't UTF-8.
+/// Reading them again gives the same answer, unlike a busy or full database.
+pub(crate) fn unreadable(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+/// Whether a row's damage is news. It is met again with every read, so each
+/// kind is said once per row and start.
+pub(crate) fn first_report(what: &'static str, id: &str) -> bool {
+    static REPORTED: Mutex<BTreeSet<(&'static str, String)>> = Mutex::new(BTreeSet::new());
+    REPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((what, id.to_owned()))
+}
 
 fn encode(value: &impl Serialize) -> rusqlite::Result<Vec<u8>> {
     serde_json::to_vec(value)

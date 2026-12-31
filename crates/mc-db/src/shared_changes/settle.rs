@@ -1,10 +1,8 @@
-use std::{
-    collections::BTreeSet,
-    sync::{Mutex, PoisonError},
-};
+use std::collections::BTreeSet;
 
 use mc_share::{Change, Content, Entropy, Lease, Rank, Version};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{Map, Value};
 
 use crate::{
     context_db::{Change as DbChange, ContextDb},
@@ -233,9 +231,13 @@ pub(crate) fn settle_with_policy(
                 );
                 counter = reidentify(tx, last, id, counter, now, entropy()?, fleet)?;
             }
-        } else if let Some(fields) =
-            build_body(tx, &last.kind, last.local_id, previous.filter(|_| !held))?
-        {
+        } else if let Some(fields) = readable_body(
+            tx,
+            id,
+            &last.kind,
+            last.local_id,
+            previous.filter(|_| !held),
+        )? {
             if last.kind == "memory" {
                 facts.extend(Fact::from_body(&fields));
             }
@@ -281,12 +283,34 @@ pub(crate) fn settle_with_policy(
     })
 }
 
+/// The body of a row, or none when the row itself is damaged. Its change is
+/// dropped then: every other change would wait behind it for good, and
+/// nothing could arrive either. The row keeps the version it has.
+fn readable_body(
+    tx: &Transaction<'_>,
+    id: &str,
+    kind: &str,
+    local: i64,
+    previous: Option<&Version>,
+) -> rusqlite::Result<Option<Map<String, Value>>> {
+    match build_body(tx, kind, local, previous) {
+        Err(error) if records::unreadable(&error) => {
+            if records::first_report("unreadable row", id) {
+                tracing::warn!(
+                    global_id = id,
+                    "ck-mc: shared memories: a row here cannot be read; its changes are not shared"
+                );
+            }
+            Ok(None)
+        }
+        body => body,
+    }
+}
+
 /// Log a dropped change to a memory whose newest version this release can't
 /// display, once per row and start. A nightly run would repeat it every night.
 fn log_dropped(id: &str, actor: Option<&str>) {
-    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
-    if logged.insert(id.to_owned()) {
+    if records::first_report("dropped change", id) {
         tracing::warn!(
             global_id = id,
             actor = actor.unwrap_or("automatic"),
@@ -321,8 +345,9 @@ fn reidentify(
         .execute([old_id])?;
     tx.prepare_cached("INSERT INTO replica_ids(kind, global_id, local_id) VALUES (?1, ?2, ?3)")?
         .execute(params![note.kind, id, note.local_id])?;
-    let fields =
-        build_body(tx, &note.kind, note.local_id, None)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let Some(fields) = readable_body(tx, &id, &note.kind, note.local_id, None)? else {
+        return Ok(counter);
+    };
     let rank = Rank::default()
         .advance(Change::Automatic, now, entropy)
         .ok_or(rusqlite::Error::InvalidQuery)?;

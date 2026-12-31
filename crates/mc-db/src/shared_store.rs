@@ -133,6 +133,12 @@ pub trait WinnerHook: Send + Sync {
         new: Option<&Version>,
     ) -> rusqlite::Result<()>;
 
+    /// Empty the damaged local row this version replaces, so that it can be
+    /// written over. Projection reads the row it replaces first.
+    fn clear_unreadable(&self, _tx: &Transaction<'_>, _new: &Version) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
     /// Finish work that needs the completed batch, before the commit.
     fn finish(&self, tx: &Transaction<'_>) -> rusqlite::Result<()>;
 

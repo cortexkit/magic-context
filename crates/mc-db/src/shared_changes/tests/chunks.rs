@@ -183,3 +183,34 @@ fn dependent_rows_project_the_same_together_or_apart_in_both_id_orders() {
         }
     }
 }
+
+#[test]
+fn a_damaged_row_stops_neither_the_other_changes_nor_what_arrives() {
+    let author = Computer::new("author");
+    author.memory("damaged", "This text will be damaged.");
+    author.memory("sound", "This one is fine.");
+    let mut peer = Computer::new("peer");
+    peer.merge([author.winner("damaged"), author.winner("sound")]);
+    // Text that isn't UTF-8, as a bad disk can leave it.
+    peer.sql(
+        "INSERT INTO replica_applying VALUES (1);
+         UPDATE memories SET content = CAST(x'66ff66' AS TEXT) WHERE global_id = 'damaged';
+         DELETE FROM replica_applying;
+         UPDATE memories SET importance = 55 WHERE global_id = 'damaged';
+         UPDATE memories SET importance = 66 WHERE global_id = 'sound';",
+    );
+    peer.store.settle_local(200).unwrap();
+    assert_eq!(fields(&peer.winner("sound"))["importance"], 66);
+    assert_eq!(peer.winner("damaged"), author.winner("damaged"));
+
+    // A whole version takes the damaged row's place.
+    author.sql("UPDATE memories SET importance = 77 WHERE global_id = 'damaged'");
+    let whole = author.winner("damaged");
+    peer.merge([whole.clone()]);
+    assert_eq!(peer.winner("damaged"), whole);
+    assert_eq!(peer.rebuild(&whole), *fields(&whole));
+    assert_eq!(
+        peer.value::<String>("SELECT content || status FROM memories WHERE global_id = 'damaged'"),
+        "This text will be damaged.active"
+    );
+}

@@ -3,7 +3,7 @@
 use mc_share::{store::Unavailable, Rank, Version};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::{get_row, shared_changes, SqliteStore, WinnerHook};
+use super::{get_row, records, shared_changes, SqliteStore, WinnerHook};
 
 pub(super) struct Undisplayed {
     id: String,
@@ -53,22 +53,24 @@ pub(super) fn project(
         None => {
             // Write the version outside this savepoint. Failure to display
             // it must not discard the shared record or stop the reader.
-            tx.execute_batch("SAVEPOINT shared_row_projection")?;
             let old = if previous_hold.is_some() { None } else { old };
-            match hook.changed(tx, old, Some(new)) {
-                Ok(()) => {
-                    tx.execute_batch("RELEASE shared_row_projection")?;
-                    None
-                }
-                Err(error) => {
-                    tx.execute_batch(
-                        "ROLLBACK TO shared_row_projection; RELEASE shared_row_projection",
-                    )?;
-                    match hook.row_constraint(&error) {
-                        Some(reason) => Some(reason),
-                        None => return Err(error),
+            match attempt(tx, hook, old, new) {
+                Err(error) if records::unreadable(&error) => {
+                    // The row it replaces is damaged. This version is whole,
+                    // so it takes that row's place.
+                    tx.execute_batch("SAVEPOINT shared_row_clear")?;
+                    hook.clear_unreadable(tx, new)?;
+                    let refused = match attempt(tx, hook, None, new) {
+                        Err(error) if records::unreadable(&error) => Some("damaged local row"),
+                        result => result?,
+                    };
+                    if refused.is_some() {
+                        tx.execute_batch("ROLLBACK TO shared_row_clear")?;
                     }
+                    tx.execute_batch("RELEASE shared_row_clear")?;
+                    refused
                 }
+                result => result?,
             }
         }
     };
@@ -88,6 +90,26 @@ pub(super) fn project(
         rank: new.rank(),
         reason,
     }))
+}
+
+/// Project inside a savepoint. Returns why the tables refuse this version.
+fn attempt(
+    tx: &Transaction<'_>,
+    hook: &dyn WinnerHook,
+    old: Option<&Version>,
+    new: &Version,
+) -> rusqlite::Result<Option<&'static str>> {
+    tx.execute_batch("SAVEPOINT shared_row_projection")?;
+    match hook.changed(tx, old, Some(new)) {
+        Ok(()) => {
+            tx.execute_batch("RELEASE shared_row_projection")?;
+            Ok(None)
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO shared_row_projection; RELEASE shared_row_projection")?;
+            hook.row_constraint(&error).map(Some).ok_or(error)
+        }
+    }
 }
 
 pub(super) const HELD_WINNER: &str =

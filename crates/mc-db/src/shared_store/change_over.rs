@@ -566,17 +566,12 @@ fn convert_row(
     } else if let Some((kind, local)) = location {
         match shared_changes::build_body(tx, kind, local, None) {
             Ok(Some(fields)) => Content::Body { fields },
-            Ok(None)
-            | Err(
-                rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::FromSqlConversionFailure(..)
-                | rusqlite::Error::Utf8Error(..),
-            ) => {
+            Err(error) if !records::unreadable(&error) => return Err(error),
+            Ok(None) | Err(_) => {
                 skip(tx, &row.id, "missing or malformed row body")?;
                 shared_changes::take_notes(tx, &row.id)?;
                 return Ok(counter);
             }
-            Err(error) => return Err(error),
         }
     } else {
         let removal = legacy::waiting_removal(source, &row.id);
