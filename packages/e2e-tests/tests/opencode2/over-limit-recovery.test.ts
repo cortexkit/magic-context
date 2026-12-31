@@ -105,6 +105,15 @@ function requestsContaining(mock: MockProvider, text: string): number {
 	return mock.requests().filter((request) => JSON.stringify(request.body).includes(text)).length;
 }
 
+/** The most seeded tool results that any request with `text`, and without `later`, carried in full. */
+function fullResultsSent(mock: MockProvider, text: string, later?: string): number {
+	const bodies = mock
+		.requests()
+		.map((request) => JSON.stringify(request.body))
+		.filter((body) => body.includes(text) && !(later && body.includes(later)));
+	return Math.max(0, ...bodies.map((body) => body.split(RESULT_TEXT).length - 1));
+}
+
 hostTest("a converted session over its usable window gets a reducing pass and reaches the provider on every turn", async () => {
 	const fixture = conversionFixture("over-limit-recovery-e2e");
 	const mock = new MockProvider();
@@ -250,11 +259,16 @@ hostTest("a converted session over its usable window gets a reducing pass and re
 		expect(usageLines.at(-1)).toMatch(/inputTokens=1200 contextLimit=750000 /);
 		expect(log).not.toContain("v2 refusal:");
 		// The pass after the over-limit reading joined the historian, which folded
-		// the converted history into a compartment, and the emergency reclaim then
-		// dropped seeded tool results that were still on the wire.
+		// the converted history into a compartment. How far that summary reaches
+		// depends on when it ends: either it covers the seeded tool results, or the
+		// emergency reclaim drops them. Both ways, most of them are gone from the
+		// next request.
 		expect(log).toContain("transform: blocking at 128.4% until compartment agent completes");
 		expect(log).toMatch(/historian publish stage: stage=publish-txn status=completed .*compartments=1/);
-		expect(log).toMatch(/emergency tiered drop: tiered drop: [1-9]\d* tags/);
+		expect(
+			fullResultsSent(mock, "first turn after the over-limit reading", "second turn after the over-limit reading"),
+		).toBeGreaterThan(TOOL_COUNT / 2);
+		expect(fullResultsSent(mock, "second turn after the over-limit reading")).toBeLessThan(TOOL_COUNT / 2);
 		const contextDb = new Database(fixture.contextDbPath);
 		try {
 			contextDb.exec("PRAGMA busy_timeout = 5000");
