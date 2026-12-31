@@ -153,7 +153,7 @@ fn check_at(home: &Path, budget: &Budget, unix_ms: i64) -> Vec<Finding> {
         findings.push(finding(
             "old_database.unreadable",
             Severity::Warning,
-            "The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. Magic Context works without it.",
+            "The database of Legacy Magic Context (context.db) can't be read, so its chats and memories can't be brought over. Magic Context works without it.",
             vec![path_evidence(
                 "path",
                 &data,

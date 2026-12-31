@@ -518,7 +518,7 @@ fn keys_outside_the_schema_are_removed_and_the_plugins_are_named_as_its() {
         assert!(edits.contains(&Edit::remove(pointer)), "{pointer}");
         assert!(
             notes.contains(&format!(
-                "{pointer}: belonged to the 0.49 plugin and means nothing to ck-mc; removed (the old file is saved)"
+                "{pointer}: belonged to Legacy Magic Context and means nothing to ck-mc; removed (the old file is saved)"
             )),
             "{pointer}: {notes:?}"
         );

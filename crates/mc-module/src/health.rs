@@ -342,7 +342,7 @@ impl Health {
             _ => None,
         } {
             metrics["settings_file"] = json!(format!(
-                "Your Magic Context plugin's settings file stays as it is. CortexKit's own part uses {own} settings."
+                "Legacy Magic Context's settings file stays as it is. CortexKit's own part uses {own} settings."
             ));
             metrics["headline"]
                 .as_array_mut()
@@ -389,7 +389,7 @@ pub(crate) fn name_unreadable_old_database(report: &mut HealthReport) {
         return;
     };
     metrics["old_database"] = json!(
-        "The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. The file stays as it is."
+        "The database of Legacy Magic Context (context.db) can't be read, so its chats and memories can't be brought over. The file stays as it is."
     );
     if let Some(headline) = metrics["headline"].as_array_mut() {
         headline.push(json!("old_database"));

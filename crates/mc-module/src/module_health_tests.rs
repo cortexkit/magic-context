@@ -321,7 +321,7 @@ async fn health_hook_degrades_on_managed_defaults_and_recovers_when_a_view_arriv
 #[cfg(feature = "managed-settings")]
 #[tokio::test]
 async fn health_hook_says_that_the_plugins_settings_file_stays_and_is_no_fault() {
-    const FILE: &str = "Your Magic Context plugin's settings file stays as it is. CortexKit's own part uses its standard settings.";
+    const FILE: &str = "Legacy Magic Context's settings file stays as it is. CortexKit's own part uses its standard settings.";
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("magic-context.jsonc");
     std::fs::write(&user, r#"{"cache_ttl": "5m"}"#).unwrap();

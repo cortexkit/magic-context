@@ -30,7 +30,7 @@ When matching parts of words, the filter treats dotted and dotless `i` as the sa
 | Review memories | daily, 02:00 | The memory keeper reads memories against the code, the git history and each other. It corrects, merges or retires what is no longer true: by itself when it is very sure, otherwise as a proposal. |
 | Tidy memories | Sundays, 04:00 | Merges memories that say the same thing and retires those a newer memory replaced. |
 | Tidy workspace memories | Sundays, 04:00 | The same tidy-up for the memories shared by every project of the workspace. |
-| Shorten memory cues | daily, 04:00 | Writes a few words for each memory, for the memory mural: one image that shows the memories there was no room for as text. |
+| Shorten memory cues | daily, 04:00 | Writes a few words for each memory, for the picture of memories: one image that shows the memories there was no room for as text. |
 | Classify memories | daily, 06:00 | Sets each new memory's kind and importance, which decide where it appears in the prompt. |
 | Learn from corrections | daily, 05:00 | Reads the day's work for moments where the person corrected the agent, and proposes memories from them. |
 | Review notes about the person | daily, 03:00 | Checks what was noted about how the person works and keeps what recurs. |
@@ -103,9 +103,9 @@ Beside a chat, the **Context** pane shows what the next request contains and wha
 - *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Summaries in your language:* set [`/language`](#/language).
 
-**Coming from the Magic Context plugin (0.49).** Magic Context in CortexKit keeps its own store and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
+**Coming from Legacy Magic Context (the 0.49 plugin).** Magic Context in CortexKit keeps its own store and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
 
-**The plugin's settings stay the plugin's.** On macOS and Linux both read the same file, `~/.config/cortexkit/magic-context.jsonc`. When it holds the plugin's settings, CortexKit doesn't change the file. Context and Memory Manager then runs with its standard settings, and Settings has nothing to change for it. When you no longer use the plugin, rename the file and restart CortexKit: from then on, Settings writes a new one.
+**Legacy Magic Context's settings stay its own.** On macOS and Linux both read the same file, `~/.config/cortexkit/magic-context.jsonc`. When it holds the plugin's settings, CortexKit doesn't change the file. Context and Memory Manager then runs with its standard settings, and Settings has nothing to change for it. When you no longer use the plugin, rename the file and restart CortexKit: from then on, Settings writes a new one.
 
 ## Features
 
@@ -122,7 +122,7 @@ Magic Context supports both Apple silicon and Intel Macs on macOS 15 or later.
 Some features depend on the chat, not the platform:
 
 - **Kind of agent.** A main agent gets everything above. A worker or reader that another agent started gets context management and search, but cannot write memories or notes.
-- **Model.** The memory mural is sent only to models that read images. Some models refuse their own recent reasoning when anything before it has changed; there, Magic Context holds such a change back for a while, so that the reasoning stays usable, but never so long that the chat runs out of room.
+- **Model.** The picture of memories is sent only to models that read images. Some models refuse their own recent reasoning when anything before it has changed; there, Magic Context holds such a change back for a while, so that the reasoning stays usable, but never so long that the chat runs out of room.
 - **Provider limits on attachments.** When a provider states a limit on the number or size of images and documents in one request, Magic Context removes the oldest answered ones in one planned step before the limit is reached.
 
 ## When a database is damaged
@@ -174,7 +174,7 @@ A newer version upgrades the stores when it starts. An older one refuses a store
 - *Deleting for good.* Before memories or notes are deleted for good, CortexKit asks you to confirm.
   When you permanently delete a project, memory or chat, Magic Context asks the runner in the background to delete its own side chats that may contain the deleted data.
 
-A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent. While a project's settings file has a mistake in it, the project keeps the settings it had before, also after a restart.
+A project's or a workspace's settings cover only part of the keys, and cannot widen what Magic Context may do. Either can switch the sorting of search results off for its projects, for example, but neither can change where search text is sent. While a project's settings file has a mistake in it, the project keeps the settings it had before, also after a restart.
 
 **Known limits.**
 
@@ -190,49 +190,47 @@ In the Alfonso app, open Settings, then **Context and Memory Manager**. Simple s
 
 Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The Settings screen edits the same keys.
 
-**A project's file from the 0.49 plugin keeps working.** Settings that this version doesn't know, or that it takes in another form, are left out; the rest counts. `ck config status` names what isn't used and why. Three settings that could be a single number need the new form: `"execute_threshold_percentage": {"default": 65}`, `"keep_reasoning_tokens": {"default": 10000}` and `"protected_tokens": {"kind": "tokens", "tokens": 20000}`. The plugin reads the first two in this form as well, but not the third.
+**A project's file from Legacy Magic Context keeps working.** Settings that this version doesn't know, or that it takes in another form, are left out; the rest counts. `ck config status` names what isn't used and why. Three settings that could be a single number need the new form: `"execute_threshold_percentage": {"default": 65}`, `"keep_reasoning_tokens": {"default": 10000}` and `"protected_tokens": {"kind": "tokens", "tokens": 20000}`. Legacy Magic Context reads the first two in this form as well, but not the third.
 
-For your own OpenCode 2 and Pi chats, Magic Context reads the project's file on top of your own settings and accepts both the settings format from the 0.49 plugin and the newer format. The project can turn off memory or Magic Context for those chats, and it can raise your execute threshold but never lower it.
+For your own OpenCode 2 and Pi chats, Magic Context reads the project's file on top of your own settings and accepts both the form of Legacy Magic Context and the new one. The project can turn off memory or Magic Context for those chats. It can also have context reduced later than you set it, but never earlier.
 
-To switch Magic Context off for your own chats in one project, write `"enabled": false` into the project's file. (Not into your own file: that key belongs to the 0.49 plugin, and CortexKit would then take the whole file for the plugin's.) A chat that already exists follows with its next message or the one after it. From then on the app shortens its long chats itself, if its own setting allows that. The 0.49 plugin's setup had turned this off in OpenCode, and CortexKit leaves that setting as it is. So if you want OpenCode to do it again, set `compaction.auto` to `true` in your `opencode.json`. Otherwise use `/compact` when a chat is full.
+To switch Magic Context off for your own chats in one project, write `"enabled": false` into the project's file. (Not into your own file: that key belongs to Legacy Magic Context, and CortexKit would then take the whole file for that plugin's.) A chat that already exists follows with its next message or the one after it. From then on the app shortens its long chats itself, if its own setting allows that. The setup of Legacy Magic Context had turned this off in OpenCode, and CortexKit leaves that setting as it is. So if you want OpenCode to do it again, set `compaction.auto` to `true` in your `opencode.json`. Otherwise use `/compact` when a chat is full.
 
-Some settings, such as the execute threshold, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
-
-Several settings mention the *history head*: the block at the very start of every request in which Magic Context places the summaries of older history, the project's memories and its architecture documents.
+Some settings, such as when context is reduced, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
 ### `/execute_threshold_percentage`
 
-**Execute threshold.** Context usage, as a percentage of the usable window, at which Magic Context starts to shrink the prompt: `default` for every model, plus entries for provider/model or model keys.
+**Reduce context at (percent).** Context usage, as a percentage of the usable window, at which Magic Context starts to reduce the context: `default` for every model, plus entries for provider/model or model keys.
 
 Default: `65` for every model. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/execute_threshold_tokens`
 
-**Execute threshold in tokens.** Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.
+**Reduce context at (tokens).** The same in tokens, for the models named here. Where it applies, it wins over the percentage.
 
 Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/keep_reasoning_tokens`
 
-**Kept reasoning tokens.** Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.
+**Reasoning that stays (tokens).** Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.
 
 Default: `10000` for every model. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/protected_tokens`
 
-**Protected tokens.** Tokens of the newest tool output the routine heuristics leave alone. Absent means auto: a size derived from the usable window.
+**Newest tool results that stay (tokens).** How many tokens of the newest tool output routine cleanup leaves alone. Absent means auto: a size derived from the usable window.
 
 Default: not set. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/protected_tools`
 
-**Protected tools.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
+**Tools whose newest results stay.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
 
 Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/history_budget_percentage`
 
-**History budget.** The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.
+**Share for summaries of older history.** How much room the summaries of older history get, as a share of the window up to the point where context is reduced, 0.05 to 0.5.
 
 Default: `0.15`. Set by: you, a workspace or a project. Level: Expert.
 
@@ -242,7 +240,7 @@ Default: `0.15`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory/enabled`
 
-**Enable memory.** Project memories, primers and their search.
+**Enable memory.** Project memories, stored answers to repeated questions, and the search in both.
 
 Default: on. Set by: you, a workspace or a project. Level: Simple.
 
@@ -254,51 +252,51 @@ Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/injection_budget_tokens`
 
-**Memory injection budget.** How much room memories get at the start of a chat, 500 to 1,000,000 tokens. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the history budget. The Simulator tab under Memories shows what fits.
+**Memories in a chat (tokens).** How much room memories get at the start of a chat, 500 to 1,000,000 tokens. More room means that agents know more from the start, and that every request costs a little more; memories left out are still found by search. What was learned about you gets another 4,000 on top, and the whole never takes more than the share for summaries of older history ([`/history_budget_percentage`](#/history_budget_percentage)). The Simulator tab under Memories shows what fits.
 
 Default: `4000`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/auto_search`
 
-**Automatic memory search.** Memory hints on a person's message.
+**Memory hints.** A short hint on a message you write, with memories or earlier history that fit it.
 
 ### `/memory/auto_search/enabled`
 
-**Enable automatic search.** Add a memory hint to a person's message when a search finds something related.
+**Add memory hints to messages.** Add a memory hint to a person's message when a search finds something related.
 
 Default: on. Set by: you, a workspace or a project. Level: Simple.
 
 ### `/memory/auto_search/score_threshold`
 
-**Search score threshold.** The relevance a fragment needs to appear in the hint, 0.3 to 0.95.
+**How well a hint must fit.** The relevance a fragment needs to appear in the hint, 0.3 to 0.95.
 
 Default: `0.6`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory/auto_search/min_prompt_chars`
 
-**Minimum prompt length.** Shorter messages get no hint, 5 to 500 characters.
+**Shortest message with a hint (characters).** Shorter messages get no hint, 5 to 500 characters.
 
 Default: `20`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/memory/git_commit_indexing`
 
-**Commit indexing.** Commit search.
+**Search in commits.** Which of the project's git commits a search also finds.
 
 ### `/memory/git_commit_indexing/enabled`
 
-**Enable commit indexing.** Index the project's commits for search.
+**Make commits searchable.** A search also finds the project's git commits.
 
 Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/git_commit_indexing/since_days`
 
-**Commit indexing lookback.** How far back commits are indexed, 7 to 3,650 days.
+**How far back commits are searchable (days).** Commits older than this are not found, 7 to 3,650 days.
 
 Default: `365`. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/memory/git_commit_indexing/max_commits`
 
-**Maximum indexed commits.** Commits kept per project, oldest evicted first, 100 to 20,000.
+**Searchable commits per project.** Commits kept per project, oldest evicted first, 100 to 20,000.
 
 Default: `2000`. Set by: you, a workspace or a project. Level: Advanced.
 
@@ -314,43 +312,43 @@ Default: on. Set by: you or a project. Level: Simple.
 
 ### `/mural`
 
-**Memory mural.** The memory mural.
+**Picture of memories.** A picture with short notes on the memories that didn't fit into the chat.
 
 ### `/mural/enabled`
 
-**Enable memory mural.** The history head carries an image of the project memories its memory budget left out, on models that read images.
+**Show more memories as a picture.** Models that read images get a picture with short notes on the project memories that didn't fit into the chat as text.
 
 Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/commit_cluster_trigger`
 
-**Summaries after commit clusters.** Summaries triggered by finished work.
+**Summaries after finished work.** Whether older history is also summarized when pieces of work are finished, not only when the chat fills up.
 
 ### `/commit_cluster_trigger/enabled`
 
-**Enable commit cluster summaries.** The summarizer runs, at any usage, once enough stretches of work ended in commits.
+**Summarize after finished work.** Once enough pieces of work ended in commits, older history is summarized, however full the chat is.
 
 Default: on. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/commit_cluster_trigger/min_clusters`
 
-**Minimum commit clusters.** How many such stretches, at least 1.
+**Finished pieces of work before a summary.** How many pieces of work must have ended in commits, at least 1.
 
 Default: `3`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/caveman_text_compression`
 
-**Text compression.** Older long text compressed by age.
+**Old long texts.** How long texts in a chat get shorter with age.
 
 ### `/caveman_text_compression/enabled`
 
-**Enable text compression.** Compress older long text, for sessions with a summarizer.
+**Shorten old long texts.** Long texts in a chat are shortened more and more as they get older. Workers' chats are left out.
 
 Default: off. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/caveman_text_compression/min_chars`
 
-**Minimum text length.** Shorter text stays as it is, 100 to 10,000 characters.
+**Shortest text that is shortened (characters).** Shorter text stays as it is, 100 to 10,000 characters.
 
 Default: `500`. Set by: you, a workspace or a project. Level: Expert.
 
@@ -364,35 +362,35 @@ Default: empty. Set by: you. Level: Simple.
 
 ### `/keep_subagents`
 
-**Keep summary sessions.** Keep a summary's child sessions for inspection instead of deleting them once their hold ends.
+**Keep the chats that write summaries.** Keep the side chats in which summaries were written, so that you can look at them, instead of deleting them when they are no longer needed.
 
 Default: off. Set by: you. Level: Expert.
 
 ### `/clock_note`
 
-**Clock note interval.** How often an agent is told the time: "off", or a whole number of minutes or hours such as "30m" or "1h".
+**Tell Fonsos and workers the time every.** How often they are told the time: "off", or a whole number of minutes or hours such as "30m" or "1h".
 
 Default: `"30m"`. Set by: you. Level: Simple.
 
 ### `/prompt_surface`
 
-**Prompt presets.** What the model is told about Magic Context.
+**What models are told about Magic Context.** The wording of the guidance and the tool descriptions that models get from Magic Context.
 
 ### `/prompt_surface/default`
 
-**Default prompt preset.** The wording every model gets unless a model key says otherwise.
+**Wording for every model.** The wording every model gets unless a model key says otherwise.
 
 Default: `"full"`. Values: `full`, `light`. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/prompt_surface/models`
 
-**Model prompt presets.** The wording for the models a provider/model or model key names.
+**Wording for single models.** The wording for the models a provider/model or model key names.
 
 Default: none. Set by: you, a workspace or a project. Level: Expert.
 
 ### `/prompt_surface/tool_descriptions`
 
-**Tool description overrides.** Replacement descriptions for Magic Context's tools, by tool name.
+**Own tool descriptions.** Replacement descriptions for Magic Context's tools, by tool name.
 
 ### `/prompt_surface/tool_descriptions/ctx_reduce`
 
@@ -432,23 +430,23 @@ Default: empty. Set by: you. Level: Expert.
 
 ### `/prompt_surface/guidance_override_path`
 
-**Guidance override file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
+**Own guidance from a file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
 
 Default: empty. Set by: you. Level: Expert.
 
 ### `/prompt_surface/guidance_override_text`
 
-**Guidance override text.** Text that replaces the built-in guidance section when no override file is named; empty keeps the built-in guidance.
+**Own guidance as text.** Text that replaces the built-in guidance section when no file is named for it; empty keeps the built-in guidance.
 
 Default: empty. Set by: you. Level: Expert.
 
 ### `/embedding`
 
-**Embeddings.** Embeddings for search by meaning.
+**Search by meaning.** The model that makes it possible to find texts by what they mean, not only by their words.
 
 ### `/embedding/provider`
 
-**Embedding provider.** Who makes search by meaning possible: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
+**Search by meaning uses.** Who makes search by meaning possible: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
 
 Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you. Level: Advanced.
 
@@ -514,37 +512,37 @@ Default: `0`. Set by: you. Level: Expert.
 
 ### `/embedding/max_input_tokens`
 
-**Maximum input tokens.** The most tokens one input may hold; 0 uses the provider's limit.
+**Limit for one text (tokens).** The most tokens one input may hold; 0 uses the provider's limit.
 
 Default: `0`. Set by: you. Level: Expert.
 
 ### `/rerank`
 
-**Search reranking.** Reranking an explicit prose search's best candidates.
+**Order of search results.** A second look at the best results of a search, which puts those that fit best first.
 
-Magic Context sends at most the Local AI Engine's per-call candidate limit. If the engine refuses a rerank for size, Magic Context can retry once with fewer of the best candidates within the original time limit; scored results come first, and the rest keep their original order.
+Magic Context sends at most the Local AI Engine's per-call candidate limit. If the engine refuses to sort that many at once, Magic Context can retry once with fewer of the best candidates within the original time limit; scored results come first, and the rest keep their original order.
 
 ### `/rerank/enabled`
 
-**Enable search reranking.** Rerank explicit prose searches.
+**Sort results by how well they fit.** When a search is written as a question or a description, a model sorts its best results.
 
 Default: on. Set by: you, a workspace or a project. Level: Advanced.
 
 ### `/rerank/provider`
 
-**Reranking (older setting).** `off` in a project's file from the 0.49 plugin turns reranking off there. New files use [`/rerank/enabled`](#/rerank/enabled), and the Settings screen doesn't show this key.
+**Sort results (older setting).** `off` in a project's file from Legacy Magic Context switches the sorting of search results off there. New files use [`/rerank/enabled`](#/rerank/enabled), and the Settings screen doesn't show this key.
 
 Default: on. Set by: a project. Level: Expert.
 
 ### `/rerank/timeout_ms`
 
-**Reranking timeout.** How long the hosted reranker may take, 50 to 15,000 ms.
+**Time limit for sorting (milliseconds).** How long the hosted service may take to sort the results, 50 to 15,000 milliseconds.
 
 Default: `1500`. Set by: you. Level: Expert.
 
 ### `/rerank/top_n`
 
-**Reranking candidate count.** The most candidates sent, 1 to 20.
+**Results that are sorted.** How many of a search's best results the hosted service gets at most, 1 to 20.
 
 Default: `20`. Set by: you. Level: Expert.
 
@@ -584,17 +582,17 @@ Default: not set. Set by: you. Level: Advanced.
 
 ### `/dreamer`
 
-**Background maintenance.** The dreamer's scheduled background tasks. Tasks that can pick up from saved progress usually go on a few minutes after a restart, with the tokens counted before the restart still charged to the same budget. The dreamer sends the model work that was in flight again instead of waiting for the old answer.
+**Background maintenance.** Tasks that keep memories and project documents up to date in the background, at set times. Tasks that can pick up from saved progress usually go on a few minutes after a restart, with the tokens counted before the restart still counted toward the same limit. Magic Context sends the model work that was in flight again instead of waiting for the old answer.
 
 ### `/dreamer/enabled`
 
-**Enable background maintenance.** Run the dreamer's tasks.
+**Enable background maintenance.** Run the tasks that keep memories and project documents up to date.
 
 Default: on. Set by: you. Level: Simple.
 
 ### `/dreamer/max_tokens`
 
-**Maintenance token budget.** The most input and output tokens one task run may spend.
+**Limit for one nightly task (tokens).** The most input and output tokens one task run may spend.
 
 Default: `20000000`. Set by: you. Level: Advanced.
 
@@ -632,41 +630,41 @@ When Magic Context starts, it removes from your settings file the settings of an
 
 ### `/dreamer/tasks/classify-memories`
 
-**Memory classification.** The classify-memories task.
+**Rate memories.** Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.
 
 ### `/dreamer/tasks/classify-memories/schedule`
 
-**Memory classification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Rate memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 6 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/compress-cues`
 
-**Memory cue compression.** The compress-cues task.
+**Write short notes for the picture of memories.** Writes the short notes that the picture shows.
 
 ### `/dreamer/tasks/compress-cues/schedule`
 
-**Memory cue compression schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Write short notes for the picture of memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 4 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/curate`
 
-**Memory curation.** The curate task.
+**Tidy up memories.** Merges memories that say the same thing, shortens long ones and archives those that add nothing.
 
 ### `/dreamer/tasks/curate/schedule`
 
-**Memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Tidy up memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/curate-workspace`
 
-**Workspace memory curation.** The curate-workspace task.
+**Tidy up workspace memories.** The same tidy-up for the memories that all projects of a workspace share.
 
 ### `/dreamer/tasks/curate-workspace/schedule`
 
-**Workspace memory curation schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Tidy up workspace memories: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
@@ -692,87 +690,87 @@ Default: `when_sure`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/keeper/schedule`
 
-**Memory keeper schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Memory keeper: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 2 * * *"`. Set by: you. Level: Expert.
 
 ### `/dreamer/tasks/lift-workspace`
 
-**Workspace memory promotion.** The lift-workspace task.
+**Share memories with the workspace.** Moves memories that hold for every project of the workspace to the workspace's memories.
 
 ### `/dreamer/tasks/lift-workspace/schedule`
 
-**Workspace memory promotion schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Share memories with the workspace: schedule.** Has no effect: the task runs by itself, once for each project of a workspace.
 
 Default: empty. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/maintain-docs`
 
-**Documentation maintenance.** The maintain-docs task.
+**Suggest changes to documents.** Suggests changes to the project's `ARCHITECTURE.md` and `STRUCTURE.md` when the code has moved on.
 
 ### `/dreamer/tasks/maintain-docs/schedule`
 
-**Documentation maintenance schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Suggest changes to documents: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"30 5 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/map-memories`
 
-**Memory file mapping.** The map-memories task.
+**Link memories to files.** Finds the files each memory is about, so that a later check knows what to read.
 
 ### `/dreamer/tasks/map-memories/schedule`
 
-**Memory file mapping schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Link memories to files: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 2 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/reflect-events`
 
-**Recurring mistake review.** The reflect-events task.
+**Learn from corrections.** Looks for mistakes and corrections that came up on several days, and saves what to do better as a memory.
 
 ### `/dreamer/tasks/reflect-events/schedule`
 
-**Recurring mistake review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Learn from corrections: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 5 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/refresh-primers`
 
-**Primer refresh.** The refresh-primers task.
+**Update answers to repeated questions.** Checks the stored answers to repeated questions against the project and rewrites the ones that are out of date.
 
 ### `/dreamer/tasks/refresh-primers/schedule`
 
-**Primer refresh schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Update answers to repeated questions: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/review-user-memories`
 
-**User memory review.** The review-user-memories task.
+**Review what is known about you.** Checks what was noted about how you work and keeps what recurs as a memory.
 
 ### `/dreamer/tasks/review-user-memories/schedule`
 
-**User memory review schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Review what is known about you: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/verify`
 
-**Memory verification.** The verify task.
+**Check memories against the project.** Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.
 
 ### `/dreamer/tasks/verify/schedule`
 
-**Memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Check memories against the project: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 3 * * *"`. Set by: you. Level: Advanced.
 
 ### `/dreamer/tasks/verify-broad`
 
-**Full memory verification.** The verify-broad task.
+**Check all memories against the project.** The full check: every memory is read against the project, not only the ones that are new or whose files changed.
 
 ### `/dreamer/tasks/verify-broad/schedule`
 
-**Full memory verification schedule.** A five-field cron expression in the machine's time zone; empty switches the task off.
+**Check all memories against the project: schedule.** A five-field cron expression in the computer's time zone; empty switches the task off.
 
 Default: `"0 4 * * 0"`. Set by: you. Level: Advanced.
 
@@ -823,10 +821,10 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | `ck doctor` says | What it means | What to do |
 | --- | --- | --- |
 | The context store is newer than this version of Magic Context can read. Run `ck upgrade` to install the newest release. (Also for the session-state store.) | An older build was put back after a newer one upgraded the store. | Run `ck upgrade` to install the newest release, or take the store back as the newer version's release notes say. |
-| The context store must be opened by Magic Context 0.49 before it can be upgraded. | The store comes from a plugin version older than the last 0.49 release. | Start the newest 0.49 plugin once, then start CortexKit again. |
+| mc.db is older than the schema that Magic Context can upgrade. The store of Legacy Magic Context belongs in context.db. | The file `mc.db` isn't a store that Magic Context in CortexKit wrote; it may be a copy of the `context.db` of Legacy Magic Context. | Run `ck restore` to choose a backup with the right `mc.db`; it shows what would change first. If you have no backup, send a report with `ck doctor --issue`. |
 | Magic Context will upgrade the context store the next time it starts. | Nothing is wrong. | Nothing. |
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | If you have a backup of your computer, for example from Time Machine, restore this file from it with the service stopped. Without one, send a report with `ck doctor --issue`. |
-| The old Magic Context database (context.db) can't be read, so its chats and memories can't be brought over. | The database of the old Magic Context plugin is damaged. CortexKit has its own and works without it. | If you want your old chats and memories, restore `context.db` from a backup of your computer and bring them over again. Otherwise nothing: the message ends when the file is gone. |
+| The database of Legacy Magic Context (context.db) can't be read, so its chats and memories can't be brought over. | The database of Legacy Magic Context is damaged. CortexKit has its own and works without it. | If you want your old chats and memories, restore `context.db` from a backup of your computer and bring them over again. Otherwise nothing: the message ends when the file is gone. |
 | Damaged database: mc.db (or sessions.db). It says "Unreadable database" when nothing in the file can be read. | A store file is damaged. This usually happens because of a disk problem or a power loss. | Run `ck restore` to choose a backup; it shows what would change first. Don't delete the file yourself: its contents may still be recoverable. If you have no backup, send a report with `ck doctor --issue`. Check the disk with your system's own disk tool. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
 | Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Do not delete the journal: it says which computer holds each moved chat. If you have a backup of your computer, for example from Time Machine, restore the data folder from it with the service stopped. Without one, send a report with `ck doctor --issue`. |

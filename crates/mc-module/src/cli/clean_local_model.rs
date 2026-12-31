@@ -71,16 +71,18 @@ impl Outcome {
         if let Some(bytes) = self.model {
             let megabytes = bytes.div_ceil(1_000_000);
             lines.push(if self.dry_run {
-                format!("Would remove the old plugin's search model ({megabytes} MB). Add --yes to remove it.")
+                format!("Would remove Legacy Magic Context's search model ({megabytes} MB). Add --yes to remove it.")
             } else {
-                format!("Removed the old plugin's search model ({megabytes} MB).")
+                format!("Removed Legacy Magic Context's search model ({megabytes} MB).")
             });
         }
         if let Some(reason) = &self.kept {
-            lines.push(format!("Kept the old plugin's search model: {reason}"));
+            lines.push(format!(
+                "Kept Legacy Magic Context's search model: {reason}"
+            ));
         }
         if lines.is_empty() {
-            lines.push("There is no search model of the old plugin here.".to_owned());
+            lines.push("There is no search model of Legacy Magic Context here.".to_owned());
         }
         lines.join("\n")
     }
@@ -146,7 +148,7 @@ fn clean(folder: &Path, yes: bool) -> io::Result<Outcome> {
             doomed.push((entry.path(), whole));
         } else if whole {
             outcome.kept = Some(format!(
-                "{} is a link or a file, not the plugin's own folder.",
+                "{} is a link or a file, not Legacy Magic Context's own folder.",
                 entry.path().display()
             ));
         }

@@ -361,7 +361,7 @@ impl Converter {
             .is_some_and(|(_, key)| PLUGIN_TASK_KEYS.contains(&key));
         if PLUGIN_KEYS.contains(&at) || task_key {
             self.notes.push(format!(
-                "{at}: belonged to the 0.49 plugin and means nothing to ck-mc; removed (the old file is saved)"
+                "{at}: belonged to Legacy Magic Context and means nothing to ck-mc; removed (the old file is saved)"
             ));
         } else {
             self.notes

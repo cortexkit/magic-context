@@ -40,19 +40,19 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 ## `/execute_threshold_percentage`
 
-**Execute threshold.** Context usage, as a percentage of the usable window, at which a pass executes: `default` for every model, plus entries for provider/model or model keys.
+**Reduce context at (percent).** Context usage, as a percentage of the usable window, at which Magic Context starts to reduce the context: `default` for every model, plus entries for provider/model or model keys.
 
 ## `/prompt_surface/guidance_override_path`
 
-**Guidance override file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
+**Own guidance from a file.** A file that replaces the built-in guidance section, relative to this settings file; it must hold exactly one "## Magic Context" heading. Empty keeps the built-in guidance.
 
 ## `/protected_tokens`
 
-**Protected tokens.** Tokens of the newest tool output the routine heuristics leave alone. Absent means auto: a size derived from the usable window.
+**Newest tool results that stay (tokens).** How many tokens of the newest tool output routine cleanup leaves alone. Absent means auto: a size derived from the usable window.
 
 ## `/protected_tools`
 
-**Protected tools.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
+**Tools whose newest results stay.** Tools whose newest results are never dropped automatically, by tool name, with how many results each keeps; added to the built-in todowrite (1) and ctx_reduce (3).
 
 ## `/rerank_backend`
 

@@ -20,8 +20,8 @@
           "default": 65,
           "minimum": 20,
           "maximum": 90,
-          "title": "Model execute threshold",
-          "description": "The execute threshold for the models this key names, 20 to 90 percent.",
+          "title": "Reduce context for these models at (percent)",
+          "description": "How full the context window of these models gets before it is reduced, 20 to 90 percent.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -33,7 +33,7 @@
       "default": {
         "default": 65
       },
-      "title": "Execute threshold",
+      "title": "Reduce context at (percent)",
       "description": "How full the context window gets, in percent, before Magic Context shrinks the prompt.",
       "x-ck-key-kind": "model_ref",
       "x-ck-level": "advanced",
@@ -54,8 +54,8 @@
           "default": 5000,
           "minimum": 5000,
           "maximum": 2000000,
-          "title": "Model execute threshold in tokens",
-          "description": "The execute threshold in tokens, 5,000 to 2,000,000.",
+          "title": "Reduce context for these models at (tokens)",
+          "description": "How many tokens the context of these models holds before it is reduced, 5,000 to 2,000,000.",
           "x-ck-apply": "live",
           "x-ck-layers": [
             "user",
@@ -65,8 +65,8 @@
         }
       },
       "default": {},
-      "title": "Execute threshold in tokens",
-      "description": "Execute thresholds in tokens for the models a key names; one that applies wins over every percentage.",
+      "title": "Reduce context at (tokens)",
+      "description": "The same in tokens, for the models named here. Where it applies, it wins over the percentage.",
       "x-ck-key-kind": "model_ref",
       "x-ck-level": "expert",
       "x-ck-apply": "live",
@@ -86,7 +86,7 @@
           "default": 10000,
           "minimum": 0,
           "maximum": 1000000,
-          "title": "Reasoning tokens kept per model",
+          "title": "Reasoning that stays for these models (tokens)",
           "description": "Reasoning tokens kept, 0 to 1,000,000.",
           "x-ck-guards": false,
           "x-ck-apply": "live",
@@ -100,7 +100,7 @@
       "default": {
         "default": 10000
       },
-      "title": "Kept reasoning tokens",
+      "title": "Reasoning that stays (tokens)",
       "description": "Reasoning tokens the newest assistant messages keep: `default`, provider/* and model keys.",
       "x-ck-key-kind": "model_ref",
       "x-ck-level": "expert",
@@ -124,7 +124,7 @@
               "type": "string",
               "default": "auto",
               "const": "auto",
-              "title": "Protection mode",
+              "title": "How the amount is set",
               "description": "Selects a size derived from the usable window.",
               "x-ck-guards": false,
               "x-ck-apply": "live",
@@ -135,7 +135,7 @@
               ]
             }
           },
-          "title": "Automatic protection",
+          "title": "Automatic amount",
           "description": "a size derived from the usable window",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -156,7 +156,7 @@
               "type": "string",
               "default": "tokens",
               "const": "tokens",
-              "title": "Protection mode",
+              "title": "How the amount is set",
               "description": "Selects a fixed number of tokens.",
               "x-ck-guards": false,
               "x-ck-apply": "live",
@@ -170,7 +170,7 @@
               "type": "integer",
               "minimum": 4000,
               "maximum": 1000000,
-              "title": "Protected token count",
+              "title": "Amount that stays (tokens)",
               "description": "Tokens left alone, 4,000 to 1,000,000.",
               "x-ck-guards": false,
               "x-ck-apply": "live",
@@ -182,7 +182,7 @@
               "x-ck-required": true
             }
           },
-          "title": "Fixed token count",
+          "title": "Fixed amount",
           "description": "a fixed number of tokens",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -192,7 +192,7 @@
           ]
         }
       ],
-      "title": "Protected tokens",
+      "title": "Newest tool results that stay (tokens)",
       "description": "How many tokens of the newest tool output routine cleanup leaves alone; unset picks a size from the window.",
       "x-ck-level": "expert",
       "x-ck-apply": "live",
@@ -222,7 +222,7 @@
         }
       },
       "default": {},
-      "title": "Protected tools",
+      "title": "Tools whose newest results stay",
       "description": "Tools whose newest results are never dropped automatically, with how many results each keeps.",
       "x-ck-level": "expert",
       "x-ck-apply": "live",
@@ -237,8 +237,8 @@
       "default": 0.15,
       "minimum": 0.05,
       "maximum": 0.5,
-      "title": "History budget",
-      "description": "The history head's budget, as a share of the window up to the execute threshold, 0.05 to 0.5.",
+      "title": "Share for summaries of older history",
+      "description": "How much room the summaries of older history get, as a share of the window up to the point where context is reduced, 0.05 to 0.5.",
       "x-ck-level": "expert",
       "x-ck-guards": false,
       "x-ck-apply": "live",
@@ -256,7 +256,7 @@
           "type": "boolean",
           "default": true,
           "title": "Enable memory",
-          "description": "Project memories, primers and their search.",
+          "description": "Project memories, stored answers to repeated questions, and the search in both.",
           "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -283,8 +283,8 @@
           "default": 4000,
           "minimum": 500,
           "maximum": 1000000,
-          "title": "Memory injection budget",
-          "description": "Tokens for memories in the history head, 500 to 1,000,000. A fixed 4,000 for the user profile is added, and project memories, workspace memories and the user profile share the total. The total never exceeds the history budget's share of the window.",
+          "title": "Memories in a chat (tokens)",
+          "description": "How much room memories get at the start of a chat, 500 to 1,000,000 tokens. What is known about you gets a fixed 4,000 on top. Your own, the workspace's and the project's memories share the total, which never takes more than the share for summaries of older history.",
           "x-ck-level": "advanced",
           "x-ck-guards": false,
           "x-ck-apply": "live",
@@ -301,7 +301,7 @@
             "enabled": {
               "type": "boolean",
               "default": true,
-              "title": "Enable automatic search",
+              "title": "Add memory hints to messages",
               "description": "Add a memory hint to a person's message when a search finds something related.",
               "x-ck-level": "simple",
               "x-ck-apply": "live",
@@ -316,7 +316,7 @@
               "default": 0.6,
               "minimum": 0.3,
               "maximum": 0.95,
-              "title": "Search score threshold",
+              "title": "How well a hint must fit",
               "description": "The relevance a fragment needs to appear in the hint, 0.3 to 0.95.",
               "x-ck-shown-when": {
                 "setting": "/memory/auto_search/enabled",
@@ -336,7 +336,7 @@
               "default": 20,
               "minimum": 5,
               "maximum": 500,
-              "title": "Minimum prompt length",
+              "title": "Shortest message with a hint (characters)",
               "description": "Shorter messages get no hint, 5 to 500 characters.",
               "x-ck-shown-when": {
                 "setting": "/memory/auto_search/enabled",
@@ -351,8 +351,8 @@
               ]
             }
           },
-          "title": "Automatic memory search",
-          "description": "Memory hints on a person's message.",
+          "title": "Memory hints",
+          "description": "A short hint on a message you write, with memories or earlier history that fit it.",
           "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -368,8 +368,8 @@
             "enabled": {
               "type": "boolean",
               "default": false,
-              "title": "Enable commit indexing",
-              "description": "Index the project's commits for search.",
+              "title": "Make commits searchable",
+              "description": "A search also finds the project's git commits.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -383,8 +383,8 @@
               "default": 365,
               "minimum": 7,
               "maximum": 3650,
-              "title": "Commit indexing lookback",
-              "description": "How far back commits are indexed, 7 to 3,650 days.",
+              "title": "How far back commits are searchable (days)",
+              "description": "Commits older than this are not found, 7 to 3,650 days.",
               "x-ck-shown-when": {
                 "setting": "/memory/git_commit_indexing/enabled",
                 "equals": true
@@ -402,7 +402,7 @@
               "default": 2000,
               "minimum": 100,
               "maximum": 20000,
-              "title": "Maximum indexed commits",
+              "title": "Searchable commits per project",
               "description": "Commits kept per project, oldest evicted first, 100 to 20,000.",
               "x-ck-shown-when": {
                 "setting": "/memory/git_commit_indexing/enabled",
@@ -417,8 +417,8 @@
               ]
             }
           },
-          "title": "Commit indexing",
-          "description": "Commit search.",
+          "title": "Search in commits",
+          "description": "Which of the project's git commits a search also finds.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -471,8 +471,8 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "title": "Enable memory mural",
-          "description": "The history head carries an image of the project memories its memory budget left out, on models that read images.",
+          "title": "Show more memories as a picture",
+          "description": "Models that read images get a picture with short notes on the project memories that didn't fit into the chat as text.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -482,8 +482,8 @@
           ]
         }
       },
-      "title": "Memory mural",
-      "description": "The memory mural.",
+      "title": "Picture of memories",
+      "description": "A picture with short notes on the memories that didn't fit into the chat.",
       "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -499,8 +499,8 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "title": "Enable commit cluster summaries",
-          "description": "The summarizer runs, at any usage, once enough stretches of work ended in commits.",
+          "title": "Summarize after finished work",
+          "description": "Once enough pieces of work ended in commits, older history is summarized, however full the chat is.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -513,8 +513,8 @@
           "type": "integer",
           "default": 3,
           "minimum": 1,
-          "title": "Minimum commit clusters",
-          "description": "How many such stretches, at least 1.",
+          "title": "Finished pieces of work before a summary",
+          "description": "How many pieces of work must have ended in commits, at least 1.",
           "x-ck-shown-when": {
             "setting": "/commit_cluster_trigger/enabled",
             "equals": true
@@ -528,8 +528,8 @@
           ]
         }
       },
-      "title": "Summaries after commit clusters",
-      "description": "Summaries triggered by finished work.",
+      "title": "Summaries after finished work",
+      "description": "Whether older history is also summarized when pieces of work are finished, not only when the chat fills up.",
       "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -545,8 +545,8 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "title": "Enable text compression",
-          "description": "Compress older long text, for sessions with a summarizer.",
+          "title": "Shorten old long texts",
+          "description": "Long texts in a chat are shortened more and more as they get older. Workers' chats are left out.",
           "x-ck-level": "advanced",
           "x-ck-guards": false,
           "x-ck-apply": "live",
@@ -561,7 +561,7 @@
           "default": 500,
           "minimum": 100,
           "maximum": 10000,
-          "title": "Minimum text length",
+          "title": "Shortest text that is shortened (characters)",
           "description": "Shorter text stays as it is, 100 to 10,000 characters.",
           "x-ck-shown-when": {
             "setting": "/caveman_text_compression/enabled",
@@ -577,8 +577,8 @@
           ]
         }
       },
-      "title": "Text compression",
-      "description": "Older long text compressed by age.",
+      "title": "Old long texts",
+      "description": "How long texts in a chat get shorter with age.",
       "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -1559,8 +1559,8 @@
     "keep_subagents": {
       "type": "boolean",
       "default": false,
-      "title": "Keep summary sessions",
-      "description": "Keep a summary's child sessions for inspection instead of deleting them once their hold ends.",
+      "title": "Keep the chats that write summaries",
+      "description": "Keep the side chats in which summaries were written, so that you can look at them, instead of deleting them when they are no longer needed.",
       "x-ck-level": "expert",
       "x-ck-guards": false,
       "x-ck-apply": "live",
@@ -1572,8 +1572,8 @@
       "type": "string",
       "default": "30m",
       "pattern": "^(off|[1-9][0-9]*[mh])$",
-      "title": "Clock note interval",
-      "description": "How often an agent is told the time: \"off\", or a whole number of minutes or hours such as \"30m\" or \"1h\".",
+      "title": "Tell Fonsos and workers the time every",
+      "description": "How often they are told the time: \"off\", or a whole number of minutes or hours such as \"30m\" or \"1h\".",
       "x-ck-level": "simple",
       "x-ck-guards": false,
       "x-ck-apply": "live",
@@ -1592,7 +1592,7 @@
             "full",
             "light"
           ],
-          "title": "Default prompt preset",
+          "title": "Wording for every model",
           "description": "The wording every model gets unless a model key says otherwise.",
           "x-ck-level": "expert",
           "x-ck-guards": false,
@@ -1615,8 +1615,8 @@
                 "full",
                 "light"
               ],
-              "title": "Model prompt preset",
-              "description": "The wording for these models.",
+              "title": "Wording for these models",
+              "description": "The full or the light wording, for the models this key names.",
               "x-ck-guards": false,
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -1627,7 +1627,7 @@
             }
           },
           "default": {},
-          "title": "Model prompt presets",
+          "title": "Wording for single models",
           "description": "The wording for the models a provider/model or model key names.",
           "x-ck-key-kind": "model_ref",
           "x-ck-level": "expert",
@@ -1710,7 +1710,7 @@
               ]
             }
           },
-          "title": "Tool description overrides",
+          "title": "Own tool descriptions",
           "description": "Replacement descriptions for Magic Context's tools, by tool name.",
           "x-ck-level": "expert",
           "x-ck-apply": "live",
@@ -1721,7 +1721,7 @@
         "guidance_override_path": {
           "type": "string",
           "default": "",
-          "title": "Guidance override file",
+          "title": "Own guidance from a file",
           "description": "A file whose text replaces the built-in guidance section of the prompt.",
           "x-ck-level": "expert",
           "x-ck-apply": "live",
@@ -1732,8 +1732,8 @@
         "guidance_override_text": {
           "type": "string",
           "default": "",
-          "title": "Guidance override text",
-          "description": "Text that replaces the built-in guidance section when no override file is named; empty keeps the built-in guidance.",
+          "title": "Own guidance as text",
+          "description": "Text that replaces the built-in guidance section when no file is named for it; empty keeps the built-in guidance.",
           "x-ck-level": "expert",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -1741,8 +1741,8 @@
           ]
         }
       },
-      "title": "Prompt presets",
-      "description": "What the model is told about Magic Context.",
+      "title": "What models are told about Magic Context",
+      "description": "The wording of the guidance and the tool descriptions that models get from Magic Context.",
       "x-ck-level": "expert",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -1778,7 +1778,7 @@
               "description": "Search by words only."
             }
           ],
-          "title": "Embedding provider",
+          "title": "Search by meaning uses",
           "description": "Who makes search by meaning possible: the Local AI Engine, an OpenAI-compatible endpoint, or off (search by words only).",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
@@ -2154,7 +2154,7 @@
           "type": "integer",
           "default": 0,
           "minimum": 0,
-          "title": "Maximum input tokens",
+          "title": "Limit for one text (tokens)",
           "description": "The most tokens one input may hold; 0 uses the provider's limit.",
           "x-ck-level": "expert",
           "x-ck-apply": "live",
@@ -2163,8 +2163,8 @@
           ]
         }
       },
-      "title": "Embeddings",
-      "description": "Embeddings for search by meaning.",
+      "title": "Search by meaning",
+      "description": "The model that makes it possible to find texts by what they mean, not only by their words.",
       "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -2178,8 +2178,8 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "title": "Enable search reranking",
-          "description": "Rerank explicit prose searches.",
+          "title": "Sort results by how well they fit",
+          "description": "When a search is written as a question or a description, a model sorts its best results.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2195,8 +2195,8 @@
             "off"
           ],
           "default": "on",
-          "title": "Reranking (older setting)",
-          "description": "Off here means that searches in this project are not reranked, as when \"Enable search reranking\" is off.",
+          "title": "Sort results (older setting)",
+          "description": "Off here means that search results in this project are not sorted again, as when \"Sort results by how well they fit\" is off.",
           "x-ck-hidden": true,
           "x-ck-level": "expert",
           "x-ck-apply": "live",
@@ -2209,8 +2209,8 @@
           "default": 1500,
           "minimum": 50,
           "maximum": 15000,
-          "title": "Reranking timeout",
-          "description": "How long the hosted reranker may take, 50 to 15,000 ms.",
+          "title": "Time limit for sorting (milliseconds)",
+          "description": "How long the hosted service may take to sort the results, 50 to 15,000 milliseconds.",
           "x-ck-shown-when": {
             "setting": "/rerank_backend/provider",
             "equals": "remote"
@@ -2227,8 +2227,8 @@
           "default": 20,
           "minimum": 1,
           "maximum": 20,
-          "title": "Reranking candidate count",
-          "description": "The most candidates sent, 1 to 20.",
+          "title": "Results that are sorted",
+          "description": "How many of a search's best results the hosted service gets at most, 1 to 20.",
           "x-ck-shown-when": {
             "setting": "/rerank_backend/provider",
             "equals": "remote"
@@ -2240,8 +2240,8 @@
           ]
         }
       },
-      "title": "Search reranking",
-      "description": "Reranking an explicit prose search's best candidates.",
+      "title": "Order of search results",
+      "description": "A second look at the best results of a search, which puts those that fit best first.",
       "x-ck-level": "advanced",
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -2417,7 +2417,7 @@
           "type": "boolean",
           "default": true,
           "title": "Enable background maintenance",
-          "description": "Run the dreamer's tasks.",
+          "description": "Run the tasks that keep memories and project documents up to date.",
           "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [
@@ -2428,7 +2428,7 @@
           "type": "integer",
           "default": 20000000,
           "minimum": 1,
-          "title": "Maintenance token budget",
+          "title": "Limit for one nightly task (tokens)",
           "description": "The most input and output tokens one task run may spend.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
@@ -2546,8 +2546,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 6 * * *",
-                  "title": "Memory classification schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Rate memories: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2556,8 +2556,8 @@
                   ]
                 }
               },
-              "title": "Memory classification",
-              "description": "The classify-memories task.",
+              "title": "Rate memories",
+              "description": "Rates how important each new memory is and marks safety rules, so that the most important ones stay when there isn't room for all.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2571,8 +2571,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 4 * * *",
-                  "title": "Memory cue compression schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Write short notes for the picture of memories: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2581,8 +2581,8 @@
                   ]
                 }
               },
-              "title": "Memory cue compression",
-              "description": "The compress-cues task.",
+              "title": "Write short notes for the picture of memories",
+              "description": "Writes the short notes that the picture shows.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2596,8 +2596,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 4 * * 0",
-                  "title": "Memory curation schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Tidy up memories: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2606,8 +2606,8 @@
                   ]
                 }
               },
-              "title": "Memory curation",
-              "description": "The curate task.",
+              "title": "Tidy up memories",
+              "description": "Merges memories that say the same thing, shortens long ones and archives those that add nothing.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2621,8 +2621,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 4 * * 0",
-                  "title": "Workspace memory curation schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Tidy up workspace memories: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2631,8 +2631,8 @@
                   ]
                 }
               },
-              "title": "Workspace memory curation",
-              "description": "The curate-workspace task.",
+              "title": "Tidy up workspace memories",
+              "description": "The same tidy-up for the memories that all projects of a workspace share.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2646,8 +2646,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 2 * * *",
-                  "title": "Memory keeper schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Memory keeper: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "expert",
                   "x-ck-apply": "live",
@@ -2755,8 +2755,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "",
-                  "title": "Workspace memory promotion schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Share memories with the workspace: schedule",
+                  "description": "Has no effect: the task runs by itself, once for each project of a workspace.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2765,8 +2765,8 @@
                   ]
                 }
               },
-              "title": "Workspace memory promotion",
-              "description": "The lift-workspace task.",
+              "title": "Share memories with the workspace",
+              "description": "Moves memories that hold for every project of the workspace to the workspace's memories.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2780,8 +2780,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "30 5 * * *",
-                  "title": "Documentation maintenance schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Suggest changes to documents: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2790,8 +2790,8 @@
                   ]
                 }
               },
-              "title": "Documentation maintenance",
-              "description": "The maintain-docs task.",
+              "title": "Suggest changes to documents",
+              "description": "Suggests changes to the project's ARCHITECTURE.md and STRUCTURE.md when the code has moved on.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2805,8 +2805,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 2 * * *",
-                  "title": "Memory file mapping schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Link memories to files: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2815,8 +2815,8 @@
                   ]
                 }
               },
-              "title": "Memory file mapping",
-              "description": "The map-memories task.",
+              "title": "Link memories to files",
+              "description": "Finds the files each memory is about, so that a later check knows what to read.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2830,8 +2830,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 5 * * *",
-                  "title": "Recurring mistake review schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Learn from corrections: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2840,8 +2840,8 @@
                   ]
                 }
               },
-              "title": "Recurring mistake review",
-              "description": "The reflect-events task.",
+              "title": "Learn from corrections",
+              "description": "Looks for mistakes and corrections that came up on several days, and saves what to do better as a memory.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2855,8 +2855,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 3 * * *",
-                  "title": "Primer refresh schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Update answers to repeated questions: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2865,8 +2865,8 @@
                   ]
                 }
               },
-              "title": "Primer refresh",
-              "description": "The refresh-primers task.",
+              "title": "Update answers to repeated questions",
+              "description": "Checks the stored answers to repeated questions against the project and rewrites the ones that are out of date.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2880,8 +2880,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 3 * * *",
-                  "title": "User memory review schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Review what is known about you: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2890,8 +2890,8 @@
                   ]
                 }
               },
-              "title": "User memory review",
-              "description": "The review-user-memories task.",
+              "title": "Review what is known about you",
+              "description": "Checks what was noted about how you work and keeps what recurs as a memory.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2905,8 +2905,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 3 * * *",
-                  "title": "Memory verification schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Check memories against the project: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2915,8 +2915,8 @@
                   ]
                 }
               },
-              "title": "Memory verification",
-              "description": "The verify task.",
+              "title": "Check memories against the project",
+              "description": "Reads the code behind memories that are new or whose files changed, and corrects or archives the ones that are no longer true.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2930,8 +2930,8 @@
                 "schedule": {
                   "type": "string",
                   "default": "0 4 * * 0",
-                  "title": "Full memory verification schedule",
-                  "description": "A five-field cron expression in the machine's time zone; empty switches the task off.",
+                  "title": "Check all memories against the project: schedule",
+                  "description": "A five-field cron expression in the computer's time zone; empty switches the task off.",
                   "x-ck-kind": "schedule",
                   "x-ck-level": "advanced",
                   "x-ck-apply": "live",
@@ -2940,8 +2940,8 @@
                   ]
                 }
               },
-              "title": "Full memory verification",
-              "description": "The verify-broad task.",
+              "title": "Check all memories against the project",
+              "description": "The full check: every memory is read against the project, not only the ones that are new or whose files changed.",
               "x-ck-level": "advanced",
               "x-ck-apply": "live",
               "x-ck-layers": [
@@ -2959,7 +2959,7 @@
         }
       },
       "title": "Background maintenance",
-      "description": "The dreamer's scheduled background tasks.",
+      "description": "Tasks that keep memories and project documents up to date in the background, at set times.",
       "x-ck-level": "simple",
       "x-ck-apply": "live",
       "x-ck-layers": [

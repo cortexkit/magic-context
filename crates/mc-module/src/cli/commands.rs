@@ -325,10 +325,10 @@ commands! {
     },
     CleanLocalModel => Spec {
         synopsis: "[--yes] [--json]",
-        writes: "With --yes, deletes the models folder beside the old plugin's context.db. It changes no store.",
+        writes: "With --yes, deletes the models folder beside Legacy Magic Context's context.db. It changes no store.",
         options: &[("--yes", "Remove the model. Without it, only say what would go."), ("--json", "Print the result as JSON, with the old database's path and size.")],
-        notes: "CortexKit doesn't use this model. If you go back to the old plugin, it downloads the model again.",
-        ..Spec::level("clean-local-model", Command::Root, "Remove the search model that the old Magic Context plugin downloaded.")
+        notes: "CortexKit doesn't use this model. If you go back to Legacy Magic Context, it downloads the model again.",
+        ..Spec::level("clean-local-model", Command::Root, "Remove the search model that Legacy Magic Context downloaded.")
     },
     Serve => Spec {
         kind: Kind::Serve,

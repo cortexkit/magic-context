@@ -12,6 +12,8 @@ mod config_compaction;
 mod config_equivalence;
 #[path = "config/schema_tests.rs"]
 mod config_schema;
+#[path = "config/schema_titles_tests.rs"]
+mod config_titles;
 #[path = "config/shown_when_tests.rs"]
 mod config_visibility;
 #[path = "embedding/vault_tests.rs"]

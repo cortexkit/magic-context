@@ -6165,7 +6165,7 @@ mod manifest_tests {
             verify,
             &serde_json::json!({
                 "name": "magic-context.dream.verify",
-                "title": "Memory verification",
+                "title": "Check memories against the project",
                 "iq": 60,
                 "tools": "required",
                 "context_window": 200000,

@@ -951,7 +951,7 @@ fn context_version(found: i64, status: Compatibility) -> Option<Finding> {
         (
             "store.context.too_old",
             Severity::Error,
-            "mc.db is older than the schema that Magic Context can upgrade. A standalone plugin store belongs in context.db.",
+            "mc.db is older than the schema that Magic Context can upgrade. The store of Legacy Magic Context belongs in context.db.",
             "oldest_supported_version",
             oldest,
         )
