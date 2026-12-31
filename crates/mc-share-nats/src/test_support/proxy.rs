@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io,
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed},
@@ -29,6 +30,7 @@ struct Counts {
     received: AtomicUsize,
     held_up: AtomicUsize,
     held_down: AtomicUsize,
+    files: Mutex<BTreeSet<String>>,
 }
 
 struct CountClose(Arc<Counts>);
@@ -97,7 +99,7 @@ impl Proxy {
                             let (from_server, to_server) = backend.into_split();
                             tokio::select! {
                                 _ = epoch.changed() => {},
-                                _ = pass(from_client, to_server, outbound, &counts.sent, &counts.held_up, count_publishes.then_some((&counts.requests, &target))) => {},
+                                _ = pass(from_client, to_server, outbound, &counts.sent, &counts.held_up, count_publishes.then_some((&*counts, &target))) => {},
                                 _ = pass(from_server, to_client, inbound, &counts.received, &counts.held_down, None) => {},
                             }
                         });
@@ -157,6 +159,12 @@ impl Proxy {
             self.counts.received.load(Relaxed),
         )
     }
+
+    /// Full-set identities whose first part crossed this client's socket.
+    /// A losing upload still uses bandwidth and counts; a retry of it does not.
+    pub fn full_sets(&self) -> usize {
+        self.counts.files.lock().unwrap().len()
+    }
 }
 
 impl Drop for Proxy {
@@ -171,7 +179,7 @@ async fn pass(
     mut gate: watch::Receiver<Gate>,
     wire: &AtomicUsize,
     held: &AtomicUsize,
-    requests: Option<(&AtomicUsize, &Mutex<Option<String>>)>,
+    requests: Option<(&Counts, &Mutex<Option<String>>)>,
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
     let mut frames = Frames::default();
@@ -180,9 +188,10 @@ async fn pass(
         if size == 0 {
             return Ok(());
         }
-        let seen = requests
-            .map(|(_, target)| frames.count(&buffer[..size], target.lock().unwrap().as_deref()));
-        let matched = seen.is_none_or(|(_, matching)| matching);
+        let seen = requests.map(|(_, target)| {
+            frames.count_with_files(&buffer[..size], target.lock().unwrap().as_deref())
+        });
+        let matched = seen.as_ref().is_none_or(|(_, matching, _)| *matching);
         let mut mode = *gate.borrow_and_update();
         if mode == Gate::Hold && matched {
             held.fetch_add(size, Relaxed);
@@ -195,8 +204,12 @@ async fn pass(
         }
         if mode == Gate::Pass || (mode == Gate::Hold && !matched) {
             wire.fetch_add(size, Relaxed);
-            if let Some((requests, _)) = requests {
-                requests.fetch_add(seen.unwrap().0, Relaxed);
+            if let Some((counts, _)) = requests {
+                let (published, _, files) = seen.unwrap();
+                counts.requests.fetch_add(published, Relaxed);
+                if !files.is_empty() {
+                    counts.files.lock().unwrap().extend(files);
+                }
             }
             to.write_all(&buffer[..size]).await?;
         }
@@ -210,9 +223,14 @@ struct Frames {
 }
 
 impl Frames {
-    fn count(&mut self, mut bytes: &[u8], target: Option<&str>) -> (usize, bool) {
+    fn count_with_files(
+        &mut self,
+        mut bytes: &[u8],
+        target: Option<&str>,
+    ) -> (usize, bool, Vec<String>) {
         let mut count = 0;
         let mut matched = false;
+        let mut files = Vec::new();
         while !bytes.is_empty() {
             if self.body != 0 {
                 let take = bytes.len().min(self.body);
@@ -223,8 +241,11 @@ impl Frames {
                 bytes = &bytes[end + 1..];
                 if self.line.starts_with(b"PUB ") || self.line.starts_with(b"HPUB ") {
                     let line = std::str::from_utf8(&self.line).unwrap();
-                    matched |= target
-                        .is_none_or(|subject| line.split_whitespace().nth(1) == Some(subject));
+                    let subject = line.split_whitespace().nth(1).unwrap();
+                    matched |= target.is_none_or(|target| target == subject);
+                    if let Some(id) = first_part_file(subject) {
+                        files.push(id.into());
+                    }
                     self.body = line
                         .split_whitespace()
                         .last()
@@ -240,6 +261,42 @@ impl Frames {
                 break;
             }
         }
-        (count, matched)
+        (count, matched, files)
+    }
+}
+
+fn first_part_file(subject: &str) -> Option<&str> {
+    use cortexkit_bus_naming::federation::hub_memory_file_part_subject;
+
+    static PATTERN: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(|| {
+        let sample = hub_memory_file_part_subject("fixture", 0).unwrap();
+        let (prefix, suffix) = sample.split_once("fixture").unwrap();
+        (prefix.into(), suffix.into())
+    });
+    let id = subject
+        .strip_prefix(PATTERN.0.as_str())?
+        .strip_suffix(PATTERN.1.as_str())?;
+    (!id.is_empty() && !id.contains('.')).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use cortexkit_bus_naming::federation::{
+        hub_memory_file_part_subject, HUB_MEMORY_FILE_HEAD_SUBJECT,
+    };
+
+    use super::*;
+
+    #[test]
+    fn counts_file_uploads_by_their_first_part_not_head_or_later_parts() {
+        assert_eq!(
+            first_part_file(&hub_memory_file_part_subject("first", 0).unwrap()),
+            Some("first")
+        );
+        assert_eq!(
+            first_part_file(&hub_memory_file_part_subject("other", 8).unwrap()),
+            None
+        );
+        assert_eq!(first_part_file(HUB_MEMORY_FILE_HEAD_SUBJECT), None);
     }
 }

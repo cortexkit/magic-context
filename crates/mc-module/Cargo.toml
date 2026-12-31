@@ -134,6 +134,7 @@ sha2 = { workspace = true, features = ["asm"] }
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+async-nats = { version = "0.50", default-features = false, features = ["server_2_10"] }
 cortexkit-causes = { workspace = true }
 miniz_oxide = "0.8"
 tracing-subscriber = { workspace = true }

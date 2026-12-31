@@ -16,6 +16,13 @@ use super::wire::{decode, encode};
 use super::Replica;
 use crate::context_db::ContextDb;
 
+#[cfg(feature = "memory-replica")]
+pub(crate) async fn drain_for_measurement(replica: &Replica) -> Result<Option<usize>, String> {
+    replica
+        .drain_round(&super::hub_gate::Admission::ungated(), None)
+        .await
+}
+
 /// The domain the vault binds Magic Context's seals to, chosen from the
 /// attested caller.
 pub(crate) const MAGIC_CONTEXT_DOMAIN: &str = "ck-fleet-epoch-aad/magic-context/v1";

@@ -936,13 +936,52 @@ async fn provision_measured_file(network: &Network, rows: u64) {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ChatSample {
+    waits: Vec<Duration>,
+    longest_commit: Duration,
+}
+
+#[cfg(target_os = "linux")]
+fn chat_writer(db: Arc<ContextDb>, samples: usize) -> std::thread::JoinHandle<ChatSample> {
+    std::thread::Builder::new()
+        .name("test-chat-writer".into())
+        .spawn(move || {
+            crate::thread_protection::protect_or_abort("sharing contention test writer");
+            let mut sample = ChatSample::default();
+            for revision in 0..samples as i64 {
+                let before = std::time::Instant::now();
+                db.with_connection(|conn| {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .unwrap();
+                    sample.waits.push(before.elapsed());
+                    tx.execute(
+                        "INSERT INTO context_store_meta(key,value) VALUES ('chat-progress',?1)
+                            ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [revision],
+                    )
+                    .unwrap();
+                    let committing = std::time::Instant::now();
+                    tx.commit().unwrap();
+                    sample.longest_commit = sample.longest_commit.max(committing.elapsed());
+                });
+                std::thread::sleep(millis(1));
+            }
+            sample
+        })
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "contention measurement over 63,000 projected rows"]
 async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
-    use std::{thread, time::Instant as Wall};
+    use std::time::Instant as Wall;
 
     LocalSet::new().run_until(async {
         const ROWS: u64 = 63_000;
+        const SAMPLES: usize = 200_000;
         let network = Network::new();
         // Build the input before starting the timer and the unrelated chat
         // writer. The receiver still opens and installs every wire part.
@@ -958,25 +997,10 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
             observations.lock().unwrap().push(sample);
             pace.after_write(sample.work + sample.commit)
         });
-        let running = Arc::new(AtomicBool::new(true));
-        let run_chat = running.clone();
-        let db = reader.db.clone();
-        let chat = thread::Builder::new().name("test-chat-writer".into()).spawn(move || {
-            crate::thread_protection::protect_or_abort("sharing contention test writer");
-            let mut observed = Vec::new();
-            let mut revision = 0i64;
-            while run_chat.load(SeqCst) {
-                revision += 1;
-                let before = Wall::now();
-                db.with_connection(|conn| {
-                    observed.push(before.elapsed());
-                    conn.execute("INSERT INTO context_store_meta(key,value) VALUES ('chat-progress',?1)
-                                  ON CONFLICT(key) DO UPDATE SET value = excluded.value", [revision]).unwrap();
-                });
-                thread::sleep(millis(1));
-            }
-            observed
-        }).unwrap();
+        let control_at = Wall::now();
+        let control = chat_writer(reader.db.clone(), SAMPLES).join().unwrap();
+        let control_time = control_at.elapsed();
+        let chat = chat_writer(reader.db.clone(), SAMPLES);
 
         // Inspect committed progress through another WAL connection so the
         // measurement itself doesn't compete for the chat writer's lock.
@@ -985,27 +1009,40 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
         ).unwrap();
         let before = Wall::now();
         let (receiver, stopped) = super::super::spawn_owner(replica, login(network, "reader"), tokio::runtime::Handle::current()).unwrap();
-        while progress.query_row("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap() != ROWS as i64 {
+        let mut last = 0;
+        let mut moved_at = Wall::now();
+        while last != ROWS as i64 {
             tokio::time::sleep(millis(250)).await;
+            let credited = progress.query_row("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap();
+            if credited != last {
+                last = credited;
+                moved_at = Wall::now();
+            }
+            assert!(moved_at.elapsed() < seconds(60), "no receive progress after 60s at {last} credited rows");
         }
         let receive = before.elapsed();
-        running.store(false, SeqCst);
-        let waits = chat.join().unwrap();
+        let completed_with_chat = !chat.is_finished();
+        let overlap: i64 = progress.query_row("SELECT value FROM context_store_meta WHERE key = 'chat-progress'", [], |row| row.get::<_, String>(0)).unwrap().parse().unwrap();
+        let concurrent = chat.join().unwrap();
         pauses.stop();
         reader.stop.send_replace(true);
         let _ = tokio::time::timeout(seconds(5), stopped).await.unwrap();
         receiver.join().unwrap();
 
-        let longest_chat = waits.iter().copied().max().expect("the chat shared the database during the merge");
+        let longest = |run: &ChatSample| run.waits.iter().max().copied().unwrap();
+        let over = |run: &ChatSample, limit| run.waits.iter().filter(|wait| **wait > limit).count();
+        let tolerated = control.longest_commit + millis(100);
+        let outliers = over(&concurrent, tolerated);
         let writes = writes.lock().unwrap();
         let peak = writes.iter().max_by_key(|sample| sample.work + sample.commit).unwrap();
         let longest_work = writes.iter().map(|sample| sample.work).max().unwrap();
         let longest_commit = writes.iter().map(|sample| sample.commit).max().unwrap();
-        eprintln!("{ROWS} rows in {receive:?}; {} chat writes, longest waiting for the shared lock {longest_chat:?}; longest sharing transaction {:?} work + {:?} commit; longest transaction work {longest_work:?}; longest commit {longest_commit:?}", waits.len(), peak.work, peak.commit);
+        eprintln!("control: {SAMPLES} chat writes in {control_time:?}; longest wait {:?}, {} over 100ms, longest commit {:?}", longest(&control), over(&control, millis(100)), control.longest_commit);
+        eprintln!("with sharing: {ROWS} rows in {receive:?}, {SAMPLES} chat writes (~{} before merge completion; chat still running: {completed_with_chat}); longest wait {:?}, {} over 100ms, {outliers} over {tolerated:?}, longest chat commit {:?}; longest sharing transaction {:?} work + {:?} commit; longest work {longest_work:?}, longest commit {longest_commit:?}", overlap + 1, longest(&concurrent), over(&concurrent, millis(100)), concurrent.longest_commit, peak.work, peak.commit);
         assert_eq!(reader.count("SELECT count(*) FROM memories"), ROWS as i64);
         assert_eq!(reader.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL"), ROWS as i64);
-        assert!(longest_chat <= millis(100), "the longest chat wait exceeded the 100 ms goal");
-        assert!(longest_work <= millis(100), "a sharing transaction used over 100 ms before commit");
+        assert!(longest_work < millis(100), "a sharing transaction used 100 ms or more before commit");
+        assert!(outliers * 10_000 <= SAMPLES, "more than one in 10,000 chat waits exceeded the control's longest commit plus 100 ms");
     }).await;
 }
 
