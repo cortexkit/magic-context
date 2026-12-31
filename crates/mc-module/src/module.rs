@@ -280,6 +280,10 @@ struct SetUp {
     epoch: Option<String>,
     preset: crate::catalog::Preset,
     management: crate::management::Management,
+    /// For a person's own chat: the folder whose settings decided how it is
+    /// managed, and what they asked for. A notice compares it with the
+    /// settings as they are then.
+    asked: Option<(Option<String>, crate::management::Management)>,
     personal: bool,
     view_seen: Arc<AtomicBool>,
     live: watch::Sender<()>,

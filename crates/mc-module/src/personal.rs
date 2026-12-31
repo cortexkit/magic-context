@@ -13,6 +13,8 @@ use crate::metadata_keys::went_back::key as pause_key;
 mod guard_tests;
 pub(crate) mod projects;
 #[cfg(test)]
+mod switched_off_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) fn setup_required() -> subc_protocol::ErrorBody {

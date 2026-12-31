@@ -15,7 +15,7 @@ pub(crate) struct SetupWait {
 
 pub(crate) struct QueuedSetup {
     pub(super) wait: Option<SetupWait>,
-    management: crate::management::Management,
+    answer: SetupAnswer,
 }
 
 impl SetupWait {
@@ -26,7 +26,7 @@ impl SetupWait {
         if let Some(wait) = queued.wait {
             wait.ready().await;
         }
-        Ok(queued.management.answer())
+        Ok(queued.answer)
     }
 
     pub(crate) async fn ready(mut self) {
@@ -81,8 +81,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// Queue a Setup without waiting for its worker. Wire callers use the
     /// optional wait returned by `queue_setup` instead.
     pub fn setup(&self, route: Route, request: SetupRequest) -> Result<SetupAnswer, ModuleError> {
-        self.queue_setup(route, request)
-            .map(|queued| queued.management.answer())
+        self.queue_setup(route, request).map(|queued| queued.answer)
     }
 
     /// In-process equivalent of the wire Setup, including its first-view wait.
@@ -174,14 +173,18 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .context_window
                 .saturating_sub(request.output_reserve),
         );
-        let desired = if route.personal() {
-            crate::management::personal(
-                &self.inner.config,
-                crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref()),
+        let asked = route.personal().then(|| {
+            let folder =
+                crate::route::memory_folder(route.project.as_ref(), route.workdir.as_deref());
+            (
+                folder.map(str::to_owned),
+                crate::management::personal(&self.inner.config, folder),
             )
-        } else {
-            crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str()))
-        };
+        });
+        let desired = asked.as_ref().map_or_else(
+            || crate::management::manages(&settings, route.project.as_ref().map(|p| p.id.as_str())),
+            |(_, desired)| *desired,
+        );
         let management = desired.negotiate(request.host_can_compact);
         if desired != management {
             tracing::info!(session = %route.session.session, "ck-mc: the runner did not offer to compact; managing the session instead");
@@ -209,6 +212,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             self.inner.legacy_wake.saw(&project.id);
         }
         project_packs::remember_folder(&self.inner, &route, true);
+        let answer = management.answer(request.host_can_compact);
         let key = route.session.clone();
         let (view_seen, live) = set_up.get(&key).map_or_else(
             || (Arc::new(AtomicBool::new(false)), watch::channel(()).0),
@@ -239,6 +243,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             epoch: request.statement_epoch.clone(),
             preset,
             management,
+            asked,
             personal: route.personal(),
             view_seen: Arc::clone(&view_seen),
             live,
@@ -280,7 +285,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         self.inner
             .setup_count
             .store(set_up.len(), Ordering::Relaxed);
-        Ok(QueuedSetup { wait, management })
+        Ok(QueuedSetup { wait, answer })
     }
 
     /// Whether a notice or ride (`kind`) with `conditions` belongs to the
@@ -357,6 +362,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         match Self::epoch_verdict(&set_up, session, "notice", &request.conditions) {
             Some(true) => {}
             None | Some(false) => return Ok(NoticeAnswer::SetupRequired),
+        }
+        // Only a Setup decides who compacts a chat, and an app that is opened
+        // again doesn't always send one. So a person who switches Magic
+        // Context on or off gets it with the chat's next message.
+        if let Some((folder, asked)) = set_up.get(session).and_then(|setup| setup.asked.as_ref()) {
+            let now = crate::management::personal(&self.inner.config, folder.as_deref());
+            if now != *asked {
+                tracing::info!(session = %session.session, before = ?asked, ?now, "ck-mc: session: the person's settings changed who compacts this chat; asking the runner to set it up again");
+                return Ok(NoticeAnswer::SetupRequired);
+            }
         }
         let sent = self.send(session, Job::Notice(request));
         drop(set_up);

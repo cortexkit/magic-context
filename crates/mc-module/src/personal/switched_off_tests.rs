@@ -1,0 +1,153 @@
+//! A person's settings switch Magic Context on and off for their own chats,
+//! also for a chat whose app is opened again without a new Setup.
+
+use super::tests::{head_setup, route, Runner};
+use crate::config::{test_support::rewrite_config, Config, Loader};
+use crate::module::Module;
+use cortexkit_role_compaction::{
+    notice::{Conditions, NoticeAnswer, NoticeRequest},
+    setup::{SetupAnswer, SetupRequest},
+};
+use serde_json::{json, Value};
+use subc_protocol::scope::ScopeKind;
+
+const OFF: &str = r#"{"enabled":false}"#;
+const ON: &str = "{}";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    module: Module<Runner>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".cortexkit")).unwrap();
+        let config = Config::Files(Loader::with_user_path(dir.path().join("user.jsonc")));
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        let module = Module::new(Runner::default(), config, None, Some(store));
+        Self { dir, module }
+    }
+
+    fn project(&self, text: &str, tick: u64) {
+        let path = self.dir.path().join(".cortexkit/magic-context.jsonc");
+        rewrite_config(&path, text, tick);
+    }
+
+    fn setup(&self, chat: &str, personal: bool, host_can_compact: Option<bool>) -> SetupAnswer {
+        let mut request = head_setup();
+        request.host_can_compact = host_can_compact;
+        let route = route(self.dir.path(), chat, personal, ScopeKind::Head);
+        self.module.setup(route, request).unwrap()
+    }
+
+    fn notice(&self, chat: &str, seq: u64) -> NoticeAnswer {
+        let route = route(self.dir.path(), chat, true, ScopeKind::Head);
+        let notice = NoticeRequest::new(seq, conditions(&head_setup()));
+        self.module.notice(&route.session, notice).unwrap()
+    }
+}
+
+fn conditions(setup: &SetupRequest) -> Conditions {
+    Conditions::new(
+        setup.model.clone(),
+        setup.context_window,
+        setup.output_reserve,
+        setup.rules.clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_changed_switch_asks_for_one_new_setup() {
+    let fixture = Fixture::new();
+    fixture.project(ON, 1);
+    assert_eq!(fixture.setup("own", true, Some(true)), SetupAnswer::Ready);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+
+    fixture.project(OFF, 2);
+    assert_eq!(fixture.notice("own", 2), NoticeAnswer::SetupRequired);
+    assert_eq!(
+        fixture.setup("own", true, Some(true)),
+        SetupAnswer::HostCompacts { head: false }
+    );
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+
+    fixture.project(ON, 3);
+    assert_eq!(fixture.notice("own", 2), NoticeAnswer::SetupRequired);
+    assert_eq!(fixture.setup("own", true, Some(true)), SetupAnswer::Ready);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+}
+
+/// `host_compacts` is only for an app that offered to compact. Asking such an
+/// app for a Setup again with every message would never end.
+#[tokio::test]
+async fn an_app_that_cannot_compact_is_asked_once() {
+    let fixture = Fixture::new();
+    fixture.project(ON, 1);
+    assert_eq!(fixture.setup("own", true, None), SetupAnswer::Ready);
+    fixture.project(OFF, 2);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::SetupRequired);
+    assert_eq!(fixture.setup("own", true, None), SetupAnswer::Ready);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+
+    fixture.project(ON, 3);
+    rewrite_config(
+        &fixture.dir.path().join("user.jsonc"),
+        r#"{"compaction":{"enabled":false}}"#,
+        1,
+    );
+    assert_eq!(fixture.notice("own", 2), NoticeAnswer::SetupRequired);
+    assert_eq!(fixture.setup("own", true, Some(false)), SetupAnswer::Ready);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+}
+
+#[tokio::test]
+async fn an_agents_chat_ignores_the_switch_in_the_folder() {
+    let fixture = Fixture::new();
+    fixture.project(ON, 1);
+    assert_eq!(
+        fixture.setup("agent", false, Some(true)),
+        SetupAnswer::Ready
+    );
+    fixture.project(OFF, 2);
+    assert_eq!(fixture.notice("agent", 1), NoticeAnswer::Received);
+}
+
+#[tokio::test]
+async fn the_tools_follow_the_folders_file_at_once() {
+    let fixture = Fixture::new();
+    let personal = route(fixture.dir.path(), "own", true, ScopeKind::Head);
+    let root = fixture.dir.path().to_str();
+    let arguments = json!({"preset":"head","params":{"compacting":true},
+        "system_text":{"preset":"head","params":{"compacting":true}}});
+    let catalog = async || {
+        let bytes = fixture
+            .module
+            .catalog_for_route(&personal, root, Some("pj-lakeside"), &arguments)
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let tools: Vec<String> = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        let text = answer["system_text"]["text"].as_str().unwrap().to_owned();
+        (tools, text)
+    };
+    fixture.project(ON, 1);
+    let (tools, text) = catalog().await;
+    assert!(tools.contains(&"ctx_memory".to_owned()));
+    assert!(tools.contains(&"ctx_reduce".to_owned()));
+    assert!(text.contains("ctx_memory"));
+
+    fixture.project(r#"{"memory":{"enabled":false}}"#, 2);
+    let (tools, text) = catalog().await;
+    assert!(!tools.contains(&"ctx_memory".to_owned()));
+    assert!(tools.contains(&"ctx_reduce".to_owned()));
+    assert!(!text.contains("ctx_memory"));
+
+    fixture.project(OFF, 3);
+    assert_eq!(catalog().await, (Vec::new(), String::new()));
+}

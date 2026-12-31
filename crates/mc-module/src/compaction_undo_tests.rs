@@ -854,3 +854,49 @@ async fn compaction_undo_v1_a_setup_without_a_view_offers_one_when_the_read_back
     drop((session, restored));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A runner that got `ready` for a switched-off chat goes on applying the last
+/// view, so the chat takes it back once, and only when the runner says so.
+#[tokio::test]
+async fn switched_off_takes_its_view_back_once() {
+    use crate::management::Management;
+    let dir = scratch("switched-off-view");
+    let entries = transcript();
+    let (mut session, client, settings) = view_2_applied(&dir, entries.clone()).await;
+    let (_, _, route, _, _) = fixture();
+    let features = session.features;
+    let mut setup = setup_request(entries.last().unwrap(), None);
+    setup.preset = crate::catalog::Preset::Head.as_str().into();
+    setup.applied_view = session.latest.as_ref().map(View::applied);
+    session.take_management(Management::Nothing);
+    let before = client.offered.lock().unwrap().len();
+
+    setup.host_can_compact = Some(true);
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    assert!(offered_since(&client, before).is_empty());
+
+    setup.host_can_compact = None;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    let offered = offered_since(&client, before);
+    assert_eq!(offered.len(), 1);
+    assert!(offered[0].edits.is_empty());
+    assert_eq!(offered[0].version, 3);
+
+    setup.applied_view = Some(offered[0].applied());
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    session.notice(&client, &settings, sample(UNDO)).await;
+    let full = session.seal_unchecked(vec![EditOp::Drop {
+        mid: mid(20),
+        part: Some("0".into()),
+    }]);
+    assert!(!session.publish(&client, full).await);
+    assert_eq!(offered_since(&client, before).len(), 1);
+    drop(session);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -32,8 +32,10 @@ impl Management {
         *self == Self::Managed
     }
 
-    pub(crate) fn answer(self) -> SetupAnswer {
-        if self.managed() {
+    /// `host_compacts` may only answer a runner that offered it. A chat that
+    /// is switched off gets `ready` from any other runner, and no view.
+    pub(crate) fn answer(self, host_can_compact: Option<bool>) -> SetupAnswer {
+        if self.managed() || host_can_compact != Some(true) {
             SetupAnswer::Ready
         } else {
             SetupAnswer::HostCompacts {
@@ -42,11 +44,13 @@ impl Management {
         }
     }
 
-    pub(crate) fn negotiate(self, capable: Option<bool>) -> Self {
-        if capable == Some(true) {
-            self
-        } else {
+    /// Leaving compaction to the host needs a host that can compact.
+    /// Switching Magic Context off needs nothing from the host.
+    pub(crate) fn negotiate(self, host_can_compact: Option<bool>) -> Self {
+        if self == Self::HeadOnly && host_can_compact != Some(true) {
             Self::Managed
+        } else {
+            self
         }
     }
 }

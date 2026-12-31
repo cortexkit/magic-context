@@ -68,7 +68,7 @@ impl Session {
         match self.management {
             Management::Managed => true,
             Management::HeadOnly => view.edits.iter().all(|edit| additive(&edit.op)),
-            Management::Nothing => false,
+            Management::Nothing => view.edits.is_empty(),
         }
     }
 
@@ -79,6 +79,9 @@ impl Session {
         setup: &SetupRequest,
     ) {
         if self.management == Management::Nothing {
+            if setup.host_can_compact != Some(true) {
+                self.take_back_view(client, setup).await;
+            }
             return;
         }
         self.index_ready = self
@@ -91,6 +94,24 @@ impl Session {
             self.latest_unknown = false;
         }
         self.offer_additive_head(client, settings).await;
+    }
+
+    /// Clear the view of a chat that was switched off. A runner that got
+    /// `host_compacts` drops it itself; one that got `ready` keeps applying it.
+    async fn take_back_view<C: RunnerClient>(&mut self, client: &C, setup: &SetupRequest) {
+        let Some(applied) = &setup.applied_view else {
+            return;
+        };
+        let cleared = self
+            .latest
+            .as_ref()
+            .is_some_and(|view| view.version == applied.version && view.edits.is_empty());
+        if cleared {
+            return;
+        }
+        let version = self.version.max(applied.version) + 1;
+        self.version = version;
+        self.publish(client, View::seal(version, Vec::new())).await;
     }
 
     pub(super) async fn notice_host_mode<C: RunnerClient>(

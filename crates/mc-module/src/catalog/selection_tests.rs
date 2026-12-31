@@ -665,10 +665,7 @@ fn host_mode_overrides_the_plan_compacting_flag_for_tools_and_text() {
     assert_eq!(nothing["tools"], json!([]));
     assert_eq!(nothing["system_text"]["text"], "");
     assert_eq!(Management::HeadOnly.negotiate(None), Management::Managed);
-    assert_eq!(
-        Management::Nothing.negotiate(Some(false)),
-        Management::Managed
-    );
+    assert_eq!(Management::Nothing.negotiate(None), Management::Nothing);
 }
 
 #[test]
