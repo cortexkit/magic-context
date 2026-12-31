@@ -39,6 +39,8 @@ pub struct Mailbox {
     pub created: u64,
     /// First surviving message. For an empty stream this is `last + 1`.
     pub first: u64,
+    /// Time of the first surviving message in Unix milliseconds, if any.
+    pub first_at: Option<i64>,
     /// Highest assigned number, including after a prefix was purged.
     pub last: u64,
     /// Stream admission limit in bytes.
@@ -106,7 +108,7 @@ pub trait Hub {
 
 /// Operations scoped to one connection. `Err` is retryable or ambiguous;
 /// `None` is successful observation of absence, not a transport failure.
-pub trait Session {
+pub trait Session: Send {
     /// Publish only on this computer's subject, with short-window deduplication
     /// by `id`. A dedup hit returns the original assigned number.
     fn publish(
@@ -150,6 +152,34 @@ pub trait Session {
         expected: Option<u64>,
         bytes: &[u8],
     ) -> impl Future<Output = Result<Published, Unavailable>> + Send;
+
+    /// Fence cleanup without installing another file. No caller-supplied
+    /// bytes reach the conditional write: only the installed head is edited.
+    fn clear_previous(
+        &mut self,
+        expected: u64,
+        seal: &(impl crate::wire::Seal + Sync),
+    ) -> impl Future<Output = Result<Published, Unavailable>> + Send {
+        async move {
+            let Some(stored) = self.head().await?.filter(|head| head.number == expected) else {
+                return Ok(Published::Conflict);
+            };
+            let (file, mut head) = crate::wire::open_head(seal, &stored.bytes)
+                .await
+                .map_err(|_| Unavailable::NoAnswer)?;
+            let epoch = crate::wire::header(&stored.bytes)
+                .map_err(|_| Unavailable::NoAnswer)?
+                .key_epoch;
+            let bytes = if head.previous.take().is_some() {
+                crate::wire::encode_head(seal, epoch, &file, &head)
+                    .await
+                    .map_err(|_| Unavailable::NoAnswer)?
+            } else {
+                stored.bytes
+            };
+            self.replace_head(Some(expected), &bytes).await
+        }
+    }
 
     /// Inspect full-set byte use before uploading one more part.
     fn file_space(&mut self) -> impl Future<Output = Result<FileSpace, Unavailable>> + Send;

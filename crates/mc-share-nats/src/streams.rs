@@ -324,6 +324,10 @@ impl Session for NatsSession<'_> {
             } else {
                 info.state.first_sequence
             },
+            first_at: (info.state.messages != 0)
+                .then(|| (info.state.first_timestamp.unix_timestamp_nanos() / 1_000_000).try_into())
+                .transpose()
+                .map_err(|_| Unavailable::NoAnswer)?,
             last,
             capacity: info
                 .config

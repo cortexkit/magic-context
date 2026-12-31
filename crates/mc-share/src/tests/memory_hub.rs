@@ -15,6 +15,7 @@ use crate::{
 #[derive(Clone)]
 pub(super) struct MailboxImage {
     pub(super) messages: BTreeMap<u64, Message>,
+    times: BTreeMap<u64, i64>,
     pub(super) created: u64,
     last: u64,
     dedup: BTreeMap<String, (u64, u64)>,
@@ -69,6 +70,7 @@ impl MemoryHub {
         Self {
             mailbox: MailboxImage {
                 messages: BTreeMap::new(),
+                times: BTreeMap::new(),
                 created,
                 last: 0,
                 dedup: BTreeMap::new(),
@@ -77,7 +79,7 @@ impl MemoryHub {
             files: FileImage::default(),
             box_capacity,
             file_capacity,
-            now: 0,
+            now: super::SimTime::seed(0).clock as u64,
             publish_answers: VecDeque::new(),
             cas_answers: VecDeque::new(),
             accepted: Vec::new(),
@@ -177,6 +179,7 @@ impl Session for MemoryHub {
             bytes: bytes.to_vec(),
         };
         self.mailbox.messages.insert(number, message.clone());
+        self.mailbox.times.insert(number, self.now as i64);
         self.mailbox.dedup.insert(id.into(), (number, self.now));
         self.accepted.push(Accepted::Message(message));
         self.result(Published::Accepted(number), answer).await
@@ -224,6 +227,11 @@ impl Session for MemoryHub {
                     .next()
                     .copied()
                     .unwrap_or(self.mailbox.last + 1),
+                first_at: self
+                    .mailbox
+                    .messages
+                    .first_key_value()
+                    .and_then(|(number, _)| self.mailbox.times.get(number).copied()),
                 last: self.mailbox.last,
                 capacity: self.box_capacity,
                 bytes: self.box_bytes(),
@@ -236,6 +244,7 @@ impl Session for MemoryHub {
     async fn purge_mailbox(&mut self, through: u64) -> Result<(), Unavailable> {
         self.mailbox_purges.push(through);
         self.mailbox.messages.retain(|number, _| *number > through);
+        self.mailbox.times.retain(|number, _| *number > through);
         self.result((), None).await
     }
 

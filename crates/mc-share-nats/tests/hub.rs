@@ -425,6 +425,7 @@ async fn emptied_mailbox_keeps_its_creation_and_last_assigned_number() {
     let mut session = hub.session(id);
     let initial = session.mailbox().await.unwrap();
     assert_eq!((initial.first, initial.last, initial.bytes), (1, 0, 0));
+    assert_eq!(initial.first_at, None);
     let host = box_id(0);
     for (number, name) in [(1, "first"), (2, "second")] {
         assert_eq!(
@@ -432,10 +433,15 @@ async fn emptied_mailbox_keeps_its_creation_and_last_assigned_number() {
             Ok(Published::Accepted(number))
         );
     }
+    let first_at = session.mailbox().await.unwrap().first_at.unwrap();
+    assert!(first_at >= (initial.created / 1_000_000) as i64);
     session.purge_mailbox(1).await.unwrap();
-    assert_eq!(session.mailbox().await.unwrap().first, 2);
+    let second = session.mailbox().await.unwrap();
+    assert_eq!(second.first, 2);
+    assert!(second.first_at.unwrap() >= first_at);
     session.purge_mailbox(100).await.unwrap();
     let empty = session.mailbox().await.unwrap();
+    assert_eq!(empty.first_at, None);
     assert_eq!(
         (empty.created, empty.first, empty.last, empty.bytes),
         (initial.created, 3, 2, 0)

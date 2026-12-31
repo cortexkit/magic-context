@@ -204,6 +204,14 @@ impl Engine {
         } else if changed_line {
             state.recovery = None;
             self.flight = None;
+        } else if same_recovery && state.position.number < mailbox.first.saturating_sub(1) {
+            // Another computer can trim earlier messages while this one is
+            // still replaying recovery. Resume at the first surviving message.
+            state.position = Position {
+                number: mailbox.first.saturating_sub(1),
+                id: None,
+            };
+            self.restart_reader = true;
         }
         state.created = Some(mailbox.created);
         state.head_seen = observed;
@@ -260,7 +268,10 @@ fn save_cursor(
     Ok(())
 }
 
-async fn all_parts_present(hub: &mut impl Session, file: &FileRef) -> Result<bool, Interrupted> {
+pub(super) async fn all_parts_present(
+    hub: &mut impl Session,
+    file: &FileRef,
+) -> Result<bool, Interrupted> {
     if file.parts == 0 {
         return Ok(true);
     }

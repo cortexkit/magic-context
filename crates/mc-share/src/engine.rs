@@ -5,11 +5,14 @@ use crate::{
     Version,
 };
 
+mod age;
 mod read;
 mod write;
 
 const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
+const MAX_FILE_AGE: i64 = 7 * DAY;
+const MAX_COVERED_MAIL_AGE: i64 = 13 * DAY;
 const MAX_WAIT: u64 = 10 * 60 * 1000;
 const RETAIN: usize = 3_000_000;
 const CARRIED_LIMIT: usize = 8_000_000;
@@ -119,6 +122,8 @@ pub struct Engine {
     session: Option<SessionId>,
     view: Option<View>,
     checked_at: Option<i64>,
+    age_checked_at: Option<i64>,
+    age_check_pending: bool,
     check_at_idle: bool,
     write_after: Option<i64>,
     refused: bool,
@@ -139,6 +144,8 @@ impl Engine {
             session: None,
             view: None,
             checked_at: None,
+            age_checked_at: None,
+            age_check_pending: false,
             check_at_idle: false,
             write_after: None,
             refused: false,
@@ -174,7 +181,7 @@ impl Engine {
         &mut self,
         hub: &mut impl Hub,
         store: &mut impl Store,
-        seal: &impl Seal,
+        seal: &(impl Seal + Sync),
         rt: &mut impl Runtime,
     ) -> Activity {
         self.merge_advanced = false;
@@ -227,7 +234,7 @@ impl Engine {
         &mut self,
         hub: &mut impl Session,
         store: &mut impl Store,
-        seal: &impl Seal,
+        seal: &(impl Seal + Sync),
         rt: &mut impl Runtime,
     ) -> Result<Activity, Interrupted> {
         let now = rt.now_ms();
@@ -244,6 +251,13 @@ impl Engine {
             }
             self.view = Some(checked);
             self.checked_at = Some(now);
+            if self
+                .age_checked_at
+                .is_none_or(|last| now < last || now.saturating_sub(last) >= HOUR)
+            {
+                self.age_checked_at = Some(now);
+                self.age_check_pending = true;
+            }
             return Ok(Activity::Progress);
         }
         let view = self.view.clone().ok_or(Interrupted::Retry)?;
@@ -260,6 +274,14 @@ impl Engine {
         }
         let covered = view.current.as_ref().map_or(0, |current| current.head.at);
         let mailbox = hub.mailbox().await?;
+        if state.recovery.is_none()
+            && !state.damaged_file
+            && self
+                .expire_mail(hub, store, seal, now, &view, &mailbox)
+                .await?
+        {
+            return Ok(Activity::Progress);
+        }
         let log = store.mailbox_log(mailbox.first, covered, RETAIN)?;
         let newest = seal.newest_key();
         let urgent = self.refused || view.token.is_none();
@@ -274,6 +296,9 @@ impl Engine {
                 || recovering
                 || state.damaged_file
                 || log.suffix_bytes > mailbox.capacity / 2
+                || view.current.as_ref().is_some_and(|current| {
+                    current.aged(now) && mailbox.first <= mailbox.last && mailbox.last > covered
+                })
                 || newest
                     .zip(log.suffix_key)
                     .is_some_and(|(new, old)| new > old)
@@ -325,6 +350,15 @@ impl Engine {
                 }
                 return Ok(result);
             }
+        }
+
+        if !should_write
+            && std::mem::take(&mut self.age_check_pending)
+            && self
+                .clear_aged(hub, store, seal, now, &view, &mailbox)
+                .await?
+        {
+            return Ok(Activity::Progress);
         }
 
         if !self.refused {

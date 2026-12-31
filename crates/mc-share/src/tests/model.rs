@@ -91,6 +91,7 @@ struct Oracle {
     survivors: Versions,
     rank_contents: BTreeMap<(String, Rank), Version>,
     recovering: bool,
+    damage: BTreeMap<String, Versions>,
     signature: Option<(usize, usize, Option<u64>)>,
     checks: u64,
 }
@@ -243,23 +244,50 @@ impl Oracle {
                                 .is_some_and(|present| present.rank() >= version.rank())
                         });
             } else {
-                self.coverage(hub);
+                self.coverage(hub, true);
             }
         }
         self.signature = Some(signature);
     }
 
-    fn coverage(&self, hub: &MemoryHub) {
+    fn coverage(&self, hub: &MemoryHub, allow_damage: bool) {
         let raw = self.raw(hub, false);
         for (id, version) in &self.accepted {
             assert!(
                 raw.get(id)
-                    .is_some_and(|present| present.rank() >= version.rank()),
+                    .is_some_and(|present| present.rank() >= version.rank())
+                    || (allow_damage
+                        && self.damage.values().any(|rows| {
+                            rows.get(id)
+                                .is_some_and(|lost| lost.rank() >= version.rank())
+                        })),
                 "seed {}: accepted rank not covered for {id}; {:?}",
                 self.seed,
                 self.trace
             );
         }
+    }
+
+    fn damage(
+        &mut self,
+        hub: &MemoryHub,
+        file: &FileRef,
+        part: wire::Part,
+        nodes: &[Replica<impl ModelStore>],
+    ) {
+        // Only ranks from the physically removed part may be temporarily
+        // absent. Other accepted ranks keep the per-request coverage check.
+        let rows = self.damage.entry(file.file.clone()).or_default();
+        for version in part
+            .versions
+            .into_iter()
+            .chain(part.carried.into_iter().flat_map(|message| {
+                run(wire::open_message(&keys(), &message.bytes)).unwrap_or_default()
+            }))
+        {
+            merge(rows, version, self.seed);
+        }
+        self.rebase(hub, nodes, false);
     }
 
     fn rebase<S: ModelStore>(&mut self, hub: &MemoryHub, nodes: &[Replica<S>], hub_changed: bool) {
@@ -428,7 +456,7 @@ impl Oracle {
                 }
             }
         }
-        self.coverage(hub);
+        self.coverage(hub, false);
         let raw = self.raw(hub, false);
         for (id, version) in &self.survivors {
             assert!(
@@ -438,6 +466,20 @@ impl Oracle {
                 self.seed,
                 self.trace
             );
+        }
+        if !self.damage.is_empty() {
+            let (file, _) = head(hub, &keys()).expect("damage recovery installs a full set");
+            let mut rows = Versions::new();
+            self.file(hub, &file, &keys(), &mut rows);
+            for (id, version) in &self.survivors {
+                assert!(
+                    rows.get(id)
+                        .is_some_and(|present| present.rank() >= version.rank()),
+                    "seed {}: recovered full set lacks {id}; {:?}",
+                    self.seed,
+                    self.trace
+                );
+            }
         }
     }
 }
@@ -450,7 +492,12 @@ fn action(detail: String) {
     OBSERVER.with_borrow_mut(|oracle| oracle.trace.push(detail));
 }
 
-fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool) {
+fn one<S: ModelStore>(
+    seed: u64,
+    new_store: &impl Fn() -> S,
+    before_commit: bool,
+    allow_damage: bool,
+) -> bool {
     OBSERVER.with_borrow_mut(|oracle| {
         *oracle = Oracle {
             seed,
@@ -572,17 +619,19 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool
                 offline_until.swap_remove(choose);
                 OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, false));
             }
-            14 => {
+            14 if allow_damage => {
                 if let Some((file, head)) =
                     head(&hub, &keys()).filter(|(_, head)| head.previous.is_some())
                 {
                     let name = PartName {
-                        file: file.file,
+                        file: file.file.clone(),
                         index: 0,
                     };
-                    if hub.files.parts.remove(&name).is_some() {
+                    if let Some((_, bytes)) = hub.files.parts.remove(&name) {
+                        let part =
+                            run(wire::open_part(&keys(), &file, name.index, &bytes)).unwrap();
                         action(format!("{step}: damage current part at {}", head.at));
-                        OBSERVER.with_borrow_mut(|oracle| oracle.rebase(&hub, &nodes, true));
+                        OBSERVER.with_borrow_mut(|oracle| oracle.damage(&hub, &file, part, &nodes));
                         for node in &mut nodes {
                             node.check_now();
                         }
@@ -651,6 +700,11 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool
             }
         }
         time.clock += time.draw(600_000) as i64;
+        // The request schedule also crosses retention ages, not just the
+        // short gaps between requests on an active computer.
+        if seed.wrapping_add(step).is_multiple_of(11) {
+            time.clock += 8 * 86_400_000;
+        }
         hub.now = time.clock.unsigned_abs();
         drop(hub);
         for _ in 0..(8 + time.draw(24)) {
@@ -663,6 +717,12 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool
         }
     }
 
+    let damaged = OBSERVER.with_borrow(|oracle| !oracle.damage.is_empty());
+    if damaged {
+        for node in &mut nodes {
+            node.keys.0.insert(2);
+        }
+    }
     nodes[0].keys.0.insert(2);
     if newest == 1 {
         nodes[1].keys.0.insert(2);
@@ -692,15 +752,37 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool
             }
         }
         if rest {
-            let hub = shared.0.lock().unwrap();
+            let mut hub = shared.0.lock().unwrap();
             let cut = hub.accepted.len();
             if verified_cut == Some(cut)
                 && nodes
                     .iter_mut()
                     .all(|node| node.store.pending(1).unwrap().is_empty())
             {
+                if damaged {
+                    if let Some((_, head)) = head(&hub, &keys()) {
+                        if hub
+                            .mailbox
+                            .messages
+                            .last_key_value()
+                            .is_some_and(|(last, _)| *last > head.at)
+                        {
+                            // Prove the repaired full set, not just a copy left
+                            // in the short mailbox suffix.
+                            time.clock = time
+                                .clock
+                                .max(head.written_at.saturating_add(7 * 86_400_000));
+                            hub.now = time.clock.unsigned_abs();
+                            for node in &mut nodes {
+                                node.check_now();
+                            }
+                            verified_cut = None;
+                            continue;
+                        }
+                    }
+                }
                 OBSERVER.with_borrow_mut(|oracle| oracle.finish(&hub, &mut nodes));
-                return;
+                return damaged;
             }
             // Require a second idle round at the same accepted cut after
             // every reader has had a chance to check. A stop during that
@@ -728,7 +810,7 @@ fn one<S: ModelStore>(seed: u64, new_store: &impl Fn() -> S, before_commit: bool
             "seed {seed}: did not rest; {:?}; pending: {pending:?}",
             oracle.trace
         )
-    });
+    })
 }
 
 /// Run the same interleaving and reference checks over any durable store.
@@ -738,7 +820,7 @@ pub fn run_generated<S: ModelStore>(
     workers: u64,
     new_store: impl Fn() -> S + Sync,
 ) {
-    schedule(first, count, workers, new_store, false);
+    schedule(first, count, workers, new_store, false, true);
 }
 
 /// Also test an uncommitted cut without altering the established schedules.
@@ -749,7 +831,7 @@ pub fn run_generated_mixed<S: ModelStore>(
     workers: u64,
     new_store: impl Fn() -> S + Sync,
 ) {
-    schedule(first, count, workers, new_store, true);
+    schedule(first, count, workers, new_store, true, true);
 }
 
 fn schedule<S: ModelStore>(
@@ -758,23 +840,37 @@ fn schedule<S: ModelStore>(
     workers: u64,
     new_store: impl Fn() -> S + Sync,
     mixed: bool,
+    allow_damage: bool,
 ) {
     assert!(workers > 0);
     let started = Instant::now();
     eprintln!("mc-share generated runs: seed {first}, count {count}, workers {workers}");
-    std::thread::scope(|scope| {
+    let damaged: u64 = std::thread::scope(|scope| {
         let new_store = &new_store;
-        for worker in 0..workers {
-            scope.spawn(move || {
-                for offset in (worker..count).step_by(workers as usize) {
-                    let seed = first.wrapping_add(offset);
-                    one(seed, new_store, mixed && seed.is_multiple_of(2));
-                }
-            });
-        }
+        (0..workers)
+            .map(|worker| {
+                scope.spawn(move || {
+                    let mut damaged = 0;
+                    for offset in (worker..count).step_by(workers as usize) {
+                        let seed = first.wrapping_add(offset);
+                        damaged += u64::from(one(
+                            seed,
+                            new_store,
+                            mixed && seed.is_multiple_of(2),
+                            allow_damage,
+                        ));
+                    }
+                    damaged
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum()
     });
     eprintln!(
-        "mc-share generated runs: {count} completed in {:.2?}",
+        "mc-share generated runs: {count} completed ({} without part damage, {damaged} with part damage) in {:.2?}",
+        count - damaged,
         started.elapsed()
     );
 }
@@ -798,6 +894,22 @@ fn long_generated_courses() {
             std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
         ),
         MemoryStore::default,
+    );
+}
+
+#[test]
+#[ignore = "long reproducible run with no external part damage"]
+fn long_undamaged_courses() {
+    let param = |name, default| {
+        std::env::var(name).map_or(default, |value| value.parse::<u64>().expect(name))
+    };
+    schedule(
+        param("MC_SHARE_SEED", 0),
+        param("MC_SHARE_RUNS", 300_000),
+        param("MC_SHARE_WORKERS", 1),
+        MemoryStore::default,
+        true,
+        false,
     );
 }
 

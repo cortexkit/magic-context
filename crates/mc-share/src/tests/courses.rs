@@ -14,6 +14,8 @@ use crate::{
     *,
 };
 
+mod age;
+
 pub(crate) struct Node {
     pub(crate) engine: Engine,
     pub(crate) store: MemoryStore,
@@ -137,30 +139,40 @@ fn beta1_probe_a_quiet_mailbox_covers_an_edit_before_the_public_two_week_limit()
     drain(&mut hub, &mut time, &mut [&mut node]);
     let (_, initial_head) = open_head(&hub, &node.keys);
 
-    node.put(
-        body("one-edit", Rank::default(), "Use the green folder.", &[]),
-        true,
-    );
-    drain(&mut hub, &mut time, &mut [&mut node]);
-    let sent = run(hub.mailbox()).unwrap().last;
-    assert!(
-        sent > initial_head.at,
-        "the edit was sent after the first cut"
-    );
-    assert!(run(hub.message(sent)).unwrap().is_some());
-
-    for _ in 0..15 {
+    let mut sent = Vec::new();
+    for day in 1..=30 {
         time.clock += 24 * 60 * 60 * 1000;
+        if [1, 4, 9, 12].contains(&day) {
+            node.put(
+                body(
+                    &format!("edit-{day}"),
+                    Rank::default(),
+                    "Use the green folder.",
+                    &[],
+                ),
+                true,
+            );
+            drain(&mut hub, &mut time, &mut [&mut node]);
+            let sequence = run(hub.mailbox()).unwrap().last;
+            assert!(sequence > initial_head.at);
+            assert!(run(hub.message(sequence)).unwrap().is_some());
+            sent.push((day, sequence));
+        }
         drain(&mut hub, &mut time, &mut [&mut node]);
+        for &(sent_day, sequence) in &sent {
+            if day == sent_day + 14 {
+                let (_, head) = open_head(&hub, &node.keys);
+                assert!(
+                    head.at >= sequence,
+                    "edit {sequence} is still uncovered after two weeks"
+                );
+                assert!(
+                    run(hub.message(sequence)).unwrap().is_none(),
+                    "edit {sequence} is still in the mailbox after two weeks"
+                );
+            }
+        }
     }
-
-    let (_, head) = open_head(&hub, &node.keys);
-    assert!(
-        head.at >= sent,
-        "after 15 days online, the full set still covers sequence {} but the edit was sent at {sent}",
-        head.at,
-    );
-    assert!(run(hub.message(sent)).unwrap().is_none());
 }
 
 #[test]

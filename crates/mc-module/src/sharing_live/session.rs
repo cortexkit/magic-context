@@ -84,6 +84,17 @@ impl<S: Session> Session for BoundSession<'_, S> {
     forward!(purge_mailbox(through: u64) -> ());
     forward!(head() -> Option<StoredHead>);
     guarded!(replace_head(expected: Option<u64>, bytes: &[u8]), true, this => this.export.file(None));
+    fn clear_previous(
+        &mut self,
+        expected: u64,
+        seal: &(impl mc_share::wire::Seal + Sync),
+    ) -> impl Future<Output = Result<Published, Unavailable>> + Send {
+        let ended = self.ended;
+        // The transport can only replicate the head it reads at this number.
+        // There is no newly prepared file for the export guard to inspect.
+        let request = self.transport.clear_previous(expected, seal);
+        async move { track(ended, request.await) }
+    }
     forward!(file_space() -> FileSpace);
     // A temporary part is not visible to readers until the head is accepted.
     guarded!(upload(name: &PartName, bytes: &[u8]), false, this => this.export.file(Some(name.index)));
@@ -103,10 +114,95 @@ fn track<T>(ended: &AtomicBool, result: Result<T, Unavailable>) -> Result<T, Una
 mod tests {
     use std::sync::Arc;
 
-    use mc_share::{test_support::FakeHub, wire::Part};
+    use mc_share::{
+        test_support::{FakeHub, Keys},
+        wire::{self, FileRef, Head, Part},
+    };
 
     use super::*;
     use crate::{context_db::ContextDb, sharing_live::tests::project_version};
+
+    #[tokio::test]
+    async fn cleaning_a_head_does_not_admit_a_prepared_file_or_change_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let export = Export::new(db.clone(), Arc::new(|_, _| Ok(true)));
+        export.prepare_file().unwrap();
+        export.prepare_part(&Part {
+            versions: vec![project_version()],
+            carried: vec![],
+        });
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO context_store_meta(key,value) VALUES ('ck_mc_local_project:home','')",
+                [],
+            )
+            .unwrap()
+        });
+
+        let keys = Keys::new([1]);
+        let old = Head {
+            line: "line".into(),
+            created: 1,
+            at: 2,
+            at_id: Some("two".into()),
+            chain: vec!["previous-file".into()],
+            parts: 1,
+            rows: 1,
+            previous: Some(FileRef {
+                file: "previous-file".into(),
+                parts: 1,
+            }),
+            settled: vec!["a".repeat(64)],
+            written_at: 1_798_000_000_000,
+            old_stream: Some(serde_json::json!({"last_seq":23, "complete":true})),
+            extra: [("future_field".into(), 12.into())].into_iter().collect(),
+        };
+        let old_bytes = wire::encode_head(&keys, 1, "current-file", &old)
+            .await
+            .unwrap();
+        let mut transport = FakeHub::new(1, 2000, 4000);
+        let id = transport.connect().await.unwrap();
+        let Published::Accepted(expected) = transport.replace_head(None, &old_bytes).await.unwrap()
+        else {
+            panic!("initial head")
+        };
+        let ended = AtomicBool::new(false);
+        let mut hub = BoundHub {
+            transport: &mut transport,
+            id,
+            ended: &ended,
+            export: &export,
+        };
+        let mut session = hub.session(id);
+        let replacement = wire::encode_head(&keys, 1, "not-the-current-file", &old)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.replace_head(Some(expected), &replacement).await,
+            Err(Unavailable::NoAnswer)
+        );
+        assert!(export.take_refusal());
+        assert_eq!(
+            session.clear_previous(expected + 1, &keys).await,
+            Ok(Published::Conflict)
+        );
+        assert!(matches!(
+            session.clear_previous(expected, &keys).await,
+            Ok(Published::Accepted(_))
+        ));
+        let current = session.head().await.unwrap().unwrap();
+        let (file, head) = wire::open_head(&keys, &current.bytes).await.unwrap();
+        assert_eq!(file, "current-file");
+        assert_eq!(
+            head,
+            Head {
+                previous: None,
+                ..old
+            }
+        );
+        assert!(!export.take_refusal());
+    }
 
     #[tokio::test]
     async fn a_part_can_be_uploaded_but_newly_held_rows_block_its_head() {
