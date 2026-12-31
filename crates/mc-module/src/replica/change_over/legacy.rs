@@ -412,7 +412,7 @@ fn ready(db: &ContextDb, tail: &Tail, expired: bool) -> rusqlite::Result<Option<
         let (position, created, reread): (u64, Option<String>, bool) = conn.query_row(&format!(
             "SELECT stream_seq, stream_created,
              EXISTS(SELECT 1 FROM replica_restore) OR EXISTS(SELECT 1 FROM replica_rejects WHERE {UNREAD})
-             FROM replica_state WHERE id = 1"), [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+             FROM replica_state WHERE id = 1"), [], |row| Ok((crate::store::read_unsigned(row, 0)?, row.get(1)?, row.get(2)?)))?;
         let Tail::Present(info) = tail else { return Ok(Some(OldStream { last_seq: position, gap: true })); };
         if created.as_deref() != Some(&info.created) { return Ok(None); }
         Ok((position >= info.last_seq && (!reread || expired)).then_some(OldStream { last_seq: info.last_seq, gap: reread }))

@@ -70,7 +70,7 @@ pub fn queued_changes(conn: &Connection) -> rusqlite::Result<u64> {
         "SELECT (SELECT count(*) FROM {PENDING_INDEX} WHERE {PENDING})
           + (SELECT count(DISTINCT global_id) FROM shared_changes INDEXED BY shared_changes_row)"
     ))?
-    .query_row([], |row| row.get(0))
+    .query_row([], |row| row.get::<_, i64>(0).map(|count| count as u64))
 }
 
 /// Recheck export just before sending. A received unknown placement may be
