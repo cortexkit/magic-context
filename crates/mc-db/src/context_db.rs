@@ -56,8 +56,6 @@ pub use crate::context_migrations::removal_120::{
     check_rollback_context_120, rollback_context_120,
 };
 pub use crate::context_migrations::retire_114::Fence as RetireFence;
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::context_migrations::rewind_126_for_tests;
 pub use crate::context_migrations::storage_names_121::{
     check_rollback_context_121, rollback_context_121,
 };
