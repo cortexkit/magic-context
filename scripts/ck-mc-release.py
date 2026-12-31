@@ -51,12 +51,22 @@ REQUIRES_CORE = "0.25.47"
 GLIBC_FLOOR = (2, 28)
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = ".github/workflows/ck-mc-release.yml"
-VERSION = re.compile(r"1\.0\.0-alpha(0|[1-9][0-9]*)")
+# After alpha9 comes beta.1. Versions are compared as SemVer does it, and there "alpha10" is older than
+# "alpha9": without a dot, the number is part of the word. An update to it would never be offered.
+VERSION = re.compile(r"1\.0\.0-(alpha|beta\.)(0|[1-9][0-9]*)")
+
+
+def order(version):
+    """Where a version stands among the releases, or None for a name that no release can have."""
+    match = VERSION.fullmatch(version)
+    if not match or (match[1] == "alpha" and len(match[2]) > 1):
+        return None
+    return match[1], int(match[2])
 
 
 def release_tag(version):
-    if not VERSION.fullmatch(version):
-        raise ValueError(f"expected Cargo version 1.0.0-alphaN, got {version!r}")
+    if not order(version):
+        raise ValueError(f"expected Cargo version 1.0.0-beta.N, or 1.0.0-alphaN up to 9, got {version!r}")
     return f"ck-mc-v{version}"
 
 
@@ -75,15 +85,15 @@ def last_released(root, version):
     """The tag of the newest release other than `version`, or None before the first one.
 
     A rehearsal's tag has another prefix and published nothing. The numbers are compared because as text
-    alpha10 comes before alpha9.
+    beta.10 comes before beta.9.
     """
     prefix = "ck-mc-v"
-    numbers = {}
+    released = {}
     for tag in git(root, "tag", "--list", f"{prefix}*").splitlines():
-        match = VERSION.fullmatch(tag.removeprefix(prefix))
-        if match and tag != release_tag(version):
-            numbers[int(match[1])] = tag
-    return numbers[max(numbers)] if numbers else None
+        place = order(tag.removeprefix(prefix))
+        if place and tag != release_tag(version):
+            released[place] = tag
+    return released[max(released)] if released else None
 
 
 def check_released(root, version):

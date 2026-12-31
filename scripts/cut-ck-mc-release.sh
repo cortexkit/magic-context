@@ -6,7 +6,7 @@ set -euo pipefail
 
 release_branch=mode3-clean
 if (($# < 1 || $# > 3)); then
-    echo "usage: $0 1.0.0-alphaN [release-branch ($release_branch)] [gate-timeout-seconds (7200)]" >&2
+    echo "usage: $0 1.0.0-beta.N [release-branch ($release_branch)] [gate-timeout-seconds (7200)]" >&2
     exit 2
 fi
 version=$1
@@ -15,7 +15,7 @@ timeout=${3:-7200}
 tag="ck-mc-v$version"
 die() { echo "cut-ck-mc-release: $*" >&2; exit 1; }
 [[ "$branch" == "$release_branch" ]] || die "tag pushes require the release branch $release_branch, not $branch"
-[[ "$version" =~ ^1\.0\.0-alpha(0|[1-9][0-9]*)$ ]] || die "expected a version of the form 1.0.0-alphaN"
+[[ "$version" =~ ^1\.0\.0-(alpha[0-9]|beta\.(0|[1-9][0-9]*))$ ]] || die "expected a version of the form 1.0.0-beta.N"
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || die "expected a positive gate timeout in seconds"
 git check-ref-format "refs/heads/$branch" || die "invalid release branch"
 root=$(git rev-parse --show-toplevel)
@@ -32,7 +32,7 @@ status=0
 git ls-remote --exit-code origin "refs/tags/$tag" || status=$?
 case "$status" in
     2) ;;
-    0) die "tag $tag already exists on origin; cut the next alpha instead" ;;
+    0) die "tag $tag already exists on origin; cut the next version instead" ;;
     *) die "cannot check origin for $tag (git exit $status)" ;;
 esac
 

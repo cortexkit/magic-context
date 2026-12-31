@@ -94,6 +94,11 @@ class ReleaseTests(unittest.TestCase):
         release.check_tag(VERSION, f"ck-mc-rehearsal-{VERSION}")
         with self.assertRaisesRegex(ValueError, "does not match Cargo version"):
             release.check_tag(VERSION, "ck-mc-rehearsal-1.0.0-alpha2")
+        self.assertEqual(release.release_tag("1.0.0-beta.10"), "ck-mc-v1.0.0-beta.10")
+        # SemVer puts the first two before alpha9, so nobody who has alpha9 would be offered them.
+        for version in ("1.0.0-alpha10", "1.0.0-alpha.10", "1.0.0-beta1", "1.0.0-beta.01"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                release.release_tag(version)
         with self.assertRaisesRegex(ValueError, "does not match Cargo version"):
             release.check_tag(VERSION, f"{TAG}0")
         with self.assertRaisesRegex(ValueError, "expected Cargo version"):
@@ -205,7 +210,7 @@ esac
         sidecar = archive.with_suffix(".zip.sha256")
         source.unlink()  # The probe can only succeed using the extracted member.
         with self.assertRaisesRegex(ValueError, "--version reported"):
-            release.verify_target(built, "linux-x64", "1.0.0-alpha30", SHA)
+            release.verify_target(built, "linux-x64", "1.0.0-beta.30", SHA)
         self.assertFalse(sidecar.exists())
         release.verify_target(built, "linux-x64", VERSION, SHA)
         probe = json.loads((built / "ck-mc-linux-x64.probe.json").read_text(encoding="utf-8"))
@@ -429,13 +434,13 @@ esac
 
 
 class LastReleaseTests(unittest.TestCase):
-    """The `source` step in a repository of its own, whose branch is ready to become alpha11."""
+    """The `source` step in a repository of its own, whose branch is ready to become beta.11."""
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        package = 'name = "mc-module"\nversion = "1.0.0-alpha11"\n'
+        package = 'name = "mc-module"\nversion = "1.0.0-beta.11"\n'
         manifest = self.root / "crates/mc-module/Cargo.toml"
         manifest.parent.mkdir(parents=True)
         manifest.write_text(f"[package]\n{package}", encoding="utf-8")
@@ -481,36 +486,43 @@ class LastReleaseTests(unittest.TestCase):
 
     def test_source_passes_and_says_so_before_the_first_release(self):
         # The tag being made, one of a rehearsal, and one of the time before these versions.
-        self.beside("ck-mc-v1.0.0-alpha11", "ck-mc-rehearsal-1.0.0-alpha10", "ck-mc-alpha.22464bf2")
-        for args in ((), ("--tag", "ck-mc-v1.0.0-alpha11"), ("--tag", "ck-mc-rehearsal-1.0.0-alpha11")):
+        self.beside("ck-mc-v1.0.0-beta.11", "ck-mc-rehearsal-1.0.0-beta.10", "ck-mc-alpha.22464bf2")
+        for args in ((), ("--tag", "ck-mc-v1.0.0-beta.11"), ("--tag", "ck-mc-rehearsal-1.0.0-beta.11")):
             with self.subTest(args=args):
                 status, out, err = self.source(*args)
-                self.assertEqual((status, out), (0, "1.0.0-alpha11\n"))
+                self.assertEqual((status, out), (0, "1.0.0-beta.11\n"))
                 self.assertIn("No earlier ck-mc release is tagged", err)
 
     def test_source_refuses_a_candidate_without_the_last_releases_commits(self):
-        self.beside("ck-mc-v1.0.0-alpha10")
+        self.beside("ck-mc-v1.0.0-beta.10")
         self.commit("work on main")
         status, out, err = self.source()
         self.assertEqual((status, out), (1, ""))
-        self.assertIn("lacks 2 commit(s) of the last release, ck-mc-v1.0.0-alpha10", err)
+        self.assertIn("lacks 2 commit(s) of the last release, ck-mc-v1.0.0-beta.10", err)
         command = re.search(r"List them with: git (log .+)", err)
         assert command, "the refusal names no command"
         listed = self.git(*command[1].split())
         self.assertEqual([line.split(" ", 1)[1] for line in listed.splitlines()], ["second repair", "first repair"])
-        self.git("merge", "--quiet", "--no-edit", "ck-mc-v1.0.0-alpha10")
+        self.git("merge", "--quiet", "--no-edit", "ck-mc-v1.0.0-beta.10")
         status, out, err = self.source()
-        self.assertEqual((status, out), (0, "1.0.0-alpha11\n"))
-        self.assertIn("contains the last release, ck-mc-v1.0.0-alpha10", err)
+        self.assertEqual((status, out), (0, "1.0.0-beta.11\n"))
+        self.assertIn("contains the last release, ck-mc-v1.0.0-beta.10", err)
 
-    def test_source_takes_the_release_with_the_highest_number_for_the_last(self):
-        self.beside("ck-mc-v1.0.0-alpha9")
-        self.tag("ck-mc-v1.0.0-alpha10")
-        self.assertEqual(self.source()[0], 0)
-        self.git("tag", "--delete", "ck-mc-v1.0.0-alpha10")
+    def test_a_beta_is_later_than_every_alpha(self):
+        self.beside("ck-mc-v1.0.0-beta.1")
+        self.tag("ck-mc-v1.0.0-alpha9")
         status, _, err = self.source()
         self.assertEqual(status, 1)
-        self.assertIn("ck-mc-v1.0.0-alpha9", err)
+        self.assertIn("the last release, ck-mc-v1.0.0-beta.1", err)
+
+    def test_source_takes_the_release_with_the_highest_number_for_the_last(self):
+        self.beside("ck-mc-v1.0.0-beta.9")
+        self.tag("ck-mc-v1.0.0-beta.10")
+        self.assertEqual(self.source()[0], 0)
+        self.git("tag", "--delete", "ck-mc-v1.0.0-beta.10")
+        status, _, err = self.source()
+        self.assertEqual(status, 1)
+        self.assertIn("ck-mc-v1.0.0-beta.9", err)
 
 
 class MacOSReleaseTests(unittest.TestCase):
@@ -646,7 +658,7 @@ class MacOSReleaseTests(unittest.TestCase):
 
     def test_macos_refuses_wrong_version_or_revision(self):
         self.pack_fixture(self.files)
-        for version, revision in (("1.0.0-alpha30", SHA), (VERSION, "b" * 40)):
+        for version, revision in (("1.0.0-beta.30", SHA), (VERSION, "b" * 40)):
             with self.subTest(version=version, revision=revision), patch.object(
                 release.subprocess, "run"
             ), patch.object(release.subprocess, "check_output", side_effect=self.healthy_output) as probe:

@@ -13,7 +13,7 @@ if [[ "${1:-}" == --rehearse ]]; then
     shift
 fi
 if (($# != 3)); then
-    echo "usage: $0 [--rehearse] 1.0.0-alphaN <candidate run> <folder>" >&2
+    echo "usage: $0 [--rehearse] 1.0.0-beta.N <candidate run> <folder>" >&2
     exit 2
 fi
 version=$1
