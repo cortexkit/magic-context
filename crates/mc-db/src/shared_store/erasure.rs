@@ -108,8 +108,7 @@ fn replace(tx: &Connection, version: Version) -> rusqlite::Result<()> {
         .execute([&id])?;
     tx.prepare_cached("DELETE FROM replica_passed WHERE global_id = ?1")?
         .execute([&id])?;
-    if !deleted {
-        invalidate_publication(tx)?;
-    }
+    // Also without a stored body: what was prepared earlier may still hold one.
+    invalidate_publication(tx)?;
     Ok(())
 }
