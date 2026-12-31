@@ -769,6 +769,103 @@ async fn no_store_and_an_unreadable_one_answer_with_an_empty_list() {
     }
 }
 
+/// The one line `import.projects` logs for an answer, without its time.
+fn answer_line(log: &str) -> &str {
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("ck-mc: import: listed the old projects"))
+        .collect();
+    let [line] = lines[..] else {
+        panic!("one line for one answer: {log}");
+    };
+    assert!(line.contains("INFO"), "{line}");
+    line
+}
+
+#[tokio::test]
+async fn each_answer_logs_its_counts_and_names_no_folder() {
+    let (mut fixture, store) = Fixture::with_store();
+    let absent_drive = if cfg!(windows) {
+        // A letter without a drive differs from computer to computer.
+        None
+    } else if cfg!(target_os = "macos") {
+        Some("/Volumes/cortexkit-absent-usb/maple")
+    } else {
+        Some("/media/anna/cortexkit-absent-usb/maple")
+    };
+    let (maple, birch) = (fixture.folder("maple"), fixture.folder("birch"));
+    let gone = [gone_folder("cedar"), gone_folder("ash"), gone_folder("elm")];
+    let mut chats = vec![];
+    let mut chat_in = |key: &str, folder: &str| {
+        let session = format!("chat-{}", chats.len());
+        bind(&store, "pi", &session, key);
+        chats.push(chat(&session, folder, 5));
+    };
+    // Two projects have a folder. One also ran in a folder that is gone.
+    for folder in [&maple, &birch] {
+        memories(&store, &path_key(folder), 1);
+        chat_in(&path_key(folder), folder);
+    }
+    chat_in(&path_key(&maple), &gone[0]);
+    // Three have none. The first folder is named for a second time here.
+    for (key, folder) in [
+        (path_key(&gone[1]), gone[0].as_str()),
+        (path_key(&gone[1]), gone[1].as_str()),
+        (path_key(&gone[2]), gone[2].as_str()),
+    ] {
+        chat_in(&key, folder);
+    }
+    memories(&store, &path_key(&gone[1]), 1);
+    memories(&store, &path_key(&gone[2]), 1);
+    memories(&store, "git:1234567", 1);
+    if let Some(folder) = absent_drive {
+        chat_in("git:1234567", folder);
+    }
+    fixture.pi(chats);
+
+    let (reply, log) = crate::test_log::logged_async(projects(
+        &fixture.pages,
+        &fixture.old,
+        fixture.module.clone(),
+    ))
+    .await;
+    let reply = reply.unwrap();
+    assert_eq!(reply.projects.len(), 2, "{reply:?}");
+    let line = answer_line(&log);
+    for count in [
+        " projects=2",
+        " projects_without_folder=3",
+        " missing_folders=3",
+        if absent_drive.is_some() {
+            " unreachable_folders=1"
+        } else {
+            " unreachable_folders=0"
+        },
+    ] {
+        assert!(
+            line.split_once(count)
+                .is_some_and(|(_, rest)| !rest.starts_with(|next: char| next.is_ascii_digit())),
+            "{count}: {line}"
+        );
+    }
+    for name in [
+        "maple", "birch", "cedar", "ash", "elm", "usb", "dir:", "git:", "/", "\\",
+    ] {
+        assert!(!line.contains(name), "{name}: {line}");
+    }
+
+    drop(store);
+    std::fs::write(&fixture.old, b"not SQLite").unwrap();
+    let (reply, log) = crate::test_log::logged_async(projects(
+        &fixture.pages,
+        &fixture.old,
+        fixture.module.clone(),
+    ))
+    .await;
+    assert!(reply.unwrap().projects.is_empty());
+    assert!(answer_line(&log).contains(" projects=0 "), "{log}");
+}
+
 #[tokio::test]
 async fn a_project_id_of_this_module_in_the_old_store_has_no_folder() {
     let (mut fixture, store) = Fixture::with_store();

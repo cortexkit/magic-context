@@ -45,13 +45,38 @@ pub async fn projects(
 ) -> Result<ProjectsReply, Refusal> {
     let feeds = Feeds::fetch(pages).await;
     let old_store_path = old_store_path.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let reply = tokio::task::spawn_blocking(move || {
         find(&feeds, &old_store_path, &module, &|folder| {
             key::with_git(folder, key::GIT_TIMEOUT)
         })
     })
     .await
-    .map_err(scan::internal)?
+    .map_err(scan::internal)??;
+    log_answer(&reply);
+    Ok(reply)
+}
+
+/// The log is the only record of what the app was told, so it needs a line
+/// for every answer, an empty one too. Logs get sent with problem reports,
+/// so the line has counts only: a folder or project key could name a person.
+fn log_answer(reply: &ProjectsReply) {
+    let (mut missing, mut unreachable) = (HashSet::new(), HashSet::new());
+    // Two projects can name the same folder, which counts once.
+    for project in &reply.projects {
+        missing.extend(&project.missing_folders);
+        unreachable.extend(&project.unreachable_folders);
+    }
+    for project in &reply.projects_without_folder {
+        missing.extend(&project.missing_folders);
+        unreachable.extend(&project.unreachable_folders);
+    }
+    tracing::info!(
+        projects = reply.projects.len(),
+        projects_without_folder = reply.projects_without_folder.len(),
+        missing_folders = missing.len(),
+        unreachable_folders = unreachable.len(),
+        "ck-mc: import: listed the old projects with something left to bring over"
+    );
 }
 
 fn find(
