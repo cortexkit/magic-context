@@ -22,7 +22,7 @@ use std::{io, sync::Arc, thread};
 use mc_db::shared_store::{SqliteStore, TableProjection};
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, watch, Notify},
+    sync::{oneshot, watch},
 };
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
         hub_gate::HubGate,
         join_history::EntorhinalJoinHistory,
         join_status::EntorhinalJoinStatus,
-        live::{registry_marker, STOP_WAIT},
+        live::{registry_marker_with, STOP_WAIT},
         move_status::EntorhinalStatus,
         publish::project_may_share,
         seal::Claustrum,
@@ -48,14 +48,14 @@ use login::{NatsLogin, UnavailableLogin};
 use report::Health;
 use runner::{Clock, Live};
 use vault::VaultSeal;
-use wakes::Wakes;
+use wakes::{Marker, Wakes};
 
 pub(crate) struct SharingTask {
     stop: watch::Sender<bool>,
     thread: Option<thread::JoinHandle<()>>,
     stopped: oneshot::Receiver<()>,
     markers: Vec<MarkerTask>,
-    project_marks: Arc<Notify>,
+    project_marks: Marker,
     pub(crate) health: Arc<Health>,
     checkpoint: Arc<Checkpoint>,
 }
@@ -106,8 +106,8 @@ pub(crate) fn start(
         db.clone(),
     ));
     let local = db.replica_wake();
-    let key = Arc::new(Notify::new());
-    let registry = Arc::new(Notify::new());
+    let key = Marker::new();
+    let registry = Marker::new();
     let health = Arc::new(Health::default());
     let (stop, stop_rx) = watch::channel(false);
     let seal = VaultSeal::new(Claustrum::over(consumer.clone()));
@@ -156,15 +156,7 @@ pub(crate) fn start(
         #[cfg(test)]
         trace: Arc::new(runner::Trace::default()),
     };
-    let (done, stopped) = oneshot::channel();
-    let owner = runtime.clone();
-    let thread = thread::Builder::new()
-        .name("mc-sharing".into())
-        .spawn(move || {
-            crate::thread_protection::protect_or_abort("shared memories");
-            let _done = done;
-            owner.block_on(live.run(login, Clock));
-        })?;
+    let (thread, stopped) = spawn_owner(live, login, runtime.clone())?;
     let _runtime = runtime.enter();
     let key_marker = entorhinal_changes::spawn_marker(
         bus.clone(),
@@ -174,7 +166,8 @@ pub(crate) fn start(
         EPOCH_MARKER,
         move || key_wake.notify_one(),
     );
-    let (marker, state, changed) = registry_marker(registry_wake.clone(), gate);
+    let marks = registry_wake.clone();
+    let (marker, state, changed) = registry_marker_with(move || marks.notify_one(), gate);
     let registry_marker = entorhinal_changes::spawn_marker(bus, state, marker, changed);
     Ok(SharingTask {
         stop,
@@ -185,4 +178,22 @@ pub(crate) fn start(
         health,
         checkpoint,
     })
+}
+
+fn spawn_owner(
+    live: Live,
+    login: impl login::LoginSource,
+    runtime: Handle,
+) -> io::Result<(thread::JoinHandle<()>, oneshot::Receiver<()>)> {
+    let (done, stopped) = oneshot::channel();
+    let thread = thread::Builder::new()
+        .name("mc-sharing".into())
+        .spawn(move || {
+            crate::thread_protection::protect_or_abort("shared memories");
+            let _done = done;
+            // SQLite is synchronous. Only this owned OS thread blocks on the
+            // engine; the module runtime continues serving its other tasks.
+            runtime.block_on(live.run(login, Clock));
+        })?;
+    Ok((thread, stopped))
 }

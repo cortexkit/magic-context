@@ -7,6 +7,7 @@ use std::{
 };
 
 use mc_share::store::Unavailable;
+use tokio::sync::watch;
 
 use super::schedule::MAX_DB_PAUSE;
 
@@ -17,9 +18,42 @@ pub(super) struct Checkpoint {
     stopped: Mutex<bool>,
     changed: Condvar,
     waited_ns: AtomicU64,
+    controls: Mutex<Option<Controls>>,
+}
+
+pub(super) struct Controls {
+    pub(super) stop: watch::Receiver<bool>,
+    pub(super) login: Option<watch::Receiver<u64>>,
+    pub(super) registry: watch::Receiver<u64>,
+    pub(super) key: watch::Receiver<u64>,
+}
+
+impl Controls {
+    fn interrupted(&self) -> bool {
+        *self.stop.borrow()
+            || self.stop.has_changed().is_err()
+            || self
+                .login
+                .as_ref()
+                .is_some_and(|login| login.has_changed().unwrap_or(true))
+            || self.registry.has_changed().unwrap_or(true)
+            || self.key.has_changed().unwrap_or(true)
+    }
 }
 
 impl Checkpoint {
+    pub(super) fn controls(&self, controls: Option<Controls>) {
+        *self.controls.lock().unwrap_or_else(PoisonError::into_inner) = controls;
+    }
+
+    fn interrupted(&self) -> bool {
+        self.controls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(Controls::interrupted)
+    }
+
     pub(super) fn stop(&self) {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.changed.notify_one();
@@ -27,6 +61,9 @@ impl Checkpoint {
 
     pub(super) fn after_write(&self, elapsed: Duration) -> Result<(), Unavailable> {
         let mut stop = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.interrupted() {
+            return Err(Unavailable);
+        }
         if !*stop && elapsed >= Duration::from_millis(1) {
             let started = Instant::now();
             stop = self
@@ -37,7 +74,7 @@ impl Checkpoint {
             self.waited_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        if *stop {
+        if *stop || self.interrupted() {
             Err(Unavailable)
         } else {
             Ok(())

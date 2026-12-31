@@ -6,7 +6,7 @@ use tokio::{
     time::{sleep_until, Instant},
 };
 
-use super::schedule::LOCAL_DELAY;
+use super::{checkpoint::Controls, schedule::LOCAL_DELAY};
 use crate::replica::live::stopped;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,10 +23,30 @@ pub(super) enum Wake {
 pub(super) struct Wakes {
     pub(super) stop: watch::Receiver<bool>,
     pub(super) login: Option<watch::Receiver<u64>>,
-    pub(super) registry: Arc<Notify>,
-    pub(super) key: Arc<Notify>,
+    pub(super) registry: Marker,
+    pub(super) key: Marker,
     pub(super) local: Arc<Notify>,
     pub(super) local_due: Option<Instant>,
+}
+
+/// A durable wake permit whose unread state can also be inspected from a
+/// synchronous SQLite checkpoint without consuming the runner's wake.
+#[derive(Clone)]
+pub(super) struct Marker(watch::Sender<u64>, watch::Receiver<u64>);
+
+impl Marker {
+    pub(super) fn new() -> Self {
+        let (send, receive) = watch::channel(0);
+        Self(send, receive)
+    }
+
+    pub(super) fn notify_one(&self) {
+        self.0.send_modify(|turn| *turn = turn.wrapping_add(1));
+    }
+
+    pub(super) async fn notified(&mut self) {
+        let _ = self.1.changed().await;
+    }
 }
 
 /// A closed watch has one last wake: the owner may no longer be able to
@@ -41,6 +61,15 @@ async fn changed(watch: &mut Option<watch::Receiver<u64>>) {
 }
 
 impl Wakes {
+    pub(super) fn checkpoint_controls(&self) -> Controls {
+        Controls {
+            stop: self.stop.clone(),
+            login: self.login.clone(),
+            registry: self.registry.1.clone(),
+            key: self.key.1.clone(),
+        }
+    }
+
     pub(super) async fn control(&mut self) -> Wake {
         tokio::select! {
             biased;

@@ -8,7 +8,7 @@ use tokio::{
 
 use super::{
     schedule::{Backoff, Wait, HOUR, LOCAL_DELAY, MAX_DB_PAUSE},
-    wakes::{Wake, Wakes},
+    wakes::{Marker, Wake, Wakes},
 };
 use crate::replica::live::Refusal;
 
@@ -91,8 +91,8 @@ fn wakes(stop: watch::Receiver<bool>, login: Option<watch::Receiver<u64>>) -> Wa
     Wakes {
         stop,
         login,
-        registry: Arc::new(Notify::new()),
-        key: Arc::new(Notify::new()),
+        registry: Marker::new(),
+        key: Marker::new(),
         local: Arc::new(Notify::new()),
         local_due: None,
     }
@@ -188,5 +188,35 @@ async fn every_kind_of_wait_gives_shutdown_priority() {
         );
         assert_eq!(wake, Wake::Stop);
         assert_eq!(started.elapsed(), millis(1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_checkpoint_leaves_each_control_wake_for_the_runner() {
+    for cause in [Wake::Key, Wake::Registry, Wake::Login, Wake::Stop] {
+        let (stop, stopped) = watch::channel(false);
+        let (login, changes) = watch::channel(0);
+        let mut wakes = wakes(stopped, Some(changes));
+        let checkpoint = super::checkpoint::Checkpoint::default();
+        checkpoint.controls(Some(wakes.checkpoint_controls()));
+        assert!(checkpoint.after_write(Duration::ZERO).is_ok());
+        match cause {
+            Wake::Key => wakes.key.notify_one(),
+            Wake::Registry => wakes.registry.notify_one(),
+            Wake::Login => {
+                login.send_replace(1);
+            }
+            Wake::Stop => {
+                stop.send_replace(true);
+            }
+            _ => unreachable!(),
+        }
+        assert!(checkpoint.after_write(Duration::ZERO).is_err());
+        assert_eq!(
+            wakes
+                .wait(Instant::now() + HOUR, &mut None, false, true)
+                .await,
+            cause
+        );
     }
 }

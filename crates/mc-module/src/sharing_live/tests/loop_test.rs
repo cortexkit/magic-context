@@ -261,8 +261,8 @@ impl LoginSource for FakeLogin {
 struct Node {
     db: Arc<ContextDb>,
     stop: watch::Sender<bool>,
-    key: Arc<Notify>,
-    registry: Arc<Notify>,
+    key: Marker,
+    registry: Marker,
     installed: Arc<Installed>,
     trace: Arc<Trace>,
     vault: Arc<TestVault>,
@@ -798,17 +798,23 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
             observed
         }).unwrap();
 
+        // Inspect committed progress through another WAL connection so the
+        // measurement itself doesn't compete for the chat writer's lock.
+        let progress = rusqlite::Connection::open_with_flags(
+            reader._dir.path().join("context.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
         let before = Wall::now();
-        let receiver = task::spawn_local(replica.run(login(network, "reader"), TestClock::new()));
-        let finished = tokio::time::timeout(seconds(180), async {
-            while !reader.trace.idle.load(SeqCst) { tokio::time::sleep(millis(5)).await; }
-        }).await;
+        let (receiver, stopped) = super::super::spawn_owner(replica, login(network, "reader"), tokio::runtime::Handle::current()).unwrap();
+        while progress.query_row("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap() != ROWS as i64 {
+            tokio::time::sleep(millis(250)).await;
+        }
         let receive = before.elapsed();
         running.store(false, SeqCst);
         let waits = chat.join().unwrap();
         pauses.stop();
         reader.stop.send_replace(true);
-        receiver.await.unwrap();
+        let _ = tokio::time::timeout(seconds(5), stopped).await.unwrap();
+        receiver.join().unwrap();
 
         let longest_chat = waits.iter().copied().max().expect("the chat shared the database during the merge");
         let writes = writes.lock().unwrap();
@@ -816,16 +822,25 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
         let longest_work = writes.iter().map(|sample| sample.work).max().unwrap();
         let longest_commit = writes.iter().map(|sample| sample.commit).max().unwrap();
         eprintln!("{ROWS} rows in {receive:?}; {} chat writes, longest waiting for the shared lock {longest_chat:?}; longest sharing transaction {:?} work + {:?} commit; longest transaction work {longest_work:?}; longest commit {longest_commit:?}", waits.len(), peak.work, peak.commit);
-        assert!(finished.is_ok(), "the receiver did not finish its prepared full file");
         assert_eq!(reader.count("SELECT count(*) FROM memories"), ROWS as i64);
         assert_eq!(reader.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL"), ROWS as i64);
-        assert!(longest_chat <= millis(100) || longest_commit > millis(100), "replication stalled chat writers without a disk-commit outlier");
+        assert!(longest_chat <= millis(100), "the longest chat wait exceeded the 100 ms goal");
         assert!(longest_work <= millis(100), "a sharing transaction used over 100 ms before commit");
     }).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merge() {
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(seconds(10), async {
+            while !done() {
+                tokio::time::sleep(millis(5)).await;
+            }
+        })
+        .await
+        .expect("the test file finishes outside the interrupted receive");
+    }
+
     LocalSet::new()
         .run_until(async {
             let network = Network::new();
@@ -833,7 +848,7 @@ async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merg
             insert_bulk(&writer, 1000);
             let writer_task =
                 task::spawn_local(source.run(login(network.clone(), "writer"), TestClock::new()));
-            until(|| {
+            wait_until(|| {
                 writer.count("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL")
                     == 1000
             })
@@ -841,28 +856,46 @@ async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merg
 
             let (reader, mut replica) = Node::new("reader", vec![1]);
             let db = reader.db.clone();
-            let stop = reader.stop.clone();
-            replica.store = replica.store.with_write_checkpoint(move |_| {
+            let checkpoint = replica.checkpoint.clone();
+            let pace = checkpoint.clone();
+            let (at_commit, committed) = tokio::sync::oneshot::channel();
+            let at_commit = Mutex::new(Some(at_commit));
+            let (release, resume) = std::sync::mpsc::channel();
+            replica.store = replica.store.with_write_checkpoint(move |sample| {
                 let rows: i64 = db.with_connection(|conn| {
                     conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
                         .unwrap()
                 });
-                if rows > 0 {
+                if let Some(at_commit) = (rows > 0)
+                    .then(|| at_commit.lock().unwrap().take())
+                    .flatten()
+                {
                     assert!(rows < 1000, "the interruption is inside the file check");
-                    stop.send_replace(true);
-                    Err(mc_share::store::Unavailable)
-                } else {
-                    Ok(())
+                    at_commit.send(rows).unwrap();
+                    resume
+                        .recv_timeout(seconds(5))
+                        .expect("the module runtime can run while the owner waits");
                 }
+                pace.after_write(sample.work + sample.commit)
             });
-            tokio::time::timeout(
-                seconds(5),
-                replica.run(login(network.clone(), "reader"), TestClock::new()),
+            let (worker, stopped) = super::super::spawn_owner(
+                replica,
+                login(network.clone(), "reader"),
+                tokio::runtime::Handle::current(),
             )
-            .await
-            .expect("the merge reaches a post-commit stop checkpoint");
-            let partial = reader.count("SELECT count(*) FROM memories");
+            .unwrap();
+            let partial = tokio::time::timeout(seconds(5), committed)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(millis(1)).await;
+            checkpoint.stop();
+            reader.stop.send_replace(true);
+            release.send(()).unwrap();
+            let _ = tokio::time::timeout(seconds(5), stopped).await.unwrap();
+            worker.join().unwrap();
             assert!((1..1000).contains(&partial));
+            assert_eq!(reader.count("SELECT count(*) FROM memories"), partial);
 
             let (_stop, stopped) = watch::channel(false);
             let mut wakes = wakes(stopped, None);
@@ -887,7 +920,7 @@ async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merg
             };
             let retry =
                 task::spawn_local(again.run(login(network.clone(), "reader"), TestClock::new()));
-            until(|| reader.count("SELECT count(*) FROM memories") == 1000).await;
+            wait_until(|| reader.count("SELECT count(*) FROM memories") == 1000).await;
             _stop.send_replace(true);
             writer.stop.send_replace(true);
             retry.await.unwrap();

@@ -233,6 +233,11 @@ impl SqliteStore {
 
     fn batch_budget(&self) -> BatchBudget {
         let budget = BatchBudget::start();
+        let budget = if self.write_checkpoint.is_some() {
+            budget.with_time(Duration::from_millis(25))
+        } else {
+            budget
+        };
         #[cfg(test)]
         let budget = budget.with_rows(self.batch_rows.get());
         budget

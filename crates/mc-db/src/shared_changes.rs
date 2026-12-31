@@ -36,6 +36,7 @@ pub(crate) const BATCH_ROWS: usize = 200;
 
 pub(crate) struct BatchBudget {
     start: Instant,
+    time: Duration,
     #[cfg(test)]
     rows: Option<usize>,
 }
@@ -44,9 +45,15 @@ impl BatchBudget {
     pub(crate) fn start() -> Self {
         Self {
             start: Instant::now(),
+            time: Duration::from_millis(40),
             #[cfg(test)]
             rows: None,
         }
+    }
+
+    pub(crate) fn with_time(mut self, time: Duration) -> Self {
+        self.time = time;
+        self
     }
 
     #[cfg(test)]
@@ -62,7 +69,7 @@ impl BatchBudget {
         }
         // Leave time for fact derivation and history, which need to see the
         // whole chunk. Even on a slow disk, let at least one row make progress.
-        rows >= BATCH_ROWS || (rows > 0 && self.start.elapsed() >= Duration::from_millis(40))
+        rows >= BATCH_ROWS || (rows > 0 && self.start.elapsed() >= self.time)
     }
 }
 

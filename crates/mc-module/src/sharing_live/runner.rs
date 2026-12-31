@@ -270,11 +270,28 @@ impl Live {
                     export: &self.export,
                     checkpoint: &self.checkpoint,
                 };
-                let activity = tokio::select! {
+                self.checkpoint
+                    .controls(Some(self.wakes.checkpoint_controls()));
+                let result = tokio::select! {
                     biased;
-                    cause = self.wakes.control() => return End::Wake(cause),
-                    result = engine.step(&mut hub, &mut store, &self.seal, clock) => result,
+                    cause = self.wakes.control() => Err(cause),
+                    result = engine.step(&mut hub, &mut store, &self.seal, clock) => Ok(result),
                 };
+                self.checkpoint.controls(None);
+                let activity = match result {
+                    Err(cause) => return End::Wake(cause),
+                    Ok(activity) => activity,
+                };
+                // A synchronous checkpoint may have interrupted the engine
+                // before the select could see the signal. Handle that wake
+                // before treating the engine's Retry as a failed operation.
+                if let Some(cause) = self.wakes.control().now_or_never() {
+                    return End::Wake(cause);
+                }
+                if self.wakes.key.notified().now_or_never().is_some() {
+                    why = Wake::Key;
+                    continue 'burst;
+                }
                 if self.export.take_refusal() {
                     return End::Wake(Wake::Registry);
                 }

@@ -362,11 +362,18 @@ pub(crate) fn registry_marker(
     wake: Arc<Notify>,
     gate: Arc<HubGate>,
 ) -> (&'static str, Arc<WatchState>, impl Fn()) {
+    registry_marker_with(move || wake.notify_one(), gate)
+}
+
+pub(crate) fn registry_marker_with(
+    wake: impl Fn(),
+    gate: Arc<HubGate>,
+) -> (&'static str, Arc<WatchState>, impl Fn()) {
     let state =
         WatchState::for_marker_revision("memory sharing checks whether its hub is installed");
     (entorhinal_changes::KEY, Arc::new(state), move || {
         gate.registry_changed();
-        wake.notify_one()
+        wake()
     })
 }
 
