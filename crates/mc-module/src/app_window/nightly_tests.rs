@@ -172,3 +172,51 @@ async fn cues_in_a_persons_own_project_follow_the_persons_mural_setting() {
     assert_eq!(outcome, "applied", "{error:?}");
     assert_eq!(cues.iter().flatten().count(), 4, "{cues:?}");
 }
+
+/// A person who switched memory off for a project gets no nightly work there,
+/// also not by hand.
+#[tokio::test]
+async fn a_project_with_memory_off_starts_no_nightly_task_by_hand() {
+    use crate::config::{test_support::rewrite_config, Config, Loader};
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let store = store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let route = crate::personal::tests::route(dir.path(), "memory-off", true, ScopeKind::Head);
+    let project = route.project.clone().unwrap();
+    let state = store::Durable {
+        setup_scope: Some(store::SetupScope {
+            project: Some(project.clone()),
+            workdir: Some(project.root.clone()),
+            agent_id: None,
+        }),
+        chat_scope: route.chat_scope.as_deref().cloned(),
+        ..store::Durable::default()
+    };
+    store.save(&route.session, &state).unwrap();
+    std::fs::create_dir(dir.path().join(".cortexkit")).unwrap();
+    let file = dir.path().join(".cortexkit/magic-context.jsonc");
+    let owner = Owner::new(|method, _| panic!("unexpected call {method}"));
+    let module = Module::new(
+        owner.with_personal_project(&project.id),
+        Config::Files(Loader::with_user_path(dir.path().join("user.jsonc"))),
+        Some(db),
+        Some(store),
+    );
+    let preview = async || {
+        let params = json!({"id":"dreamer_run_now","args":{"task":"classify-memories"},
+            "caller":{"app":"desktop","admission":"operator_app"}});
+        let id = Some(project.id.clone());
+        run_window_command(
+            &module,
+            "commands.preview",
+            params,
+            route.session.clone(),
+            id,
+        )
+        .await
+    };
+    rewrite_config(&file, r#"{"memory":{"enabled":false}}"#, 1);
+    assert!(preview().await.is_err());
+    rewrite_config(&file, "{}", 2);
+    assert!(preview().await.unwrap()["effect"].is_string());
+}
