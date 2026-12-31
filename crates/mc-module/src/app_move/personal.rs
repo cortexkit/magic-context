@@ -104,6 +104,30 @@ fn mismatch(message: impl Into<String>) -> Refusal {
     Refusal::new("list_mismatch", message, None)
 }
 
+/// A refusal that ends by itself, so the same call is worth another try.
+/// `personal_chat_unavailable` belongs here: the runner says it about one
+/// chat, but the reason is mostly another part that hasn't started yet.
+pub(super) fn passes(code: &str) -> bool {
+    matches!(
+        code,
+        "busy" | "not_ready" | "service_unavailable" | "transient" | "personal_chat_unavailable"
+    )
+}
+
+/// A refusal that says that the app itself can't be moved yet, whichever chat
+/// the call was about.
+pub(super) fn whole_app(code: &str) -> bool {
+    matches!(
+        code,
+        "personal_chats_off"
+            | "personal_store_unavailable"
+            | "personal_app_unsupported"
+            | "personal_plugin_unavailable"
+            | "unknown_method"
+            | "unknown_op"
+    )
+}
+
 fn runner_code(error: &ClientError) -> &str {
     match (error.refusal_message.as_deref(), error.code.as_deref()) {
         (Some(_), Some(code)) | (_, Some(code @ ("busy" | "not_ready"))) => code,
@@ -199,15 +223,12 @@ pub(super) async fn read(
             .and_then(|d| d.get("cause"))
             .and_then(Value::as_str);
         match code {
-            Some(
-                code @ ("busy"
-                | "not_ready"
-                | "service_unavailable"
-                | "source_changed"
-                | "already_open"
-                | "not_in_app"
-                | "unsupported"),
-            ) => Refusal::new(code, error.message, None),
+            Some(code) if passes(code) || whole_app(code) => {
+                Refusal::new(code, error.message, None)
+            }
+            Some(code @ ("source_changed" | "already_open" | "not_in_app" | "unsupported")) => {
+                Refusal::new(code, error.message, None)
+            }
             _ => error,
         }
     })?;

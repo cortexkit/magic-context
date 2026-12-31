@@ -78,6 +78,12 @@ impl From<CallError> for Refusal {
     fn from(error: CallError) -> Self {
         match error {
             CallError::Malformed(error) => super::internal(error),
+            // Its own words name a method, which tells a person nothing.
+            CallError::Refused(error) if error.code == "unknown_method" => Refusal::new(
+                "part_too_old",
+                "Fonsos and Projects is too old for this move. Run `ck upgrade`, then try again.",
+                Some(json!({"part": "entorhinal"})),
+            ),
             CallError::Refused(error) => Refusal::new(&error.code, &error.message, error.detail),
             CallError::Unavailable => Refusal::new(
                 "not_ready",

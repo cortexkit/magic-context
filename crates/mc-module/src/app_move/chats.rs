@@ -602,7 +602,9 @@ async fn leave(
     error: Refusal,
 ) -> Result<(), Refusal> {
     let (mut reason, detail) = match error.code.as_str() {
-        "busy" | "not_ready" | "service_unavailable" | "internal" => return Err(error),
+        "internal" => return Err(error),
+        // No chat stays behind for these. The next try goes on with this one.
+        code if personal::passes(code) || personal::whole_app(code) => return Err(error),
         "already_open" => ("already_open", None),
         "not_in_app" => ("not_in_app", None),
         "other_app" => ("other_app", None),

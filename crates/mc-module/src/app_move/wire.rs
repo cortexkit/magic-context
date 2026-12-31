@@ -152,6 +152,13 @@ impl From<Refusal> for Problem {
 pub(super) struct Progress {
     pub done: u64,
     pub total: u64,
+    /// Chats that couldn't be moved. `done` counts them too.
+    #[serde(default, skip_serializing_if = "none_left")]
+    pub left: u64,
+}
+
+fn none_left(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

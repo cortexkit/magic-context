@@ -62,6 +62,23 @@ impl Exchange {
     }
 }
 
+#[tokio::test]
+async fn app_move_names_the_projects_service_when_it_is_too_old() {
+    let refused = || {
+        Some(Err(EntorhinalRefusal {
+            code: "unknown_method".into(),
+            message: "unknown method project.ensure_unmanaged".into(),
+            detail: None,
+        }))
+    };
+    let error = unmanaged::ensure("/work/garden", |_| async { refused() })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "part_too_old");
+    assert!(error.message.contains("ck upgrade"), "{}", error.message);
+    assert_eq!(error.detail, Some(json!({"part": "entorhinal"})));
+}
+
 #[test]
 fn app_move_entorhinal_recordings_match_the_published_checksums() {
     use sha2::{Digest, Sha256};

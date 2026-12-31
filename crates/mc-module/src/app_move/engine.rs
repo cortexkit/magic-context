@@ -538,10 +538,8 @@ async fn retry<T, F: Future<Output = Result<T, Refusal>>>(
     loop {
         match work().await {
             Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "busy" | "not_ready" | "service_unavailable"
-                ) && tokio::time::Instant::now() < deadline =>
+                if super::personal::passes(&error.code)
+                    && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(
                     pause.min(deadline.saturating_duration_since(tokio::time::Instant::now())),

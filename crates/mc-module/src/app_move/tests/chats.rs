@@ -714,6 +714,8 @@ async fn a_refusal_leaves_only_its_chat_and_transient_failures_are_retried() {
     for source in expected.iter().map(|(source, _, _)| *source).chain([
         "busy",
         "not_ready",
+        "transient",
+        "personal_chat_unavailable",
         "absent_service",
         "good",
     ]) {
@@ -747,7 +749,7 @@ async fn a_refusal_leaves_only_its_chat_and_transient_failures_are_retried() {
                     error.detail = Some(json!({"code":"unproven_version"}));
                     return Err(error);
                 }
-                "busy" | "not_ready" if *count == 1 => {
+                "busy" | "not_ready" | "transient" | "personal_chat_unavailable" if *count == 1 => {
                     return Err(ClientError::refused(source, "Synthetic transient refusal"))
                 }
                 "absent_service" if *count == 1 => {
@@ -775,8 +777,9 @@ async fn a_refusal_leaves_only_its_chat_and_transient_failures_are_retried() {
     let result = run(&engine).await;
     assert_eq!(result["state"], "ready", "{result}");
     for kind in ["chat", "summary", "note"] {
-        assert_eq!(tally(&result, kind), (9, 4, 5));
+        assert_eq!(tally(&result, kind), (11, 6, 5));
     }
+    assert_eq!(result["chats"], json!({"done": 11, "total": 11, "left": 3}));
     let report = ask(&engine, "report").await;
     for (source, reason, detail) in expected {
         let name = format!("Chat {source}");
@@ -793,7 +796,53 @@ async fn a_refusal_leaves_only_its_chat_and_transient_failures_are_retried() {
     assert_eq!(calls["source_changed"], 3);
     assert_eq!(calls["busy"], 2);
     assert_eq!(calls["not_ready"], 2);
+    assert_eq!(calls["transient"], 2);
+    assert_eq!(calls["personal_chat_unavailable"], 2);
     assert_eq!(calls["absent_service"], 2);
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_whole_app_stops_the_move_and_leaves_no_chat_behind() {
+    for code in [
+        "personal_chats_off",
+        "personal_store_unavailable",
+        "personal_app_unsupported",
+        "personal_plugin_unavailable",
+        "unknown_method",
+        "unknown_op",
+    ] {
+        let f = Fixture::new();
+        let old = f.legacy();
+        let folder = f.folder("two-chats");
+        for source in ["first", "second"] {
+            f.bind(&old, "opencode2", source, &folder, &directory_key(&folder));
+            summary(&old, "opencode2", source, 1, (1, "m1"), (1, "m1"), "Kept");
+        }
+        drop(old);
+        let refusing = Arc::new(AtomicBool::new(true));
+        let off = refusing.clone();
+        responder(&f, move |lists, method, params| {
+            if off.load(Ordering::SeqCst) {
+                return Err(ClientError::refused(code, "Synthetic refusal"));
+            }
+            lists.answer(method, params, |_, _| {
+                (folder.to_string_lossy().into(), numbered(3))
+            })
+        });
+        let engine = f.engine();
+        start(&engine).await;
+        let stopped = run(&engine).await;
+        assert_eq!(stopped["state"], "failed", "{stopped}");
+        assert_eq!(stopped["problem"]["code"], code);
+        assert_eq!(stopped["chats"], json!({"done": 0, "total": 2}));
+
+        refusing.store(false, Ordering::SeqCst);
+        start(&engine).await;
+        let ready = run(&engine).await;
+        assert_eq!(ready["state"], "ready", "{ready}");
+        assert_eq!(tally(&ready, "chat"), (2, 2, 0));
+        assert_eq!(ready["chats"], json!({"done": 2, "total": 2}));
+    }
 }
 
 #[tokio::test]

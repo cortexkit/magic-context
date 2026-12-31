@@ -159,13 +159,14 @@ pub(super) fn status(conn: &Connection, id: &str) -> Result<Status, Refusal> {
                     count(*) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible') AND state IN ('done','left')),
                     count(*) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible')),
                     coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible') AND state IN ('done','left')), 0),
-                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible')), 0)
+                    coalesce(sum(json_extract(counts,'$.messages')) FILTER (WHERE kind='chat' AND json_extract(counts,'$.eligible')), 0),
+                    count(*) FILTER (WHERE kind='chat' AND state='left' AND reason='cannot_read')
                FROM app_move_units WHERE move_id=?1",
             [id],
             |row| Ok((
-                Some(Progress { done: row.get::<_, i64>(0)? as u64, total: row.get::<_, i64>(1)? as u64 }),
-                Some(Progress { done: row.get::<_, i64>(2)? as u64, total: row.get::<_, i64>(3)? as u64 }),
-                Some(Progress { done: row.get::<_, i64>(4)? as u64, total: row.get::<_, i64>(5)? as u64 }),
+                Some(Progress { done: row.get::<_, i64>(0)? as u64, total: row.get::<_, i64>(1)? as u64, left: 0 }),
+                Some(Progress { done: row.get::<_, i64>(2)? as u64, total: row.get::<_, i64>(3)? as u64, left: row.get::<_, i64>(6)? as u64 }),
+                Some(Progress { done: row.get::<_, i64>(4)? as u64, total: row.get::<_, i64>(5)? as u64, left: 0 }),
             )),
         ).map_err(super::database)?
     } else {
