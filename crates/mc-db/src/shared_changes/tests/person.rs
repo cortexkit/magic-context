@@ -3,6 +3,45 @@ use crate::memory_writes::person::{edit, entry, set_status, undo, Edit, OwnerRef
 use super::*;
 
 #[test]
+fn restoring_a_memory_first_seen_archived_gives_back_its_permanent_status() {
+    let owner = OwnerRef {
+        level: "project".into(),
+        owner_id: "p".into(),
+    };
+    let author = Computer::new("author");
+    author.memory("rule", "A permanent rule.");
+    author.sql("UPDATE memories SET status = 'permanent'");
+    let permanent = author.winner("rule");
+    let change_status = |computer: &Computer, status| {
+        computer.db.with_connection(|conn| {
+            let target = conn
+                .query_row("SELECT id, revision FROM memories", [], |row| {
+                    Ok(Target {
+                        id: row.get(0)?,
+                        revision: row.get(1)?,
+                    })
+                })
+                .unwrap();
+            set_status(conn, &owner, &[target], status).unwrap();
+        });
+    };
+    change_status(&author, Status::Archive);
+    let archived = author.winner("rule");
+    assert_eq!(fields(&archived)["status_before_archive"], "permanent");
+
+    let mut existing_peer = Computer::new("existing-peer");
+    existing_peer.merge([permanent]);
+    existing_peer.merge([archived.clone()]);
+    change_status(&existing_peer, Status::Restore);
+    assert_eq!(fields(&existing_peer.winner("rule"))["status"], "permanent");
+
+    let mut new_peer = Computer::new("new-peer");
+    new_peer.merge([archived]);
+    change_status(&new_peer, Status::Restore);
+    assert_eq!(fields(&new_peer.winner("rule"))["status"], "permanent");
+}
+
+#[test]
 fn a_persons_undo_of_an_edit_or_archive_projects_one_history_entry_per_winner() {
     let owner = OwnerRef {
         level: "project".into(),

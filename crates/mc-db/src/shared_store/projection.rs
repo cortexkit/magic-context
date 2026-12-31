@@ -38,7 +38,8 @@ struct Batch {
 struct History {
     local: i64,
     key: String,
-    before: Value,
+    /// None for a memory that arrives archived, never seen live here.
+    before: Option<Value>,
     status_before_archive: Option<String>,
 }
 
@@ -111,6 +112,10 @@ impl Batch {
         ]
         .into_iter()
         .any(changed);
+        let status_before_archive = fields
+            .get("status_before_archive")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let local = if let Some(local) = existing {
             self.owner(tx, table, local)?;
             if memory {
@@ -120,11 +125,8 @@ impl Batch {
                         self.history.push(History {
                             local,
                             key: rank_key(version),
-                            before,
-                            status_before_archive: fields
-                                .get("status_before_archive")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            before: Some(before),
+                            status_before_archive: status_before_archive.clone(),
                         });
                     }
                 }
@@ -197,6 +199,17 @@ impl Batch {
             self.facts.extend(fact_of(tx, local)?);
             if existing.is_none() {
                 self.inserted_targets.push((global.to_owned(), local));
+                if fields.get("status").and_then(Value::as_str) == Some("archived")
+                    && status_before_archive.is_some()
+                {
+                    // Restoring it here has to find the status it had.
+                    self.history.push(History {
+                        local,
+                        key: rank_key(version),
+                        before: None,
+                        status_before_archive,
+                    });
+                }
             }
         }
         self.owner(tx, table, local)
@@ -429,10 +442,11 @@ impl History {
         let Some(after) = memory_writes::history_snapshot(tx, self.local)? else {
             return Ok(());
         };
-        if !["content", "status", "importance"]
-            .iter()
-            .any(|key| self.before[*key] != after[*key])
-        {
+        if self.before.as_ref().is_some_and(|before| {
+            ["content", "status", "importance"]
+                .iter()
+                .all(|key| before[*key] == after[*key])
+        }) {
             return Ok(());
         }
         record_replacement(
@@ -440,9 +454,13 @@ impl History {
             Replacement {
                 local: self.local,
                 key: &self.key,
-                before: Some(&self.before),
+                before: self.before.as_ref(),
                 after: Some(&after),
-                previous_text: self.before["content"].as_str().unwrap_or_default(),
+                previous_text: self
+                    .before
+                    .as_ref()
+                    .and_then(|before| before["content"].as_str())
+                    .unwrap_or_default(),
                 status_before_archive: self.status_before_archive.as_deref(),
                 reason: "superseded by a change from another computer",
                 evidence: json!({}),

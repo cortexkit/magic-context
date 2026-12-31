@@ -103,9 +103,14 @@ fn an_archive_carries_its_prior_permanent_status_into_history_and_the_next_body(
 
     let mut first_seen_archived = Computer::new("first-seen-archived");
     first_seen_archived.merge([archived]);
+    // Nothing was replaced here, but Restore looks for the earlier status in
+    // history. The one entry says so, and that it has no row before it.
     assert_eq!(
-        first_seen_archived.value::<i64>("SELECT count(*) FROM memory_history"),
-        0
+        first_seen_archived.value::<String>(
+            "SELECT group_concat(COALESCE(json_extract(before_json, '$.snapshot.status'), 'none')
+                 || ' ' || json_extract(after_json, '$.statusBeforeArchive')) FROM memory_history"
+        ),
+        "none permanent"
     );
     first_seen_archived.night("UPDATE memories SET importance = 55", 7);
     let newer = first_seen_archived.winner("m");
