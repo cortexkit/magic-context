@@ -496,11 +496,11 @@ impl Handler {
                 crate::app_read::object(&params, &[])?;
                 let management = self.module.managed_as(&key, route.folder.as_deref());
                 if management == Management::Nothing {
-                    return Ok(super::status::switched_off());
+                    return Ok(crate::app_read::status::switched_off());
                 }
                 let mut status = self.module.app_read().chat_status(key).await?;
                 if management == Management::HeadOnly {
-                    super::status::host_compacts(&mut status);
+                    crate::app_read::status::host_compacts(&mut status);
                 }
                 let personal = self
                     .module

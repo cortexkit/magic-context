@@ -194,7 +194,7 @@ impl Replica {
 
 /// A chat for which Magic Context is switched off. Numbers from before would
 /// look as if it still looked after the chat.
-pub(super) fn switched_off() -> Value {
+pub(crate) fn switched_off() -> Value {
     json!({
         "schema": 1,
         "as_of_ms": summarizer::status_now(),
@@ -213,7 +213,7 @@ pub(super) fn switched_off() -> Value {
 /// A chat that gets memories, project documents and the profile, while its
 /// app shortens it: it has no summaries, no threshold, and nothing queued
 /// with `ctx_reduce`.
-pub(super) fn host_compacts(status: &mut Value) {
+pub(crate) fn host_compacts(status: &mut Value) {
     status["manages"] = json!("head");
     status["summaries"] = Value::Null;
     status["queue"] = Value::Null;
