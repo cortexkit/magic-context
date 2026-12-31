@@ -163,7 +163,7 @@ async fn quiet_operation_stores_match_base() {
     } else {
         assert_eq!(
             actual,
-            include_str!("../../testdata/harness-change-move-126/quiet-operations.sha256")
+            include_str!("../../testdata/harness-change-move-127/quiet-operations.sha256")
         );
     }
     eprint!("{actual}");
