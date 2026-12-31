@@ -9,7 +9,7 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::context_db::ContextDb;
 
-use super::{busy, DbRetry, FirstRun, Health, Management, GRACE, INTERVAL};
+use super::{busy, DbRetry, FirstRun, Health, Management, GRACE, INTERVAL, RETENTION};
 use crate::replica::{
     apply::UNREAD,
     format_floor,
@@ -344,7 +344,13 @@ impl Legacy {
             replica.reset_rereads();
             return false;
         }
-        match begin(&replica.db, old) {
+        // The old stream is deleted this long after its seal at the earliest.
+        // Without it, a younger edit is still newer than all it settled.
+        let stamped_from = match self.tail {
+            Some(Tail::Present(_)) => 0,
+            _ => now.saturating_sub(RETENTION),
+        };
+        match begin(&replica.db, old, stamped_from) {
             Ok(()) => {
                 self.db_retry.recovered(health);
                 tracing::info!(last_seq = old.last_seq, gap = old.gap,
@@ -388,9 +394,9 @@ enum BeginError {
     Database(rusqlite::Error),
 }
 
-fn begin(db: &ContextDb, old: OldStream) -> Result<(), BeginError> {
+fn begin(db: &ContextDb, old: OldStream, stamped_from: i64) -> Result<(), BeginError> {
     format_floor::raise(&db.path).map_err(BeginError::Floor)?;
-    db_change::begin(db, old).map_err(BeginError::Database)
+    db_change::begin_from(db, old, stamped_from).map_err(BeginError::Database)
 }
 
 fn read_seen(conn: &mut rusqlite::Connection) -> rusqlite::Result<Option<Seen>> {
@@ -594,7 +600,7 @@ mod tests {
                 last_seq: tail,
                 gap: false,
             };
-            begin(&computer.db, old).unwrap();
+            begin(&computer.db, old, 0).unwrap();
             let reopened = ContextDb::open(&computer.db.path).unwrap();
             while !db_change::convert_with_policy(&reopened, 10, Some(&|_, _| Ok(true)))
                 .unwrap()
@@ -687,7 +693,7 @@ mod tests {
                 last_seq: tail,
                 gap: false,
             };
-            begin(&computer.db, old).unwrap();
+            begin(&computer.db, old, 0).unwrap();
             while !db_change::convert_with_policy(&computer.db, 10, Some(&|_, _| Ok(true)))
                 .unwrap()
                 .finished
@@ -899,13 +905,13 @@ mod tests {
             gap: true,
         };
         std::fs::write(&floor, b"{}").unwrap();
-        assert!(matches!(begin(&db, old), Err(BeginError::Floor(_))));
+        assert!(matches!(begin(&db, old, 0), Err(BeginError::Floor(_))));
         assert_eq!(
             db.with_connection(|conn| db_change::stage(conn)).unwrap(),
             db_change::Stage::Legacy
         );
         std::fs::remove_file(&floor).unwrap();
-        begin(&db, old).unwrap();
+        begin(&db, old, 0).unwrap();
         drop(db);
         let db = ContextDb::open(&path).unwrap();
         assert_eq!(

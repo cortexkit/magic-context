@@ -136,3 +136,110 @@ fn an_agents_edit_on_top_of_the_persons_keeps_both_stamps() {
         (EARLIER as u64, LATER as u64)
     );
 }
+
+/// Bring a store over that has not read the old stream to its end.
+fn moved_from(f: Fixture, stamped_from: i64) -> (Fixture, Version) {
+    let old = OldStream {
+        last_seq: 17,
+        gap: true,
+    };
+    begin_from(&f.db, old, stamped_from).unwrap();
+    f.complete();
+    let version = f.version("old.rule");
+    (f, version)
+}
+
+/// The person changed this memory twice after the waiting edit, and the old
+/// stream settled both. Settled edits carry no time, only their count.
+fn settled_twice_since() -> Fixture {
+    let f = settled_before("The rule of last week.");
+    f.sql(
+        "INSERT INTO replica_applying VALUES (1);
+         UPDATE memories SET revision = 4 << 16;
+         DELETE FROM replica_applying;
+         UPDATE replica_ids SET revision = 4 << 16, seq = 16;",
+    );
+    f
+}
+
+#[test]
+fn an_edit_waiting_in_an_old_backup_loses_to_what_was_settled_since() {
+    for person in [true, false] {
+        let restored = settled_before("The old rule.");
+        queued_edit(&restored, "The rule of last spring.", person, LATER);
+        assert_eq!(
+            agreed(moved_from(restored, i64::MAX), moved(settled_twice_since())),
+            "The rule of last week."
+        );
+    }
+}
+
+#[test]
+fn an_edit_waiting_in_an_old_backup_still_beats_what_it_was_built_on() {
+    let restored = settled_before("The old rule.");
+    queued_edit(&restored, "An edit nobody else has.", true, EARLIER);
+    assert_eq!(
+        agreed(
+            moved_from(restored, i64::MAX),
+            moved(settled_before("The old rule."))
+        ),
+        "An edit nobody else has."
+    );
+}
+
+#[test]
+fn without_the_old_stream_only_edits_younger_than_it_take_a_stamp() {
+    let shown = |at| {
+        let late = settled_before("The old rule.");
+        queued_edit(&late, "Written while away.", true, at);
+        agreed(moved_from(late, LATER), moved(settled_twice_since()))
+    };
+    assert_eq!(shown(LATER), "Written while away.");
+    assert_eq!(shown(LATER - 1), "The rule of last week.");
+
+    // The agent's younger edit takes its stamp although the person's older
+    // edit under it doesn't.
+    let late = settled_before("The old rule.");
+    queued_edit(&late, "The rule of the person.", true, EARLIER);
+    late.sql("UPDATE replica_outbox SET state = 'sending', frozen = '{}'");
+    late.sql(&format!(
+        "UPDATE memories SET importance = 40;
+         UPDATE replica_outbox SET created_at = {LATER} WHERE frozen IS NULL;"
+    ));
+    let (_late, version) = moved_from(late, LATER);
+    assert_eq!(version.rank().person.packed(), 2);
+    assert_eq!(version.rank().agent.millis(), LATER as u64);
+}
+
+/// A backup from before the move is brought back after it, so the same
+/// waiting edit is converted a second time.
+#[test]
+fn converting_the_same_waiting_edit_again_does_not_undo_what_was_built_on_it() {
+    for round in 0..8 {
+        let waiting = || {
+            let f = settled_before("The old rule.");
+            queued_edit(&f, "The rule as the person left it.", true, EARLIER);
+            f
+        };
+        let (fleet, first) = moved(waiting());
+        let (_restored, again) = moved_from(waiting(), i64::MAX);
+        let Content::Body { fields } = first.content() else {
+            panic!("expected a body");
+        };
+        let mut fields = fields.clone();
+        fields.insert("importance".into(), 99.into());
+        let entropy = Entropy {
+            actor: round,
+            last: round,
+            tie: round,
+        };
+        let later = first
+            .rank()
+            .advance(mc_share::Change::Agent, LATER, entropy)
+            .and_then(|rank| first.edit_body(rank, fields))
+            .unwrap();
+        shown_after(&fleet, later);
+        shown_after(&fleet, again);
+        assert_eq!(fleet.value::<i64>("SELECT importance FROM memories"), 99);
+    }
+}

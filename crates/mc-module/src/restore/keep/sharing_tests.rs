@@ -361,6 +361,38 @@ fn kept_notes_leave_the_visible_edit_or_delete_in_place_until_settled() {
 }
 
 #[test]
+fn an_edit_that_waited_in_an_older_backup_takes_no_stamp_in_the_restore() {
+    for backup in [Stage::Legacy, Stage::Converting] {
+        let f = Fixture::new();
+        let placed = db(&f.backup);
+        memory(
+            &placed,
+            1,
+            ("global", "global"),
+            "An edit from the backup",
+            2,
+        );
+        placed.execute_batch("UPDATE memories SET global_id = 'waited' WHERE id = 1;
+            INSERT INTO replica_ids(global_id, kind, local_id, revision, seq) VALUES ('waited', 'memory', 1, 65539, 3);
+            DELETE FROM replica_outbox;
+            INSERT INTO replica_outbox(kind, local_id, global_id, revision, base_revision, change, created_at, actor)
+                VALUES ('memory', 1, 'waited', 131072, 65539, 'update', 1790000000000, 'ck-mc');").unwrap();
+        drop(placed);
+        set_stage(&f.backup, backup);
+        set_stage(&f.undo, DONE);
+        let (restored, _) = f.finish();
+        let versions = mc_db::shared_changes::test_support::shared_versions(&restored);
+        let waited = versions
+            .iter()
+            .find(|version| version.id() == "waited")
+            .unwrap();
+        // The person's second change: a count, as for settled edits.
+        assert_eq!(waited.rank().person.packed(), 2, "{backup:?}");
+        assert_eq!(waited.rank().agent.packed(), 0, "{backup:?}");
+    }
+}
+
+#[test]
 fn restore_resumes_after_each_backup_conversion_commit() {
     use std::cell::Cell;
 

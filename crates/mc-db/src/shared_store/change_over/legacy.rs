@@ -3,7 +3,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 
 use crate::{context_migrations::replica_schema, replica_writer};
 
-use super::entropy;
+use super::{entropy, Order};
 
 pub(super) struct Remembered {
     pub(super) id: String,
@@ -108,6 +108,7 @@ pub(super) fn old_rank(revision: i64, seq: u64, tie: u64) -> Rank {
     }
 }
 
+#[derive(PartialEq)]
 struct Own {
     revision: i64,
     base: i64,
@@ -173,7 +174,10 @@ fn waiting(
 pub(super) fn rank(
     conn: &Connection,
     row: &Remembered,
-    next_seq: u64,
+    Order {
+        next_seq,
+        stamped_from,
+    }: Order,
     tie: u64,
 ) -> rusqlite::Result<(Rank, bool)> {
     let revision = row.revision.unwrap_or(0);
@@ -208,15 +212,18 @@ pub(super) fn rank(
             let agent = waiting
                 .iter()
                 .find(|own| !own.by_person() && own.actor != "dreamer");
-            if person.is_none() && agent.is_none() {
-                old_rank(newest.revision, next_seq, random.tie >> 1)
+            let known_newer = |own: &&Own| own.at >= stamped_from;
+            let stamped = (person.filter(known_newer), agent.filter(known_newer));
+            let base = if stamped != (None, None) && stamped == (person, agent) {
+                settled
             } else {
-                Rank {
-                    person: raised(settled.person, person, random.actor)?,
-                    agent: raised(settled.agent, agent, random.last)?,
-                    tie: random.tie >> 1,
-                    ..settled
-                }
+                old_rank(newest.revision, next_seq, 0)
+            };
+            Rank {
+                person: raised(base.person, stamped.0, random.actor)?,
+                agent: raised(base.agent, stamped.1, random.last)?,
+                tie: random.tie >> 1,
+                ..base
             }
         }
         None if row.unsettled_identity() => {
@@ -228,12 +235,12 @@ pub(super) fn rank(
             };
             let local_row = conn.prepare_cached(&format!(
                 "SELECT revision, created_at, {is_person} FROM {} WHERE id = ?1 AND global_id = ?2", table.name,
-            ))?.query_row(params![local, row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?))).optional()?;
+            ))?.query_row(params![local, row.id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))).optional()?;
             let Some((revision, at, person)) = local_row else {
                 return Ok((settled, false));
             };
             let random = entropy(conn)?;
-            if person {
+            if person && at >= stamped_from {
                 Rank {
                     person: stamp(Stamp::default(), at, random.actor)?,
                     tie: random.tie >> 1,

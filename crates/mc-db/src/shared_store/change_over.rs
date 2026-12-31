@@ -99,7 +99,18 @@ thread_local! {
 /// The caller must finish reading the sealed legacy stream, including queued
 /// rereads. If a decryption key never arrives, it waits the full grace period
 /// before calling this function and reports the missing messages as a gap.
+/// Having read that stream, every edit still waiting is newer than what the
+/// stream settled, so it takes a stamp of its own time.
 pub fn begin(db: &ContextDb, old: OldStream) -> rusqlite::Result<()> {
+    begin_from(db, old, 0)
+}
+
+/// Begin where the old stream could not be read to its end. A waiting edit
+/// can then be older than an edit the stream settled, which carries no time.
+/// Only edits made at or after `stamped_from` (Unix milliseconds) are known
+/// to be newer and take a stamp. The others keep the order of their
+/// revisions; `i64::MAX` leaves every one of them there.
+pub fn begin_from(db: &ContextDb, old: OldStream, stamped_from: i64) -> rusqlite::Result<()> {
     write(db, |tx| {
         if started(tx)? {
             return Ok(());
@@ -135,8 +146,33 @@ pub fn begin(db: &ContextDb, old: OldStream) -> rusqlite::Result<()> {
                  lower(hex(randomblob(16))), NULL, NULL",
             params![old.last_seq as i64, old.gap],
         )?;
-        Ok(())
+        save_stamped_from(tx, stamped_from)
     })
+}
+
+/// Finish a conversion found in a backup by the order of the revisions. The
+/// waiting edits may have been converted once before, after the backup was
+/// made: a second stamp would beat everything built on the first.
+pub fn stamp_none(db: &ContextDb) -> rusqlite::Result<()> {
+    write(db, |tx| save_stamped_from(tx, i64::MAX))
+}
+
+const STAMPED_FROM: &str = "shared_memories_stamped_from";
+
+fn save_stamped_from(tx: &Connection, from: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![STAMPED_FROM, from.to_string()],
+    )?;
+    Ok(())
+}
+
+fn stamped_from(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.prepare_cached("SELECT CAST(value AS INTEGER) FROM context_store_meta WHERE key = ?1")?
+        .query_row([STAMPED_FROM], |row| row.get(0))
+        .optional()
+        .map(Option::unwrap_or_default)
 }
 
 /// Report whether a store switched capture, even during legacy schema setup.
@@ -209,6 +245,10 @@ pub fn convert_with_policy(
 
         let rows = legacy::page(tx, after.as_deref(), end.as_deref(), limit)?;
         let (_, initial) = records::state_and_change(tx)?;
+        let order = Order {
+            next_seq,
+            stamped_from: stamped_from(tx)?,
+        };
         let mut counter = initial;
         let mut last = None;
         for row in &rows {
@@ -219,7 +259,7 @@ pub fn convert_with_policy(
                         "ck-mc: shared memories: converting a row found by the coverage check"
                     );
                 }
-                counter = convert_row(tx, row, next_seq, counter, fleet, None)?;
+                counter = convert_row(tx, row, order, counter, fleet, None)?;
             }
             last = Some(&row.id);
             if Instant::now() >= deadline {
@@ -356,6 +396,10 @@ pub fn finish(db: &ContextDb) -> rusqlite::Result<Option<OldStream>> {
             return Ok(None);
         }
         tx.execute("UPDATE shared_change_over SET stage = 'done'", [])?;
+        tx.execute(
+            "DELETE FROM context_store_meta WHERE key = ?1",
+            [STAMPED_FROM],
+        )?;
         Ok(Some(old))
     })
 }
@@ -408,7 +452,17 @@ pub(super) fn convert_kept(
         )?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let row = legacy::Remembered::kept(id.to_owned(), kind, local, deleted);
-    let counter = convert_row(tx, &row, next_seq, initial, None, Some(undo))?;
+    let order = Order {
+        next_seq,
+        // A store stopped while it changes over has read the old stream. One
+        // that hasn't begun can hold edits older than what that stream settled
+        // since, and one that is done keeps an outbox nobody waits for.
+        stamped_from: match started(undo)?.then(|| stage(undo)).transpose()? {
+            Some(Stage::Converting) => stamped_from(undo)?,
+            _ => i64::MAX,
+        },
+    };
+    let counter = convert_row(tx, &row, order, initial, None, Some(undo))?;
     if counter != initial {
         records::save_change(tx, counter)?;
     }
@@ -422,10 +476,19 @@ fn digest(content: &Content) -> rusqlite::Result<u64> {
     Ok(u64::from_be_bytes(hash[..8].try_into().expect("eight digest bytes")) >> 1)
 }
 
+/// How a waiting edit compares with what the old stream settled.
+#[derive(Clone, Copy)]
+struct Order {
+    /// Follows every message of the old stream, or zero when its end is unknown.
+    next_seq: u64,
+    /// Edits from this time on (Unix milliseconds) take a stamp of their own.
+    stamped_from: i64,
+}
+
 fn convert_row(
     tx: &Transaction<'_>,
     row: &legacy::Remembered,
-    next_seq: u64,
+    order: Order,
     counter: u64,
     fleet: Option<&ProjectEligibility>,
     undo: Option<&Connection>,
@@ -488,8 +551,8 @@ fn convert_row(
             0
         };
         let ranked = evidence
-            .filter(|_| next_seq != 0)
-            .map(|old| legacy::rank(source, old, next_seq, tie))
+            .filter(|_| order.next_seq != 0)
+            .map(|old| legacy::rank(source, old, order, tie))
             .transpose();
         let rank = if undo.is_some() {
             // A damaged or absent undo record cannot certify the deciding

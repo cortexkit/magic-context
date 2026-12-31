@@ -27,16 +27,19 @@ pub(super) fn prepare_backup(
             crate::replica::format_floor::raise(&db.path)?;
             reached(Boundary::Sharing);
             check_stop()?;
-            change_over::begin(
+            // Nothing reads the old stream first: an edit that waited in the
+            // backup can be older than what was settled or built on it since.
+            change_over::begin_from(
                 db,
                 OldStream {
                     last_seq,
                     gap: true,
                 },
+                i64::MAX,
             )?;
             reached(Boundary::Sharing);
         }
-        Stage::Converting => {}
+        Stage::Converting => change_over::stamp_none(db)?,
     }
     loop {
         check_stop()?;
