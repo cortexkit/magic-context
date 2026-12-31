@@ -141,12 +141,9 @@ pub fn begin(db: &ContextDb, old: OldStream) -> rusqlite::Result<()> {
 
 /// Report whether a store switched capture, even during legacy schema setup.
 pub fn started(conn: &Connection) -> rusqlite::Result<bool> {
-    let has_cursor = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'shared_change_over')",
-        )?
-        .query_row([], |row| row.get::<_, bool>(0))?;
-    if !has_cursor {
+    // Every write asks this. SQLite answers it from the schema it holds in
+    // memory, while a query of `sqlite_schema` reads the whole schema's pages.
+    if !conn.table_exists(Some("main"), "shared_change_over")? {
         return Ok(false);
     }
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM shared_change_over)")?
