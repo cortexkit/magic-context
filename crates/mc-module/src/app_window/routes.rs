@@ -358,7 +358,7 @@ mod tests {
             assert!(off[part].is_null(), "{part}: {off}");
         }
 
-        // A switch shows at once. The chat follows with its next message, and
+        // A changed setting shows at once. The chat follows with its next message, and
         // the person looks at the window before that.
         rewrite_config(&user, "{}", 2);
         set_up(Some(true));
