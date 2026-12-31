@@ -17,6 +17,94 @@ fn mark_local(store: &Computer) {
     store.store.reset_export_eligibility();
 }
 
+/// Take steps against the in-memory hub, which always answers at once.
+fn steps(
+    count: usize,
+    engine: &mut mc_share::Engine,
+    store: &mut SqliteStore,
+    hub: &mut mc_share::test_support::FakeHub,
+    clock: &mut mc_share::test_support::SimTime,
+) {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let keys = mc_share::test_support::Keys::new([1]);
+    for _ in 0..count {
+        let Poll::Ready(activity) = pin!(engine.step(hub, store, &keys, clock))
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the in-memory hub yielded");
+        };
+        assert_ne!(activity, mc_share::Activity::Retry);
+    }
+}
+
+#[test]
+fn a_full_set_gives_no_credit_to_a_row_it_left_out() {
+    use mc_share::{
+        test_support::{FakeHub, SimTime},
+        Engine,
+    };
+
+    let mut author = Computer::new("author");
+    author.memory("rule", "Shared again once its project may be.");
+    author.winner("rule");
+    mark_local(&author);
+    let mut peer = Computer::new("peer");
+    let mut hub = FakeHub::new(1, 8 << 20, 128 << 20);
+    let mut clock = SimTime::seed(4);
+    let (mut sender, mut receiver) = (Engine::new("author".into()), Engine::new("peer".into()));
+    steps(8, &mut sender, &mut author.store, &mut hub, &mut clock);
+    assert_eq!(author.store.state().unwrap().merged.unwrap().parts, 0);
+
+    author.sql("DELETE FROM context_store_meta WHERE key = 'ck_mc_local_project:p'");
+    author.store.reconsider_private(None, 200).unwrap();
+    for _ in 0..24 {
+        steps(1, &mut sender, &mut author.store, &mut hub, &mut clock);
+        steps(1, &mut receiver, &mut peer.store, &mut hub, &mut clock);
+    }
+    assert_eq!(
+        peer.value::<i64>("SELECT count(*) FROM memories WHERE global_id = 'rule'"),
+        1
+    );
+}
+
+#[test]
+fn a_row_loses_its_credit_when_the_next_full_set_leaves_it_out() {
+    use mc_share::{
+        test_support::{FakeHub, SimTime},
+        Engine,
+    };
+
+    let mut author = Computer::new("author");
+    author.memory("rule", "In the first full set only.");
+    author.winner("rule");
+    // A small mailbox: a few changes fill it, which asks for a new full set.
+    let mut hub = FakeHub::new(1, 60_000, 128 << 20);
+    let mut clock = SimTime::seed(4);
+    let mut sender = Engine::new("author".into());
+    steps(8, &mut sender, &mut author.store, &mut hub, &mut clock);
+    let uncredited = "SELECT count(*) FROM shared_rows
+        WHERE id = 'rule' AND credit_number IS NULL AND credit_file IS NULL";
+    assert_eq!(author.value::<i64>(uncredited), 0);
+    let first = author.store.state().unwrap().merged;
+
+    mark_local(&author);
+    for n in 0..12 {
+        author.sql(&format!(
+            "INSERT INTO memory_observations(global_id, content, session_id, created_at)
+             VALUES ('o{n}', hex(randomblob(10000)), 's', 1)"
+        ));
+        author.store.settle_local(200).unwrap();
+        steps(6, &mut sender, &mut author.store, &mut hub, &mut clock);
+    }
+    assert_ne!(author.store.state().unwrap().merged, first);
+    assert_eq!(author.value::<i64>(uncredited), 1);
+}
+
 #[test]
 fn own_chat_project_holds_all_placed_versions_and_received_relays() {
     use crate::shared_store::may_relay;

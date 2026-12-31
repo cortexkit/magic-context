@@ -1,5 +1,7 @@
 use super::read::newest_receipts;
 use super::*;
+use std::collections::HashSet;
+
 use crate::{hub::PartName, store::SnapshotReader};
 use serde_json::Value;
 
@@ -51,11 +53,13 @@ impl Engine {
         let mut parts = Vec::new();
         let mut digests = Vec::new();
         let mut rows = 0;
+        let mut included = HashSet::new();
         let snapshot = {
             let mut reader = store.snapshot()?;
             let snapshot = reader.metadata();
             while let Some(part) = reader.next_part()? {
                 rows += part.versions.len() as u64;
+                included.extend(part.versions.iter().map(|version| version.id().to_owned()));
                 digests.extend(part.carried.iter().map(wire::Carried::digest));
                 let index = parts.len().try_into().map_err(|_| Interrupted::Retry)?;
                 parts.push(
@@ -133,11 +137,27 @@ impl Engine {
                             let ids = store.row_ids(after.as_deref(), BATCH)?;
                             let Some(end) = ids.last() else { break };
                             after = Some(end.clone());
-                            store.apply(Update::CreditSnapshot {
-                                ids,
-                                change: snapshot.change,
-                                file: file.file.clone(),
-                            })?;
+                            // The snapshot leaves out a row that may not be
+                            // shared just now. This file proves nothing about
+                            // it, so it has to be sent once it may be again.
+                            let (ids, omitted): (Vec<_>, Vec<_>) =
+                                ids.into_iter().partition(|id| included.contains(id));
+                            if !ids.is_empty() {
+                                store.apply(Update::CreditSnapshot {
+                                    ids,
+                                    change: snapshot.change,
+                                    file: file.file.clone(),
+                                })?;
+                            }
+                            if !omitted.is_empty() {
+                                store.apply(Update::Reconcile {
+                                    ids: omitted,
+                                    carried: Vec::new(),
+                                    file: file.file.clone(),
+                                    at: head.at,
+                                    new_line: false,
+                                })?;
+                            }
                         }
                         // The file became durable before any local credit or purge.
                         store.apply(Update::ConfirmSettled(head.settled.clone()))?;

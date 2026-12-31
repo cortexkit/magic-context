@@ -297,7 +297,7 @@ pub enum Update {
     ConfirmSettled(Vec<String>),
     /// Credit only snapshot rows at or below the captured high-water mark.
     CreditSnapshot {
-        /// Stable ordered slice of ids, not their version bodies.
+        /// Ids of versions written into the file, not of rows it left out.
         ids: Vec<String>,
         /// Snapshot high-water mark.
         change: u64,
