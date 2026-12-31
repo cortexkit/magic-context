@@ -13,6 +13,7 @@
 - **Magic Context says what sharing is waiting for:** the hub, a computer with an older version, or a key.
 - **One damaged memory no longer stops a computer's sharing.** A whole copy from another computer replaces it. `ck doctor --full` names such memories.
 - **A chat's cache is no longer rewritten twice in a row.** After a clean-up, a size report from before it could arrive late, and in rare cases Magic Context cleaned up a second time because of it.
+- **A chat gets its reminders and the time again after an undone update or a return from an archive.** Magic Context gave such a note a number that the chat had already seen, so it was refused.
 - **A mistake in the API key for search no longer sends your texts without a key.** A key written in a form that Magic Context can't read was removed from the settings file at the next start. Now it stays there, the settings are reported as wrong, and nothing is sent to that address.
 
 For your own OpenCode and Pi, which stay as they are until CortexKit's Setup offers them:

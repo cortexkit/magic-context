@@ -103,13 +103,14 @@ async fn run_end_retracts_a_pending_clock_note_and_the_next_run_gets_one() {
     let before = saved(&f);
     assert!(before.clock_note.last_sent_ms.is_some());
     let clock = &serde_json::to_value(before.reminder_records).unwrap()["clock"];
-    assert_eq!(clock["send_id"], "mc.clock_note:counter:1795042320001");
+    let first = clock["send_id"].as_str().unwrap().to_owned();
+    assert!(first.starts_with("mc.clock_note:counter:"), "{first}");
     assert_eq!(clock["ride_only"]["submission_id"], "submission-clock");
 
     end(&f).await;
     {
         let notes = f.client().notes.lock().unwrap();
-        assert_eq!(notes.checked, ["mc.clock_note:counter:1795042320001"]);
+        assert_eq!(notes.checked, [first.as_str()]);
         assert_eq!(
             notes.retracted,
             [(
@@ -121,13 +122,10 @@ async fn run_end_retracts_a_pending_clock_note_and_the_next_run_gets_one() {
     assert_eq!(saved(&f).clock_note.last_sent_ms, None);
 
     tool_turn(&f, 2).await;
-    assert_eq!(
-        f.client().notes.lock().unwrap().sent,
-        [
-            "mc.clock_note:counter:1795042320001",
-            "mc.clock_note:counter:1795042320002"
-        ]
-    );
+    let notes = f.client().notes.lock().unwrap();
+    assert_eq!(notes.sent.len(), 2, "{:?}", notes.sent);
+    assert_eq!(notes.sent[0], first);
+    assert_ne!(notes.sent[1], first);
 }
 
 #[tokio::test]

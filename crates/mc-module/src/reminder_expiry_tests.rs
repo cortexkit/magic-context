@@ -246,20 +246,30 @@ async fn successive_chats_of_one_fonso_send_distinct_reminder_ids() {
     );
 }
 
+/// The runner keeps the ids of every send. The state saved here can be an
+/// older copy that knows fewer of them, so counting on from it isn't enough.
 #[tokio::test]
-async fn an_existing_chat_uses_the_next_saved_reminder_counter() {
-    let (mut session, client, settings, _clock) = session_on(Kind::Keep, true);
-    session.restore(crate::store::Durable {
-        reminder_counter: 41,
-        ..session.durable()
-    });
-    Kind::Keep
-        .pass(&mut session, &client, &settings, true)
-        .await;
-    assert_eq!(
-        Kind::Keep.sent(&client)[0].send_id,
-        "mc.ctx_keep:counter:42"
-    );
+async fn a_chat_with_older_state_sends_no_id_that_the_runner_knows() {
+    for (saved, expected) in [
+        (6, T0),
+        (T0 - 1, T0),
+        // The saved number is ahead when the clock was set back.
+        (T0 + 5, T0 + 6),
+    ] {
+        let (mut session, client, settings, _clock) = session_on(Kind::Keep, true);
+        session.restore(crate::store::Durable {
+            reminder_counter: saved,
+            ..session.durable()
+        });
+        Kind::Keep
+            .pass(&mut session, &client, &settings, true)
+            .await;
+        assert_eq!(
+            Kind::Keep.sent(&client)[0].send_id,
+            format!("mc.ctx_keep:counter:{expected}"),
+            "saved {saved}"
+        );
+    }
 }
 
 #[tokio::test]

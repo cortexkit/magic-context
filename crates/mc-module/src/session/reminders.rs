@@ -911,10 +911,15 @@ impl Session {
         Some(result)
     }
 
-    /// The counter is never rewound: a fresh send must not reuse a runner key.
+    /// The runner refuses an id it has seen with another message, and takes
+    /// one with the same message for a repeat, which it doesn't deliver. An
+    /// older copy of this store can come back while the runner keeps its own,
+    /// as when an update is undone. So the number is never below the current
+    /// time: no count of sends ever gets there first.
     /// The namespace separates it from old ids based on notices or views.
     fn reserve_reminder_id(&mut self, kind: &str) -> Option<String> {
-        self.reminder_counter = self.reminder_counter.checked_add(1)?;
+        let next = self.reminder_counter.checked_add(1)?;
+        self.reminder_counter = next.max(crate::wall_clock::now_ms());
         Some(format!("{kind}:counter:{}", self.reminder_counter))
     }
 

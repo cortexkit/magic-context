@@ -124,9 +124,10 @@ async fn the_first_tool_turn_gets_a_clock_note_as_a_datetime_template() {
         "Now: Wed 18 Nov 22:52Z"
     );
     let sent = client.sent.lock().unwrap();
-    // The frozen request captured before notes had a deadline.
+    // The frozen request captured before notes had a deadline. Its number is
+    // the time of the send.
     let before_expiry = concat!(
-        r#"{"send_id":"mc.clock_note:counter:1795042320001","delivery":["turn_system","tool_result"],"#,
+        r#"{"send_id":"mc.clock_note:counter:1795042379999","delivery":["turn_system","tool_result"],"#,
         r#""dedupe_key":"mc.clock_note","template":{"digest":"448f2e8833f3eae08f113aff7dffb55edc15752aeba2afb7c75c0bc9c8e769c4","#,
         r#""id":"mc.clock_note.v1","slots":{"now":1795042379}}}"#,
     );
