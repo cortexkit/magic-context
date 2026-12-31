@@ -35,9 +35,8 @@ pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// The trigger inventory: every trigger of a fresh store of this build,
-/// both stores, with the table it is on. A test keeps it equal to a fresh
-/// store, as it does the table inventory.
+/// Triggers in both stores, with their tables, including the two generations
+/// of memory capture. A test checks legacy and converted stores.
 pub(crate) const TRIGGER_INVENTORY: &str =
     include_str!("../../testdata/retire-trigger-inventory.txt");
 

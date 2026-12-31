@@ -569,6 +569,14 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
         ("context", "project_removal_groups", "unrelated|keeps progress for project removals, not chat text"),
         ("context", "project_removal_chats", "own|keeps the erase decision by chat id so a started erase can resume"),
         ("context", "project_removal_tombstones", "unrelated|keeps removal digests and shared identities, not chat text"),
+        ("context", "shared_carried", "unrelated|sealed incoming mail; a store that cannot open it cannot identify its rows"),
+        ("context", "shared_change_over", "unrelated|conversion cursors and coverage proof, no chat text"),
+        ("context", "shared_changes", "unrelated|capture notes hold ids, ranks and removal scope, not bodies"),
+        ("context", "shared_conversion_skipped", "unrelated|skipped row identities and fixed reasons, no chat text"),
+        ("context", "shared_mailbox_log", "unrelated|message sizes and positions, no chat text"),
+        ("context", "shared_receipts", "unrelated|digests of opened mail, no chat text"),
+        ("context", "shared_rows", "cleared|retirement replaces deleted observations and deleted agent memories with tombstones; surviving project property stays"),
+        ("context", "shared_state", "unrelated|mailbox positions and shared-file metadata, no chat text"),
         ("sessions", "state_texts", "deleted|a text no remaining chat refers to goes with the chat"),
         ("context", "message_history_fts_content", "deleted|the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go"),
         ("context", "message_history_fts_data", "deleted|the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go"),
@@ -729,13 +737,14 @@ fn a_store_upgraded_from_the_released_plugin_schema_holds_only_tables_the_invent
     );
 }
 
-/// The trigger inventory as a fresh pair of stores of this build gives it.
+/// A store may have either generation of memory capture triggers.
 fn trigger_inventory(stores: &[(&str, &Connection)]) -> String {
     let mut out = String::from(
-        "# Every trigger of a fresh context.db and sessions.db of this build, with its table.\n\
+        "# Every trigger of this build, including both generations of memory capture.\n\
          # store trigger table\n\
          # Regenerate with MC_REGENERATE_RETIRE_TRIGGERS=<path>, then review every change.\n",
     );
+    let mut found = BTreeSet::new();
     for (name, conn) in stores {
         let triggers: Vec<(String, String)> = conn
             .prepare("SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name, tbl_name")
@@ -745,22 +754,44 @@ fn trigger_inventory(stores: &[(&str, &Connection)]) -> String {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         for (trigger, table) in triggers {
-            out.push_str(&format!("{name} {trigger} {table}\n"));
+            found.insert((*name, trigger, table));
         }
+    }
+    for (name, trigger, table) in found {
+        out.push_str(&format!("{name} {trigger} {table}\n"));
     }
     out
 }
 
-/// Fails when a trigger of a fresh store of this build is not in the
-/// trigger inventory, or the inventory names one a fresh store does not
-/// have, so a trigger added by a migration cannot be forgotten: the retire
-/// would otherwise refuse every store that has it. The fence's triggers are
-/// known from the code and never in a fresh store.
+/// Check both legacy and converted stores: retirement refuses any trigger
+/// that is not listed. The fence's temporary triggers are checked separately.
 #[test]
 fn every_trigger_of_both_stores_is_in_the_trigger_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let (context, sessions) = stores(dir.path());
-    let generated = trigger_inventory(&[("context", &context), ("sessions", &sessions)]);
+    let converted_dir = tempfile::tempdir().unwrap();
+    let converted =
+        crate::context_db::ContextDb::create_for_tests(&converted_dir.path().join("mc.db"))
+            .unwrap();
+    use mc_db::shared_store::change_over::{begin, OldStream};
+    begin(
+        &converted,
+        OldStream {
+            last_seq: 0,
+            gap: true,
+        },
+    )
+    .unwrap();
+    let generated = converted.with_connection(|conn| {
+        assert!(crate::retire::decide::unknown_triggers_in(conn, "context")
+            .unwrap()
+            .is_empty());
+        trigger_inventory(&[
+            ("context", &context),
+            ("context", conn),
+            ("sessions", &sessions),
+        ])
+    });
     if let Some(out) = std::env::var_os("MC_REGENERATE_RETIRE_TRIGGERS") {
         std::fs::write(out, &generated).unwrap();
     }
