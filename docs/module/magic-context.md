@@ -44,6 +44,12 @@ Times are in the computer's time zone. These are the tasks of a software project
 
 **Which chats it covers.** Every chat you hold in CortexKit, whether it runs on CortexKit's own Model Runner or in OpenCode, Pi, Claude Code or Antigravity. Summaries and background work use models from your own accounts; AI Model Routing picks them.
 
+**The chats in your own OpenCode 2 and Pi.** When CortexKit's Setup has taken one of these apps over, Magic Context also looks after the chats that you start there yourself. They differ from a Fonso's chats in three ways:
+
+- *Models.* Summaries and nightly work for these chats run in that app, with its own sign-ins and models. While the app is closed, the work waits until you open it again. It never moves to another account.
+- *Privacy.* Fonsos can't search these chats or read their notes, and a project's nightly work doesn't read them.
+- *Memories.* Each folder has its own memories, and they stay on this computer. In a folder where a Fonso works, too, both use that project's memories.
+
 ## How to use it
 
 Magic Context starts with CortexKit and needs no setup. It looks after every chat from its first message.
