@@ -479,6 +479,17 @@ fn a_literal_key_or_an_expansion_stays_with_a_note_naming_the_field() {
             "/prompt_surface/guidance_override_text",
         ),
         (json!({"language": "{env:LANG}"}), "/language"),
+        // References with a part missing. If the key were removed, the
+        // endpoint would get the person's texts without one.
+        (
+            json!({"embedding": {"api_key": {"vault_ref": "apikey:openai"}}}),
+            "/embedding/api_key",
+        ),
+        (
+            json!({"rerank_backend": {"api_key": {"kind": "vault", "key": "apikey:cohere"}}}),
+            "/rerank_backend/api_key",
+        ),
+        (json!({"embedding": {"api_key": 5}}), "/embedding/api_key"),
     ] {
         let (edits, notes) = convert_0_49(&file);
         assert!(edits.is_empty(), "{file}: {edits:?}");

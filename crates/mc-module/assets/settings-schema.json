@@ -1895,7 +1895,7 @@
             }
           ],
           "title": "Embedding API key",
-          "description": "The vault credential that holds the embedding endpoint's API key.",
+          "description": "The vault credential that holds the embedding endpoint's API key. Your spending limits count only requests with such a key.",
           "x-ck-shown-when": {
             "setting": "/embedding/provider",
             "equals": "openai-compatible"
@@ -2393,7 +2393,7 @@
             "setting": "/rerank_backend/provider",
             "equals": "remote"
           },
-          "description": "The vault credential that holds the hosted reranker's API key.",
+          "description": "The vault credential that holds the hosted reranker's API key. Your spending limits count only requests with such a key.",
           "x-ck-level": "advanced",
           "x-ck-apply": "live",
           "x-ck-layers": [

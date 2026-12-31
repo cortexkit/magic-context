@@ -156,6 +156,11 @@ fn a_review_refuses_what_only_ck_mc_knows_is_wrong() {
         assert_eq!(reply.refusals[0].paths, [pointer], "{user}");
         assert_eq!(reply.refusals[0].code, "value_invalid", "{user}");
     }
+    // A vault reference without its `kind` is refused at the misplaced part.
+    let user = json!({"embedding": {"api_key": {"vault_ref": "apikey:openai"}}});
+    let reply = review(&user, None, Path::new(USER_FILE));
+    assert_eq!(reply.refusals.len(), 1, "{:?}", reply.refusals);
+    assert_eq!(reply.refusals[0].paths, ["/embedding/api_key/vault_ref"]);
 }
 
 #[test]

@@ -469,7 +469,7 @@ Default: empty. Set by: you. Level: Advanced.
 
 ### `/embedding/api_key`
 
-**Embedding API key.** The API key the embedding endpoint sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
+**Embedding API key.** The API key that Magic Context sends to the embedding endpoint, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here, as `{"kind": "vault", "key": {"vault_ref": "<credential id>"}}`. Your spending limits count only requests with such a key.
 
 Default: not set. Set by: you. Level: Advanced.
 
@@ -575,7 +575,7 @@ Default: empty. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/api_key`
 
-**Reranker API key.** The API key the hosted reranker sends, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here.
+**Reranker API key.** The API key that Magic Context sends to the hosted reranker, as a CortexKit vault credential. Absent means no key. A key is never written here as text: store it in the vault and name it here, as `{"kind": "vault", "key": {"vault_ref": "<credential id>"}}`. Your spending limits count only requests with such a key.
 
 Default: not set. Set by: you. Level: Advanced.
 

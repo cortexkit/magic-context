@@ -631,7 +631,13 @@ impl Converter {
                 )),
             },
             Value::Object(_) if api_key_choice(value) => {}
-            _ => self.drop_value(at, "not text"),
+            Value::Null => self.drop_value(at, "empty"),
+            // Removing it would send the person's texts to the endpoint
+            // without a key. Left in place, the daemon refuses the file and
+            // the doctor names this field.
+            _ => self.notes.push(format!(
+                "{at}: not a key that can be read; write {{\"kind\": \"vault\", \"key\": {{\"vault_ref\": \"<credential id>\"}}}} here"
+            )),
         }
     }
 
