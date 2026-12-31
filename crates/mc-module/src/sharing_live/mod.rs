@@ -177,6 +177,7 @@ pub(crate) fn owner_thread(
     let (done, stopped) = oneshot::channel();
     let thread = thread::Builder::new()
         .name("mc-sharing".into())
+        .stack_size(crate::thread_protection::RUNTIME_THREAD_STACK)
         .spawn(move || {
             crate::thread_protection::protect_or_abort("shared memories");
             let _done = done;
