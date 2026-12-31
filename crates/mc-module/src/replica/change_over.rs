@@ -424,4 +424,41 @@ mod tests {
             times.local
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_conversion_resumes_without_a_login_and_cannot_reenter_legacy() {
+        use crate::replica::hub_gate::UnavailableStatus;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mc.db");
+        let db = ContextDb::create_for_tests(&path).unwrap();
+        let expected = OldStream {
+            last_seq: 42,
+            gap: true,
+        };
+        db_change::begin(&db, expected).unwrap();
+        let health = Health::default();
+        let gate = Arc::new(HubGate::new(Arc::new(UnavailableStatus)));
+        let (_stopped, mut stop) = watch::channel(true);
+        assert_eq!(convert(&db, &gate, &health, &mut stop).await, None);
+        assert_eq!(
+            db.with_connection(|conn| db_change::stage(conn)).unwrap(),
+            Stage::Converting
+        );
+        drop(db);
+
+        let db = ContextDb::open(&path).unwrap();
+        let (_running, mut stop) = watch::channel(false);
+        assert_eq!(
+            convert(&db, &gate, &health, &mut stop).await,
+            Some(expected)
+        );
+        assert_eq!(
+            db.with_connection(|conn| db_change::stage(conn)).unwrap(),
+            Stage::Done(expected)
+        );
+        assert!(db
+            .with_connection(|conn| db_change::require_legacy(conn))
+            .is_err());
+    }
 }
