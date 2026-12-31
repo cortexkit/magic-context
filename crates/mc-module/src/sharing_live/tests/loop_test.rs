@@ -1153,13 +1153,13 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
         let mut last = 0;
         let mut moved_at = Wall::now();
         while last != ROWS as i64 {
-            tokio::time::sleep(millis(250)).await;
+            tokio::time::sleep(millis(250)).await; // timing-ok: This ignored benchmark polls for committed progress under real contention.
             let credited = progress.query_row("SELECT count(*) FROM shared_rows WHERE credit_file IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap();
             if credited != last {
                 last = credited;
                 moved_at = Wall::now();
             }
-            assert!(moved_at.elapsed() < seconds(60), "no receive progress after 60s at {last} credited rows");
+            assert!(moved_at.elapsed() < seconds(60), "no receive progress after 60s at {last} credited rows"); // timing-ok: This watchdog bounds only time without progress in the ignored measurement.
         }
         let receive = before.elapsed();
         let completed_with_chat = !chat.is_finished();

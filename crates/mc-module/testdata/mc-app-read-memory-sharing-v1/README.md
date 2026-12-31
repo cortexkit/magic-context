@@ -8,7 +8,7 @@ person's language.
 
 | Reply | State | Reason | What it means |
 | --- | --- | --- | --- |
-| [`on.json`](on.json) | `on` | None | Sharing is on. This also covers a change-over while nothing waits. |
+| [`on.json`](on.json) | `on` | None | Sharing is on. This also covers the move to the new shared-memory format while no changes wait. |
 | [`disabled.json`](disabled.json) | `off` | `disabled` | Sharing is switched off. |
 | [`not-set-up.json`](not-set-up.json) | `off` | `not_set_up` | This computer has no hub set up for sharing. |
 | [`unreachable.json`](unreachable.json) | `waiting` | `unreachable` | This computer cannot reach the hub yet. An absent answer does not mean the hub needs an upgrade. |
