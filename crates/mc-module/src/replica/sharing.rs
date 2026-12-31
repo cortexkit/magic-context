@@ -23,15 +23,8 @@ pub(crate) enum State {
     #[cfg(feature = "memory-replica")]
     ChangingFormat,
     #[cfg(feature = "memory-replica")]
-    AwaitingMailbox,
+    HubOutdated,
 }
-
-#[cfg(feature = "memory-replica")]
-const CHANGING_FORMAT: &str =
-    "The shared memories on your hub are moving to a new form. New changes follow in a moment.";
-#[cfg(feature = "memory-replica")]
-const AWAITING_MAILBOX: &str =
-    "The hub doesn't have the new shared memory streams yet. Changes are waiting on this computer.";
 
 impl Default for State {
     fn default() -> Self {
@@ -57,9 +50,9 @@ impl State {
             }
             Self::Moving => format!("the hub is moving; {waiting} {changes} waiting to be shared"),
             #[cfg(feature = "memory-replica")]
-            Self::ChangingFormat => CHANGING_FORMAT.into(),
+            Self::ChangingFormat => format!("shared memories are moving to a new form; {waiting} {changes} waiting to be shared"),
             #[cfg(feature = "memory-replica")]
-            Self::AwaitingMailbox => AWAITING_MAILBOX.into(),
+            Self::HubOutdated => format!("the hub needs a newer version of CortexKit (run `ck upgrade` on its computer); {waiting} {changes} waiting to be shared"),
         }
     }
 
@@ -71,16 +64,11 @@ impl State {
             Self::Unreachable => ("waiting", Some("unreachable")),
             Self::Moving => ("waiting", Some("moving")),
             #[cfg(feature = "memory-replica")]
-            Self::ChangingFormat => (
-                if waiting_changes == 0 {
-                    "on"
-                } else {
-                    "waiting"
-                },
-                Some(CHANGING_FORMAT),
-            ),
+            Self::ChangingFormat if waiting_changes == 0 => ("on", None),
             #[cfg(feature = "memory-replica")]
-            Self::AwaitingMailbox => ("waiting", Some(AWAITING_MAILBOX)),
+            Self::ChangingFormat => ("waiting", Some("changing_format")),
+            #[cfg(feature = "memory-replica")]
+            Self::HubOutdated => ("waiting", Some("hub_outdated")),
         };
         let mut value = json!({"state":state,"waiting_changes":waiting_changes});
         if let Some(reason) = reason {

@@ -75,7 +75,7 @@ pub(crate) async fn run(
     let key = Marker::new();
     let registry = Marker::new();
     let health = Arc::new(Health::default());
-    health.set_state(State::AwaitingMailbox);
+    health.set_state(State::Unreachable);
     let _ = rollout_health.shared.set(health.clone());
     sharing.attach_live(health.clone());
     let mut store = SqliteStore::new(db.clone());

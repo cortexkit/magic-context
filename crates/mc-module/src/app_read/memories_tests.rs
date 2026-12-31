@@ -40,6 +40,98 @@ fn memory_sharing_stats_has_the_same_computer_state_for_every_owner() {
     }
 }
 
+#[cfg(feature = "memory-replica")]
+#[test]
+fn samples_of_memory_sharing_states() {
+    use crate::replica::sharing::State;
+    use std::collections::BTreeMap;
+
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let context = fixture.context();
+    context.execute("DELETE FROM replica_outbox", []).unwrap();
+    let method = "memories.stats";
+    let params = json!({"level":"global"});
+    let mut samples = BTreeMap::new();
+    for (name, state, expected) in [
+        ("on", State::On, json!({"state":"on","waiting_changes":0})),
+        (
+            "on",
+            State::ChangingFormat,
+            json!({"state":"on","waiting_changes":0}),
+        ),
+        (
+            "disabled",
+            State::Disabled,
+            json!({"state":"off","reason":"disabled","waiting_changes":2}),
+        ),
+        (
+            "not-set-up",
+            State::NotSetUp,
+            json!({"state":"off","reason":"not_set_up","waiting_changes":2}),
+        ),
+        (
+            "unreachable",
+            State::Unreachable,
+            json!({"state":"waiting","reason":"unreachable","waiting_changes":2}),
+        ),
+        (
+            "moving",
+            State::Moving,
+            json!({"state":"waiting","reason":"moving","waiting_changes":2}),
+        ),
+        (
+            "changing-format",
+            State::ChangingFormat,
+            json!({"state":"waiting","reason":"changing_format","waiting_changes":2}),
+        ),
+        (
+            "hub-outdated",
+            State::HubOutdated,
+            json!({"state":"waiting","reason":"hub_outdated","waiting_changes":2}),
+        ),
+    ] {
+        if state == State::Disabled {
+            context.execute_batch("INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, state, actor) VALUES
+                ('memory', 1001, 1, 0, 'create', 0, 'pending', 'test'),
+                ('memory', 1002, 1, 0, 'create', 0, 'sending', 'test');").unwrap();
+        }
+        replica.sharing.set(state);
+        let mut result = read(&mut replica, method, params.clone()).unwrap();
+        assert_eq!(result["memory_sharing"], expected);
+        // The API records a wall-clock observation; the sample fixes its date.
+        result["as_of_ms"] = json!(1_798_000_000_000_i64);
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        if let Some(first) = samples.insert(format!("{name}.json"), bytes.clone()) {
+            assert_eq!(
+                first, bytes,
+                "the two ways to be on have identical app replies"
+            );
+        }
+    }
+    assert_eq!(samples.len(), 7);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-app-read-memory-sharing-v1");
+    super::tests::check_samples(&root, samples);
+}
+
+#[cfg(feature = "memory-replica")]
+#[test]
+fn memory_sharing_rollout_headlines_name_the_action_and_the_waiting_count() {
+    use crate::replica::sharing::State;
+
+    assert_eq!(
+        State::ChangingFormat.headline(1),
+        "shared memories are moving to a new form; 1 change waiting to be shared"
+    );
+    assert_eq!(
+        State::ChangingFormat.headline(2),
+        "shared memories are moving to a new form; 2 changes waiting to be shared"
+    );
+    assert_eq!(State::HubOutdated.headline(2), "the hub needs a newer version of CortexKit (run `ck upgrade` on its computer); 2 changes waiting to be shared");
+}
+
 // This test puts a real time limit of its own around the read. The read is
 // answered from this computer's tables and never contacts the sharing hub, so
 // the fixture has no hub attempt and no product deadline to observe; the

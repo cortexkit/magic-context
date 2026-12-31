@@ -144,6 +144,7 @@ impl Live {
             };
             self.wakes.login = login.changes();
             let mut mailbox_missing = false;
+            let mut mailbox_unconfirmed = false;
             let refusal = match answer {
                 Err(refusal) => refusal,
                 Ok(mut candidate) => {
@@ -153,12 +154,13 @@ impl Live {
                             rollout.management.wake();
                         }
                     }
-                    let connection = if self
+                    let connection = if let Some(rollout) = self
                         .rollout
                         .as_ref()
-                        .is_some_and(|rollout| !rollout.management.allows_mailbox())
+                        .filter(|rollout| !rollout.management.allows_mailbox())
                     {
-                        mailbox_missing = true;
+                        mailbox_missing = rollout.management.mailbox_unsupported();
+                        mailbox_unconfirmed = !mailbox_missing;
                         Err(ConnectEnd::Failed)
                     } else {
                         self.connect(&mut candidate).await
@@ -221,12 +223,12 @@ impl Live {
                 }
             };
             let state = if mailbox_missing {
-                State::AwaitingMailbox
+                State::HubOutdated
             } else {
                 refusal.sharing_state()
             };
             if let Some(rollout) = self.rollout.as_mut() {
-                if !matches!(state, State::AwaitingMailbox) {
+                if !matches!(state, State::HubOutdated) && !mailbox_unconfirmed {
                     rollout.hub = None;
                 }
                 if unless_stopped(

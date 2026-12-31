@@ -36,7 +36,7 @@ pub(crate) struct Management {
     pause: Duration,
     next: Instant,
     error: Option<String>,
-    advertised: bool,
+    advertised: Option<bool>,
     retention_due: Option<i64>,
     #[cfg(test)]
     script: Option<ScriptedManagement>,
@@ -49,7 +49,7 @@ impl Management {
             pause: Duration::from_secs(5),
             next: Instant::now(),
             error: None,
-            advertised: false,
+            advertised: None,
             retention_due: None,
             #[cfg(test)]
             script: None,
@@ -69,7 +69,11 @@ impl Management {
     }
 
     pub(crate) fn allows_mailbox(&self) -> bool {
-        self.advertised
+        self.advertised == Some(true)
+    }
+
+    pub(crate) fn mailbox_unsupported(&self) -> bool {
+        self.advertised == Some(false)
     }
 
     async fn capability(&self) -> Option<bool> {
@@ -107,9 +111,9 @@ impl Management {
         self.next = Instant::now() + INTERVAL;
         self.retention_due = None;
         match self.capability().await {
-            Some(true) => self.advertised = true,
+            Some(true) => self.advertised = Some(true),
             Some(false) => {
-                self.advertised = false;
+                self.advertised = Some(false);
                 health.set_rollout_note(None);
                 return false;
             }
@@ -335,7 +339,7 @@ pub(super) async fn run(
         }
         Stage::Legacy => return,
     };
-    sharing.set(State::AwaitingMailbox);
+    sharing.set(State::Unreachable);
     crate::sharing_live::run(db, consumer, bus, sharing, health, management, old, stop).await;
 }
 

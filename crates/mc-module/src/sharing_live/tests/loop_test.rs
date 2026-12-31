@@ -135,6 +135,7 @@ struct Network {
     head_checks: AtomicUsize,
     publishes: AtomicUsize,
     connects: AtomicUsize,
+    candidates: AtomicUsize,
     closed: AtomicUsize,
     hang: AtomicBool,
     fail_next: AtomicBool,
@@ -150,6 +151,7 @@ impl Network {
             head_checks: AtomicUsize::new(0),
             publishes: AtomicUsize::new(0),
             connects: AtomicUsize::new(0),
+            candidates: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
@@ -257,6 +259,7 @@ impl LoginSource for FakeLogin {
     }
 
     async fn candidate(&mut self) -> Result<Candidate<FakeTransport>, Refusal> {
+        self.network.candidates.fetch_add(1, SeqCst);
         Ok(Candidate {
             transport: FakeTransport(self.network.clone(), false),
             box_id: self.box_id.clone(),
@@ -472,9 +475,34 @@ async fn a_converted_computer_never_dials_the_mailbox_without_an_advertisement()
             let state = live.sharing.clone();
             let task =
                 task::spawn_local(live.run(login(network.clone(), "reader"), TestClock::new()));
-            until(|| state.get() == crate::replica::sharing::State::AwaitingMailbox).await;
+            until(|| state.get() == crate::replica::sharing::State::HubOutdated).await;
             assert_eq!(network.connects.load(SeqCst), 0);
             assert_eq!(network.requests.load(SeqCst), 0);
+            node.stop.send_replace(true);
+            task.await.unwrap();
+            script.assert_consumed();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_without_a_capability_reply_does_not_report_an_outdated_hub() {
+    use crate::replica::{change_over::ScriptedManagement, sharing::State};
+
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, mut live) = Node::new("reader", vec![1]);
+            let script = ScriptedManagement::new([None], []);
+            live.rollout = Some(staged_rollout(&script, true));
+            let state = live.sharing.clone();
+            let health = live.health.clone();
+            let task =
+                task::spawn_local(live.run(login(network.clone(), "reader"), TestClock::new()));
+            until(|| network.candidates.load(SeqCst) != 0).await;
+            assert_eq!(state.get(), State::Unreachable);
+            assert_eq!(health.snapshot().app()["reason"], "unreachable");
+            assert_eq!(network.connects.load(SeqCst), 0);
             node.stop.send_replace(true);
             task.await.unwrap();
             script.assert_consumed();
