@@ -114,10 +114,12 @@ pub(crate) async fn run(
     let export = Arc::new(Export::new(db.clone(), eligibility));
     let checkpoint = Arc::new(Checkpoint::default());
     let after_write = checkpoint.clone();
+    let while_busy = checkpoint.clone();
     let store = store
         .with_winner_hook(TableProjection::new(computer_id))
         .with_display_build(env!("CARGO_PKG_VERSION"))
         .with_write_checkpoint(move |sample| after_write.after_write(sample.work + sample.commit))
+        .with_busy_pause(move |delay| while_busy.pause(delay))
         .with_project_eligibility(move |conn, project| store_eligibility(conn, project));
     let live = Live {
         db,

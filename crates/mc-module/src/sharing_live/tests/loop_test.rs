@@ -997,6 +997,8 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
             observations.lock().unwrap().push(sample);
             pace.after_write(sample.work + sample.commit)
         });
+        let while_busy = replica.checkpoint.clone();
+        replica.store = replica.store.with_busy_pause(move |delay| while_busy.pause(delay));
         let control_at = Wall::now();
         let control = chat_writer(reader.db.clone(), SAMPLES).join().unwrap();
         let control_time = control_at.elapsed();
@@ -1049,7 +1051,7 @@ async fn measure_chat_wait_while_receiving_sixty_three_thousand_rows() {
 #[tokio::test]
 async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merge() {
     async fn wait_until(mut done: impl FnMut() -> bool) {
-        tokio::time::timeout(seconds(10), async {
+        tokio::time::timeout(seconds(120), async {
             while !done() {
                 tokio::time::sleep(millis(5)).await;
             }

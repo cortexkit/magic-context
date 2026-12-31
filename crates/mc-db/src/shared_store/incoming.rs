@@ -6,8 +6,8 @@ use mc_share::{
 };
 
 use super::{
-    apply, display, get_row, records, shared_changes, state_and_change, unavailable, write_row,
-    SqliteStore, WinnerHook,
+    apply, display, get_row, records, shared_changes, state_and_change, write_row, SqliteStore,
+    WinnerHook,
 };
 
 pub(super) struct Incoming {
@@ -58,23 +58,29 @@ impl Incoming {
         // existing records too, so SQLite corruption in the last row cannot
         // let the first chunk through. A body with valid wire syntax does
         // not have to be displayable. Each chunk reads its winners afresh.
-        {
-            // A large part must not hold the connection that serves chat
-            // writes just to read and validate old SQLite records.
-            let reader = store.reader.as_ref().expect("reader initialized");
-            let tx = reader.unchecked_transaction().map_err(unavailable)?;
-            if super::change_over::converting(&tx).map_err(unavailable)? {
-                return Err(Unavailable);
-            }
-            state_and_change(&tx).map_err(unavailable)?;
-            let mut last = None;
-            for version in &self.versions {
-                if last != Some(version.id()) {
-                    get_row(&tx, version.id()).map_err(unavailable)?;
-                    last = Some(version.id());
-                }
-            }
-        }
+        store
+            .busy
+            .read(|| {
+                Ok((|| {
+                    // A large part must not hold the connection that serves chat
+                    // writes just to read and validate old SQLite records.
+                    let reader = store.reader.as_ref().expect("reader initialized");
+                    let tx = reader.unchecked_transaction()?;
+                    if super::change_over::converting(&tx)? {
+                        return Ok(false);
+                    }
+                    state_and_change(&tx)?;
+                    let mut last = None;
+                    for version in &self.versions {
+                        if last != Some(version.id()) {
+                            get_row(&tx, version.id())?;
+                            last = Some(version.id());
+                        }
+                    }
+                    Ok(true)
+                })())
+            })
+            .and_then(|ready| ready.then_some(()).ok_or(Unavailable))?;
 
         let mut end = Some(end);
         let mut offset = 0;
@@ -91,9 +97,6 @@ impl Incoming {
                     });
                 }
 
-                if let Some(hook) = hook {
-                    hook.begin(tx)?;
-                }
                 let (_, before_change) = state_and_change(tx)?;
                 // Leave room for flushes from the winner hook and for the
                 // final envelope bookkeeping before releasing the writer.
@@ -108,6 +111,14 @@ impl Incoming {
                 let mut change = before_change;
                 let mut end_at = offset;
                 let mut rows = 0;
+                // Mail commits receipt metadata in the same chunk. With a
+                // file, avoid opening the projection guard just to replay
+                // an unchanged row that already holds this file's credit.
+                let mut projecting =
+                    hook.is_some() && !matches!(&self.source, Some(Credit::File(_)));
+                if let Some(hook) = hook.filter(|_| projecting) {
+                    hook.begin(tx)?;
+                }
                 let mut undisplayed = Vec::new();
                 // Transaction setup alone can spend the budget. Advance one
                 // whole row before checking it, or this part can never finish.
@@ -126,6 +137,10 @@ impl Incoming {
                     if let Some(hook) = hook {
                         if let Some(new) = row.winner().filter(|new| Some(*new) != before.winner())
                         {
+                            if !projecting {
+                                hook.begin(tx)?;
+                                projecting = true;
+                            }
                             undisplayed.extend(display::project(
                                 tx,
                                 hook,
@@ -143,7 +158,7 @@ impl Incoming {
                 if change != before_change {
                     records::save_change(tx, change)?;
                 }
-                if let Some(hook) = hook {
+                if let Some(hook) = hook.filter(|_| projecting) {
                     hook.finish(tx)?;
                 }
                 if end_at == self.versions.len() {

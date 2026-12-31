@@ -462,6 +462,25 @@ fn winner_hook_skips_local_edits_and_incoming_credit_or_hidden_changes() {
 }
 
 #[test]
+fn rereading_the_same_proved_file_row_makes_no_sqlite_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = hook_store(&database(&dir)).with_winner_hook(Project {
+        refuse: None,
+        refuse_finish: false,
+    });
+    let part = Update::Merge {
+        source: Some(Credit::File("the-same-proved-part".into())),
+        versions: vec![version("row", 1)],
+        carried: vec![],
+    };
+    store.apply(part.clone()).unwrap();
+    let changes = |store: &SqliteStore| store.db.with_connection(|conn| conn.total_changes());
+    let before = changes(&store);
+    store.apply(part).unwrap();
+    assert_eq!(changes(&store), before);
+}
+
+#[test]
 fn winner_hook_sees_the_final_winner_of_its_id_and_earlier_ids_in_order() {
     struct FinalRows(Project);
 

@@ -1,5 +1,6 @@
 //! SQLite implementation of the small hub's local store.
 
+mod busy;
 pub mod change_over;
 mod display;
 mod health;
@@ -140,6 +141,7 @@ pub struct SqliteStore {
     display_build: Option<String>,
     ineligible: RefCell<HashMap<String, [u8; 64]>>,
     write_checkpoint: Option<Box<WriteCheckpoint>>,
+    busy: busy::Wait,
     committed_time: Cell<Option<CommittedWrite>>,
     #[cfg(test)]
     cut_before_commit: bool,
@@ -184,6 +186,7 @@ impl SqliteStore {
             display_build: None,
             ineligible: RefCell::default(),
             write_checkpoint: None,
+            busy: busy::Wait::default(),
             committed_time: Cell::default(),
             #[cfg(test)]
             cut_before_commit: false,
@@ -231,6 +234,16 @@ impl SqliteStore {
         checkpoint: impl Fn(CommittedWrite) -> Result<(), Unavailable> + Send + 'static,
     ) -> Self {
         self.write_checkpoint = Some(Box::new(checkpoint));
+        self
+    }
+
+    /// Interrupt a lock retry when the sharing owner stops. The callback
+    /// runs with neither a connection lock nor a database transaction held.
+    pub fn with_busy_pause(
+        mut self,
+        pause: impl Fn(Duration) -> Result<(), Unavailable> + Send + 'static,
+    ) -> Self {
+        self.busy.pause = Some(Box::new(pause));
         self
     }
 
@@ -372,16 +385,22 @@ impl SqliteStore {
 
     fn read<T>(
         &self,
-        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+        mut f: impl FnMut(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, Unavailable> {
         #[cfg(test)]
         let start = self.timed_reads.get().map(|_| std::time::Instant::now());
-        let result = self.db.with_connection(|conn| {
-            let tx = conn.transaction().map_err(unavailable)?;
-            if change_over::converting(&tx).map_err(unavailable)? {
-                return Err(Unavailable);
-            }
-            f(&tx).map_err(unavailable)
+        let result = self.busy.read(|| {
+            self.db.with_connection(|conn| {
+                let tx = match conn.transaction() {
+                    Ok(tx) => tx,
+                    Err(err) => return Ok(Err(err)),
+                };
+                match change_over::converting(&tx) {
+                    Ok(false) => Ok(f(&tx)),
+                    Ok(true) => Err(Unavailable),
+                    Err(err) => Ok(Err(err)),
+                }
+            })
         });
         #[cfg(test)]
         if let Some(start) = start {
@@ -402,48 +421,60 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Transaction<'_>, Instant) -> rusqlite::Result<T>,
     ) -> Result<T, Unavailable> {
-        self.db.with_connection(|conn| {
-            #[allow(unused_mut)]
-            let mut tx = WriteBegin::Try.immediate(conn).map_err(|err| match err {
-                WriteBeginError::Busy(err) | WriteBeginError::Other(err) => unavailable(err),
-            })?;
-            let began = Instant::now();
-            if change_over::converting(&tx).map_err(unavailable)? {
-                return Err(Unavailable);
-            }
-            let committed = self.write_checkpoint.as_ref().map(|_| began);
-            #[cfg(test)]
-            let start = self.maximum_write.get().map(|_| began);
-            let value = f(&tx, began).map_err(unavailable)?;
-            #[cfg(test)]
-            if self.cut_before_commit {
-                // Leave the transaction open for the test to close the actual
-                // database connection, rather than asking rusqlite to roll back.
-                tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
-                return Err(Unavailable);
-            }
-            #[cfg(test)]
-            let work = start.map(|start| start.elapsed());
-            let committed = committed.map(|start| (start.elapsed(), Instant::now()));
-            tx.commit().map_err(unavailable)?;
-            self.committed_time
-                .set(committed.map(|(work, begin_commit)| CommittedWrite {
-                    work,
-                    commit: begin_commit.elapsed(),
-                }));
-            #[cfg(test)]
-            if let Some((start, work)) = start.zip(work) {
-                let total = start.elapsed();
-                self.maximum_write
-                    .set(self.maximum_write.get().map(|previous| {
-                        if total > previous.total {
-                            WriteSample { total, work }
-                        } else {
-                            previous
-                        }
+        let mut f = Some(f);
+        self.busy.write(|| {
+            self.db.with_connection(|conn| {
+                #[allow(unused_mut)]
+                let mut tx = match WriteBegin::Try.immediate(conn) {
+                    Ok(tx) => tx,
+                    Err(WriteBeginError::Busy(err)) => return Ok(Err(err)),
+                    Err(WriteBeginError::Other(err)) => return Err(unavailable(err)),
+                };
+                let began = Instant::now();
+                if change_over::converting(&tx).map_err(unavailable)? {
+                    return Err(Unavailable);
+                }
+                let committed = self.write_checkpoint.as_ref().map(|_| began);
+                #[cfg(test)]
+                let start = self.maximum_write.get().map(|_| began);
+                // Only a BUSY before BEGIN can replay this FnOnce. The writer
+                // lock is ours now; do not replay hook activity after a failed commit.
+                let value = f
+                    .take()
+                    .expect("only a failed BEGIN may repeat the attempt")(
+                    &tx, began
+                )
+                .map_err(unavailable)?;
+                #[cfg(test)]
+                if self.cut_before_commit {
+                    // Leave the transaction open for the test to close the actual
+                    // database connection, rather than asking rusqlite to roll back.
+                    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+                    return Err(Unavailable);
+                }
+                #[cfg(test)]
+                let work = start.map(|start| start.elapsed());
+                let committed = committed.map(|start| (start.elapsed(), Instant::now()));
+                tx.commit().map_err(unavailable)?;
+                self.committed_time
+                    .set(committed.map(|(work, begin_commit)| CommittedWrite {
+                        work,
+                        commit: begin_commit.elapsed(),
                     }));
-            }
-            Ok(value)
+                #[cfg(test)]
+                if let Some((start, work)) = start.zip(work) {
+                    let total = start.elapsed();
+                    self.maximum_write
+                        .set(self.maximum_write.get().map(|previous| {
+                            if total > previous.total {
+                                WriteSample { total, work }
+                            } else {
+                                previous
+                            }
+                        }));
+                }
+                Ok(Ok(value))
+            })
         })
     }
 
@@ -645,8 +676,9 @@ impl Store for SqliteStore {
         }
         self.open_reader()?;
         SqliteSnapshot::new(
-            self.reader.as_mut().expect("reader initialized"),
+            self.reader.as_ref().expect("reader initialized"),
             self.fleet.as_deref(),
+            &self.busy,
         )
     }
 

@@ -28,6 +28,40 @@ pub(super) fn project_version() -> mc_share::Version {
     .unwrap()
 }
 
+#[test]
+fn stop_interrupts_the_pause_for_an_externally_locked_database() {
+    use mc_share::store::{Store, Unavailable, Update};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    let db = Arc::new(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+    let locker = rusqlite::Connection::open(&path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let checkpoint = Arc::new(super::checkpoint::Checkpoint::default());
+    let (at_pause, waiting) = mpsc::sync_channel(1);
+    let (end, stopped) = mpsc::sync_channel(1);
+    let pause = checkpoint.clone();
+    let worker = std::thread::Builder::new()
+        .name("test-busy-stop".into())
+        .spawn(move || {
+            crate::thread_protection::protect_or_abort("sharing busy-stop test writer");
+            let mut store =
+                mc_db::shared_store::SqliteStore::new(db).with_busy_pause(move |delay| {
+                    let _ = at_pause.try_send(());
+                    pause.pause(delay)
+                });
+            end.send(store.apply(Update::State(Default::default())))
+                .unwrap();
+        })
+        .unwrap();
+    waiting.recv_timeout(seconds(5)).unwrap();
+    checkpoint.stop();
+    // Without the stop, the write goes on trying for five seconds.
+    assert_eq!(stopped.recv_timeout(seconds(3)).unwrap(), Err(Unavailable));
+    worker.join().unwrap();
+}
+
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
 }

@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod busy;
 mod differential;
 mod faults;
 #[cfg(target_os = "linux")]

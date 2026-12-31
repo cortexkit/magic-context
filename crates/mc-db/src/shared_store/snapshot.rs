@@ -22,29 +22,33 @@ pub struct SqliteSnapshot<'a> {
 
 impl<'a> SqliteSnapshot<'a> {
     pub(super) fn new(
-        conn: &'a mut Connection,
+        conn: &'a Connection,
         fleet: Option<&'a ProjectEligibility>,
+        busy: &super::busy::Wait,
     ) -> Result<Self, Unavailable> {
-        let tx = conn.transaction().map_err(unavailable)?;
+        busy.read(|| Ok(Self::try_new(conn, fleet)))?
+            .ok_or(Unavailable)
+    }
+
+    fn try_new(
+        conn: &'a Connection,
+        fleet: Option<&'a ProjectEligibility>,
+    ) -> rusqlite::Result<Option<Self>> {
+        let tx = conn.unchecked_transaction()?;
         // BEGIN is deferred; the first SELECT pins the cut immediately,
         // even on an empty store and before anyone asks for the first part.
         // A writer may have committed between draining the queue and opening
         // this reader. Refuse that cut, rather than upload stale shared rows.
-        if super::change_over::converting(&tx).map_err(unavailable)?
-            || shared_changes::has_notes(&tx).map_err(unavailable)?
-        {
-            return Err(Unavailable);
+        if super::change_over::converting(&tx)? || shared_changes::has_notes(&tx)? {
+            return Ok(None);
         }
-        let active = shared_changes::installed(&tx).map_err(unavailable)?;
-        let (state, change) = records::state_and_change(&tx).map_err(unavailable)?;
+        let active = shared_changes::installed(&tx)?;
+        let (state, change) = records::state_and_change(&tx)?;
         let settled = tx
-            .prepare_cached("SELECT digest FROM shared_receipts ORDER BY sequence")
-            .map_err(unavailable)?
-            .query_map([], |r| r.get(0))
-            .map_err(unavailable)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(unavailable)?;
-        Ok(Self {
+            .prepare_cached("SELECT digest FROM shared_receipts ORDER BY sequence")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(Self {
             tx,
             metadata: Snapshot {
                 state,
@@ -57,7 +61,7 @@ impl<'a> SqliteSnapshot<'a> {
             carried_done: false,
             active,
             fleet,
-        })
+        }))
     }
 
     fn part(&mut self) -> rusqlite::Result<Option<Part>> {

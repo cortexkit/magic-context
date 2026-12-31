@@ -80,6 +80,7 @@ pub(super) struct Rollout {
 #[derive(Default)]
 pub(super) struct Trace {
     pub(super) steps: std::sync::atomic::AtomicUsize,
+    pub(super) store_retries: std::sync::atomic::AtomicUsize,
     pub(super) wakes: std::sync::atomic::AtomicUsize,
     pub(super) idle: AtomicBool,
     pub(super) deferred: AtomicBool,
@@ -425,6 +426,10 @@ impl Live {
                     time.elapsed().saturating_sub(paced),
                 );
                 if let Some(reason) = engine.failure_reason() {
+                    #[cfg(test)]
+                    if activity == Activity::Retry && reason.starts_with("the local") {
+                        self.trace.store_retries.fetch_add(1, Ordering::Relaxed);
+                    }
                     reporter.round(&Err(reason.into()));
                 } else {
                     reporter.round(&Ok(Some(0)));

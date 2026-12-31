@@ -60,15 +60,19 @@ impl Checkpoint {
     }
 
     pub(super) fn after_write(&self, elapsed: Duration) -> Result<(), Unavailable> {
+        self.pause(elapsed.min(MAX_DB_PAUSE))
+    }
+
+    pub(super) fn pause(&self, delay: Duration) -> Result<(), Unavailable> {
         let mut stop = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         if self.interrupted() {
             return Err(Unavailable);
         }
-        if !*stop && elapsed >= Duration::from_millis(1) {
+        if !*stop && delay >= Duration::from_millis(1) {
             let started = Instant::now();
             stop = self
                 .changed
-                .wait_timeout_while(stop, elapsed.min(MAX_DB_PAUSE), |stop| !*stop)
+                .wait_timeout_while(stop, delay, |stop| !*stop)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
             self.waited_ns

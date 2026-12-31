@@ -340,6 +340,10 @@ impl Prepared {
                         report.checkpoint.after_write(sample.work + sample.commit)
                     }
                 });
+            let while_busy = report.checkpoint.clone();
+            live.store = live
+                .store
+                .with_busy_pause(move |delay| while_busy.pause(delay));
             live.checkpoint = report.checkpoint.clone();
             report.stage.store(2, SeqCst);
             spawn_owner(live, login.source(), Handle::current()).unwrap()
@@ -494,6 +498,7 @@ pub(super) async fn measure(computer_count: usize, rows: i64) {
         // remaining edits as mail rather than writing another snapshot.
         assert!((1..=computer_count).contains(&sums.0), "too many full-set upload identities: {:?}", sums.0);
         assert!(writes > 0);
+        assert!(computers.iter().all(|computer| computer.node.trace.store_retries.load(SeqCst) == 0), "a busy database ended a sharing step");
         check_stream(&admin, HUB_MEMORY_BOX_STREAM).await;
         check_stream(&admin, HUB_MEMORY_FILE_STREAM).await;
 
