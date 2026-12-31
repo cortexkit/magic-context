@@ -173,6 +173,9 @@ fn carry_on(
     progress.worked(1, None, What::RECORDS);
     reached(Boundary::List);
     check_stop()?;
+    if old_context.is_some() {
+        context::personal_projects(db)?;
+    }
     let numbers = memories::restore(db, key, &plan, progress)?;
     reached(Boundary::Memories);
     check_stop()?;

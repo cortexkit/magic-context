@@ -285,6 +285,11 @@ async fn damaged_chat_scopes_hold_only_their_own_project() {
         .personal()
         .expect("the chats could be read")
         .contains(&("mock".into(), "broken-project-chat".into())));
+
+    // A database that can't answer is no proof that a project is managed.
+    db.with_connection(|conn| conn.execute_batch("ALTER TABLE session_projects RENAME TO gone"))
+        .unwrap();
+    assert_eq!(module.nightly_personal_projects_from(&chats, f.now), None);
 }
 
 #[tokio::test]

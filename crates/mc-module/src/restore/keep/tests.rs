@@ -1161,6 +1161,38 @@ fn missing_undo_folder_refuses_before_opening_either_store() {
 /// The backup knows that this shared memory was deleted, on whichever
 /// computer that was.
 #[test]
+fn a_kept_project_with_only_own_chats_stays_on_this_computer() {
+    use crate::personal::projects;
+
+    let f = Fixture::new();
+    let mark = |conn: &Connection, project: &str| {
+        conn.execute(
+            "INSERT INTO context_store_meta(key, value) VALUES (?1, 'unmanaged')",
+            [format!("{}{project}", projects::PREFIX)],
+        )
+        .unwrap();
+    };
+    let backup = db(&f.backup);
+    mark(&backup, "pj-known-to-both");
+    let undo = db(&f.undo);
+    for project in ["pj-own", "pj-known-to-both"] {
+        mark(&undo, project);
+    }
+    memory(&undo, 1, ("project", "pj-own"), "Only for me", 5);
+    memory(&undo, 2, ("project", PROJECT), "For my other computers", 5);
+    drop((backup, undo));
+
+    let (context, _) = f.finish();
+    context.with_connection(|conn| {
+        assert!(projects::held(conn, "pj-own").unwrap());
+        // Until the registry answers, nobody may take the project for a personal one.
+        assert!(!projects::unmanaged(conn, "pj-own"));
+        assert!(projects::unmanaged(conn, "pj-known-to-both"));
+        assert!(!projects::held(conn, PROJECT).unwrap());
+    });
+}
+
+#[test]
 fn a_memory_that_the_backup_knows_as_deleted_stays_deleted() {
     let f = Fixture::new();
     seed(&f);
