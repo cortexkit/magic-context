@@ -42,6 +42,10 @@ Times are in the computer's time zone. These are the tasks of a software project
 
 **It shares memory between your computers.** When you have joined your computers into one group (your fleet), memories written on one appear on the others. They travel encrypted, and only your own computers hold the keys.
 
+Your hub, which connects your computers, needs only a little space for that. A change waits there for two weeks at most, and one packed, encrypted file holds the full set. A new computer, or one that was off for longer, reads that file and is up to date. When two computers change the same memory, your own edit wins over one by an agent or a nightly task.
+
+Versions before 1.0.0-beta.1 kept every change on the hub. Your computers move to the new form by themselves, two weeks after the hub's computer first ran 1.0.0-beta.1; until then they share as before. Update all your computers in that time. One that still has an older version afterwards keeps its memories and works on its own, and shares again once it's updated. After a computer has moved to the new form, `ck upgrade --undo` can't take it back to a version before 1.0.0-beta.1.
+
 **Which chats it covers.** Every chat you hold in CortexKit, whether it runs on CortexKit's own Model Runner or in OpenCode, Pi, Claude Code or Antigravity. Summaries and background work use models from your own accounts; AI Model Routing picks them.
 
 **The chats in your own OpenCode 2 and Pi.** When CortexKit's Setup has taken one of these apps over, Magic Context also looks after the chats that you start there yourself. They differ from a Fonso's chats in three ways:
@@ -176,7 +180,7 @@ A project's or a workspace's settings cover only part of the keys, and cannot wi
 
 - Summaries are written by a model and can be wrong or incomplete. The original messages are kept, and the agent can read them again.
 - With memory sharing on, every memory is shared with your other computers, including one marked sensitive.
-- `ck health` warns when shared memories have used three quarters of the hub's space and again at 95%. If the hub fills up, changes to memories no longer reach your other computers.
+- `ck health` says when the hub has no room left for shared memories. Changes to memories then stay on the computer where they were made until there is room again. While your computers still share in the old form, it also warns at three quarters of the space and at 95%.
 - Deleting a memory in the Alfonso app is permanent: its history, embeddings and search entries go with it.
 - A hosted embedding or reranking service you configure receives the text it is asked to embed or rank.
 
@@ -846,6 +850,7 @@ To look for damage inside the store files, stop Magic Context with `ck module st
 | The message bus has been unreachable for over a minute, so memory sharing and background work wait. | Check that the CortexKit service is running. Work resumes by itself when the bus is back. |
 | Memory sharing has waited over an hour for this computer to catch up with the fleet's keys. | Check that your other computers are online. |
 | Memory sharing has waited over an hour for a hub move or fleet join to finish. | Finish or cancel the join. |
+| Shared memories were written by a newer version of Magic Context. They show up here after `ck upgrade`. | Run `ck upgrade` on this computer. |
 | Running with default settings until the saved settings are approved. | Approve the saved settings. |
 | The memory-sharing status has not refreshed for 10 minutes; sharing may be stuck. | Restart Magic Context. If the sentence returns, report it with the log. |
 
