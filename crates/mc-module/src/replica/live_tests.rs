@@ -881,8 +881,14 @@ async fn a_deletion_for_good_leaves_the_text_in_no_file_of_either_computer() {
     crate::retire::wal::reset_erased_context(&there.path);
     other_computer_shares(&server, &there).await;
     until(|| memories(&here) == 2).await;
-    until(|| copies(&here) == 0).await;
-    assert_eq!(copies(&there), 0);
+    // Every look reads both files, which is too slow for the many that `until` takes.
+    for _ in 0..200 {
+        if copies(&here) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!((copies(&here), copies(&there)), (0, 0));
     task.stop().await;
 }
 
