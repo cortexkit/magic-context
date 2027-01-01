@@ -57,6 +57,7 @@ fn only_settings_that_guard_something_ask_who_is_there() {
         "/execute_threshold_tokens/*",
         "/mural/enabled",
         "/project_docs/enabled",
+        "/own_chats/manage",
         "/protected_tools/*",
         "/memory/enabled",
         "/memory/auto_promote",
@@ -635,6 +636,7 @@ fn simple_and_expert_settings_are_pinned() {
             "/memory/auto_promote",
             "/memory/auto_search/enabled",
             "/memory/enabled",
+            "/own_chats/manage",
             "/project_docs/enabled",
         ])
     );
@@ -954,6 +956,8 @@ fn reader_keys() -> BTreeSet<String> {
         "/language",
         "/keep_subagents",
         "/clock_note",
+        // `Config::personal_mode`.
+        "/own_chats/manage",
         // `commit_clusters` and `caveman`.
         "/commit_cluster_trigger/enabled",
         "/commit_cluster_trigger/min_clusters",

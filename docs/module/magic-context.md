@@ -197,6 +197,16 @@ To switch Magic Context off for your own chats in one project, write `"enabled":
 
 Some settings, such as when context is reduced, can differ from model to model: `default` applies to every model, and an entry for a provider and model (`anthropic/claude-opus-5-6`) or a model alone takes its place there.
 
+### `/own_chats`
+
+**Your own OpenCode and Pi chats.** What Magic Context does in the chats that you open yourself in an app connected to CortexKit.
+
+### `/own_chats/manage`
+
+**Magic Context in your own chats.** `all`: it adds your memories and project documents, and shortens long chats with summaries. `memories`: it adds the memories and documents, and the app shortens its chats itself. `nothing`: it stays out of these chats.
+
+Default: `all`. Set by: you. Level: Simple.
+
 ### `/execute_threshold_percentage`
 
 **Reduce context at (percent).** Context usage, as a percentage of the usable window, at which Magic Context starts to reduce the context: `default` for every model, plus entries for provider/model or model keys.

@@ -2,45 +2,70 @@ use super::*;
 
 #[test]
 fn choices_and_nightly_match_the_handover_examples() {
-    macro_rules! fixture {
-        ($name:literal) => {
-            (
-                $name,
-                include_str!(concat!(
-                    "../../testdata/old-plugin-report-v1/",
-                    $name,
-                    ".json"
-                )),
-            )
-        };
-    }
-    for (name, fixture) in [
-        fixture!("both-apps"),
-        fixture!("chat-model-first"),
-        fixture!("left-behind"),
-        fixture!("nothing-set"),
-        fixture!("project-file-names-a-nightly-model"),
-        fixture!("project-uses-a-named-profile"),
-        fixture!("mixed-sources-and-empty-overrides"),
-        fixture!("settings-with-keys-and-offs"),
-    ] {
-        let fixture: Value = serde_json::from_str(fixture).unwrap();
-        let old = &fixture["old_settings"];
-        let projects = old["projects"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(folder, settings)| Project {
-                folder,
-                project_id: Some("pj-0000000000000001"),
-                settings,
-            })
-            .collect::<Vec<_>>();
-        let actual = serde_json::to_value(report(&old["user"], &projects)).unwrap();
+    let mut modes = std::collections::BTreeSet::new();
+    for (name, fixture) in recorded_reports("old-plugin-report-v2") {
+        let actual = report_fixture(&fixture["old_settings"]);
         assert_eq!(actual["choices"], fixture["choices"], "{name}");
         assert_eq!(actual["nightly"], fixture["nightly"], "{name}");
         assert_eq!(actual["settings"], fixture["settings"], "{name}");
         assert_eq!(actual.get("left"), fixture.get("left"), "{name}");
+        assert_eq!(actual["manages"], fixture["manages"], "{name}");
+        let mode = actual["manages"].as_str().unwrap();
+        assert_eq!(
+            actual["settings"]
+                .pointer("/own_chats/manage")
+                .and_then(Value::as_str),
+            match mode {
+                "head" => Some("memories"),
+                "nothing" => Some("nothing"),
+                "context" => None,
+                _ => panic!("{name}: {mode}"),
+            },
+            "{name}"
+        );
+        modes.insert(mode.to_owned());
+    }
+    assert_eq!(
+        modes.into_iter().collect::<Vec<_>>(),
+        ["context", "head", "nothing"]
+    );
+}
+
+#[test]
+fn published_v1_reports_are_readable_without_the_new_setting() {
+    let reports = recorded_reports("old-plugin-report-v1");
+    assert_eq!(reports.len(), 8);
+    for (name, fixture) in reports {
+        assert!(fixture["choices"]["apps"].is_array(), "{name}");
+        assert!(fixture["nightly"].is_array(), "{name}");
+        assert!(fixture["settings"].is_object(), "{name}");
+        assert_eq!(fixture["manages"], "context", "{name}");
+        assert!(fixture["settings"].get("own_chats").is_none(), "{name}");
+    }
+}
+
+#[test]
+fn the_setup_document_follows_the_stricter_app_choice() {
+    let off = json!({"enabled": false});
+    let memories = json!({"compaction": {"enabled": false}});
+    let all = json!({"own_chats": {"manage": "all"}, "enabled": false});
+    let authored = report(&all, &[]);
+    assert_eq!(authored.manages, Manages::Context);
+    assert_eq!(authored.settings["own_chats"]["manage"], "all");
+    for (a, b, manages, choice) in [
+        (&memories, &off, Manages::Nothing, "nothing"),
+        (&all, &memories, Manages::Head, "memories"),
+    ] {
+        for (oc, pi) in [(a, b), (b, a)] {
+            let result =
+                report_for_app_files(&[(App::Opencode2, Some(oc)), (App::Pi, Some(pi))], &[]);
+            assert_eq!(result.manages, manages);
+            assert_eq!(result.settings["own_chats"]["manage"], choice);
+            assert!(!result
+                .left
+                .iter()
+                .any(|entry| entry.setting == "own_chats.manage"));
+        }
     }
 }
 
@@ -597,38 +622,61 @@ fn folders_with_one_project_id_agree_per_consumer_and_plugin_setting() {
     );
 }
 
+fn recorded_reports(version: &str) -> Vec<(String, Value)> {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(version);
+    let mut files: Vec<_> = std::fs::read_dir(from)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let fixture = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (name, fixture)
+        })
+        .collect()
+}
+
+fn report_fixture(old: &Value) -> Value {
+    let projects = old["projects"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(folder, settings)| Project {
+            folder,
+            project_id: Some("pj-0000000000000001"),
+            settings,
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_value(report(&old["user"], &projects)).unwrap()
+}
+
 /// Write the whole report beside each example's old settings:
-/// `OLD_PLUGIN_REPORT_OUT=<folder> cargo test -p mc-ports record_old_plugin_reports -- --ignored`.
+/// `OLD_PLUGIN_REPORT_OUT=<folder> cargo test -p mc-ports --features managed-settings --lib record_old_plugin_reports -- --ignored`.
 #[test]
 #[ignore = "recorder"]
 fn record_old_plugin_reports() {
     let out = std::path::PathBuf::from(std::env::var_os("OLD_PLUGIN_REPORT_OUT").unwrap());
-    let from =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/old-plugin-report-v1");
-    for entry in std::fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|kind| kind != "json") {
-            continue;
-        }
-        let fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let old = &fixture["old_settings"];
-        let projects = old["projects"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(folder, settings)| Project {
-                folder,
-                project_id: Some("pj-0000000000000001"),
-                settings,
-            })
-            .collect::<Vec<_>>();
-        let mut recorded = serde_json::Map::from_iter([("old_settings".to_owned(), old.clone())]);
-        let Value::Object(whole) = serde_json::to_value(report(&old["user"], &projects)).unwrap()
-        else {
-            unreachable!("a report is an object")
-        };
-        recorded.extend(whole);
+    let mut examples = recorded_reports("old-plugin-report-v1");
+    examples.extend([
+        (
+            "own-chats-memories.json".into(),
+            json!({"old_settings": {"user": {"compaction": {"enabled": false}}}}),
+        ),
+        (
+            "own-chats-nothing.json".into(),
+            json!({"old_settings": {"user": {"enabled": false, "compaction": {"enabled": false}}}}),
+        ),
+    ]);
+    for (name, fixture) in examples {
+        let mut recorded = report_fixture(&fixture["old_settings"]);
+        recorded["old_settings"] = fixture["old_settings"].clone();
         let text = format!("{}\n", serde_json::to_string_pretty(&recorded).unwrap());
-        std::fs::write(out.join(path.file_name().unwrap()), text).unwrap();
+        std::fs::write(out.join(name), text).unwrap();
     }
 }

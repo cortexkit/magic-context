@@ -10,6 +10,36 @@
     "project"
   ],
   "properties": {
+    "own_chats": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "additionalProperties": false,
+      "properties": {
+        "manage": {
+          "type": "string",
+          "enum": [
+            "all",
+            "memories",
+            "nothing"
+          ],
+          "default": "all",
+          "title": "Magic Context in your own chats",
+          "description": "all: it adds your memories and project documents, and shortens long chats with summaries. memories: it adds the memories and documents, and the app shortens its chats itself. nothing: it stays out of these chats.",
+          "x-ck-level": "simple",
+          "x-ck-apply": "live",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "title": "Your own OpenCode and Pi chats",
+      "description": "What Magic Context does in the chats that you open yourself in an app connected to CortexKit.",
+      "x-ck-level": "simple",
+      "x-ck-apply": "live",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
     "execute_threshold_percentage": {
       "type": "object",
       "unevaluatedProperties": false,

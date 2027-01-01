@@ -541,6 +541,54 @@ fn keys_outside_the_schema_are_removed_and_the_plugins_are_named_as_its() {
 }
 
 #[test]
+fn conversion_keeps_the_persons_choice_for_own_chats() {
+    for (file, choice, source) in [
+        (json!({"enabled": false}), Some("nothing"), Some("/enabled")),
+        (
+            json!({"compaction": {"enabled": false}}),
+            Some("memories"),
+            Some("/compaction/enabled"),
+        ),
+        (
+            json!({"enabled": false, "compaction": {"enabled": false}}),
+            Some("nothing"),
+            Some("/enabled"),
+        ),
+        (
+            json!({"enabled": true, "compaction": {"enabled": true}}),
+            None,
+            None,
+        ),
+        (
+            json!({"own_chats": {"manage": "all"}, "enabled": false}),
+            Some("all"),
+            None,
+        ),
+        (
+            json!({"own_chats": {"manage": "memories"}, "enabled": false}),
+            Some("memories"),
+            None,
+        ),
+        (
+            json!({"own_chats": {"manage": "future"}, "enabled": false}),
+            Some("nothing"),
+            Some("/enabled"),
+        ),
+    ] {
+        let (converted, notes) = convert(&file);
+        let expected =
+            choice.map_or_else(|| json!({}), |mode| json!({"own_chats": {"manage": mode}}));
+        assert_eq!(converted, expected, "{file}");
+        if let (Some(source), Some(choice)) = (source, choice) {
+            assert!(
+                notes.contains(&format!("{source}: now /own_chats/manage {choice:?}")),
+                "{notes:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn converting_a_converted_file_changes_nothing() {
     let mut files = corpus();
     files.push((

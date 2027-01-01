@@ -1,0 +1,45 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": []
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "left": [],
+    "projects": [],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "chat_model",
+      "on": false
+    },
+    {
+      "app": "pi",
+      "model": "chat_model",
+      "on": false
+    }
+  ],
+  "old_settings": {
+    "user": {
+      "execute_threshold_percentage": 65
+    }
+  },
+  "settings": {
+    "execute_threshold_percentage": {
+      "default": 65
+    }
+  },
+  "summaries": true
+}

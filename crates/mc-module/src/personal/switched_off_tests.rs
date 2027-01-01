@@ -3,6 +3,7 @@
 
 use super::tests::{database, head_setup, route, Runner};
 use crate::config::{test_support::rewrite_config, Config, Loader};
+use crate::management::Management;
 use crate::module::Module;
 use cortexkit_role_compaction::{
     notice::{Conditions, NoticeAnswer, NoticeRequest},
@@ -34,6 +35,14 @@ impl Fixture {
         rewrite_config(&path, text, tick);
     }
 
+    fn own_chats(&self, choice: &str, tick: u64) {
+        rewrite_config(
+            &self.dir.path().join("user.jsonc"),
+            &json!({"own_chats": {"manage": choice}}).to_string(),
+            tick,
+        );
+    }
+
     fn setup(&self, chat: &str, personal: bool, host_can_compact: Option<bool>) -> SetupAnswer {
         let mut request = head_setup();
         request.host_can_compact = host_can_compact;
@@ -45,6 +54,27 @@ impl Fixture {
         let route = route(self.dir.path(), chat, true, ScopeKind::Head);
         let notice = NoticeRequest::new(seq, conditions(&head_setup()));
         self.module.notice(&route.session, notice).unwrap()
+    }
+
+    async fn catalog(&self, chat: &str, personal: bool) -> (Vec<String>, String) {
+        let route = route(self.dir.path(), chat, personal, ScopeKind::Head);
+        let root = self.dir.path().to_str();
+        let arguments = json!({"preset":"head","params":{"compacting":true},
+            "system_text":{"preset":"head","params":{"compacting":true}}});
+        let bytes = self
+            .module
+            .catalog_for_route(&route, root, Some("pj-lakeside"), &arguments)
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let tools = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        let text = answer["system_text"]["text"].as_str().unwrap().to_owned();
+        (tools, text)
     }
 }
 
@@ -76,6 +106,58 @@ async fn a_changed_switch_asks_for_one_new_setup() {
     assert_eq!(fixture.notice("own", 2), NoticeAnswer::SetupRequired);
     assert_eq!(fixture.setup("own", true, Some(true)), SetupAnswer::Ready);
     assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+}
+
+#[tokio::test]
+async fn own_chats_mode_changes_the_window_and_tools_now_and_the_chat_on_its_next_message() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().to_str();
+    let personal = route(fixture.dir.path(), "own", true, ScopeKind::Head);
+    fixture.own_chats("all", 1);
+    assert_eq!(fixture.setup("own", true, Some(true)), SetupAnswer::Ready);
+    assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+
+    for (tick, choice, management, setup, memory, reduce) in [
+        (
+            2,
+            "memories",
+            Management::HeadOnly,
+            SetupAnswer::HostCompacts { head: true },
+            true,
+            false,
+        ),
+        (
+            3,
+            "nothing",
+            Management::Nothing,
+            SetupAnswer::HostCompacts { head: false },
+            false,
+            false,
+        ),
+        (
+            4,
+            "all",
+            Management::Managed,
+            SetupAnswer::Ready,
+            true,
+            true,
+        ),
+    ] {
+        fixture.own_chats(choice, tick);
+        assert_eq!(
+            fixture.module.managed_as(&personal.session, root),
+            management
+        );
+        let (tools, _) = fixture.catalog("own", true).await;
+        assert_eq!(tools.iter().any(|name| name == "ctx_memory"), memory);
+        assert_eq!(tools.iter().any(|name| name == "ctx_reduce"), reduce);
+        if management == Management::Nothing {
+            assert!(tools.is_empty());
+        }
+        assert_eq!(fixture.notice("own", 2), NoticeAnswer::SetupRequired);
+        assert_eq!(fixture.setup("own", true, Some(true)), setup);
+        assert_eq!(fixture.notice("own", 1), NoticeAnswer::Received);
+    }
 }
 
 /// `host_compacts` is only for an app that offered to compact. Asking such an
@@ -114,28 +196,27 @@ async fn an_agents_chat_ignores_the_switch_in_the_folder() {
 }
 
 #[tokio::test]
+async fn an_agents_chat_ignores_own_chats_in_the_persons_settings() {
+    let fixture = Fixture::new();
+    fixture.own_chats("nothing", 1);
+    assert_eq!(
+        fixture.setup("agent", false, Some(true)),
+        SetupAnswer::Ready
+    );
+    fixture.own_chats("memories", 2);
+    assert_eq!(fixture.notice("agent", 1), NoticeAnswer::Received);
+    assert_eq!(
+        fixture.setup("agent", false, Some(true)),
+        SetupAnswer::Ready
+    );
+    let (tools, _) = fixture.catalog("agent", false).await;
+    assert!(tools.iter().any(|name| name == "ctx_reduce"));
+}
+
+#[tokio::test]
 async fn the_tools_follow_the_folders_file_at_once() {
     let fixture = Fixture::new();
-    let personal = route(fixture.dir.path(), "own", true, ScopeKind::Head);
-    let root = fixture.dir.path().to_str();
-    let arguments = json!({"preset":"head","params":{"compacting":true},
-        "system_text":{"preset":"head","params":{"compacting":true}}});
-    let catalog = async || {
-        let bytes = fixture
-            .module
-            .catalog_for_route(&personal, root, Some("pj-lakeside"), &arguments)
-            .await
-            .unwrap();
-        let answer: Value = serde_json::from_slice(&bytes).unwrap();
-        let tools: Vec<String> = answer["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .collect();
-        let text = answer["system_text"]["text"].as_str().unwrap().to_owned();
-        (tools, text)
-    };
+    let catalog = async || fixture.catalog("own", true).await;
     fixture.project(ON, 1);
     let (tools, text) = catalog().await;
     assert!(tools.contains(&"ctx_memory".to_owned()));

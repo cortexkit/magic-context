@@ -287,6 +287,12 @@ fn report_with_safety(
 ) -> Report {
     let selected = App::ALL.into_iter().filter(|app| requested.contains(app));
     let (mut settings, settings_left) = settings::document(user, safety);
+    let manages = match super::personal_mode_in_file(user) {
+        (false, _) => Manages::Nothing,
+        (true, false) => Manages::Head,
+        (true, true) => Manages::Context,
+    };
+    settings::set_own_chats(&mut settings, manages);
     let profiles = user
         .get("profiles")
         .filter(|profiles| valid_profiles(profiles));
@@ -429,13 +435,7 @@ fn report_with_safety(
             left,
         },
         nightly,
-        manages: if user["enabled"] == false {
-            Manages::Nothing
-        } else if user["compaction"]["enabled"] == false {
-            Manages::Head
-        } else {
-            Manages::Context
-        },
+        manages,
         summaries: user["historian"]["disable"] != true,
         lost: losses(user, requested),
         keys: keys(user),

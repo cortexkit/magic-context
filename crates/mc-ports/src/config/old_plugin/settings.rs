@@ -3,10 +3,21 @@
 use serde_json::{json, Value};
 use subc_client_rs::config::{parse_layer, Layer, ValidationContext};
 
-use super::{Left, Reason, SafeText};
+use super::{Left, Manages, Reason, SafeText};
 use crate::config::{convert, edit, review};
 
 const KEY_SECTIONS: [&str; 3] = ["embedding", "rerank", "rerank_backend"];
+
+/// Keep the document Setup writes in agreement with what the report says the
+/// apps should do. Full management is the default, so it needs no new key.
+pub(super) fn set_own_chats(document: &mut Value, manages: Manages) {
+    let choice = match manages {
+        Manages::Context => return,
+        Manages::Head => "memories",
+        Manages::Nothing => "nothing",
+    };
+    document["own_chats"]["manage"] = json!(choice);
+}
 
 /// The document is there for every file, also one without a plugin setting:
 /// beside the plugin's old store the module leaves the shared file alone

@@ -1,0 +1,59 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "chat_model": true
+              },
+              {
+                "model": "openai/gpt-5.4-mini"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "left": [],
+    "projects": [],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "chat_model",
+      "on": false
+    },
+    {
+      "app": "pi",
+      "model": "chat_model",
+      "on": false
+    }
+  ],
+  "old_settings": {
+    "user": {
+      "historian": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4-mini"
+          ]
+        }
+      }
+    }
+  },
+  "settings": {},
+  "summaries": true
+}

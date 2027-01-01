@@ -215,13 +215,7 @@ impl Config {
             Self::Files(loader) => {
                 let (enabled, compaction) =
                     loader.with_cached_file(loader.user_path(), &mut config_warning, |value| {
-                        match value {
-                            Some(user) => (
-                                !setting_is_off(&user, "/enabled"),
-                                !setting_is_off(&user, "/compaction/enabled"),
-                            ),
-                            None => (true, true),
-                        }
+                        value.as_ref().map_or((true, true), personal_mode_in_file)
                     });
                 let enabled = enabled
                     && loader
@@ -808,6 +802,26 @@ fn setting_is_off(tier: &Value, path: &str) -> bool {
     tier.pointer(path).and_then(Value::as_bool) == Some(false)
 }
 
+fn own_chats_mode(value: &Value) -> Option<(bool, bool)> {
+    match value.as_str()? {
+        "all" => Some((true, true)),
+        "memories" => Some((true, false)),
+        "nothing" => Some((false, false)),
+        _ => None,
+    }
+}
+
+fn personal_mode_in_file(user: &Value) -> (bool, bool) {
+    user.pointer("/own_chats/manage")
+        .and_then(own_chats_mode)
+        .unwrap_or_else(|| {
+            (
+                !setting_is_off(user, "/enabled"),
+                !setting_is_off(user, "/compaction/enabled"),
+            )
+        })
+}
+
 fn project_allows_memory_work(project: &Value) -> bool {
     !setting_is_off(project, "/enabled") && !setting_is_off(project, "/memory/enabled")
 }
@@ -1252,7 +1266,7 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
     }
     if value.pointer("/compaction/enabled").is_some() {
         notes.push(
-            "compaction.enabled is retired and ignored: Magic Context always manages the context window"
+            "compaction.enabled only affects your own chats when set in your personal settings; Magic Context always shortens long chats for agents"
                 .to_owned(),
         );
     }

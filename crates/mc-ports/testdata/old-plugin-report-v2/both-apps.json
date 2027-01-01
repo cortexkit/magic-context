@@ -1,0 +1,138 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "effort": "low",
+                "model": "anthropic/claude-haiku-4-5"
+              },
+              {
+                "model": "openai/gpt-5.4-mini"
+              },
+              {
+                "model": "deepseek/deepseek-chat"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "model": "anthropic/claude-sonnet-4-5"
+              },
+              {
+                "model": "openai/gpt-5.4"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream.curate",
+            "order": [
+              {
+                "effort": "high",
+                "model": "openai/gpt-5.4"
+              },
+              {
+                "model": "openai/gpt-5.4"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "effort": "minimal",
+                "model": "openai/gpt-5.4-mini"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "effort": "low",
+                "model": "openai/gpt-5.4"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "left": [],
+    "projects": [],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "named",
+      "on": true
+    },
+    {
+      "app": "pi",
+      "model": "named",
+      "on": true
+    }
+  ],
+  "old_settings": {
+    "user": {
+      "dreamer": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4"
+          ],
+          "model": "anthropic/claude-sonnet-4-5",
+          "tasks": {
+            "curate": {
+              "model": "openai/gpt-5.4",
+              "variant": "high"
+            }
+          }
+        },
+        "pi": {
+          "model": "openai/gpt-5.4",
+          "thinking_level": "low"
+        }
+      },
+      "historian": {
+        "opencode": {
+          "fallback_models": [
+            "openai/gpt-5.4-mini",
+            {
+              "model": "deepseek/deepseek-chat"
+            }
+          ],
+          "model": "anthropic/claude-haiku-4-5",
+          "variant": "low"
+        },
+        "pi": {
+          "model": {
+            "model": "openai/gpt-5.4-mini",
+            "thinking_level": "minimal"
+          }
+        }
+      }
+    }
+  },
+  "settings": {
+    "dreamer": {
+      "enabled": true
+    }
+  },
+  "summaries": true
+}

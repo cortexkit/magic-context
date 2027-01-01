@@ -1,0 +1,128 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "p/summary"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "model": "p/nightly"
+              }
+            ]
+          },
+          {
+            "consumer": "magic-context.dream.keeper",
+            "order": []
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "left": [],
+    "projects": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.summary",
+            "order": [
+              {
+                "model": "local/summary"
+              }
+            ]
+          }
+        ],
+        "project_id": "pj-0000000000000001",
+        "set_by": "person"
+      },
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.dream",
+            "order": []
+          }
+        ],
+        "project_id": "pj-0000000000000001",
+        "set_by": "project_file"
+      }
+    ],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "context",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "fallbacks_only",
+      "on": true
+    },
+    {
+      "app": "pi",
+      "model": "chat_model",
+      "on": true
+    }
+  ],
+  "old_settings": {
+    "projects": {
+      "/home/example/shop": {
+        "dreamer": {
+          "opencode": {
+            "fallback_models": []
+          }
+        },
+        "profile": "local"
+      }
+    },
+    "user": {
+      "dreamer": {
+        "opencode": {
+          "fallback_models": [
+            "p/nightly"
+          ],
+          "tasks": {
+            "verify": {
+              "fallback_models": []
+            }
+          }
+        }
+      },
+      "historian": {
+        "opencode": {
+          "model": "p/summary"
+        }
+      },
+      "profiles": {
+        "local": {
+          "historian": {
+            "opencode": {
+              "model": "local/summary"
+            }
+          }
+        }
+      }
+    }
+  },
+  "settings": {
+    "dreamer": {
+      "enabled": true
+    }
+  },
+  "summaries": true
+}

@@ -1,0 +1,47 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": []
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "left": [],
+    "projects": [],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding"
+  ],
+  "manages": "head",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "chat_model",
+      "on": false
+    },
+    {
+      "app": "pi",
+      "model": "chat_model",
+      "on": false
+    }
+  ],
+  "old_settings": {
+    "user": {
+      "compaction": {
+        "enabled": false
+      }
+    }
+  },
+  "settings": {
+    "own_chats": {
+      "manage": "memories"
+    }
+  },
+  "summaries": true
+}

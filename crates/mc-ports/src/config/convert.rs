@@ -126,6 +126,7 @@ const OWN_KEYS: &[&str] = &[
     "/dreamer/projects",
     "/dreamer/tasks/keeper",
     "/embedding/module",
+    "/own_chats",
     "/prompt_surface/guidance_override_text",
     "/project_docs",
     "/rerank/enabled",
@@ -205,7 +206,10 @@ fn plan(value: &Value, installed: &BTreeSet<String>, report: Option<SettingsNote
         ..Converter::default()
     };
     match value.as_object() {
-        Some(root) => converter.root(root),
+        Some(root) => {
+            converter.root(root);
+            converter.legacy_own_chats(value);
+        }
         None => converter
             .notes
             .push("the file's top level is not an object; nothing was converted".into()),
@@ -269,12 +273,17 @@ impl Converter {
                 }
                 "language" => self.leaf(&at, value, language),
                 "keep_subagents" => self.leaf(&at, value, boolean),
-                "compaction" => {
-                    self.edits.push(Edit::remove(&at));
-                    self.notes.push(format!(
-                        "{at}: retired (Magic Context always manages the context window); removed"
-                    ));
-                }
+                "enabled" | "compaction" => {} // Converted together below.
+                "own_chats" => self.object(&at, value, &mut |this, key, at, value| match key {
+                    "manage" => this.leaf(at, value, |v| {
+                        if super::own_chats_mode(v).is_some() {
+                            Keep
+                        } else {
+                            Drop("not \"all\", \"memories\" or \"nothing\"".into())
+                        }
+                    }),
+                    _ => this.unknown(at),
+                }),
                 "clock_note" => self.leaf(&at, value, clock_note),
                 "prompt_surface" => self.prompt_surface(&at, value),
                 "embedding" => self.embedding(&at, value),
@@ -308,6 +317,49 @@ impl Converter {
                 self.notes
                     .push("/dreamer/inject_docs: now /project_docs/enabled".into());
             }
+        }
+    }
+
+    fn legacy_own_chats(&mut self, user: &Value) {
+        let target = "/own_chats/manage";
+        let authored = user
+            .pointer(target)
+            .and_then(super::own_chats_mode)
+            .is_some();
+        let choice = if authored {
+            None
+        } else {
+            match super::personal_mode_in_file(user) {
+                (false, _) => Some(("/enabled", "nothing")),
+                (true, false) => Some(("/compaction/enabled", "memories")),
+                (true, true) => None,
+            }
+        };
+        for (at, legacy) in [
+            ("/enabled", "/enabled"),
+            ("/compaction", "/compaction/enabled"),
+        ] {
+            if user.pointer(at).is_none() {
+                continue;
+            }
+            self.edits.push(Edit::remove(at));
+            match choice {
+                Some((source, mode)) if source == legacy => {
+                    self.notes.push(format!("{source}: now {target} {mode:?}"));
+                }
+                Some(_) => self
+                    .notes
+                    .push(format!("{at}: superseded by {target}; removed")),
+                None if authored => self
+                    .notes
+                    .push(format!("{at}: {target} is already set; removed")),
+                None => self.notes.push(format!(
+                    "{at}: the default for your own chats still applies; removed"
+                )),
+            }
+        }
+        if let Some((source, mode)) = choice {
+            self.set_from(source, target.into(), json!(mode));
         }
     }
 

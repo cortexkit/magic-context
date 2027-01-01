@@ -299,7 +299,11 @@
           "on": false
         }
       ],
-      "settings": {},
+      "settings": {
+        "own_chats": {
+          "manage": "nothing"
+        }
+      },
       "summaries": true
     }
   },

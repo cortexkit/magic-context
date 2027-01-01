@@ -55,7 +55,14 @@ fn merge_shared(first: &mut Report, second: &mut Report, a: &Value, b: &Value) {
     extend_unique(&mut first.left, std::mem::take(&mut second.left));
     extend_unique(&mut first.lost, std::mem::take(&mut second.lost));
     extend_unique(&mut first.keys, std::mem::take(&mut second.keys));
+    first.manages = first.manages.max(second.manages);
+    if first.manages != Manages::Context {
+        // The stricter choice replaces either app's value; it is not a
+        // setting to drop on disagreement like the ones merged below.
+        second.settings.as_object_mut().unwrap().remove("own_chats");
+    }
     merge_settings(&mut first.settings, &second.settings, "", &mut first.left);
+    settings::set_own_chats(&mut first.settings, first.manages);
 
     // When legacy files disagree, report the conflict and use the more
     // restrictive value for the required manages and summaries fields.
@@ -76,7 +83,6 @@ fn merge_shared(first: &mut Report, second: &mut Report, a: &Value, b: &Value) {
             conflict(&mut first.left, name);
         }
     }
-    first.manages = first.manages.max(second.manages);
     first.summaries &= second.summaries;
     if first.nightly[0].on != second.nightly[0].on {
         if let Some(fields) = first.settings["dreamer"].as_object_mut() {

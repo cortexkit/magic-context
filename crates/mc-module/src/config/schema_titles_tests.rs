@@ -104,6 +104,36 @@ fn a_group_with_only_hidden_settings_is_hidden_too() {
         .expect("a file with the hidden key is valid");
 }
 
+#[test]
+fn own_chats_is_visible_and_valid_only_in_the_persons_settings() {
+    let group = &catalog_value()["properties"]["own_chats"];
+    let manage = &group["properties"]["manage"];
+    assert!(group.get("x-ck-hidden").is_none());
+    assert!(manage.get("x-ck-hidden").is_none());
+    assert_eq!(group["x-ck-layers"], serde_json::json!(["user"]));
+    assert_eq!(manage["x-ck-layers"], serde_json::json!(["user"]));
+    assert_eq!(manage["default"], "all");
+    assert_eq!(manage["x-ck-level"], "simple");
+    assert_eq!(manage["x-ck-apply"], "live");
+
+    let schema = crate::config::review::schema();
+    let context = ValidationContext::new(crate::MODULE_ID, None);
+    for mode in ["all", "memories", "nothing"] {
+        let file = serde_json::json!({"own_chats": {"manage": mode}});
+        assert!(schema.validate_layer(Layer::User, &file, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &file, &context).is_err());
+        }
+    }
+    assert!(schema
+        .validate_layer(
+            Layer::User,
+            &serde_json::json!({"own_chats": {"manage": "sometimes"}}),
+            &context,
+        )
+        .is_err());
+}
+
 /// Every kind the module schedules or runs.
 fn task_kinds() -> BTreeSet<&'static str> {
     crate::dreamer::engine::scheduled_kinds()

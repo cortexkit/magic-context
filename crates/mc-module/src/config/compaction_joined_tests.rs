@@ -11,7 +11,7 @@ use crate::config::{
 const OPUS: &str = "anthropic/claude-opus-5-5";
 
 #[test]
-fn a_config_with_compaction_enabled_loads_logs_it_retired_once_and_keeps_ctx_reduce() {
+fn a_config_with_compaction_enabled_loads_logs_its_scope_once_and_keeps_ctx_reduce() {
     let root = temp_config("compaction-retired");
     let user = root.join("user.jsonc");
     let loader = Loader::with_user_path(user.clone());
@@ -36,7 +36,7 @@ fn a_config_with_compaction_enabled_loads_logs_it_retired_once_and_keeps_ctx_red
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].ends_with(
-            "compaction.enabled is retired and ignored: Magic Context always manages the context window"
+            "compaction.enabled only affects your own chats when set in your personal settings; Magic Context always shortens long chats for agents"
         ),
         "{lines:?}"
     );

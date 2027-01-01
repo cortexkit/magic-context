@@ -1,0 +1,86 @@
+{
+  "choices": {
+    "apps": [
+      {
+        "app": "opencode2",
+        "choices": [
+          {
+            "consumer": "magic-context.dream",
+            "order": [
+              {
+                "model": "openai/gpt-5.4"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "app": "pi",
+        "choices": []
+      }
+    ],
+    "left": [
+      {
+        "reason": "not_a_model",
+        "setting": "historian.opencode.model",
+        "value": "claude-haiku-4-5"
+      },
+      {
+        "reason": "other_app",
+        "setting": "historian.omp"
+      },
+      {
+        "reason": "no_counterpart",
+        "setting": "dreamer.opencode.tasks.curate.timeout_minutes"
+      }
+    ],
+    "projects": [],
+    "version": 1
+  },
+  "keys": [],
+  "lost": [
+    "local_embedding",
+    "own_tuning"
+  ],
+  "manages": "context",
+  "nightly": [
+    {
+      "app": "opencode2",
+      "model": "named",
+      "on": true
+    },
+    {
+      "app": "pi",
+      "model": "chat_model",
+      "on": true
+    }
+  ],
+  "old_settings": {
+    "user": {
+      "dreamer": {
+        "opencode": {
+          "model": "openai/gpt-5.4",
+          "tasks": {
+            "curate": {
+              "timeout_minutes": 30
+            }
+          }
+        }
+      },
+      "historian": {
+        "omp": {
+          "model": "openai/gpt-5.4-mini"
+        },
+        "opencode": {
+          "model": "claude-haiku-4-5"
+        }
+      }
+    }
+  },
+  "settings": {
+    "dreamer": {
+      "enabled": true
+    }
+  },
+  "summaries": true
+}

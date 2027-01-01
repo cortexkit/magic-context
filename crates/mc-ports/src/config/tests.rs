@@ -136,6 +136,52 @@ fn personal_project_can_disable_magic_context_but_cannot_enable_it_or_set_compac
 }
 
 #[test]
+fn own_chats_mode_prefers_a_known_user_choice_and_keeps_the_project_veto() {
+    let (dir, user, project) = personal_settings_fixture();
+    let root = dir.path().to_str();
+    let config = Config::Files(Loader::with_user_path(user.clone()));
+    for (tick, (file, expected)) in [
+        (
+            r#"{"own_chats":{"manage":"all"},"enabled":false,"compaction":{"enabled":false}}"#,
+            (true, true),
+        ),
+        (
+            r#"{"own_chats":{"manage":"memories"},"enabled":false}"#,
+            (true, false),
+        ),
+        (
+            r#"{"own_chats":{"manage":"nothing"},"enabled":true}"#,
+            (false, false),
+        ),
+        (
+            r#"{"own_chats":{"manage":"future"},"compaction":{"enabled":false}}"#,
+            (true, false),
+        ),
+        (
+            r#"{"own_chats":{"manage":false},"enabled":false}"#,
+            (false, true),
+        ),
+        (r#"{"compaction":{"enabled":false}}"#, (true, false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rewrite_config(&user, file, tick as u64 + 1);
+        rewrite_config(
+            &project,
+            r#"{"enabled":true,"own_chats":{"manage":"all"}}"#,
+            1,
+        );
+        assert_eq!(config.personal_mode(root), expected, "{file}");
+        rewrite_config(&project, r#"{"enabled":false}"#, 2);
+        assert_eq!(config.personal_mode(root), (false, expected.1), "{file}");
+    }
+    rewrite_config(&user, "{}", 10);
+    rewrite_config(&project, r#"{"own_chats":{"manage":"nothing"}}"#, 3);
+    assert_eq!(config.personal_mode(root), (true, true));
+}
+
+#[test]
 fn personal_project_nightly_vetoes_do_not_enable_work_or_replace_user_settings() {
     let (dir, user, project) = personal_settings_fixture();
     let root = dir.path().to_str().unwrap();
