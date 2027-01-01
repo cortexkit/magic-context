@@ -99,7 +99,8 @@ Beside a chat, the **Context** pane shows what the next request contains and wha
 - *Stop a memory from being used:* archive it under Memories, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open Memories, the project, Dreamer, and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* switch [`/dreamer/project_settings/maintenance`](#/dreamer/project_settings/maintenance) on or off for a project, or set [`/dreamer/maintenance_default`](#/dreamer/maintenance_default) for the projects that follow it. While maintenance is off for a project, its Dreamer tab shows no tasks.
-- *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Search by meaning:* by default this uses the Local AI Engine when it is available. After the engine changes its search model, older text is prepared again in the background, and search by meaning finds it again as that goes on. On a laptop without a usable graphics card, older chats wait to be prepared while it runs on battery, from Local AI Engine 0.1.0-alpha.13 on. To change that, switch off *Pause background work on battery* in the engine's settings. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Questions in another language:* a question in one language finds texts in another, for example a German question about English memories. Best results come with the Local AI Engine's ranking model for text in many languages (`mmbert-reranker-base`, needs a graphics card). Without it, Magic Context leaves hits in other languages where search by meaning put them.
 - *Summaries in your language:* set [`/language`](#/language).
 
 **Coming from Legacy Magic Context (the 0.49 plugin).** Magic Context in CortexKit keeps its own store and never changes the plugin's. While you set up CortexKit, it can import your chats, summaries, notes and memories from the plugin; the originals stay where they are, and the plugin goes on working with them.
@@ -579,7 +580,7 @@ Default: empty. Set by: you. Level: Advanced.
 
 ### `/rerank_backend/model`
 
-**Reranker model.** This model applies only to hosted reranking; the Local AI Engine always uses the computer's default model for this task.
+**Reranker model.** This model applies only to hosted reranking; from the Local AI Engine, Magic Context takes its model for text, or the computer's default one when there's none.
 
 Default: empty. Set by: you. Level: Advanced.
 

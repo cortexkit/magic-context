@@ -2352,7 +2352,7 @@
           "type": "string",
           "default": "",
           "title": "Reranker model",
-          "description": "This model applies only to hosted reranking; the Local AI Engine always uses the computer's default model for this task.",
+          "description": "This model applies only to hosted reranking; from the Local AI Engine, Magic Context takes its model for text, or the computer's default one when there's none.",
           "x-ck-shown-when": {
             "setting": "/rerank_backend/provider",
             "equals": "remote"
