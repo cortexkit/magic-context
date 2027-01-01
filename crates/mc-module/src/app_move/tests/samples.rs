@@ -1,12 +1,12 @@
 use super::*;
 
-const PREVIEW: &str = include_str!("../../../testdata/mc-app-move-v1/preview.json");
-const RECORDINGS: &str = include_str!("../../../testdata/mc-app-move-v1/recorded.json");
+const PREVIEW: &str = include_str!("../../../testdata/mc-app-move-v2/preview.json");
+const RECORDINGS: &str = include_str!("../../../testdata/mc-app-move-v2/recorded.json");
 
 #[test]
 fn move_examples_have_current_checksums() {
     use sha2::{Digest, Sha256};
-    let readme = include_str!("../../../testdata/mc-app-move-v1/README.md");
+    let readme = include_str!("../../../testdata/mc-app-move-v2/README.md");
     let sums = [
         ("README.md", readme),
         ("preview.json", PREVIEW),
@@ -17,7 +17,7 @@ fn move_examples_have_current_checksums() {
     .collect::<String>();
     assert_eq!(
         sums,
-        include_str!("../../../testdata/mc-app-move-v1/SHA256SUMS")
+        include_str!("../../../testdata/mc-app-move-v2/SHA256SUMS")
     );
 }
 
