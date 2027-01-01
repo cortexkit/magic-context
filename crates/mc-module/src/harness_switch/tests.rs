@@ -688,6 +688,83 @@ async fn harness_switch_leaves_pi_settled_at_rows_at_the_source_id() {
 }
 
 #[tokio::test]
+async fn switch_logs_one_private_timing_breakdown_for_each_operation() {
+    let _serial = SERIAL.lock().await;
+    let fixture = Fixture::new();
+    let request = forward("trace-switch-id");
+    let refused_check = params("refused-check-id", "list-nowhere", FORWARD.as_bytes());
+    let refused_run = forward("refused-run-id");
+    assert_eq!(
+        fixture.settle(MOVE_CHECK, &refused_run).await,
+        Ok(ok_check())
+    );
+    let bytes = fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .remove("list-forward")
+        .unwrap();
+    let mut refused_log = crate::test_log::capture();
+    for (method, refused) in [(MOVE_CHECK, &refused_check), (MOVE_RUN, &refused_run)] {
+        let error = fixture.outcome(method, refused).await.unwrap_err();
+        assert_eq!(error.code, list::LIST_GONE);
+    }
+    refused_log.stop();
+    let refused_log = refused_log.text();
+    fixture
+        .lists
+        .lists
+        .lock()
+        .unwrap()
+        .insert("list-forward".into(), bytes);
+    let log = crate::test_log::capture();
+    assert_eq!(fixture.settle(MOVE_CHECK, &request).await, Ok(ok_check()));
+    assert_eq!(
+        fixture.settle(MOVE_RUN, &request).await.unwrap()["state"],
+        "done"
+    );
+    let log = log.text();
+    for (operation, is_write) in [("move.check", false), ("move.run", true)] {
+        let marker = format!("ck-mc: harness switch: {operation} timings");
+        let refused_lines: Vec<_> = refused_log
+            .lines()
+            .filter(|line| line.contains(&marker))
+            .collect();
+        assert_eq!(refused_lines.len(), 1, "{refused_log}");
+        let refused_id = if is_write {
+            "refused-run-id"
+        } else {
+            "refused-check-id"
+        };
+        assert!(refused_lines[0].contains(&format!("switch_id={refused_id}")));
+        assert!(refused_lines[0].contains(" ok=false"));
+        let lines: Vec<_> = log.lines().filter(|line| line.contains(&marker)).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let line = lines[0];
+        for field in [
+            "elapsed_ms",
+            "plan_read_ms",
+            "plan_save_ms",
+            "write_ms",
+            "slowest_tables_ms",
+            "pause_ms",
+            "checkpoint_ms",
+            "lock_wait_ms",
+            "first_view_ms",
+        ] {
+            assert!(line.contains(&format!(" {field}=")), "{line}");
+        }
+        assert_eq!(line.contains("slowest_tables_ms=[]"), !is_write, "{line}");
+        assert!(line.contains("switch_id=trace-switch-id"));
+        assert!(!line.contains(&source().session));
+        assert!(!line.contains(&destination().session));
+    }
+    let conn = Connection::open(fixture.path("context.db")).unwrap();
+    crate::move_in::tests::summary_word_integrity(&conn);
+}
+
+#[tokio::test]
 async fn a_run_moves_and_a_repeat_answers_the_same_bytes_writing_nothing() {
     let _serial = SERIAL.lock().await;
     let mut fixture = Fixture::new();

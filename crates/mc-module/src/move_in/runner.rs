@@ -763,6 +763,8 @@ fn run(
                 move_batches::discard_staging(conn, key, None)?;
             }
         }
+        let reading =
+            crate::harness_switch::timing::start(crate::harness_switch::timing::Part::Plan);
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let prepared = movement.prepare(&tx, store, None)?;
         let stamp = if matches!(&prepared, Prepared::Start(_, _, _, Some(_))) {
@@ -776,6 +778,7 @@ fn run(
             None
         };
         drop(tx);
+        drop(reading);
         if movement.sealed.is_some() {
             for key in &stages {
                 move_batches::discard_staging(conn, key, None)?;
@@ -833,7 +836,12 @@ fn run(
             (record, previous, view)
         }
         Prepared::Start(plan, record, previous, Some(preview)) => {
-            let view = preview.render(Arc::clone(db), config, request, &record, movement.sealed)?;
+            let view = {
+                let _first = crate::harness_switch::timing::start(
+                    crate::harness_switch::timing::Part::FirstView,
+                );
+                preview.render(Arc::clone(db), config, request, &record, movement.sealed)?
+            };
             let stamp = fingerprint.expect("a prepared guarded move has a source fingerprint");
             let mut marker = json!({"version":3,"state":"moving","source_runner_entries":true,
                 "runner":target.runner,"harness":target.harness,"session":target.session,
@@ -898,6 +906,9 @@ fn run(
         Some(prepared) => prepared,
         None => {
             // Same-name moves retain the original unguarded write path.
+            let _first = crate::harness_switch::timing::start(
+                crate::harness_switch::timing::Part::FirstView,
+            );
             let snapshot::SessionInputs {
                 mut session,
                 settings,

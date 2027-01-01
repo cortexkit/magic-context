@@ -1488,6 +1488,7 @@ impl ReplayBatch {
         index: usize,
         ordinal_update: &'static str,
     ) -> Result<Self, String> {
+        let _read = crate::harness_switch::timing::start(crate::harness_switch::timing::Part::Plan);
         let batch = read_batch(conn, key, index)?;
         let mut body_bytes = 0usize;
         let mut unsized_fts = false;
@@ -1598,9 +1599,11 @@ pub(crate) fn transaction_measured<T>(
     phase: &str,
     write: impl FnOnce(&Connection) -> Result<T, String>,
 ) -> Result<(T, std::time::Duration), String> {
+    let lock = crate::harness_switch::timing::start(crate::harness_switch::timing::Part::Lock);
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    drop(lock);
     let started = std::time::Instant::now();
     #[cfg(any(test, feature = "context-db-timing"))]
     let search_clock = if phase == FTS_PHASE {
@@ -1620,6 +1623,7 @@ pub(crate) fn transaction_measured<T>(
         }
     };
     let held = started.elapsed();
+    crate::harness_switch::timing::wrote(phase, held);
     #[cfg(any(test, feature = "context-db-timing"))]
     if let Some(clock) = search_clock.filter(|_| result.is_ok()) {
         clock.stop().save_replay(FTS_PHASE);

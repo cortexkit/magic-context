@@ -64,6 +64,7 @@ use crate::move_in::MoveList;
 use crate::routing::Router;
 
 pub mod list;
+pub(crate) mod timing;
 mod wrapup;
 pub use wrapup::{hint_bytes, unwatch_bytes, watch_params, ChatParams, WrapupParams};
 use wrapup::{serve_wrapup, summarizer_read};
@@ -1621,15 +1622,42 @@ where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
+    let timing = timing::Report::default();
+    let switch_id = params.switch_id.clone();
+    let answer = check_timed(module, params, owner, &timing).await;
+    let ok = answer.as_ref().is_ok_and(|value| value["ok"] == true);
+    let obstacles = answer
+        .as_ref()
+        .ok()
+        .and_then(|value| value["obstacles"].as_array())
+        .map_or(0, Vec::len);
+    timing.check(&switch_id, started.elapsed(), ok, obstacles);
+    answer
+}
+
+async fn check_timed<C>(
+    module: &Module<C>,
+    params: MoveParams,
+    owner: u64,
+    timing: &timing::Report,
+) -> Outcome
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
     let _hold = hold(module, &params, SwitchKind::Check, owner).await?;
     module
         .retract_idle_sends(&params.source.session_ref())
         .await;
-    let request = read_list(module, &params).await?;
+    let began = Instant::now();
+    let request = read_list(module, &params).await;
+    timing.add(timing::Part::Plan, began.elapsed());
+    let request = request?;
     let (context_db, sessions_db) = module.store_paths().ok_or_else(store_unavailable)?;
-    let switch_id = params.switch_id.clone();
     let config = module.settings();
-    let answer = tokio::task::spawn_blocking(move || {
+    let timing = timing.clone();
+    tokio::task::spawn_blocking(move || {
+        let _bound = timing.bind();
+        let _read = timing::start(timing::Part::Plan);
         #[cfg(test)]
         before_store_work();
         // The mover's read-only twin, on connections of its own that make
@@ -1703,15 +1731,7 @@ where
         })
     })
     .await
-    .map_err(stopped)??;
-    tracing::info!(
-        switch_id = %switch_id,
-        ok = answer["ok"] == true,
-        obstacles = answer["obstacles"].as_array().map_or(0, Vec::len),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "ck-mc: harness switch: move.check answered"
-    );
-    Ok(answer)
+    .map_err(stopped)?
 }
 
 #[cfg(test)]
@@ -1879,8 +1899,30 @@ where
     C: RunnerClient + Router + Send + Sync + 'static,
 {
     let started = Instant::now();
+    let timing = timing::Report::default();
+    let switch_id = params.switch_id.clone();
+    let answer = run_timed(module, params, owner, &timing).await;
+    let advanced = answer
+        .as_ref()
+        .is_ok_and(|value| value["source_advanced"] == true);
+    timing.run(&switch_id, started.elapsed(), answer.is_ok(), advanced);
+    answer
+}
+
+async fn run_timed<C>(
+    module: &Module<C>,
+    params: MoveParams,
+    owner: u64,
+    timing: &timing::Report,
+) -> Outcome
+where
+    C: RunnerClient + Router + Send + Sync + 'static,
+{
     let hold = hold(module, &params, SwitchKind::Check, owner).await?;
-    let request = read_list(module, &params).await?;
+    let began = Instant::now();
+    let request = read_list(module, &params).await;
+    timing.add(timing::Part::Plan, began.elapsed());
+    let request = request?;
     #[cfg(test)]
     if let Some(quiescing) = QUIESCING.lock().unwrap().take() {
         let _ = quiescing.send(());
@@ -1893,7 +1935,9 @@ where
     let names = params.names();
     let failed = std::sync::Arc::new(Mutex::new(None));
     let put_back_failed = std::sync::Arc::clone(&failed);
+    let timing = timing.clone();
     let joined = tokio::task::spawn_blocking(move || -> Result<crate::move_in::Moved, Refusal> {
+        let _bound = timing.bind();
         let failed = put_back_failed;
         // As `ck-mc move-in` does: an agent-data move that holds either name
         // refuses before any write.
@@ -1931,8 +1975,11 @@ where
             if standing != Standing::Unstarted {
                 return Ok(None);
             }
-            crate::move_in::validate_closed_start(conn, &store, &request, &work.source.runner)
-                .map_err(mover_refusal)?;
+            {
+                let _read = timing::start(timing::Part::Plan);
+                crate::move_in::validate_closed_start(conn, &store, &request, &work.source.runner)
+                    .map_err(mover_refusal)?;
+            }
             let prior: Option<String> = conn
                 .query_row(
                     "SELECT value FROM schema_migrations_meta WHERE key = ?1",
@@ -1962,6 +2009,7 @@ where
                 messages_checksum: request.messages_checksum(),
                 list_tag_floor: Some(request.list_tag_floor()),
             };
+            let _save = timing::start(timing::Part::Save);
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
                 rusqlite::params![
@@ -2034,12 +2082,6 @@ where
     // The new chat's rows are in place: the app reads know it before its
     // first Setup.
     module.app_installed(&params.destination.session_ref());
-    tracing::info!(
-        switch_id = %params.switch_id,
-        source_advanced = moved.source_advanced,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "ck-mc: harness switch: move.run finished"
-    );
     let late_rows: u64 = moved.late_source_rows.values().sum();
     if late_rows > 0 {
         tracing::info!(

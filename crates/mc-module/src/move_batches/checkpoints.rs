@@ -23,6 +23,7 @@ fn pause_after_write(held: Duration) {
     if crate::move_in::tests::writer::record_pause(pause) {
         return;
     }
+    let _pause = crate::harness_switch::timing::start(crate::harness_switch::timing::Part::Pause);
     std::thread::sleep(pause);
 }
 
@@ -169,6 +170,8 @@ impl<'a> Writer<'a> {
             self.conn.is_autocommit(),
             "checkpoint must run outside a transaction"
         );
+        let _checkpoint =
+            crate::harness_switch::timing::start(crate::harness_switch::timing::Part::Checkpoint);
         #[cfg(test)]
         let started = std::time::Instant::now();
         let (busy, log, copied): (i64, i64, i64) = self
