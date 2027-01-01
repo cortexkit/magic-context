@@ -196,6 +196,70 @@ async fn start(config: SessionConfig) -> Runner<TestProvider> {
     runner
 }
 
+/// The provider hands over a view after the step's boundary, and then the
+/// step's request rides. The view goes into that request, also when the ride
+/// brings another one that the runner refuses. The next request then finds
+/// the same prefix.
+#[tokio::test]
+async fn a_view_that_waits_goes_into_the_request_of_a_ride_without_one() {
+    for answer_refused in [false, true] {
+        let mut runner = start(config(Kind::OpenAi, free(), 40_000)).await;
+        *runner.provider().version.lock().unwrap() = 1;
+        *runner.provider().on_ride.lock().unwrap() = Some(once(move |host| {
+            let inserts = |text: &str| {
+                vec![Edit::new(
+                    1,
+                    EditOp::Insert {
+                        at: InsertAt::Start,
+                        message: InsertedMessage::new(
+                            "waiting",
+                            cortexkit_role_compaction::read::Role::User,
+                            vec![text.into()],
+                        ),
+                    },
+                )]
+            };
+            let waiting = View::seal(1, inserts("Accepted after the boundary."));
+            assert_eq!(
+                host.apply_view(ApplyViewRequest::new(waiting)),
+                ApplyViewAnswer::Accepted
+            );
+            // A view that changes a carried edit without a new `since`.
+            answer_refused.then(|| inserts("Other text."))
+        }));
+        let turn = Turn {
+            text: Some("OK".into()),
+            ..Turn::default()
+        };
+        runner
+            .play(&[
+                Step::User {
+                    text: "Start".into(),
+                },
+                Step::ChangeModel {
+                    model: ModelRef::new("anthropic", "other-model"),
+                    context_window: 40_000,
+                    output_reserve: 1_000,
+                    rules: free(),
+                },
+                Step::Model(turn.clone()),
+                Step::Model(turn),
+            ])
+            .await;
+        assert_eq!(
+            runner.report.view_refusals.len(),
+            usize::from(answer_refused)
+        );
+        let views: Vec<_> = runner
+            .report
+            .requests
+            .iter()
+            .map(|sent| sent.view)
+            .collect();
+        assert_eq!(views, [Some(1), Some(1)], "refused: {answer_refused}");
+    }
+}
+
 #[tokio::test]
 async fn reminder_status_queries_the_bound_chats_own_send_id() {
     use cortexkit_role_llm_runner::{

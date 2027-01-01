@@ -1823,7 +1823,8 @@ impl<P: Provider> Runner<P> {
         self.adopt(view);
     }
 
-    fn adopt(&mut self, view: View) {
+    /// Whether the view was applied.
+    fn adopt(&mut self, view: View) -> bool {
         let checked = {
             let mut state = self.host.lock();
             // The transcript may have grown since the view was checked; check
@@ -1907,9 +1908,11 @@ impl<P: Provider> Runner<P> {
                 }
             }
         };
+        let applied = checked.is_ok();
         if let Err(refusal) = checked {
             self.refuse_at_boundary(view.version, refusal);
         }
+        applied
     }
 
     fn refuse_at_boundary(&mut self, version: u64, refusal: ViewRefusal) {
@@ -1936,19 +1939,26 @@ impl<P: Provider> Runner<P> {
             request.request_tokens = request_tokens;
             request
         };
+        let only_over_budget = causes == [RideCause::WindowOverBudget];
         // A late answer counts as none: the request goes out with the view
         // the runner has (compaction contract RD2).
         let deadline = std::time::Duration::from_millis(request.deadline_ms);
         let answer = tokio::time::timeout(deadline, self.provider.ride(request))
             .await
             .unwrap_or_else(|_| Err(CallError::new("no ride answer before its deadline")));
+        let mut applied = false;
         let got_view = match answer {
             Ok(RideAnswer::Nothing) => false,
             Ok(RideAnswer::View { view }) => {
-                // A view handed over earlier but not yet applied is
-                // superseded by the ride's answer.
-                self.host.lock().pending = None;
-                self.adopt(view);
+                let checked = self.host.lock().check(&view);
+                match checked {
+                    Ok(()) => applied = self.adopt(view),
+                    Err(refusal) => self.refuse_at_boundary(view.version, refusal),
+                }
+                // Only a view that applies takes the place of one that waits.
+                if applied {
+                    self.host.lock().pending = None;
+                }
                 true
             }
             // The provider no longer knows the session: counted as
@@ -1965,6 +1975,11 @@ impl<P: Provider> Runner<P> {
             // W1.5: an answer the runner doesn't know counts as `nothing`.
             Ok(_) => false,
         };
+        // A view accepted after the boundary goes into this request, which
+        // rewrites the cache anyway (compaction contract RD9).
+        if !applied && !only_over_budget {
+            self.step_boundary();
+        }
         self.report.rides.push(RideRecord { causes, got_view });
     }
 
