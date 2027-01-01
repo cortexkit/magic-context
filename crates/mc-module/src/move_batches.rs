@@ -469,6 +469,8 @@ pub(crate) fn harness_rows(
 struct Write {
     sql: String,
     args: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warm: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -631,7 +633,16 @@ impl Plan {
     /// Record bound values rather than interpolating data into SQL. Plans use
     /// only text, integer and null values; blobs never need to be copied.
     pub(crate) fn execute(&self, sql: &str, args: &[&dyn ToSql]) -> rusqlite::Result<usize> {
-        self.push(sql, args, None)
+        self.push(sql, args, None, None)
+    }
+
+    pub(crate) fn execute_rekey(
+        &self,
+        sql: &str,
+        warm: &str,
+        args: &[&dyn ToSql],
+    ) -> rusqlite::Result<usize> {
+        self.push(sql, args, None, Some(warm))
     }
 
     pub(crate) fn execute_search(
@@ -640,7 +651,7 @@ impl Plan {
         args: &[&dyn ToSql],
         body_bytes: usize,
     ) -> rusqlite::Result<usize> {
-        self.push(sql, args, Some(body_bytes))
+        self.push(sql, args, Some(body_bytes), None)
     }
 
     fn push(
@@ -648,6 +659,7 @@ impl Plan {
         sql: &str,
         args: &[&dyn ToSql],
         body_bytes: Option<usize>,
+        warm: Option<&str>,
     ) -> rusqlite::Result<usize> {
         let args = args
             .iter()
@@ -670,6 +682,11 @@ impl Plan {
         let mut batches = self.batches.borrow_mut();
         if batches.last().is_none_or(|batch| {
             batch.phase != *phase
+                || warm.is_some()
+                || batch
+                    .writes
+                    .last()
+                    .is_some_and(|write| write.warm.is_some())
                 || batch.writes.len() == BATCH_WRITES
                 || body_bytes.is_some_and(|bytes| {
                     self.last_batch_text.get().saturating_add(bytes) > text_limit()
@@ -688,6 +705,7 @@ impl Plan {
         batches.last_mut().unwrap().writes.push(Write {
             sql: sql.into(),
             args,
+            warm: warm.map(str::to_owned),
         });
         Ok(0)
     }
@@ -1475,6 +1493,11 @@ impl ReplayBatch {
         let mut unsized_fts = false;
         #[cfg(any(test, feature = "context-db-timing"))]
         let mut write_sizes = Vec::new();
+        for write in &batch.writes {
+            if let Some(sql) = &write.warm {
+                warm_rows(conn, sql, &write.args).map_err(|error| error.to_string())?;
+            }
+        }
         if batch.phase == FTS_PHASE {
             for write in &batch.writes {
                 let bytes = fts::replay_body_bytes(conn, &write.sql, &write.args, ordinal_update)?;
@@ -1499,6 +1522,33 @@ impl ReplayBatch {
             write_sizes,
         })
     }
+}
+
+fn warm_rows(conn: &Connection, sql: &str, args: &[Value]) -> rusqlite::Result<()> {
+    debug_assert!(conn.is_autocommit());
+    let bind = args
+        .iter()
+        .map(|arg| match arg {
+            Value::Null => Ok(ValueRef::Null),
+            Value::Number(n) => n
+                .as_i64()
+                .map(ValueRef::Integer)
+                .ok_or(rusqlite::Error::InvalidQuery),
+            Value::String(s) => Ok(ValueRef::Text(s.as_bytes())),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut statement = conn.prepare_cached(sql)?;
+    let columns = statement.column_count();
+    let bind = bind.into_iter().map(ToSqlOutput::Borrowed);
+    let mut rows = statement.query(params_from_iter(bind))?;
+    while let Some(row) = rows.next()? {
+        // Read the payload as well as the keys, including any overflow pages.
+        for column in 0..columns {
+            row.get_ref(column)?;
+        }
+    }
+    Ok(())
 }
 
 fn search_phase(phase: &str) -> bool {

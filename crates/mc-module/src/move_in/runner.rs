@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 
 mod closed_plan;
+mod rekey_sets;
 mod snapshot;
 mod stored_rows;
 pub(crate) use stored_rows::source_name;
@@ -1450,7 +1451,7 @@ fn plan_rekey(
             )
             .map_err(|e| e.to_string())?;
         if without_rowid {
-            plan_keyed_table(
+            rekey_sets::primary_keys(
                 conn,
                 plan,
                 &table,
@@ -1477,29 +1478,15 @@ fn plan_rekey(
                 .and_then(|mut s| s.query_map(params![source], |r| r.get(0))?.collect())
                 .map_err(|e| e.to_string())?
         };
-        plan.phase(&format!("rekey/{table}"));
-        let keep_words = if table == "compartments" {
-            format!(
-                ",{}",
-                crate::context_migrations::summary_words_128::keep_key_on_rename()
-            )
-        } else {
-            String::new()
-        };
-        for id in rows {
-            if harness {
-                plan.execute(
-                    &format!("UPDATE {quoted} SET {column}=?1,harness=?2{keep_words} WHERE rowid=?3 AND {column}=?4 AND harness=?5"),
-                    params![target, to, id, source, from],
-                )
-            } else {
-                plan.execute(
-                    &format!("UPDATE {quoted} SET {column}=?1 WHERE rowid=?2 AND {column}=?3"),
-                    params![target, id, source],
-                )
-            }
-            .map_err(|e| e.to_string())?;
-        }
+        rekey_sets::rowids(
+            plan,
+            &table,
+            &column,
+            harness,
+            (from, source),
+            (to, target),
+            &rows,
+        )?;
     }
     if source != target {
         plan_pending_rescores(conn, plan, source, target)?;
@@ -1695,69 +1682,6 @@ fn plan_scores(conn: &Connection, plan: &Plan, source: &str, target: &str) -> Re
         ],
     )
     .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn plan_keyed_table(
-    conn: &Connection,
-    plan: &Plan,
-    table: &str,
-    column: &str,
-    harness: bool,
-    source: (&str, &str),
-    target: (&str, &str),
-) -> Result<(), String> {
-    let keys: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk")
-        .and_then(|mut s| s.query_map(params![table], |r| r.get(0))?.collect())
-        .map_err(|e| e.to_string())?;
-    let filter = if harness {
-        format!("{column}=?1 AND harness=?2")
-    } else {
-        format!("{column}=?1 AND ?2 IS NOT NULL")
-    };
-    let quoted = move_batches::quoted(table);
-    let names = keys
-        .iter()
-        .map(|key| move_batches::quoted(key))
-        .collect::<Vec<_>>()
-        .join(",");
-    let rows: Vec<Vec<rusqlite::types::Value>> = conn
-        .prepare(&format!("SELECT {names} FROM {quoted} WHERE {filter}"))
-        .and_then(|mut s| {
-            s.query_map(params![source.1, source.0], |r| {
-                (0..keys.len()).map(|i| r.get(i)).collect()
-            })?
-            .collect()
-        })
-        .map_err(|e| e.to_string())?;
-    let offset = if harness { 3 } else { 2 };
-    let predicates = keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| format!("{}=?{}", move_batches::quoted(key), offset + i))
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    let update = if harness {
-        format!("{column}=?1,harness=?2")
-    } else {
-        format!("{column}=?1")
-    };
-    plan.phase(&format!("rekey/{table}"));
-    for row in rows {
-        let mut args = vec![rusqlite::types::Value::Text(target.1.into())];
-        if harness {
-            args.push(rusqlite::types::Value::Text(target.0.into()));
-        }
-        args.extend(row);
-        let bound: Vec<&dyn rusqlite::ToSql> =
-            args.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-        plan.execute(
-            &format!("UPDATE {quoted} SET {update} WHERE {predicates}"),
-            &bound,
-        )
-        .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 

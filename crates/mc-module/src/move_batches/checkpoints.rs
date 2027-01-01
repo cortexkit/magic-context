@@ -127,8 +127,8 @@ impl<'a> Writer<'a> {
         write: impl FnOnce(&Connection) -> Result<usize, String>,
     ) -> Result<usize, String> {
         let (count, held) = self.perform(phase, write)?;
-        // One plan unit contains at most 32 row writes. Commits combine units
-        // as their measured cost permits. Keep reads/decoding outside the write
+        // A plan unit may hold several small writes or one set of rekeys.
+        // Commits combine units as their measured cost permits. Keep reads outside the write
         // lock and cap prefetched units independently of the elapsed-time stop.
         // Aim for 20 ms including COMMIT; the write loop stops at 18 ms to
         // leave room for the final progress update and commit bookkeeping.

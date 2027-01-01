@@ -109,6 +109,61 @@ fn switch_keeps_summary_postings_and_word_hits() {
     super::summary_word_integrity(&conn);
 }
 
+fn many_notes(conn: &Connection, count: i64) {
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO notes(id,session_id,harness,content,created_at,updated_at)
+         SELECT 1000+2*i,'oc-synthetic','opencode2','planned note',1,1 FROM n",
+        [count],
+    )
+    .unwrap();
+}
+
+#[test]
+fn thousands_of_rows_use_few_saved_steps_and_leave_a_late_gap_at_source() {
+    let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
+    let fixture = Fixture::new();
+    many_notes(&fixture.context(), 4096);
+    let path = fixture.path("context.db");
+    at_next_commit("rekey/notes", move || {
+        // This id is between two discovered ids in a later unit. A plain
+        // range would pick it up even though it arrived after discovery.
+        open_connection(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO notes(id,session_id,harness,content,created_at,updated_at)
+             VALUES(1601,'oc-synthetic','opencode2','late note',1,1);",
+            )
+            .unwrap();
+    });
+    let reply = fixture.run(&request(FORWARD)).unwrap();
+    assert_eq!(reply.late_source_rows.get("notes"), Some(&1));
+    let conn = fixture.context();
+    assert_eq!(
+        conn.query_row(
+            "SELECT content FROM notes WHERE session_id='oc-synthetic'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "late note"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM notes WHERE session_id='cc-synthetic'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        4096
+    );
+    let key = runner::progress_key("opencode2", SOURCE);
+    let progress = crate::move_batches::record(&conn, &key).unwrap().unwrap();
+    let steps = progress["batches"].as_u64().unwrap();
+    assert!(steps <= 96, "saved {steps} steps for 4096 rows");
+    super::summary_word_integrity(&conn);
+}
+
 impl Fixture {
     fn new() -> Self {
         let fixture = Self(tempfile::tempdir().unwrap());
@@ -1580,10 +1635,6 @@ fn runner_move_does_not_change_any_row_of_other_or_similarly_named_chats() {
 
 fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
     const SHARDS: usize = 2;
-    let total = if reverse { 57 } else { 63 };
-    let start = total * shard / SHARDS;
-    let end = total * (shard + 1) / SHARDS;
-    let boundaries = start..end;
     let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
     let seed = Fixture::new();
     seed.carry_rows();
@@ -1591,6 +1642,7 @@ fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
     seed.score();
     seed.stretch(1, 1, 1, 2, true);
     seed.stretch(2, 2, 3, 6, false);
+    many_notes(&seed.context(), 68);
     if reverse {
         seed.run(&request(FORWARD)).unwrap();
     }
@@ -1600,17 +1652,19 @@ fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
     let bytes = seed.bytes();
     let uncut = Fixture::from_bytes(&bytes);
 
-    // The crash countdown is zero-based: if another write boundary is
-    // added the uncut run will crash, and if one is removed it won't reach
-    // zero. Either way the ranges must be resized before the tests pass.
-    CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(total));
-    let reply = uncut.run(&req);
-    let remaining = CRASH_AFTER.with_borrow_mut(Option::take);
+    samples();
+    let reply = serde_json::to_value(uncut.run(&req).unwrap()).unwrap();
+    let commits = samples();
+    let total = commits.len();
     assert_eq!(
-        remaining, Some(0),
-        "reverse={reverse}: the reference move must have exactly {total} write boundaries; result: {reply:?}"
+        commits
+            .iter()
+            .filter(|(phase, _)| phase == "rekey/notes")
+            .count(),
+        2
     );
-    let reply = serde_json::to_value(reply.unwrap()).unwrap();
+    let boundaries = (total * shard / SHARDS)..(total * (shard + 1) / SHARDS);
+    super::summary_word_integrity(&uncut.context());
     let expected_images = images(&uncut);
 
     for boundary in boundaries.clone() {
@@ -1652,6 +1706,7 @@ fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
         let moved = resumed.unwrap_or_else(|error| panic!("boundary {boundary}: {error}"));
         assert_eq!(serde_json::to_value(moved).unwrap(), reply);
         assert!(fixture.fence(harness, source).get("prepared").is_none());
+        super::summary_word_integrity(&fixture.context());
         for (db, rows) in images(&fixture).iter().enumerate() {
             for ((table, actual), (expected_table, expected)) in
                 rows.iter().zip(&expected_images[db])
