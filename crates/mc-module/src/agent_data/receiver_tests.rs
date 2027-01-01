@@ -5,6 +5,7 @@
 //! door, so a session prepared and exported on one is read and installed
 //! on the other.
 
+use super::agent_data_source_tests::midstate_at;
 use super::*;
 use crate::agent_data::journal::{self as journal_file, MovingState};
 use crate::agent_data::{receiver, snapshot, source, Journal, SESSION_MOVED, SESSION_MOVING};
@@ -54,6 +55,8 @@ mod restore_samples;
 #[derive(Clone, Default)]
 struct Door {
     streams: HashMap<String, Vec<u8>>,
+    /// Each stream's trim floor.
+    floors: HashMap<String, usize>,
     sealed: HashMap<(String, String), (usize, String)>,
     cut_read_refusal: Option<&'static str>,
 }
@@ -221,6 +224,7 @@ impl RunnerClient for Mover {
         let mut door = self.0.door.lock().unwrap();
         let session = params["sessionRef"].as_str().unwrap().to_owned();
         let stream = door.streams.get(&session).cloned().unwrap_or_default();
+        let floor = door.floors.get(&session).copied().unwrap_or(0);
         let refusal = |code: &str| DoorRefusal {
             code: code.into(),
             message: format!("the stand-in door refuses {code}"),
@@ -248,8 +252,8 @@ impl RunnerClient for Mover {
                 Ok(json!({
                     "end": end,
                     "digest": sha256(&stream[..end]),
-                    "floor": 0,
-                    "midstate": initial_midstate(),
+                    "floor": floor,
+                    "midstate": midstate_at(&stream[..floor]),
                 }))
             }
             "session.read" => {
@@ -267,6 +271,12 @@ impl RunnerClient for Mover {
                 if let Some(code) = door.cut_read_refusal {
                     return Err(refusal(code));
                 }
+                if from < floor {
+                    return Err(DoorRefusal {
+                        detail: Some(json!({"floor": floor})),
+                        ..refusal("below_floor")
+                    });
+                }
                 let Some((end, digest)) = door.sealed.get(&(cut.to_owned(), session)).cloned()
                 else {
                     return Err(refusal("cut_import_pending"));
@@ -278,9 +288,13 @@ impl RunnerClient for Mover {
                     "endOffset": from + bytes.len(),
                     "streamEnd": end,
                     "digest": digest,
-                    "floor": 0,
-                    "midstate": initial_midstate(),
+                    "floor": floor,
+                    "midstate": midstate_at(&stream[..floor]),
                 }))
+            }
+            "session.discard" => {
+                door.floors.insert(session, stream.len());
+                Ok(json!({"floor": stream.len()}))
             }
             other => panic!("a move never calls {other} here"),
         }
@@ -297,24 +311,6 @@ impl Router for Mover {
     async fn report(&self, _: cortexkit_role_routing::report::ReportRequest) {
         unreachable!()
     }
-}
-
-/// SHA-256's running state before any byte, as the door encodes it.
-fn initial_midstate() -> Value {
-    let chaining: Vec<u8> = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ]
-    .iter()
-    .flat_map(|word| word.to_be_bytes())
-    .collect();
-    json!({"chaining": door::hex(&chaining), "tail": ""})
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -985,6 +981,30 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     let entry = a.entry("s1").unwrap();
     assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(entry.released, None);
+}
+
+/// A chat moves although its stream ends in half a snapshot that nobody can
+/// complete: the source gives those bytes up, and the receiver reads the new
+/// snapshot from the floor on, every row of it.
+#[tokio::test]
+async fn a_chat_whose_stream_was_cut_off_moves_with_all_its_rows() {
+    let (a, b) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = a.fingerprint("s1");
+    a.send_out(CUT, &["s1"]).await;
+    a.op("abort", CUT, &["s1"]).await.unwrap();
+    let session_ref = source::session_ref(&key("s1"));
+    let torn = {
+        let mut door = a.shared.door.lock().unwrap();
+        let stream = door.streams.get_mut(&session_ref).unwrap();
+        stream.truncate(stream.len() - 20);
+        stream.len()
+    };
+
+    move_session(&a, &b, BACK, "machine-b").await;
+    assert_eq!(a.shared.door.lock().unwrap().floors[&session_ref], torn);
+    assert_eq!(b.fingerprint("s1"), before);
+    assert_eq!(b.gate("s1"), Ok(()));
 }
 
 /// The rows of one chat's message index, stored under `stored`, with one old

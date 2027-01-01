@@ -1,5 +1,5 @@
 //! The calls to Engram's session door: on the source `session.offsets`,
-//! `session.admit`, `session.digest` and `session.read`, and on the receiver `session.read` bound to a sealed cut ([`read_cut`]).
+//! `session.admit`, `session.digest`, `session.read` and `session.discard`, and on the receiver `session.read` bound to a sealed cut ([`read_cut`]).
 //!
 //! The door keeps one append-only stream per caller and session. It names
 //! the stream after the route's attested caller (`reserved:<module id>`)
@@ -33,6 +33,10 @@ pub const PAGE: usize = 1024 * 1024;
 
 /// How long one door call may take.
 pub const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A stream with a snapshot that is cut off: its end, or its trim floor, lies
+/// inside one.
+pub const TORN: &str = "stream_snapshot_torn";
 
 /// How often reading the stream back starts again from a floor a trim
 /// moved meanwhile, before the digest gives up.
@@ -209,13 +213,15 @@ pub fn cut_answer(code: &str) -> CutAnswer {
 /// Per door code, what `prepare` and what `export` answer, after Engram's
 /// stream and retention refusal tables: their Retry rows are answered
 /// `unavailable` and their Stop rows stop the move. `prepare` calls
-/// `session.offsets`, `session.digest` and `session.read`;
+/// `session.offsets`, `session.digest`, `session.read` and `session.discard`;
 /// `export` calls `session.offsets` and `session.admit`.
 const ANSWERS: &[(&str, Answer, Answer)] = &[
     ("unavailable", Unavailable, Unavailable),
     ("lease_acquiring", Unavailable, Unavailable),
     ("lease_unavailable", Unavailable, Unavailable),
     ("busy", Unavailable, Unavailable),
+    // An unreleased cut still needs the bytes `prepare` wants to give up.
+    ("trim_cut_reserved", Unavailable, Unavailable),
     (
         "restore_recovery_pending",
         Fault(RESTORE_RECOVERY_FIX),
@@ -287,7 +293,7 @@ const ANSWERS: &[(&str, Answer, Answer)] = &[
         Fault("the session's stream does not match its recorded digest; check it on Engram"),
     ),
     (
-        "stream_snapshot_torn",
+        TORN,
         Fault("the session's stream needs repair on Engram before it can be moved"),
         Fault("the session's stream needs repair on Engram before it can be moved"),
     ),
@@ -348,6 +354,26 @@ pub async fn offsets<H: Host>(host: &H, session_ref: &str) -> Result<Position, D
     )
     .await?;
     decode("session.offsets", answer)
+}
+
+#[derive(Debug, Deserialize)]
+struct Discarded {
+    floor: u64,
+}
+
+/// Give up every byte the session's stream holds (`session.discard`) and
+/// return where the next ones go. Offsets never go back, so that is the old
+/// end, which is now also the trim floor. The door refuses while an
+/// unreleased cut still needs the bytes.
+pub async fn start_anew<H: Host>(host: &H, session_ref: &str) -> Result<u64, DoorError> {
+    let answer = call(
+        host,
+        "session.discard",
+        json!({"sessionRef": session_ref}),
+        DEADLINE,
+    )
+    .await?;
+    Ok(decode::<Discarded>("session.discard", answer)?.floor)
 }
 
 /// Admit `bytes` as the stream's bytes from `start` on, resuming from what
@@ -490,7 +516,7 @@ pub async fn digest<H: Host>(
         }
         if let Some((snapshot_start, why)) = torn {
             return Err(DoorError::new(
-                "stream_snapshot_torn",
+                TORN,
                 format!(
                     "session {session_ref}'s stream (trim floor {}, durable end {start}) has a torn snapshot at retained byte {snapshot_start}: {why}. The floor must not split a snapshot, and an interrupted export must not leave a partial snapshot at the end",
                     state.floor

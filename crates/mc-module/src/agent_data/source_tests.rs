@@ -58,6 +58,10 @@ struct Door {
     stale_offsets: Option<usize>,
     /// The next `session.read` finds the floor raised to this first.
     raise_floor_on_read: Option<usize>,
+    /// What every `session.discard` is refused with.
+    discard_refusal: Option<&'static str>,
+    /// What every `session.digest` is refused with.
+    digest_refusal: Option<&'static str>,
     /// Every admitted page: session, offset, length.
     admitted: Vec<(String, u64, usize)>,
     /// Every read's start.
@@ -202,6 +206,9 @@ impl RunnerClient for Mover {
                 Ok(json!({"durableOffset": end, "cloudOffset": 0, "cloudBackup": false}))
             }
             "session.digest" => {
+                if let Some(code) = door.digest_refusal {
+                    return Err(refusal(code, None));
+                }
                 let end = params["end"].as_u64().unwrap() as usize;
                 if end > stream.len() {
                     return Err(refusal(
@@ -248,6 +255,13 @@ impl RunnerClient for Mover {
                     "streamEnd": stream.len(),
                 }))
             }
+            "session.discard" => {
+                if let Some(code) = door.discard_refusal {
+                    return Err(refusal(code, None));
+                }
+                door.floors.insert(session, stream.len());
+                Ok(json!({"floor": stream.len()}))
+            }
             other => panic!("the source never calls {other}"),
         }
     }
@@ -255,7 +269,7 @@ impl RunnerClient for Mover {
 
 /// SHA-256's running state after `bytes`, encoded as the door encodes it,
 /// computed with the compression function alone.
-fn midstate_at(bytes: &[u8]) -> Value {
+pub(crate) fn midstate_at(bytes: &[u8]) -> Value {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -1251,24 +1265,70 @@ async fn a_start_deletes_the_kept_snapshot_of_a_chat_that_is_gone() {
     assert!(!source::cut_folder(&f.db, CUT).exists());
 }
 
-/// Without the file there is nothing to complete the stream from, and a
-/// snapshot appended after half of another would break the receiver.
-#[tokio::test]
-async fn prepare_refuses_a_torn_snapshot_with_no_file_to_complete_it() {
+/// A chat whose stream ends in half a snapshot, with no file to complete it:
+/// Engram's store was repaired, or the file is lost.
+async fn torn_for_good() -> (Fixture, String) {
     let (f, _) = half_exported().await;
-    let session_ref = source::session_ref(&key("s1"));
     f.abort(CUT, &["s1"]).await.unwrap();
     std::fs::remove_dir_all(source::cut_folder(&f.db, CUT)).unwrap();
     f.door().admits_left = None;
+    (f, source::session_ref(&key("s1")))
+}
 
+/// A snapshot appended after half of another would break the receiver, so
+/// the stream gives up what it holds, and the new snapshot is all a receiver
+/// reads.
+#[tokio::test]
+async fn a_stream_that_ends_in_half_a_snapshot_starts_anew() {
+    let (f, session_ref) = torn_for_good().await;
+    let reply = f.prepare(OTHER_CUT, &["s1"]).await.unwrap();
+    let snapshot = std::fs::read(source::snapshot_file(&f.db, OTHER_CUT, &session_ref)).unwrap();
+    let mut stream = f.door().streams[&session_ref].clone();
+    assert_eq!(stream.len(), MIB);
+    stream.extend(&snapshot);
+    assert_eq!(reply["items"][0]["endOffset"], stream.len());
+    assert_eq!(reply["items"][0]["digest"], sha256(&stream));
+
+    f.export(OTHER_CUT, &["s1"]).await.unwrap();
+    let door = f.door();
+    assert_eq!(door.floors[&session_ref], MIB);
+    assert_eq!(door.streams[&session_ref], stream);
+    assert_eq!(door.count("session.discard"), 1);
+}
+
+/// Only a snapshot that is cut off makes the stream start anew. A door that
+/// is busy, or can't vouch for the stream, leaves every byte in it.
+#[tokio::test]
+async fn a_refused_digest_gives_no_byte_of_the_stream_up() {
+    let (f, session_ref) = torn_for_good().await;
+    for (code, answer) in [
+        ("busy", RefusalCode::Unavailable),
+        ("digest_unindexed", RefusalCode::ParticipantFailed),
+    ] {
+        f.door().digest_refusal = Some(code);
+        let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
+        assert_eq!(refused.code, answer, "{code}");
+    }
+    let door = f.door();
+    assert_eq!(door.count("session.discard"), 0);
+    assert_eq!(door.floors.get(&session_ref), None);
+}
+
+/// While an earlier cut still needs the stream's bytes, they stay, and the
+/// driver asks again later.
+#[tokio::test]
+async fn a_torn_stream_another_cut_still_needs_is_left_alone() {
+    let (f, session_ref) = torn_for_good().await;
+    f.door().discard_refusal = Some("trim_cut_reserved");
     let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
-    assert_eq!(refused.code, RefusalCode::ParticipantFailed);
-    assert!(refused.message.contains(&session_ref), "{refused:?}");
-    assert!(refused.message.contains("torn snapshot"), "{refused:?}");
+    assert_eq!(refused.code, RefusalCode::Unavailable);
     assert_eq!(f.status(OTHER_CUT).await, "none");
     assert_eq!(f.moving("s1"), None);
     assert!(!source::cut_folder(&f.db, OTHER_CUT).exists());
     assert_eq!(f.door().streams[&session_ref].len(), MIB);
+
+    f.door().discard_refusal = None;
+    f.prepare(OTHER_CUT, &["s1"]).await.unwrap();
 }
 
 /// A later move of the same session appends its snapshot to the session's
@@ -1302,6 +1362,8 @@ async fn a_later_cut_of_a_session_builds_on_what_its_stream_already_holds() {
         snapshot::decode(&stream[start..]).unwrap().header.session,
         "s1"
     );
+    // A whole stream is kept: only one with a torn snapshot starts anew.
+    assert_eq!(f.door().count("session.discard"), 0);
 }
 
 /// `release` turns the freeze into a tombstone naming the receiving
@@ -1855,7 +1917,7 @@ async fn the_cuts_digest_resumes_from_the_streams_floor() {
 }
 
 #[tokio::test]
-async fn prepare_refuses_a_trim_floor_that_splits_a_snapshot() {
+async fn a_stream_whose_trim_floor_splits_a_snapshot_starts_anew() {
     let f = Fixture::new();
     seed(&f.conn(), "s1", "content");
     f.bind("s1");
@@ -1865,12 +1927,9 @@ async fn prepare_refuses_a_trim_floor_that_splits_a_snapshot() {
     let session_ref = source::session_ref(&key("s1"));
     f.door().floors.insert(session_ref.clone(), 70);
 
-    let refused = f.prepare(OTHER_CUT, &["s1"]).await.unwrap_err();
-    assert_eq!(refused.code, RefusalCode::ParticipantFailed);
-    assert!(refused.message.contains(&session_ref), "{refused:?}");
-    assert!(refused.message.contains("trim floor 70"), "{refused:?}");
-    assert!(refused.message.contains("torn snapshot"), "{refused:?}");
-    assert_eq!(f.moving("s1"), None);
+    f.prepare(OTHER_CUT, &["s1"]).await.unwrap();
+    let door = f.door();
+    assert_eq!(door.floors[&session_ref], door.streams[&session_ref].len());
 }
 
 /// A door refusal on `session.admit` is answered by the table in `door.rs`:

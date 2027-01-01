@@ -369,13 +369,29 @@ async fn prepare_one<H: Host>(
     complete_kept(host, db, &session_ref)
         .await
         .map_err(refused)?;
-    let start = door::offsets(host, &session_ref)
+    let mut start = door::offsets(host, &session_ref)
         .await
         .map_err(refused)?
         .durable_offset;
-    let digest = door::digest(host, &session_ref, start, &encoded.bytes)
-        .await
-        .map_err(refused)?;
+    let digest = match door::digest(host, &session_ref, start, &encoded.bytes).await {
+        // The stream holds a snapshot that is cut off, and nobody can
+        // complete it any more: a repair of Engram's store or a lost file of
+        // an interrupted export leaves it so. Each snapshot in the stream is
+        // only a copy for a move, and this chat's rows are in `mc.db`. So the
+        // stream starts anew; otherwise the chat could never move again.
+        Err(torn) if torn.code == door::TORN => {
+            tracing::warn!(
+                cut = %cut,
+                session = %session.session,
+                reason = %torn.message,
+                "ck-mc: agent-data: a chat's stream on Engram holds a snapshot that is cut off; it starts anew"
+            );
+            start = door::start_anew(host, &session_ref).await.map_err(refused)?;
+            door::digest(host, &session_ref, start, &encoded.bytes).await
+        }
+        answer => answer,
+    }
+    .map_err(refused)?;
     drop(parked);
     let format = format!("{}+context.db/{version}", snapshot::FORMAT);
     Ok((

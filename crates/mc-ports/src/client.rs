@@ -669,7 +669,7 @@ pub trait RunnerClient: Send + Sync + 'static {
         async { Err("no catalog".to_owned()) }
     }
     /// One call to Engram's session door (`session.offsets`,
-    /// `session.admit`, `session.digest`, `session.read`),
+    /// `session.admit`, `session.digest`, `session.read`, `session.discard`),
     /// for a move's `prepare` and `export`, given at most `deadline`. The
     /// answer is the reply's `result`; a refusal carries Engram's code and
     /// detail. Without Engram the door is unavailable, which is the default
