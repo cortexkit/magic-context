@@ -319,7 +319,7 @@ async fn only_a_refusal_of_the_texts_themselves_is_told_apart() {
     ] {
         let server = Endpoint::hanging().await;
         server.respond(status, "no", false);
-        let provider = server.provider();
+        let provider = server.patient_provider();
         assert_eq!(
             provider.try_embed_documents(&["text".into()]).await,
             Err(if refused {
@@ -332,7 +332,7 @@ async fn only_a_refusal_of_the_texts_themselves_is_told_apart() {
     }
     let server = Endpoint::hanging().await;
     server.respond(422, "too long", false);
-    let provider = server.provider();
+    let provider = server.patient_provider();
     for _ in 0..4 {
         assert_eq!(
             provider.try_embed_documents(&["text".into()]).await,

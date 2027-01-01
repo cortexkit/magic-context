@@ -146,7 +146,8 @@ mod tests {
     /// The dreamer's guidance reader spells `"head"` as core's audience role
     /// for workspace guidance, which is not a preset of this module. The
     /// retire's `session_agent` rows spell `"head"` as a session's role for
-    /// its agent, a stored value no code branches on.
+    /// its agent, a stored value no code branches on. The app window's status
+    /// spells `"head"` for a chat that gets only what stands at its start.
     #[test]
     fn no_gate_outside_the_preset_tables_names_a_preset() {
         const ALLOWED: &[&str] = &[
@@ -155,6 +156,8 @@ mod tests {
             "catalog_definition.rs",
             "transport.rs",
             "transport_manifest.rs",
+            "app_window/routes.rs",
+            "app_window/status.rs",
             "dreamer/guidance.rs",
             "retire/rows.rs",
         ];

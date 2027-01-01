@@ -2557,15 +2557,21 @@ async fn settled(dir: &mut ScratchDir) -> (Session, Client, crate::app_read::App
 
 /// Field for field, what a notice depends on and what it leaves: the saved
 /// state, the view, the transcript index, the summaries, the statement order
-/// and the apps' projection and decisions. Wall-clock times (`*_ms`) are left
-/// out: the two sessions are built a few milliseconds apart.
+/// and the apps' projection and decisions. Wall-clock times (`*_ms`) and the
+/// numbers of notes to the model, which follow the clock, are left out: the
+/// two sessions are built a few milliseconds apart.
 fn assert_same_session(kept: &mut Session, resumed: &mut Session, step: &str) {
     fn timeless(value: impl serde::Serialize) -> Value {
         fn strip(value: &mut Value) {
             match value {
                 Value::Object(members) => {
-                    members.retain(|name, _| !name.ends_with("_ms"));
+                    members.retain(|name, _| !name.ends_with("_ms") && name != "reminder_counter");
                     members.values_mut().for_each(strip);
+                }
+                Value::String(text) => {
+                    if let Some(at) = text.find(":counter:") {
+                        text.truncate(at);
+                    }
                 }
                 Value::Array(items) => items.iter_mut().for_each(strip),
                 _ => {}

@@ -503,13 +503,19 @@ async fn wait_for_worker_exit(worker: &mpsc::UnboundedSender<Job>, quiet_for: Du
         .expect("the worker did not exit by its quiet deadline");
 }
 
-/// Remove every member that holds a wall-clock time (`*_ms`): two modules
-/// handle the same job a few milliseconds apart.
+/// Remove every member that holds a wall-clock time (`*_ms`), and the numbers
+/// of notes to the model, which follow the clock: two modules handle the same
+/// job a few milliseconds apart.
 fn timeless(value: &mut Value) {
     match value {
         Value::Object(members) => {
-            members.retain(|name, _| !name.ends_with("_ms"));
+            members.retain(|name, _| !name.ends_with("_ms") && name != "reminder_counter");
             members.values_mut().for_each(timeless);
+        }
+        Value::String(text) => {
+            if let Some(at) = text.find(":counter:") {
+                text.truncate(at);
+            }
         }
         Value::Array(items) => items.iter_mut().for_each(timeless),
         _ => {}
