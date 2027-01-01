@@ -7,14 +7,14 @@
 //!    and commits by words and by meaning, messages, summaries and notes.
 //! 2. The lanes are fused by equal-weight reciprocal rank into at most 20
 //!    candidates; a message inside a summary that a lane found votes for that
-//!    summary.
+//!    summary. The first few hits by meaning of each source always get a place.
 //! 3. Each candidate becomes a short document (where it is, a title, then its
 //!    body, at most 1 KiB) and the reranker scores them against the query.
 //! 4. Scored candidates are returned best score first, followed by any
 //!    unscored candidates in fused order, cut to the search's limit.
 //!
 //! Any failure keeps the ordinary ranking. The reranker is a Synapse module
-//! by default (`models.list` pins the lane marked for reranking, `rerank.score`
+//! by default (`models.list` names the lane, [`ranking_row`]; `rerank.score`
 //! scores), a hosted endpoint when the user configures one, or off. The
 //! Synapse module is the local `synapse` unless the user's `rerank.module`
 //! names another, such as one that Callosum re-exports from another paired
@@ -46,6 +46,12 @@ const DIAGNOSTIC_BACKENDS: [&str; 4] = ["metal", "cuda", "vulkan", "ane"];
 pub const LANE_LIMIT: usize = 25;
 /// The most candidates one rerank scores.
 pub const POOL: usize = crate::config::rerank::POOL;
+/// How many of each source's first hits by meaning are always candidates.
+/// A hit by words and meaning together outranks every hit by meaning alone.
+/// When the query is in another language than the text it asks for, only
+/// meaning finds that text, and texts in the query's language would take all
+/// the places.
+const MEANING_SEATS: usize = 3;
 /// How long Synapse may take to score a search, including any budget retry.
 pub const SYNAPSE_DEADLINE: Duration = Duration::from_millis(1500);
 pub const SYNAPSE_QUEUE: Duration = Duration::from_millis(100);
@@ -139,6 +145,7 @@ pub fn key(hit: &Hit) -> String {
 /// `fuseSearchLanes`: equal-weight reciprocal rank over every lane; a
 /// message inside a summary the summary lane found counts for that summary.
 /// At most [`POOL`] hits, best fused score first, ties in first-seen order.
+/// The first [`MEANING_SEATS`] hits by meaning of each source are among them.
 pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
     let chunks: Vec<&super::sources::ChunkHit> = lanes
         .chunk_fts
@@ -200,9 +207,26 @@ pub fn fuse(lanes: &Lanes) -> Vec<Hit> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(left.cmp(right))
     });
+    let seated: BTreeSet<String> = [
+        &lanes.memory_vector,
+        &lanes.primer_vector,
+        &lanes.chunk_vector,
+        &lanes.git_vector,
+    ]
+    .into_iter()
+    .flat_map(|lane| lane.iter().take(MEANING_SEATS).map(key))
+    .collect();
+    let mut free = POOL.saturating_sub(seated.len());
+    order.retain(|&index| {
+        if seated.contains(&fused[index].0) {
+            return true;
+        }
+        let fits = free > 0;
+        free = free.saturating_sub(1);
+        fits
+    });
     order
         .into_iter()
-        .take(POOL)
         .map(|index| fused[index].1.clone())
         .collect()
 }
@@ -990,6 +1014,24 @@ enum NoPin {
     Unadmitted(String),
 }
 
+/// The lane to rank with. The engine's default for the task is a model for
+/// code, so a served model that says it suits text comes first here: what
+/// this search ranks is prose, in any language. An engine without such a
+/// model ranks with its default.
+fn ranking_row(models: &[Value]) -> Option<&Value> {
+    models
+        .iter()
+        .filter(|row| {
+            row["task"] == "rerank"
+                && row["serving_admission"] == "enabled"
+                && row["suited_for"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "text"))
+        })
+        .min_by_key(|row| row["default_for_task"] != "rerank")
+        .or_else(|| catalog_diagnostics::default_row(models, "rerank"))
+}
+
 fn select(reply: Value) -> Result<Selection, Skipped> {
     let body = unwrap_reply(reply).map_err(|error| error.skip)?;
     let invalid = || Skipped("catalog_validation".into());
@@ -998,7 +1040,7 @@ fn select(reply: Value) -> Result<Selection, Skipped> {
         .filter(|epoch| epoch.unsigned_abs() < (1u64 << 53))
         .ok_or_else(invalid)?;
     let models = body["models"].as_array().ok_or_else(invalid)?;
-    let Some(model) = catalog_diagnostics::default_row(models, "rerank") else {
+    let Some(model) = ranking_row(models) else {
         return Ok(Selection::Unavailable(
             if catalog_diagnostics::unmarked(models) {
                 NoPin::Unmarked
@@ -1618,6 +1660,22 @@ mod tests {
                 "message:m40"
             ]
         );
+    }
+
+    /// A question in one language, the text in another: words only find other
+    /// texts in the question's language, which meaning ranks lower.
+    #[test]
+    fn the_first_hits_by_meaning_keep_a_place_beside_many_hits_by_words() {
+        let others = || (10..32).map(memory);
+        let lanes = Lanes {
+            memory_fts: others().collect(),
+            memory_vector: (1..=4).map(memory).chain(others()).collect(),
+            ..Lanes::default()
+        };
+        let fused: Vec<String> = fuse(&lanes).iter().map(key).collect();
+        assert_eq!(fused.len(), POOL);
+        assert_eq!(fused[17..], ["memory:1", "memory:2", "memory:3"]);
+        assert_eq!(fused[0], "memory:10");
     }
 
     #[test]

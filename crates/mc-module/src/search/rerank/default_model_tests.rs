@@ -51,6 +51,43 @@ async fn the_engine_samples_decode_for_both_tasks() {
     }
 }
 
+/// Search ranks prose, so a model for text goes before the engine's default,
+/// but only one that is served. Otherwise the default ranks as before.
+#[test]
+fn a_served_ranking_model_for_text_goes_before_the_default() {
+    const TEXT: &str = "mmbert-reranker-base-metal";
+    let with = |change: &dyn Fn(&mut Value, &mut Value)| {
+        let mut reply = sample_response(BOTH);
+        let rows = reply["result"]["models"].as_array_mut().unwrap();
+        let default = rows
+            .iter()
+            .position(|row| row["default_for_task"] == "rerank")
+            .unwrap();
+        rows[default]["task"] = json!("rerank");
+        rows[default]["suited_for"] = json!(["code"]);
+        let mut text = rows[default].clone();
+        text["model_id"] = json!(TEXT);
+        text["fingerprints"] = json!(["c".repeat(64)]);
+        text["suited_for"] = json!(["text"]);
+        text["default_for_task"] = Value::Null;
+        change(&mut text, &mut rows[default]);
+        rows.insert(0, text);
+        pin(reply).unwrap().unwrap().lane_for_test().to_owned()
+    };
+    assert_eq!(with(&|_, _| ()), TEXT);
+    for refused in [
+        &|text: &mut Value, _: &mut Value| text["serving_admission"] = json!("disabled"),
+        &|text: &mut Value, _: &mut Value| text["suited_for"] = json!(["code"]),
+        &|text: &mut Value, _: &mut Value| text["suited_for"] = Value::Null,
+        &|text: &mut Value, _: &mut Value| text["task"] = json!("embed"),
+        // Two models for text: the engine's own choice decides.
+        &|_: &mut Value, default: &mut Value| default["suited_for"] = json!(["code", "text"]),
+    ] as [&dyn Fn(&mut Value, &mut Value); 5]
+    {
+        assert_eq!(with(refused), METAL);
+    }
+}
+
 #[tokio::test]
 async fn old_named_lanes_are_not_a_fallback_for_a_task_without_a_mark() {
     for (module, embed, rerank) in [
