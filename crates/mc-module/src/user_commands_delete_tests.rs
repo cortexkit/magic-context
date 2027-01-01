@@ -394,6 +394,33 @@ async fn permanent_memory_delete_releases_only_the_selected_owners_nightly_chats
     }
 }
 
+/// Gone for good is gone from the disk, too: neither the database nor its
+/// log holds the text afterwards.
+#[tokio::test]
+async fn a_delete_for_good_leaves_the_text_in_neither_file() {
+    for level in ["global", "workspace", "project", "agent", "note"] {
+        let owner = Owner::new();
+        let conn = owner.conn();
+        let command = DeleteCommand::seed(&conn, level);
+        let db = owner.module.store_db().unwrap();
+        let files = [db.path.clone(), db.path.with_extension("db-wal")];
+        let holds_it = || {
+            files.iter().any(|file| {
+                let bytes = std::fs::read(file).unwrap_or_default();
+                let text = INJECTION.as_bytes();
+                bytes.windows(text.len()).any(|window| window == text)
+            })
+        };
+        assert!(holds_it(), "{level}");
+        let params = command.params(&owner, "erase", &command.ids).await;
+        assert_eq!(
+            owner.call("commands.run", params).await.unwrap()["outcome"],
+            "applied"
+        );
+        assert!(!holds_it(), "{level}");
+    }
+}
+
 #[tokio::test]
 async fn converted_single_memory_delete_resets_the_log_after_commit() {
     use mc_db::shared_store::change_over::{begin, convert, finish, OldStream};

@@ -179,23 +179,29 @@ pub(super) fn delete(
             Some((harness, session)) => (Some(harness), Some(session)),
             None => (None, None),
         };
-        tx.execute(
-            "DELETE FROM notes
+        let delete = || {
+            tx.execute(
+                "DELETE FROM notes
               WHERE id = ?1 AND project_path = ?2 AND updated_at = ?3 AND status = ?4
                 AND content = ?5
                 AND (CASE WHEN type = 'session' THEN harness END) IS ?6
                 AND (CASE WHEN type = 'session' THEN session_id END) IS ?7",
-            params![
-                note.id,
-                project,
-                note.updated_at,
-                note.status,
-                note.content,
-                harness,
-                session
-            ],
-        )
+                params![
+                    note.id,
+                    project,
+                    note.updated_at,
+                    note.status,
+                    note.content,
+                    harness,
+                    session
+                ],
+            )
+        };
+        mc_db::shared_store::overwriting(tx, delete)
     })?;
+    if !notes.is_empty() {
+        crate::retire::wal::reset_erased_context(&db.path);
+    }
     notes_changed(db, project);
     Ok(applied("Notes deleted", notes.len()))
 }

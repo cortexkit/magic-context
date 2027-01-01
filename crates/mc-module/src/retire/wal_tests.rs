@@ -14,7 +14,7 @@ use super::support_tests::{complete, keep_state, opened, Listed, TestHost};
 use crate::retire::delete::delete_session;
 use crate::retire::wal::{
     checkpoint_test::{self, Checkpoint},
-    try_reset, Reset, APART, ATTEMPTS,
+    try_again, try_reset, Reset, APART, ATTEMPTS,
 };
 use crate::retire::{Retire, REPEAT_AFTER};
 
@@ -67,6 +67,38 @@ fn a_successful_reset_leaves_no_copy_of_the_chat_in_the_log() {
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
         .unwrap();
     assert_eq!(waits, 5_000);
+}
+
+/// A reader that is still open at the first try can be gone at a later one.
+#[test]
+fn the_tries_after_an_erasure_end_with_the_first_that_empties_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let wal = dir.path().join("context.db-wal");
+    let _conn = logged_summaries(dir.path());
+    let reader = Connection::open(&path).unwrap();
+    let read = |reader: &Connection| {
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM compartments", [], |row| row.get(0))
+            .unwrap();
+    };
+
+    read(&reader);
+    let mut waits = 0;
+    assert!(!try_again(&path, || waits += 1));
+    assert_eq!(waits, ATTEMPTS - 1);
+    assert!(occurrences(&wal, SECRET) > 0);
+
+    waits = 0;
+    assert!(try_again(&path, || {
+        waits += 1;
+        if waits == 1 {
+            reader.execute_batch("COMMIT").unwrap();
+        }
+    }));
+    assert_eq!(waits, 1);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
 }
 
 /// With no other connection, the nonblocking checkpoint copies the whole

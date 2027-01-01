@@ -65,6 +65,9 @@ pub(super) struct Live {
     pub(super) export: Arc<Export>,
     pub(super) checkpoint: Arc<Checkpoint>,
     pub(super) rollout: Option<Rollout>,
+    /// The store's erasure count when its log was last emptied. It begins at
+    /// 0, because neither a stop nor a start of the module empties the log.
+    pub(super) erasures: i64,
     #[cfg(test)]
     pub(super) trace: Arc<Trace>,
 }
@@ -254,6 +257,19 @@ impl Live {
         self.health.set_state(state);
         self.sharing.set(state);
         recorder.observe(&self.db, state);
+    }
+
+    /// A deletion for good that came from another computer overwrote the
+    /// text in the store, but the log still has older pages with it.
+    fn empty_log_after_erasures(&mut self) {
+        let count = self
+            .db
+            .with_connection(|conn| mc_db::shared_store::erasure_generation(conn));
+        let Ok(count) = count else { return };
+        if count != self.erasures {
+            self.erasures = count;
+            crate::retire::wal::reset_erased_context(&self.db.path);
+        }
     }
 
     async fn wait_gate(&mut self, recorder: &mut Recorder) -> Wake {
@@ -491,6 +507,7 @@ impl Live {
                         return End::SessionLost(crate::replica::live::ROUND_RETRY_FIRST);
                     }
                 }
+                self.empty_log_after_erasures();
                 #[cfg(test)]
                 {
                     self.trace

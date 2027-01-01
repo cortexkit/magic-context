@@ -533,12 +533,7 @@ pub(super) fn apply_delete(
     let command = format!("{}_memory_delete", owner.level);
     db.with_connection(|conn| person::delete(conn, owner, targets, approval, request_id))
         .map_err(|error| person_refused(&command, error))?;
-    if !targets.is_empty()
-        && db.with_connection(|conn| {
-            use mc_db::shared_store::change_over::{stage, Stage};
-            matches!(stage(conn), Ok(Stage::Done(_)))
-        })
-    {
+    if !targets.is_empty() {
         crate::retire::wal::reset_erased_context(&db.path);
     }
     changed(db, owner);

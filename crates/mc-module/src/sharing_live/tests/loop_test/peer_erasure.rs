@@ -50,3 +50,62 @@ async fn refused_mail_is_rebuilt_after_an_incoming_permanent_deletion() {
         })
         .await;
 }
+
+/// The text is gone from the log as well on the computer that only learns of
+/// the deletion, without waiting until ordinary work writes the log over.
+#[tokio::test(start_paused = true)]
+async fn an_incoming_permanent_deletion_empties_the_log() {
+    const SECRET: &str = "zqpeertextzq";
+    LocalSet::new()
+        .run_until(async {
+            let network = Network::new();
+            let (node, live) = Node::new("reader", vec![1]);
+            let log = node.db.path.with_extension("db-wal");
+            let copies = || {
+                let bytes = std::fs::read(&log).unwrap_or_default();
+                let needle = SECRET.as_bytes();
+                bytes.windows(needle.len()).filter(|w| *w == needle).count()
+            };
+            node.insert("erased");
+            node.db.with_connection(|conn| {
+                conn.execute(
+                    "UPDATE memories SET content = ?1 WHERE global_id = 'erased'",
+                    [SECRET],
+                )
+                .unwrap()
+            });
+            let task =
+                task::spawn_local(live.run(login(network.clone(), "reader"), TestClock::new()));
+            until_deadline(Instant::now() + seconds(30), || {
+                node.trace.idle.load(SeqCst)
+            })
+            .await;
+            assert_eq!(
+                node.count("SELECT count(*) FROM shared_rows WHERE id = 'erased'"),
+                1
+            );
+            assert!(copies() > 0, "the log held no copy to begin with");
+
+            let seal = VaultSeal::new(node.vault.clone());
+            seal.refresh(&*node.vault).await;
+            let deletion = wire::encode_message(&seal, 1, &[Version::deleted("erased".into())])
+                .await
+                .unwrap();
+            network
+                .data
+                .lock()
+                .await
+                .publish("peer", "peer-delete", &deletion)
+                .await
+                .unwrap();
+            network.arrivals.send_modify(|value| *value += 1);
+            until_deadline(Instant::now() + seconds(30), || {
+                node.count("SELECT count(*) FROM memories WHERE global_id = 'erased'") == 0
+                    && copies() == 0
+            })
+            .await;
+            node.stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await;
+}

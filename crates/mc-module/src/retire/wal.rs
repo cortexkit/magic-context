@@ -6,6 +6,7 @@
 //! some seconds apart, and given up when a reader or writer stays; the
 //! copies then go when ordinary work next resets the log.
 
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode};
@@ -27,16 +28,37 @@ pub(crate) enum Reset {
     Busy,
 }
 
-/// Try once away from the connection serving chats. Secure deletion rewrites
-/// the main file once SQLite checkpoints the affected pages; an open reader can
-/// delay that. This is not a condition for completing the logical removal.
-pub(crate) fn reset_erased_context(path: &std::path::Path) {
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
-    if let Ok(conn) = crate::sqlite_checkpoint::open_context(path, flags) {
-        if conn.busy_timeout(Duration::ZERO).is_ok() {
-            let _ = try_reset(&conn);
-        }
+/// Empty the log of the context store at `path` after text was erased from
+/// its tables, away from the connection serving chats. The first try is made
+/// here. While a reader or writer uses the log, a thread makes the other
+/// tries, so the caller never waits. The erasure itself is already committed:
+/// no try can undo it or make it fail.
+pub(crate) fn reset_erased_context(path: &Path) {
+    if emptied(path) {
+        return;
     }
+    let path = path.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("mc-log-reset".into())
+        .spawn(move || try_again(&path, || std::thread::sleep(APART)));
+}
+
+/// The tries after the first one, with `wait` before each.
+pub(super) fn try_again(path: &Path, mut wait: impl FnMut()) -> bool {
+    (1..ATTEMPTS).any(|_| {
+        wait();
+        emptied(path)
+    })
+}
+
+/// One try on a connection of its own: whether the log holds nothing now.
+fn emptied(path: &Path) -> bool {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let Ok(conn) = crate::sqlite_checkpoint::open_context(path, flags) else {
+        return false;
+    };
+    conn.busy_timeout(Duration::ZERO).is_ok()
+        && matches!(try_reset(&conn), Ok(Reset::Done | Reset::NoLog))
 }
 
 /// Try once, without waiting, to copy the log into the store and empty it.

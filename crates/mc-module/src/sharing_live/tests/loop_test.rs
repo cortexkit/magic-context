@@ -334,6 +334,7 @@ impl Node {
         let live = Live {
             checkpoint: Arc::default(),
             rollout: None,
+            erasures: 0,
             export: Arc::new(super::super::export::Export::new(
                 db.clone(),
                 Arc::new(|_, _| Ok(true)),
@@ -1415,6 +1416,7 @@ async fn stop_after_a_commit_inside_a_full_file_check_preserves_the_partial_merg
             let again = Live {
                 checkpoint: Arc::default(),
                 rollout: None,
+                erasures: 0,
                 db: reader.db.clone(),
                 gate: Arc::new(HubGate::new(reader.installed.clone())),
                 store,

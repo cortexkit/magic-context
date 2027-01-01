@@ -146,6 +146,7 @@ pub(crate) async fn run(
             health: rollout_health,
             hub: None,
         }),
+        erasures: 0,
         #[cfg(test)]
         trace: Arc::new(runner::Trace::default()),
     };
