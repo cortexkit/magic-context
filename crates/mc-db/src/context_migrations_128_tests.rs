@@ -137,6 +137,29 @@ fn migration_128_preserves_a_127_switch_and_rolls_back_to_present_keys() {
         .unwrap()
     };
     let before = revision(&conn);
+
+    // A switch that stopped halfway has saved writes that name the column.
+    let saved = format!(
+        "{}a switch",
+        crate::metadata_keys::move_batches::BATCH_PREFIX
+    );
+    conn.execute(
+        "INSERT INTO schema_migrations_meta(key,value) VALUES(?1,?2)",
+        [
+            &saved,
+            r#"{"writes":[{"sql":"UPDATE compartments SET words_key=NULL"}]}"#,
+        ],
+    )
+    .unwrap();
+    for refused in [
+        check_rollback_context_128(&path),
+        rollback_context_128(&path),
+    ] {
+        assert!(refused.unwrap_err().starts_with("Finish the chat switch"));
+    }
+    assert_eq!(live_schema_version(&conn).unwrap(), 128);
+    conn.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [&saved])
+        .unwrap();
     drop(conn);
 
     check_rollback_context_128(&path).unwrap();

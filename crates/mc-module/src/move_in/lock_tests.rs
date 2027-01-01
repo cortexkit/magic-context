@@ -496,6 +496,34 @@ fn rekey_includes_virtual_tables_and_rejects_unowned_mixed_harnesses() {
 }
 
 #[test]
+fn a_chat_that_only_changes_its_harness_keeps_its_summary_postings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
+             VALUES ('moving','opencode',1,1,2,'m1','m2','Carried','copper',1),
+                    ('moving','opencode',2,3,4,'m3','m4','Carried','copper',1);",
+        )
+        .unwrap();
+        let postings = |conn: &Connection| {
+            conn.prepare("SELECT id || ':' || hex(block) FROM compartments_fts_data ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let before = postings(conn);
+        rekey(conn, "moving", "opencode", "opencode2").unwrap();
+        assert_eq!(postings(conn), before);
+        assert_eq!(summary_word_hits(conn, "opencode2", "moving", "copper"), 2);
+        assert_eq!(summary_word_hits(conn, "opencode", "moving", "copper"), 0);
+        summary_word_integrity(conn);
+    });
+}
+
+#[test]
 fn unmapped_legacy_search_rows_are_discovered_without_a_predicate_scan() {
     let dir = tempfile::tempdir().unwrap();
     let (db, numbering) = fixture(&dir.path().join("context.db"), 65, 200);
