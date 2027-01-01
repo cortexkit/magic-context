@@ -9,7 +9,7 @@ context compartment_history_versions deleted generation,rewrite_version,seeded,s
 context compartment_score_revisions deleted attempt_id,batch_id,compartment_id,completed_at,id,job_id,model,new_importance,old_importance,prompt_hash,reason,rubric_version,seed_ids,session_id,source_identity the session's summaries and rows derived from them
 context compartment_score_selections deleted attempt_id,batch_id,compartment_id,job_id,origin,revision_id,sequence,session_id the session's summaries and rows derived from them
 context compartment_state_lease deleted acquired_at,expires_at,holder_id,owner_pid,session_id the session's summaries and rows derived from them
-context compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,legacy,p1,p1_embedding,p1_embedding_model_id,p2,p3,p4,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title the session's summaries and rows derived from them
+context compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,legacy,p1,p1_embedding,p1_embedding_model_id,p2,p3,p4,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title,words_key the session's summaries and rows derived from them
 context compartments_fts deleted body,chat,compartments_fts,rank,title summary word rows removed by the compartments delete trigger
 context compartments_fts_config unrelated k,v the summary word index's settings
 context compartments_fts_data deleted block,id the summary word index's segments, with the deleted summary's entries removed
