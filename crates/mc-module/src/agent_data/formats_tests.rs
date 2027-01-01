@@ -64,6 +64,11 @@ fn the_shape_text_names_every_carried_table_and_how_each_column_moves() {
             table.name
         );
         for column in table.columns {
+            if table.name == "compartments" && column.name == "words_key" {
+                assert!(!column.mark.carried());
+                assert!(!text.contains("words_key"));
+                continue;
+            }
             assert!(
                 text.contains(&format!("column {}|", column.name)),
                 "{}.{}",

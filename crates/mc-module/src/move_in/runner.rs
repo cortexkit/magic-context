@@ -1478,10 +1478,18 @@ fn plan_rekey(
                 .map_err(|e| e.to_string())?
         };
         plan.phase(&format!("rekey/{table}"));
+        let keep_words = if table == "compartments" {
+            format!(
+                ",{}",
+                crate::context_migrations::summary_words_128::keep_key_on_rename()
+            )
+        } else {
+            String::new()
+        };
         for id in rows {
             if harness {
                 plan.execute(
-                    &format!("UPDATE {quoted} SET {column}=?1,harness=?2 WHERE rowid=?3 AND {column}=?4 AND harness=?5"),
+                    &format!("UPDATE {quoted} SET {column}=?1,harness=?2{keep_words} WHERE rowid=?3 AND {column}=?4 AND harness=?5"),
                     params![target, to, id, source, from],
                 )
             } else {

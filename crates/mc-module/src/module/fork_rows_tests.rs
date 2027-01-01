@@ -35,6 +35,37 @@ fn copy_through_two(db: &ContextDb) {
 }
 
 #[test]
+fn fork_files_summary_words_under_its_own_name_and_can_read_an_older_fork() {
+    use crate::move_in::tests::{summary_word_hits, summary_word_integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        summary(conn, 1, 2);
+        conn.execute_batch("UPDATE compartments SET words_key='hDEADxBEEF0'")
+            .unwrap();
+    });
+    copy_through_two(&db);
+    db.with_connection(|conn| {
+        assert!(conn.query_row("SELECT words_key IS NULL FROM compartments WHERE session_id='fork'",
+            [], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(summary_word_hits(conn, "host", "fork", "summary"), 1);
+
+        // The older fork copied every non-id column except for the new name.
+        let columns = conn.prepare("SELECT name FROM pragma_table_info('compartments') WHERE name<>'id' ORDER BY cid")
+            .unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        let copied = columns.iter().map(|name| if name == "session_id" { "'old-fork'" } else { name }).collect::<Vec<_>>().join(",");
+        conn.execute_batch(&format!("INSERT INTO compartments({}) SELECT {copied} FROM compartments WHERE session_id='origin'", columns.join(","))).unwrap();
+        assert_eq!(summary_word_hits(conn, "host", "old-fork", "summary"), 1);
+        conn.execute_batch("DELETE FROM compartments WHERE session_id='old-fork'").unwrap();
+        assert_eq!(summary_word_hits(conn, "host", "old-fork", "summary"), 0);
+        assert_eq!(summary_word_hits(conn, "host", "origin", "summary"), 1);
+        summary_word_integrity(conn);
+    });
+}
+
+#[test]
 fn fork_copies_only_notes_anchored_in_the_shared_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();

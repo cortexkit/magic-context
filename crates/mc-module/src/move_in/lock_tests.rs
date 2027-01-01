@@ -315,6 +315,8 @@ fn snapshot(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
         "source_contents",
         "pending_ops",
         "compartments",
+        "compartments_fts_data",
+        "compartments_fts_docsize",
         "compartment_chunk_embeddings",
         "memory_fact_blocks",
         "notes",
@@ -347,6 +349,44 @@ fn snapshot(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
         (table.into(), rows)
     })
     .collect()
+}
+
+pub(crate) fn summary_word_integrity(conn: &Connection) {
+    conn.execute_batch("INSERT INTO compartments_fts(compartments_fts) VALUES('integrity-check')")
+        .unwrap();
+}
+
+pub(crate) fn summary_word_hits(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    query: &str,
+) -> usize {
+    let scope = mc_search::search::Scope {
+        harness,
+        session,
+        project: None,
+        workspace: None,
+        agent: None,
+        memory_reader: Default::default(),
+        cutoff: i64::MAX,
+        visible_messages: None,
+        visible_summaries: Vec::new(),
+        seen: &Default::default(),
+        memory_enabled: false,
+        git_commits_enabled: false,
+        git_repository: None,
+        semantic: None,
+    };
+    mc_search::search::prepare(
+        conn,
+        &mut Default::default(),
+        &scope,
+        &serde_json::json!({"query":query,"sources":["message"]}),
+        None,
+    )
+    .unwrap()
+    .results()
 }
 
 #[test]

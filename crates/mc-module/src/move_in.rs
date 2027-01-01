@@ -649,8 +649,16 @@ fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(
             ));
         }
         plan.phase(&format!("rekey/{table}"));
+        let keep_words = if table == "compartments" {
+            format!(
+                ",{}",
+                crate::context_migrations::summary_words_128::keep_key_on_rename()
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
-            "UPDATE {} SET harness=?1 WHERE rowid=?2",
+            "UPDATE {} SET harness=?1{keep_words} WHERE rowid=?2",
             crate::move_batches::quoted(&table)
         );
         for (id, harness) in rows {

@@ -302,6 +302,7 @@ pub const MOVED: &[Table] = &[
             value("created_at"),
             HARNESS,
             value("rebase_status"),
+            excluded("words_key", "local summary postings stay behind; the receiver indexes words under its own chat"),
         ],
     },
     Table {

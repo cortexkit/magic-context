@@ -106,6 +106,9 @@ fn store_key(app: &str, session: &str) -> SessionRef {
     SessionRef::new(super::personal::RUNNER, app, session)
 }
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 enum Visibility {
     Hide,
@@ -178,8 +181,20 @@ fn rename(
             }
             (false, _) => "",
         };
+        // The FTS triggers are off during the exchange; preserve the key of
+        // the postings that already exist, and let backfill handle any others.
+        let keep_words = if table == "compartments" {
+            format!(
+                ",{}",
+                crate::context_migrations::summary_words_128::keep_key_on_rename()
+            )
+        } else {
+            String::new()
+        };
         let table = crate::move_batches::quoted(&table);
-        let sql = format!("UPDATE {table} SET session_id=?2{project} WHERE session_id=?1 {scope}");
+        let sql = format!(
+            "UPDATE {table} SET session_id=?2{project}{keep_words} WHERE session_id=?1 {scope}"
+        );
         if has_project {
             conn.execute(&sql, params![from, to, app, PRIVATE_PROJECT])?;
         } else {

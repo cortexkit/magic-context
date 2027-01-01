@@ -42,12 +42,20 @@ fn query_sql() -> String {
     let clean_slate = crate::preset::HistorySource::is_clean_slate("c");
     let overlap = date_overlap("?9");
     format!(
-        "SELECT c.id, c.title, c.start_message, c.end_message,
+        "WITH chat_keys(key) AS (
+             SELECT {chat}
+             UNION
+             SELECT words_key FROM compartments
+              WHERE session_id=?2 AND harness=?1 AND words_key IS NOT NULL
+         )
+         SELECT c.id, c.title, c.start_message, c.end_message,
                 CASE WHEN c.start_message=0 AND c.end_message=0 THEN {body} END,
                 c.sequence
            FROM compartments_fts
           CROSS JOIN compartments c ON c.id = compartments_fts.rowid
-          WHERE compartments_fts MATCH ('chat : ' || {chat} || ' AND {{title body}} : (' || ?3 || ')')
+          WHERE compartments_fts MATCH (
+                'chat : (' || (SELECT group_concat(char(34) || replace(key, char(34), char(34, 34)) || char(34), ' OR ')
+                                FROM chat_keys) || ') AND {{title body}} : (' || ?3 || ')')
             AND c.harness = ?1 AND c.session_id = ?2 AND NOT {clean_slate}
             AND c.end_message <= ?6
             AND {overlap}

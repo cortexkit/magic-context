@@ -21,19 +21,54 @@ pub fn body(row: &str) -> String {
 // The separators are outside hex; the final digit prevents Porter stemming.
 pub const SCOPE: &str = "'h' || hex(%h) || 'x' || hex(%s) || '0'";
 
-pub fn insert_values(row: &str) -> String {
-    let scope = SCOPE
+pub(super) fn scope(row: &str) -> String {
+    SCOPE
         .replace("%h", &format!("{row}.harness"))
-        .replace("%s", &format!("{row}.session_id"));
+        .replace("%s", &format!("{row}.session_id"))
+}
+
+pub(super) fn insert_values(row: &str, key: &str) -> String {
     format!(
-        "{row}.id, mc_cjk_split(CAST({row}.title AS TEXT)), mc_cjk_split({}), {scope}",
+        "{row}.id, mc_cjk_split(CAST({row}.title AS TEXT)), mc_cjk_split({}), {key}",
         body(row)
     )
 }
 
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    let values = insert_values("new");
-    let old_values = insert_values("old");
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE compartments_fts USING fts5(
+             title, body, chat, content='', tokenize='porter unicode61');
+         INSERT INTO compartments_fts(compartments_fts, rank) VALUES ('secure-delete', 1);",
+    )?;
+    install_triggers(tx, false)?;
+    tx.execute(
+        "INSERT INTO schema_migrations_meta(key, value)
+         SELECT ?1, '0' WHERE EXISTS (SELECT 1 FROM compartments)",
+        [CURSOR],
+    )?;
+    Ok(())
+}
+
+pub(super) const DROP_TRIGGERS: &str = "DROP TRIGGER compartments_fts_insert;
+    DROP TRIGGER compartments_fts_delete;
+    DROP TRIGGER compartments_fts_update;";
+
+pub(super) fn install_triggers(conn: &Connection, stable_keys: bool) -> rusqlite::Result<()> {
+    let (old_key, new_key, key_column, key_changed) = if stable_keys {
+        let old = super::summary_words_128::key("old");
+        let new = super::summary_words_128::key("new");
+        let changed = format!("{old} IS NOT {new}");
+        (old, new, ", words_key", changed)
+    } else {
+        (
+            scope("old"),
+            scope("new"),
+            "",
+            "old.harness IS NOT new.harness OR old.session_id IS NOT new.session_id".into(),
+        )
+    };
+    let values = insert_values("new", &new_key);
+    let old_values = insert_values("old", &old_key);
     // FTS5 can remove postings securely when given the old tokens. With
     // contentless_delete=1 it would leave those postings on disk until merge.
     let remove = format!(
@@ -41,20 +76,17 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          SELECT 'delete', {old_values}
           WHERE EXISTS (SELECT 1 FROM compartments_fts_docsize WHERE id = old.id);"
     );
-    tx.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE compartments_fts USING fts5(
-             title, body, chat, content='', tokenize='porter unicode61');
-         INSERT INTO compartments_fts(compartments_fts, rank) VALUES ('secure-delete', 1);
-         CREATE TRIGGER compartments_fts_insert AFTER INSERT ON compartments BEGIN
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER compartments_fts_insert AFTER INSERT ON compartments BEGIN
              INSERT INTO compartments_fts(rowid, title, body, chat) VALUES ({values});
          END;
          CREATE TRIGGER compartments_fts_delete AFTER DELETE ON compartments BEGIN
              {remove}
          END;
          CREATE TRIGGER compartments_fts_update
-         AFTER UPDATE OF id, title, p1, p2, p3, p4, content, harness, session_id ON compartments
+         AFTER UPDATE OF id, title, p1, p2, p3, p4, content, harness, session_id{key_column} ON compartments
          WHEN old.id IS NOT new.id OR old.title IS NOT new.title
-           OR old.harness IS NOT new.harness OR old.session_id IS NOT new.session_id
+           OR {key_changed}
            OR {old_body} IS NOT {new_body}
          BEGIN
              {remove}
@@ -62,13 +94,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          END;",
         old_body = body("old"),
         new_body = body("new"),
-    ))?;
-    tx.execute(
-        "INSERT INTO schema_migrations_meta(key, value)
-         SELECT ?1, '0' WHERE EXISTS (SELECT 1 FROM compartments)",
-        [CURSOR],
-    )?;
-    Ok(())
+    ))
 }
 
 fn check(conn: &Connection) -> Result<(), String> {
@@ -104,13 +130,10 @@ pub fn rollback_context_123(path: &Path) -> Result<(), String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     check(&tx)?;
-    tx.execute_batch(
-        "DROP TRIGGER compartments_fts_insert;
-         DROP TRIGGER compartments_fts_delete;
-         DROP TRIGGER compartments_fts_update;
-         DROP TABLE compartments_fts;",
-    )
-    .map_err(|error| error.to_string())?;
+    tx.execute_batch(DROP_TRIGGERS)
+        .map_err(|error| error.to_string())?;
+    tx.execute_batch("DROP TABLE compartments_fts;")
+        .map_err(|error| error.to_string())?;
     tx.execute(
         "DELETE FROM schema_migrations_meta WHERE key = ?1",
         [CURSOR],

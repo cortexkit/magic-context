@@ -325,6 +325,29 @@ async fn one_import_prepares_one_copy_with_the_results_of_a_copy_each() {
 
     assert_eq!(together.memories().len(), 2);
     assert_eq!(together.summaries().len(), 4);
+    together.module.with_connection(|conn| {
+        use crate::move_in::tests::{summary_word_hits, summary_word_integrity};
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM compartments WHERE words_key IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            4
+        );
+        let chats = conn
+            .prepare("SELECT DISTINCT harness,session_id FROM compartments")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (harness, session) in chats {
+            assert_eq!(summary_word_hits(conn, &harness, &session, "summary"), 2);
+        }
+        summary_word_integrity(conn);
+    });
     for sql in [
         "SELECT json_array(id, level, owner_id, category, content, status, created_at) FROM memories ORDER BY id",
         "SELECT json_array(id, session_id, harness, sequence, start_message, end_message,

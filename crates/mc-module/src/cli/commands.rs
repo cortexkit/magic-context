@@ -260,6 +260,17 @@ commands! {
         usage_exit: 1,
         ..Spec::level("rollback-context-125", Command::Root, "Prepare a context store for a build without the offline move.")
     },
+    Rollback128 => Spec {
+        synopsis: "--db PATH [--check]",
+        writes: "Downgrades mc.db from schema 128 to 127. Stop every program using the store first.",
+        options: &[
+            ("--db PATH", "Select the mc.db to downgrade."),
+            ("--check", "Verify the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it."),
+        ],
+        notes: "Finish any chat switch with saved summary writes first. Summary words are filed under their present chat again.",
+        usage_exit: 1,
+        ..Spec::level("rollback-context-128", Command::Root, "Prepare a context store for a build that only searches under a chat's present name.")
+    },
     TagFloor => Spec {
         synopsis: "--harness <harness> --session <session id> [--json]",
         options: &[

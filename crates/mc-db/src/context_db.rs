@@ -62,6 +62,9 @@ pub use crate::context_migrations::storage_names_121::{
 pub use crate::context_migrations::summary_search_123::{
     check_rollback_context_123, rollback_context_123,
 };
+pub use crate::context_migrations::summary_words_128::{
+    check_rollback_context_128, rollback_context_128,
+};
 pub use crate::context_migrations::{
     check_rollback_context_113, check_rollback_context_114, check_rollback_context_114_with,
     check_rollback_context_115, check_rollback_context_115_with, check_rollback_context_116,

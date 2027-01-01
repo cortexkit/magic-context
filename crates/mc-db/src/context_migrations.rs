@@ -53,6 +53,8 @@ pub fn rewind_126_for_tests(path: &Path) {
 pub mod storage_names_121;
 #[path = "context_migrations_123.rs"]
 pub mod summary_search_123;
+#[path = "context_migrations_128.rs"]
+pub mod summary_words_128;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "context_migrations_117_tests.rs"]
@@ -74,7 +76,7 @@ pub use catch_up::RELEASED_PLUGIN_VERSION as OLDEST_PLUGIN_SCHEMA;
 pub(crate) const FIRST_MODULE_VERSION: u32 = 106;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = shared_memories_127::VERSION as u32;
+pub const SCHEMA_VERSION: u32 = summary_words_128::VERSION as u32;
 
 use crate::schema_compat::{self, Step};
 
@@ -260,6 +262,18 @@ const MIGRATIONS: &[Migration] = &[
         description: "small hub shared memory store",
         rebuilds_referenced_table: false,
         up: shared_memories_127::upgrade,
+    },
+    Migration {
+        step: Step::harmless(
+            summary_words_128::VERSION as u32,
+            "The summary word index is maintained by store triggers. Older queries can miss \
+             words filed under former names, but summaries and their meaning search still work. \
+             As with any ahead-usable store, an older build refuses to archive or move a chat \
+             to another computer until the store and build versions match; no data is lost.",
+        ),
+        description: "summary word postings stay under their original chat name",
+        rebuilds_referenced_table: false,
+        up: summary_words_128::upgrade,
     },
 ];
 

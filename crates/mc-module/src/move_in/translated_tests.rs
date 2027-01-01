@@ -78,6 +78,37 @@ fn final_move_warning_reports_the_hold_and_actual_search_deletes_once() {
 
 struct Fixture(tempfile::TempDir);
 
+#[test]
+fn switch_keeps_summary_postings_and_word_hits() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    let shadows = |conn: &Connection| {
+        [
+            "SELECT json_array(id,hex(block)) FROM compartments_fts_data ORDER BY id",
+            "SELECT json_array(id,hex(sz)) FROM compartments_fts_docsize ORDER BY id",
+            "SELECT json_array(segid,hex(term),pgno) FROM compartments_fts_idx ORDER BY segid,term",
+        ]
+        .map(|sql| rows(conn, sql, &[]))
+    };
+    let before = shadows(&conn);
+    let hits = super::summary_word_hits(&conn, "opencode2", SOURCE, "details");
+    assert_eq!(hits, 2);
+    drop(conn);
+
+    fixture.run(&request(FORWARD)).unwrap();
+    let conn = fixture.context();
+    assert_eq!(
+        shadows(&conn),
+        before,
+        "a switch must not rewrite any FTS shadow rows"
+    );
+    assert_eq!(
+        super::summary_word_hits(&conn, "claude-code", "cc-synthetic", "details"),
+        hits
+    );
+    super::summary_word_integrity(&conn);
+}
+
 impl Fixture {
     fn new() -> Self {
         let fixture = Self(tempfile::tempdir().unwrap());

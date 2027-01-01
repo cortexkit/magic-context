@@ -283,6 +283,13 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
             })
             .map_err(error)?;
         for (kind, name, sql) in schema {
+            // SQLite appends the local FTS column to the CREATE TABLE text.
+            // Keep the published shape of the carried rows, not their index.
+            let sql = if kind == "table" && name == "compartments" {
+                sql.replacen(", words_key TEXT,", ",", 1)
+            } else {
+                sql
+            };
             text.push_str(&format!("{kind} {name} {}\n", normalized_sql(&sql)));
         }
         let fks = conn.prepare("SELECT json_array(id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\")
@@ -314,6 +321,15 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
             return Err(format!("{} is not in this store", table.name));
         }
         for (name, declared, not_null, pk, default) in columns {
+            if table.name == "compartments" && name == "words_key" {
+                let excluded =
+                    matches!(table.column(&name).map(|c| c.mark), Some(Mark::Excluded(_)));
+                if declared != "TEXT" || not_null != 0 || pk != 0 || default.is_some() || !excluded
+                {
+                    return Err("the local summary word key must install as NULL".into());
+                }
+                continue;
+            }
             let mark = match table.column(&name).map(|column| column.mark) {
                 None => "unlisted".to_owned(),
                 Some(Mark::Value) => "value".to_owned(),

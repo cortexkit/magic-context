@@ -64,7 +64,7 @@ pub fn batch(conn: &mut Connection) -> rusqlite::Result<bool> {
             "INSERT INTO compartments_fts(rowid, title, body, chat)
              SELECT {} FROM compartments AS c WHERE c.id = ?1
                AND NOT EXISTS (SELECT 1 FROM compartments_fts_docsize WHERE id = c.id)",
-            schema::insert_values("c"),
+            crate::context_migrations::summary_words_128::insert_values("c"),
         ))?;
         for index in 0..SCAN_ROWS {
             if index > 0 && start.elapsed() >= WRITE_HOLD {

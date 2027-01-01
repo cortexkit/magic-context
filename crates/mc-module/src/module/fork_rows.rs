@@ -233,7 +233,10 @@ impl Rows {
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(|e| e.to_string())?;
-            if name != "compartments" {
+            if name == "compartments" {
+                // The copy's words are filed under the fork, not its parent.
+                columns.retain(|col| col != "words_key");
+            } else {
                 columns.retain(|col| col != "id");
             }
             let cols = columns

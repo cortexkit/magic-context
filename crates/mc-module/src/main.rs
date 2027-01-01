@@ -419,13 +419,22 @@ fn run_cli(mut args: &[OsString], started: tokio::time::Instant) -> CliResult {
                 }
             }
         }
-        Command::Rollback124 | Command::Rollback125 => {
+        Command::Rollback124 | Command::Rollback125 | Command::Rollback128 => {
             let (path, check) = match rollback_args(args.iter().cloned()) {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(usage_error(command, error)),
             };
             use mc_module::context_db;
-            let (from, result) = if command == Command::Rollback125 {
+            let (from, result) = if command == Command::Rollback128 {
+                (
+                    128,
+                    if check {
+                        context_db::check_rollback_context_128(&path)
+                    } else {
+                        context_db::rollback_context_128(&path)
+                    },
+                )
+            } else if command == Command::Rollback125 {
                 (
                     125,
                     if check {
@@ -1534,6 +1543,7 @@ mod tests {
             "rollback-context-123",
             "rollback-context-124",
             "rollback-context-125",
+            "rollback-context-128",
             "rollback-context-117",
             "rollback-context-116",
             "rollback-context-115",

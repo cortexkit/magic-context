@@ -477,6 +477,35 @@ fn install(conn: &mut Connection, encoded: &snapshot::Encoded, cut: &str) {
 }
 
 #[test]
+fn cross_computer_install_refiles_words_without_exporting_the_old_key() {
+    use crate::move_in::tests::{summary_word_hits, summary_word_integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = store(dir.path(), "source.db");
+    compartment(&source, SESSION, HARNESS, 1);
+    let before = read(&mut source);
+    source
+        .execute_batch("UPDATE compartments SET words_key='hDEADxBEEF0'")
+        .unwrap();
+    let encoded = read(&mut source);
+    assert_eq!(encoded.bytes, before.bytes);
+    assert!(!rows(&encoded, "compartments")[0].contains_key("words_key"));
+
+    let mut receiver = store(dir.path(), "receiver.db");
+    install(&mut receiver, &encoded, "cut-1");
+    assert_eq!(
+        id(
+            &receiver,
+            "SELECT count(*) FROM compartments WHERE words_key IS NULL"
+        ),
+        1
+    );
+    assert_eq!(summary_word_hits(&receiver, HARNESS, SESSION, "summary"), 1);
+    summary_word_integrity(&source);
+    summary_word_integrity(&receiver);
+}
+
+#[test]
 fn cross_computer_move_does_not_transfer_pi_settled_at_rows() {
     use crate::retire::tests::fixture_tests::{pi_settled_at_rows, seed_pi_settled_at};
 

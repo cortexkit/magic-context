@@ -105,6 +105,10 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// An actual rollback to an older binary leaves the tables intact.
 #[cfg(any(test, feature = "test-support"))]
 pub fn rewind_127_for_tests(path: &std::path::Path) {
+    let found = super::live_schema_version(&rusqlite::Connection::open(path).unwrap()).unwrap();
+    if found == super::summary_words_128::VERSION {
+        super::summary_words_128::rollback_context_128(path).unwrap();
+    }
     let mut conn = rusqlite::Connection::open(path).unwrap();
     let tx = conn.transaction().unwrap();
     if super::live_schema_version(&tx).unwrap() < VERSION {
@@ -135,7 +139,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        context_db::{ContextDb, FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION},
+        context_db::{FRESH_SCHEMA, PLUGIN_SCHEMA_VERSION},
         context_migrations::{live_schema_version, upgrade_through},
         schema_compat::{self, Compatibility},
     };
@@ -202,9 +206,14 @@ mod tests {
             let path = dir.path().join("mc.db");
             drop(seed_126(&path, with_rows));
             for _ in 0..2 {
-                ContextDb::open(&path)
-                    .unwrap()
-                    .with_connection(|conn| verify(conn, with_rows));
+                let mut conn = crate::context_db::open_connection(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )
+                .unwrap();
+                let found = live_schema_version(&conn).unwrap();
+                upgrade_through(&mut conn, found, VERSION as u32).unwrap();
+                verify(&conn, with_rows);
             }
             let old = Connection::open(&path).unwrap();
             assert_eq!(
@@ -239,10 +248,10 @@ mod tests {
                 |r| r.get::<_, bool>(0)
             )
             .unwrap());
-        drop(old);
-        ContextDb::open(&path)
-            .unwrap()
-            .with_connection(|conn| verify(conn, true));
+        let mut old = old;
+        crate::cjk::register(&old).unwrap();
+        upgrade_through(&mut old, 126, VERSION as u32).unwrap();
+        verify(&old, true);
     }
 
     #[test]

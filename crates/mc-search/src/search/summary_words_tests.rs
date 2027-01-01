@@ -7,6 +7,76 @@ use super::super::{prepare, rerank, Hit};
 use super::*;
 use crate::context_db::ContextDb;
 
+#[test]
+fn summary_words_find_three_names_without_leaking_a_chat_that_reuses_a_name() {
+    let conn = ContextDb::fresh_in_memory();
+    let keep = crate::context_migrations::summary_words_128::keep_key_on_rename();
+    let add = |id, session: &str| {
+        conn.execute(
+            "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,created_at)
+             VALUES(?1,?2,'mock',?1,0,0,'title','silverbark',0)",
+            params![id, session],
+        ).unwrap();
+    };
+    let switch = |from: &str, to: &str| {
+        conn.execute(
+            &format!("UPDATE compartments SET session_id=?2, {keep} WHERE session_id=?1 AND harness='mock'"),
+            params![from, to],
+        ).unwrap();
+    };
+    let seen = BTreeMap::new();
+    let found = |session: &str, query: &str| {
+        let scope = Scope {
+            session,
+            ..scope(&seen)
+        };
+        let mut ids: Vec<_> = search(&conn, &scope, None, query, None, 25)
+            .hits
+            .into_iter()
+            .map(|hit| hit.compartment_id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    add(21, "first");
+    switch("first", "second");
+    add(22, "second");
+    switch("second", "third");
+    add(23, "third");
+    add(24, "first");
+    assert_eq!(found("third", "silverbark"), [21, 22, 23]);
+    assert_eq!(found("first", "silverbark"), [24]);
+    assert!(found("second", "silverbark").is_empty());
+
+    conn.execute_batch("UPDATE compartments SET content='copperbark' WHERE id=21;")
+        .unwrap();
+    assert_eq!(found("third", "silverbark"), [22, 23]);
+    assert_eq!(found("third", "copperbark"), [21]);
+    conn.execute_batch("UPDATE compartments SET title='leadbark' WHERE id=21;")
+        .unwrap();
+    assert_eq!(found("third", "title"), [22, 23]);
+    assert_eq!(found("third", "leadbark"), [21]);
+    let pages = |token| {
+        conn.query_row(
+            "SELECT count(*) FROM compartments_fts_data WHERE instr(block, CAST(?1 AS BLOB))>0",
+            [token],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert!(pages("copperbark") > 0);
+    assert!(pages("leadbark") > 0);
+    conn.execute_batch("DELETE FROM compartments WHERE id=21;")
+        .unwrap();
+    assert!(found("third", "copperbark").is_empty());
+    assert!(found("third", "leadbark").is_empty());
+    assert_eq!(pages("copperbark"), 0);
+    assert_eq!(pages("leadbark"), 0);
+    conn.execute_batch("INSERT INTO compartments_fts(compartments_fts) VALUES('integrity-check')")
+        .unwrap();
+}
+
 fn scope(seen: &BTreeMap<i64, String>) -> Scope<'_> {
     Scope {
         harness: "mock",
