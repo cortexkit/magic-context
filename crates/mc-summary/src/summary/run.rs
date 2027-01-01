@@ -3089,7 +3089,7 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
                 }
             }
         }
-        if reply.state == send_states::NOT_DELIVERED {
+        if reply.state == send_states::NOT_DELIVERED && run_id.is_none() {
             if let Some(observed) = reported.as_deref_mut() {
                 observed.not_sent += 1;
                 observed.sent_at = None;
@@ -3122,16 +3122,19 @@ pub async fn send_and_wait_inner<C: RunnerClient>(
             // version, a managed policy) refuses the same send again on every
             // try, so it is never resent. It is an ordinary failure, counted
             // and backed off like a failed run, not a wait that would probe the
-            // same refusal forever.
-            if reply.reason.as_deref() == Some(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED)
-            {
+            // same refusal forever. The same holds for a refused start when
+            // the reply names no run ID by which to look up the cause.
+            let host_refused = reply.reason.as_deref()
+                == Some(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED);
+            if host_refused || start_refused(&reply) {
                 if let Some(observed) = reported.as_deref_mut() {
                     observed.never_delivered = true;
                 }
                 return Err(CallError::HostRefused(
                     format!(
-                        "the host refused the {} send; it is not resent (host_refused)",
-                        how.send.name()
+                        "the host refused the {} send; it is not resent ({})",
+                        how.send.name(),
+                        reply.reason.as_deref().unwrap_or_default()
                     )
                     .into(),
                 ));
@@ -3901,8 +3904,16 @@ fn named_send_run(reply: &SendReply) -> Option<&str> {
         states::ACTIVE | send_states::PENDING | send_states::PAUSED | send_states::FINISHED => {
             reply.run_id.as_deref()
         }
+        // The runner refused to start the run of these words. The run has
+        // ended and says why, for example which sign-in is missing or when an
+        // account is free again, so it is read like any other ended run.
+        send_states::NOT_DELIVERED if start_refused(reply) => reply.run_id.as_deref(),
         _ => None,
     }
+}
+
+fn start_refused(reply: &SendReply) -> bool {
+    reply.reason.as_deref() == Some(cortexkit_role_llm_runner::send::REASON_START_REFUSED)
 }
 
 fn record_lab_refusal(observed: &mut ObservedSend, error: &ClientError) {
@@ -4143,6 +4154,10 @@ pub mod run_awaits_fixture;
 #[cfg(test)]
 #[path = "send_awaits_tests.rs"]
 mod send_awaits_tests;
+
+#[cfg(test)]
+#[path = "start_refused_tests.rs"]
+mod start_refused_tests;
 
 #[cfg(test)]
 #[path = "vault_wait_tests.rs"]

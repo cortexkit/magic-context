@@ -1,0 +1,28 @@
+{
+  "awaits": {
+    "next_ms": 1798834559725,
+    "party": "caller",
+    "since_ms": 1798834439725
+  },
+  "error": {
+    "class": "transient",
+    "detail": {
+      "routing_detail": {
+        "reason": "concurrency_full",
+        "reset_at_ms": 1798834559722
+      }
+    },
+    "message": "the routing module refused to choose a provider account for this send (no_route); retry after 120 s",
+    "nothing_ran": true,
+    "provider_code": "account_selection_refused",
+    "resets_at_ms": 1798834559722,
+    "retry_after_secs": 120.0
+  },
+  "run_id": "run-sid-gCceGojQE4J95NhVnjhiT1",
+  "state": "error",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1798834439734
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "routing_detail": {
+        "reason": "accounts_blocked"
+      }
+    },
+    "message": "the routing module refused to choose a provider account for this send (no_route)",
+    "nothing_ran": true,
+    "provider_code": "account_selection_final"
+  },
+  "run_id": "run-sid-lMT6woQhJGGzMUzbO6YCr3",
+  "state": "error",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}
