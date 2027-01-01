@@ -11,7 +11,7 @@ A Fonso's memory moves to another app in seconds, and a question finds texts in 
 
 ## Repaired
 
-- **Deleting memories and notes for good:** the text now leaves Magic Context's database `mc.db` within seconds, on all your computers. Until now it could stay readable in unused parts of the file until that space was used again. What an older version left there stays until then. Chats keep their own copy: a chat that has the text in its prompt keeps it until its next clean-up, and messages that contain it stay until you delete the chat.
+- **Deleting memories and notes for good:** the text is now overwritten in Magic Context's database `mc.db` within seconds, on all your computers. Until now it could stay readable in unused parts of the file. In rare cases a copy can still stay there, and so can copies that an older version left; the next version clears both. Chats keep their own copy: a chat that has the text in its prompt keeps it until its next clean-up, and messages that contain it stay until you delete the chat.
 - **Nightly work, documents:** a proposal for a project's documents no longer describes the same thing in two new sections. The fuller one stays.
 - **Moving a Fonso to another computer:** a chat can move again after Backup and Restore had to repair its own database. Until now such a chat could be refused for good.
 - **A summary that a full provider refuses:** it waits until an account is free, or takes the next model. Until now Magic Context could send it once more without need.
