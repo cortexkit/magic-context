@@ -16,12 +16,14 @@
 //!   `add` one it doesn't hold;
 //! - the `text` of `replace` and `add` is one section that starts with its
 //!   heading line, and holds no date;
+//! - of two new sections about the same thing, the fuller one is kept;
 //! - protected regions are preserved byte for byte and in order
 //!   ([`super::protected`]), even when a change targets a parent section;
 //! - the documents stay within their budget: when the kept changes make them
 //!   larger than the budget (or larger than they are, when they already
 //!   exceed it), the latest changes that make them larger are dropped first.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -384,7 +386,7 @@ fn check_all(
     answer: &[Proposed],
     new_edits: usize,
     base: &Texts,
-    withheld: &std::collections::BTreeMap<usize, Dropped>,
+    withheld: &BTreeMap<usize, Dropped>,
     count: &dyn Fn(&str) -> u64,
 ) -> Pass {
     let mut texts = base.clone();
@@ -430,6 +432,54 @@ fn check_all(
         texts,
         grown,
     }
+}
+
+/// The changes that add a section another change adds as well, under another
+/// heading. A model that reads the code in parts can find the same gap twice.
+/// The longer text is kept; a new answer's goes before a pending proposal's.
+fn repeated_additions(changes: &[Proposed], new_edits: usize) -> BTreeMap<usize, Dropped> {
+    let mut repeated = BTreeMap::new();
+    let additions: Vec<(usize, &Proposed)> = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| change.action == "add")
+        .collect();
+    for (at, (first, one)) in additions.iter().enumerate() {
+        for (second, other) in &additions[at + 1..] {
+            if one.file != other.file || !say_the_same(&one.text, &other.text) {
+                continue;
+            }
+            let second_is_pending = *first < new_edits && *second >= new_edits;
+            let (gone, kept) = if second_is_pending || one.text.len() >= other.text.len() {
+                (*second, one)
+            } else {
+                (*first, other)
+            };
+            repeated.entry(gone).or_insert_with(|| {
+                Dropped::unclassified(format!("the new section {} says the same", kept.heading))
+            });
+        }
+    }
+    repeated
+}
+
+/// Whether two texts describe the same part of a project: they share at least
+/// three names in code marks, and half of the words of the one with fewer.
+/// Two parts that only touch share a name or two, or the names alone.
+fn say_the_same(one: &str, other: &str) -> bool {
+    static NAMES: OnceLock<Regex> = OnceLock::new();
+    static WORDS: OnceLock<Regex> = OnceLock::new();
+    let names = NAMES.get_or_init(|| Regex::new(r"`[^`\n]+`").expect("the pattern compiles"));
+    let words = WORDS.get_or_init(|| Regex::new(r"\w{4,}").expect("the pattern compiles"));
+    let found = |pattern: &Regex, text: &str| -> BTreeSet<String> {
+        pattern
+            .find_iter(text)
+            .map(|found| found.as_str().to_lowercase())
+            .collect()
+    };
+    let names = found(names, one).intersection(&found(names, other)).count();
+    let (one, other) = (found(words, one), found(words, other));
+    names >= 3 && one.intersection(&other).count() * 2 >= one.len().min(other.len())
 }
 
 /// A replacement or removal also covers its nested headings. Check both
@@ -491,7 +541,7 @@ pub(super) fn check_with_pending(
         .map(|value| Proposed::of(value).unwrap_or_default())
         .chain(pending.iter().map(Proposed::from))
         .collect();
-    let mut withheld = std::collections::BTreeMap::new();
+    let mut withheld = repeated_additions(&proposed, answer.len());
     for (position, value) in answer.iter().enumerate() {
         if !value.is_object() {
             withheld.insert(

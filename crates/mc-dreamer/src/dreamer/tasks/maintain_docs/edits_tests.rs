@@ -363,6 +363,62 @@ fn an_addition_goes_at_the_end_and_a_removal_takes_its_section() {
         .ends_with("<!-- mc:protected END -->\n"));
 }
 
+const BRIEF: &str = "## Connecting apps\n`app connect` and `app disconnect` link an app the person runs on their own. The record lies in `links.json`, and `apps.lock` guards it while two programs write.";
+const FULL: &str = "## The person's own apps\nA person's own app is linked with `app connect` and released with `app disconnect`. The record lies in `links.json`, and `apps.lock` guards it while two programs write. Each link names the app's folder, and a program started later reads the record first.";
+
+/// One answer described the same part twice. The fuller section stays,
+/// whichever comes first, and the other names it.
+#[test]
+fn of_two_new_sections_about_the_same_thing_the_fuller_one_stays() {
+    let brief = change("ARCHITECTURE.md", "add", "## Connecting apps", BRIEF);
+    let full = change("ARCHITECTURE.md", "add", "## The person's own apps", FULL);
+    for answer in [[brief.clone(), full.clone()], [full.clone(), brief.clone()]] {
+        let checked = check(&answer);
+        assert_eq!(checked.kept.len(), 1, "{checked:?}");
+        assert_eq!(checked.kept[0].heading, "## The person's own apps");
+        assert_eq!(
+            checked.dropped[0].reason.text(),
+            "the new section ## The person's own apps says the same"
+        );
+    }
+}
+
+/// What the code says now goes before an older proposal nobody has decided.
+#[test]
+fn a_new_section_replaces_a_longer_pending_one_about_the_same_thing() {
+    let pending = check(&[change(
+        "ARCHITECTURE.md",
+        "add",
+        "## The person's own apps",
+        FULL,
+    )])
+    .kept;
+    let brief = change("ARCHITECTURE.md", "add", "## Connecting apps", BRIEF);
+    let checked = check_with_pending(&[brief], &pending, &base(), 10_000, &words);
+    assert_eq!(checked.kept.len(), 1, "{checked:?}");
+    assert_eq!(checked.kept[0].heading, "## Connecting apps");
+    assert_eq!(
+        checked.dropped[0].reason.text(),
+        "pending proposal: the new section ## Connecting apps says the same"
+    );
+}
+
+/// Two parts of one system share names and words without being the same part,
+/// and each document may describe a part in its own way.
+#[test]
+fn two_new_sections_that_only_touch_both_stay() {
+    let brief = change("ARCHITECTURE.md", "add", "## Connecting apps", BRIEF);
+    for (file, text) in [
+        ("ARCHITECTURE.md", "## The record\n`links.json` and `apps.lock` are written by `store`, which keeps `old/` and `new/` apart."),
+        ("ARCHITECTURE.md", "## Locks\n`app connect`, `app disconnect` and `links.json` hold one lock each, as every writer does here; waiting programs queue by age, never by rank."),
+        ("STRUCTURE.md", FULL),
+    ] {
+        let heading = text.lines().next().unwrap();
+        let checked = check(&[brief.clone(), change(file, "add", heading, text)]);
+        assert!(checked.dropped.is_empty(), "{:?}", checked.dropped);
+    }
+}
+
 #[test]
 fn an_addition_to_a_missing_document_creates_it() {
     let checked = check_answer(
