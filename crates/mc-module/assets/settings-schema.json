@@ -17,14 +17,26 @@
       "properties": {
         "manage": {
           "type": "string",
-          "enum": [
-            "all",
-            "memories",
-            "nothing"
-          ],
           "default": "all",
+          "oneOf": [
+            {
+              "const": "all",
+              "title": "Memories and summaries",
+              "description": "Adds your memories and project documents, and shortens long chats with summaries."
+            },
+            {
+              "const": "memories",
+              "title": "Only memories",
+              "description": "Adds your memories and project documents. The app shortens its chats itself."
+            },
+            {
+              "const": "nothing",
+              "title": "Nothing",
+              "description": "Magic Context stays out of these chats."
+            }
+          ],
           "title": "Magic Context in your own chats",
-          "description": "all: it adds your memories and project documents, and shortens long chats with summaries. memories: it adds the memories and documents, and the app shortens its chats itself. nothing: it stays out of these chats.",
+          "description": "What it does in the OpenCode and Pi chats that you open yourself.",
           "x-ck-level": "simple",
           "x-ck-apply": "live",
           "x-ck-layers": [

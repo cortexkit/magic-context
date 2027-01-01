@@ -203,9 +203,9 @@ Some settings, such as when context is reduced, can differ from model to model: 
 
 ### `/own_chats/manage`
 
-**Magic Context in your own chats.** `all`: it adds your memories and project documents, and shortens long chats with summaries. `memories`: it adds the memories and documents, and the app shortens its chats itself. `nothing`: it stays out of these chats.
+**Magic Context in your own chats.** What it does in the OpenCode and Pi chats that you open yourself. `all` (Memories and summaries) adds your memories and project documents, and shortens long chats with summaries; `memories` (Only memories) adds the memories and documents, and the app shortens its chats itself; `nothing` (Nothing) keeps Magic Context out of these chats.
 
-Default: `all`. Set by: you. Level: Simple.
+Default: `"all"`. Set by: you. Level: Simple.
 
 ### `/execute_threshold_percentage`
 
