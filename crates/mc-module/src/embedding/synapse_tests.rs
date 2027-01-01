@@ -27,7 +27,8 @@ type Count = fn(&str) -> usize;
 
 /// A Synapse module named `module`. `models.list` answers with `catalog`
 /// (refused as an unregistered module is while it is `None`); each vector
-/// is `[bytes of the text, 1]`, so a test can tell which text it came from.
+/// is `[bytes of the text, 1]`, so a test can tell which text it came from. A
+/// text that starts with `wide` gets one number more.
 pub(crate) struct Fake {
     module: &'static str,
     catalog: Mutex<Option<Vec<Value>>>,
@@ -134,7 +135,14 @@ impl Fake {
                 .unwrap_or("")
                 .to_owned()
         });
-        let vector = |text: &Value| json!([text.as_str().unwrap().len(), 1]);
+        let vector = |text: &Value| {
+            let text = text.as_str().unwrap();
+            if text.starts_with("wide") {
+                json!([text.len(), 1, 1])
+            } else {
+                json!([text.len(), 1])
+            }
+        };
         match method {
             "models.list" => match &*self.catalog.lock().unwrap() {
                 Some(rows) => Ok(json!({"result": {"table_epoch": 2, "models": rows}})),

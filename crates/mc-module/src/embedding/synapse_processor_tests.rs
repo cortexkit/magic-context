@@ -255,6 +255,26 @@ async fn a_call_without_a_single_vector_fails() {
     assert_eq!(fake.params("embed.batch").len(), 1);
 }
 
+/// A lane gives vectors of one length. Two lengths in one call mean that
+/// something is wrong with the answers, and nobody knows with which, so the
+/// good-looking group isn't used either.
+#[tokio::test]
+async fn groups_with_vectors_of_different_lengths_are_an_error() {
+    let (fake, provider) = serving(row());
+    let mut mixed = texts(8);
+    mixed.push("wide".into());
+    assert_eq!(
+        provider.try_embed_documents(&mixed).await,
+        Err(DocumentsFailure::Failed)
+    );
+    assert_eq!(group_sizes(&fake), [8, 1], "both groups were answered");
+    // Each length on its own is fine.
+    for texts in [&mixed[..8], &mixed[8..]] {
+        let vectors = provider.try_embed_documents(texts).await.unwrap();
+        assert!(vectors.iter().all(Option::is_some));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn no_group_starts_once_the_callers_time_is_over() {
     let (fake, provider) = serving(row());
@@ -609,6 +629,8 @@ async fn a_missing_default_is_explained_from_what_this_computer_can_run() {
             changed(&|models| models[0]["default_for_task"] = json!(false)),
             no_default,
         ),
+        // Nothing is left to download, so the line must not ask for it.
+        ("downloaded, but not listed", Some(catalog()), no_default),
         // Synapse before 0.1.0-alpha.10 may refuse the question.
         ("no answer", None, no_default),
     ] {

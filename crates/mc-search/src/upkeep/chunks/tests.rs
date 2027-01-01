@@ -586,6 +586,63 @@ async fn a_failing_summary_is_not_the_first_one_after_a_restart() {
     assert_eq!(all.round(9, 4).await.0, [5]);
 }
 
+/// The process ends while the provider is being asked. The position was stored
+/// before the request, so the next process doesn't begin with the summary that
+/// may have ended the last one.
+#[tokio::test]
+async fn a_process_that_dies_during_a_request_leaves_that_summary_behind_it() {
+    let all = SixChats::new(Vec::new()).await;
+    let asked = async {
+        while all.inputs.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = asked => {}
+        _ = all.round(9, 1) => panic!("the round must end during its first request"),
+    }
+    let first = std::mem::take(&mut *all.inputs.lock().unwrap()).concat();
+    assert_eq!(first, ["History\n6"]);
+    assert!(row_dump(&all.db, 6).is_empty(), "the answer came too late");
+    assert_eq!(looked(&all.db, "project"), [(6, 6)]);
+    restart(&all.db, "project", &all.provider);
+    assert_eq!(all.round(2, 2).await.0, [5, 4]);
+}
+
+/// The round's time runs out on a summary the provider gives nothing for.
+/// Going on with it would begin every round the same way, so the next round
+/// begins below it. It is tried again once the lap is over.
+#[tokio::test]
+async fn a_summary_that_gets_nowhere_until_the_rounds_end_isnt_first_again() {
+    let all = SixChats::new(vec![Reply::Empty]).await;
+    let owned = || {
+        (1..=6)
+            .map(|chat| ("opencode".into(), chat.to_string()))
+            .collect()
+    };
+    // The one request takes all of the round's time.
+    let start = Instant::now();
+    let now = || start + TEST_BUDGET.time * u32::from(!all.inputs.lock().unwrap().is_empty());
+    let report = drain(
+        &all.db,
+        "project",
+        &all.provider,
+        &|| 1,
+        &owned,
+        TEST_BUDGET,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.stop, report.windows), (ChunkStop::Deadline, 0));
+    let first = std::mem::take(&mut *all.inputs.lock().unwrap()).concat();
+    assert_eq!(first, ["History\n6"]);
+    assert_eq!(all.round(2, 2).await.0, [5, 4]);
+    assert_eq!(all.round(9, 3).await.0, [3, 2, 1]);
+    assert_eq!(all.round(9, 4).await.0, [6]);
+}
+
 /// A model without any vectors starts with the newest summary, wherever the
 /// lap for the last model stood.
 #[tokio::test]
