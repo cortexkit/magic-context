@@ -40,7 +40,10 @@ pub(crate) fn reset_erased_context(path: &Path) {
     let path = path.to_owned();
     let _ = std::thread::Builder::new()
         .name("mc-log-reset".into())
-        .spawn(move || try_again(&path, || std::thread::sleep(APART)));
+        .spawn(move || {
+            crate::thread_protection::protect_or_abort("log reset");
+            try_again(&path, || std::thread::sleep(APART))
+        });
 }
 
 /// The tries after the first one, with `wait` before each.
