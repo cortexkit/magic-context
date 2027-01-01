@@ -13,6 +13,7 @@
 
 pub mod background;
 pub mod lab;
+mod language;
 pub mod messages;
 pub mod rerank;
 pub mod retired_text;

@@ -31,7 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use super::Hit;
+use super::{language, Hit};
 use crate::storage_name::StorageId;
 use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 use crate::vault::{Keyed, Sent};
@@ -523,6 +523,8 @@ pub struct Pinned {
     pub fingerprint: String,
     pub table_epoch: i64,
     inline_budget: InlineBudget,
+    /// The engine names English as the model's only language.
+    english_only: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -1074,6 +1076,9 @@ fn select(reply: Value) -> Result<Selection, Skipped> {
         fingerprint: fingerprint.to_owned(),
         table_epoch,
         inline_budget: InlineBudget::from_row(model),
+        english_only: model["languages"]
+            .as_array()
+            .is_some_and(|known| matches!(known.as_slice(), [only] if only == "en")),
     }))
 }
 
@@ -1119,9 +1124,34 @@ pub struct ScoreWindow {
     pub timeout_reason: &'static str,
 }
 
+/// Scores that leave the texts a model can't read where they are and put the
+/// others around them, best first.
+fn keep_places(scores: Vec<f64>, stays: impl Fn(usize) -> bool) -> Vec<f64> {
+    let (fixed, mut free): (Vec<usize>, Vec<usize>) = (0..scores.len()).partition(|&at| stays(at));
+    if fixed.is_empty() {
+        return scores;
+    }
+    free.sort_by(|left, right| scores[*right].total_cmp(&scores[*left]));
+    let mut free = free.into_iter();
+    let mut placed = vec![0.0; scores.len()];
+    for place in 0..scores.len() {
+        let text = if fixed.binary_search(&place).is_ok() {
+            place
+        } else {
+            free.next().expect("as many free texts as free places")
+        };
+        placed[text] = (scores.len() - place) as f64;
+    }
+    placed
+}
+
 /// Score once and, only on an inline size refusal, retry a smaller prefix
 /// within the caller's original deadline. Scores always refer to a prefix
 /// of `texts`; callers keep the rest of their pool in ordinary order.
+///
+/// A model that knows only English puts texts in other languages in a worse
+/// order than they came in, and every text when the question is in one. It
+/// isn't asked then.
 pub async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
     module: &str,
     pin: &Pinned,
@@ -1130,6 +1160,9 @@ pub async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
     window: ScoreWindow,
     call: impl Fn(Value, Duration) -> F,
 ) -> Result<Vec<f64>, Skipped> {
+    if pin.english_only && language::is_foreign(query) {
+        return Ok(keep_places(vec![0.0; texts.len()], |_| true));
+    }
     let budget = &pin.inline_budget;
     let first = texts.len().min(budget.max_items);
     let mut cut = (first < texts.len()).then_some(BudgetCut {
@@ -1184,7 +1217,11 @@ pub async fn synapse_scores<F: Future<Output = Result<Value, String>>>(
             }
         }
     }
-    scored
+    scored.map(|scores| {
+        keep_places(scores, |at| {
+            pin.english_only && language::is_foreign(&texts[at])
+        })
+    })
 }
 
 /// Score `texts` on a hosted reranker. TEI endpoints take `{query, texts}`
@@ -1728,6 +1765,64 @@ mod tests {
             scores(loading, &pinned, 2).map_err(|error| error.skip),
             Err(Skipped("model_loading".into()))
         );
+    }
+
+    /// The engine's first ranking model knows only English.
+    #[tokio::test]
+    async fn a_model_for_english_leaves_other_languages_in_their_place() {
+        let fingerprint = "a".repeat(64);
+        let texts = [
+            "The setting is stored with the project",
+            "Die Einstellung wird mit dem Projekt gespeichert und nicht in der Datei",
+            "The menu loads for every user",
+            "The project keeps its own setting",
+        ]
+        .map(str::to_owned);
+        let asked = std::cell::Cell::new(0);
+        let ranked = async |languages: Value, query: &str| {
+            let mut lane = json!({"model_id": "ranking-metal", "task": "rerank",
+                "default_for_task": "rerank", "serving_admission": "enabled",
+                "fingerprints": [fingerprint]});
+            lane["languages"] = languages;
+            let pinned = pin(json!({"result": {"table_epoch": 7, "models": [lane]}}))
+                .unwrap()
+                .unwrap();
+            let window = ScoreWindow {
+                deadline: Instant::now() + SYNAPSE_DEADLINE,
+                first_budget: SYNAPSE_DEADLINE,
+                max_queue: SYNAPSE_QUEUE,
+                timeout_reason: "timeout",
+            };
+            let scores = synapse_scores("synapse", &pinned, query, &texts, window, async |_, _| {
+                asked.set(asked.get() + 1);
+                Ok(
+                    json!({"result": {"fingerprint": fingerprint, "table_epoch": 7,
+                    "scores": [1.0, 0.0, 2.0, 3.0]}}),
+                )
+            })
+            .await
+            .unwrap();
+            let pool = (1..=4).map(memory).collect();
+            order(pool, &scores, 4).iter().map(key).collect::<Vec<_>>()
+        };
+        let (by_score, kept, unasked) = (
+            ["memory:4", "memory:3", "memory:1", "memory:2"],
+            ["memory:4", "memory:2", "memory:3", "memory:1"],
+            ["memory:1", "memory:2", "memory:3", "memory:4"],
+        );
+        let (english, german) = ("Where is the setting stored?", "Wo steht die Einstellung?");
+        assert_eq!(ranked(json!(["en"]), english).await, kept);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(ranked(json!(["en"]), german).await, unasked);
+        assert_eq!(
+            asked.get(),
+            1,
+            "an English model was asked a German question"
+        );
+        for languages in [json!(["en", "de"]), Value::Null, json!([])] {
+            assert_eq!(ranked(languages.clone(), english).await, by_score);
+            assert_eq!(ranked(languages, german).await, by_score);
+        }
     }
 
     #[test]
