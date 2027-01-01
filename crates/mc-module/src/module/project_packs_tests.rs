@@ -1639,6 +1639,9 @@ async fn an_unstamped_chat_does_not_release_a_send_that_matches_the_projects_pac
     let stage = "current-pack";
     let generation = visibility::generation();
     db.with_connection(|conn| {
+        // On a slow computer, a background writer of the module can hold the
+        // lock for longer than this connection usually waits.
+        conn.busy_timeout(Duration::from_secs(10))?;
         let stamp = json!({"memoryPackDigest":digest, "memoryReaderDigest":digest,
             "visibilityGeneration":generation, "visibilityProcess":visibility::process_token()});
         conn.execute(
@@ -1657,7 +1660,7 @@ async fn an_unstamped_chat_does_not_release_a_send_that_matches_the_projects_pac
              VALUES (?2, ?1, 0, 'CONSTRAINTS', 'A held fact.', 'in_flight', ?1)",
             params![stage, PROJECT],
         )?;
-        Ok::<_, rusqlite::Error>(())
+        conn.busy_timeout(crate::context_db::CONTEXT_BUSY_TIMEOUT)
     })
     .unwrap();
     let held = || {

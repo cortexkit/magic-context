@@ -608,23 +608,27 @@ fn revisions_and_status_close_source_and_survivor_proposals_for_all_writers() {
 
 #[test]
 fn ordinary_writes_with_no_proposals_do_not_write_keeper_state() {
-    let mut f = Fixture::new();
-    f.memory(1, "swe:architecture", "First old text.");
-    f.memory(2, "swe:architecture", "Second old text.");
-    let update = |id| json!({"action":"update", "content":format!("New text for {id}."), "category":"", "ids":[id]});
-    let before = f.conn.total_changes();
-    memory_tool::run(&mut f.conn, &WRITER, &update(1)).unwrap();
-    let with_trigger = f.conn.total_changes() - before;
-    f.conn
-        .execute_batch("DROP TRIGGER memories_keeper_supersede")
-        .unwrap();
-    let before = f.conn.total_changes();
-    memory_tool::run(&mut f.conn, &WRITER, &update(2)).unwrap();
-    assert_eq!(with_trigger, f.conn.total_changes() - before);
-    assert_eq!(
-        f.scalar::<i64>("SELECT COUNT(*) FROM keeper_memory_state", []),
-        0
-    );
+    // Two stores of their own: the search index writes more or fewer rows
+    // depending on what was changed in it before.
+    let rows_written = |with_trigger: bool| {
+        let mut f = Fixture::new();
+        f.memory(1, "swe:architecture", "First old text.");
+        if !with_trigger {
+            f.conn
+                .execute_batch("DROP TRIGGER memories_keeper_supersede")
+                .unwrap();
+        }
+        let before = f.conn.total_changes();
+        let update = json!({"action":"update", "content":"New text.", "category":"", "ids":[1]});
+        memory_tool::run(&mut f.conn, &WRITER, &update).unwrap();
+        let written = f.conn.total_changes() - before;
+        assert_eq!(
+            f.scalar::<i64>("SELECT COUNT(*) FROM keeper_memory_state", []),
+            0
+        );
+        written
+    };
+    assert_eq!(rows_written(true), rows_written(false));
 }
 
 #[test]

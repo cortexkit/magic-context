@@ -1,2 +1,10 @@
 a.table compartments 2:723e6f06dcf1d479
+a.table memories_fts_config 2:7e12c7b39ddff97e
+a.table memories_fts_data 2:305a288b22f2ca77
+a.table primers_fts_config 2:7e12c7b39ddff97e
+a.table primers_fts_data 2:305a288b22f2ca77
 b.table compartments 2:40707ca374cbebf2
+b.table memories_fts_config 2:7e12c7b39ddff97e
+b.table memories_fts_data 2:305a288b22f2ca77
+b.table primers_fts_config 2:7e12c7b39ddff97e
+b.table primers_fts_data 2:305a288b22f2ca77

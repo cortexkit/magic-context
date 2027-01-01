@@ -7,5 +7,6 @@ Only the context store's digests differ from schema 126; the session store,
 the replies and the views are the same bytes.
 
 Schema 128 adds one local column and its index to the summaries' table and
-changes the three triggers of their word index. Again only the context store's
+changes the three triggers of their word index. It also sets an option of the
+memories' and the primers' word index, so that a deleted text's words go at once. Again only the context store's
 digests differ.
