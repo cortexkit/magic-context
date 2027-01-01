@@ -57,11 +57,22 @@ function cosine(left: ArrayLike<number>, right: ArrayLike<number>): number {
     return dot / Math.sqrt(leftNorm * rightNorm);
 }
 
-async function compareToReference(model: string, pooling: "cls" | "mean"): Promise<void> {
+/** The model's description comes from the internet, which may refuse for a moment. */
+async function describedPooling(model: string) {
+    for (const wait of [2_000, 10_000, 30_000]) {
+        __setLocalEmbeddingPoolingForTests(model, null);
+        const metadata = await preflightLocalEmbeddingPooling(model, {
+            modelCacheDir: MODEL_CACHE_DIR,
+        });
+        if (metadata.status === "ready") return metadata;
+        await Bun.sleep(wait);
+    }
     __setLocalEmbeddingPoolingForTests(model, null);
-    const metadata = await preflightLocalEmbeddingPooling(model, {
-        modelCacheDir: MODEL_CACHE_DIR,
-    });
+    return preflightLocalEmbeddingPooling(model, { modelCacheDir: MODEL_CACHE_DIR });
+}
+
+async function compareToReference(model: string, pooling: "cls" | "mean"): Promise<void> {
+    const metadata = await describedPooling(model);
     expect(metadata).toMatchObject({ status: "ready", pooling, normalize: true });
 
     let referencePipeline: ReferencePipeline | undefined;
