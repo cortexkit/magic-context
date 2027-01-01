@@ -970,6 +970,7 @@ const TEMPLATE_DATA = [
 "[magic-context] project pin writer saturated; retaining pins in memory until a later decision",
 "[magic-context] storage boot settled after its deadline; full Magic Context runtime installed",
 "ck-mc: agent-data describe declares no ref kinds: the daemon's catalog did not answer in time",
+"ck-mc: agent-data: a chat's stream on Engram holds a snapshot that is cut off; it starts anew",
 "ck-mc: dreamer: a batch reached its step cap without a usable answer, so it counts as skipped",
 "ck-mc: dreamer.project_settings is not a map of project ids; no project's own setting applies",
 "ck-mc: session: it has a folder but no project id; project memories and upkeep are off for it",
