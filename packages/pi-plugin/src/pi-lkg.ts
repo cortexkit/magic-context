@@ -44,6 +44,7 @@ import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { Database } from "@magic-context/core/shared/sqlite";
 import { PiContextDeadlineError } from "./pi-context-budget";
+import { extractAssistantUsage } from "./pi-pressure";
 import { piProviderInput } from "./pi-provider-input";
 import type { PiMeasuredPrefixFit } from "./pi-raw-fallback";
 import { isPiSystemEntry } from "./system-entry-pi";
@@ -174,6 +175,11 @@ function completedProviderUsage(message: unknown):
 		inputTokens = Math.max(inputTokens, usage.totalTokens - usage.output);
 	}
 	if (!Number.isSafeInteger(inputTokens) || inputTokens <= 0) return;
+	// A turn's added-up requests say nothing about the size of the one that is
+	// kept here, and the conversation's size already holds this reply. Without a
+	// measured size, the kept request is counted like any other.
+	const conversation = extractAssistantUsage(message)?.conversationTokens;
+	if (conversation !== undefined && conversation < inputTokens) return;
 	return {
 		inputTokens,
 		modelKey: `${message.provider}/${message.model}`,

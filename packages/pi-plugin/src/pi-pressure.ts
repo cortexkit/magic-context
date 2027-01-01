@@ -92,6 +92,11 @@ export interface PiAssistantUsage {
 	 * piUsageInputTokens).
 	 */
 	contextTokens?: number;
+	/**
+	 * `contextTokens` once more, when the provider's server counted it and the
+	 * counters above may add up several requests. See serverConversationTokens.
+	 */
+	conversationTokens?: number;
 }
 
 export interface PiPressure {
@@ -123,7 +128,38 @@ export function extractAssistantUsage(
 	if (typeof u.totalTokens === "number") result.totalTokens = u.totalTokens;
 	if (typeof u.contextTokens === "number")
 		result.contextTokens = u.contextTokens;
+	const conversationTokens = serverConversationTokens(message);
+	if (conversationTokens !== undefined)
+		result.conversationTokens = conversationTokens;
 	return result;
+}
+
+/**
+ * The size of the whole conversation as the provider's server counted it, for
+ * a reply from a provider that runs a whole tool loop itself and adds the
+ * tokens of all its requests up. Undefined for every other reply.
+ *
+ * `contextTokens` alone doesn't say where it comes from. Oh My Pi's Kiro
+ * provider derives it from a percentage and the configured window, which can
+ * be wrong, and it reports one request. So it counts only when a provider
+ * extension names the server as its source, or for Antigravity's protocol,
+ * whose built-in provider in Oh My Pi passes the server's number on.
+ */
+function serverConversationTokens(message: unknown): number | undefined {
+	const { api, usage } = message as {
+		api?: unknown;
+		usage: { contextTokens?: unknown; contextTokensSource?: unknown };
+	};
+	const source =
+		usage.contextTokensSource ??
+		(api === "antigravity-acp" ? "server" : undefined);
+	const tokens = usage.contextTokens;
+	return source === "server" &&
+		typeof tokens === "number" &&
+		Number.isSafeInteger(tokens) &&
+		tokens > 0
+		? tokens
+		: undefined;
 }
 
 /**
@@ -169,7 +205,11 @@ export function computePiPressure(
  * field alone. Where the counters are also present (Cursor, Google generations
  * split into segments, an Antigravity CLI turn end) the value is the whole
  * conversation including the reply's output, and Cursor has reported it above
- * the model's window, so it never replaces them.
+ * the model's window, so it never replaces them as it is.
+ *
+ * As `conversationTokens`, it bounds the counters: no single request is larger
+ * than the whole conversation, while the sum of a turn's requests can be many
+ * times larger.
  */
 export function piUsageInputTokens(
 	usage: PiAssistantUsage | null,
@@ -190,7 +230,8 @@ export function piUsageInputTokens(
 		totalPromptTokens !== undefined && totalPromptTokens > 0
 			? Math.min(componentPromptTokens, totalPromptTokens)
 			: componentPromptTokens;
-	if (inputTokens > 0 && Number.isFinite(inputTokens)) return inputTokens;
+	if (inputTokens > 0 && Number.isFinite(inputTokens))
+		return Math.min(inputTokens, usage.conversationTokens ?? inputTokens);
 	return positiveContextTokens(usage.contextTokens);
 }
 

@@ -159,6 +159,28 @@ function harness(modelKey = key, prefixOverride?: unknown[]) {
 	};
 }
 
+test("a turn's added-up requests don't pass for the size of the kept one", () => {
+	for (const contextTokens of [150, 1_000]) {
+		const h = harness("antigravity-acp-provider/gemini-4-neon", [
+			{ role: "user", content: "hello" },
+		]);
+		Object.assign(h.assistant.usage, {
+			cacheRead: 400,
+			totalTokens: 520,
+			contextTokens,
+			contextTokensSource: "server",
+		});
+		// 510 prompt tokens: more than a conversation of 150 can hold.
+		const measured = contextTokens > 510;
+		expect(notePiLkgProviderUsage(h.sessionId, "input", h.assistant)).toBe(
+			measured,
+		);
+		expect(h.outgoing([...h.prefix, ...h.tail])?.inputTokens).toBe(
+			measured ? 510 : undefined,
+		);
+	}
+});
+
 test("Pi healthy refusal prefers correlated provider usage and prices only the new tail", () => {
 	const h = harness("anthropic/claude-fable-5-1", [
 		{ role: "user", content: "word ".repeat(20000) },

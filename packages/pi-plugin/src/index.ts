@@ -844,13 +844,22 @@ export async function persistPiPressureFromMessageEnd(args: {
 	// The floor is proof about the model that served it; see pi-proven-floor.ts.
 	// Resolved before the row is read, because an unkeyed floor is cleared here.
 	const floorModelKey = piProvenFloorModelKey(activeModel);
-	const observedSafeInputTokens = resolvePiProvenInputFloor({
+	const storedFloor = resolvePiProvenInputFloor({
 		db: args.db,
 		sessionId: args.sessionId,
 		modelKey: floorModelKey,
 		readBranch: args.readBranch,
 		providerInputLimit,
 	});
+	// From a provider that adds up the requests of a turn, an older floor may
+	// be such a sum. This reply's own reading takes its place.
+	const floorRecord = readPiProvenFloorRecord(args.db, args.sessionId);
+	const floorIsNoSum =
+		floorRecord?.withoutSums === true && floorRecord.modelKey === floorModelKey;
+	const providerAddsUp =
+		requestSucceeded && usage?.conversationTokens !== undefined;
+	const observedSafeInputTokens =
+		providerAddsUp && !floorIsNoSum ? 0 : storedFloor;
 	const meta = getOrCreateSessionMeta(args.db, args.sessionId);
 	const updates: Partial<{
 		lastResponseTime: number;
@@ -1000,15 +1009,21 @@ export async function persistPiPressureFromMessageEnd(args: {
 		updates.observedSafeInputTokens > 0
 	) {
 		const recorded = readPiProvenFloorRecord(args.db, args.sessionId);
+		// A reply without the server's number may raise the floor with a sum.
+		const recordWithoutSums =
+			providerAddsUp ||
+			(floorIsNoSum && updates.observedSafeInputTokens === storedFloor);
 		if (
 			recorded?.modelKey !== floorModelKey ||
-			recorded.tokens !== updates.observedSafeInputTokens
+			recorded.tokens !== updates.observedSafeInputTokens ||
+			(recorded.withoutSums === true) !== recordWithoutSums
 		) {
 			recordPiProvenFloorModel(
 				args.db,
 				args.sessionId,
 				floorModelKey,
 				updates.observedSafeInputTokens,
+				recordWithoutSums,
 			);
 		}
 	}

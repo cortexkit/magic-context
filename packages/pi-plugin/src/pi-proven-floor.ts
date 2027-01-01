@@ -18,6 +18,10 @@
  * Legacy model-keyed records are re-derived once from accepted assistant usage
  * on the session branch. New records mark that measured basis explicitly; neither
  * a calibrated local estimate nor a back-derived percentage establishes capacity.
+ *
+ * Providers that add up all requests of a reply could once record such a sum.
+ * Their records carry a marker of their own since the sum is told apart, and
+ * the next reply of such a provider replaces a record without it.
  */
 
 import {
@@ -34,6 +38,8 @@ import {
 } from "./pi-pressure";
 
 const FLOOR_STATE_KEY = "piProvenInputFloor";
+const MEASURED = "provider_usage_v1";
+const MEASURED_WITHOUT_SUMS = "provider_usage_v2";
 
 // `session|proven model|current model` triples already logged as not applied.
 const mismatchLogged = new Set<string>();
@@ -42,6 +48,8 @@ export interface PiProvenFloorRecord {
 	/** `provider/id` exactly as Pi reports the model that served the request. */
 	modelKey: string;
 	tokens: number;
+	/** Recorded since a turn's added-up requests are told apart. */
+	withoutSums?: true;
 }
 
 /** The input one branch entry's reply measured on `modelKey`, if it was accepted there. */
@@ -132,7 +140,8 @@ export function lastPiProviderReading(
 function hasMeasuredBasis(raw: unknown): boolean {
 	if (typeof raw !== "string") return false;
 	try {
-		return JSON.parse(raw)?.[FLOOR_STATE_KEY]?.basis === "provider_usage_v1";
+		const basis = JSON.parse(raw)?.[FLOOR_STATE_KEY]?.basis;
+		return basis === MEASURED || basis === MEASURED_WITHOUT_SUMS;
 	} catch {
 		return false;
 	}
@@ -182,7 +191,7 @@ function parseFloorRecord(raw: unknown): PiProvenFloorRecord | undefined {
 	try {
 		const root = JSON.parse(raw) as Record<string, unknown> | null;
 		const value = root?.[FLOOR_STATE_KEY] as
-			| { modelKey?: unknown; tokens?: unknown }
+			| { modelKey?: unknown; tokens?: unknown; basis?: unknown }
 			| undefined;
 		if (
 			value &&
@@ -191,7 +200,11 @@ function parseFloorRecord(raw: unknown): PiProvenFloorRecord | undefined {
 			typeof value.tokens === "number" &&
 			Number.isFinite(value.tokens)
 		) {
-			return { modelKey: value.modelKey, tokens: value.tokens };
+			return {
+				modelKey: value.modelKey,
+				tokens: value.tokens,
+				...(value.basis === MEASURED_WITHOUT_SUMS && { withoutSums: true }),
+			};
 		}
 	} catch {
 		// An unreadable state document records no model.
@@ -216,6 +229,7 @@ export function recordPiProvenFloorModel(
 	sessionId: string,
 	modelKey: string,
 	tokens: number,
+	withoutSums = false,
 ): void {
 	getOrCreateSessionMeta(db, sessionId);
 	db.prepare(
@@ -227,7 +241,11 @@ export function recordPiProvenFloorModel(
 		          '$.${FLOOR_STATE_KEY}', json(?))
 		  WHERE session_id = ?`,
 	).run(
-		JSON.stringify({ modelKey, tokens, basis: "provider_usage_v1" }),
+		JSON.stringify({
+			modelKey,
+			tokens,
+			basis: withoutSums ? MEASURED_WITHOUT_SUMS : MEASURED,
+		}),
 		sessionId,
 	);
 }
