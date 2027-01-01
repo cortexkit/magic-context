@@ -556,14 +556,12 @@ fn startup_refuses_too_new_and_ordinary_sql_errors_before_registration() {
     drop(conn);
     assert_startup_refused(root.path(), &context, "this ck-mc reads version");
 
-    // Promise SQLite that the newest migration has not run, but leave its
-    // tables in place. The ordinary duplicate-table error is not corruption.
+    // Promise SQLite that step 127, which creates tables, and the steps after
+    // it have not run, but leave its tables in place. The ordinary
+    // duplicate-table error is not corruption.
     let conn = rusqlite::Connection::open(&context).unwrap();
-    conn.execute(
-        "DELETE FROM schema_migrations WHERE version > ?1",
-        [SCHEMA_VERSION - 1],
-    )
-    .unwrap();
+    conn.execute("DELETE FROM schema_migrations WHERE version >= 127", [])
+        .unwrap();
     drop(conn);
     assert_startup_refused(root.path(), &context, "already exists");
 }
