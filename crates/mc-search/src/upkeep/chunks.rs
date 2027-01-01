@@ -64,6 +64,10 @@ static ROUNDS: LazyLock<Resume<Rounds>> = LazyLock::new(Resume::default);
 
 type Stamp = [u8; 32];
 
+/// What was talked about in the last day should be found by meaning soon.
+/// Older history can wait for a laptop to be plugged in.
+const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, PartialEq, Eq)]
 struct Source {
     id: i64,
@@ -73,6 +77,8 @@ struct Source {
     end: i64,
     title: String,
     body: String,
+    /// When it was written, in Unix milliseconds.
+    written: i64,
     rows: Vec<FtsRow>,
 }
 
@@ -83,7 +89,7 @@ fn summary(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Source, Stora
         .query_row(
             &format!(
                 "SELECT id, harness, session_id, start_message, end_message, title,
-                        {} FROM compartments
+                        {}, created_at FROM compartments
                   WHERE id = ?1 AND NOT {}",
                 crate::context_migrations::summary_search_123::body("compartments"),
                 crate::preset::HistorySource::is_clean_slate("compartments"),
@@ -98,6 +104,7 @@ fn summary(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Source, Stora
                     end: row.get(4)?,
                     title: row.get(5)?,
                     body: row.get(6)?,
+                    written: row.get(7)?,
                     rows: Vec::new(),
                 })
             },
@@ -528,7 +535,14 @@ async fn drain(
                     continue 'scan;
                 }
                 let texts = batch.iter().map(|w| w.text.clone()).collect::<Vec<_>>();
-                match provider.embed_documents_until(&texts, deadline).await {
+                let answer = if started_at - snapshot.written < RECENT_MS {
+                    provider.embed_documents_until(&texts, deadline).await
+                } else {
+                    provider
+                        .embed_documents_that_can_wait(&texts, deadline)
+                        .await
+                };
+                match answer {
                     Ok(answer) => {
                         refused = 0;
                         let whole = answer.iter().all(Option::is_some);

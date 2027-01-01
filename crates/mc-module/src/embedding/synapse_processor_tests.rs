@@ -506,6 +506,69 @@ async fn a_long_summary_is_embedded_over_several_rounds_without_repeating_a_wind
     assert_eq!(stored, sent.len() as i64);
 }
 
+/// On battery, the history of old chats waits, and is done once the computer
+/// is plugged in. Today's chats and memories don't wait.
+#[tokio::test]
+async fn old_history_waits_while_the_computer_runs_on_battery() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let (_dir, db) = database();
+    let old = upkeep::chunks::test_support::compartment(&db, "old", "An old chat.");
+    let today = upkeep::chunks::test_support::compartment(&db, "today", "A chat from today.");
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![9 * DAY + 1, today],
+        )
+        .unwrap()
+    });
+    add_memories(&db, &texts(1));
+    let (fake, provider) = serving(row());
+    *fake.on_battery.lock().unwrap() = true;
+    let embedded = || -> Vec<i64> {
+        db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT compartment_id FROM compartment_chunk_embeddings ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        })
+    };
+    let owned = || {
+        ["old", "today"]
+            .map(|session| ("opencode".to_owned(), session.to_owned()))
+            .to_vec()
+    };
+    let round = || async {
+        upkeep::run_project_scoped(
+            &db,
+            "pj",
+            Path::new("."),
+            &plan(provider.clone()),
+            &|| 10 * DAY,
+            &owned,
+        )
+        .await
+    };
+    for _ in 0..3 {
+        round().await;
+        assert_eq!(embedded(), [today]);
+    }
+    let marked: Vec<bool> = fake
+        .params("embed.batch")
+        .iter()
+        .map(|params| params.get("can_wait").is_some())
+        .collect();
+    // The memory and today's chat once, and the old chat in every round.
+    assert_eq!(marked.iter().filter(|marked| !**marked).count(), 2);
+    assert_eq!(marked.iter().filter(|marked| **marked).count(), 3);
+    *fake.on_battery.lock().unwrap() = false;
+    round().await;
+    assert_eq!(embedded(), [old, today]);
+}
+
 /// 5,000 memories on a slow processor: the round ends one group after its
 /// minute, with everything saved that was made.
 #[tokio::test(start_paused = true)]

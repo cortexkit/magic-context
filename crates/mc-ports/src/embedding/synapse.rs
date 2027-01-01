@@ -123,6 +123,10 @@ const LANE_GONE: [&str; 9] = [
     "remote_deployment_changed",
 ];
 
+/// Texts that can wait are refused with this while the computer runs on
+/// battery. Nothing is wrong then, and the next round asks again.
+const ON_BATTERY: &str = "on_battery";
+
 /// Refusals of what one text of a request carries. The lane is fine, and the
 /// other texts pass without that one.
 const TEXT_REFUSED: [&str; 1] = ["sequence_too_long"];
@@ -609,7 +613,7 @@ impl Link {
         let unavailable = cause.is_some();
         if unavailable || LANE_GONE.contains(&refusal.code.as_str()) {
             self.forget(module, model, lane, &refusal.code, cause);
-        } else {
+        } else if refusal.code != ON_BATTERY {
             self.note_failure(method, &refusal.code);
         }
         if unavailable {
@@ -1506,6 +1510,7 @@ impl Synapse {
         &self,
         texts: &[String],
         until: Option<Instant>,
+        can_wait: bool,
     ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -1532,7 +1537,7 @@ impl Synapse {
             let deadline = Instant::now() + lane.group_time(self.fetch_timeout);
             let mut sent: Vec<usize> = group.collect();
             loop {
-                let batch = self.batch(&link, &lane, &inputs, &sent, deadline);
+                let batch = self.batch(&link, &lane, (&inputs, &sent), can_wait, deadline);
                 let (found, ended) = match tokio::time::timeout_at(deadline, batch).await {
                     Ok(Ok(answer)) => answer,
                     Ok(Err(failure)) => (Vec::new(), Some(failure)),
@@ -1580,8 +1585,8 @@ impl Synapse {
         &self,
         link: &Link,
         lane: &Lane,
-        inputs: &[String],
-        sent: &[usize],
+        (inputs, sent): (&[String], &[usize]),
+        can_wait: bool,
         deadline: Instant,
     ) -> Result<(Vec<Embedded>, Option<Failure>), Failure> {
         let ids: Vec<String> = sent.iter().map(|index| item_id(*index)).collect();
@@ -1599,6 +1604,9 @@ impl Synapse {
             })
             .collect();
         let mut params = json!({"items": items, "request_key": key, "purpose": "passage"});
+        if can_wait {
+            params["can_wait"] = true.into();
+        }
         lane.constrain(&mut params);
         let reply = link
             .send(

@@ -59,6 +59,8 @@ pub(crate) struct Fake {
     /// How many tokens a text has. `embed.batch` refuses the whole batch for
     /// the first text over 8,192, as Synapse does.
     tokens: Mutex<Option<Count>>,
+    /// The computer runs on battery: texts that can wait are refused.
+    on_battery: Mutex<bool>,
     /// That refusal doesn't name the item.
     nameless: Mutex<bool>,
     /// Every call, as (module, method, params, when).
@@ -82,6 +84,7 @@ impl Fake {
             batch_times: Mutex::default(),
             refuse_at: Mutex::default(),
             tokens: Mutex::default(),
+            on_battery: Mutex::default(),
             nameless: Mutex::default(),
             calls: Mutex::default(),
         })
@@ -163,6 +166,9 @@ impl Fake {
                 "vectors": [{"id": params["id"], "vector": vector(&params["text"])}],
             }})),
             "embed.batch" => {
+                if *self.on_battery.lock().unwrap() && params["can_wait"] == true {
+                    return Err(Refusal::new("on_battery"));
+                }
                 if let Some(job) = &*self.job.lock().unwrap() {
                     return Ok(job.clone());
                 }

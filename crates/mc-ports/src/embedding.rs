@@ -376,7 +376,7 @@ impl Provider {
     ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         match self {
             Self::Http(http) => http.embed_documents(texts).await,
-            Self::Synapse(provider) => provider.documents(texts, None).await,
+            Self::Synapse(provider) => provider.documents(texts, None, false).await,
         }
     }
 
@@ -393,7 +393,21 @@ impl Provider {
     ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
         match self {
             Self::Http(http) => http.embed_documents(texts).await,
-            Self::Synapse(provider) => provider.documents(texts, Some(until)).await,
+            Self::Synapse(provider) => provider.documents(texts, Some(until), false).await,
+        }
+    }
+
+    /// [`Self::embed_documents_until`] for texts that nobody waits for, such
+    /// as the history of old chats. Synapse is told so, and refuses them while
+    /// the computer runs on battery and its processor would do the work.
+    pub async fn embed_documents_that_can_wait(
+        &self,
+        texts: &[String],
+        until: tokio::time::Instant,
+    ) -> Result<Vec<Option<Vec<f32>>>, DocumentsFailure> {
+        match self {
+            Self::Http(http) => http.embed_documents(texts).await,
+            Self::Synapse(provider) => provider.documents(texts, Some(until), true).await,
         }
     }
 }
