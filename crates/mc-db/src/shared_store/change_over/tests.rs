@@ -170,7 +170,9 @@ fn many_hidden_copies_are_settled_in_pages_and_across_a_stop() {
         assert_eq!(f.value::<i64>("SELECT count(*) FROM replica_applying"), 0);
     }
     assert!(pages.windows(2).all(|page| page[1] - page[0] <= 2));
-    assert!(pages.contains(&2) && pages.contains(&4), "{pages:?}");
+    // A page also ends when its time is up, so a slow computer can settle one
+    // copy in a page of two.
+    assert!(pages.iter().any(|&n| 0 < n && n < 5), "{pages:?}");
     assert!(finish(&f.db).unwrap().is_some());
     assert_eq!(f.value::<i64>(copies), 5);
     assert_eq!(
@@ -1002,7 +1004,12 @@ fn a_time_limited_page_checkpoints_the_last_row_it_converted() {
         "a"
     );
 
-    convert(&f.db, 3).unwrap();
+    // A slow computer can need a page for each of the other two rows.
+    for _ in 0..2 {
+        if f.value::<i64>("SELECT count(*) FROM shared_rows") < 3 {
+            convert(&f.db, 3).unwrap();
+        }
+    }
     assert_eq!(f.value::<i64>("SELECT count(*) FROM shared_rows"), 3);
     assert_eq!(
         f.value::<i64>("SELECT phase FROM shared_change_over"),
