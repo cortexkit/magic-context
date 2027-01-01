@@ -155,6 +155,22 @@ fn here_counts_an_empty_folder_and_names_an_unreadable_store_without_ids() {
     );
 }
 
+/// A restore that was cut off, or a person, can leave only the log. What it
+/// holds can't be counted, and "0" would let the restore replace it unasked.
+#[test]
+fn here_names_a_lost_store_unreadable_while_its_log_holds_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let log = sidecar(&folder.path().join("mc.db"), "-wal");
+    fs::write(&log, [0; 32]).unwrap();
+    assert_eq!(cli_at(folder.path()), counts(0, 0, 0));
+    fs::write(&log, [0; 33]).unwrap();
+    assert_eq!(
+        cli_at(folder.path()),
+        [json!({"what":"unreadable"}), counts(0, 0, 0)[2].clone()]
+    );
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn here_counts_the_healthy_store_when_the_other_is_damaged() {
     for damaged in ["mc.db", "sessions.db"] {

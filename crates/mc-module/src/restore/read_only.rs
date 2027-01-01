@@ -24,6 +24,10 @@ pub(super) fn read<T>(
     query: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> Result<Option<T>, Box<dyn std::error::Error + Send + Sync>> {
     if !file_exists(path)? {
+        // What is only in the log can't be counted, so it isn't "nothing".
+        if crate::context_store_startup::is_gone_beside_its_log(path)? {
+            return Err("the store is gone, but its log is still there".into());
+        }
         return Ok(None);
     }
     let in_use = file_exists(&sidecar(path, "-wal"))? || file_exists(&sidecar(path, "-journal"))?;

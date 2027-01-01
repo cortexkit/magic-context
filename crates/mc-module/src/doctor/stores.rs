@@ -183,6 +183,11 @@ pub(super) fn check_with_open(
                     context_unreadable = true;
                     false
                 }
+                // Nor does the start create a lost `mc.db` beside its log.
+                Ok(None) if is_gone_beside_its_log(data, CONTEXT_DB) => {
+                    context_unreadable = true;
+                    false
+                }
                 Ok(_) => true,
             };
             let mut context = data.sidecars(CONTEXT_DB);
@@ -872,6 +877,17 @@ fn is_empty_file(data: &DataDir, db: &str) -> bool {
         .flatten()
         .and_then(|file| file.metadata().ok())
         .is_some_and(|file| file.len() == 0)
+}
+
+/// The same rule as `context_store_startup::is_gone_beside_its_log`, for a
+/// folder the doctor holds open.
+fn is_gone_beside_its_log(data: &DataDir, db: &str) -> bool {
+    matches!(open_store(data, db), Ok(None))
+        && open_store(data, &format!("{db}-wal"))
+            .ok()
+            .flatten()
+            .and_then(|log| log.metadata().ok())
+            .is_some_and(|log| log.len() > crate::context_store_startup::LOG_HEADER)
 }
 
 /// Whether the plugin's database is there but doesn't begin like one. The

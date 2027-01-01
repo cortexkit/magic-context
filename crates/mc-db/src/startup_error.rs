@@ -49,6 +49,8 @@ pub enum Sign {
     /// The file has no bytes, although it was in use. SQLite takes such a file
     /// for a new database.
     Empty,
+    /// The file is gone, but its write-ahead log still holds changes.
+    Gone,
     /// SQLite reads the row, but a text in it can't be what was saved.
     Text,
 }
@@ -72,6 +74,7 @@ impl fmt::Display for Damage {
                 write!(out, "{name} ({code})")
             }
             Sign::Empty => out.write_str("the file is empty"),
+            Sign::Gone => out.write_str("the file is missing, but its log is still there"),
             Sign::Text => out.write_str("a saved text is unreadable"),
         }
     }

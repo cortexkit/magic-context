@@ -11,7 +11,7 @@ use crate::context_db::{
     live_schema_version, read_version, sidecar, ContextDb, CONTEXT_BUSY_TIMEOUT,
 };
 use crate::context_migrations::FIRST_MODULE_VERSION;
-use crate::startup_error::StartupError;
+use crate::startup_error::{Damage, Sign, StartupError, StoreFile};
 use crate::storage_paths::{store_file_exists, PREVIOUS_CONTEXT_DB};
 
 /// Open or create the resolved module store. The caller holds its serving lock.
@@ -70,6 +70,15 @@ fn open_with_boundary_reporting(
         }
         return ContextDb::open_reporting_typed(path, progress);
     }
+    if is_gone_beside_its_log(path)
+        .map_err(|error| format!("ck-mc: cannot check {}: {error}", path.display()))?
+    {
+        return Err(Damage {
+            store: StoreFile::Context,
+            sign: Sign::Gone,
+        }
+        .into());
+    }
 
     if store_file_exists(&previous)? {
         let version = match read_version(&previous) {
@@ -106,6 +115,23 @@ fn open_with_boundary_reporting(
 /// Whether there is a file at `path` that holds nothing.
 pub fn is_empty_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0)
+}
+
+/// How long a write-ahead log is before the first change is written to it.
+pub const LOG_HEADER: u64 = 32;
+
+/// Whether the store at `path` is gone although its write-ahead log still
+/// holds changes: somebody deleted only the one file, or a power cut came
+/// while a restore was replacing both. SQLite doesn't know which file a log
+/// belongs to. It would write the old pages over a new store created there.
+pub fn is_gone_beside_its_log(path: &Path) -> io::Result<bool> {
+    let length = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(file) => Ok(Some(file.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    Ok(length(path)?.is_none()
+        && length(&sidecar(path, "-wal"))?.is_some_and(|log| log > LOG_HEADER))
 }
 
 /// A power cut soon after the first start can leave `mc.db` without a byte.
@@ -399,6 +425,41 @@ mod tests {
         fs::write(sidecar(&store, "-wal"), b"a log of the lost file").unwrap();
         drop(open(&store).unwrap());
         assert!(!sidecar(&store, "-wal").exists());
+        open(&store).unwrap().with_connection(|conn| {
+            let check: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(check, "ok");
+        });
+    }
+
+    /// A new store beside the log of a lost one would take over its pages. So
+    /// nothing is created, and the log stays for a repair.
+    #[test]
+    fn a_lost_store_is_not_created_again_beside_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        drop(ContextDb::create_for_tests(&live).unwrap());
+        let conn = rusqlite::Connection::open(&live).unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO schema_migrations_meta (key, value) VALUES ('in the log', 'only');",
+        )
+        .unwrap();
+        let log = fs::read(sidecar(&live, "-wal")).unwrap();
+        let store = dir.path().join(crate::storage_paths::CONTEXT_DB);
+        fs::write(sidecar(&store, "-wal"), &log).unwrap();
+
+        let damage = open(&store).err().unwrap().damage().unwrap();
+        assert_eq!(
+            (damage.store, damage.sign),
+            (StoreFile::Context, Sign::Gone)
+        );
+        assert!(!store.exists());
+        assert_eq!(fs::read(sidecar(&store, "-wal")).unwrap(), log);
+
+        // A log without a change in it holds nothing anybody could miss.
+        fs::write(sidecar(&store, "-wal"), &log[..LOG_HEADER as usize]).unwrap();
         open(&store).unwrap().with_connection(|conn| {
             let check: String = conn
                 .query_row("PRAGMA integrity_check", [], |row| row.get(0))

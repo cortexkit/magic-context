@@ -534,6 +534,24 @@ fn an_empty_context_store_is_unreadable_only_beside_saved_chats() {
 }
 
 #[test]
+fn a_lost_context_store_is_unreadable_while_its_log_holds_changes() {
+    let f = Fixture::healthy();
+    fs::remove_file(f.data.join(CONTEXT_DB)).unwrap();
+    let log = f.data.join(files::sidecar(CONTEXT_DB, "wal"));
+    for (length, unreadable) in [(32, false), (33, true)] {
+        fs::write(&log, vec![0; length]).unwrap();
+        let findings = f.findings();
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.id().as_str() == "store.unreadable"),
+            unreadable,
+            "{length}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn either_sidecar_skips_context_sql_and_two_busy_stores_share_one_id() {
     for suffix in files::SIDECARS {
         let f = Fixture::healthy();
