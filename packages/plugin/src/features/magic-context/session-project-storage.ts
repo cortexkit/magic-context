@@ -1,5 +1,6 @@
 import { getHarness } from "../../shared/harness";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
+import { requestChunkScopeRepair } from "./chunk-scope-repair-revision";
 import { isUserHomeDirectory } from "./memory/project-identity";
 
 const SESSION_CHUNK_REPAIR_BATCH_SIZE = 100;
@@ -8,15 +9,44 @@ const upsertSessionProjectStatements = new WeakMap<Database, PreparedStatement>(
 const repairSessionChunkProjectStatements = new WeakMap<Database, PreparedStatement>();
 const misScopedProjectChunkStatements = new WeakMap<Database, PreparedStatement>();
 
-// Each branch starts at a project index instead of scanning every chunk.
+/**
+ * Chunk rows filed under another project than their session, when either of the
+ * two is this project.
+ *
+ * A chunk row holds its vector, so reading the rows of a large project reads
+ * hundreds of MB and blocks the host for that long. The ids alone are in two
+ * indexes: those filed under the project, and those of the project's sessions.
+ * Only ids in one of the two lists are looked up as rows. A session that two
+ * harnesses filed under different projects can be in both lists and still be
+ * wrong, so its rows are looked up, too.
+ */
 export const MIS_SCOPED_PROJECT_CHUNK_IDS_SQL = `
-    SELECT e.id FROM compartment_chunk_embeddings e
+    WITH project(path) AS (VALUES (?)),
+    filed(id) AS MATERIALIZED (
+        SELECT id FROM compartment_chunk_embeddings
+        WHERE project_path = (SELECT path FROM project)
+    ),
+    owned(id) AS MATERIALIZED (
+        SELECT e.id FROM session_projects sp
+        CROSS JOIN compartment_chunk_embeddings e
+        WHERE sp.project_path = (SELECT path FROM project) AND e.session_id = sp.session_id
+    ),
+    suspect(id) AS (
+        SELECT id FROM (SELECT id FROM filed EXCEPT SELECT id FROM owned)
+        UNION
+        SELECT id FROM (SELECT id FROM owned EXCEPT SELECT id FROM filed)
+        UNION
+        SELECT e.id FROM session_projects one
+        JOIN session_projects other
+            ON other.session_id = one.session_id AND other.project_path <> one.project_path
+        CROSS JOIN compartment_chunk_embeddings e
+        WHERE one.project_path = (SELECT path FROM project) AND e.session_id = one.session_id
+    )
+    SELECT e.id FROM suspect
+    CROSS JOIN compartment_chunk_embeddings e
     JOIN session_projects sp ON sp.session_id = e.session_id AND sp.harness = e.harness
-    WHERE e.project_path = ? AND sp.project_path <> e.project_path
-    UNION ALL
-    SELECT e.id FROM session_projects sp
-    JOIN compartment_chunk_embeddings e ON e.session_id = sp.session_id
-    WHERE sp.project_path = ? AND e.harness = sp.harness AND e.project_path <> sp.project_path`;
+    WHERE e.id = suspect.id AND sp.project_path <> e.project_path
+        AND (SELECT path FROM project) IN (sp.project_path, e.project_path)`;
 
 export function hasMisScopedCompartmentChunkEmbeddingsForProject(
     db: Database,
@@ -27,7 +57,7 @@ export function hasMisScopedCompartmentChunkEmbeddingsForProject(
         stmt = db.prepare(`SELECT 1 FROM (${MIS_SCOPED_PROJECT_CHUNK_IDS_SQL}) LIMIT 1`);
         misScopedProjectChunkStatements.set(db, stmt);
     }
-    return !!stmt.get(projectPath, projectPath);
+    return !!stmt.get(projectPath);
 }
 
 function getUpsertSessionProjectStatement(db: Database): PreparedStatement {
@@ -73,7 +103,7 @@ export function findMisScopedCompartmentChunkEmbeddingIdsForProject(
     return (
         db
             .prepare(`SELECT id FROM (${MIS_SCOPED_PROJECT_CHUNK_IDS_SQL}) LIMIT 25`)
-            .all(projectPath, projectPath) as Array<{ id: number }>
+            .all(projectPath) as Array<{ id: number }>
     ).map(({ id }) => id);
 }
 
@@ -99,13 +129,15 @@ function repairSessionChunks(
     projectPath: string,
 ): void {
     // Repeated observations resume the repair without an unbounded update.
-    getRepairSessionChunkProjectStatement(db).run(
+    const { changes } = getRepairSessionChunkProjectStatement(db).run(
         projectPath,
         sessionId,
         harness,
         projectPath,
         SESSION_CHUNK_REPAIR_BATCH_SIZE,
     );
+    // A full slice can leave more rows behind, which the next scan finds.
+    if (changes === SESSION_CHUNK_REPAIR_BATCH_SIZE) requestChunkScopeRepair(db);
 }
 
 /**

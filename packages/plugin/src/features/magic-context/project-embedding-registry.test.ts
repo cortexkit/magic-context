@@ -2221,6 +2221,43 @@ describe("project embedding registry", () => {
         }
     });
 
+    it("waits for the next interval after a new session, and scans at once for a moved one", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        registerForRepair(db);
+        // No project is recorded for this session yet, so its chunks wait.
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        registerForRepair(db);
+        const { scans, restore } = countRepairScans(db);
+        const misfiled = () => hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT);
+        try {
+            for (let session = 0; session < 5; session++) {
+                recordSessionProjectIdentity(db, `ses-new-${session}`, REPAIR_PROJECT);
+                registerForRepair(db);
+            }
+            db.prepare(
+                `INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+                 SELECT session_id, harness, 'git:rebound', 1
+                 FROM compartment_chunk_embeddings LIMIT 1`,
+            ).run();
+            registerForRepair(db);
+            expect(scans).toHaveLength(0);
+            expect(misfiled()).toBe(true);
+            advance(REPAIR_INTERVAL_MS);
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            expect(misfiled()).toBe(false);
+            registerForRepair(db);
+            recordSessionProjectIdentity(db, "ses-new-0", "git:rebound");
+            const before = scans.length;
+            registerForRepair(db);
+            expect(scans).toHaveLength(before + 1);
+        } finally {
+            restore();
+        }
+    });
+
     it("repairs a late chunk insert stamped with the old project without waiting for the deadline", () => {
         const db = useTempDb()!;
         repairClock();
@@ -2346,12 +2383,19 @@ describe("project embedding registry", () => {
         repairClock();
         const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
         seedRepairChunk(db, compartmentId, "git:wrong");
+        // Recording the project repairs the session's first 100 chunks itself.
+        db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+            INSERT INTO compartment_chunk_embeddings(compartment_id, session_id, harness,
+                project_path, window_index, start_ordinal, end_ordinal, chunk_hash, model_id,
+                dims, vector, created_at)
+            SELECT compartment_id, session_id, harness, project_path, n.i, start_ordinal,
+                end_ordinal, chunk_hash, model_id, dims, vector, created_at
+            FROM compartment_chunk_embeddings, n`);
         const { scans, restore } = countRepairScans(db);
         try {
             registerForRepair(db);
-            db.prepare(`INSERT INTO session_projects(session_id, harness, project_path, updated_at)
-                        SELECT session_id, harness, ?, 0 FROM compartment_chunk_embeddings
-                        WHERE compartment_id = ?`).run(REPAIR_PROJECT, compartmentId);
+            recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(true);
             registerForRepair(db);
             expect(scans).toHaveLength(2);
             expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
@@ -2587,8 +2631,15 @@ describe("project embedding registry", () => {
             .prepare(
                 `EXPLAIN QUERY PLAN SELECT 1 FROM (${MIS_SCOPED_PROJECT_CHUNK_IDS_SQL}) LIMIT 1`,
             )
-            .all(identity, identity) as Array<{ detail: string }>;
-        expect(plan.some((row) => row.detail.includes("idx_cce_project_model"))).toBe(true);
+            .all(identity) as Array<{ detail: string }>;
+        const details = plan.map((row) => row.detail);
+        // Both id lists come from the indexes alone. A chunk row, with its
+        // vector, is only opened by its id.
+        expect(details.some((d) => d.includes("COVERING INDEX idx_cce_project_model"))).toBe(true);
+        expect(details.some((d) => d.includes("COVERING INDEX idx_cce_session"))).toBe(true);
+        expect(
+            details.filter((d) => d.includes("idx_cce_") && !d.includes("COVERING INDEX")),
+        ).toEqual([]);
         expect(plan.some((row) => row.detail.includes("idx_session_projects_project"))).toBe(true);
         expect(plan.some((row) => row.detail.includes("SCAN compartment_chunk_embeddings"))).toBe(
             false,
@@ -2604,6 +2655,47 @@ describe("project embedding registry", () => {
         expect(
             oldPlan.some((row) => row.detail.includes("SCAN compartment_chunk_embeddings")),
         ).toBe(true);
+    });
+
+    it("finds exactly the chunk rows whose session belongs to another project", () => {
+        const db = useTempDb();
+        const projects = ["git:one", "git:two", "git:three"];
+        // Every pairing of two harnesses' projects (or none) for a session id,
+        // with a chunk row per harness and project.
+        const choices = [undefined, ...projects];
+        const bind = db.prepare(
+            "INSERT INTO session_projects(session_id, harness, project_path, updated_at) VALUES (?, ?, ?, 1)",
+        );
+        for (const [a, first] of choices.entries()) {
+            for (const [b, second] of choices.entries()) {
+                const session = `ses-${a}-${b}`;
+                const compartment = seedCompartmentWithFts(db, session);
+                let window = 0;
+                if (first) bind.run(session, "opencode", first);
+                if (second) bind.run(session, "pi", second);
+                for (const harness of ["opencode", "pi"]) {
+                    for (const project of projects) {
+                        db.prepare(
+                            `INSERT INTO compartment_chunk_embeddings
+                                (compartment_id, session_id, harness, project_path, window_index,
+                                 start_ordinal, end_ordinal, chunk_hash, model_id, dims, vector, created_at)
+                             VALUES (?, ?, ?, ?, ?, 1, 1, 'hash', 'model', 1, x'00000000', 1)`,
+                        ).run(compartment, session, harness, project, window++);
+                    }
+                }
+            }
+        }
+        const read = db.prepare(`SELECT e.id FROM compartment_chunk_embeddings e
+            JOIN session_projects sp ON sp.session_id = e.session_id AND sp.harness = e.harness
+            WHERE sp.project_path <> e.project_path
+              AND (sp.project_path = ? OR e.project_path = ?) ORDER BY e.id`);
+        for (const project of [...projects, "git:unknown"]) {
+            const found = db
+                .prepare(`SELECT id FROM (${MIS_SCOPED_PROJECT_CHUNK_IDS_SQL}) ORDER BY id`)
+                .all(project);
+            expect(found).toEqual(read.all(project, project));
+            expect(found.length > 0).toBe(projects.includes(project));
+        }
     });
 
     it("repairs chunk rows stamped with a different project than their session owner", async () => {

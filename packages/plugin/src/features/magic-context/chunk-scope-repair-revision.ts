@@ -21,9 +21,12 @@ export function installChunkScopeRepairTriggers(db: Database): void {
         schema_version: number;
     };
     const bumpBinding = bump(BINDING_KEY);
+    // A new session has no chunks yet, and subagents start new sessions all
+    // the time, so that counts as a row change, which waits for the next
+    // maintenance interval. A session that moves is an update.
     db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS mc_chunk_scope_binding_bi
         BEFORE INSERT ON main.session_projects WHEN ${missingBinding}
-        BEGIN ${bumpBinding} END;
+        BEGIN ${bump(ROW_KEY)} END;
         CREATE TEMP TRIGGER IF NOT EXISTS mc_chunk_scope_binding_au
         AFTER UPDATE ON main.session_projects
         WHEN OLD.session_id IS NOT NEW.session_id OR OLD.harness IS NOT NEW.harness
@@ -40,6 +43,12 @@ export function installChunkScopeRepairTriggers(db: Database): void {
         WHEN ${missingBinding}
         BEGIN ${bumpBinding} END;`);
     installedAtSchema.set(db, schema_version);
+}
+
+/** Let the next registration scan at once instead of at its next interval. */
+export function requestChunkScopeRepair(db: Database): void {
+    // Without the triggers, every registration scans anyway.
+    if (installedAtSchema.has(db)) db.exec(bump(BINDING_KEY));
 }
 
 /**
