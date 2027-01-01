@@ -675,6 +675,12 @@ jobs:
     # tests run separately against the pinned daemon and mock runner.
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # A test that starts the real program copies it and reads it whole for its
+    # checksum first. With debug info that takes over a minute here, longer
+    # than the tests wait for an answer.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
