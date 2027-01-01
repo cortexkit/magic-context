@@ -783,6 +783,12 @@ impl ContextDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(with_path)?;
+        // Overwrite whatever a write removes. A text can leave a row long
+        // before a person deletes it for good, for example once the outbox row
+        // of its memory was sent, and that delete can't find the copy any more.
+        connection
+            .pragma_update(None, "secure_delete", 1)
+            .map_err(with_path)?;
         if establish_wal {
             crate::sqlite_checkpoint::keep_found_log(&connection).map_err(with_path)?;
         }

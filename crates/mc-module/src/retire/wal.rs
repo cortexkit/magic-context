@@ -46,6 +46,16 @@ pub(crate) fn reset_erased_context(path: &Path) {
         });
 }
 
+/// Empty the log when texts were erased since this was last asked. A delete for
+/// good that came from another computer has no command here that would do it.
+pub(crate) fn reset_after_erasures(db: &crate::context_db::ContextDb, seen: &mut i64) {
+    let count = db.with_connection(|conn| mc_db::shared_store::erasure_generation(conn));
+    if let Some(count) = count.ok().filter(|count| count != seen) {
+        *seen = count;
+        reset_erased_context(&db.path);
+    }
+}
+
 /// The tries after the first one, with `wait` before each.
 pub(super) fn try_again(path: &Path, mut wait: impl FnMut()) -> bool {
     (1..ATTEMPTS).any(|_| {

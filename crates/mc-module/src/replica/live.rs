@@ -901,6 +901,7 @@ impl Live {
             Ok(()) => Ended::Replaced,
             Err(_) => Ended::Closed,
         };
+        let mut erasures = 0;
         let mut failures = 0;
         loop {
             if self.capture_replaced() {
@@ -954,6 +955,7 @@ impl Live {
                 () = rollout_due(#[cfg(feature = "memory-replica")] due) => continue,
             };
             report.round(&outcome);
+            crate::retire::wal::reset_after_erasures(&self.db, &mut erasures);
             // After a failed round only time brings the next one, so a
             // stream that stays full or a store that stays busy is not
             // retried at the pace of local writes. A change of the fleet

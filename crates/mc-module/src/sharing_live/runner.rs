@@ -259,19 +259,6 @@ impl Live {
         recorder.observe(&self.db, state);
     }
 
-    /// A deletion for good that came from another computer overwrote the
-    /// text in the store, but the log still has older pages with it.
-    fn empty_log_after_erasures(&mut self) {
-        let count = self
-            .db
-            .with_connection(|conn| mc_db::shared_store::erasure_generation(conn));
-        let Ok(count) = count else { return };
-        if count != self.erasures {
-            self.erasures = count;
-            crate::retire::wal::reset_erased_context(&self.db.path);
-        }
-    }
-
     async fn wait_gate(&mut self, recorder: &mut Recorder) -> Wake {
         self.observe(recorder, State::Moving);
         let deadline = self.management_deadline(Instant::now() + IDLE);
@@ -507,7 +494,7 @@ impl Live {
                         return End::SessionLost(crate::replica::live::ROUND_RETRY_FIRST);
                     }
                 }
-                self.empty_log_after_erasures();
+                crate::retire::wal::reset_after_erasures(&self.db, &mut self.erasures);
                 #[cfg(test)]
                 {
                     self.trace

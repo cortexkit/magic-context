@@ -1541,6 +1541,7 @@ pub(super) fn purge_for_removal(
     local: i64,
     global: &str,
 ) -> rusqlite::Result<Vec<Change>> {
+    mc_db::shared_store::invalidate_publication(tx)?;
     let mut changes = owner_change(tx, table, local)?
         .into_iter()
         .collect::<Vec<_>>();
@@ -2285,6 +2286,7 @@ fn tombstone(
     let (level, owner) = subject_owner(subject);
     let mut changes = Vec::new();
     if let Some(local) = local {
+        mc_db::shared_store::invalidate_publication(tx)?;
         changes.extend(owner_change(tx, table, local)?);
         match table.kind {
             "memory" => {

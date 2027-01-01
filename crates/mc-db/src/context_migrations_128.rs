@@ -1,4 +1,5 @@
-//! Keep the summary word postings when a chat changes its name.
+//! Keep the summary word postings when a chat changes its name, and remove the
+//! words of a deleted memory from the index at once.
 
 use std::path::Path;
 
@@ -38,7 +39,14 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
           WHERE words_key IS NOT NULL;",
     )?;
     tx.execute_batch(summary_search_123::DROP_TRIGGERS)?;
-    summary_search_123::install_triggers(tx, true)
+    summary_search_123::install_triggers(tx, true)?;
+    // Without it, FTS5 only notes a delete, and the words stay in the file
+    // until their part of the index is merged. Older versions read such an
+    // index as well, so a downgrade leaves the option on.
+    tx.execute_batch(
+        "INSERT INTO memories_fts(memories_fts, rank) VALUES ('secure-delete', 1);
+         INSERT INTO primers_fts(primers_fts, rank) VALUES ('secure-delete', 1);",
+    )
 }
 
 fn check(conn: &Connection) -> Result<(), String> {

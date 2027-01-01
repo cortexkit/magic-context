@@ -5,7 +5,9 @@ use super::{change_over, records};
 
 const GENERATION: &str = "shared_erasure_generation";
 
-/// A prepared publication predating an erasure must be rebuilt from the store.
+/// How often texts were erased for good. When this number has changed, a full
+/// set of memories that was prepared for the hub before must be built again
+/// from the store, and the store's log must be emptied.
 pub fn erasure_generation(conn: &Connection) -> rusqlite::Result<i64> {
     Ok(conn
         .prepare_cached("SELECT CAST(value AS INTEGER) FROM context_store_meta WHERE key = ?1")?
@@ -14,7 +16,7 @@ pub fn erasure_generation(conn: &Connection) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
-pub(super) fn invalidate_publication(conn: &Connection) -> rusqlite::Result<()> {
+pub fn invalidate_publication(conn: &Connection) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO context_store_meta(key, value) VALUES (?1, '1')
          ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",

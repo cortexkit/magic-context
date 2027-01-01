@@ -239,6 +239,10 @@ async fn project_removal_deletes_the_reviewed_copy_on_listed_and_later_computers
         b.value::<i64>("SELECT count(*) FROM project_removal_tombstones WHERE state = 'applied'"),
         1
     );
+    // The live loop empties the log when this number has changed.
+    let erased =
+        b.db.with_connection(|conn| mc_db::shared_store::erasure_generation(conn));
+    assert_eq!(erased.unwrap(), 1);
 
     // The removal's list can't name a computer added after it. That one
     // knows the row only from the stream's history, so it holds the removed

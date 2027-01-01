@@ -38,7 +38,7 @@ use self::records::{
 };
 pub use self::snapshot::SqliteSnapshot;
 pub(crate) use display::{clear_undisplayed, is_undisplayed};
-pub use erasure::{erase, erase_reviewed, erasure_generation, overwriting};
+pub use erasure::{erase, erase_reviewed, erasure_generation, invalidate_publication, overwriting};
 pub use health::SharingCounts;
 pub use projection::hide_target;
 pub use projection::TableProjection;

@@ -829,6 +829,63 @@ async fn when_the_connections_maintenance_stops_the_hub_is_asked_for_again() {
     assert_eq!(log.count("connected to the hub"), 2, "{}", log.text());
 }
 
+/// Neither computer keeps the text of a memory that was deleted for good: not
+/// the one that only learns of it, where no command empties the log, and not
+/// the one that deleted it, where the text had left through the outbox long
+/// before. Its words leave the search index, too.
+#[tokio::test(start_paused = true)]
+async fn a_deletion_for_good_leaves_the_text_in_no_file_of_either_computer() {
+    use crate::memory_writes::person;
+    const SECRET: &str = "zqbarnropezq";
+    fn copies(db: &ContextDb) -> usize {
+        let count = |file: std::path::PathBuf| {
+            let bytes = std::fs::read(file).unwrap_or_default();
+            let text = SECRET.as_bytes();
+            bytes.windows(text.len()).filter(|at| *at == text).count()
+        };
+        count(db.path.clone()) + count(db.path.with_extension("db-wal"))
+    }
+
+    let server = Server::new();
+    let fake = Fake::new(&server, Vec::new());
+    let ((here, _dir), (there, _other_dir)) = (store(), store());
+    let task = start(&fake, &here, &Arc::new(Notify::new()));
+    for content in ["Tabs, not spaces.", SECRET, "The barn door sticks."] {
+        remember(&there, content);
+        other_computer_shares(&server, &there).await;
+    }
+    until(|| memories(&here) == 3).await;
+    assert!(copies(&here) > 0 && copies(&there) > 0);
+
+    let owner = person::OwnerRef {
+        level: "project".into(),
+        owner_id: "pj-a".into(),
+    };
+    let rows = [there.with_connection(|conn| {
+        let id = conn
+            .query_row(
+                "SELECT id FROM memories WHERE content = ?1",
+                [SECRET],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let row = crate::memory_writes::get_memory(conn, id).unwrap().unwrap();
+        person::DeleteTarget::from(&row)
+    })];
+    let approval =
+        crate::user_commands::delete_approval::approve_memories_for_test(&owner, &rows, "barn")
+            .await;
+    there
+        .with_connection(|conn| person::delete(conn, &owner, &rows, approval, "barn"))
+        .unwrap();
+    crate::retire::wal::reset_erased_context(&there.path);
+    other_computer_shares(&server, &there).await;
+    until(|| memories(&here) == 2).await;
+    until(|| copies(&here) == 0).await;
+    assert_eq!(copies(&there), 0);
+    task.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_memory_change_here_starts_the_next_round_at_once() {
     let server = Server::new();

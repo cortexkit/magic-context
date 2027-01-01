@@ -178,3 +178,23 @@ fn interrupted_fresh_schema_leaves_no_partial_schema_and_creation_retries() {
         "startup must remove the drafts"
     );
 }
+
+/// What a write removes is overwritten, whichever connection writes: a text
+/// that was deleted for good must not stay in the file as free space.
+#[test]
+fn every_writer_overwrites_what_it_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    for db in [
+        ContextDb::create(&path).unwrap(),
+        ContextDb::open(&path).unwrap(),
+        ContextDb::open_background(&path).unwrap(),
+    ] {
+        let overwrites: i64 = db
+            .with_connection(|conn| {
+                conn.pragma_query_value(None, "secure_delete", |row| row.get(0))
+            })
+            .unwrap();
+        assert_eq!(overwrites, 1);
+    }
+}
