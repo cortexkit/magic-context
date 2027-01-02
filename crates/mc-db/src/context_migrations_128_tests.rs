@@ -178,3 +178,35 @@ fn migration_128_preserves_a_127_switch_and_rolls_back_to_present_keys() {
         integrity(conn);
     });
 }
+
+#[test]
+fn a_store_with_many_summaries_gets_its_key_index_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mc.db");
+    let mut conn = crate::context_db::open_connection(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .unwrap();
+    conn.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
+        .unwrap();
+    upgrade_through(&mut conn, i64::from(PLUGIN_SCHEMA_VERSION), 127).unwrap();
+    conn.execute(
+        "INSERT INTO compartments(id,session_id,harness,sequence,start_message,end_message,title,content,created_at)
+         VALUES(?1,'chat','mock',1,0,0,'title','copper',0)",
+        [INDEXED_AT_ONCE + 1],
+    )
+    .unwrap();
+    upgrade_through(&mut conn, 127, 128).unwrap();
+    assert!(!schema_dump(&conn).contains_key("compartments_fts_words_keys"));
+    drop(conn);
+
+    // The way back doesn't need the index either.
+    rollback_context_128(&path).unwrap();
+    let mut conn =
+        crate::context_db::open_connection(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    assert_eq!(live_schema_version(&conn).unwrap(), 127);
+    conn.execute_batch("UPDATE compartments SET id=1").unwrap();
+    upgrade_through(&mut conn, 127, 128).unwrap();
+    assert!(schema_dump(&conn).contains_key("compartments_fts_words_keys"));
+}

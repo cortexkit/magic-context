@@ -9,6 +9,18 @@ use super::{live_schema_version, open_rollback_store, shared_memories_127, summa
 
 pub(crate) const VERSION: i64 = 128;
 
+/// Finds the earlier word keys of a chat. Without it a search reads all of the
+/// chat's summaries for them, which is slower but finds the same.
+///
+/// Creating it reads every summary in the store while all writers wait. That
+/// took 55 seconds in a store of 16 GB, and the daemon ends a module that hasn't
+/// registered after 120. So [`upgrade`] creates it only in a store with few
+/// summaries, and `upkeep::summary_fts` does it in the background in others.
+pub const KEY_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS compartments_fts_words_keys ON compartments(session_id, harness, words_key)
+          WHERE words_key IS NOT NULL";
+const INDEXED_AT_ONCE: i64 = 2_000;
+
 /// The chat token actually filed for this summary.
 pub fn key(row: &str) -> String {
     format!(
@@ -33,11 +45,14 @@ pub fn keep_key_on_rename() -> String {
 pub(super) fn upgrade(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // A non-null words_key describes an existing FTS entry, not a future
     // backfill. Older backfill code uses the present name for a missing entry.
-    tx.execute_batch(
-        "ALTER TABLE compartments ADD COLUMN words_key TEXT;
-         CREATE INDEX compartments_fts_words_keys ON compartments(session_id, harness, words_key)
-          WHERE words_key IS NOT NULL;",
-    )?;
+    tx.execute_batch("ALTER TABLE compartments ADD COLUMN words_key TEXT")?;
+    // The highest id is an upper bound that costs one page to read.
+    let last: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM compartments", [], |row| {
+        row.get(0)
+    })?;
+    if last <= INDEXED_AT_ONCE {
+        tx.execute_batch(KEY_INDEX)?;
+    }
     tx.execute_batch(summary_search_123::DROP_TRIGGERS)?;
     summary_search_123::install_triggers(tx, true)?;
     // Without it, FTS5 only notes a delete, and the words stay in the file
@@ -105,7 +120,7 @@ pub fn rollback_context_128(path: &Path) -> Result<(), String> {
     tx.execute_batch(summary_search_123::DROP_TRIGGERS)
         .map_err(|error| error.to_string())?;
     tx.execute_batch(
-        "DROP INDEX compartments_fts_words_keys;
+        "DROP INDEX IF EXISTS compartments_fts_words_keys;
          ALTER TABLE compartments DROP COLUMN words_key;",
     )
     .map_err(|error| error.to_string())?;
