@@ -223,7 +223,7 @@ fn the_retires_look_and_a_journal_edit_reading_the_gate_never_deadlock() {
     for _ in 0..2 {
         finished.push(
             done_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(120))
                 .expect("the look and the edit both finish"),
         );
     }

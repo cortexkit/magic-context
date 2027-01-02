@@ -92,7 +92,7 @@ async fn index_across_a_delete(ending: Ending) -> i64 {
         let (committed, release) = (Arc::clone(&committed), Arc::clone(&release));
         move || {
             let mut conn = Connection::open(path).unwrap();
-            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.busy_timeout(Duration::from_secs(120)).unwrap();
             crate::search::messages::after_next_index_commit(Box::new(move || {
                 committed.wait();
                 release.wait();

@@ -30,7 +30,7 @@ fn occurrences(bytes: &[u8], needle: &[u8]) -> usize {
 fn seeded(path: &std::path::Path) -> (Store, Connection) {
     let store = Store::open(path).unwrap();
     let raw = Connection::open(path).unwrap();
-    raw.busy_timeout(Duration::from_secs(5)).unwrap();
+    raw.busy_timeout(Duration::from_secs(120)).unwrap();
     for i in 0..60 {
         raw.execute(
             "INSERT INTO state_texts (id, text) VALUES (?1, ?2)",

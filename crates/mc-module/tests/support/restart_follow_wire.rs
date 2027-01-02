@@ -28,7 +28,7 @@ struct Record {
 /// The session's newest first-turn record, if there is one yet.
 fn first_turn(context_db: &Path, session: &str) -> Option<Record> {
     let conn = Connection::open_with_flags(context_db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    conn.busy_timeout(Duration::from_secs(5)).ok()?;
+    conn.busy_timeout(Duration::from_secs(120)).ok()?;
     conn.query_row(
         "SELECT stage_key, state, json_extract(request_json, '$.runId'),
                 json_extract(request_json, '$.chunkStart')

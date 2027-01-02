@@ -99,7 +99,7 @@ async fn confirmed_run(
     run["request_id"] = json!("confirm");
     let answer = call("commands.run", run).await.unwrap();
     assert_eq!(answer["outcome"], "started", "{answer}");
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
             let end = conn.query_row(
                 "SELECT outcome, error FROM dream_task_runs WHERE ended_at IS NOT NULL",

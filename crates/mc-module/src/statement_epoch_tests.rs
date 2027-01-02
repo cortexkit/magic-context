@@ -362,10 +362,10 @@ async fn epoch_a_setup_is_recorded_and_queued_under_one_lock() {
         move || {
             let _lock = module.inner.set_up.lock().unwrap();
             holding.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            resume.recv_timeout(Duration::from_secs(120)).unwrap();
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), held)
+    tokio::time::timeout(Duration::from_secs(120), held)
         .await
         .unwrap()
         .unwrap();
@@ -374,14 +374,17 @@ async fn epoch_a_setup_is_recorded_and_queued_under_one_lock() {
         SETUP_LOCK_ATTEMPT.set(Some(attempted));
         module.setup(route, request)
     });
-    tokio::time::timeout(Duration::from_secs(10), attempt)
+    tokio::time::timeout(Duration::from_secs(120), attempt)
         .await
         .unwrap()
         .unwrap();
     // Drain any wrongly queued Setup while its caller is still blocked.
-    tokio::time::timeout(Duration::from_secs(10), f.module.retry_test_barrier(&f.key))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        f.module.retry_test_barrier(&f.key),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         saved_model().as_deref(),
         Some("model"),

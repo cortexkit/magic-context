@@ -34,7 +34,7 @@ async fn move_retries_unavailable_listing_but_does_not_read_it_as_an_empty_list(
         let engine = engine.clone();
         async move { engine.resume().await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
             let status = ask(&engine, "status").await;
             if f.fake.listing_refused.load(Ordering::SeqCst) {

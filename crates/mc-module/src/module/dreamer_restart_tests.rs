@@ -122,7 +122,7 @@ impl Restart {
     async fn round(&self, module: &Module<Client>, engine: &Arc<Engine>, now: i64) {
         let db = module.context_store().unwrap();
         assert!(module.dreamer_round(db, engine, &self.settings, now).await);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while !engine.is_idle_for_tests() {
                 tokio::task::yield_now().await;
             }

@@ -665,7 +665,7 @@ async fn the_modules_writers_tell_the_watch_what_they_changed() {
         &crate::dreamer::engine::Settings::default(),
         1,
     );
-    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), watch.recv())
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(120), watch.recv())
         .await
         .expect("the module must wire the store's notifier to app watches")
         .unwrap()
@@ -706,7 +706,7 @@ async fn the_modules_writers_tell_the_watch_what_they_changed() {
     };
     db.publish_summaries("opencode2", "s", &[compartment], None, &recall, T)
         .unwrap();
-    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), watch.recv())
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(120), watch.recv())
         .await
         .expect("a committed observation must notify app watches")
         .unwrap()

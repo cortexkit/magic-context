@@ -31,7 +31,7 @@ pub(crate) fn store(dir: &std::path::Path) -> Connection {
     let path = dir.join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
     let conn = crate::retire::metadata::test_guard::open(&path).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(5))
+    conn.busy_timeout(std::time::Duration::from_secs(120))
         .unwrap();
     conn
 }

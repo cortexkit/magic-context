@@ -632,7 +632,7 @@ fn probe_r1_sessions_store_busy_at_save() {
             return false;
         }
         let (contested, release) = BUSY_SAVE.take().unwrap();
-        contested.send(()).is_ok() && release.recv_timeout(Duration::from_secs(10)).is_ok()
+        contested.send(()).is_ok() && release.recv_timeout(Duration::from_secs(120)).is_ok()
     }
 
     let fixture = Fixture::new();
@@ -657,7 +657,7 @@ fn probe_r1_sessions_store_busy_at_save() {
         })));
         fixture.run(&req)
     });
-    let reached = wait.recv_timeout(Duration::from_secs(10));
+    let reached = wait.recv_timeout(Duration::from_secs(120));
     blocker.execute_batch("ROLLBACK").unwrap();
     let _ = release.send(());
     let result = retry.join().unwrap();

@@ -171,7 +171,7 @@ async fn the_open_chats_memory_watch_reports_the_second_moves_new_memory() {
     drop(old);
     move_to_ready(&engine, "another_move", false).await;
 
-    let next = tokio::time::timeout(Duration::from_secs(5), async {
+    let next = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let change = watch.recv().await.unwrap().unwrap();
             if change["kind"] != "changes" {

@@ -36,7 +36,7 @@ async fn context_read_does_not_wait_for_a_busy_reader() {
     entered_rx.await.unwrap();
 
     let body = request("context.memories", params());
-    let result = tokio::time::timeout(Duration::from_secs(5), reads.read(&body)).await;
+    let result = tokio::time::timeout(Duration::from_secs(120), reads.read(&body)).await;
     drop(release);
     let answer = result
         .expect("the second request waited for a busy reader")

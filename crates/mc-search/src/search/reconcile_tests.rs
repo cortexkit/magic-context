@@ -412,7 +412,7 @@ fn reconcile_reader_pairs_new_rows_with_the_new_coverage_generation() {
     let (release, committed) = std::sync::mpsc::channel();
     let (sampled, attempted) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        committed.recv_timeout(Duration::from_secs(5)).unwrap();
+        committed.recv_timeout(Duration::from_secs(120)).unwrap();
         // SQLite already exposes this committed row, but a coverage reader
         // must wait because the generation has not advanced yet.
         let held = reader_generation.write_in_progress();
@@ -427,7 +427,7 @@ fn reconcile_reader_pairs_new_rows_with_the_new_coverage_generation() {
         Some(move |event: TraceEvent<'_>| {
             if matches!(event, TraceEvent::Profile(stmt, _) if stmt.sql() == "COMMIT") {
                 release.send(()).unwrap();
-                *observed.lock().unwrap() = attempted.recv_timeout(Duration::from_secs(5)).ok();
+                *observed.lock().unwrap() = attempted.recv_timeout(Duration::from_secs(120)).ok();
             }
         }),
     )

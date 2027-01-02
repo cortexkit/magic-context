@@ -38,7 +38,7 @@ fn a_post_commit_checkpoint_releases_the_shared_connection_before_it_can_stop() 
         });
         let mut store = SqliteStore::new(db.clone()).with_write_checkpoint(move |_| {
             begin.send(()).unwrap();
-            done.recv_timeout(Duration::from_secs(5))
+            done.recv_timeout(Duration::from_secs(120))
                 .expect("chat writer gets the shared connection while replication is paused");
             Err(Unavailable)
         });

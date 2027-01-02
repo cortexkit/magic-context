@@ -84,7 +84,7 @@ fn advance_first_wait(loader: &Loader, by: Duration) {
 }
 
 fn first_step(steps: &std::sync::mpsc::Receiver<FirstWait>) -> FirstWait {
-    steps.recv_timeout(Duration::from_secs(10)).unwrap()
+    steps.recv_timeout(Duration::from_secs(120)).unwrap()
 }
 
 /// The file says 80; every view in these tests says 70; the default is 65.

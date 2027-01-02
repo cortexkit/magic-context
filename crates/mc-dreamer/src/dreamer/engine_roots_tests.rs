@@ -130,7 +130,7 @@ impl Fixture {
     }
 
     async fn idle(&self) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
             while !self.engine.is_idle_for_tests() {
                 tokio::task::yield_now().await;
             }

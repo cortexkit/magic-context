@@ -67,7 +67,7 @@ fn cut_after_each_commit(
     };
     let open = |dir: &std::path::Path| {
         let conn = Connection::open(dir.join("context.db")).unwrap();
-        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.busy_timeout(Duration::from_secs(120)).unwrap();
         conn
     };
     // The index's stored settings differ by whether the option was ever

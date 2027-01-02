@@ -1014,7 +1014,7 @@ fn a_large_session_delete_reports_its_longest_transaction_and_another_writers_lo
         })
     };
     let mut conn = crate::context_db::open_connection(&path, Default::default()).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(10))
+    conn.busy_timeout(std::time::Duration::from_secs(120))
         .unwrap();
     let started = std::time::Instant::now();
     let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();

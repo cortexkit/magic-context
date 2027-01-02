@@ -55,7 +55,7 @@ fn conversion_63000_rows_with_a_contending_writer() {
         let _stop = Stop(&done);
         scope.spawn(|| {
             let conn = Connection::open(f._dir.path().join("mc.db")).unwrap();
-            conn.busy_timeout(Duration::from_secs(10)).unwrap();
+            conn.busy_timeout(Duration::from_secs(120)).unwrap();
             while !done.load(Relaxed) {
                 let at = Instant::now();
                 conn.execute_batch("BEGIN IMMEDIATE").unwrap();

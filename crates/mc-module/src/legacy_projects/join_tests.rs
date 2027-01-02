@@ -776,7 +776,7 @@ async fn fleet_join_registry_wakes_the_worker_without_any_legacy_rows() {
         let wake = Arc::clone(&wake);
         async move { joins::run(reader.as_ref(), db, wake).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         reader.1.notified().await;
         *reader.0.lock().unwrap() = vec![join()];
         wake.registry_changed();

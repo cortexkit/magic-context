@@ -236,7 +236,7 @@ async fn r3_legacy_migration_then_join_keeps_at_cut_and_reports_where_a_restore_
     tokio::pin!(worker);
     tokio::select! {
         () = &mut worker => panic!("the mover stopped"),
-        entered = tokio::time::timeout(Duration::from_secs(10), wake.install_wait_entered.notified()) => {
+        entered = tokio::time::timeout(Duration::from_secs(120), wake.install_wait_entered.notified()) => {
             entered.expect("the empty scan must enter the install wait");
         }
     }

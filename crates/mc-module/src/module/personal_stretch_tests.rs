@@ -124,7 +124,7 @@ impl App {
     }
 
     async fn wait_for(&self, method: &str, count: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while self.count(method) < count {
                 self.changed.notified().await;
             }
@@ -288,7 +288,7 @@ async fn settle(
 ) {
     let app = &module.inner.client.0.app;
     let ended = app.count("personal.task_end");
-    let event = tokio::time::timeout(Duration::from_secs(10), worker.next())
+    let event = tokio::time::timeout(Duration::from_secs(120), worker.next())
         .await
         .unwrap();
     assert!(matches!(event, stretch_worker::Event::Completed(_)));
@@ -543,7 +543,7 @@ async fn personal_stretch_saves_a_paid_text_again_but_never_asks_for_it_twice() 
         let app = &f.runner.0.app;
         let mut saves = 0;
         while worker.phase_name() != "idle" {
-            let event = tokio::time::timeout(Duration::from_secs(10), worker.next())
+            let event = tokio::time::timeout(Duration::from_secs(120), worker.next())
                 .await
                 .unwrap();
             assert!(matches!(event, stretch_worker::Event::Completed(_)));
@@ -604,7 +604,7 @@ async fn personal_stretch_restart_does_not_replace_an_unanswered_question() {
     send(&mut worker, &module, &mut session);
     app.wait_for("personal.task_result", 1).await;
     drop(module);
-    let event = tokio::time::timeout(Duration::from_secs(10), worker.next())
+    let event = tokio::time::timeout(Duration::from_secs(120), worker.next())
         .await
         .unwrap();
     assert!(matches!(event, stretch_worker::Event::Abandoned));

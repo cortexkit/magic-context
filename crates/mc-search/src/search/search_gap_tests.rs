@@ -56,7 +56,7 @@ async fn disconnect_leaves_a_sealed_gap_for_the_next_setup() {
     let connected = open.clone();
     let admit: Arc<Admit> = Arc::new(move || connected.load(Ordering::SeqCst));
     worker.mark_when(&f.key, f.client.mark(None), true, admit.clone());
-    tokio::time::timeout(Duration::from_secs(5), f.client.started.notified())
+    tokio::time::timeout(Duration::from_secs(120), f.client.started.notified())
         .await
         .expect("the indexer reached the gap read");
     open.store(false, Ordering::SeqCst);

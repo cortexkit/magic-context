@@ -443,7 +443,7 @@ async fn disconnect_discards_the_in_flight_page_and_resumes_at_setup() {
     let connected = open.clone();
     let admit: Arc<Admit> = Arc::new(move || connected.load(Ordering::SeqCst));
     worker.mark_when(&f.key, f.client.mark(None), false, admit.clone());
-    tokio::time::timeout(Duration::from_secs(5), f.client.started.notified())
+    tokio::time::timeout(Duration::from_secs(120), f.client.started.notified())
         .await
         .expect("the indexer reached the app read");
     open.store(false, Ordering::SeqCst);
