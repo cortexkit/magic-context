@@ -59,14 +59,17 @@ fn a_successful_reset_leaves_no_copy_of_the_chat_in_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let wal = dir.path().join("context.db-wal");
     let mut conn = logged_summaries(dir.path());
+    let waits = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap()
+    };
+    let before = waits(&conn);
+    assert!(before > 0);
     delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert!(occurrences(&wal, SECRET) > 0, "the log kept no copy");
     assert_eq!(try_reset(&conn).unwrap(), Reset::Done);
     assert_eq!(occurrences(&wal, SECRET), 0);
-    let waits: i64 = conn
-        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-        .unwrap();
-    assert_eq!(waits, 5_000);
+    assert_eq!(waits(&conn), before);
 }
 
 /// A reader that is still open at the first try can be gone at a later one.
